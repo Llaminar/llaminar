@@ -99,7 +99,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
         const bool countedHopper = owner.count && hardware.sm_major == 9 && hardware.sm_minor == 0;
         if (countedHopper && a.format == WeightFormat::BF16)
+        {
             result.stripeReader = PrefillOutputStripeReader::CountedFixedKDouble;
+            result.groupTiles = static_cast<unsigned>(a.groups) *
+                tiles::residentBK64Tiles(a.rank, fixed_double::wide::columns);
+        }
         result.fullReader = countedHopper && result.output.projections[0].kind == wave::ResidentProjectionEncoding::BF16
             ? PrefillOutputFullReader::CountedFixedKDouble : PrefillOutputFullReader::Original;
         const auto elements = static_cast<std::size_t>(capacity) * k;
@@ -135,7 +139,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
     /** @return Peak simultaneous work in the two resident projection roles. */
     __device__ __host__ inline unsigned prefillProjectionWork(const PrefillProjectionTiles &a, unsigned rows)
     {
-        const auto grouped = tiles::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * a.groupTiles;
+        const auto stripeRows = a.stripeReader == PrefillOutputStripeReader::CountedFixedKDouble
+            ? fixed_double::wide::rows : static_cast<unsigned>(cuda_detail::kProjectionRowTile);
+        const auto grouped = tiles::residentBK64Tiles(rows, stripeRows) * a.groupTiles;
         const auto output = a.fullReader == PrefillOutputFullReader::CountedFixedKDouble
             ? tiles::residentBK64Tiles(rows, fixed_double::wide::rows) *
                 tiles::residentBK64Tiles(a.output.projections[0].columns, fixed_double::wide::columns)
@@ -163,25 +169,27 @@ namespace llaminar2::deepseek4::cuda::post_attention
         PrefillOutputScratch &scratch, cooperative_groups::grid_group grid)
     {
         static_assert(cuda_detail::kThreads == wave::kResidentProjectionThreads);
-        const auto work = tiles::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * a.groupTiles;
+        const bool fixedStripe = a.stripeReader == PrefillOutputStripeReader::CountedFixedKDouble;
+        const unsigned stripeRows = fixedStripe ? fixed_double::wide::rows : cuda_detail::kProjectionRowTile;
+        const auto work = tiles::residentBK64Tiles(rows, stripeRows) * a.groupTiles;
         for (auto task = blockIdx.x; task < work; task += gridDim.x)
         {
-            const auto first = (task / a.groupTiles) * cuda_detail::kProjectionRowTile;
+            const auto first = (task / a.groupTiles) * stripeRows;
             const auto left = rows - first;
             const auto groupTile = task % a.groupTiles;
-            const auto count = min(left, static_cast<unsigned>(cuda_detail::kProjectionRowTile));
-            if (a.stripeReader == PrefillOutputStripeReader::CountedFixedKDouble)
+            const auto count = min(left, stripeRows);
+            if (fixedStripe)
             {
                 const auto &g = a.lowRank;
-                const auto perGroup = tiles::residentBK64Tiles(g.rank, fixed_double::columns);
+                const auto perGroup = tiles::residentBK64Tiles(g.rank, fixed_double::wide::columns);
                 const auto group = groupTile / perGroup;
-                const auto column = (groupTile % perGroup) * fixed_double::columns;
+                const auto column = (groupTile % perGroup) * fixed_double::wide::columns;
                 const auto width = static_cast<unsigned>(g.groupWidth), rank = static_cast<unsigned>(g.rank);
                 const fixed_double::Projection slice{.activation = g.input + group * width,
                     .weight = static_cast<const std::uint16_t *>(g.weight) + static_cast<std::size_t>(group) * rank * width,
                     .output = g.output + group * rank, .columns = rank, .reduction = width,
                     .activation_stride = g.groups * width, .output_stride = g.groups * rank};
-                fixed_double::bf16Tile(slice, first, count, column, scratch.doubleMatrix);
+                fixed_double::wide::bf16Tile(slice, first, count, column, scratch.projection.doubleWide);
             }
             else if (a.stripeReader == PrefillOutputStripeReader::PipelinedQ8)
                 executePipelinedQ8PrefillOutputTile(a.lowRank, groupTile, first, count,
