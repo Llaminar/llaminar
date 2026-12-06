@@ -955,13 +955,6 @@ void verifyOriginalCUDAOwners(Proof proof)
                 auto *receipt = static_cast<DSparkGenerationDecision *>(receiptRoot->gpu_data_ptr());
                 auto *targetTokens = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_INPUT_TOKENS, device));
                 const auto *joinedFrontier = cache->deviceSequenceCachedTokenCountPtr();
-                auto decision = acceptedParent->createOrderedTimelineFragment();
-                ASSERT_TRUE(decision && decision->beginCapture());
-                runCUDADeepSeekV4DSparkDecide({grouped.max_seq_len, static_cast<int>(geometry.vocab()),
-                    3, words, targetTokens, joinedFrontier, c + kDeviceGenerationControlRemainingTokenCount,
-                    c + kDeviceGenerationControlNextLeadingCommittedOutputCount, nullptr, 0, receipt, nullptr, nullptr, receiptRows},
-                    {words + 1, targetTokens + 1}, {words + 1, 3}, stream);
-                ASSERT_TRUE(decision->endCapture());
                 auto publication = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(publication && executor.captureRetainedGraphFragment(publisher, ctx.get(), publication.get(), "original accepted verifier banks"));
                 auto draftPublication = acceptedParent->createOrderedTimelineFragment();
@@ -983,14 +976,6 @@ void verifyOriginalCUDAOwners(Proof proof)
                 runCUDADeepSeekV4DSparkFinalizeResponse(receipt, targetTokens, joinedFrontier,
                     {c, words + 5, words + 4, 6, static_cast<int>(geometry.vocab())}, stream);
                 ASSERT_TRUE(response->endCapture());
-                const std::array steps{
-                    GPUOrderedTimelineStep{.name = "native acceptance decision", .capture = decision.get()},
-                    GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
-                    GPUOrderedTimelineStep{.name = "accepted draft context", .capture = draftPublication.get()},
-                    GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()},
-                    GPUOrderedTimelineStep{.name = "canonical response publication", .capture = response.get()}};
-                ASSERT_TRUE(acceptedParent->buildOrderedTimelineTransaction(steps));
-                ASSERT_TRUE(acceptedParent->instantiate());
                 const auto tracePath = std::filesystem::path(std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY")) / "context.json";
                 ASSERT_EQ(sha256FileHex(tracePath), "39002dc4a011d855655af2efaaf5ae18516acda4ba85a2a7ffae75fb5aa973c2");
                 const auto tokens = nlohmann::json::parse(std::ifstream(tracePath)).at("prompt").get<std::vector<std::int32_t>>();
@@ -1085,11 +1070,11 @@ void verifyOriginalCUDAOwners(Proof proof)
                     ADD_FAILURE() << "First divergent vocabulary column " << (mismatch.first - anchor.begin())
                                   << ": singleton " << std::hexfloat << *mismatch.first << ", grouped " << *mismatch.second;
 
-                // The preceding width-three launch left all its rows pending.
-                // Accept only the first row; submit one ordered native transaction.
-                // A recorded rejection condition isolates the publication edge from sampling arithmetic.
-                const auto correction = (tokens[1] + 1) % static_cast<int>(geometry.vocab());
-                const std::int32_t decisionInputs[]{3, correction, tokens[2], tokens[2], tokens[0], -9, -9, -9, -9, -9, -9};
+                // The exact target's real first-row winner must reject the recorded first proposal.
+                const auto vocab = static_cast<std::size_t>(geometry.vocab());
+                const auto correction = static_cast<std::int32_t>(std::max_element(wide.begin(), wide.begin() + vocab) - wide.begin());
+                ASSERT_NE(correction, tokens[1]);
+                const std::int32_t decisionInputs[]{3, 0, 0, 0, tokens[0], -9, -9, -9, -9, -9, -9};
                 std::array<std::int32_t, kDeviceGenerationControlCount> initialControl{};
                 initialControl[kDeviceGenerationControlOk] = 1;
                 initialControl[kDeviceGenerationControlRemainingTokenCount] = 6;
@@ -1116,23 +1101,27 @@ void verifyOriginalCUDAOwners(Proof proof)
                      nullptr, 0, receipt, nullptr, nullptr, receiptRows}, ExplicitGPUStream(stream));
                 ASSERT_TRUE(sampler->endCapture());
                 sealDSparkCUDAExactTargetBody(*exact, *children[2], *sampler, std::min(1024, 32 + 8 * grouped.n_layers));
-                ASSERT_TRUE(exact->instantiate());
+                const std::array steps{
+                    GPUOrderedTimelineStep{.name = "exact target and decision", .capture = exact.get()},
+                    GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
+                    GPUOrderedTimelineStep{.name = "accepted draft context", .capture = draftPublication.get()},
+                    GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()},
+                    GPUOrderedTimelineStep{.name = "canonical response publication", .capture = response.get()}};
+                ASSERT_TRUE(acceptedParent->buildOrderedTimelineTransaction(steps));
+                EXPECT_LE(acceptedParent->nodeCount(), static_cast<std::size_t>(std::min(1024, 32 + 8 * grouped.n_layers)));
+                ASSERT_TRUE(acceptedParent->instantiate());
+                ASSERT_NO_FATAL_FAILURE(readRing(before));
                 ASSERT_TRUE(backend->hostToDeviceOnStream(words, decisionInputs, sizeof(decisionInputs), device.ordinal, stream));
                 ASSERT_TRUE(backend->hostToDeviceOnStream(c, initialControl.data(), sizeof(initialControl), device.ordinal, stream));
-                ASSERT_TRUE(exact->launch());
+                ASSERT_TRUE(acceptedParent->launch());
                 std::array<std::int32_t, 3> observedWinners{};
                 ASSERT_TRUE(backend->deviceToHostOnStream(observedWinners.data(), i, sizeof(observedWinners), device.ordinal, stream));
                 ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
-                const auto vocab = static_cast<std::size_t>(geometry.vocab());
                 for (std::size_t row = 0; row < observedWinners.size(); ++row)
                 {
                     const auto begin = wide.begin() + row * vocab;
                     EXPECT_EQ(observedWinners[row], std::max_element(begin, begin + vocab) - begin);
                 }
-                ASSERT_NO_FATAL_FAILURE(readRing(before));
-                ASSERT_TRUE(backend->hostToDeviceOnStream(words, decisionInputs, sizeof(decisionInputs), device.ordinal, stream));
-                ASSERT_TRUE(backend->hostToDeviceOnStream(c, initialControl.data(), sizeof(initialControl), device.ordinal, stream));
-                ASSERT_TRUE(acceptedParent->launch());
                 std::array<std::int32_t, 7> emitted{};
                 ASSERT_TRUE(backend->deviceToHostOnStream(emitted.data(), words + 4, sizeof(emitted), device.ordinal, stream));
                 ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
