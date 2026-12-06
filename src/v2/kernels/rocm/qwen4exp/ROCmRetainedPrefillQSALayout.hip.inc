@@ -124,6 +124,38 @@ namespace
         return sk;
     }
 
+    // Canonical split-K compact plane-stride & reserved-row helpers (single source of truth
+    // shared by host layout sizing, device GEMM producers, and device split-K reducers).
+    // Using compact plane stride live_rows bounds every required extent <= reserved_rows
+    // for all row_cap >= 1 and 1 <= live_rows <= row_cap (eliminates the M=1024, m=1 W_O overrun).
+    __host__ __device__ __forceinline__ int splitKCompactPlaneStrideRows(int live_rows) noexcept
+    {
+        return (live_rows > 0) ? live_rows : 1;
+    }
+
+    __host__ __device__ __forceinline__ std::size_t hcDownSplitKReservedRows(int row_cap) noexcept
+    {
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        const std::size_t m_le_128 = (M < 128u) ? M : 128u;
+        const std::size_t lo = 12u * m_le_128; // live_rows <= 128 -> selectHCDownSplitK <= 12
+        const std::size_t hi = 6u * M;         // live_rows > 128  -> selectHCDownSplitK <= 6
+        return (hi > lo) ? hi : lo;
+    }
+
+    __host__ __device__ __forceinline__ std::size_t indexerSplitKReservedRows(int row_cap) noexcept
+    {
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        return 16u * M; // selectIndexerSplitK <= 16 -> sk * live_rows <= 16 * M
+    }
+
+    __host__ __device__ __forceinline__ std::size_t woSplitKReservedRows(int row_cap) noexcept
+    {
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        // selectWoSplitK(m, k) == 2 iff m <= 64, else 1 (direct write, 0 partials).
+        // With compact plane stride m, required extent <= 2 * min(M, 64) for all 1 <= m <= M.
+        return 2u * ((M < 64u) ? M : 64u);
+    }
+
     // Pre-Attention scratch offset indices
     constexpr int kPreOffMixedQ8      = 0;
     constexpr int kPreOffMixedScales  = 1;
@@ -176,17 +208,16 @@ namespace
         L.inj_partials_off = a; a += align64(M * 20u * sizeof(float));
         L.norm_q8_off = a; a += align64(M * 4u * H);
         L.norm_scales_off = a; a += align64(M * ((4u * H) / 32u) * sizeof(float));
-        const std::size_t max_hc_sk_rows = (9u * M > 16u * (M < 128u ? M : 128u))
-            ? (9u * M) : (16u * (M < 128u ? M : 128u));
+        const std::size_t max_hc_sk_rows = hcDownSplitKReservedRows(row_cap);
         L.down_partials_off = a; a += align64(max_hc_sk_rows * R * sizeof(float));
         L.down_p_off = a; a += align64(M * R);
         L.down_r_off = a; a += align64(M * R);
         L.down_ps_off = a; a += align64(M * (R / 32u) * sizeof(float));
         L.down_rs_off = a; a += align64(M * (R / 32u) * sizeof(float));
 
-        // Overlay B: Floating indexer split-K partials (max 512 cols x 16 splits)
+        // Overlay B: Floating indexer split-K partials (max 512 cols x 16 splits, compact stride live_rows)
         std::size_t b = overlay_base;
-        L.idx_partials_off = b; b += align64(16u * M * 512u * sizeof(float));
+        L.idx_partials_off = b; b += align64(indexerSplitKReservedRows(row_cap) * 512u * sizeof(float));
 
         L.total_bytes = align64(a > b ? a : b);
         return L;
@@ -211,8 +242,8 @@ namespace
         std::size_t off = kBarrierBytes;
         L.attn_q8_off = off; off += align64(M * F);
         L.attn_scales_off = off; off += align64(M * (F / 32u) * sizeof(float));
-        // Only needed when SK > 1 (M <= 256 -> max 3 * M * H floats)
-        const std::size_t max_sk_rows = (M <= 256u) ? (3u * M) : (3u * 256u);
+        // Compact split-K partials: selectWoSplitK <= 2 iff live_rows <= 64 -> <= 2 * min(M, 64) rows.
+        const std::size_t max_sk_rows = woSplitKReservedRows(row_cap);
         L.wo_partials_off = off; off += align64(max_sk_rows * H * sizeof(float));
         L.total_bytes = align64(off);
         return L;

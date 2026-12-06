@@ -98,6 +98,25 @@ namespace
         return 1;
     }
 
+    __host__ __device__ __forceinline__ int splitKCompactPlaneStrideRows(int live_rows) noexcept
+    {
+        return (live_rows > 0) ? live_rows : 1;
+    }
+
+    __host__ __device__ __forceinline__ std::size_t hcDownSplitKReservedRows(int row_cap) noexcept
+    {
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        return 6u * M; // selectHCDownSplitK <= 6 with compact plane stride live_rows
+    }
+
+    __host__ __device__ __forceinline__ std::size_t outProjSplitKReservedRows(int row_cap) noexcept
+    {
+        (void)row_cap;
+        // selectOutProjSplitK always returns 1 (direct write to inv.attn_proj_out):
+        // reclaim the dead 2.62 MB/GPU (10.49 MB at TP4) ssm_out split-K partial bank!
+        return 0u;
+    }
+
     /** @brief Number of M tiles for compile-time Q8 GEMM specialization (32x32_K4 for ShortChunk, 64x64 otherwise). */
     template <bool ShortChunk>
     __host__ __device__ __forceinline__ int q8MTiles(int live_rows) noexcept
@@ -196,8 +215,7 @@ namespace
         L.inj_partials_off = a; a += align64(M * 20u * sizeof(float));
         L.norm_q8_off = a; a += align64(M * 4u * H);
         L.norm_scales_off = a; a += align64(M * ((4u * H) / 32u) * sizeof(float));
-        const std::size_t max_sk_rows = (9u * M > 16u * (M < 128u ? M : 128u))
-            ? (9u * M) : (16u * (M < 128u ? M : 128u));
+        const std::size_t max_sk_rows = hcDownSplitKReservedRows(row_cap);
         L.down_partials_off = a; a += align64(max_sk_rows * R * sizeof(float));
         L.down_p_off = a; a += align64(M * R);
         L.down_r_off = a; a += align64(M * R);
@@ -211,7 +229,7 @@ namespace
         L.k_norm_off = b; b += align64(M * nk * 128u * sizeof(float));
         L.gdn_out_q8_off = b; b += align64(M * nv * 128u);
         L.gdn_out_scales_off = b; b += align64(M * nv * 4u * sizeof(float));
-        L.out_partials_off = b; b += align64(2u * (M < 128u ? M : 128u) * H * sizeof(float));
+        L.out_partials_off = b; b += align64(outProjSplitKReservedRows(row_cap) * H * sizeof(float));
         L.wy_w_off = b; b += align64(ch_total * 64u * 128u * sizeof(float));
         L.wy_u_off = b; b += align64(ch_total * 64u * 128u * sizeof(float));
         L.wy_qkt_off = b; b += align64(ch_total * 64u * 64u * sizeof(float));

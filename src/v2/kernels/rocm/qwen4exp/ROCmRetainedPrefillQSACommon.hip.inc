@@ -3819,9 +3819,10 @@ namespace
             }
             else if (inv.qsa_key.encoding != WeightEncoding::Absent)
             {
+                const int idx_plane_stride = splitKCompactPlaneStrideRows(live_rows);
                 float *dst = (key_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_key_out;
                 phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_key, dst,
-                    live_rows, inv.qsa_key.n, inv.hidden, key_sk, inv.row_capacity, key_tb);
+                    live_rows, inv.qsa_key.n, inv.hidden, key_sk, idx_plane_stride, key_tb);
             }
 
             // Optional qsa_query_proj [512, H]
@@ -3857,11 +3858,12 @@ namespace
                 }
             };
 
+            const int idx_plane_stride = splitKCompactPlaneStrideRows(live_rows);
             if (key_sk > 1)
             {
                 prefillGridSync<6u>(inv.scratch);
                 phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
-                    inv.qsa_key_out, live_rows, inv.qsa_key.n, key_sk, inv.row_capacity);
+                    inv.qsa_key_out, live_rows, inv.qsa_key.n, key_sk, idx_plane_stride);
                 if (run_query)
                 {
                     if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
@@ -3873,12 +3875,12 @@ namespace
                         prefillGridSync<7u>(inv.scratch);
                         float *qdst = (qry_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_query_out;
                         phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_query, qdst,
-                            live_rows, inv.qsa_query.n, inv.hidden, qry_sk, inv.row_capacity);
+                            live_rows, inv.qsa_query.n, inv.hidden, qry_sk, idx_plane_stride);
                         if (qry_sk > 1)
                         {
                             prefillGridSync<0u>(inv.scratch);
                             phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
-                                inv.qsa_query_out, live_rows, inv.qsa_query.n, qry_sk, inv.row_capacity);
+                                inv.qsa_query_out, live_rows, inv.qsa_query.n, qry_sk, idx_plane_stride);
                         }
                     }
                 }
@@ -3895,14 +3897,14 @@ namespace
                     {
                         float *qdst = (qry_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_query_out;
                         phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_query, qdst,
-                            live_rows, inv.qsa_query.n, inv.hidden, qry_sk, inv.row_capacity);
+                            live_rows, inv.qsa_query.n, inv.hidden, qry_sk, idx_plane_stride);
                     }
                 }
                 prefillGridSync<6u>(inv.scratch);
                 if (run_query && qry_sk > 1)
                 {
                     phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
-                        inv.qsa_query_out, live_rows, inv.qsa_query.n, qry_sk, inv.row_capacity);
+                        inv.qsa_query_out, live_rows, inv.qsa_query.n, qry_sk, idx_plane_stride);
                 }
             }
         }
@@ -3987,13 +3989,16 @@ namespace
         prefillGridSync<0u>(inv.scratch);
 
         // Phase 2: Wo projection [H, F]
+        // Compact split-K plane stride (live_rows) guarantees sk * live_rows <= woSplitKReservedRows(row_capacity)
+        // for all row_capacity >= 1 and 1 <= live_rows <= row_capacity (fixes M=1024, m=1 overrun).
         const int sk = selectWoSplitK(live_rows, inv.feature_dim >> 5);
+        const int wo_plane_stride = splitKCompactPlaneStrideRows(live_rows);
         float *dst = (sk > 1) ? reinterpret_cast<float *>(sp(kPostOffWoPartials)) : inv.wo_out;
         if constexpr (Mode == detail::QSAKernelMode::Q8Only)
         {
             const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.hidden + 63) >> 6) * sk;
             phaseQ8GemmDispatch<false, ShortChunk>(smem, attn_q8, attn_scales, inv.wo.quantised,
-                dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+                dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
         }
         else if constexpr (Mode == detail::QSAKernelMode::Q6Fast)
         {
@@ -4002,11 +4007,11 @@ namespace
             if constexpr (ShortChunk)
                 prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
             else
                 prefill_fast_q6k::phaseQ6KGemm64x64<false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
 #endif
         }
         else if constexpr (Mode == detail::QSAKernelMode::Q5Fast || Mode == detail::QSAKernelMode::Q4Fast)
@@ -4017,11 +4022,11 @@ namespace
             if constexpr (ShortChunk)
                 prefill_fast_dense::phaseFastDenseGemm32x64K2<kCB, false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
             else
                 prefill_fast_dense::phaseFastDenseGemm64x64<kCB, false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
 #endif
         }
         else
@@ -4032,20 +4037,20 @@ namespace
             {
                 const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.hidden + 63) >> 6) * sk;
                 phaseFastDenseGemmDispatch<false, Mode, ShortChunk>(smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
             }
             else
             {
                 QSADecoder decoder = makeQSADecoder(inv.iq_tables);
                 phaseGeneralQuantisedGemm<false>(smem, decoder, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, inv.row_capacity);
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, wo_plane_stride);
             }
 #endif
         }
         if (sk > 1)
         {
             prefillGridSync<1u>(inv.scratch);
-            phaseReduceSplitK(dst, inv.wo_out, live_rows, inv.hidden, sk, inv.row_capacity);
+            phaseReduceSplitK(dst, inv.wo_out, live_rows, inv.hidden, sk, wo_plane_stride);
         }
     }
 

@@ -458,6 +458,7 @@
             const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
                 ? (inv.hidden / 32) : (inv.hidden / 16);
             const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
+            const int compact_plane_stride = splitKCompactPlaneStrideRows(live_rows);
             int router_tiles = 0;
             if (rt_is_q8)
             {
@@ -475,7 +476,7 @@
                             reinterpret_cast<const float *>(sp(kOffMixedScales)),
                             inv.router_weights.quantised,
                             reinterpret_cast<float *>(sp(kOffRouterPartials)),
-                            live_rows, inv.num_experts, inv.hidden, router_sk, inv.row_capacity, 0);
+                            live_rows, inv.num_experts, inv.hidden, router_sk, compact_plane_stride, 0);
                     }
                     else
                     {
@@ -488,7 +489,7 @@
                             reinterpret_cast<const float *>(sp(kOffMixedScales)),
                             inv.router_weights.quantised,
                             reinterpret_cast<float *>(sp(kOffRouterPartials)),
-                            live_rows, inv.num_experts, inv.hidden, router_sk, 0, router_tiles, inv.row_capacity);
+                            live_rows, inv.num_experts, inv.hidden, router_sk, 0, router_tiles, compact_plane_stride);
                     }
                 }
                 else
@@ -503,7 +504,7 @@
                         reinterpret_cast<const float *>(sp(kOffMixedScales)),
                         inv.router_weights.quantised,
                         reinterpret_cast<float *>(sp(kOffRouterPartials)),
-                        live_rows, inv.num_experts, inv.hidden, router_sk, 0, router_tiles, inv.row_capacity);
+                        live_rows, inv.num_experts, inv.hidden, router_sk, 0, router_tiles, compact_plane_stride);
                 }
             }
             else
@@ -555,11 +556,11 @@
                         if constexpr (ShortChunk)
                             prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
                                 &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
-                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                         else
                             prefill_fast_q6k::phaseQ6KGemm64x64<false>(
                                 &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
-                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                     }
                     else
 #endif
@@ -576,22 +577,22 @@
                             if constexpr (ShortChunk)
                                 prefill_fast_dense::phaseFastDenseGemm32x64K2<7, false>(
                                     &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
-                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                             else
                                 prefill_fast_dense::phaseFastDenseGemm64x64<7, false>(
                                     &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
-                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                         }
                         else
                         {
                             if constexpr (ShortChunk)
                                 prefill_fast_dense::phaseFastDenseGemm32x64K2<5, false>(
                                     &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
-                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                             else
                                 prefill_fast_dense::phaseFastDenseGemm64x64<5, false>(
                                     &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
-                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                         }
                     }
                     else
@@ -607,11 +608,11 @@
                         if constexpr (ShortChunk)
                             prefill_fast_dense::phaseFastDenseGemm32x64K2<4, false>(
                                 &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
-                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                         else
                             prefill_fast_dense::phaseFastDenseGemm64x64<4, false>(
                                 &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
-                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                     }
                     else
 #endif
@@ -622,7 +623,7 @@
                         const int te = tb + proj_tiles;
                         tile_cursor = te;
                         phaseQ8GemmDispatch<ShortChunk>(smem, mixed_q8, mixed_scales, w, out_p,
-                            live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                            live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride);
                     }
                 }
             }
@@ -639,11 +640,11 @@
                 phaseDenseGemm<GeneralCodebooks, ShortChunk>(
                     smem, decoder, mixed_q8, mixed_scales, inv.shared_gate.quantised,
                     reinterpret_cast<float *>(sp(kOffSharedGatePartials)),
-                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, inv.row_capacity, router_tiles);
+                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, compact_plane_stride, router_tiles);
                 phaseDenseGemm<GeneralCodebooks, ShortChunk>(
                     smem, decoder, mixed_q8, mixed_scales, inv.shared_up.quantised,
                     reinterpret_cast<float *>(sp(kOffSharedUpPartials)),
-                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, inv.row_capacity,
+                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, compact_plane_stride,
                     router_tiles + gate_tiles);
             }
 #endif

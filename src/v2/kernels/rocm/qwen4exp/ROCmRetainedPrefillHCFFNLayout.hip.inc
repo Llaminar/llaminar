@@ -152,6 +152,41 @@ namespace
         return sk;
     }
 
+    // Canonical split-K compact plane-stride & reserved-row helpers (single source of truth
+    // shared by host layout sizing, floating/quantised producers, and reducers).
+    // Eliminates the witnessed M=512, m=128 7-split router overrun (3200 > 2560) and guarantees
+    // sk * live_rows <= reserved_rows for every row_cap >= 1 and 1 <= live_rows <= row_cap.
+    __host__ __device__ __forceinline__ int splitKCompactPlaneStrideRows(int live_rows) noexcept
+    {
+        return (live_rows > 0) ? live_rows : 1;
+    }
+
+    __host__ __device__ __forceinline__ std::size_t hcDownSplitKReservedRows(int row_cap) noexcept
+    {
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        return 6u * M; // selectHCDownSplitK <= 6 -> sk * live_rows <= 6 * M
+    }
+
+    __host__ __device__ __forceinline__ std::size_t sharedGateUpSplitKReservedRows(int row_cap) noexcept
+    {
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        const std::size_t r_le_128 = 2u * ((M < 128u) ? M : 128u); // m <= 128 -> sk <= 2
+        const std::size_t r_le_256 = 5u * ((M < 256u) ? M : 256u); // 128 < m <= 256 -> sk <= 5
+        const std::size_t r_gt_256 = 3u * M;                        // m > 256 -> sk <= 3
+        const std::size_t m0 = (r_le_128 > r_le_256) ? r_le_128 : r_le_256;
+        return (r_gt_256 > m0) ? r_gt_256 : m0;
+    }
+
+    __host__ __device__ __forceinline__ std::size_t routerSplitKReservedRows(int row_cap) noexcept
+    {
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        const std::size_t r_le_128 = 7u * ((M < 128u) ? M : 128u); // m <= 128 -> sk <= 7 (q8_short ? 2 : 7)
+        const std::size_t r_le_256 = 5u * ((M < 256u) ? M : 256u); // 128 < m <= 256 -> sk <= 5
+        const std::size_t r_gt_256 = 3u * M;                        // m > 256 -> sk <= 3
+        const std::size_t m0 = (r_le_128 > r_le_256) ? r_le_128 : r_le_256;
+        return (r_gt_256 > m0) ? r_gt_256 : m0;
+    }
+
     template <bool ShortChunk>
     __host__ __device__ __forceinline__ int q8MTiles(int live_rows) noexcept
     {
@@ -406,8 +441,7 @@ namespace
         L.inj_partials_off = a; a += align64(M * 20u * sizeof(float));
         L.norm_q8_off = a; a += align64(M * 4u * H);
         L.norm_scales_off = a; a += align64(M * ((4u * H) / 32u) * sizeof(float));
-        const std::size_t max_hc_sk_rows = (9u * M > 16u * (M < 128u ? M : 128u))
-            ? (9u * M) : (16u * (M < 128u ? M : 128u));
+        const std::size_t max_hc_sk_rows = hcDownSplitKReservedRows(row_cap);
         L.down_partials_off = a; a += align64(max_hc_sk_rows * R * sizeof(float));
         L.down_p_off = a; a += align64(M * R);
         L.down_r_off = a; a += align64(M * R);
@@ -421,18 +455,16 @@ namespace
         L.write_heads_off = b; b += align64(E * sizeof(std::int32_t));
         L.compact_tiles_off = b; b += align64(2u * (max_slots + E) * sizeof(std::uint32_t));
         L.grouped_slot_ids_off = b; b += align64(max_slots * sizeof(std::int32_t));
-        const std::size_t max_sh_sk_rows = (5u * M > 14u * (M < 128u ? M : 128u))
-            ? (5u * M) : (14u * (M < 128u ? M : 128u));
+        const std::size_t max_sh_sk_rows = sharedGateUpSplitKReservedRows(row_cap);
         L.shared_gate_partials_off = b; b += align64(max_sh_sk_rows * Fs * sizeof(float));
         L.shared_up_partials_off = b; b += align64(max_sh_sk_rows * Fs * sizeof(float));
         L.shared_act_q8_off = b; b += align64(M * Fs);
         L.shared_act_scales_off = b; b += align64(M * (Fs / 32u) * sizeof(float));
         const std::size_t sub_b_base = b;
 
-        // Sub-overlay B1: Router split-K partials
+        // Sub-overlay B1: Router split-K partials (compact plane stride live_rows)
         std::size_t b1 = sub_b_base;
-        const std::size_t max_rt_sk_rows = (5u * M > 20u * (M < 128u ? M : 128u))
-            ? (5u * M) : (20u * (M < 128u ? M : 128u));
+        const std::size_t max_rt_sk_rows = routerSplitKReservedRows(row_cap);
         L.router_partials_off = b1; b1 += align64(max_rt_sk_rows * E * sizeof(float));
 
         // Sub-overlay B2: Routed Gate/Up + SwiGLU-Q8

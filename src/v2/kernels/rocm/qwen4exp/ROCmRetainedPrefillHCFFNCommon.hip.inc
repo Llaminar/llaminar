@@ -2651,6 +2651,7 @@
                 if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
             }
 
+            const std::size_t plane_stride_rows = static_cast<std::size_t>(splitKCompactPlaneStrideRows(M));
             #pragma unroll
             for (int i = 0; i < 4; ++i)
             {
@@ -2658,7 +2659,7 @@
                 if (mFull || gm < M)
                 {
                     const int gn = n0 + nc;
-                    float *dst = router_partials + (static_cast<std::size_t>(sk_id) * inv.row_capacity + gm) * N;
+                    float *dst = router_partials + (static_cast<std::size_t>(sk_id) * plane_stride_rows + gm) * N;
                     if (nFull || gn + 3 < N)
                         *reinterpret_cast<float4 *>(dst + gn) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
                     else
@@ -2791,6 +2792,7 @@
                 if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
             }
 
+            const std::size_t plane_stride_rows = static_cast<std::size_t>(splitKCompactPlaneStrideRows(M));
             #pragma unroll
             for (int i = 0; i < 4; ++i)
             {
@@ -2798,7 +2800,7 @@
                 if (mFull || gm < M)
                 {
                     const int gn = n0 + nc;
-                    float *dst = router_partials + (static_cast<std::size_t>(sk_id) * inv.row_capacity + gm) * N;
+                    float *dst = router_partials + (static_cast<std::size_t>(sk_id) * plane_stride_rows + gm) * N;
                     if (nFull || gn + 3 < N)
                         *reinterpret_cast<float4 *>(dst + gn) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
                     else
@@ -2849,7 +2851,7 @@
         const int E = __builtin_amdgcn_readfirstlane(inv.num_experts);
         const int top_k = __builtin_amdgcn_readfirstlane(inv.top_k);
         const int colTilesH = __builtin_amdgcn_readfirstlane(ShortChunk ? (inv.hidden >> 5) : (inv.hidden >> 6));
-        const std::size_t sk_stride = static_cast<std::size_t>(inv.row_capacity) * E;
+        const std::size_t sk_stride = static_cast<std::size_t>(splitKCompactPlaneStrideRows(live_rows)) * E;
 
 #if defined(__GFX9__)
         if (E <= 512 && top_k <= 64)
@@ -3421,9 +3423,10 @@
             const int b = blk - row * bpr;
             const int col = b * 32 + lane;
             float g = 0.0f, u = 0.0f;
+            const std::size_t sh_plane_stride = static_cast<std::size_t>(splitKCompactPlaneStrideRows(live_rows));
             for (int s = 0; s < sh_sk; ++s)
             {
-                const std::size_t off = (static_cast<std::size_t>(s) * inv.row_capacity + row) * Fs + col;
+                const std::size_t off = (static_cast<std::size_t>(s) * sh_plane_stride + row) * Fs + col;
                 g += gate_partials[off];
                 u += up_partials[off];
             }

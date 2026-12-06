@@ -3731,10 +3731,11 @@ namespace
             const int row = vi / (H / 4);
             const int col4 = (vi - row * (H / 4)) * 4;
             float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const std::size_t out_plane_stride = static_cast<std::size_t>(splitKCompactPlaneStrideRows(live_rows));
             for (int s = 0; s < sk; ++s)
             {
                 const float4 p = *reinterpret_cast<const float4 *>(
-                    partials + (static_cast<std::size_t>(s) * inv.row_capacity + row) * H + col4);
+                    partials + (static_cast<std::size_t>(s) * out_plane_stride + row) * H + col4);
                 acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
             }
             *reinterpret_cast<float4 *>(inv.attn_proj_out + static_cast<std::size_t>(row) * H + col4) = acc;
@@ -4059,6 +4060,7 @@ namespace
                 (Mode == detail::GDNKernelMode::Q5_Q5 || Mode == detail::GDNKernelMode::Q6_Q5) ? 7 :
                 (Mode == detail::GDNKernelMode::Q4_Q4) ? 5 : 0;
             const int sk_out = selectOutProjSplitK(live_rows, inv.ssm_out.k >> 5);
+            const int out_plane_stride = splitKCompactPlaneStrideRows(live_rows);
             float *out_dst = (sk_out > 1) ? reinterpret_cast<float *>(sp(kOffOutPartials)) : inv.attn_proj_out;
             auto *gdn_out_q8 = reinterpret_cast<int8_t *>(sp(kOffGdnOutQ8));
             auto *gdn_out_scales = reinterpret_cast<float *>(sp(kOffGdnOutScales));
@@ -4066,7 +4068,7 @@ namespace
             {
                 const int tiles = q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.hidden) * sk_out;
                 phaseQ8GemmDispatch<ShortChunk>(smem, gdn_out_q8, gdn_out_scales, inv.ssm_out.quantised,
-                    out_dst, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, inv.row_capacity);
+                    out_dst, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, out_plane_stride);
             }
             else if constexpr (kOutCB == 8)
             {
@@ -4075,11 +4077,11 @@ namespace
                 if constexpr (ShortChunk)
                     prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
                         &smem, gdn_out_q8, gdn_out_scales, inv.ssm_out.quantised,
-                        out_dst, nullptr, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, inv.row_capacity);
+                        out_dst, nullptr, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, out_plane_stride);
                 else
                     prefill_fast_q6k::phaseQ6KGemm64x64<false>(
                         &smem, gdn_out_q8, gdn_out_scales, inv.ssm_out.quantised,
-                        out_dst, nullptr, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, inv.row_capacity);
+                        out_dst, nullptr, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, out_plane_stride);
 #endif
             }
             else if constexpr (kOutCB == 7 || kOutCB == 5)
@@ -4089,11 +4091,11 @@ namespace
                 if constexpr (ShortChunk)
                     prefill_fast_dense::phaseFastDenseGemm32x64K2<kOutCB, false>(
                         &smem, gdn_out_q8, gdn_out_scales, inv.ssm_out.quantised,
-                        out_dst, nullptr, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, inv.row_capacity);
+                        out_dst, nullptr, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, out_plane_stride);
                 else
                     prefill_fast_dense::phaseFastDenseGemm64x64<kOutCB, false>(
                         &smem, gdn_out_q8, gdn_out_scales, inv.ssm_out.quantised,
-                        out_dst, nullptr, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, inv.row_capacity);
+                        out_dst, nullptr, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, out_plane_stride);
 #endif
             }
             else
@@ -4104,13 +4106,13 @@ namespace
                 {
                     const int tiles = q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.hidden) * sk_out;
                     phaseFastDenseGemmDispatch<Mode, ShortChunk>(smem, gdn_out_q8, gdn_out_scales, inv.ssm_out.quantised,
-                        out_dst, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, inv.row_capacity);
+                        out_dst, live_rows, inv.hidden, inv.ssm_out.k, sk_out, 0, tiles, out_plane_stride);
                 }
                 else
                 {
                     GDNDecoder decoder = makeGDNDecoder(inv.iq_tables);
                     phaseGeneralGemm(smem, decoder, gdn_out_q8, gdn_out_scales, inv.ssm_out.quantised,
-                        out_dst, live_rows, inv.hidden, inv.ssm_out.k, sk_out, inv.row_capacity);
+                        out_dst, live_rows, inv.hidden, inv.ssm_out.k, sk_out, out_plane_stride);
                 }
 #endif
             }
