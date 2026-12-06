@@ -80,7 +80,8 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
         invocation.kv_token_capacity <= 0 || invocation.rotary_dim <= 0 || (invocation.rotary_dim % 8) != 0 ||
         !invocation.trunk_out || !invocation.norm_gain || !invocation.normalized_out || !invocation.activated_down_out ||
         !invocation.read_logits_out || !invocation.mixed_out ||
-        !invocation.Q || !invocation.fa_gate || !invocation.K || !invocation.V ||
+        !invocation.Q || !invocation.fa_gate ||
+        (!invocation.direct_fp16_kv_only && (!invocation.K || !invocation.V)) ||
         !invocation.qsa_key_out || !invocation.d_ring_head || !invocation.d_cached_tokens ||
         !invocation.kv_keys_data || !invocation.kv_values_data ||
         !invocation.replay_out || !invocation.row_params_out || !invocation.scratch)

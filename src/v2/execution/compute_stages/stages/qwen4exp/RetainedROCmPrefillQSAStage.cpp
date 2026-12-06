@@ -217,6 +217,7 @@ namespace
         KVCacheAppendStage::Params kv_append;
         GEMMStage::Params key_proj;
         std::optional<GEMMStage::Params> query_proj;
+        bool direct_fp16_kv_only = false;
     };
 
     class RetainedROCmPrefillQSAPreStage final : public IComputeStage, public IWorkspaceConsumer
@@ -273,15 +274,19 @@ namespace
                 addOut(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, 0, uM * uR * sizeof(float));
             addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
             addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
-            // Core QSA outputs (indices remembered via named members below)
+            // Core QSA outputs (indices remembered via named members below).
+            // Under K4a direct-to-FP16 KV staging, intermediate FP32 K/V are never written.
             idx_q_ = outputs_.size();
             addOut(dynamic_cast<TensorBase *>(decl_.split.output_q), *decl_.split.output_q_buffer_id, 0, uM * q_elems * sizeof(float));
             idx_gate_ = outputs_.size();
             addOut(dynamic_cast<TensorBase *>(decl_.split.output_gate), *decl_.split.output_gate_buffer_id, 0, uM * q_elems * sizeof(float));
-            idx_k_ = outputs_.size();
-            addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_k), *decl_.qkv.output_k_buffer_id, 0, uM * kv_elems * sizeof(float));
-            idx_v_ = outputs_.size();
-            addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_v), *decl_.qkv.output_v_buffer_id, 0, uM * kv_elems * sizeof(float));
+            if (!decl_.direct_fp16_kv_only)
+            {
+                idx_k_ = outputs_.size();
+                addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_k), *decl_.qkv.output_k_buffer_id, 0, uM * kv_elems * sizeof(float));
+                idx_v_ = outputs_.size();
+                addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_v), *decl_.qkv.output_v_buffer_id, 0, uM * kv_elems * sizeof(float));
+            }
             idx_replay_ = outputs_.size();
             addOut(decl_.replay_stage.replay.tensor, decl_.replay_stage.replay.buffer,
                 decl_.replay_stage.replay.byteOffset, sizeof(llaminar2::qwen4exp::QwenSparseReplay));
@@ -503,8 +508,9 @@ namespace
 
             inv.Q = static_cast<float *>(outPtr(idx_q_));
             inv.fa_gate = static_cast<float *>(outPtr(idx_gate_));
-            inv.K = static_cast<float *>(outPtr(idx_k_));
-            inv.V = static_cast<float *>(outPtr(idx_v_));
+            inv.direct_fp16_kv_only = decl_.direct_fp16_kv_only;
+            inv.K = inv.direct_fp16_kv_only ? nullptr : static_cast<float *>(outPtr(idx_k_));
+            inv.V = inv.direct_fp16_kv_only ? nullptr : static_cast<float *>(outPtr(idx_v_));
             inv.qsa_key_out = static_cast<float *>(outPtr(idx_key_));
             inv.q_norm_gamma = decl_.q_norm ? weightPtr(decl_.q_norm->gamma) : nullptr;
             inv.k_norm_gamma = decl_.k_norm ? weightPtr(decl_.k_norm->gamma) : nullptr;
@@ -573,6 +579,7 @@ namespace
                 "rocm_retained_prefill_qsa_pre_launched", 1.0,
                 "graph_capture", device().toString(),
                 {{"general_codebooks", admission_->general_codebooks ? "1" : "0"},
+                 {"direct_fp16_kv_only", decl_.direct_fp16_kv_only ? "1" : "0"},
                  {"grid", std::to_string(admission_->grid)}});
             return true;
         }
@@ -586,6 +593,7 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.low_rank));
             mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
             mix(static_cast<std::uint64_t>(decl_.query_proj.has_value()));
+            mix(static_cast<std::uint64_t>(decl_.direct_fp16_kv_only));
             mix(reinterpret_cast<std::uintptr_t>(decl_.rope.position_ids_device));
             if (admission_)
             {
@@ -1059,6 +1067,65 @@ bool lowerRetainedROCmPrefillQSA(
         }
     }
 
+    // Enable K4a Direct-to-FP16 KV staging (36 -> 6 GiB) iff kv_append consumes qkv's local K/V
+    // directly and no external node outside this lowered region consumes K_PROJ/V_PROJ from it.
+    bool direct_fp16_kv_only = (kva.K == qkv.output_k && kva.V == qkv.output_v &&
+                                (!rp.K || rp.K == qkv.output_k));
+    if (direct_fp16_kv_only)
+    {
+        std::vector<std::string> member_names;
+        if (!region.previous_write.empty()) member_names.push_back(region.previous_write);
+        member_names.push_back(region.branch_norm);
+        member_names.push_back(region.down);
+        member_names.push_back(region.up);
+        member_names.push_back(region.read);
+        if (!region.injection.empty()) member_names.push_back(region.injection);
+        member_names.push_back(qkv_name);
+        member_names.push_back(split_name);
+        if (q_norm_stage) member_names.push_back(q_norm_name);
+        if (k_norm_stage) member_names.push_back(k_norm_name);
+        member_names.push_back(rope_name);
+        member_names.push_back(replay_name);
+        member_names.push_back(key_proj_name);
+        if (query_stage) member_names.push_back(query_proj_name);
+        member_names.push_back(kv_append_name);
+
+        const auto isMember = [&](const std::string &nm) {
+            return std::find(member_names.begin(), member_names.end(), nm) != member_names.end();
+        };
+        const BufferId k_buf = *qkv.output_k_buffer_id;
+        const BufferId v_buf = *qkv.output_v_buffer_id;
+        bool seen_region = false;
+        bool k_live = true;
+        bool v_live = true;
+        for (const auto &node_name : graph.getExecutionOrder())
+        {
+            if (isMember(node_name))
+            {
+                seen_region = true;
+                continue;
+            }
+            if (!seen_region || (!k_live && !v_live)) continue;
+            const auto *node = graph.getNode(node_name);
+            if (!node || !node->stage) continue;
+            const auto contract = node->stage->bufferContract();
+            auto containsBuf = [](const auto &views, BufferId id) {
+                return std::any_of(views.begin(), views.end(), [&](const auto &view) {
+                    return view.id == id;
+                });
+            };
+            const bool reads_k = containsBuf(contract.inputs, k_buf) || containsBuf(contract.inouts, k_buf);
+            const bool reads_v = containsBuf(contract.inputs, v_buf) || containsBuf(contract.inouts, v_buf);
+            if ((k_live && reads_k) || (v_live && reads_v))
+            {
+                direct_fp16_kv_only = false;
+                break;
+            }
+            if (containsBuf(contract.outputs, k_buf)) k_live = false;
+            if (containsBuf(contract.outputs, v_buf)) v_live = false;
+        }
+    }
+
     // Lower Pre-Attention megakernel (15 stages -> 1 persistent cooperative megakernel!)
     PrefillQSAPreDecl pre_decl{
         .device = dev,
@@ -1083,6 +1150,7 @@ bool lowerRetainedROCmPrefillQSA(
         .kv_append = kva,
         .key_proj = kp,
         .query_proj = query_stage ? std::optional{query_stage->getParams()} : std::nullopt,
+        .direct_fp16_kv_only = direct_fp16_kv_only,
     };
 
     const auto post_live_rows_input = pre_decl.hc_rows.liveRows;

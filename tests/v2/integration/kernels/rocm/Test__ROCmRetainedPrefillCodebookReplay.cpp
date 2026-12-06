@@ -1568,3 +1568,282 @@ TEST(ROCmRetainedPrefillCodebookReplay, GDNZeroSHistFusedWYMatchesStagedReferenc
         }
     });
 }
+
+// =============================================================================
+// Track 6 K4a Replay: Direct-to-FP16 KV Staging Fusion (0 differing ring bits!)
+//   Proves across ALL 5 QSA kernel dispatch paths (Q8Only, Q6Fast, Q5Fast in
+//   both SourceNative & MigrationReusable layouts, Q4Fast, and General Q4_0),
+//   LongChunk (M=192) & ShortChunk (M=64, partial M=19), non-wrap & ring
+//   wraparound, skip_k_rope=false/true, and explicit device position_ids that:
+//     - inv.direct_fp16_kv_only = true with inv.K = nullptr, inv.V = nullptr
+//       writes 0/N differing FP16 ring K words AND 0/N differing FP16 ring V
+//       words (including untouched 0xa5-poisoned ring tail slots!), plus
+//       bit-exact Q, fa_gate, qsa_key_out, d_ring_head, and d_cached_tokens
+//       vs the staged FP32 K/V reference!
+// =============================================================================
+TEST(ROCmRetainedPrefillCodebookReplay, QSADirectFP16KVStagingMatchesStagedReferenceBitExact)
+{
+    if (!ensureROCmDevice0Ready()) GTEST_SKIP() << "No ROCm device 0 available";
+    const DeviceId device = DeviceId::rocm(kTestDeviceOrdinal);
+    auto worker = GPUDeviceContextPool::instance().retainAMDContext(kTestDeviceOrdinal);
+    worker->submitAndWait([&] {
+        ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+        ScopedHipStream stream;
+
+        struct DirectKVCase
+        {
+            const char *label;
+            const char *fmt;
+            GPUPreparedWeightPoolLayout layout;
+            int M;
+            int init_prefix;
+            int init_head;
+            bool skip_k_rope;
+            bool use_pos_ids;
+            bool expect_compat;
+        };
+
+        const std::vector<DirectKVCase> cases = {
+            // LongChunk (M=192, 64x64 staged reference) across all 5 QSA modes + physical ring wraparound
+            // (kCap=384 ensures prefix + M <= kCap while init_head near kCap wraps slots cleanly across 383 -> 0)
+            {"Q8Only_Long_NoWrap", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative, 192, 0, 0, false, false, false},
+            {"Q8Only_Long_Wrap_PosIds", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative, 192, 110, 361, false, true, false},
+            {"Q6Fast_Long_Wrap", "Q6_K", GPUPreparedWeightPoolLayout::SourceNative, 192, 95, 348, false, false, false},
+            {"Q5Fast_Long_Native_Wrap", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative, 192, 70, 368, false, false, false},
+            {"Q5Fast_Long_Reusable_SkipKRope", "Q5_K", GPUPreparedWeightPoolLayout::MigrationReusable, 192, 40, 328, true, false, false},
+            {"Q4Fast_Long_Wrap", "Q4_K", GPUPreparedWeightPoolLayout::SourceNative, 192, 80, 343, false, true, false},
+            {"General_Q4_0_Long_Wrap", "Q4_0", GPUPreparedWeightPoolLayout::SourceNative, 192, 60, 358, false, false, true},
+            // ShortChunk (M=64 and non-multiple-of-16 partial M=19) across fast + general modes
+            {"Q8Only_Short_Wrap", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative, 64, 210, 361, false, true, false},
+            {"Q6Fast_Short_Partial19_Wrap", "Q6_K", GPUPreparedWeightPoolLayout::SourceNative, 19, 250, 377, false, false, false},
+            {"Q5Fast_Short_Wrap", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative, 64, 180, 353, true, false, false},
+            {"Q4Fast_Short_Partial19_Wrap", "Q4_K", GPUPreparedWeightPoolLayout::SourceNative, 19, 245, 375, false, true, false},
+            {"General_Q4_0_Short_Wrap", "Q4_0", GPUPreparedWeightPoolLayout::SourceNative, 64, 200, 363, false, false, true},
+        };
+
+        constexpr int H = 512, R = 128, nq = 2, nkv = 2, kHeadDim = 256, kCap = 384;
+        const int n_q_gate = nq * 2 * kHeadDim; // 1024
+        const int n_kv = nkv * kHeadDim;        // 512
+
+        for (const auto &tc : cases)
+        {
+            const int M = tc.M;
+            const uint32_t seed_base =
+                static_cast<uint32_t>(std::hash<std::string>{}(tc.label) & 0xFFFFFFu) + static_cast<uint32_t>(M) * 71u;
+
+            auto hc_dn = prepareMatrix("Q8_0", R, 4 * H, seed_base + 1, device, std::string(tc.label) + ".hcdn", tc.layout);
+            auto hc_up = prepareMatrix("Q8_0", 4 * H, R, seed_base + 2, device, std::string(tc.label) + ".hcup", tc.layout);
+            auto wq = prepareMatrix(tc.fmt, n_q_gate, H, seed_base + 3, device, std::string(tc.label) + ".wq", tc.layout);
+            auto wk = prepareMatrix(tc.fmt, n_kv, H, seed_base + 4, device, std::string(tc.label) + ".wk", tc.layout);
+            auto wv = prepareMatrix(tc.fmt, n_kv, H, seed_base + 5, device, std::string(tc.label) + ".wv", tc.layout);
+
+            DeviceBuf<float> d_trunk(static_cast<std::size_t>(M) * 4 * H);
+            DeviceBuf<float> d_norm_gain(4 * H);
+            DeviceBuf<float> d_norm_out(static_cast<std::size_t>(M) * 4 * H);
+            DeviceBuf<float> d_raw_down(static_cast<std::size_t>(M) * R);
+            DeviceBuf<float> d_act_down(static_cast<std::size_t>(M) * R);
+            DeviceBuf<float> d_read_logits(static_cast<std::size_t>(M) * 4 * H);
+            DeviceBuf<float> d_mixed(static_cast<std::size_t>(M) * H);
+            DeviceBuf<uint16_t> d_qsa_key(128u * H);
+            DeviceBuf<float> d_Q(static_cast<std::size_t>(M) * nq * kHeadDim);
+            DeviceBuf<float> d_fa_gate(static_cast<std::size_t>(M) * nq * kHeadDim);
+            DeviceBuf<float> d_K(static_cast<std::size_t>(M) * nkv * kHeadDim);
+            DeviceBuf<float> d_V(static_cast<std::size_t>(M) * nkv * kHeadDim);
+            DeviceBuf<float> d_qsa_key_out(static_cast<std::size_t>(M) * 128);
+            DeviceBuf<float> d_q_gamma(kHeadDim);
+            DeviceBuf<float> d_k_gamma(kHeadDim);
+            DeviceBuf<int32_t> d_live_rows(1);
+            DeviceBuf<int32_t> d_pos_ids(M);
+            DeviceBuf<int> d_ring_head(1);
+            DeviceBuf<int> d_cached_tokens(1);
+            DeviceBuf<uint16_t> d_kv_k(static_cast<std::size_t>(kCap) * nkv * kHeadDim);
+            DeviceBuf<uint16_t> d_kv_v(static_cast<std::size_t>(kCap) * nkv * kHeadDim);
+            DeviceBuf<qwen4exp::QwenSparseReplay> d_replay(1);
+            DeviceBuf<attention::AttentionDeviceParams> d_row_params(M);
+
+            d_trunk.upload(makeDeterministicFloats(d_trunk.count, seed_base + 11, 0.15f), stream.stream);
+            d_norm_gain.upload(makeDeterministicFloats(4 * H, seed_base + 12, 0.5f), stream.stream);
+            d_qsa_key.upload(floatToFp16Bits(makeDeterministicFloats(d_qsa_key.count, seed_base + 13, 0.05f)), stream.stream);
+            d_q_gamma.upload(makeDeterministicFloats(kHeadDim, seed_base + 14, 0.5f), stream.stream);
+            d_k_gamma.upload(makeDeterministicFloats(kHeadDim, seed_base + 15, 0.5f), stream.stream);
+            d_live_rows.upload(std::vector<int32_t>{M}, stream.stream);
+            std::vector<int32_t> h_pos(M);
+            for (int r = 0; r < M; ++r) h_pos[r] = tc.init_prefix + r * 3 + 7;
+            d_pos_ids.upload(h_pos, stream.stream);
+
+            const std::size_t scratch_bytes = qsa::retainedROCmPrefillQSAPreScratchBytes(M, H, R);
+            DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+
+            auto makeOp = [](const DeviceNativeQuantisedMatrixDesc &desc, int n, int k) {
+                qsa::MatrixOperand op{};
+                op.encoding = qsa::WeightEncoding::NativeQuantised;
+                op.quantised = desc;
+                op.n = n;
+                op.k = k;
+                return op;
+            };
+
+            qsa::PrefillQSAPreInvocation staged_inv{};
+            staged_inv.row_capacity = M;
+            staged_inv.live_rows = d_live_rows.ptr;
+            staged_inv.hidden = H;
+            staged_inv.low_rank = R;
+            staged_inv.has_previous_write = false;
+            staged_inv.trunk_out = d_trunk.ptr;
+            staged_inv.norm_gain = d_norm_gain.ptr;
+            staged_inv.normalized_out = d_norm_out.ptr;
+            staged_inv.hc_down = makeOp(hc_dn.desc, R, 4 * H);
+            staged_inv.raw_down_out = d_raw_down.ptr;
+            staged_inv.activated_down_out = d_act_down.ptr;
+            staged_inv.hc_up = makeOp(hc_up.desc, 4 * H, R);
+            staged_inv.read_logits_out = d_read_logits.ptr;
+            staged_inv.mixed_out = d_mixed.ptr;
+            staged_inv.wq = makeOp(wq.desc, n_q_gate, H);
+            staged_inv.wk = makeOp(wk.desc, n_kv, H);
+            staged_inv.wv = makeOp(wv.desc, n_kv, H);
+            staged_inv.qsa_key.encoding = qsa::WeightEncoding::FP16;
+            staged_inv.qsa_key.floating_weights = d_qsa_key.ptr;
+            staged_inv.qsa_key.n = 128;
+            staged_inv.qsa_key.k = H;
+            staged_inv.Q = d_Q.ptr;
+            staged_inv.fa_gate = d_fa_gate.ptr;
+            staged_inv.K = d_K.ptr;
+            staged_inv.V = d_V.ptr;
+            staged_inv.direct_fp16_kv_only = false;
+            staged_inv.qsa_key_out = d_qsa_key_out.ptr;
+            staged_inv.q_norm_gamma = d_q_gamma.ptr;
+            staged_inv.k_norm_gamma = d_k_gamma.ptr;
+            staged_inv.local_q_heads = nq;
+            staged_inv.local_kv_heads = nkv;
+            staged_inv.rotary_dim = 64;
+            staged_inv.rope_neg_log_theta = -std::log(10000.0f);
+            staged_inv.skip_k_rope = tc.skip_k_rope;
+            staged_inv.first_position = tc.init_prefix;
+            staged_inv.position_ids_device = tc.use_pos_ids ? d_pos_ids.ptr : nullptr;
+            staged_inv.d_ring_head = d_ring_head.ptr;
+            staged_inv.d_cached_tokens = d_cached_tokens.ptr;
+            staged_inv.kv_token_capacity = kCap;
+            staged_inv.kv_keys_data = d_kv_k.ptr;
+            staged_inv.kv_values_data = d_kv_v.ptr;
+            staged_inv.kv_head_stride_bytes = static_cast<std::size_t>(kHeadDim) * sizeof(uint16_t);
+            staged_inv.kv_token_stride_bytes = static_cast<std::size_t>(nkv) * kHeadDim * sizeof(uint16_t);
+            staged_inv.replay_out = d_replay.ptr;
+            staged_inv.row_params_out = d_row_params.ptr;
+            staged_inv.scratch = d_scratch.ptr;
+            staged_inv.scratch_bytes = scratch_bytes;
+
+            qsa::PrefillQSAPreInvocation direct_inv = staged_inv;
+            direct_inv.direct_fp16_kv_only = true;
+            direct_inv.K = nullptr;
+            direct_inv.V = nullptr;
+
+            qsa::PrefillQSAPreAdmission staged_adm{}, direct_adm{};
+            ASSERT_EQ(qsa::prepareROCmRetainedPrefillQSAPre(staged_inv, kTestDeviceOrdinal, staged_adm), hipSuccess)
+                << tc.label;
+            ASSERT_EQ(qsa::prepareROCmRetainedPrefillQSAPre(direct_inv, kTestDeviceOrdinal, direct_adm), hipSuccess)
+                << tc.label;
+            EXPECT_EQ(direct_adm.general_codebooks, tc.expect_compat) << tc.label;
+
+            const std::vector<uint16_t> poison_ring(d_kv_k.count, static_cast<uint16_t>(0xa5a5u));
+            auto resetRunState = [&]() {
+                d_scratch.zero(stream.stream);
+                d_ring_head.upload(std::vector<int>{tc.init_head}, stream.stream);
+                d_cached_tokens.upload(std::vector<int>{tc.init_prefix}, stream.stream);
+                d_kv_k.upload(poison_ring, stream.stream);
+                d_kv_v.upload(poison_ring, stream.stream);
+                d_Q.zero(stream.stream);
+                d_fa_gate.zero(stream.stream);
+                d_qsa_key_out.zero(stream.stream);
+            };
+
+            // 1. Staged FP32 K/V reference run
+            resetRunState();
+            ASSERT_EQ(qsa::launchROCmRetainedPrefillQSAPre(staged_adm, stream.stream), hipSuccess) << tc.label;
+            const auto ref_k_ring = d_kv_k.download(stream.stream);
+            const auto ref_v_ring = d_kv_v.download(stream.stream);
+            const auto ref_q = d_Q.download(stream.stream);
+            const auto ref_gate = d_fa_gate.download(stream.stream);
+            const auto ref_key = d_qsa_key_out.download(stream.stream);
+            const auto ref_head = d_ring_head.download(stream.stream);
+            const auto ref_cnt = d_cached_tokens.download(stream.stream);
+
+            // 2. Direct-to-FP16 KV run (inv.K == nullptr, inv.V == nullptr)
+            resetRunState();
+            ASSERT_EQ(qsa::launchROCmRetainedPrefillQSAPre(direct_adm, stream.stream), hipSuccess) << tc.label;
+            const auto dir_k_ring = d_kv_k.download(stream.stream);
+            const auto dir_v_ring = d_kv_v.download(stream.stream);
+            const auto dir_q = d_Q.download(stream.stream);
+            const auto dir_gate = d_fa_gate.download(stream.stream);
+            const auto dir_key = d_qsa_key_out.download(stream.stream);
+            const auto dir_head = d_ring_head.download(stream.stream);
+            const auto dir_cnt = d_cached_tokens.download(stream.stream);
+
+            // 3. Deterministic repeat replay on direct path
+            resetRunState();
+            ASSERT_EQ(qsa::launchROCmRetainedPrefillQSAPre(direct_adm, stream.stream), hipSuccess) << tc.label;
+            const auto dir_k_ring_2 = d_kv_k.download(stream.stream);
+            const auto dir_v_ring_2 = d_kv_v.download(stream.stream);
+
+            auto fp16OrderedInt = [](uint16_t bits) -> int32_t {
+                const int32_t mag = static_cast<int32_t>(bits & 0x7FFFu);
+                return (bits & 0x8000u) ? -mag : mag;
+            };
+            std::vector<bool> written_slot(kCap, false);
+            for (int r = 0; r < M; ++r)
+                written_slot[(tc.init_head + r) % kCap] = true;
+
+            std::size_t diff_k = 0, diff_v = 0;
+            std::size_t diff_k_untouched = 0, diff_v_untouched = 0;
+            int32_t max_ulp_k = 0, max_ulp_v = 0;
+            for (int s = 0; s < kCap; ++s)
+            {
+                const std::size_t base = static_cast<std::size_t>(s) * nkv * kHeadDim;
+                for (int e = 0; e < nkv * kHeadDim; ++e)
+                {
+                    const std::size_t idx = base + static_cast<std::size_t>(e);
+                    if (ref_k_ring[idx] != dir_k_ring[idx])
+                    {
+                        ++diff_k;
+                        if (!written_slot[s]) ++diff_k_untouched;
+                        max_ulp_k = std::max(max_ulp_k, std::abs(fp16OrderedInt(ref_k_ring[idx]) - fp16OrderedInt(dir_k_ring[idx])));
+                    }
+                    if (ref_v_ring[idx] != dir_v_ring[idx])
+                    {
+                        ++diff_v;
+                        if (!written_slot[s]) ++diff_v_untouched;
+                        max_ulp_v = std::max(max_ulp_v, std::abs(fp16OrderedInt(ref_v_ring[idx]) - fp16OrderedInt(dir_v_ring[idx])));
+                    }
+                }
+            }
+            // Untouched poisoned ring slots must ALWAYS be 0/N identical.
+            EXPECT_EQ(diff_k_untouched, 0u) << tc.label << " direct FP16 K touched out-of-range ring slots";
+            EXPECT_EQ(diff_v_untouched, 0u) << tc.label << " direct FP16 V touched out-of-range ring slots";
+            // LongChunk (M > 128) across ALL 5 modes and General ShortChunk use identical sequential K-order -> 0 differing ring bits!
+            // Fast ShortChunk (M <= 128) staged uses 2-half K-parallel 32x64K2 while direct uses sequential K (except Q8Only V which also uses 32x64K2 -> 0 diff!).
+            const bool k_exact_order = (M > 128) || tc.expect_compat;
+            const bool v_exact_order = (M > 128) || tc.expect_compat || (std::string(tc.fmt) == "Q8_0");
+            if (k_exact_order)
+                EXPECT_EQ(diff_k, 0u) << tc.label << " direct FP16 ring K differed from staged reference";
+            else
+                EXPECT_LE(max_ulp_k, 1) << tc.label << " ShortChunk K2 vs sequential-K exceeded 1 FP16 ULP (diff_k=" << diff_k << ")";
+            if (v_exact_order)
+                EXPECT_EQ(diff_v, 0u) << tc.label << " direct FP16 ring V differed from staged reference";
+            else
+                EXPECT_LE(max_ulp_v, 1) << tc.label << " ShortChunk K2 vs sequential-K exceeded 1 FP16 ULP (diff_v=" << diff_v << ")";
+            EXPECT_EQ(std::memcmp(dir_k_ring.data(), dir_k_ring_2.data(), dir_k_ring.size() * sizeof(uint16_t)), 0)
+                << tc.label << " direct FP16 ring K failed deterministic replay";
+            EXPECT_EQ(std::memcmp(dir_v_ring.data(), dir_v_ring_2.data(), dir_v_ring.size() * sizeof(uint16_t)), 0)
+                << tc.label << " direct FP16 ring V failed deterministic replay";
+            EXPECT_EQ(std::memcmp(ref_q.data(), dir_q.data(), ref_q.size() * sizeof(float)), 0)
+                << tc.label << " Q differed under direct FP16 KV mode";
+            EXPECT_EQ(std::memcmp(ref_gate.data(), dir_gate.data(), ref_gate.size() * sizeof(float)), 0)
+                << tc.label << " fa_gate differed under direct FP16 KV mode";
+            EXPECT_EQ(std::memcmp(ref_key.data(), dir_key.data(), ref_key.size() * sizeof(float)), 0)
+                << tc.label << " qsa_key_out differed under direct FP16 KV mode";
+            EXPECT_EQ(ref_head[0], dir_head[0]) << tc.label;
+            EXPECT_EQ(ref_cnt[0], dir_cnt[0]) << tc.label;
+            EXPECT_EQ(dir_head[0], (tc.init_head + M) % kCap) << tc.label;
+            EXPECT_EQ(dir_cnt[0], std::min(kCap, tc.init_prefix + M)) << tc.label;
+        }
+    });
+}

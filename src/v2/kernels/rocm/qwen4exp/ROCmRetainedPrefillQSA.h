@@ -182,6 +182,15 @@ namespace llaminar2::rocm::retained_prefill_qsa
         int rotary_dim = 64;
         float rope_neg_log_theta = 0.0f;
         bool skip_k_rope = false;
+        /**
+         * @brief Direct-to-FP16 KV staging contract (`K4a`: 36 GiB -> 6 GiB, -83.33% traffic).
+         *
+         * When true (no external consumer of intermediate FP32 `K`/`V`), Phase 4 fuses
+         * `Wk -> per-head RMSNorm -> RoPE -> direct NT FP16 ring store` and `Wv -> direct
+         * NT FP16 ring store`, while Phase 5 normalizes/rotates only Q heads and advances
+         * `d_ring_head` / `d_cached_tokens`. `K` and `V` pointers may be null when true.
+         */
+        bool direct_fp16_kv_only = false;
 
         const std::int32_t *position_ids_device = nullptr; ///< [M] device positions (nullptr => first_position + row).
         int first_position = 0;                            ///< Contiguous start position when position_ids_device == nullptr.

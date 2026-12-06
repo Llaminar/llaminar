@@ -320,6 +320,31 @@ namespace
             alignas(16) float4 sA[2][16][17];
             alignas(16) float4 sB[2][16][17];
         } f_gemm;
+        struct
+        {
+            alignas(16) int4 sA[2][8][4];           //  1,024 B: 2 buffers x 8 k-words x 16 rows
+            alignas(16) float4 sAs[2][4];           //    128 B: 2 buffers x 16 FP32 A scales
+            alignas(16) float4 sAsum[2][4];         //    128 B: 2 buffers x 16 FP32 A block sums
+            alignas(16) int4 sB[2][8][64];          // 16,384 B: 2 buffers x 8 k-words x 256 head dims
+            alignas(16) uint4 sBm0[2][32];          //  1,024 B: Q8=FP16 scale | Q6=d16 | Q5/Q4=FP16 sBs
+            alignas(16) uint4 sBm1[2][32];          //  1,024 B: Q6=c16 (2x int8) | Q5/Q4=FP16 sBm
+            alignas(16) std::uint32_t sQhLut[256];  //  1,024 B: GFX9 Q6_K 256-entry LUT (zero HBM reads)
+        } direct_kv; // 20,736 B <= 21,504 B (3 CTAs/CU on gfx906; direct-to-FP16 K/V head tile!)
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
+        struct
+        {
+            alignas(16) int4 sA[16][2];             //    512 B: 16 rows x 32B Q8 activations
+            alignas(16) float sAs[16];              //     64 B: 16 FP32 A scales
+            alignas(16) std::int32_t sAsum[16][4];  //    256 B: 16 x 4 subgroup sums
+            alignas(16) int4 sWLo[256];             //  4,096 B: 256 cols x w[0..3]
+            alignas(16) int4 sWHi[256];             //  4,096 B: 256 cols x w[4..7]
+            alignas(16) float sWsLo[256];           //  1,024 B
+            alignas(16) float sWsHi[256];           //  1,024 B
+            alignas(16) float sWmLo[256];           //  1,024 B
+            alignas(16) float sWmHi[256];           //  1,024 B
+            alignas(16) std::uint32_t sWf[256];     //  1,024 B
+        } direct_kv_gen; // 14,144 B <= 21,504 B (all-19-codebook direct-to-FP16 K/V head tile!)
+#endif
     };
     static_assert(sizeof(PrefillQSAShared) <= 21504u, "PrefillQSAShared must stay <= 21,504 B for 3 CTAs/CU on gfx906");
 
