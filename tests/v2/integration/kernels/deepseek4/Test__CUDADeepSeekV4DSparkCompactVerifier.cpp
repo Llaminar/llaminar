@@ -9,6 +9,7 @@
 #include "DeepSeekV4DSparkVerificationReplay.generated.h"
 #include "backends/BackendManager.h"
 #include "backends/cuda/CUDAGraphCapture.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAParent.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGreedyTarget.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDACompactTarget.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
@@ -408,6 +409,53 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, ExactTargetWidthContract)
         EXPECT_EQ(predicates.read(), (std::array<std::uint32_t, 3>{live == 1, live == 2, live == 3}));
         EXPECT_EQ(tokens.read(), (std::array<std::int32_t, 3>{1, live >= 2 ? 2 : -9, live == 3 ? 3 : -9}));
         EXPECT_EQ(positions.read(), (std::array<std::int32_t, 3>{7, live >= 2 ? 8 : -9, live == 3 ? 9 : -9}));
+    }
+}
+/** @test The native DSpark parent runs only the named width and honors terminal state across launches. */
+TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, NativeParentSelectionContract)
+{
+    check(cudaSetDevice(0));
+    using namespace sampling_math;
+    TestStream stream;
+    DeviceBuffer<std::int32_t, kDeviceGenerationControlCount> control;
+    DeviceBuffer<std::uint32_t, 4> predicates;
+    DeviceBuffer<std::int32_t, 8> observations;
+    const auto record = [&](void *out, int fill) {
+        auto leaf = std::make_unique<CUDAGraphCapture>(stream.handle, 0);
+        if (!leaf->beginCapture()) throw std::runtime_error("begin native fixture capture");
+        check(cudaMemsetAsync(out, fill, sizeof(std::uint32_t), stream.handle));
+        if (!leaf->endCapture()) throw std::runtime_error("end native fixture capture");
+        return leaf;
+    };
+    auto gate = record(observations.data(), 1);
+    auto draft = record(observations.data() + 1, 1);
+    auto choose = record(observations.data() + 2, 1);
+    auto one = record(observations.data() + 3, 1);
+    auto two = record(observations.data() + 4, 1);
+    auto three = record(observations.data() + 5, 1);
+    auto bank = record(observations.data() + 6, 1);
+    auto context = record(observations.data() + 7, 1);
+    auto frontier = record(predicates.data() + 3, 0);
+    auto response = record(control.data() + kDeviceGenerationControlRequestComplete, 1);
+    const std::array<const IGPUGraphCapture *, 3> children{one.get(), two.get(), three.get()};
+    CUDAGraphCapture parent(stream.handle, 0);
+    deepseek4::buildDSparkCUDAGenerationParent(parent, {*gate, *draft, predicates.data() + 3,
+        *choose, children, {predicates.data(), 3}, *bank, *context, *frontier, *response}, control.data());
+    ASSERT_TRUE(parent.instantiate());
+    constexpr int written = 0x01010101;
+    for (const int width : {3, 1, 2, 0, 3})
+    {
+        std::array<std::int32_t, kDeviceGenerationControlCount> state{};
+        state[kDeviceGenerationControlOk] = 1;
+        state[kDeviceGenerationControlRequestComplete] = width == 0;
+        control.upload(state);
+        observations.upload(std::array<std::int32_t, 8>{});
+        predicates.upload(std::array<std::uint32_t, 4>{width == 1, width == 2, width == 3, width > 1});
+        ASSERT_TRUE(parent.launch());
+        check(cudaStreamSynchronize(stream.handle));
+        const int executed = width ? written : 0;
+        EXPECT_EQ(observations.read(), (std::array<std::int32_t, 8>{executed, width > 1 ? written : 0, executed,
+            width == 1 ? written : 0, width == 2 ? written : 0, width == 3 ? written : 0, executed, executed}));
     }
 }
 } // namespace llaminar2::test
