@@ -500,8 +500,9 @@ struct CompressorIntervalScratch
  * @param block Absolute interval known to have completed.
  * @param bank Exclusive CTA storage, already joined after its preceding use.
  */
-__device__ __forceinline__ void publishCompletedCompressorInterval(const CompressorPoolArgs &a, int start, int block,
-    CompressorIntervalScratch &bank)
+template <class PoolArgs>
+__device__ __forceinline__ void publishCompletedCompressorInterval(const PoolArgs &a, int start, int block,
+    CompressorIntervalScratch &bank, int destination = -1)
 {
     const auto &g = a.geometry;
     if (block >= g.poolRows) invalidDeviceState();
@@ -519,9 +520,11 @@ __device__ __forceinline__ void publishCompletedCompressorInterval(const Compres
                           : a.stateKV[static_cast<std::size_t>(p % states) * width + ch];
     };
     const auto scoreAt = [&](int p, int ch) {
-        return p >= start ? a.score[static_cast<std::size_t>(p - start) * width + ch] +
-                                a.ape[static_cast<std::size_t>(p % g.ratio) * width + ch]
-                          : a.stateScore[static_cast<std::size_t>(p % states) * width + ch];
+        if (p < start) return a.stateScore[static_cast<std::size_t>(p % states) * width + ch];
+        const float local = a.score[static_cast<std::size_t>(p - start) * width + ch];
+        if constexpr (std::is_same_v<PoolArgs, CompressorPoolArgs>)
+            return local + a.ape[static_cast<std::size_t>(p % g.ratio) * width + ch];
+        else return local; // The tentative score producer already applied APE.
     };
     float sq = 0.0f;
     for (int c = threadIdx.x; c < d; c += kThreads)
@@ -563,7 +566,8 @@ __device__ __forceinline__ void publishCompletedCompressorInterval(const Compres
         tail[2 * pair + 1] = x0 * s + x1 * c;
     }
     __syncthreads();
-    std::uint8_t *entry = a.pool + static_cast<std::size_t>(block) * g.entryBytes();
+    const int outputBlock = std::is_same_v<PoolArgs, CompressorPoolArgs> ? block : destination;
+    std::uint8_t *entry = a.pool + static_cast<std::size_t>(outputBlock) * g.entryBytes();
     if (g.stream == CompressedStream::Attention)
         packKVShared({d, g.ropeDim}, vec, exponents, entry);
     else

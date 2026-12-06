@@ -39,4 +39,32 @@ struct DeepSeekV4CPUVerifierCompressor
  * The score root must be freshly projected on each execution before this leaf.
  */
 void runCPUDeepSeekV4VerifierCompressor(const DeepSeekV4CPUVerifierCompressor &args);
+/** @brief Exact retained CUDA producer of one serialized stream's tentative carry and pool. */
+struct DeepSeekV4CUDAVerifierCompressor
+{
+    int rows;                     ///< Exact live target input rows of the retained leaf.
+    int contextLimit;             ///< Admitted request context, independent of physical pool capacity.
+    CompressorGeometry geometry; ///< Original layer and native stream.
+    const std::int32_t *originalFrontier; ///< Read-only controller state, held until parent commit.
+    const float *kv;              ///< [rows, width] original pending KV projection; not copied.
+    float *score;                 ///< [rows, width] original pending score projection, updated in place with APE.
+    const float *ape;             ///< [ratio, width] immutable positional weights.
+    const float *stateKV;         ///< [2*ratio, width] original read-only carry KV ring.
+    const float *stateScore;      ///< [2*ratio, width] original read-only carry score + APE ring.
+    const float *gain;            ///< [headDim] original RMSNorm gain.
+    float eps;                    ///< Original RMSNorm epsilon.
+    RopePolicy rope;              ///< Original rotation of compressed block positions.
+    std::uint8_t *pool;          ///< Pending packed records, rebased to floor(originalFrontier / ratio).
+};
+
+/**
+ * @brief Record the two original compressor operations without mutating durable state.
+ * @param args Exact participant-local roots from the original layer and admitted pending storage.
+ * @param exactStream Non-null non-default stream of the owning native CUDA capture.
+ * @details The first leaf publishes APE to the live score rows and sizes the
+ * dependent pool node to only newly completed records. A zero-record replay
+ * executes no pool CTA. Native pooling retains the M=1 channel fold, norm,
+ * RoPE and packing sequence. The parent owns durable prefix publication.
+ */
+void runCUDADeepSeekV4VerifierCompressor(const DeepSeekV4CUDAVerifierCompressor &args, void *exactStream);
 } // namespace llaminar2::deepseek4
