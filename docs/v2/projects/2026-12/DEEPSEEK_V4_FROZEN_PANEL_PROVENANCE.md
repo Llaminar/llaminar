@@ -103,7 +103,25 @@ files into the key of every release reference pack. So:
 
 Nothing in the hashed set was changed for this record. The decision to publish the collector is open.
 
-## 6. Known weaknesses of the evidence
+## 6. Provenance correction to the reference receipt
+
+The reference receipt (`reference.json`, SHA-256 `10329460…3be311`) is immutable and is not edited. A correction
+file stands beside it on the host (`reference.provenance-correction.json`):
+
+| Field | Receipt says | Actual |
+|---|---|---|
+| `reference_execution` | `incremental_cached` | layer-major (`DeepSeekV4Reference.frozen_text_logits`) |
+| `reference_source_sha256` | `ab4945d2…e91053` | correct; this is the uncommitted layer-major file, not the `5a32fa262` version (`96dad79e…`) |
+| collector script | not recorded in the receipt | `3ac7563f…9df75`, recorded in the pre-run input hashes |
+
+- Both collector files were reconstructed from the recorded edits and equal the pre-run hashes.
+- Equivalence of layer-major and `incremental_cached` on the real model is **not proven**. Before the bank is
+  called equivalent or used as a canonical reference, both paths must be compared on the real checkpoint over the
+  complete vocabulary, for prefill and decode rows, with identical settings. That run is not approved yet.
+- The nine verdicts keep their recorded gate semantics, including the top-5 boundary cases in section 7. Nothing
+  is reclassified in retrospect.
+
+## 7. Known weaknesses of the evidence
 
 - **The layer-major collector was never committed.** Its working copy under `/tmp` was deleted during worktree
   cleanup on 2026-12-06 at 15:46 UTC. Both files were reconstructed by replaying the recorded edits on the
@@ -111,9 +129,7 @@ Nothing in the hashed set was changed for this record. The decision to publish t
   so it is exact.
 - **Layer-major equals the incremental path only on a tiny model.** The equality test (`torch.equal` on every row)
   ran on the synthetic BF16+MXFP4 fixture model. On the real model the incremental collector was stopped before
-  it finished, so there is no direct comparison.
-- **The reference receipt says `incremental_cached`.** The bank was computed layer-major. The label was inherited
-  from the committed collector.
+  it finished, so there is no direct comparison (section 6).
 - **The prompt token IDs are not published.** They come from a serving tape on the host. Whether that text may be
   redistributed is not established.
 - **The panel is small.** Three prompts and 10 scored rows per topology. Of the 54 group-mean checks, 30 rest on
@@ -123,7 +139,7 @@ Nothing in the hashed set was changed for this record. The decision to publish t
 - **Scores depend on the BLAS build in the last bits** (section 4, item 2). The shared KL reduction is a BLAS dot
   product.
 
-## 7. Host-local preservation
+## 8. Host-local preservation
 
 On the PCAI host, `~/ds-perf-findings/prefill-lane/panel-preservation/` (650 MB, read-only). Its
 `MANIFEST.sha256` lists 659 files and has SHA-256 `40c7537b8c9b0b9b291b0f90366756b53783e613fecd058d61a790a149792c73`:
@@ -133,6 +149,9 @@ On the PCAI host, `~/ds-perf-findings/prefill-lane/panel-preservation/` (650 MB,
 - `reference/`: the reference receipt, banks and logs;
 - `control/` and `verdicts/`: native banks, receipts, scores and verdicts of the control and the nine variants;
 - `reproduction/`: the outputs of the reproduction runs in section 4.
+
+The correction file of section 6 was written after the manifest was sealed. It is in the original receipt
+directory, not in the preserved copy.
 
 The native receipts hold absolute bank paths. Re-scoring reads the original receipt directories; the preserved
 copies are byte-identical per the manifest.

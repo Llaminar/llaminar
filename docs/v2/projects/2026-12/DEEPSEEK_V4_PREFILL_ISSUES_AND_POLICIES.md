@@ -1,6 +1,6 @@
 # DeepSeek-V4 prefill: status, engineering backlog and open decisions
 
-Status 2026-12-06, revision 3. Written by the ds-perf session (PCAI host, 2× H100 NVL, 2× Xeon Gold 6530).
+Status 2026-12-06, revision 4. Written by the ds-perf session (PCAI host, 2× H100 NVL, 2× Xeon Gold 6530).
 Measurements cite receipts under `~/ds-perf-findings/prefill-lane/receipts/` on the PCAI host; those receipts are
 host-local evidence, not repository files. Estimates and projections are labeled as such.
 
@@ -12,6 +12,12 @@ host-local evidence, not repository files. Estimates and projections are labeled
   written against revision 1 and reaches the same correction from the kernel side. Issue numbers are unchanged,
   so its references still resolve.
 
+**What changed in revision 4.**
+- Final sealed timings of `be959e9d6` on both lanes (section 1). The TP2 values are now the `prefill_seconds`
+  of the verdict; revision 3 quoted client wall time (27.08 s and 6.14 s).
+- The panel instrument work that Issue 5 asks for has started: the paired panel is reproducible from the
+  repository and reports prompt-level uncertainty.
+
 **What changed in revision 3.** Three corrections after checking the follow-up against the lane's own code:
 - the three-term BF16 failure has a different cause than the follow-up states (Issue 1);
 - the earlier exact `wgmma` probe was too weak to count as evidence against that approach (Issue 2);
@@ -19,18 +25,23 @@ host-local evidence, not repository files. Estimates and projections are labeled
 
 ## 1. Where we stand
 
-Matched Release A/B/B/A timing, one uncached request, default 512-row chunks, same prompts
-(`b2-queryDevice-be95/timing-tp2/verdict.json`):
+Matched Release A/B/B/A timing, one uncached request per arm, default 512-row chunks, same prompts. Values are
+the mean of the two arms (`b2-queryDevice-be95/timing-*/verdict.json`):
 
-| TP2 (2× H100 NVL) | `f924bd935` | `be959e9d6` (published) | Speedup |
-|---|---:|---:|---:|
-| 4,096 tokens | 27.08 s (151 tok/s) | 6.14 s (667 tok/s) | 4.42× |
-| 32,768 tokens | 219.2 s (150 tok/s) | 52.5 s (624 tok/s) | 4.17× |
+| Lane | Prompt | `f924bd935` | `be959e9d6` (published) | Speedup |
+|---|---:|---:|---:|---:|
+| TP2 (2× H100 NVL) | 4,096 | 27.06 s (151 tok/s) | 6.13 s (669 tok/s) | 4.42× |
+| TP2 | 32,768 | 219.1 s (150 tok/s) | 52.5 s (624 tok/s) | 4.17× |
+| Mixed CUDA+CPU ("hosted") | 4,096 | 107.5 s (38 tok/s) | 83.2 s (49 tok/s) | 1.29× |
+| Hosted | 32,768 | 871.5 s (38 tok/s) | 662.7 s (49 tok/s) | 1.32× |
+
+One hosted 32K control arm (874.2 s) ran while other CPU work used the same CPU quota. The undisturbed pair gives
+1.31×. The arm was not rerun.
 
 - Every accuracy and exactness rule was unchanged for this result: 94/94 on the KLD panel, zero spills on six GPU
   targets, 24/24 native replays.
-- Mixed CUDA+CPU ("hosted") lane on `f924bd935`: about 109 s at 4K and 865 s at 32K. The `be959e9d6` hosted
-  timing was still running when this revision was written.
+- The hosted lane gains less because it keeps the original FP32 shared expert and ingress query, and because CPU
+  expert service dominates its time.
 - Instrumented diagnostics of a local stack that also contains the unpublished FP64 parts: 5.20 s at 512-row
   chunks and 3.69 s at 4,096-row chunks (4K prompt). These are attribution runs, not sealed timings.
 - Targets: about 5,000 tok/s at 4K (about 0.8 s), and at least 90% of an end-to-end hardware roofline. Neither
@@ -75,7 +86,7 @@ Decode is 217 tok/s with DSpark (27-token prompt, 1,024 output tokens).
 dense GGUF), and so do speculation, harness and expert residency. TTFT includes HTTP overhead. There is no
 measured 32K point.
 
-**Order of magnitude at 4K:** vLLM 0.41 s, Llaminar published 6.14 s (about 15×), newest diagnostic 3.69 s
+**Order of magnitude at 4K:** vLLM 0.41 s, Llaminar published 6.13 s (about 15×), newest diagnostic 3.69 s
 (about 9×).
 
 ## 2. The five issues, reclassified
@@ -244,6 +255,18 @@ verification). Change the instrument:
 
 This is test engineering, but the project owner owns the gate, so it needs approval.
 
+**Started (reporting only; no limit or verdict changed).**
+- `d3e1283fa` publishes the panel's scorer, gate and policy, with a test that replays the nine batch-2 verdicts
+  byte for byte. Until then the panel ran from a local commit and host scripts. Reference collection is still
+  host-local; see [`DEEPSEEK_V4_FROZEN_PANEL_PROVENANCE.md`](DEEPSEEK_V4_FROZEN_PANEL_PROVENANCE.md).
+- `c84653fee` adds a shared prompt-level interval report. Applied to the real receipts: the panel has 3 prompts
+  and 10 scored rows per topology. Of 54 group-mean checks, 30 rest on one prompt and at most 2 per variant are
+  resolved either way. The rejected normalized-ingress variant failed a mean-KL check at +0.0064 against 0.005;
+  its 95% interval is −0.108 to +0.121.
+- Eighteen top-5 checks sit exactly at the limit and pass by one rounding step.
+- The reference bank was computed in layer-major order. Its equality with the standard incremental path is
+  proven only on a tiny synthetic model.
+
 **Why this is on the critical path.** Dense phases that cannot change arithmetic under the current panel:
 
 | Dense phase | FP64 on TP2 | FP64 on hosted | Failed checks (TP2 / hosted) |
@@ -273,7 +296,7 @@ from a real accuracy loss, the failing cells stay on FP32 CUDA cores, whatever t
 | 13 | Six-target zero-spill rule on shared megakernels | H100-only paths compile as traps elsewhere | Fine as is; per-op kernels (Issue 3) would remove the shared register budget. |
 | 14 | GB10 (Spark) as development platform | Model is 151 GB against 128 GB per Spark; FP64 is weak; ARM CPU | Use for MoE kernels, integer-sliced dense (option C), the ARM lane and single-layer replays. Certify on H100. |
 | 15 | Attention and collectives not yet examined | About 0.5 s at 4K, more than vLLM's whole TTFT | Attribute and tune. The follow-up proposes last-layer row trimming. |
-| 16 | Hosted lane is the larger absolute gap | 109 s at 4K on `f924bd935` against 6.14 s TP2 | Needs its own plan; CPU expert service dominates. |
+| 16 | Hosted lane is the larger absolute gap | 83 s at 4K on `be959e9d6` against 6.13 s on TP2 | Needs its own plan; CPU expert service dominates. |
 
 ## 4. Odds, cost and benefit
 
@@ -291,7 +314,7 @@ Benefits are for a 4K prompt on TP2 and are estimates unless marked measured.
 | Attention attribution (15) | up to ~0.3 s | days | unknown | none |
 | BF16/FP8 dense or FP8 model format (1) | ~1.6 s minus what A–D deliver | weeks | low on the current panel | yes |
 
-Starting from the measured 6.14 s, the seam fix, a 2–3× routed speedup and option A would give about
+Starting from the measured 6.13 s, the seam fix, a 2–3× routed speedup and option A would give about
 3.5–4.5 s at 4K with no rule change. Getting below that depends on the MoE and dense leaf results. The follow-up
 projects 0.75–0.95 s if all its paths hold.
 
