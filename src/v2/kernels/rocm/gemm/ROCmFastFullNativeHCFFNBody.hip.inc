@@ -4621,6 +4621,143 @@ __device__ __forceinline__ void fastDownPhase(
 }
 
 /**
+ * @brief Exact 0-ULP 2-stage raw-logit TopK for 512 experts (T<=4 per wave + 32-lane in-register DPP merge).
+ *
+ * Eliminates Stage 1's 11-iteration loop (cuts to min(sel_ext,4)+1) and Stage 2's per-iteration LDS
+ * loads/s_waitcnt/FP-guard branches by holding all 8*4=32 wave candidates in Wave-0 registers and
+ * certifying exactness via strict `sel_keys[sel_ext-1] > max(stage_tail[0..7])`. Any NaN/Inf, tail
+ * collision, 70.0 range guard, or 1e-5 tie-margin guard returns false for exact softmax fallback.
+ */
+__device__ __forceinline__ bool fastSelectRawTopK512(
+    const float* logits,
+    int selection_extent,
+    router_native::RouterSelectionShared& selection)
+{
+    const unsigned u_tid = threadIdx.x;
+    const unsigned u_wave = u_tid >> 6;
+    const unsigned u_lane = u_tid & 63u;
+    const int sel_ext = selection_extent + 1; // 2..16
+    const int per_wave = (sel_ext < 4) ? sel_ext : 4;
+#if defined(__HIP_DEVICE_COMPILE__)
+    auto* stage_keys = (unsigned __attribute__((opencl_local))*)((unsigned char __attribute__((opencl_local))*)selection.expert_probs);
+#else
+    auto* stage_keys = reinterpret_cast<unsigned*>(selection.expert_probs);
+#endif
+    auto* stage_ids = stage_keys + 32u;
+    auto* stage_tail = stage_keys + 64u;
+    auto* stage_ok = stage_keys + 72u;
+
+    if (u_tid < 512u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto* g_logits = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(logits));
+#else
+        const float* g_logits = logits;
+#endif
+        const float v = g_logits[u_tid];
+        const unsigned bits = __builtin_bit_cast(unsigned, v);
+        const bool is_bad = ((bits & 0x7f800000u) == 0x7f800000u);
+        const bool w_ok = (__ballot(is_bad) == 0ull);
+        if (u_lane == 0u) stage_ok[u_wave] = w_ok ? 1u : 0u;
+        if (__builtin_expect(w_ok, 1)) {
+            unsigned key = router_native::orderedRouteKey32(v);
+            const unsigned base = u_wave << 2;
+#pragma unroll 1
+            for (int s = 0; s < per_wave; ++s) {
+                const unsigned best = __builtin_amdgcn_readfirstlane(router_native::waveMaxU32(key));
+                const std::uint64_t mask = __ballot(key == best);
+                const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(mask));
+                if (u_lane == 0u) {
+                    stage_keys[base + static_cast<unsigned>(s)] = best;
+                    stage_ids[base + static_cast<unsigned>(s)] = (u_wave << 6) | win_lane;
+                }
+                if (u_lane == win_lane) key = 0u;
+            }
+            if (u_lane == 0u) {
+                for (int s = per_wave; s < 4; ++s) {
+                    stage_keys[base + static_cast<unsigned>(s)] = 0u;
+                    stage_ids[base + static_cast<unsigned>(s)] = 0u;
+                }
+            }
+            if (sel_ext > 4) {
+                const unsigned tail_k = __builtin_amdgcn_readfirstlane(router_native::waveMaxU32(key));
+                if (u_lane == 0u) stage_tail[u_wave] = tail_k;
+            } else if (u_lane == 0u) {
+                stage_tail[u_wave] = 0u;
+            }
+        }
+    }
+    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+    if (u_tid < 64u) {
+        const bool ok_w = (u_lane < 8u) ? (stage_ok[u_lane] != 0u) : true;
+        bool ok = (__ballot(!ok_w) == 0ull);
+        if (__builtin_expect(ok, 1)) {
+            unsigned cur_key = (u_lane < 32u) ? stage_keys[u_lane] : 0u;
+            const unsigned cur_id = (u_lane < 32u) ? stage_ids[u_lane] : 0u;
+            unsigned max_tail = 0u;
+            if (sel_ext > 4) {
+                unsigned tk = (u_lane < 8u) ? stage_tail[u_lane] : 0u;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:4 row_mask:0x1 bank_mask:0xf bound_ctrl:1" : "=v"(tk) : "v"(tk), "v"(tk));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:2 row_mask:0x1 bank_mask:0xf bound_ctrl:1" : "=v"(tk) : "v"(tk), "v"(tk));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:1 row_mask:0x1 bank_mask:0xf bound_ctrl:1" : "=v"(tk) : "v"(tk), "v"(tk));
+                max_tail = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(tk), 0));
+#else
+                max_tail = __builtin_amdgcn_readfirstlane(router_native::waveMaxU32(tk));
+#endif
+            }
+            unsigned my_sel_key = 0u;
+            unsigned my_sel_id = 0u;
+            unsigned last_key = 0u;
+#pragma unroll 1
+            for (int slot = 0; slot < sel_ext; ++slot) {
+                unsigned m = cur_key;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:8 row_mask:0x3 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:4 row_mask:0x3 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:2 row_mask:0x3 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:1 row_mask:0x3 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
+                const unsigned m0 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(m), 0));
+                const unsigned m1 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(m), 16));
+                const unsigned best = (m0 >= m1) ? m0 : m1;
+#else
+                const unsigned best = __builtin_amdgcn_readfirstlane(router_native::waveMaxU32(m));
+#endif
+                const std::uint64_t eq = __ballot(cur_key == best) & 0xFFFFFFFFull;
+                const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(eq));
+                const unsigned winner = static_cast<unsigned>(
+                    __builtin_amdgcn_readlane(static_cast<int>(cur_id), static_cast<int>(win_lane)));
+                if (u_lane == static_cast<unsigned>(slot)) {
+                    my_sel_key = best;
+                    my_sel_id = winner;
+                }
+                last_key = best;
+                if (u_lane == win_lane) cur_key = 0u;
+            }
+            if (sel_ext > 4 && !(last_key > max_tail)) ok = false;
+            if (__builtin_expect(ok, 1)) {
+                const float my_val = router_native::orderedRouteKey32ToFloat(my_sel_key);
+                const float top0_val = __builtin_bit_cast(float,
+                    __builtin_amdgcn_readlane(__builtin_bit_cast(int, my_val), 0));
+                const float topk_val = __builtin_bit_cast(float,
+                    __builtin_amdgcn_readlane(__builtin_bit_cast(int, my_val), selection_extent - 1));
+                const float prev_val = __shfl_up(my_val, 1, 16);
+                const float diff = prev_val - my_val;
+                const bool bad_diff = (u_lane > 0u && u_lane < static_cast<unsigned>(sel_ext) &&
+                                       diff != 0.0f && diff < 1e-5f);
+                if (!(top0_val - topk_val < 70.0f) || __ballot(bad_diff) != 0ull)
+                    ok = false;
+                else if (u_lane < static_cast<unsigned>(selection_extent))
+                    selection.selected_ids[u_lane] = static_cast<int>(my_sel_id);
+            }
+        }
+        if (u_lane == 0u) selection.shared_sum[0] = ok ? 1.0f : 0.0f;
+    }
+    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+    return selection.shared_sum[0] != 0.0f;
+}
+
+/**
  * @brief Complete sharded L1-I-cache-resident HC + Router + MoE FFN megakernel.
  */
 template<std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t SharedCB, bool AllowExpanded = false,
@@ -4751,10 +4888,17 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
 
             auto& selection = shared.ffn.selection;
             const int num_experts = LLAMINAR_FAST_FFN_FIELD(experts);
-            router_native::selectProbabilities<false, 256, false, WorkgroupJoinMemory::LDSOnly,
-                router_native::TopKTransferPolicy::RowNativeRoot,
-                router_native::SelectorIntermediateStorage::ThreadPair, true, true, true, CompactFastPath>(
-                LLAMINAR_FAST_ROUTER_FIELD(router_logits), nullptr, num_experts, selection_extent, normalize_here, selection);
+            const bool fast_raw_topk_done =
+                (!normalize_here && num_experts == 512 && selection_extent >= 1 &&
+                 selection_extent <= 15 && selection_extent < router_native::kDeviceMoEMaxTopK)
+                    ? fastSelectRawTopK512(LLAMINAR_FAST_ROUTER_FIELD(router_logits), selection_extent, selection)
+                    : false;
+            if (!fast_raw_topk_done) {
+                router_native::selectProbabilities<false, 256, false, WorkgroupJoinMemory::LDSOnly,
+                    router_native::TopKTransferPolicy::RowNativeRoot,
+                    router_native::SelectorIntermediateStorage::ThreadPair, true, true, !CompactFastPath, CompactFastPath>(
+                    LLAMINAR_FAST_ROUTER_FIELD(router_logits), nullptr, num_experts, selection_extent, normalize_here, selection);
+            }
 
             if (__builtin_expect(bid == 0u && tid < routes, 0)) {
                 fastPublishLiveRouteSlot(
