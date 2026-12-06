@@ -60,4 +60,6 @@ void rocmQwenSparseFP16TilesOnly(const QwenSparseAttention &params, hipStream_t 
  * @throws std::invalid_argument For invalid bindings/stream; std::runtime_error on native launch failure.
  */
 void rocmQwenSparseCommitPartial(const QwenSparsePartialCommit &params, hipStream_t stream);
+/** @brief Enqueue a batch of accepted raw-tail publications across QSA layers in minimal launches. */
+void rocmQwenSparseCommitPartialBatched(const QwenSparsePartialCommit *params, std::size_t count, hipStream_t stream);
 }

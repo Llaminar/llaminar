@@ -217,6 +217,12 @@ namespace llaminar2
         { return retained_gdn_sources_.at(layer).supports(arithmetic); }
         /** @return Whether the original HC/read and routed/shared sources support retained M1. */
         bool hasRetainedM1HCFFNSources(std::size_t layer) const { return retained_m1_hc_ffn_sources_.at(layer); }
+        /** @return Whether the predictor block sources support retained M1 HC/FFN execution. */
+        bool hasRetainedM1HCFFNPredictorSources(std::size_t layer) const
+        {
+            return layer < retained_m1_hc_ffn_predictor_sources_.size() &&
+                   retained_m1_hc_ffn_predictor_sources_[layer];
+        }
         /** @brief Return the number of main decoder blocks, excluding predictor blocks. */
         uint32_t mainLayers() const noexcept { return main_layers_; }
         /** @brief Return the exported predictor count; zero means intentionally omitted. */
@@ -246,6 +252,7 @@ namespace llaminar2
         std::vector<Qwen4ExpMixer> mixers_;
         std::vector<Qwen4ExpRetainedGDNSources> retained_gdn_sources_; ///< Immutable GGUF source facts indexed by absolute layer.
         std::vector<bool> retained_m1_hc_ffn_sources_; ///< Original GGUF source tuples for main blocks.
+        std::vector<bool> retained_m1_hc_ffn_predictor_sources_; ///< Original GGUF source tuples for predictor blocks.
         uint32_t main_layers_ = 0;
         uint32_t predictor_layers_ = 0;
         uint32_t context_length_ = 0;

@@ -2742,11 +2742,14 @@ namespace llaminar2
         if (!rocm_concurrent_dual_q8_shared)
             graph.addDependency(shared_node, routed.producer);
         MoEIntermediateShardFFNFinalization finish;
-        if(config_.flash_next && !mtp && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
-            (config_.qfn_resident_ffn_candidate || qfnRetainedM1HCFFNEnabled(
+        const bool has_retained_m1_sources = config_.flash_next &&
+            (mtp ? config_.flash_next->hasRetainedM1HCFFNPredictorSources(layer_idx)
+                 : config_.flash_next->hasRetainedM1HCFFNSources(layer_idx));
+        if(config_.flash_next && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
+            ((!mtp && config_.qfn_resident_ffn_candidate) || qfnRetainedM1HCFFNEnabled(
                 config_.moe.routed_expert_plan && config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
                 !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-                config_.flash_next->hasRetainedM1HCFFNSources(layer_idx))))
+                has_retained_m1_sources)))
             finish.execution=MoEIntermediateShardFFNExecution::ResidentCandidate;
         finish.shared_ffn_node = shared_node; finish.shared_weights = weight_bindings_.original_frozen_source;
         finish.shared_partition = config_.tp_config.get();

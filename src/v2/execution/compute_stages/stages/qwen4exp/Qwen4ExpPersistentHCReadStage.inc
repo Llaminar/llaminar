@@ -50,7 +50,9 @@ public:
          injection_(injection),terminal_(std::move(terminal)),previous_write_(std::move(previous_write)),trunk_source_(trunk_source),workspace_requirements_(std::move(workspace_requirements))
     {
         check(supportsBackend(device().is_cuda() ? ComputeBackendType::GPU_CUDA : ComputeBackendType::GPU_ROCM)&&
-            device().is_gpu()&&context_.rows.capacity==1&&context_.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&
+            device().is_gpu()&&context_.rows.capacity==1&&
+            (context_.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary||
+             context_.arithmetic==Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier)&&
             up_.quantized_operand_precision==QuantizedActivationOperandPrecision::TwoTermQ8,
             "Persistent HC requires the explicit original ordinary GPU M1 two-term operation");
         if (device().is_cuda())

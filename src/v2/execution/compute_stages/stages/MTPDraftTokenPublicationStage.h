@@ -77,6 +77,8 @@ namespace llaminar2
             float *argmax_partial_values_device = nullptr;
             int32_t *argmax_partial_indices_device = nullptr;
             int argmax_partial_capacity = 0;
+            /** Non-zero (>=2) when logits_row_device carries gathered shard-argmax pairs instead of full logits. */
+            int shard_argmax_participants = 0;
 
             /*
              * Optional transaction-zero evidence.  These bindings are all

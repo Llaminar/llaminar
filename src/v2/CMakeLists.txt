@@ -827,6 +827,24 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ65.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ4.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFast.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45a.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQa.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQb.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
@@ -1654,6 +1672,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/GDNProjectionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
@@ -1665,6 +1687,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/TPKVCacheStateAllGatherStage.cpp
     execution/compute_stages/stages/NativeAllGatherStage.cpp
     execution/compute_stages/stages/NativeVocabularyAllGatherStage.cpp
+    execution/compute_stages/stages/ShardLocalArgmaxStage.cpp
     execution/compute_stages/stages/TPColumnReduceScatterStage.cpp
     execution/compute_stages/stages/MoEProjectionPipeline.cpp
     execution/compute_stages/stages/MoERoutingPipeline.cpp

@@ -41,6 +41,8 @@
 #include "execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedQSAAttentionStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.h"
 #endif
 #include <algorithm>
@@ -103,8 +105,39 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
         return;
     }
+#ifdef HAVE_ROCM
+    if (composition.device.is_rocm() &&
+        input.execution_phase == ForwardExecutionPhase::Decode &&
+        input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+        input.seq_len > 1 && input.batch_size == 1)
+    {
+        bool lowered_pre = false;
+        if (isGDNLayer(composition.layer))
+        {
+            lowered_pre = lowerRetainedROCmGroupedVerifierGDN(
+                graph,
+                "layer" + std::to_string(composition.layer) + "_gdn_proj",
+                composition.input_boundary);
+        }
+        else
+        {
+            lowered_pre = lowerRetainedROCmGroupedVerifierQSA(
+                graph,
+                "layer" + std::to_string(composition.layer) + "_",
+                composition.input_boundary);
+        }
+        const bool lowered_post = lowerROCmGroupedVerifierHCFFN(graph, composition.attention_terminal);
+        if (!lowered_pre)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        if (!lowered_post)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        return;
+    }
+#endif
     if(input.execution_phase!=ForwardExecutionPhase::Decode ||
-       input.execution_role!=ForwardExecutionRole::MainInference || input.seq_len!=1 || input.batch_size!=1)return;
+       (input.execution_role!=ForwardExecutionRole::MainInference &&
+        input.execution_role!=ForwardExecutionRole::MTPCondition) ||
+       input.seq_len!=1 || input.batch_size!=1)return;
     const bool qualified_mi50_gdn = config_.moe.routed_expert_plan &&
         config_.moe.routed_expert_plan->usesGFX906MI50Kernels();
     const bool qualified_mi50 = qualified_mi50_gdn &&
@@ -648,7 +681,10 @@ Qwen4ExpPLEBuilder::LookupStorage Qwen4ExpGraph::pleLookupStorage(const ForwardI
 /** @brief Owned only by one generic builder's lexical stack; no model member retains the frame. */
 struct Qwen4ExpGraph::EarlyPrefix final : ModelInvocationPrefix {
     std::unique_ptr<Qwen4ExpEarlyLookupFrame> frame;
-    explicit EarlyPrefix(std::unique_ptr<Qwen4ExpEarlyLookupFrame> value):frame(std::move(value)){}
+    std::optional<Qwen4ExpAuxiliaryState::PLEVerifierPrior> prior;
+    explicit EarlyPrefix(std::unique_ptr<Qwen4ExpEarlyLookupFrame> value,
+        std::optional<Qwen4ExpAuxiliaryState::PLEVerifierPrior> snapshot={})
+        :frame(std::move(value)),prior(std::move(snapshot)){}
     std::string terminal() const override { return frame->producer(); }
     void requireConsumed() const override { frame->requireConsumed(); }
 };
@@ -716,12 +752,19 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         }
         // Participant-local GPU HostProvider graphs overlap ngram hash+publish at
         // graph entry with embedding + Layer 0 compute before Layer 1 PLE consumes.
+        const bool groupedVerifierEarly =
+            config_.grouped_mtp_verifier &&
+            input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+            input.execution_phase == ForwardExecutionPhase::Decode &&
+            input.seq_len > 0;
         const bool eligibleRole =
+            groupedVerifierEarly ||
             (!config_.grouped_mtp_verifier && input.execution_role == ForwardExecutionRole::MainInference) ||
             (!config_.grouped_mtp_verifier && config_.live_mtp_request_batch_condition &&
              input.execution_role == ForwardExecutionRole::MTPCondition &&
              input.execution_phase == ForwardExecutionPhase::Decode && input.seq_len == 1);
         const bool eligiblePhase =
+            groupedVerifierEarly ||
             (input.execution_phase == ForwardExecutionPhase::Decode && input.seq_len == 1) ||
             (input.execution_phase == ForwardExecutionPhase::Prefill && input.seq_len > 0);
         if (shape != ModelInvocationShape::FullLocal || config_.pipeline_config || !device.is_gpu() ||
@@ -739,7 +782,7 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         }
         const auto prefix = "layer" + std::to_string(config_.flash_next->ngrams().decoder_layer) + "_ple_";
         const auto context = pleContext(input, device, prefix);
-        if (input.execution_phase == ForwardExecutionPhase::Decode && context.rows.liveRows)
+        if (!groupedVerifierEarly && input.execution_phase == ForwardExecutionPhase::Decode && context.rows.liveRows)
             return std::make_unique<ModelInvocationPrefix>();
         auto *cache = input.getKVCacheForDevice(device);
         auto &owner = state(*cache, input.device_state_publication_stream);
@@ -750,9 +793,18 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
             return std::make_unique<ModelInvocationPrefix>();
         const Qwen4ExpIntInput tokens = Qwen4ExpNativeIntInput{
             device, static_cast<const std::int32_t *>(input.token_ids_device), static_cast<std::size_t>(input.seq_len)};
+        std::optional<Qwen4ExpAuxiliaryState::PLEVerifierPrior> prior;
+        std::vector<std::string> hashDeps;
+        if (groupedVerifierEarly)
+        {
+            prior.emplace(owner.appendVerifierPLEPrior(
+                graph, prefix, 0, context.rows, tokens, fp32(BufferId::QFN_PLE_NORMALIZED), {}));
+            hashDeps.push_back(prior->snapshotProducer());
+        }
         return std::make_unique<EarlyPrefix>(Qwen4ExpEarlyLookupFrame::publish(
-            graph, context, tokens, owner.ple(0).acceptedTokens,
-            integer(BufferId::QFN_NGRAM_ROW_IDS), fp32(BufferId::QFN_PLE_EMBEDDING), *hosted));
+            graph, context, tokens, prior ? prior->tokens() : owner.ple(0).acceptedTokens,
+            integer(BufferId::QFN_NGRAM_ROW_IDS), fp32(BufferId::QFN_PLE_EMBEDDING), *hosted, hashDeps),
+            std::move(prior));
     }
     const bool residentCandidate=selected==ImmutableLookupInvocationSchedule::ResidentSideLane;
     if(!residentCandidate && !explicitEarlyHosted)
@@ -897,6 +949,9 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
             prior->requireFor(graph,device,rows,prior->tokens(),prior->convolution());
             // The original trunk already descends from snapshot -> Hash ->
             // Publish. Keep its late response join; snapshot is not trunk work.
+        }else if(early && early->prior){
+            prior.emplace(std::move(*early->prior));early->prior.reset();
+            prior->requireFor(graph,device,rows,prior->tokens(),prior->convolution());
         }else{
             prior.emplace(owner.appendVerifierPLEPrior(graph,prefix,0,rows,tokenRows,normalized,dependencies));
             dependencies={prior->snapshotProducer()};

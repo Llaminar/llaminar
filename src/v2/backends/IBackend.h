@@ -1215,6 +1215,78 @@ namespace llaminar2
          * transfer, host observation, event operation, or synchronization is
          * permitted. All pointers are device-resident and @p stream is mandatory.
          */
+        /**
+         * @brief Enqueue shard-local deterministic argmax packing `(value, __int_as_float(global_id))` pairs.
+         *
+         * Reduces only `[vocab_offset, vocab_offset + local_cols)` per row (with optional speculative
+         * branch history penalties) into `2` FP32 words per active row so the subsequent collective
+         * transports `8 * live_rows` bytes instead of the full vocabulary shard.
+         */
+        virtual bool enqueueArgmaxF32RowsShardLocalToPairsDevice(
+            const void *local_logits_device,
+            int rows,
+            int local_cols,
+            int vocab_offset,
+            const void *verifier_input_tokens_device,
+            const void *generated_token_counts_device,
+            const void *penalty_policy_device,
+            const void *active_rows_device,
+            void *out_pairs_device,
+            void *partial_vals,
+            void *partial_idxs,
+            int partial_capacity,
+            int device_id,
+            void *stream)
+        {
+            (void)local_logits_device; (void)rows; (void)local_cols; (void)vocab_offset;
+            (void)verifier_input_tokens_device; (void)generated_token_counts_device;
+            (void)penalty_policy_device; (void)active_rows_device; (void)out_pairs_device;
+            (void)partial_vals; (void)partial_idxs; (void)partial_capacity;
+            (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Finalize `participants` gathered `(value, global_id)` pairs into MTP chain draft slots.
+         */
+        virtual bool enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+            const void *gathered_pairs_device,
+            int participants,
+            void *out_value_device,
+            void *out_index_device,
+            void *chain_condition_token_device,
+            void *chain_position_id_device,
+            int chain_position_increment,
+            int device_id,
+            void *stream)
+        {
+            (void)gathered_pairs_device; (void)participants; (void)out_value_device;
+            (void)out_index_device; (void)chain_condition_token_device;
+            (void)chain_position_id_device; (void)chain_position_increment;
+            (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Finalize rank-major `[participants, rows, 2]` gathered shard-argmax pairs per active row.
+         */
+        virtual bool enqueueFinalizeShardArgmaxRowsDevice(
+            const void *gathered_pairs_device,
+            int rows,
+            int participants,
+            const void *active_rows_device,
+            void *out_values_device,
+            void *out_indices_device,
+            int device_id,
+            void *stream,
+            int output_stride = 1)
+        {
+            (void)gathered_pairs_device; (void)rows; (void)participants;
+            (void)active_rows_device; (void)out_values_device; (void)out_indices_device;
+            (void)device_id; (void)stream; (void)output_stride;
+            return false;
+        }
+
         virtual bool enqueueArgmaxF32BatchedRowsAndPublishMTPChainDevice(
             const void *data_device,
             int rows,

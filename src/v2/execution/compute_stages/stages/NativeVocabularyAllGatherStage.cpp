@@ -99,8 +99,34 @@ namespace llaminar2
         const auto execution = gpuExecution();
         execution.requirePreparedInput(params_.local_logits);
         execution.requirePreparedOutput(params_.full_logits);
-        const auto full_bytes = rows_.bankElements() * members_.size() * sizeof(float);
         auto *output = static_cast<float *>(params_.full_logits->gpu_data_ptr());
+        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+        {
+            const NativeCollectiveRows pair_rows(params_.rows, 2u);
+            const std::size_t gather_off = shardArgmaxGatherOffsetFloats(params_.rows.capacity());
+            const std::size_t send_bytes = pair_rows.bankElements() * sizeof(float);
+            const std::size_t recv_bytes = send_bytes * members_.size();
+            const std::size_t total_needed = gather_off * sizeof(float) + recv_bytes;
+            if (params_.full_logits->size_bytes() < total_needed)
+                throw std::logic_error("Compact shard-argmax gather bank is smaller than required pair layout");
+            requireDisjoint(output, send_bytes, output + gather_off, recv_bytes);
+            KERNEL_PROFILE_SCOPE(KernelType::ALLGATHER);
+            if (!params_.tp_ctx->nativeRowsOnStream(NativeRowCollective::AllGather,
+                    output, output + gather_off, pair_rows, CollectiveDataType::FLOAT32,
+                    CollectiveOp::ALLGATHER, params_.participant, execution.nativeStream(),
+                    params_.stage_name, params_.payload_bytes))
+            {
+                params_.tp_ctx->requestAbort();
+                return false;
+            }
+            execution.publish(params_.full_logits);
+            PerfStatsCollector::addCounter("collective", "native_shard_argmax_allgather_graph_nodes", 1.0, "capture",
+                params_.device_id.toString(), {{"rows_capacity", std::to_string(params_.rows.capacity())},
+                    {"participants", std::to_string(members_.size())},
+                    {"live_rows", params_.rows.countOwner() ? "device" : "fixed"}});
+            return true;
+        }
+        const auto full_bytes = rows_.bankElements() * members_.size() * sizeof(float);
         auto *rank_major = output;
         if (params_.rows.physicalRows() > 1)
         {
@@ -154,6 +180,11 @@ namespace llaminar2
 
     std::size_t NativeVocabularyAllGatherStage::estimatedMemoryBytes() const
     {
+        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+        {
+            const NativeCollectiveRows pair_rows(params_.rows, 2u);
+            return pair_rows.bankElements() * sizeof(float) * (members_.size() + 1u);
+        }
         return rows_.bankElements() * sizeof(float) * (members_.size() + 1);
     }
 
@@ -171,13 +202,18 @@ namespace llaminar2
 
     StageBufferContract NativeVocabularyAllGatherStage::bufferContract() const
     {
-        return StageBufferContract::build().addInput(params_.input_id).addOutput(params_.output_id);
+        auto builder = StageBufferContract::build().addInput(params_.input_id);
+        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+            builder.addInput(params_.output_id);
+        return builder.addOutput(params_.output_id);
     }
 
     StageDumpInfo NativeVocabularyAllGatherStage::buildDumpInfoImpl() const
     {
         StageDumpInfo result;
-        result.addScalarInt("participant", params_.participant).addScalarInt("rows_capacity", params_.rows.capacity());
+        result.addScalarInt("participant", params_.participant)
+              .addScalarInt("rows_capacity", params_.rows.capacity())
+              .addScalarBool("shard_argmax_pairs", params_.payload_mode == PayloadMode::ShardArgmaxPairs);
         result.addInput("local_logits", params_.local_logits, params_.local_logits->rows(), params_.local_logits->cols());
         result.addOutput("full_logits", params_.full_logits, params_.full_logits->rows(), params_.full_logits->cols());
         return result;
@@ -187,6 +223,8 @@ namespace llaminar2
     {
         if (m <= 0)
             throw std::invalid_argument("Native vocabulary workspace preview needs positive operation rows");
+        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+            return {};
         // Serial decode may publish the shared bank before the larger retained
         // verifier exists. Price its declared M now; execution keeps frozen rows.
         return VocabularyGatherWorkspaceContract::requirements(

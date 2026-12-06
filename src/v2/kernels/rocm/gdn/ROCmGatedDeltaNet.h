@@ -167,6 +167,13 @@ namespace llaminar2
         {
             return stateForSize(required_state_size);
         }
+        /** @brief Extract validated accepted-prefix publication descriptor for cross-layer ROCm batching. */
+        static bool extractPreparedAcceptedPrefixInput(
+            const gdn::IGDNPreparedRetainedInvocation *invocation,
+            const gdn::GDNDenseAcceptedSelection &selection,
+            std::optional<gdn::GDNDenseCompactAcceptedPrefixInput> &out,
+            bool &qualified_default,
+            int &device_ordinal) noexcept;
         void bindVerifierStateCaptureWorkspace(float *workspace, int rows, int state_size) override
         {
             verifier_state_capture_ = workspace;
@@ -1408,6 +1415,32 @@ namespace llaminar2
              * @param stream Explicit same-device publication stream with producer-event ordering
              * established.
              * @return Publication and the one necessary scalar/request-zero visibility edge succeeded. */
+            bool extractAcceptedPrefixInput(
+                const gdn::GDNDenseAcceptedSelection &selection,
+                std::optional<gdn::GDNDenseCompactAcceptedPrefixInput> &out,
+                bool &qualified_default,
+                int &device_ordinal) const noexcept
+            {
+                if (!stateBindingCurrent() ||
+                    !selection.matchesGeometry(binding_.geometry) ||
+                    !gdn::retainedSelectionDisjointFromState(
+                        selection, {owner_.gpu_state_, static_cast<std::size_t>(owner_.state_size_)}) ||
+                    !gdn::retainedSelectionDisjointFromState(
+                        selection, {owner_.secondary_gpu_state_,
+                                    static_cast<std::size_t>(owner_.secondary_state_size_)}) ||
+                    !gdn::retainedSelectionDisjointFromState(selection,
+                                                             {packed_, owner_.request_state_bank_floats_}))
+                    return false;
+                const auto mirror = scalar_ == packed_ ? gdn::GDNDenseCompactRequestZeroMirror::none() :
+                    gdn::GDNDenseCompactRequestZeroMirror::borrow(binding_.geometry,
+                        binding_.geometry.requests() == 1 ? packed_ : scalar_,
+                        static_cast<std::size_t>(state_size_));
+                out.emplace(gdn::GDNDenseCompactAcceptedPrefixInput{
+                    input_.transaction, selection, publicationDestination(), mirror});
+                qualified_default = usesGFX906MI50Kernels(binding_.verifier_kernel_policy);
+                device_ordinal = owner_.device_ordinal_;
+                return true;
+            }
             bool publish(const gdn::GDNDenseAcceptedSelection &selection, void *stream) const override
             {
                 if (reinterpret_cast<std::uintptr_t>(stream) <= 2 || !stateBindingCurrent() ||
@@ -1471,6 +1504,18 @@ namespace llaminar2
                                         "existing canonical device state");
         return std::make_unique<PreparedRetainedInvocation>(*this, sources, binding,
                                                             static_cast<int>(state_size));
+    }
+
+    inline bool ROCmGatedDeltaNet::extractPreparedAcceptedPrefixInput(
+        const gdn::IGDNPreparedRetainedInvocation *invocation,
+        const gdn::GDNDenseAcceptedSelection &selection,
+        std::optional<gdn::GDNDenseCompactAcceptedPrefixInput> &out,
+        bool &qualified_default,
+        int &device_ordinal) noexcept
+    {
+        const auto *prepared = dynamic_cast<const PreparedRetainedInvocation *>(invocation);
+        return prepared && prepared->extractAcceptedPrefixInput(
+            selection, out, qualified_default, device_ordinal);
     }
 
 } // namespace llaminar2

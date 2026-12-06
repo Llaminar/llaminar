@@ -15,6 +15,7 @@
 #include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #ifdef HAVE_ROCM
 #include "../qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.h"
 #endif
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../tensors/NativeQuantisedFormatInfo.h"
@@ -252,7 +253,8 @@ Qwen4ExpHyperconnectionBuilder::BlockRead QwenGraphBase::addBranchBlockRead(
     }
     if(!predictor&&device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -380,7 +382,8 @@ void QwenGraphBase::addBranchAttentionReadOnly(ComputeGraph &graph,
     }
     if(!predictor&&device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -441,7 +444,8 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
     }
     if(device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -462,6 +466,13 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
         readBuffers(buffers_.layer_buffers, hidden, input_buffer_id,
                     normalized_out, BufferId::NORMALIZED),
         dependency.empty() ? std::vector<std::string>{} : std::vector<std::string>{dependency});
+#ifdef HAVE_ROCM
+    if (device.is_rocm() && config_.usesMTPGroupedDecodeEquivalentRows() &&
+        lowerRetainedROCmGroupedVerifierHCHead(graph, "hc_head_", "final_norm", dependency))
+    {
+        return terminal;
+    }
+#endif
     const bool lower_tail_write_norm = !dependency.empty() && forward_input_construction_ &&
         ((device.is_gpu() && rows > 1 &&
           forward_input_construction_->execution_phase == ForwardExecutionPhase::Prefill &&
@@ -469,7 +480,8 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
            forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)) ||
          (device.is_rocm() && rows == 1 &&
           forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
-          forward_input_construction_->execution_role == ForwardExecutionRole::MainInference));
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)));
     if (lower_tail_write_norm)
     {
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, dependency);

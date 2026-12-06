@@ -1211,6 +1211,11 @@ namespace llaminar2
         stage_params.argmax_partial_capacity = argmax_partial_capacity_;
 
         const bool retain_first_transaction_draft_diagnostics = mtp_diagnostic_record_mode_ == sampling_math::MTPDiagnosticRecordMode::FirstTransaction;
+        stage_params.shard_argmax_participants =
+            (!apply_penalties && !retain_first_transaction_draft_diagnostics &&
+             row == 0 && shouldUseCompactMTPDraftShardArgmax())
+                ? graph_builder_->config().tp_ctx->degree()
+                : 0;
         if (retain_first_transaction_draft_diagnostics)
         {
             if (!mtp_first_transaction_diagnostic_dev_ ||

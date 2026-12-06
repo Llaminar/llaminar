@@ -210,10 +210,16 @@ namespace llaminar2
                 phase = *forward_execution_phase_ == ForwardExecutionPhase::Prefill
                     ? MoEOverlayServicePhaseHint::Prefill : MoEOverlayServicePhaseHint::Decode;
             }
-            if (main_condition &&
-                (total_tokens != 1 || forward_execution_phase_ != ForwardExecutionPhase::Decode ||
-                 config_.grouped_mtp_verifier))
-                throw std::invalid_argument("GPU F-shard MTP condition requires one fixed main decode row");
+            if (main_condition)
+            {
+                if (total_tokens != 1 || forward_execution_phase_ != ForwardExecutionPhase::Decode ||
+                    config_.grouped_mtp_verifier)
+                    throw std::invalid_argument("GPU F-shard MTP condition requires one fixed main decode row");
+                // Scalar M=1 MTP condition executes exact single-row decode arithmetic
+                // with fixed fully-active row ownership (routed_live_rows == nullptr),
+                // matching the retained M1 persistent HC/FFN megakernel contract.
+                phase = MoEOverlayServicePhaseHint::Decode;
+            }
             return buildIntermediateShardFFNGraphForLayer(layer, buffers, identity, total_tokens, device,
                 device_state_publication_stream, routed_live_rows, absolute_position_ids_device, predictor, phase);
         }

@@ -34,6 +34,7 @@
 #include "../../collective/BackendRouter.h"
 #include "../../execution/compute_stages/stages/TPAllreduceStage.h"
 #include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
+#include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/compute_stages/stages/LocalPPTransferStage.h"
 #include "../../execution/compute_stages/stages/FusedResidualNormStage.h"
 #include "../../execution/compute_stages/stages/QKNormStage.h"
@@ -962,6 +963,9 @@ namespace llaminar2
             params.participant = config_.tp_device_idx;
             params.input_id = request.input_id;
             params.output_id = request.output_id;
+            params.payload_mode = request.compact_shard_argmax
+                ? NativeVocabularyAllGatherStage::PayloadMode::ShardArgmaxPairs
+                : NativeVocabularyAllGatherStage::PayloadMode::FullVocabulary;
             params.stage_name = request.stage_name;
             graph.addNode(request.stage_name, std::make_unique<NativeVocabularyAllGatherStage>(params), request.device);
             break;
@@ -1938,6 +1942,13 @@ namespace llaminar2
             .ownership_policy = config_.mtp_verifier_outcome_ownership,
             .participant_full_vocabulary =
                 participant_full_vocabulary,
+            .shard_argmax_participants =
+                (native_gather &&
+                 native_gather->params().payload_mode ==
+                     NativeVocabularyAllGatherStage::PayloadMode::ShardArgmaxPairs &&
+                 native_gather->params().tp_ctx)
+                    ? native_gather->params().tp_ctx->degree()
+                    : 0,
             .stage_name = "mtp_verifier_outcome",
         };
         graph.addNode(
@@ -2532,18 +2543,58 @@ namespace llaminar2
         graph.addDependency("lm_head", lm_head_dependency);
         prev_node = "lm_head";
 
-        // Phase 5: AllGather stage for column-parallel LM head
+        // Phase 5: Compact shard-local argmax + 8B/row AllGather for greedy MTP verifier, or full-vocab AllGather
+        const auto lm_terminal_collective = terminalLogitsCollective(use_column_parallel);
+        const auto lm_gather_rows = lm_layout.compute_all_positions
+            ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
+            : DeviceRowRange::fullyActive(1);
+        const bool use_verifier_shard_argmax =
+            device.is_rocm() &&
+            lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+            config_.mtp_verifier_outcome_graph_mode == MTPVerifierOutcomeGraphMode::Greedy &&
+            config_.mtp_verifier_outcome_ownership == MTPVerifierOutcomeOwnershipPolicy::ParticipantLocal &&
+            config_.mtp_verifier_outcome_graph_binding.validForGreedy() &&
+            lm_layout.compute_all_positions &&
+            lm_layout.seq_len == config_.row_indexed_logits_row_count &&
+            !input.mtp_main_terminal_logits &&
+            input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
+        if (use_verifier_shard_argmax)
+        {
+            const auto &binding = config_.mtp_verifier_outcome_graph_binding;
+            const std::string shard_stage_name = "lm_head_shard_argmax";
+            ShardLocalArgmaxStage::Params shard_params;
+            shard_params.device_id = device;
+            shard_params.local_logits = buffers_.logits_local;
+            shard_params.pairs_output = buffers_.logits;
+            shard_params.rows = lm_gather_rows;
+            shard_params.local_vocabulary = config_.vocab_local;
+            shard_params.vocab_offset = config_.tp_device_idx * config_.vocab_local;
+            shard_params.verifier_input_tokens_device = binding.verifier_input_tokens_device;
+            shard_params.generated_token_counts_device = binding.generated_token_counts_device;
+            shard_params.penalty_policy_device = binding.penalty_policy_device;
+            shard_params.active_rows_device = binding.active_verifier_row_count_device;
+            shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+            shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+            shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+            shard_params.input_id = logitsBufferId(true, lm_layout.compute_all_positions);
+            shard_params.output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions);
+            shard_params.stage_name = shard_stage_name;
+            graph.addNode(shard_stage_name,
+                          std::make_unique<ShardLocalArgmaxStage>(std::move(shard_params)),
+                          device);
+            graph.addDependency(shard_stage_name, prev_node);
+            prev_node = shard_stage_name;
+        }
         prev_node = addTerminalLogitsCollectiveToGraph(graph, prev_node, {
-            .collective = terminalLogitsCollective(use_column_parallel),
+            .collective = lm_terminal_collective,
             .local_logits = buffers_.logits_local,
             .full_logits = buffers_.logits,
-            .rows = lm_layout.compute_all_positions
-                ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
-                : DeviceRowRange::fullyActive(1),
+            .rows = lm_gather_rows,
             .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
             .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
             .device = device,
             .stage_name = "lm_head_allgather",
+            .compact_shard_argmax = use_verifier_shard_argmax,
         });
 
         prev_node = addMTPVerifierOutcomeToGraph(
@@ -2882,18 +2933,58 @@ namespace llaminar2
             graph.addDependency("lm_head", lm_head_dependency);
             prev_node = "lm_head";
 
-            // AllGather stage for column-parallel LM head
+            // Compact shard-local argmax + 8B/row AllGather for greedy MTP verifier, or full-vocab AllGather
+            const auto lm_terminal_collective = terminalLogitsCollective(use_column_parallel);
+            const auto lm_gather_rows = lm_layout.compute_all_positions
+                ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
+                : DeviceRowRange::fullyActive(1);
+            const bool use_verifier_shard_argmax =
+                device.is_rocm() &&
+                lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+                config_.mtp_verifier_outcome_graph_mode == MTPVerifierOutcomeGraphMode::Greedy &&
+                config_.mtp_verifier_outcome_ownership == MTPVerifierOutcomeOwnershipPolicy::ParticipantLocal &&
+                config_.mtp_verifier_outcome_graph_binding.validForGreedy() &&
+                lm_layout.compute_all_positions &&
+                lm_layout.seq_len == config_.row_indexed_logits_row_count &&
+                !input.mtp_main_terminal_logits &&
+                input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
+            if (use_verifier_shard_argmax)
+            {
+                const auto &binding = config_.mtp_verifier_outcome_graph_binding;
+                const std::string shard_stage_name = "lm_head_shard_argmax";
+                ShardLocalArgmaxStage::Params shard_params;
+                shard_params.device_id = device;
+                shard_params.local_logits = buffers_.logits_local;
+                shard_params.pairs_output = buffers_.logits;
+                shard_params.rows = lm_gather_rows;
+                shard_params.local_vocabulary = config_.vocab_local;
+                shard_params.vocab_offset = config_.tp_device_idx * config_.vocab_local;
+                shard_params.verifier_input_tokens_device = binding.verifier_input_tokens_device;
+                shard_params.generated_token_counts_device = binding.generated_token_counts_device;
+                shard_params.penalty_policy_device = binding.penalty_policy_device;
+                shard_params.active_rows_device = binding.active_verifier_row_count_device;
+                shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+                shard_params.input_id = logitsBufferId(true, lm_layout.compute_all_positions);
+                shard_params.output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions);
+                shard_params.stage_name = shard_stage_name;
+                graph.addNode(shard_stage_name,
+                              std::make_unique<ShardLocalArgmaxStage>(std::move(shard_params)),
+                              device);
+                graph.addDependency(shard_stage_name, prev_node);
+                prev_node = shard_stage_name;
+            }
             prev_node = addTerminalLogitsCollectiveToGraph(graph, prev_node, {
-                .collective = terminalLogitsCollective(use_column_parallel),
+                .collective = lm_terminal_collective,
                 .local_logits = buffers_.logits_local,
                 .full_logits = buffers_.logits,
-                .rows = lm_layout.compute_all_positions
-                    ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
-                    : DeviceRowRange::fullyActive(1),
+                .rows = lm_gather_rows,
                 .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
                 .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
                 .device = device,
                 .stage_name = "lm_head_allgather",
+                .compact_shard_argmax = use_verifier_shard_argmax,
             });
 
             prev_node = addMTPVerifierOutcomeToGraph(

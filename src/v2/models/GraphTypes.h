@@ -1275,6 +1275,11 @@ namespace llaminar2
         DeviceId device = DeviceId::cpu();
         BufferId terminal_hidden_buffer_id = BufferId::PREFIX_TERMINAL_HIDDEN;
         bool kv_cache_only = false;
+        /** When true on ROCm native local-TP sidecars, reduce local shard to 8B (val, id) pair before AllGather. */
+        bool compact_shard_argmax = false;
+        float *argmax_partial_values_device = nullptr;
+        int32_t *argmax_partial_indices_device = nullptr;
+        int argmax_partial_capacity = 0;
         /** Original construction purpose; declarations never acquire execution authority. */
         ForwardGraphSubmissionIntent graph_submission_intent =
             ForwardGraphSubmissionIntent::Execute;

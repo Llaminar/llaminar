@@ -1,0 +1,14 @@
+/** @file ROCmGroupedVerifierGDNShardQ8.hip — Q8_0/Q6_K fast 1024-thread specializations for grouped verifier GDN. */
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN1024Common.hip.inc"
+
+namespace llaminar2::rocm::grouped_verifier_gdn::detail
+{
+    const void *getGDNVerifierKernelShardQ8(int qkv, int out) noexcept
+    {
+        if (qkv == 19 && out == 19) return reinterpret_cast<const void *>(groupedVerifierGDN1024Kernel<19, 19, 19>);
+        if (qkv == 8  && out == 19) return reinterpret_cast<const void *>(groupedVerifierGDN1024Kernel<19, 8, 19>);
+        if (qkv == 8  && out == 8)  return reinterpret_cast<const void *>(groupedVerifierGDN1024Kernel<19, 8, 8>);
+        if (qkv == 19 && out == 8)  return reinterpret_cast<const void *>(groupedVerifierGDN1024Kernel<19, 19, 8>);
+        return nullptr;
+    }
+} // namespace llaminar2::rocm::grouped_verifier_gdn::detail

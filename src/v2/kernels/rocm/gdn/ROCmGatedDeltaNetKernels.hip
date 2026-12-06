@@ -3265,6 +3265,71 @@ void rocm_gdn_publish_capture_row_from_device_index_kernel(
     }
 }
 
+struct ROCmBatchedShortConvRestoreEntryInternal
+{
+    float *live_state;
+    float *request_zero_state;
+    const float *capture;
+};
+
+struct ROCmBatchedShortConvRestorePacket
+{
+    int count;
+    int rows;
+    int state_size;
+    const int *row_index;
+    ROCmBatchedShortConvRestoreEntryInternal entries[36];
+};
+
+/** @brief Publish up to 36 same-geometry ShortConv1d capture rows in ONE kernel launch. */
+__global__ __launch_bounds__(256)
+void rocm_gdn_publish_capture_row_batched_kernel(ROCmBatchedShortConvRestorePacket pkt)
+{
+    const int layer = static_cast<int>(blockIdx.y);
+    if (layer >= pkt.count || !pkt.row_index || pkt.rows <= 0 || pkt.state_size <= 0)
+        return;
+    const int row = *pkt.row_index;
+    if (row < 0 || row >= pkt.rows)
+        return;
+    const auto &e = pkt.entries[layer];
+    if (!e.live_state || !e.request_zero_state || !e.capture)
+        return;
+    const float *src = e.capture + static_cast<size_t>(row) * static_cast<size_t>(pkt.state_size);
+    const int thread = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x) * static_cast<int>(gridDim.x);
+    const bool shared_req0 = (e.live_state == e.request_zero_state);
+    const bool vec_aligned =
+        ((reinterpret_cast<uintptr_t>(e.live_state) |
+          reinterpret_cast<uintptr_t>(e.request_zero_state) |
+          reinterpret_cast<uintptr_t>(src)) & 0x0fu) == 0;
+    if (vec_aligned)
+    {
+        float4 *live4 = reinterpret_cast<float4 *>(e.live_state);
+        float4 *req4 = reinterpret_cast<float4 *>(e.request_zero_state);
+        const float4 *src4 = reinterpret_cast<const float4 *>(src);
+        const int vec_count = pkt.state_size / 4;
+        for (int vi = thread; vi < vec_count; vi += stride)
+        {
+            const float4 v = src4[vi];
+            live4[vi] = v;
+            if (!shared_req0) req4[vi] = v;
+        }
+        for (int i = vec_count * 4 + thread; i < pkt.state_size; i += stride)
+        {
+            const float v = src[i];
+            e.live_state[i] = v;
+            if (!shared_req0) e.request_zero_state[i] = v;
+        }
+        return;
+    }
+    for (int i = thread; i < pkt.state_size; i += stride)
+    {
+        const float v = src[i];
+        e.live_state[i] = v;
+        if (!shared_req0) e.request_zero_state[i] = v;
+    }
+}
+
 /**
  * @brief Publish selected rows into request state and its scalar request-zero owner.
  *
@@ -3432,6 +3497,66 @@ void rocmGDN_gpu_memcpy_d2h_async(float *host_dst, const float *device_src, size
 void rocmGDN_stream_synchronize(void *stream)
 {
     (void)hipStreamSynchronize((hipStream_t)stream);
+}
+
+struct ROCmBatchedShortConvRestoreEntry
+{
+    float *live_state;
+    float *request_zero_state;
+    const float *capture;
+};
+
+bool rocmGDN_gpu_publish_capture_row_batched(
+    const ROCmBatchedShortConvRestoreEntry *entries,
+    int count,
+    const int *device_row_index,
+    int rows,
+    int state_size,
+    int device_idx,
+    void *stream)
+{
+    if ((count > 0 && !entries) || !device_row_index || rows <= 0 || state_size <= 0 || !stream)
+        return false;
+    if (count <= 0)
+        return true;
+    llaminar2::HipDeviceGuard::setDevice(device_idx);
+    constexpr int threads = 256;
+    const int vec_items = (state_size + 3) / 4;
+    int blocks_x = (vec_items + threads - 1) / threads;
+    if (blocks_x < 1) blocks_x = 1;
+    if (blocks_x > 64) blocks_x = 64;
+    for (int base = 0; base < count; base += 36)
+    {
+        const int n = std::min(count - base, 36);
+        ROCmBatchedShortConvRestorePacket pkt{};
+        pkt.count = n;
+        pkt.rows = rows;
+        pkt.state_size = state_size;
+        pkt.row_index = device_row_index;
+        for (int i = 0; i < n; ++i)
+        {
+            if (!entries[base + i].live_state || !entries[base + i].request_zero_state ||
+                !entries[base + i].capture)
+                return false;
+            pkt.entries[i] = {entries[base + i].live_state,
+                              entries[base + i].request_zero_state,
+                              entries[base + i].capture};
+        }
+        hipLaunchKernelGGL(
+            rocm_gdn_publish_capture_row_batched_kernel,
+            dim3(blocks_x, n),
+            dim3(threads),
+            0,
+            static_cast<hipStream_t>(stream),
+            pkt);
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess)
+        {
+            fprintf(stderr, "[rocmGDN_gpu_publish_capture_row_batched] %s\n", hipGetErrorString(err));
+            return false;
+        }
+    }
+    return true;
 }
 
 bool rocmGDN_gpu_publish_capture_row_from_device_index(

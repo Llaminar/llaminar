@@ -506,6 +506,7 @@ namespace llaminar2
         QWEN4EXP_BRANCH_CONCAT, ///< Token-owned Dense0 four-branch concatenation.
         MTP_DIRECT_TOKEN_HISTORY_PUBLICATION, ///< Append-only diagnostic identity for direct history commit.
         QWEN4EXP_POOLED_DIRECTED_TRANSFER, ///< Exact participant-local endpoint of an explicit original pooled protocol edge.
+        SHARD_LOCAL_ARGMAX, ///< Participant-local vocabulary-shard argmax packing (val, global_id) pairs before compact gather.
     };
 
     /**

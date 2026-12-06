@@ -1501,6 +1501,13 @@ namespace llaminar2
             qk_contract=GDNPreparedQKBinding{bank,
                 n_k_heads,n_v_heads,d_k,d_v,true};
         }
+        // Resident MTP condition passes the absolute target-cache length in
+        // `sequence_lengths_device` for attention and pipeline handoff; a
+        // scalar M=1 condition step always owns exactly one GDN row.
+        const int32_t *const gdn_live_lengths_device =
+            (config_.live_mtp_request_batch_condition && total_tokens == 1)
+                ? nullptr
+                : sequence_lengths_device;
         ShortConv1dStage::Params conv_params;
         conv_params.device_id = device;
         conv_params.input = buffers.get(BufferId::GDN_QKV);
@@ -1516,7 +1523,7 @@ namespace llaminar2
         conv_params.request_count = batch_size;
         conv_params.request_seq_len = seq_len;
         conv_params.request_seq_lens_host = sequence_lengths;
-        conv_params.request_seq_lens_device = sequence_lengths_device;
+        conv_params.request_seq_lens_device = gdn_live_lengths_device;
         conv_params.channels = qkv_dim;
         conv_params.kernel_size = config_.gdn.conv_kernel_size;
         conv_params.layer_idx = layer_idx;
@@ -1576,7 +1583,7 @@ namespace llaminar2
         rec_params.request_count = batch_size;
         rec_params.request_seq_len = seq_len;
         rec_params.request_seq_lens_host = sequence_lengths;
-        rec_params.request_seq_lens_device = sequence_lengths_device;
+        rec_params.request_seq_lens_device = gdn_live_lengths_device;
         rec_params.n_heads = n_v_heads;   // Recurrence runs with value head count
         rec_params.n_k_heads = n_k_heads; // Key head count for QKV split
         rec_params.d_k = d_k;

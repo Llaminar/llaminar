@@ -4684,6 +4684,28 @@ namespace llaminar2
         }) != MTPTerminalLogitsCollective::None;
     }
 
+    bool DeviceGraphOrchestrator::shouldUseCompactMTPDraftShardArgmax() const
+    {
+        if (!state_.device_id.is_rocm() || !graph_builder_)
+            return false;
+        const auto &cfg = graph_builder_->config();
+        const auto *global_tp = globalTPContextForMTPCoordination();
+        const auto collective = resolveMTPTerminalLogitsCollective({
+            .layout = cfg.mtpTerminalLogitsLayout(),
+            .sidecar_produces_logits = true,
+            .spans_multiple_global_ranks = global_tp && global_tp->degree() > 1,
+            .native_local_gpu_tp = cfg.hasNativeLocalVocabularyGather(),
+        });
+        return cfg.flash_next != nullptr &&
+               collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+               cfg.tp_ctx != nullptr && cfg.tp_ctx->degree() >= 2 &&
+               !mtp_request_penalty_policy_.enabled() &&
+               mtp_diagnostic_record_mode_ != sampling_math::MTPDiagnosticRecordMode::FirstTransaction &&
+               argmax_partial_vals_dev_ != nullptr &&
+               argmax_partial_idxs_dev_ != nullptr &&
+               argmax_partial_capacity_ > 0;
+    }
+
     bool DeviceGraphOrchestrator::allPositionVerifierGraphWritesLocalLogits(
         int graph_token_count) const
     {

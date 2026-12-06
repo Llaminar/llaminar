@@ -11,6 +11,7 @@
 
 #include "MTPVerifierOutcomeStage.h"
 
+#include "NativeVocabularyAllGatherStage.h"
 #include "../../../backends/BackendManager.h"
 #include "../../../backends/IBackend.h"
 #include "../../../kernels/common/SamplingMath.h"
@@ -144,7 +145,26 @@ namespace llaminar2
             return false;
         }
 
-        if (!backend->enqueueArgmaxF32RowsWithHistoryDevice(
+        if (params_.shard_argmax_participants >= 2)
+        {
+            const float *gathered_pairs =
+                logits + NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(
+                             params_.verifier_row_count);
+            if (!backend->enqueueFinalizeShardArgmaxRowsDevice(
+                    gathered_pairs,
+                    params_.verifier_row_count,
+                    params_.shard_argmax_participants,
+                    params_.binding.active_verifier_row_count_device,
+                    params_.binding.argmax_values_device,
+                    params_.binding.verifier_tokens_device,
+                    params_.device_id.gpu_ordinal(),
+                    stream))
+            {
+                LOG_ERROR("[MTPVerifierOutcomeStage] Compact shard-argmax row finalization failed");
+                return false;
+            }
+        }
+        else if (!backend->enqueueArgmaxF32RowsWithHistoryDevice(
                 logits,
                 params_.verifier_row_count,
                 params_.vocab_size,

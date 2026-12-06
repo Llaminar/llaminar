@@ -95,6 +95,41 @@ namespace llaminar2
             void *partial_idxs = nullptr,
             int partial_capacity = 0,
             int output_stride = 1) override;
+        bool enqueueArgmaxF32RowsShardLocalToPairsDevice(
+            const void *local_logits_device,
+            int rows,
+            int local_cols,
+            int vocab_offset,
+            const void *verifier_input_tokens_device,
+            const void *generated_token_counts_device,
+            const void *penalty_policy_device,
+            const void *active_rows_device,
+            void *out_pairs_device,
+            void *partial_vals,
+            void *partial_idxs,
+            int partial_capacity,
+            int device_id,
+            void *stream) override;
+        bool enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+            const void *gathered_pairs_device,
+            int participants,
+            void *out_value_device,
+            void *out_index_device,
+            void *chain_condition_token_device,
+            void *chain_position_id_device,
+            int chain_position_increment,
+            int device_id,
+            void *stream) override;
+        bool enqueueFinalizeShardArgmaxRowsDevice(
+            const void *gathered_pairs_device,
+            int rows,
+            int participants,
+            const void *active_rows_device,
+            void *out_values_device,
+            void *out_indices_device,
+            int device_id,
+            void *stream,
+            int output_stride = 1) override;
         bool enqueueArgmaxF32BatchedRowsAndPublishMTPChainDevice(
             const void *data_device,
             int rows,
