@@ -843,6 +843,8 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQb.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQc.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
@@ -1672,6 +1674,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp

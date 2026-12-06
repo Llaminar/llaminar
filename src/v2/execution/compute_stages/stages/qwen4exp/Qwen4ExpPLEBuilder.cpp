@@ -97,9 +97,11 @@ Qwen4ExpEarlyLookupFrame::Qwen4ExpEarlyLookupFrame(ComputeGraph& graph,Immutable
 
 std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publish(ComputeGraph& graph,
     const Qwen4ExpPLEContext& c,Qwen4ExpIntInput tokens,Qwen4ExpIntBinding prior,Qwen4ExpIntBinding ids,
-    Qwen4ExpFloatBinding output,ImmutableLookupStage::GPUStorage storage)
+    Qwen4ExpFloatBinding output,ImmutableLookupStage::GPUStorage storage,
+    const std::vector<std::string>& hashDependencies)
 {
-    require(c.device.is_gpu() && graph.size()==0,"Early current lookup must own the original empty local graph prefix");
+    require(c.device.is_gpu() && (hashDependencies.empty() ? (graph.size()==0) : true),
+        "Early current lookup must own the original empty local graph prefix");
     const auto hash=c.prefix+"hash",published=c.prefix+"publish";
     auto stage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
         .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
@@ -111,6 +113,8 @@ std::unique_ptr<Qwen4ExpEarlyLookupFrame> Qwen4ExpEarlyLookupFrame::publish(Comp
     auto publication=std::unique_ptr<ImmutableLookupStage>(new ImmutableLookupStage(params,ImmutableLookupStage::Operation::Publish));
     graph.setRetainedStorageBoundary(storage.boundary);
     graph.addNode(hash,std::move(stage),c.device);graph.addNode(published,std::move(publication),c.device);
+    for (const auto &dep : hashDependencies)
+        graph.addDependency(hash,dep);
     graph.addDependency(published,hash);
     return std::unique_ptr<Qwen4ExpEarlyLookupFrame>(new Qwen4ExpEarlyLookupFrame(graph,params,identity,published));
 }

@@ -65,7 +65,7 @@ namespace llaminar2::rocm::grouped_verifier
      *   - `<= 64` contiguous cols (`16 B/col` payload -> `1,024B/wave` contiguous!) with 1x `decodeFastBlock`
      *     shared across all `r_cnt` rows (8x less bit-unpack ALU) and broadcast LDS `ds_read_b128`.
      */
-    template <int FixedCB, typename StoreFn>
+    template <int FixedCB, int MaxRows = 8, typename StoreFn>
     __device__ __forceinline__ void denseQuantisedProjStagedChunk1024(
         const fast_cb::UniformMatrixPlanes &up,
         int k_partitions,
@@ -130,7 +130,7 @@ namespace llaminar2::rocm::grouped_verifier
                 const int p = p_base + wave;
                 const int b0 = p * bpp;
                 const int b1 = (b0 + bpp < bpr) ? (b0 + bpp) : bpr;
-                float acc[8] = {};
+                float acc[MaxRows] = {};
 
                 if (col_valid && p < actual_parts && b0 < b1)
                 {
@@ -154,7 +154,7 @@ namespace llaminar2::rocm::grouped_verifier
                     auto consumeFull = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint16_t sv) __attribute__((always_inline)) {
                         const float ws = __half2float(__ushort_as_half(sv));
 #pragma unroll
-                        for (int rr = 0; rr < 8; ++rr)
+                        for (int rr = 0; rr < MaxRows; ++rr)
                         {
                             if (rr >= r_cnt)
                                 break;
@@ -200,7 +200,7 @@ namespace llaminar2::rocm::grouped_verifier
                 if (col_valid)
                 {
 #pragma unroll
-                    for (int rr = 0; rr < 8; ++rr)
+                    for (int rr = 0; rr < MaxRows; ++rr)
                     {
                         if (rr < r_cnt)
                             lds_fold[(rr * 16 + wave) * 64 + lane] = acc[rr];

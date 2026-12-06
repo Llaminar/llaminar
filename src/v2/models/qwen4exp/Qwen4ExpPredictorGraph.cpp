@@ -13,6 +13,8 @@
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
 #include "../../loaders/ModelContext.h"
 #include "../../loaders/IModelLoader.h"
@@ -99,6 +101,10 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         globals, input, *prepared_weight_store_, std::move(reconstruction));
     const auto mixed = Qwen4ExpPredictorBuilder::appendInputMix(graph, *arena_, context, frozen,
         *prepared_weight_store_, { *input.terminal_hidden, input.terminal_hidden_buffer_id }, invocation, embedding_ready, {});
+#ifdef HAVE_ROCM
+    if (device.is_rocm())
+        (void)lowerRetainedROCmGroupedVerifierMTPInputMix(graph, context.prefix, *arena_);
+#endif
     const auto layer = toLegacyLayerWeights(frozen.fa_block);
     if (input.kv_cache_only)
     {
@@ -150,7 +156,13 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         frozen, *prepared_weight_store_, ffn_ready);
 #ifdef HAVE_ROCM
     if (device.is_rocm())
-        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, ffn_ready);
+    {
+        if (!lowerRetainedROCmGroupedVerifierHCHead(
+                graph, context.prefix + "hc_head_", context.prefix + "final_norm", ffn_ready))
+        {
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, ffn_ready);
+        }
+    }
 #endif
     const auto logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(graph, *arena_, context,
         globals, *prepared_weight_store_, serialEquivalentLMHeadPartitionWidth(

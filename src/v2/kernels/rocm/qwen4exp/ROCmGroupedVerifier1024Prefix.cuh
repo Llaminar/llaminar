@@ -499,10 +499,14 @@ namespace llaminar2::rocm::grouped_verifier
             const int ch = idx - row * H;
             const std::size_t row4 = static_cast<std::size_t>(row) * static_cast<std::size_t>(4 * H);
             float mixed = 0.0f;
+            const int up_kb = __builtin_amdgcn_readfirstlane(
+                (hc.hc_up.k_partitions < 1) ? 1 : ((hc.hc_up.k_partitions > blocks_r) ? blocks_r : hc.hc_up.k_partitions));
+            const int up_bpp = __builtin_amdgcn_readfirstlane((blocks_r + up_kb - 1) / up_kb);
             for (int br = 0; br < 4; ++br)
             {
                 const int col = br * H + ch;
                 float sp = 0.0f, sr = 0.0f;
+                int in_p = 0;
                 for (int b = 0; b < blocks_r; ++b)
                 {
                     const std::uint32_t lin = static_cast<std::uint32_t>(b) * up.n + static_cast<std::uint32_t>(col);
@@ -521,9 +525,10 @@ namespace llaminar2::rocm::grouped_verifier
                     dp = rocm_integer_contract::signedDot4(pa1.y, static_cast<int>(w1.y), dp);
                     dp = rocm_integer_contract::signedDot4(pa1.z, static_cast<int>(w1.z), dp);
                     dp = rocm_integer_contract::signedDot4(pa1.w, static_cast<int>(w1.w), dp);
-                    sp = device_fp32_contract::add(sp, device_native_quantised_contract::singleScaleBlock(dp, ws_f, down_p_meta[moff].x));
+                    const float term_p = device_native_quantised_contract::singleScaleBlock(dp, ws_f, down_p_meta[moff].x);
                     if constexpr (TwoTermUp)
                     {
+                        sp = device_fp32_contract::add(sp, term_p);
                         const int4 ra0 = fast_cb::loadActInt4(down_r + qoff), ra1 = fast_cb::loadActInt4(down_r + qoff + 16u);
                         int dq = 0;
                         dq = rocm_integer_contract::signedDot4(ra0.x, static_cast<int>(w0.x), dq);
@@ -535,6 +540,17 @@ namespace llaminar2::rocm::grouped_verifier
                         dq = rocm_integer_contract::signedDot4(ra1.z, static_cast<int>(w1.z), dq);
                         dq = rocm_integer_contract::signedDot4(ra1.w, static_cast<int>(w1.w), dq);
                         sr = device_fp32_contract::add(sr, device_native_quantised_contract::singleScaleBlock(dq, ws_f, down_r_meta[moff].x));
+                    }
+                    else
+                    {
+                        sr = device_fp32_contract::add(sr, term_p);
+                        ++in_p;
+                        if (in_p == up_bpp || b + 1 == blocks_r)
+                        {
+                            sp = device_fp32_contract::add(sp, sr);
+                            sr = 0.0f;
+                            in_p = 0;
+                        }
                     }
                 }
                 const float v = TwoTermUp ? device_fp32_contract::add(sp, sr) : sp;
@@ -1388,8 +1404,13 @@ namespace llaminar2::rocm::grouped_verifier
                                 };
                                 float sp0 = 0.0f, sr0 = 0.0f;
                                 float sp1 = 0.0f, sr1 = 0.0f;
+                                const int up_kb = TwoTermUp ? 1 : __builtin_amdgcn_readfirstlane(
+                                    (hc.hc_up.k_partitions < 1) ? 1
+                                                                : ((hc.hc_up.k_partitions > blocks_r) ? blocks_r : hc.hc_up.k_partitions));
+                                const int up_bpp = TwoTermUp ? blocks_r : __builtin_amdgcn_readfirstlane((blocks_r + up_kb - 1) / up_kb);
+                                int in_p = 0;
                                 auto consumeRow = [&](int rr, int bk, const uint4 &w0, const uint4 &w1, float ws_f,
-                                                      float &sp, float &sr) __attribute__((always_inline)) {
+                                                      float &sp, float &sr, bool fold_part) __attribute__((always_inline)) {
                                     const int lidx = rr * blocks_r + bk;
                                     const float ps = lds_ps[lidx];
                                     const int4 pa0 = lds_p_i4[lidx * 2];
@@ -1403,10 +1424,11 @@ namespace llaminar2::rocm::grouped_verifier
                                     dp = rocm_integer_contract::signedDot4(pa1.y, static_cast<int>(w1.y), dp);
                                     dp = rocm_integer_contract::signedDot4(pa1.z, static_cast<int>(w1.z), dp);
                                     dp = rocm_integer_contract::signedDot4(pa1.w, static_cast<int>(w1.w), dp);
-                                    sp = device_fp32_contract::add(
-                                        sp, device_native_quantised_contract::singleScaleBlock(dp, ws_f, ps));
+                                    const float term_p = device_native_quantised_contract::singleScaleBlock(dp, ws_f, ps);
                                     if constexpr (TwoTermUp)
                                     {
+                                        (void)fold_part;
+                                        sp = device_fp32_contract::add(sp, term_p);
                                         const float rs = lds_rs[lidx];
                                         const int4 ra0 = lds_r_i4[lidx * 2];
                                         const int4 ra1 = lds_r_i4[lidx * 2 + 1];
@@ -1422,12 +1444,29 @@ namespace llaminar2::rocm::grouped_verifier
                                         sr = device_fp32_contract::add(
                                             sr, device_native_quantised_contract::singleScaleBlock(dq, ws_f, rs));
                                     }
+                                    else
+                                    {
+                                        sr = device_fp32_contract::add(sr, term_p);
+                                        if (fold_part)
+                                        {
+                                            sp = device_fp32_contract::add(sp, sr);
+                                            sr = 0.0f;
+                                        }
+                                    }
                                 };
                                 auto consumeUp = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint16_t sv) __attribute__((always_inline)) {
                                     const float ws_f = __half2float(__ushort_as_half(sv));
-                                    consumeRow(rr0, bk, w0, w1, ws_f, sp0, sr0);
+                                    bool fold_part = false;
+                                    if constexpr (!TwoTermUp)
+                                    {
+                                        ++in_p;
+                                        fold_part = (in_p == up_bpp || bk + 1 == blocks_r);
+                                        if (fold_part)
+                                            in_p = 0;
+                                    }
+                                    consumeRow(rr0, bk, w0, w1, ws_f, sp0, sr0, fold_part);
                                     if (r_cnt > 4)
-                                        consumeRow(rr1, bk, w0, w1, ws_f, sp1, sr1);
+                                        consumeRow(rr1, bk, w0, w1, ws_f, sp1, sr1, fold_part);
                                 };
 
                                 // Pre-primed 2-in-flight Ping-Pong A/B (ZERO `vmcnt(0)` at loop header -> true `vmcnt(3)`!).
