@@ -318,7 +318,7 @@ namespace
     /// Warps sharing one 32-column group of a direct partition-parallel tile.
     inline constexpr int kDirectGroupWarps = 4;
     /// Shared FP32 stage of one column group: kDirectGroupWarps partials of a 16x32 cell block.
-    inline constexpr int kDirectStageFloats = kDirectGroupWarps * kGroupedImmaTileRows * 32;
+    inline constexpr int kDirectStageFloats = kDirectGroupWarps * kRows * 32;
 
     /** @brief One lane's operands of one K32 block for four n8 column groups. */
     template<uint8_t CodebookId>
@@ -441,7 +441,7 @@ namespace
                     }
                     if (block + 1 < end) current = next;
                 }
-                float *slab = stage + sub * kGroupedImmaTileRows * 32;
+                float *slab = stage + sub * kRows * 32;
 #pragma unroll
                 for (int g = 0; g < 4; ++g)
 #pragma unroll
@@ -453,7 +453,7 @@ namespace
             for (int q = 0; q < kDirectGroupWarps; ++q)
             {
                 if (round * kDirectGroupWarps + q >= kPartitions) break;
-                const float *slab = stage + q * kGroupedImmaTileRows * 32;
+                const float *slab = stage + q * kRows * 32;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) total[i] = __fadd_rn(total[i], slab[groupThread * 4 + i]);
             }
