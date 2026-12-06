@@ -10,6 +10,8 @@
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4VerifierWorkspace.h"
 #include "backends/BackendManager.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAExactTargetRecording.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAGreedyTarget.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
 #include "backends/IGPUGraphCapture.h"
 #include "backends/cuda/CUDAGraphCapture.h"
@@ -1099,6 +1101,34 @@ void verifyOriginalCUDAOwners(Proof proof)
                         snapshot.size(), device.ordinal, stream));
                     ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
                 };
+                auto exact = worker.worker()->createGraphCapture(stream);
+                ASSERT_TRUE(exact);
+                auto sampler = exact->createOrderedTimelineFragment();
+                auto values = TransferEngine::instance().admitGPUActivationRoot({6u}, TensorType::FP32, worker, stream);
+                auto ids = TransferEngine::instance().admitGPUActivationRoot({6u}, TensorType::INT32, worker, stream);
+                auto *v = static_cast<float *>(values->gpu_data_ptr());
+                auto *i = static_cast<std::int32_t *>(ids->gpu_data_ptr());
+                ASSERT_TRUE(sampler && sampler->beginCapture());
+                recordDSparkCUDAGreedyTargetDecision(*backend, device,
+                    {static_cast<const float *>(arena.getDevicePtr(BufferId::ALL_POSITION_LOGITS, device)), i, v, i + 3, v + 3, 3},
+                    {grouped.max_seq_len, static_cast<int>(geometry.vocab()), 3, words, targetTokens, joinedFrontier,
+                     c + kDeviceGenerationControlRemainingTokenCount, c + kDeviceGenerationControlNextLeadingCommittedOutputCount,
+                     nullptr, 0, receipt, nullptr, nullptr, receiptRows}, ExplicitGPUStream(stream));
+                ASSERT_TRUE(sampler->endCapture());
+                sealDSparkCUDAExactTargetBody(*exact, *children[2], *sampler, std::min(1024, 32 + 8 * grouped.n_layers));
+                ASSERT_TRUE(exact->instantiate());
+                ASSERT_TRUE(backend->hostToDeviceOnStream(words, decisionInputs, sizeof(decisionInputs), device.ordinal, stream));
+                ASSERT_TRUE(backend->hostToDeviceOnStream(c, initialControl.data(), sizeof(initialControl), device.ordinal, stream));
+                ASSERT_TRUE(exact->launch());
+                std::array<std::int32_t, 3> observedWinners{};
+                ASSERT_TRUE(backend->deviceToHostOnStream(observedWinners.data(), i, sizeof(observedWinners), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                const auto vocab = static_cast<std::size_t>(geometry.vocab());
+                for (std::size_t row = 0; row < observedWinners.size(); ++row)
+                {
+                    const auto begin = wide.begin() + row * vocab;
+                    EXPECT_EQ(observedWinners[row], std::max_element(begin, begin + vocab) - begin);
+                }
                 ASSERT_NO_FATAL_FAILURE(readRing(before));
                 ASSERT_TRUE(backend->hostToDeviceOnStream(words, decisionInputs, sizeof(decisionInputs), device.ordinal, stream));
                 ASSERT_TRUE(backend->hostToDeviceOnStream(c, initialControl.data(), sizeof(initialControl), device.ordinal, stream));
