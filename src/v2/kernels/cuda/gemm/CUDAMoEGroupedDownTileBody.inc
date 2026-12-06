@@ -82,15 +82,15 @@
           if (directStreamable<CodebookId>(descriptor, A_int8, N, K))
           {
             // Streamed schedule; same per-cell arithmetic (see helper).
-            const uint8_t *const payloads[1] = {descriptor.payload};
-            const uint8_t *const planes[1] = {
-                reinterpret_cast<const uint8_t *>(::llaminar2::native_quantised_scale::metadataPlanes(descriptor).primary)};
             float cells[4];
             int group = 0, local = 0;
             const int tileBase = LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock;
             streamDirectTile<CodebookId, 1>(cells, group, local,
                 reinterpret_cast<unsigned char *>(LLAMINAR_IMMA_DIRECT_STAGE), A_int8, scales_A, K, k_partitions,
-                [&](int row) { return row < active_rows ? grouped_row_base + row : -1; }, payloads, planes, N, tileBase);
+                [&](int row) { return row < active_rows ? grouped_row_base + row : -1; }, descriptor.payload, descriptor.payload,
+                reinterpret_cast<const uint8_t *>(::llaminar2::native_quantised_scale::metadataPlanes(descriptor).primary),
+                reinterpret_cast<const uint8_t *>(::llaminar2::native_quantised_scale::metadataPlanes(descriptor).primary),
+                N, tileBase);
 #pragma unroll
             for (int e = 0; e < 4; ++e)
             {

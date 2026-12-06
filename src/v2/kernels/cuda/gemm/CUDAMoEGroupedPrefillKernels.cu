@@ -518,7 +518,7 @@ namespace
     template<uint8_t CodebookId, int NP, class RowOf>
     __device__ __forceinline__ void streamDirectTile(float (&total)[4], int &pr, int &local, unsigned char *ring,
         const int8_t *input, const float *scales, int k, int kPartitions, RowOf rowOf,
-        const uint8_t *const (&payload)[NP], const uint8_t *const (&scalePlane)[NP], int n, int colBase)
+        const uint8_t *payload0, const uint8_t *payload1, const uint8_t *scales0, const uint8_t *scales1, int n, int colBase)
     {
         using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
         constexpr int COLS = 64 / NP;
@@ -552,15 +552,18 @@ namespace
             {
                 const int u = tid - A_TASKS, q = u / (B_BYTES / 16), v = u % (B_BYTES / 16);
                 const int column = v / (PB / 16), chunk = v % (PB / 16), c = colBase + column;
+                // Scalar selection: a runtime-indexed pointer array would need a stack frame.
+                const uint8_t *base = q == 0 ? payload0 : payload1;
                 streamCopy<16>(stage + OFF_B + q * B_BYTES + column * PB + chunk * 16,
-                    c < n ? payload[q] + (static_cast<size_t>(block) * n + c) * PB + chunk * 16 : payload[q], c < n);
+                    c < n ? base + (static_cast<size_t>(block) * n + c) * PB + chunk * 16 : base, c < n);
             }
             else if (tid < A_TASKS + B_TASKS + S_TASKS)
             {
                 const int u = tid - A_TASKS - B_TASKS, q = u / (S_BYTES / 16), chunk = u % (S_BYTES / 16);
                 const int c = colBase + chunk * (16 / EB);
+                const uint8_t *base = q == 0 ? scales0 : scales1;
                 streamCopy<16>(stage + OFF_S + q * S_BYTES + chunk * 16,
-                    c < n ? scalePlane[q] + (static_cast<size_t>(block) * n + c) * EB : scalePlane[q], c < n);
+                    c < n ? base + (static_cast<size_t>(block) * n + c) * EB : base, c < n);
             }
             else if (tid < TASKS)
             {

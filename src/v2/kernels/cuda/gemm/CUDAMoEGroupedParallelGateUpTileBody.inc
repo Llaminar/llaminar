@@ -87,16 +87,15 @@
               gateDesc.codebook_id == upDesc.codebook_id)
           {
             // Streamed schedule; same per-cell arithmetic (see helper).
-            const uint8_t *const payloads[2] = {gateDesc.payload, upDesc.payload};
-            const uint8_t *const planes[2] = {
-                reinterpret_cast<const uint8_t *>(::llaminar2::native_quantised_scale::metadataPlanes(gateDesc).primary),
-                reinterpret_cast<const uint8_t *>(::llaminar2::native_quantised_scale::metadataPlanes(upDesc).primary)};
             float cells[4];
             int group = 0, local = 0;
             streamDirectTile<CodebookId, 2>(cells, group, local,
                 reinterpret_cast<unsigned char *>(LLAMINAR_IMMA_DIRECT_STAGE), A_int8, scales_A, K, k_partitions,
                 [&](int row) { return row < active_rows ? static_cast<int>(original_rows[row]) : -1; },
-                payloads, planes, N, LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock);
+                gateDesc.payload, upDesc.payload,
+                reinterpret_cast<const uint8_t *>(::llaminar2::native_quantised_scale::metadataPlanes(gateDesc).primary),
+                reinterpret_cast<const uint8_t *>(::llaminar2::native_quantised_scale::metadataPlanes(upDesc).primary),
+                N, LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock);
             float *projections = reinterpret_cast<float *>(shared_storage);
 #pragma unroll
             for (int e = 0; e < 4; ++e)
