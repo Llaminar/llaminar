@@ -702,6 +702,7 @@ void verifyOriginalCUDAOwners(Proof proof)
             DeepSeekV4VerifierWorkspaceGeometry{device, 3, targetConfig.heads(), targetConfig.headDim(), targetConfig.indexerTopK()});
         verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(targetConfig, *verifierLayout);
         verifierRoots.push_back(tapeStorage);
+        verifierRoots.push_back(ringStorage);
         for (const auto &entry : verifierRoots)
             plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, entry.descriptor.sizeBytes());
     }
@@ -881,7 +882,12 @@ void verifyOriginalCUDAOwners(Proof proof)
                     TransferEngine::publishDeviceWrite(pool, device, stream);
                 }
                 auto verifier = target->makeCUDAExactVerifier(arena, verifierLayout);
-                verifier->sealCUDAPrefillHCTape(std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar)));
+                auto paired = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar));
+                verifier->sealCUDAPrefillHCTape(paired);
+                auto *draftRing = dynamic_cast<TensorBase *>(arena.getTensor(ringStorage.id));
+                ASSERT_TRUE(draftRing && draftRing->gpu_data_ptr());
+                kernels->zeroBank(draftRing->gpu_data_ptr(), draftRing->size_bytes(), stream);
+                TransferEngine::publishDeviceWrite(draftRing, device, stream);
                 const auto &grouped = verifier->config();
                 auto graphs = verifier->buildCUDAExactVerifierFamily(*runner->inferenceState().kv_cache, stream);
                 ASSERT_EQ(graphs.size(), 3u);
@@ -907,10 +913,15 @@ void verifyOriginalCUDAOwners(Proof proof)
                 auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, device));
                 ASSERT_TRUE(receiptRows);
                 auto publisher = verifier->buildCUDAAcceptedBankLeaf(*cache);
+                ComputeGraph draftCommit;
+                auto draftStage = DSparkCUDACommittedContext::makeAcceptedStage(paired, arena, verifierLayout->geometry().maxRows);
+                const auto draftName = draftStage->name();
+                draftCommit.addNode(draftName, std::move(draftStage), device);
+                draftCommit.setTerminalNode(draftName);
                 WorkspaceAllocator allocator(memory);
                 ASSERT_TRUE(allocator.allocateForGraphFamily(graphs.back(), Role::GroupedVerifier,
                     {{.graph = &graphs[0], .role = Role::GroupedVerifier}, {.graph = &graphs[1], .role = Role::GroupedVerifier},
-                     {.graph = &publisher, .role = Role::GroupedVerifier}},
+                     {.graph = &publisher, .role = Role::GroupedVerifier}, {.graph = &draftCommit, .role = Role::GroupedVerifier}},
                     {.max_seq_len = 3, .serial_family_max_rows = 3, .serial_family_max_compact_rows = 3,
                      .n_heads = geometry.heads(), .head_dim = geometry.headDim(), .d_model = geometry.hidden(),
                      .vocab_size = geometry.vocab(), .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
@@ -932,6 +943,8 @@ void verifyOriginalCUDAOwners(Proof proof)
                 ASSERT_TRUE(acceptedParent);
                 auto publication = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(publication && executor.captureRetainedGraphFragment(publisher, ctx.get(), publication.get(), "original accepted verifier banks"));
+                auto draftPublication = acceptedParent->createOrderedTimelineFragment();
+                ASSERT_TRUE(draftPublication && executor.captureRetainedGraphFragment(draftCommit, ctx.get(), draftPublication.get(), "accepted draft context"));
                 auto advance = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(advance && advance->beginCapture());
                 try
@@ -946,6 +959,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 ASSERT_TRUE(advance->endCapture());
                 const std::array steps{
                     GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
+                    GPUOrderedTimelineStep{.name = "accepted draft context", .capture = draftPublication.get()},
                     GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()}};
                 ASSERT_TRUE(acceptedParent->buildOrderedTimelineTransaction(steps));
                 ASSERT_TRUE(acceptedParent->instantiate());
@@ -1059,6 +1073,17 @@ void verifyOriginalCUDAOwners(Proof proof)
                 arena.markWritten(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, device, stream);
                 ASSERT_TRUE(acceptedParent->launch());
                 ASSERT_NO_FATAL_FAILURE(readRing(after));
+                const auto layout = paired->manifest().contextLayout();
+                std::vector<std::uint8_t> draftBytes(layout.ringBytes());
+                ASSERT_TRUE(backend->deviceToHostOnStream(draftBytes.data(), draftRing->gpu_data_ptr(),
+                    draftBytes.size(), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                for (std::size_t layer = 0; layer < paired->manifest().stages(); ++layer)
+                {
+                    const auto stage = std::span(draftBytes).subspan(layer * layout.stageBytes(), layout.stageBytes());
+                    EXPECT_TRUE(std::ranges::any_of(stage.first(layout.entryBytes()), [](auto byte) { return byte != 0; }));
+                    EXPECT_TRUE(std::ranges::all_of(stage.subspan(layout.entryBytes()), [](auto byte) { return byte == 0; }));
+                }
                 const auto *state = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache->auxiliaryState());
                 ASSERT_TRUE(state);
                 for (int layer = 0; layer < grouped.n_layers; ++layer)

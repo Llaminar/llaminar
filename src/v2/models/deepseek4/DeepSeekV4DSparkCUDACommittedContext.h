@@ -36,5 +36,21 @@ public:
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(
         std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int bucketRows);
+
+    /**
+     * @brief Publish accepted verifier rows using the same native FC/KV program.
+     * @param owner Prepared original CUDA sidecar.
+     * @param arena Exact admitted paired arena.
+     * @param maxRows Maximum verifier width; the accepted count owns live work.
+     * @return Cold stage that writes only accepted draft context before frontier publication.
+     */
+    [[nodiscard]] static std::unique_ptr<IComputeStage> makeAcceptedStage(
+        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int maxRows);
+
+private:
+    enum class Source { CountedPrefill, AcceptedVerifier };
+    /** @brief Resolve typed source roots and authenticate their common PMA owner. */
+    static std::unique_ptr<IComputeStage> bindStage(
+        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int rows, Source source);
 };
 } // namespace llaminar2::deepseek4

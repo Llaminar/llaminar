@@ -109,6 +109,8 @@ Footprint quote(const DeepSeekV4DSparkManifest &m, DeviceId device, int bucketRo
 struct Operands
 {
     TensorBase *capture, *count, *positions, *ring;
+    B countId, positionsId;
+    std::size_t countWord;
 };
 
 /** @brief One original immutable GEMM encoding and its bound FP32 gain. */
@@ -173,7 +175,7 @@ public:
         for (const auto &p : projections_) exec.requirePreparedInput(p.gain);
         exec.requirePreparedOutput(operands_.ring);
         const auto &m = owner_->manifest();
-        const auto *count = static_cast<const std::int32_t *>(operands_.count->gpu_data_ptr());
+        const auto *count = static_cast<const std::int32_t *>(operands_.count->gpu_data_ptr()) + operands_.countWord;
         const backend::DSparkCommittedQ8Rows rows(count, bucket_, footprint_.pitch);
         const DSparkCommittedSuffixSource source{count, static_cast<const std::int32_t *>(operands_.positions->gpu_data_ptr()),
             bucket_, m.window(), m.contextLimit()};
@@ -230,7 +232,7 @@ public:
     StageBufferContract bufferContract() const override
     {
         auto out = StageBufferContract::build().addInput(B::DSPARK_CONTEXT_CAPTURE, "FP32")
-            .addInput(B::PREFILL_CHUNK_GEOMETRY, "INT32").addInput(B::PREFILL_CHUNK_POSITION_IDS, "INT32")
+            .addInput(operands_.countId, "INT32").addInput(operands_.positionsId, "INT32")
             .addInOut(B::DSPARK_RING, "INT32");
         for (const auto &p : projections_) out.addWeight(p.gain);
         return out;
@@ -243,7 +245,8 @@ public:
         auto h = 1469598103934665603ULL;
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
         mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
-        mix(bucket_); mix(footprint_.pitch); mix(footprint_.sites);
+        mix(bucket_); mix(footprint_.pitch); mix(footprint_.sites); mix(operands_.countWord);
+        mix(static_cast<std::uint64_t>(operands_.countId)); mix(static_cast<std::uint64_t>(operands_.positionsId));
         for (auto *root : roots()) mix(reinterpret_cast<std::uintptr_t>(root));
         for (const auto &p : projections_) { mix(reinterpret_cast<std::uintptr_t>(p.engine)); mix(p.schedule.partitions()); }
         return h ? h : 1;
@@ -333,6 +336,18 @@ WorkspaceRequirements DSparkCUDACommittedContext::quoteWorkspace(const DeepSeekV
 std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeStage(
     std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int bucketRows)
 {
+    return bindStage(std::move(owner), arena, bucketRows, Source::CountedPrefill);
+}
+
+std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeAcceptedStage(
+    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int maxRows)
+{
+    return bindStage(std::move(owner), arena, maxRows, Source::AcceptedVerifier);
+}
+
+std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::bindStage(
+    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int bucketRows, Source source)
+{
 #ifdef HAVE_CUDA
     require(owner && arena.isAllocated(), "context requires its materialized paired arena and sidecar");
     const auto device = owner->device();
@@ -345,11 +360,16 @@ std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeStage(
     };
     const auto ring = declareRing(m, device);
     require(bucketRows > 0 && bucketRows <= m.contextLimit(), "invalid counted bucket");
+    const bool verifier = source == Source::AcceptedVerifier;
+    require(!verifier || bucketRows <= m.window(), "accepted verifier tape must retain every offered row");
+    const auto count = verifier ? B::DSPARK_VERIFY_ACCEPTED_COUNTS : B::PREFILL_CHUNK_GEOMETRY;
+    const auto positions = verifier ? B::MTP_VERIFIER_POSITION_IDS : B::PREFILL_CHUNK_POSITION_IDS;
     Operands operands{
         root(B::DSPARK_CONTEXT_CAPTURE, TensorType::FP32, static_cast<std::size_t>(m.window()) * m.captureWidth() * sizeof(float)),
-        root(B::PREFILL_CHUNK_GEOMETRY, TensorType::INT32, 2u * sizeof(std::int32_t)),
-        root(B::PREFILL_CHUNK_POSITION_IDS, TensorType::INT32, static_cast<std::size_t>(bucketRows) * sizeof(std::int32_t)),
-        root(B::DSPARK_RING, TensorType::INT32, ring.descriptor.sizeBytes())};
+        root(count, TensorType::INT32, 2u * sizeof(std::int32_t)),
+        root(positions, TensorType::INT32, static_cast<std::size_t>(bucketRows) * sizeof(std::int32_t)),
+        root(B::DSPARK_RING, TensorType::INT32, ring.descriptor.sizeBytes()),
+        count, positions, verifier ? 1u : 0u};
     require(operands.count != operands.positions && operands.count->size_bytes() == 2u * sizeof(std::int32_t) &&
         operands.capture->shape() == std::vector<std::size_t>{static_cast<std::size_t>(m.window()), static_cast<std::size_t>(m.captureWidth())} &&
         operands.ring->shape() == ring.descriptor.shape && operands.ring != operands.positions, "inconsistent suffix/ring root geometry");
@@ -358,7 +378,7 @@ std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeStage(
     for (auto *t : {operands.capture, operands.ring}) TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), device);
     return std::make_unique<CountedContext>(std::move(owner), operands, bucketRows);
 #else
-    (void)owner; (void)arena; (void)bucketRows;
+    (void)owner; (void)arena; (void)bucketRows; (void)source;
     throw std::invalid_argument("DeepSeek-V4 CUDA committed context requires the native CUDA backend");
 #endif
 }
