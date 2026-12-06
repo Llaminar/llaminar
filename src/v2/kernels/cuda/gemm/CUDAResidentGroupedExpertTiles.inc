@@ -54,9 +54,11 @@ namespace
 #define LLAMINAR_IMMA_COLUMN_TILE static_cast<int>(columnTile)
 #define LLAMINAR_IMMA_DOWN_SUMS static_assert(!kStreamContributions); auto *streamed_sums = &scratch.unusedStreamedSum
 #define LLAMINAR_IMMA_DOWN_DOTS auto *streamed_dots = &scratch.unusedStreamedDot
+#define LLAMINAR_IMMA_RESIDENT_DOWN
 #define LLAMINAR_IMMA_DOWN_STORAGE static_assert(kOperandBytes / sizeof(uint32_t) + kStagedMetadataWords <= sizeof(scratch.storage) / sizeof(uint32_t)); auto *shared_storage = scratch.storage
 #include "CUDAMoEGroupedDownTileBody.inc"
 #undef LLAMINAR_IMMA_DOWN_STORAGE
+#undef LLAMINAR_IMMA_RESIDENT_DOWN
 #undef LLAMINAR_IMMA_DOWN_DOTS
 #undef LLAMINAR_IMMA_DOWN_SUMS
 #undef LLAMINAR_IMMA_COLUMN_TILE

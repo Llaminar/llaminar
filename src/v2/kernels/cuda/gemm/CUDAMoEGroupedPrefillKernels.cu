@@ -173,6 +173,42 @@ namespace
 #endif
     }
 
+    /** @brief Symmetric formats whose packed words map directly to one lane's K32 operands. */
+    template<uint8_t CodebookId>
+    inline constexpr bool kDirectGroupedFragments = CodebookId == llaminar2::kNativeQuantisedMXFP4Codebook ||
+        CodebookId == llaminar2::kNativeQuantisedQ8ExecutionCodebook;
+
+    /** @brief One lane's original K32 fragments from live Q8 or MXFP4 operands. */
+    template<uint8_t CodebookId>
+    __device__ __forceinline__ void loadDirectGroupedFragments(uint32_t (&a)[4], uint32_t (&b)[2],
+        const int8_t *input, int k, int block, int row0, int row1,
+        const uint8_t *payload, int n, int column, int lane)
+    {
+        using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
+        static_assert(kDirectGroupedFragments<CodebookId> && !Traits::is_dual_scale && !Traits::is_asymmetric);
+        const int sub = lane & 3;
+        const auto x = [&](int row, int half) -> uint32_t {
+            if (row < 0) return 0;
+            const auto offset = static_cast<size_t>(row) * k + block * kQuantBlock + sub * 4 + half * 16;
+            return *reinterpret_cast<const uint32_t *>(input + offset);
+        };
+        a[0] = x(row0, 0); a[1] = x(row1, 0); a[2] = x(row0, 1); a[3] = x(row1, 1);
+        b[0] = b[1] = 0;
+        if (column < n)
+        {
+            const auto *tile = payload + (static_cast<size_t>(block) * n + column) * Traits::payload_bytes;
+            const auto *words = reinterpret_cast<const uint32_t *>(tile);
+            if constexpr (Traits::is_nibble_lut)
+                llaminar2::cuda_native_quantised::nibble_lut_decode_word<CodebookId>(words[sub], b[0], b[1]);
+            else
+            {
+                static_assert(Traits::payload_bytes == 32);
+                b[0] = words[sub];
+                b[1] = words[sub + 4];
+            }
+        }
+    }
+
     /** Load one column-major 32x8 signed-INT8 B fragment from shared memory. */
     __device__ __forceinline__ void loadMmaB(
         uint32_t fragment[2],
@@ -307,6 +343,13 @@ namespace
                 : llaminar2::cuda_native_quantised::fp16_bits_to_float(words.primary);
             return llaminar2::device_native_quantised_contract::singleScaleBlock(
                 dot_lo, scale, activation_scale);
+        }
+        if constexpr (kDirectGroupedFragments<CodebookId>)
+        {
+            // Symmetric Q8/MXFP4 contributions do not consume activation sums.
+            const float scale = llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<CodebookId>(
+                words.primary, words.secondary);
+            return llaminar2::device_native_quantised_contract::singleScaleBlock(dot_lo, scale, activation_scale);
         }
         const uint16_t secondary_bits = words.secondary;
         const uint32_t emin_bits = words.emin;

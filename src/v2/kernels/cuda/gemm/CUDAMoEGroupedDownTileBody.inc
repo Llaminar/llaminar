@@ -71,6 +71,11 @@
                 streamed_sums[element * kStreamThreads + stream_lane] = 0.0f;
         }
 
+#ifdef LLAMINAR_IMMA_RESIDENT_DOWN
+        constexpr bool directFragments = kDirectGroupedFragments<CodebookId>;
+#else
+        constexpr bool directFragments = false;
+#endif
         for (int partition = 0; partition < k_partitions; ++partition)
         {
             float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -87,6 +92,17 @@
 
             for (int block = block_begin; block < block_end; ++block)
             {
+                uint32_t a_fragment[4], b_fragment[2];
+                if constexpr (directFragments)
+                {
+                    const int r = lane / 4;
+                    loadDirectGroupedFragments<CodebookId>(a_fragment, b_fragment, A_int8, K, block,
+                        r < active_rows ? grouped_row_base + r : -1,
+                        r + 8 < active_rows ? grouped_row_base + r + 8 : -1,
+                        descriptor.payload, N, column_base + r, lane);
+                }
+                else
+                {
                 /*
                  * Threads 0..31 issue exactly the 32 aligned vector loads that
                  * cover a 16x32 activation tile. Tail rows are explicit zeroes,
@@ -139,8 +155,6 @@
                 }
                 __syncthreads();
 
-                uint32_t a_fragment[4];
-                uint32_t b_fragment[2];
                 loadMmaA(
                     a_fragment,
                     reinterpret_cast<const int *>(shared_a),
@@ -149,6 +163,7 @@
                     b_fragment,
                     reinterpret_cast<const int *>(shared_b),
                     lane);
+                }
 
                 int32_t dot_lo[4] = {0, 0, 0, 0};
                 int32_t dot_hi[4] = {0, 0, 0, 0};
@@ -238,7 +253,7 @@
                             const uint8_t *payload =
                                 descriptor.payload + linear * kPayloadBytes;
                             contribution = contributionFromMma<CodebookId, decltype(metadata_form)>(
-                                    shared_a + local_row * kQuantBlock,
+                                    directFragments ? nullptr : shared_a + local_row * kQuantBlock,
                                     low_dot,
                                     high_dot,
                                     payload,
@@ -261,7 +276,7 @@
                                                                                                accumulate_elements);
                 // Retire every contribution read (including CB13's aliased B
                 // dots) before the next block decodes fresh operand bytes.
-                __syncthreads();
+                if constexpr (!directFragments) __syncthreads();
             }
 
 #pragma unroll

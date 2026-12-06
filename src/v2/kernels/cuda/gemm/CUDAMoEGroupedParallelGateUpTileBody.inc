@@ -73,6 +73,11 @@
             (blocks_per_row + k_partitions - 1) / k_partitions;
         float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+#ifdef LLAMINAR_IMMA_DEFER_PARALLEL_EPILOGUE
+        constexpr bool directFragments = kDirectGroupedFragments<CodebookId>;
+#else
+        constexpr bool directFragments = false;
+#endif
         for (int partition = 0; partition < k_partitions; ++partition)
         {
             float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -83,6 +88,19 @@
 
             for (int block = block_begin; block < block_end; ++block)
             {
+                uint32_t a_fragment[4], b_fragment[2];
+                if constexpr (directFragments)
+                {
+                    // The m16n8k32 fragment lane map is independent of CTA residency.
+                    // No warp consumes another warp's activation/weight staging.
+                    const int r = lane / 4;
+                    loadDirectGroupedFragments<CodebookId>(a_fragment, b_fragment, A_int8, K, block,
+                        r < active_rows ? original_rows[r] : -1,
+                        r + 8 < active_rows ? original_rows[r + 8] : -1,
+                        descriptor.payload, N, column_base + r, lane);
+                }
+                else
+                {
                 if (threadIdx.x < 32)
                 {
                     const int local_row = static_cast<int>(threadIdx.x) >> 1;
@@ -108,8 +126,6 @@
                     lane);
                 __syncthreads();
 
-                uint32_t a_fragment[4];
-                uint32_t b_fragment[2];
                 loadMmaA(
                     a_fragment,
                     reinterpret_cast<const int *>(shared_a),
@@ -118,6 +134,7 @@
                     b_fragment,
                     reinterpret_cast<const int *>(shared_b),
                     lane);
+                }
 
                 int32_t dot_lo[4] = {0, 0, 0, 0};
                 int32_t dot_hi[4] = {0, 0, 0, 0};
@@ -151,7 +168,7 @@
                         static_cast<size_t>(original_rows[local_row]) * blocks_per_row +
                         block];
                     const float contribution = contributionFromMma<CodebookId>(
-                        shared_a + local_row * kQuantBlock,
+                        directFragments ? nullptr : shared_a + local_row * kQuantBlock,
                         dot_lo[element],
                         dot_hi[element],
                         payload,
@@ -162,7 +179,7 @@
                         partial[element],
                         contribution);
                 }
-                __syncthreads();
+                if constexpr (!directFragments) __syncthreads();
             }
 
 #pragma unroll
