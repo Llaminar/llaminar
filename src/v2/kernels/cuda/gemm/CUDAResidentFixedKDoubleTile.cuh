@@ -266,6 +266,24 @@ __device__ __forceinline__ void registerTile(const Projection &p,
     }
 }
 
+
+/**
+ * @brief FP64 m16n8k8: D(16x8) += A(16x8) B(8x8). Equal, bit for bit, to two ascending k4 m8n8k4 steps
+ * on each 8-row half (receipts/dmma-shape-probe), at twice the sm_90 issue rate of m8n8k4.
+ * Lane (g = lane/4, t = lane%4): a = {A[g][t], A[g+8][t], A[g][t+4], A[g+8][t+4]}, b = {B[t][g], B[t+4][g]},
+ * d = {C[g][2t], C[g][2t+1], C[g+8][2t], C[g+8][2t+1]}.
+ */
+__device__ __forceinline__ void mma16x8x8(double (&d)[4], const double (&a)[4], const double (&b)[2])
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f64.f64.f64.f64 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+d"(d[0]), "+d"(d[1]), "+d"(d[2]), "+d"(d[3])
+        : "d"(a[0]), "d"(a[1]), "d"(a[2]), "d"(a[3]), "d"(b[0]), "d"(b[1]));
+#else
+    __trap(); // The FP64 fixed-K policy is admitted only on counted Hopper.
+#endif
+}
+
 /** @brief 16-byte cp.async with zero fill when @p valid is false (the source is then never read). */
 __device__ __forceinline__ void copyAsync16(void *smem, const void *gmem, bool valid)
 {
@@ -322,11 +340,12 @@ __device__ __forceinline__ void asyncTile(const Projection &p,
         if (i < stages) issueStage(bank, i, p, weights, i, firstRow, liveRows, firstColumn);
         asm volatile("cp.async.commit_group;");
     }
-    float f[2][2][2] = {};
+    // f[j][e]: cell (rowBase + quad + (e / 2) * 8, colBase + j * 8 + kLane * 2 + e % 2).
+    float f[2][4] = {};
     unsigned s = 0;
     for (int partition = 0; partition < contract::kPartitions; ++partition)
     {
-        double d[2][2][2] = {};
+        double d[2][4] = {};
         const unsigned end = static_cast<unsigned>(contract::partitionBegin(partition + 1, blocks)) * (kBlock / kStage);
         for (; s < end; ++s)
         {
@@ -337,52 +356,53 @@ __device__ __forceinline__ void asyncTile(const Projection &p,
             asm volatile("cp.async.commit_group;");
             const unsigned slot = s % kAsyncStages;
 #pragma unroll
-            for (unsigned unit = 0; unit < kStage / 4u; ++unit)
+            for (unsigned unit = 0; unit < kStage / 8u; ++unit)
             {
-                const unsigned x = unit * 4u + kLane;
-                double a[2], b[2];
+                // Two ascending k4 units per k8 step: x and x + 4.
+                double a[4], b[2][2];
 #pragma unroll
-                for (unsigned i = 0; i < 2u; ++i)
+                for (unsigned i = 0; i < 4u; ++i)
                 {
-                    const unsigned r = rowBase + i * 8u + quad, c = colBase + i * 8u + quad;
-                    const float fA = bank.a[slot][r][aChunk(r, x / 4u) * 4u + x % 4u];
-                    const float fB = __uint_as_float(
-                        static_cast<std::uint32_t>(bank.b[slot][c][bChunk(c, x / 8u) * 8u + x % 8u]) << 16);
-                    asm("cvt.f64.f32 %0, %1;" : "=d"(a[i]) : "f"(fA));
-                    asm("cvt.f64.f32 %0, %1;" : "=d"(b[i]) : "f"(fB));
+                    const unsigned r = rowBase + quad + (i & 1u) * 8u, x = unit * 8u + kLane + (i / 2u) * 4u;
+                    asm("cvt.f64.f32 %0, %1;" : "=d"(a[i]) : "f"(bank.a[slot][r][aChunk(r, x / 4u) * 4u + x % 4u]));
                 }
 #pragma unroll
-                for (unsigned i = 0; i < 2u; ++i)
+                for (unsigned j = 0; j < 2u; ++j)
 #pragma unroll
-                    for (unsigned j = 0; j < 2u; ++j)
-                        mma(d[i][j][0], d[i][j][1], a[i], b[j]);
+                    for (unsigned h = 0; h < 2u; ++h)
+                    {
+                        const unsigned c = colBase + j * 8u + quad, x = unit * 8u + kLane + h * 4u;
+                        const float fB = __uint_as_float(
+                            static_cast<std::uint32_t>(bank.b[slot][c][bChunk(c, x / 8u) * 8u + x % 8u]) << 16);
+                        asm("cvt.f64.f32 %0, %1;" : "=d"(b[j][h]) : "f"(fB));
+                    }
+#pragma unroll
+                for (unsigned j = 0; j < 2u; ++j) mma16x8x8(d[j], a, b[j]);
             }
         }
 #pragma unroll
-        for (unsigned i = 0; i < 2u; ++i)
+        for (unsigned j = 0; j < 2u; ++j)
 #pragma unroll
-            for (unsigned j = 0; j < 2u; ++j)
-#pragma unroll
-                for (unsigned e = 0; e < 2u; ++e)
-                {
-                    const float u = __double2float_rn(d[i][j][e]);
-                    f[i][j][e] = partition == 0 ? u : __fadd_rn(f[i][j][e], u);
-                }
+            for (unsigned e = 0; e < 4u; ++e)
+            {
+                const float u = __double2float_rn(d[j][e]);
+                f[j][e] = partition == 0 ? u : __fadd_rn(f[j][e], u);
+            }
     }
     asm volatile("cp.async.wait_group 0;");
     __syncthreads(); // the caller may reuse the ring for its next task
 #pragma unroll
-    for (unsigned i = 0; i < 2u; ++i)
+    for (unsigned h = 0; h < 2u; ++h)
     {
-        const unsigned row = rowBase + i * 8u + quad;
+        const unsigned row = rowBase + quad + h * 8u;
         if (row >= liveRows) continue;
         const auto out = static_cast<std::size_t>(firstRow + row) * p.output_stride;
 #pragma unroll
         for (unsigned j = 0; j < 2u; ++j)
         {
             const unsigned col = firstColumn + colBase + j * 8u + kLane * 2u;
-            if (col < n) p.output[out + col] = f[i][j][0];
-            if (col + 1u < n) p.output[out + col + 1u] = f[i][j][1];
+            if (col < n) p.output[out + col] = f[j][h * 2u];
+            if (col + 1u < n) p.output[out + col + 1u] = f[j][h * 2u + 1u];
         }
     }
 }
