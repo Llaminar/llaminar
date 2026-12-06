@@ -367,19 +367,14 @@ namespace
         {
             struct
             {
-                alignas(16) float4 sS[128][4];         //  8,192 B (incoming S_c[k][v], BV=16 -> 96 CTAs = 1 wave on 4xMI50!)
-                alignas(16) float2 sWQ[16][65];        //  8,320 B (BK=16 packed {W, Q}, 100% 64B cache-line coalesced, 0 bank conflicts!)
-            } a; // 8,192 + 8,320 = 16,512 B <= 21,504 B!
+                alignas(16) float4 sS[128][4];         //  8,192 B (incoming S_c[k][v], BV=16 -> 96 CTAs = 1 wave on 4xMI50; W & Q broadcast via quad-DPP!)
+            } a; // 8,192 B <= 21,504 B!
             struct
             {
-                alignas(16) float4 sU[64][4];          //  4,096 B (resident U_corr[64][16]!)
-                union
-                {
-                    alignas(16) float sQKT[64][65];    // 16,640 B (lower-tri M_c[64][65], 0 bank conflicts!)
-                    alignas(16) float4 sK[2][16][32];  // 16,384 B (double-buffered BJ=16 K_dec tile)
-                };
-            } b; // 4,096 + 16,640 = 20,736 B <= 21,504 B!
-        } wy_state; // 20,736 B (zero-S_hist 0-ULP BV=16 BK=16 fused carry + readout, 3 CTAs/CU on gfx906!)
+                alignas(16) float4 sU[64][4];          //  4,096 B (resident U_corr[64][16]; M_c broadcast via quad-DPP!)
+                alignas(16) float4 sK[2][16][32];      // 16,384 B (double-buffered BJ=16 K_dec tile, K[0..15] overlapped with Phase O!)
+            } b; // 4,096 + 16,384 = 20,480 B <= 21,504 B!
+        } wy_state; // 20,480 B (zero-S_hist 0-ULP Quad-DPP BV=16 fused carry + readout, 3 CTAs/CU on gfx906!)
         struct
         {
             alignas(16) float4 sA[2][16][17];

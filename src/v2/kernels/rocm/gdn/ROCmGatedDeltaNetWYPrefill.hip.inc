@@ -609,45 +609,50 @@ void rocm_gdn_wy_fused_carry_output_bv8_kernel(
             }
         }
 
-        // Phase B: S = exp(g_end) * S + K_dec^T @ U_corr (double-buffered BJ=16, 2x2 register tile).
-        auto loadK16 = [&](int jb, float4& v0, float4& v1) __attribute__((always_inline)) {
-            const int r0 = tid >> 5;
-            const int k4 = tid & 31;
-            if (jb + r0 < clen)
+        // Phase B: S = exp(g_end) * S + K_dec^T @ U_corr (zero-stall double-buffered BJ=16, 2x2 register tile).
+        // Defer `kd` multiply into stageK16 so global_load_dwordx4 overlaps the j-loop without vmcnt(0) stalls.
+        const int kr0 = tid >> 5;
+        const int kk4 = tid & 31;
+        auto loadK16Raw = [&](int jb, float4& v0, float4& v1, float& kd0, float& kd1) __attribute__((always_inline)) {
+            if (jb + kr0 < clen)
             {
-                const float kd = gm[C + jb + r0];
+                kd0 = gm[C + jb + kr0];
                 v0 = *reinterpret_cast<const float4*>(
-                    K + static_cast<size_t>(t0 + jb + r0) * static_cast<size_t>(qk_stride) + static_cast<size_t>(h) * DK + k4 * 4);
-                v0.x *= kd; v0.y *= kd; v0.z *= kd; v0.w *= kd;
+                    K + static_cast<size_t>(t0 + jb + kr0) * static_cast<size_t>(qk_stride) + static_cast<size_t>(h) * DK + kk4 * 4);
             }
             else
             {
+                kd0 = 0.0f;
                 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
-            if (jb + r0 + 8 < clen)
+            if (jb + kr0 + 8 < clen)
             {
-                const float kd = gm[C + jb + r0 + 8];
+                kd1 = gm[C + jb + kr0 + 8];
                 v1 = *reinterpret_cast<const float4*>(
-                    K + static_cast<size_t>(t0 + jb + r0 + 8) * static_cast<size_t>(qk_stride) + static_cast<size_t>(h) * DK + k4 * 4);
-                v1.x *= kd; v1.y *= kd; v1.z *= kd; v1.w *= kd;
+                    K + static_cast<size_t>(t0 + jb + kr0 + 8) * static_cast<size_t>(qk_stride) + static_cast<size_t>(h) * DK + kk4 * 4);
             }
             else
             {
+                kd1 = 0.0f;
                 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         };
-        float4 k0v, k1v;
-        loadK16(0, k0v, k1v);
+        auto stageK16 = [&](int buf, const float4& v0, const float4& v1, float kd0, float kd1) __attribute__((always_inline)) {
+            smem.b.sK[buf][kr0][kk4] = make_float4(v0.x * kd0, v0.y * kd0, v0.z * kd0, v0.w * kd0);
+            smem.b.sK[buf][kr0 + 8][kk4] = make_float4(v1.x * kd1, v1.y * kd1, v1.z * kd1, v1.w * kd1);
+        };
+        float4 k0v{}, k1v{};
+        float kd0 = 0.0f, kd1 = 0.0f;
+        loadK16Raw(0, k0v, k1v, kd0, kd1);
         __syncthreads();
-        smem.b.sK[0][tid >> 5][tid & 31] = k0v;
-        smem.b.sK[0][(tid >> 5) + 8][tid & 31] = k1v;
+        stageK16(0, k0v, k1v, kd0, kd1);
         __syncthreads();
         cur = 0;
         #pragma unroll 1
         for (int jb = 0; jb < clen; jb += 16)
         {
             if (jb + 16 < clen)
-                loadK16(jb + 16, k0v, k1v);
+                loadK16Raw(jb + 16, k0v, k1v, kd0, kd1);
             const int jlim = min(16, clen - jb);
             #pragma unroll 4
             for (int j = 0; j < jlim; ++j)
@@ -660,8 +665,7 @@ void rocm_gdn_wy_fused_carry_output_bv8_kernel(
             if (jb + 16 < clen)
             {
                 cur ^= 1;
-                smem.b.sK[cur][tid >> 5][tid & 31] = k0v;
-                smem.b.sK[cur][(tid >> 5) + 8][tid & 31] = k1v;
+                stageK16(cur, k0v, k1v, kd0, kd1);
                 __syncthreads();
             }
         }
