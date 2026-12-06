@@ -126,6 +126,13 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
      * `gridBarrier1024<false>` (omitting `s_dcache_inv` to keep `bank`/`rt`/`inv` hot in K$).
      */
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    __device__ __forceinline__ uint4 loadBufL1D4(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        using U4 = std::uint32_t __attribute__((ext_vector_type(4)));
+        const U4 r = __builtin_amdgcn_raw_buffer_load_b128(rsrc, byte_off, 0, 0);
+        return make_uint4(r[0], r[1], r[2], r[3]);
+    }
+
     __device__ __forceinline__ std::uint32_t loadBufL1D32(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
     {
         return static_cast<std::uint32_t>(__builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_off, 0, 0));
