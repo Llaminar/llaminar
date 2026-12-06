@@ -275,8 +275,8 @@ void verifyIngress()
                 committed, layerWeights, *store, live, {device, frontier, 1}, {device, frontier, static_cast<std::size_t>(live)},
                 {normalized, lowQId, queryId, keyId, idxQueryId, idxWeightsId, outputId, lowOutId, projectedId}, "norm");
             EXPECT_FALSE(graph.getNode("mix"));
-            EXPECT_TRUE(edges.output.empty());
-            graph.setTerminalNode(edges.tentative.attention);
+            EXPECT_FALSE(graph.getNode(deepSeekV4VerifierProjectionPrefix(static_cast<int>(layer)) + "wo_a"));
+            graph.setTerminalNode(edges.output);
             return graph;
         };
         auto grouped = build(width), smaller = build(1);
@@ -333,17 +333,25 @@ void verifyIngress()
         ASSERT_TRUE(executor.captureRetainedGraphFragment(grouped, ctx.get(), g.get(), "grouped verifier ingress"));
         ASSERT_TRUE(executor.captureRetainedGraphFragment(smaller, ctx.get(), one.get(), "singleton verifier ingress"));
         ASSERT_TRUE(g->instantiate() && one->instantiate());
-        std::vector<float> first(guards.size());
+        std::vector<float> first, firstOutput, actualOutput(maxRows * terminalCols);
         for (auto *capture : {g.get(), one.get(), g.get()})
         {
             reset(); ASSERT_TRUE(capture->launch()); observe(interval.root, std::span(actual));
             auto old = ring; observe(rawId, std::span(old)); EXPECT_EQ(ring, old);
             const auto start = interval.view.offsetBytes/sizeof(float);
             EXPECT_NE(actual[start], poison);
+            observe(terminalID, std::span(actualOutput));
+            ASSERT_TRUE(std::isfinite(actualOutput[0]));
             if (capture == one.get())
+            {
                 EXPECT_EQ(std::memcmp(first.data()+start, actual.data()+start, cols*sizeof(float)), 0);
-            else if (first[start] == 0.f) first = actual;
-            else EXPECT_EQ(first, actual);
+                EXPECT_EQ(std::memcmp(firstOutput.data(), actualOutput.data(), terminalCols*sizeof(float)), 0);
+            }
+            else if (first.empty()) { first = actual; firstOutput = actualOutput; }
+            else {
+                EXPECT_EQ(first, actual);
+                EXPECT_EQ(std::memcmp(firstOutput.data(), actualOutput.data(), width*terminalCols*sizeof(float)), 0);
+            }
         }
     };
     permit.worker()->submitAndWait([&] { run(permit.worker().get()); });

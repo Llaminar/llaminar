@@ -35,6 +35,9 @@ namespace llaminar2::deepseek4
         GraphNodeRef raw; ///< Optional original counted raw store ordered after attention.
     };
 
+    /** @brief Contract the verifier's original local Wo pair without committing residual or cache state. */
+    void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection);
+
     /**
      * @brief Contract the participant's projection producers only, preserving the explicit native sum.
      * @param graph Original local attention DAG with its collective and downstream HC consumer.

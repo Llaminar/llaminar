@@ -356,9 +356,41 @@ namespace llaminar2::deepseek4::cuda
 #endif
     }
 
+    PrefillAttentionPartialProgram PrefillAttentionPartialProgram::prepareExact(DeviceId device, int liveRows,
+        const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration)
+    {
+#if CUDART_VERSION >= 13000
+        if (liveRows <= 0 || binding.raw)
+            throw std::invalid_argument("DeepSeek-V4 verifier output requires fixed rows without committed ring publication");
+        const auto rows = DeviceRowRange::fullyActive(liveRows);
+        const auto projection = post::preparePrefillProjectionTiles(device, rows, binding);
+        using Domain = post::tiles::ResidentBK64TileDomain;
+        using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
+        const auto *const entry = post::wave::waveUsesOnlyQ8PackedTiles(projection.output)
+            ? reinterpret_cast<const void *>(post::nativePrefillProjectionKernel<Domain::Q8Only>)
+            : reinterpret_cast<const void *>(post::nativePrefillProjectionKernel<Domain::AllCodebooks>);
+        return PrefillAttentionPartialProgram(std::make_shared<const Impl>(Impl{
+            Native::prepare(device, entry, cuda_detail::kThreads, 0u, workspaceGeneration),
+            {rows, projection, {}}, nullptr, 0u}));
+#else
+        (void)device; (void)liveRows; (void)binding; (void)workspaceGeneration;
+        throw std::runtime_error("DeepSeek-V4 exact verifier output requires CUDA 13");
+#endif
+    }
+
     void PrefillAttentionPartialProgram::record(void *stream, std::uint64_t workspaceGeneration) const
     {
-        post::recordCountedPrefill(*impl_, stream, workspaceGeneration);
+        if (impl_->selector)
+            return post::recordCountedPrefill(*impl_, stream, workspaceGeneration);
+        // The enclosing verifier switch owns the fixed live width. Use the same
+        // useful-work bound as the counted selector without adding a control node.
+        auto args = impl_->args;
+        auto resident = impl_->admission.maximumGrid();
+        const auto live = static_cast<unsigned>(args.rows.physicalRows());
+        const auto grid = std::min(resident, post::prefillProjectionWork(args.projection, live));
+        void *parameters[]{&args, &resident};
+        NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(
+            impl_->admission, parameters, grid, stream, workspaceGeneration);
     }
 
     /** @brief Only the cold prepared program keeps a complete native argument image. */

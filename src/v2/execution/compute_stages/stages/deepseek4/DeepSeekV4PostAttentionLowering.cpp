@@ -167,26 +167,32 @@ namespace
     {
         using Program = std::variant<backend::DecodeOutputProgram, backend::PrefillAttentionPartialProgram>;
     public:
+        /** @brief Adapt only ordinary decode and prefill row authorities. */
+        RetainedOutputPartial(DeviceId device, const AttentionIngressRows &rows, const OriginalAttentionProjectionCut &cut)
+            : RetainedOutputPartial(device, std::visit([](const auto &row) -> std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> {
+                  return row;
+              }, rows), cut) {}
         /** @brief Authenticate the original stripe, prepared wo_b bank and adjacent native sum before contraction. */
-        RetainedOutputPartial(DeviceId device, AttentionIngressRows rows, const OriginalAttentionProjectionCut &cut)
+        RetainedOutputPartial(DeviceId device, std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows, const OriginalAttentionProjectionCut &cut)
             : IComputeStage(device), rows_(std::move(rows)),
               grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
               raw_(cut.raw ? std::optional{std::get<Primitive::RawStore>(cut.raw->getParams().operation)} : std::nullopt),
-              output_(cut.sum->params().tensor), prepared_(originalPlainPostProjection(cut.output->getParams(), extent()))
+              output_(cut.sum ? cut.sum->params().tensor : dynamic_cast<TensorBase *>(cut.output->getParams().C)), prepared_(originalPlainPostProjection(cut.output->getParams(), extent()))
         {
             const auto &b = cut.output->getParams();
-            const auto &sum = cut.sum->params();
+            const auto *sum = cut.sum ? &cut.sum->params() : nullptr;
             requirePost(grouped_.weight.tensor && grouped_.input.tensor && grouped_.output.tensor &&
                 b.A == grouped_.output.tensor && b.a_buffer_id == grouped_.output.buffer && !grouped_.output.byteOffset &&
                 grouped_.groups > 0 && grouped_.rank > 0 && grouped_.groupWidth > 0 &&
-                static_cast<std::int64_t>(grouped_.groups) * grouped_.rank == b.k && !sum.request_rows &&
+                static_cast<std::int64_t>(grouped_.groups) * grouped_.rank == b.k && output_ && (!sum || !sum->request_rows) &&
                 grouped_.input.tensor != grouped_.output.tensor && grouped_.input.tensor != output_ && b.A != output_,
                 "DeepSeek-V4 output partial must retain the exact disjoint local operands and FP32 sum");
             if (const auto *p = prefill())
-                requirePost(sum.live_rows && sum.live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
-                    sum.live_rows->elementsPerRow() == static_cast<std::size_t>(b.n),
+                requirePost(sum && sum->live_rows && sum->live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
+                    sum->live_rows->elementsPerRow() == static_cast<std::size_t>(b.n),
                     "DeepSeek-V4 prefill output sum must consume the producer's exact live prefix");
-            else requirePost(!sum.live_rows, "DeepSeek-V4 decode output sum must consume its fixed one-row operand");
+            else requirePost(sum ? !sum->live_rows : std::holds_alternative<int>(rows_) && !raw_,
+                "DeepSeek-V4 fixed output requires its original sum or an exact verifier width");
             GraphArenaDependencyTracker external;
             for (const auto *s : std::array<const IComputeStage *, 3>{cut.raw, cut.grouped, cut.output})
             {
@@ -322,6 +328,8 @@ namespace
                     const auto &native = program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve));
                     if (p->denseGrid) p->denseGrid->bind(std::get<backend::PrefillAttentionPartialProgram>(native), stream, generation_);
                 }
+                else if (std::holds_alternative<int>(rows_))
+                    program_.emplace(backend::PrefillAttentionPartialProgram::prepareExact(device(), e.rows, binding, generation_));
                 else
                     program_.emplace(backend::DecodeOutputProgram::preparePartial(device(), binding, generation_, reserve));
             }
@@ -371,7 +379,8 @@ namespace
         RowExtent extent() const
         {
             const auto *p = prefill();
-            return p ? RowExtent{p->rows.physicalRows(), p->rows.countOwner()} : RowExtent{1, nullptr};
+            return p ? RowExtent{p->rows.physicalRows(), p->rows.countOwner()} :
+                RowExtent{std::holds_alternative<int>(rows_) ? std::get<int>(rows_) : 1, nullptr};
         }
         /** @brief Acquire the original arena or frozen-source storage without changing coherence. */
         void *retain(const TensorBase &tensor, std::size_t bytes)
@@ -397,7 +406,7 @@ namespace
             for (const auto &l : workLeases_)
                 requirePost(l.lease->data() == workspace_->getBuffer(l.name), "DeepSeek-V4 partial workspace root changed");
         }
-        const AttentionIngressRows rows_;
+        const std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows_;
         const Primitive::GroupedProjection grouped_;
         const std::optional<Primitive::RawStore> raw_;
         TensorBase *const output_;
@@ -1095,6 +1104,24 @@ namespace
                 .terminal = finalHC, .boundary = endpoints}, generation_, sealCoResidentProcessors());
         }
     }
+}
+
+void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection)
+{
+    const GraphComposer composer(graph);
+    composer.requireMember(grouped, "verifier wo_a");
+    composer.requireMember(projection, "verifier wo_b");
+    const auto *a = graph.getNode(grouped.name());
+    const auto *b = graph.getNode(projection.name());
+    OriginalAttentionProjectionCut cut{.grouped = dynamic_cast<const Primitive *>(a->stage.get()),
+        .output = dynamic_cast<const GEMMStage *>(b->stage.get())};
+    requirePost(device.is_cuda() && width > 0 && a->device == device && b->device == device && cut.grouped && cut.output &&
+        cut.grouped->getParams().rows.capacity == width && !cut.grouped->getParams().rows.liveRows &&
+        std::holds_alternative<Primitive::GroupedProjection>(cut.grouped->getParams().operation),
+        "DeepSeek-V4 verifier output requires the original fixed-width Wo region");
+    (void)lowerLocalMegakernelRegion(graph, {.members = {grouped, projection}, .terminal = projection,
+        .replacement = std::make_unique<RetainedOutputPartial>(device,
+            std::variant<ExactDecodeRow, ExactPrefillIngressRows, int>{width}, cut)});
 }
 
 void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,

@@ -126,7 +126,11 @@ namespace llaminar2::deepseek4::cuda
             const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
 
-        /** @brief Record one selector and one cooperative definition; no compute grid executes when empty. */
+        /** @brief Seal the original Wo pair for a fixed-width verifier child, with no raw-ring writer. */
+        [[nodiscard]] static PrefillAttentionPartialProgram prepareExact(DeviceId device, int liveRows,
+            const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration);
+
+        /** @brief Record the exact cooperative grid, or a selector and a counted definition for prefill. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
 
     private:

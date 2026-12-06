@@ -12,6 +12,7 @@
 #include "DeepSeekV4VerifierBankGraph.h"
 #ifdef HAVE_CUDA
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
 #endif
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 
@@ -190,8 +191,6 @@ struct DeepSeekV4VerifierAttentionLayerEdges
         if (pending.indexerProjection) *pending.indexerProjection = {queryReady, queryReady};
     }
 #endif
-    if (nativeIngress)
-        return {std::move(pending), {}}; // CUDA output has a separate native lowering boundary.
     const auto &outputA = weight(weights.output_a, "attn_output_a.weight");
     const auto &aShape = outputA.tensor->shape();
     const int rank = model.outputLoraRank();
@@ -202,7 +201,26 @@ struct DeepSeekV4VerifierAttentionLayerEdges
             aShape[1] == static_cast<std::size_t>(localHeads * hd / groups), "output grouping differs from original local head stride");
     const auto low = primitive("wo_a", Ops::GroupedProjection{groups, rank, localHeads * hd / groups,
         DeepSeekV4NativeWeightBinding(*outputA.tensor), view(roots.attended), view(roots.lowRankOutput)}, pending.attention);
-    auto out = project("wo_b", weight(weights.output_b, "attn_output_b.weight"), roots.lowRankOutput, roots.output, low);
-    return {std::move(pending), std::move(out)};
+    const auto &wo = weight(weights.output_b, "attn_output_b.weight");
+    if (!nativeIngress)
+        return {std::move(pending), project("wo_b", wo, roots.lowRankOutput, roots.output, low)};
+#ifdef HAVE_CUDA
+    const auto &shape = wo.tensor->shape();
+    require(shape.size() == 2 && shape[0] == static_cast<std::size_t>(model.hidden()) &&
+        shape[1] == static_cast<std::size_t>(groups)*rank && wo.prepared && wo.prepared->device == device &&
+        wo.prepared->model_id == store.modelId() && wo.prepared->binding_id == wo.binding_id && store.gemmKernel(*wo.prepared),
+        "CUDA verifier output lost the original prepared Wo matrix");
+    const auto out = prefix + "wo_b";
+    graph.addNode(out, std::make_unique<GEMMStage>(GEMMStage::Params{.device_id = device,
+        .A = view(roots.lowRankOutput).tensor, .B = wo.tensor, .C = view(roots.output).tensor, .m = rows,
+        .n = model.hidden(), .k = static_cast<int>(shape[1]), .a_buffer_id = roots.lowRankOutput,
+        .c_buffer_id = roots.output, .prepared_ref = wo.prepared, .prepared_store = &store}), device);
+    graph.addDependency(out, low);
+    const GraphComposer composer(graph);
+    lowerExactVerifierOutput(graph, device, rows, composer.ref(low), composer.ref(out));
+    return {std::move(pending), out};
+#else
+    throw std::logic_error("CUDA verifier output is not compiled");
+#endif
 }
 } // namespace llaminar2::deepseek4
