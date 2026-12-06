@@ -1079,6 +1079,18 @@ void verifyOriginalCUDAOwners(Proof proof)
                     sizeof(frontier), device.ordinal, stream));
                 ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
                 ASSERT_EQ(frontier, 0);
+                // The cache advances only after the accepted-bank writer. Record
+                // against the same resident accepted-count word, not a host count.
+                auto advance = worker.worker()->createGraphCapture(stream);
+                ASSERT_TRUE(advance && advance->beginCapture());
+                const bool recorded = cache->advanceRecurrentSequenceState(grouped.n_layers - 1, 1, receiptRows + 2, 3, stream);
+                const bool closed = advance->endCapture();
+                ASSERT_TRUE(recorded && closed && advance->instantiate());
+                ASSERT_TRUE(advance->launch());
+                ASSERT_TRUE(backend->deviceToHostOnStream(&frontier, cache->deviceSequenceCachedTokenCountPtr(),
+                    sizeof(frontier), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                ASSERT_EQ(frontier, 1);
                 const std::vector<std::int32_t> nextTokens{tokens[1], tokens[2], tokens[2]};
                 const std::int32_t nextPositions[]{1, 2, 3};
                 ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_INPUT_TOKENS, nextTokens.data()));
