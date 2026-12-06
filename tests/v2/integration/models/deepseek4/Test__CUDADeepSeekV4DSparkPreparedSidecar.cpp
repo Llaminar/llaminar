@@ -701,6 +701,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         verifierLayout = std::make_shared<const DeepSeekV4VerifierWorkspace>(deepSeekV4ArchiveGeometry(targetConfig, context),
             DeepSeekV4VerifierWorkspaceGeometry{device, 3, targetConfig.heads(), targetConfig.headDim(), targetConfig.indexerTopK()});
         verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(targetConfig, *verifierLayout);
+        verifierRoots.push_back(tapeStorage);
         for (const auto &entry : verifierRoots)
             plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, entry.descriptor.sizeBytes());
     }
@@ -880,6 +881,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                     TransferEngine::publishDeviceWrite(pool, device, stream);
                 }
                 auto verifier = target->makeCUDAExactVerifier(arena, verifierLayout);
+                verifier->sealCUDAPrefillHCTape(std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar)));
                 const auto &grouped = verifier->config();
                 auto graphs = verifier->buildCUDAExactVerifierFamily(*runner->inferenceState().kv_cache, stream);
                 ASSERT_EQ(graphs.size(), 3u);
@@ -966,12 +968,20 @@ void verifyOriginalCUDAOwners(Proof proof)
                 const auto rawBytes = arena.getTensor(raw)->size_bytes();
                 std::vector<std::byte> wideRaw(rawBytes), singletonRaw(rawBytes);
                 std::array<std::vector<float>, 2> headTrunk, headMixes;
+                const auto tapeCells = tapeStorage.descriptor.sizeBytes() / sizeof(float);
+                const std::vector<float> tapeGuard(tapeCells, -1234.0f);
+                std::vector<float> capturedTape(tapeCells), firstTape;
                 for (int child : {1, 0, 1})
                 {
                     const int leaf = child == 0 ? 0 : 2;
                     const std::size_t rows = child == 0 ? 1 : 3;
                     std::vector<float> logits(rows * geometry.vocab());
+                    auto *tapePtr = arena.getDevicePtr(tapeStorage.id, device);
+                    ASSERT_TRUE(backend->hostToDeviceOnStream(tapePtr, tapeGuard.data(), tapeStorage.descriptor.sizeBytes(), device.ordinal, stream));
+                    arena.markWritten(tapeStorage.id, device, stream);
                     ASSERT_TRUE(children[leaf]->launch());
+                    ASSERT_TRUE(backend->deviceToHostOnStream(capturedTape.data(), tapePtr,
+                        tapeStorage.descriptor.sizeBytes(), device.ordinal, stream));
                     ASSERT_TRUE(backend->deviceToHostOnStream(logits.data(), arena.getDevicePtr(BufferId::ALL_POSITION_LOGITS, device),
                         logits.size() * sizeof(float), device.ordinal, stream));
                     const auto *headNode = graphs[leaf].getNode("lm_head");
@@ -1001,6 +1011,13 @@ void verifyOriginalCUDAOwners(Proof proof)
                     ASSERT_TRUE(backend->deviceToHostOnStream(headInput.data(), input->gpu_data_ptr(),
                         headInput.size() * sizeof(float), device.ordinal, stream));
                     ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                    const auto tapeWidth = static_cast<std::size_t>(quote.manifest().captureWidth());
+                    EXPECT_TRUE(std::ranges::all_of(std::span(capturedTape).first(rows * tapeWidth),
+                        [](float value) { return std::isfinite(value) && value != -1234.0f; }));
+                    EXPECT_TRUE(std::ranges::all_of(std::span(capturedTape).subspan(rows * tapeWidth),
+                        [](float value) { return value == -1234.0f; }));
+                    if (firstTape.empty()) firstTape = capturedTape;
+                    else EXPECT_EQ(std::memcmp(firstTape.data(), capturedTape.data(), rows * tapeWidth * sizeof(float)), 0);
                     EXPECT_TRUE(std::ranges::all_of(logits, [](float x) { return std::isfinite(x); }));
                     if (child == 0) anchor = std::move(logits);
                     else if (wide.empty()) wide = std::move(logits);

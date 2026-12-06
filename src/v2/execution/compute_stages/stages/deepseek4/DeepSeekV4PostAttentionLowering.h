@@ -25,7 +25,7 @@ namespace llaminar2::deepseek4
     {
         Qwen4ExpFloatBinding root; ///< Original DSPARK_CONTEXT_CAPTURE root (not a copied trunk).
         int window, layers, ordinal;
-        DeviceRowRange::CaptureIdentity rows; ///< Same prefill materializer and stride as the original FFN.
+        std::optional<DeviceRowRange::CaptureIdentity> rows; ///< Counted prefill identity; absent for exact verifier rows.
     };
 
     /** @brief The dense projection chain in front of existing graph-owned HC and ExpertOverlay FFN. */
@@ -61,7 +61,8 @@ namespace llaminar2::deepseek4
     enum class PostAttentionBoundary { DeviceOnly, ColocatedCPU, LocalIntermediateShard };
 
     /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
-    void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers);
+    void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,
+        std::optional<DSparkPrefillHCTapeBinding> tape = std::nullopt);
 
     /**
      * @brief Contract the original CUDA output/FFN region with the declared execution boundary.

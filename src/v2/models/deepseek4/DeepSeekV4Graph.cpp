@@ -320,6 +320,13 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
                     BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
         bindings.layer_buffers.extensions.insert_or_assign(id, root(id));
     builder->setBuffers(bindings);
+    if (cuda_prefill_tape_)
+    {
+        constexpr auto id = BufferId::DSPARK_CONTEXT_CAPTURE;
+        if (arena.getTensor(id) != arena_->getTensor(id))
+            throw std::invalid_argument("DeepSeek-V4 verifier must borrow the original target HC tape root");
+        builder->sealCUDAPrefillHCTape(cuda_prefill_tape_);
+    }
     return builder;
 }
 
@@ -1010,8 +1017,22 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
         const auto &input = modelForwardInput();
         const GraphComposer composer(graph);
         const auto projection = deepseek4::deepSeekV4VerifierProjectionPrefix(layer.layer) + "wo_b";
+        std::optional<deepseek4::DSparkPrefillHCTapeBinding> tape;
+        if (cuda_prefill_tape_)
+        {
+            const auto &manifest = cuda_prefill_tape_->manifest();
+            const auto layers = manifest.targetLayers();
+            const auto selected = std::ranges::lower_bound(layers, layer.layer);
+            if (selected != layers.end() && *selected == layer.layer)
+            {
+                constexpr auto id = BufferId::DSPARK_CONTEXT_CAPTURE;
+                auto &root = dynamic_cast<TensorBase &>(*arena_->getTensor(id));
+                tape.emplace(deepseek4::DSparkPrefillHCTapeBinding{{root, id}, manifest.window(),
+                    static_cast<int>(layers.size()), static_cast<int>(selected - layers.begin()), std::nullopt});
+            }
+        }
         deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len,
-            {{}, composer.ref(projection), composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)});
+            {{}, composer.ref(projection), composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)}, std::move(tape));
         return;
     }
     if (hasDenseAttentionTP())

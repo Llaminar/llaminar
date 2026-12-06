@@ -799,13 +799,16 @@ namespace
             if (!tape_) return;
             const auto &tape = *tape_;
             const auto &root = tape.root;
-            requirePost(prefill() && !prefill()->denseGrid && e.liveRows && e.rows > 0 && !cut.sum && !cut.shard && !cut.service &&
-                tape.rows == prefill()->rows.captureIdentity() && tape.window > 0 && tape.ordinal >= 0 && tape.ordinal < tape.layers &&
+            const bool exactTape = verifier() && !e.liveRows && !tape.rows && e.rows <= tape.window;
+            const bool countedTape = prefill() && !prefill()->denseGrid && e.liveRows && tape.rows &&
+                *tape.rows == prefill()->rows.captureIdentity();
+            requirePost((exactTape || countedTape) && e.rows > 0 && !cut.sum && !cut.shard && !cut.service &&
+                tape.window > 0 && tape.ordinal >= 0 && tape.ordinal < tape.layers &&
                 root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && root.tensor && root.byteOffset == 0 &&
                 root.tensor->home_device() == device() && root.tensor->native_type() == TensorType::FP32 &&
                 root.tensor->transferStorageOwner() == root.tensor && read_.hidden > 0 &&
                 static_cast<std::size_t>(tape.layers) <= std::numeric_limits<std::size_t>::max() / read_.hidden / tape.window / sizeof(float),
-                "DeepSeek-V4 native post tape requires the original local prefill count and dedicated arena root");
+                "DeepSeek-V4 native post tape requires an exact local row policy and dedicated arena root");
             const auto width = static_cast<std::size_t>(tape.layers) * read_.hidden;
             const auto sameHC = [](const auto &a, const auto &b) {
                 return a.tensor == b.tensor && a.buffer == b.buffer && a.byteOffset == b.byteOffset;
@@ -1194,13 +1197,14 @@ void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRo
         .terminal = frontier.projection, .replacement = std::move(projection)});
 }
 
-void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers)
+void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,
+    std::optional<DSparkPrefillHCTapeBinding> tape)
 {
     requirePost(device.is_cuda() && width > 0, "DeepSeek-V4 verifier FFN needs exact positive local CUDA rows");
     const auto cut = originalPostAttentionCut(graph, device, frontiers, true);
     requirePost(!cut.sum && !cut.shard && !cut.service && !cut.dispatch && !cut.acquire && !cut.fold,
         "DeepSeek-V4 verifier FFN cannot absorb transport or distributed ownership");
-    auto replacement = std::make_unique<RetainedPackedPost>(device, ExactVerifierPostWidth{width}, graph, cut, std::nullopt);
+    auto replacement = std::make_unique<RetainedPackedPost>(device, ExactVerifierPostWidth{width}, graph, cut, std::move(tape));
     (void)lowerLocalMegakernelRegion(graph, {.members = cut.local, .terminal = cut.terminal,
         .replacement = std::move(replacement)});
 }
