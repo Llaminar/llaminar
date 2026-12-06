@@ -9878,7 +9878,6 @@ namespace llaminar2
         void *stochastic_draft_token_ids_dev_ = nullptr;  ///< INT32 [draft_rows, 256]
         void *stochastic_draft_probs_dev_ = nullptr;      ///< FP32 [draft_rows, 256]
         void *stochastic_processed_logits_dev_ = nullptr; ///< FP32 staging [target_rows, vocab]
-        void *stochastic_inverse_rejection_samples_dev_ = nullptr; ///< FP32 [draft_rows, vocab]
         void *stochastic_target_sample_tokens_dev_ = nullptr; ///< INT32 [1, stochastic_target_row_capacity_]
         void *stochastic_draft_sample_tokens_dev_ = nullptr; ///< INT32 [1, stochastic_draft_row_capacity_]
         void *stochastic_draft_sample_probs_dev_ = nullptr; ///< FP32 [1, stochastic_draft_row_capacity_], p(sampled draft token)

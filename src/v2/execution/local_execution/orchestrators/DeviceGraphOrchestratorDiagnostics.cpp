@@ -1163,7 +1163,6 @@ namespace llaminar2
                stochastic_draft_token_ids_dev_ &&
                stochastic_draft_probs_dev_ &&
                stochastic_processed_logits_dev_ &&
-               stochastic_inverse_rejection_samples_dev_ &&
                stochastic_target_sample_tokens_dev_ &&
                stochastic_draft_sample_tokens_dev_ &&
                stochastic_draft_sample_probs_dev_ &&

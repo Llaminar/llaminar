@@ -3381,11 +3381,6 @@ namespace llaminar2
                                         stochastic_vocab_cols,
                                         "FP32",
                                         state_.device_id) ||
-                !arena_->registerBuffer(BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES,
-                                        static_cast<size_t>(stochastic_draft_row_capacity_),
-                                        stochastic_vocab_cols,
-                                        "FP32",
-                                        state_.device_id) ||
                 !arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS,
                                         1,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
@@ -3995,7 +3990,6 @@ namespace llaminar2
             arena_->isRegistered(BufferId::STOCHASTIC_DRAFT_TOKEN_IDS) &&
             arena_->isRegistered(BufferId::STOCHASTIC_DRAFT_PROBS) &&
             arena_->isRegistered(BufferId::STOCHASTIC_PROCESSED_LOGITS) &&
-            arena_->isRegistered(BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES) &&
             arena_->isRegistered(BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS) &&
             arena_->isRegistered(BufferId::STOCHASTIC_DRAFT_SAMPLE_TOKENS) &&
             arena_->isRegistered(BufferId::STOCHASTIC_DRAFT_SAMPLE_PROBS) &&
@@ -4028,7 +4022,6 @@ namespace llaminar2
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_DRAFT_TOKEN_IDS, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_DRAFT_PROBS, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_PROCESSED_LOGITS, state_.device_id);
-            arena_->allocateDeviceStorage(BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_DRAFT_SAMPLE_TOKENS, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_DRAFT_SAMPLE_PROBS, state_.device_id);
@@ -4074,8 +4067,6 @@ namespace llaminar2
                 arena_->getDevicePtr(BufferId::STOCHASTIC_DRAFT_PROBS, state_.device_id);
             stochastic_processed_logits_dev_ =
                 arena_->getDevicePtr(BufferId::STOCHASTIC_PROCESSED_LOGITS, state_.device_id);
-            stochastic_inverse_rejection_samples_dev_ =
-                arena_->getDevicePtr(BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES, state_.device_id);
             stochastic_target_sample_tokens_dev_ =
                 arena_->getDevicePtr(BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS, state_.device_id);
             stochastic_draft_sample_tokens_dev_ =

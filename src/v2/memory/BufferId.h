@@ -106,7 +106,6 @@ namespace llaminar2
         STOCHASTIC_DRAFT_TOKEN_IDS,  ///< Compact MTP draft distribution token ids [3, 256]
         STOCHASTIC_DRAFT_PROBS,      ///< Compact MTP draft distribution probabilities [3, 256]
         STOCHASTIC_PROCESSED_LOGITS, ///< Full-vocab processed-logit staging rows [4, vocab]
-        STOCHASTIC_INVERSE_REJECTION_SAMPLES, ///< vLLM inverse-exp samples [3, vocab]
         STOCHASTIC_TARGET_SAMPLE_TOKENS, ///< Device-resident sampled main/verifier target tokens [1, 4]
         SAMPLING_REQUEST_SEEDS, ///< Request-admitted UINT64 seeds in INT32 [requests,2] byte storage; stable capture address.
         STOCHASTIC_DRAFT_SAMPLE_TOKENS, ///< Device-resident sampled MTP draft tokens [1, 3]
@@ -438,8 +437,6 @@ namespace llaminar2
             return "STOCHASTIC_DRAFT_PROBS";
         case BufferId::STOCHASTIC_PROCESSED_LOGITS:
             return "STOCHASTIC_PROCESSED_LOGITS";
-        case BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES:
-            return "STOCHASTIC_INVERSE_REJECTION_SAMPLES";
         case BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS:
             return "STOCHASTIC_TARGET_SAMPLE_TOKENS";
         case BufferId::SAMPLING_REQUEST_SEEDS:
