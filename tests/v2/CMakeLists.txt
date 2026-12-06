@@ -39960,6 +39960,25 @@ if(Python3_FOUND)
     if(TEST V2_Integration_FullVocabularyMetrics)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullVocabularyMetrics)
     endif()
+    # DeepSeek-V4 frozen-history paired panel: the published scorer, gate and
+    # policy replay nine retained real verdicts byte for byte from scored-metric
+    # fixtures, and reject incomplete or changed evidence on authored logits.
+    # No model, accelerator or reference collection is involved.
+    add_v2_test(V2_Unit_DeepSeek4FrozenPanelReplay
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_frozen_panel.py
+        LABELS "V2;Unit;DeviceFree;Numerics;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;NUMEXPR_NUM_THREADS=1;BLIS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
+    add_v2_test(V2_Integration_DeepSeek4FrozenPanelReplay
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_frozen_panel.py
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Numerics;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;NUMEXPR_NUM_THREADS=1;BLIS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
+    if(TEST V2_Integration_DeepSeek4FrozenPanelReplay)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeek4FrozenPanelReplay)
+    endif()
     add_v2_test(V2_Unit_ModelKLDCorpusV2
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_model_kld_corpus_v2.py

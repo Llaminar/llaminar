@@ -135,6 +135,44 @@ scorer, topology inventory or private acceptance runner. Add focused regressions
 for row alignment, scoring, reset, source identity and full-stage replay as part
 of that migration, then run the migrated panel.
 
+### DeepSeek-V4 frozen-history paired panel
+
+DeepSeek-V4 is not yet bound into the shared full-stage framework above. Its
+arithmetic changes are compared with a focused paired panel. It is a paired
+diagnostic between a control build and a candidate build on the same frozen
+histories. It is not a release panel, grants no release eligibility and changes
+no release acceptance.
+
+- `scripts/ci/deepseek4_frozen_panel.py score` scores one topology. Inputs are
+  the authored history descriptor, the CPU/FP32 exact-GGUF reference receipt
+  and the control and candidate native observation receipts. It uses
+  `full_vocabulary_metrics` for rows and the release panel's unchanged
+  `summarize` for prompt-balanced means, and publishes no absolute verdict.
+  It rejects incomplete, misaligned or changed banks, a native observation
+  whose reset replay was not byte-equal, and reference source files that are
+  no longer the pinned files.
+- `scripts/ci/deepseek4_frozen_panel.py gate` applies
+  `scripts/ci/deepseek4_fixed_k_paired_gate.json` to the score receipts of
+  every required topology, prints the verdict and exits nonzero on failure.
+  The policy file is the only owner of the limits. Do not add a second gate.
+- `tests/v2/unit/scripts/test_deepseek4_frozen_panel.py` replays the retained
+  real verdicts byte for byte from scored-metric fixtures and proves the
+  rejections on authored logits.
+
+```bash
+python3 scripts/ci/deepseek4_frozen_panel.py score WORKLOAD.json REFERENCE/reference.json \
+    CONTROL/logits.json CANDIDATE/logits.json cuda-tp2 cuda-tp2.score.json
+python3 scripts/ci/deepseek4_frozen_panel.py gate scripts/ci/deepseek4_fixed_k_paired_gate.json \
+    cuda-tp2.score.json cuda-hosted-cpu-experts.score.json > paired-gate.json
+```
+
+Score receipts are byte-reproducible only with the same NumPy build and BLAS
+thread count, because the shared KL reduction is a BLAS dot product. Verdicts
+do not depend on it. Reference collection and the native observer are not part
+of this module. Changing `python/` or `release_accuracy_panels.py` changes the
+key of every release reference pack; bring the invalidation scope and cost to
+the owner before such a change.
+
 The obsolete legacy single-prompt dense/MoE `kld-canary`
 (`scripts/ci/model_kld_canary.py`, `scripts/ci/approved_model_kld_corpus.json`)
 has been retired; the multi-prompt frozen-history PyTorch/HF KLD panel is the
