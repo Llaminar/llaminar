@@ -129,7 +129,8 @@ namespace llaminar2
                 {
                     const int local_index =
                         top_indices[static_cast<size_t>(i)];
-                    if (local_index < 0)
+                    if (local_index < 0 ||
+                        static_cast<size_t>(local_index) >= cols)
                         continue;
                     const int token =
                         static_cast<int>(vocab_offset) + local_index;

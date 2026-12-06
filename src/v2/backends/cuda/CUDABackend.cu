@@ -3281,11 +3281,13 @@ namespace llaminar2
     bool CUDABackend::topKF32(const void *data_device, int n, int k, int device_id,
                               float *out_values, int *out_indices, void *stream)
     {
-        if (device_id >= device_count_ || device_id < 0 || !data_device || n <= 0 || k <= 0)
+        if (device_id >= device_count_ || device_id < 0 || !data_device ||
+            n <= 0 || k <= 0 || k > sampling_math::kMaxTopK ||
+            !out_values || !out_indices)
             return false;
 
-        if (k > n)
-            k = n;
+        const int requested_k = k;
+        const int clamped_k = std::min(k, n);
 
         // Lazily allocate per-device result buffers
         if (topk_buffers_.empty())
@@ -3293,7 +3295,7 @@ namespace llaminar2
 
         auto &bufs = topk_buffers_[device_id];
 
-        if (bufs.allocated_k < k)
+        if (bufs.allocated_k < clamped_k)
         {
             CUDA_WARN_IF_FAIL(cudaSetDevice(device_id)); // realloc path; subsequent cudaMalloc will surface real errors
             if (bufs.values_ptr)
@@ -3301,14 +3303,14 @@ namespace llaminar2
             if (bufs.indices_ptr)
                 CUDA_WARN_IF_FAIL(cudaFree(bufs.indices_ptr)); // clearing old buffer before realloc
 
-            cudaError_t err = cudaMalloc(&bufs.values_ptr, k * sizeof(float));
+            cudaError_t err = cudaMalloc(&bufs.values_ptr, static_cast<size_t>(clamped_k) * sizeof(float));
             if (err != cudaSuccess)
             {
                 bufs.values_ptr = nullptr;
                 bufs.allocated_k = 0;
                 return false;
             }
-            err = cudaMalloc(&bufs.indices_ptr, k * sizeof(int));
+            err = cudaMalloc(&bufs.indices_ptr, static_cast<size_t>(clamped_k) * sizeof(int));
             if (err != cudaSuccess)
             {
                 CUDA_WARN_IF_FAIL(cudaFree(bufs.values_ptr)); // rollback after cudaMalloc fail
@@ -3316,13 +3318,13 @@ namespace llaminar2
                 bufs.allocated_k = 0;
                 return false;
             }
-            bufs.allocated_k = k;
+            bufs.allocated_k = clamped_k;
         }
 
         CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
         cudaStream_t s = requireExplicitStream(stream, "CUDABackend::topKF32");
         if (!cudaOps_topk_f32(
-                static_cast<const float *>(data_device), n, k,
+                static_cast<const float *>(data_device), n, clamped_k,
                 static_cast<float *>(bufs.values_ptr),
                 static_cast<int *>(bufs.indices_ptr),
                 device_id, s))
@@ -3331,9 +3333,17 @@ namespace llaminar2
         }
 
         CUDA_CHECK_OR_THROW(cudaStreamSynchronize(s));
-        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(out_values, bufs.values_ptr, k * sizeof(float), cudaMemcpyDeviceToHost, s));
-        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(out_indices, bufs.indices_ptr, k * sizeof(int), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(out_values, bufs.values_ptr, static_cast<size_t>(clamped_k) * sizeof(float), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(out_indices, bufs.indices_ptr, static_cast<size_t>(clamped_k) * sizeof(int), cudaMemcpyDeviceToHost, s));
         CUDA_CHECK_OR_THROW(cudaStreamSynchronize(s));
+
+        // Clear any tail slots [clamped_k, requested_k) so reused host buffers
+        // cannot leak stale values/indices from a wider shard.
+        for (int i = clamped_k; i < requested_k; ++i)
+        {
+            out_values[i] = -std::numeric_limits<float>::infinity();
+            out_indices[i] = -1;
+        }
 
         return true;
     }

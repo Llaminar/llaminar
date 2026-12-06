@@ -18721,6 +18721,12 @@ add_v2_test(V2_Unit_DeviceSampler
     LABELS "V2;Unit;MultiDevice;DeviceSampler;Execution"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_DeviceSamplerContract
+    COMMAND $<TARGET_FILE:v2_test_device_sampler>
+        --gtest_filter=Test__DeviceSampler.Sample_DisabledOrOversizedTopK_ReturnsNeg1:Test__DeviceSampler.SampleFromLocalInfos_*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MultiDevice;DeviceSampler;Sampling;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeviceSamplerContract)
 
 # Test: RankOrchestrator PP Config (Pipeline Parallelism configuration validation)
 # Tests PPStageConfig validation, ParallelismMode detection, and Config::validate() for PP mode.
@@ -29320,6 +29326,12 @@ if(HAVE_CUDA OR HAVE_ROCM)
             LABELS "V2;Integration;Backend;GPU;CUDA;Sampling;Argmax;TopK;MTP"
             MPI_PROCS 1
         )
+        add_v2_test(V2_Integration_TopKShortShardContract_CUDA
+            COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                --gtest_filter=*TopK_ShortShardClampsAndClearsTailSlots*CUDA:*TopK_InvalidArgumentsRejected*CUDA
+            LABELS "V2;Integration;ProductionTestPreflight;Backend;GPU;CUDA;Sampling;TopK;Regression"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_TopKShortShardContract_CUDA)
         add_v2_test(V2_Integration_GroupedVerifierRows_CUDA_StochasticResidentDraws
             COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
                 --gtest_filter=*CompactTargetSerialSamplesUseResidentPositionAndMatchSerialDecodeByteExact*CUDA:*FusedSerialEquivalentOutcomeIsByteExactForEverySupportedMTPDepth*CUDA:*BatchedTopKTopPDistributionsAreSerialRowByteExactForEveryMTPDepth*CUDA:*DynamicDepthActiveGeometryCommitsFusedOutcomeByteExactly*CUDA:*ProbabilityRejectionStageReplaysEveryModeDepthAndCarry*CUDA
@@ -29391,6 +29403,12 @@ if(HAVE_CUDA OR HAVE_ROCM)
             LABELS "V2;Integration;Backend;GPU;ROCm;Sampling;Argmax;TopK;MTP"
             MPI_PROCS 1
         )
+        add_v2_test(V2_Integration_TopKShortShardContract_ROCm
+            COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                --gtest_filter=*TopK_ShortShardClampsAndClearsTailSlots*ROCm:*TopK_InvalidArgumentsRejected*ROCm
+            LABELS "V2;Integration;ProductionTestPreflight;Backend;GPU;ROCm;Sampling;TopK;Regression"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_TopKShortShardContract_ROCm)
         add_v2_test(V2_Integration_GroupedVerifierRows_ROCm_StochasticResidentDraws
             COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
                 --gtest_filter=*CompactTargetSerialSamplesUseResidentPositionAndMatchSerialDecodeByteExact*ROCm:*FusedSerialEquivalentOutcomeIsByteExactForEverySupportedMTPDepth*ROCm:*BatchedTopKTopPDistributionsAreSerialRowByteExactForEveryMTPDepth*ROCm:*DynamicDepthActiveGeometryCommitsFusedOutcomeByteExactly*ROCm:*ProbabilityRejectionStageReplaysEveryModeDepthAndCarry*ROCm

@@ -1619,17 +1619,20 @@ namespace llaminar2
         /**
          * @brief GPU-side top-k selection over FP32 data
          *
-         * Finds the k largest elements (value and index) entirely on the GPU.
-         * Results are in descending order of value (highest first).
-         * Used for top-k/top-p sampling to avoid a full D2H transfer.
+         * Finds the min(k, n) largest elements (value and index) entirely on the
+         * GPU. Results are written in descending order of value (lower index wins
+         * ties) to out_values[0..min(k, n)-1] and out_indices[0..min(k, n)-1].
+         * When k > n, the remaining tail slots [n, k) are explicitly sentinel-filled
+         * with (-infinity, -1) so reused caller buffers can never leak stale entries.
+         * Used for bounded top-k/top-p sampling to avoid a full D2H transfer.
          *
          * @param data_device Device pointer to FP32 data
-         * @param n Number of elements
-         * @param k Number of top elements to select (1..256)
+         * @param n Number of elements (> 0)
+         * @param k Number of top elements to select (1..256; > 256 returns false)
          * @param device_id Device where data resides
-         * @param out_values Host buffer for k float values (descending order)
-         * @param out_indices Host buffer for k int indices
-         * @return true if executed on device, false if not supported
+         * @param out_values Host buffer for k float values (descending order, non-null)
+         * @param out_indices Host buffer for k int indices (non-null)
+         * @return true if executed on device, false if unsupported or invalid arguments
          */
         virtual bool topKF32(const void *data_device, int n, int k, int device_id,
                              float *out_values, int *out_indices, void *stream)

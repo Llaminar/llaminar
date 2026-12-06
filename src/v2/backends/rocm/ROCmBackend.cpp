@@ -2070,12 +2070,13 @@ namespace llaminar2
     bool ROCmBackend::topKF32(const void *data_device, int n, int k, int device_id,
                               float *out_values, int *out_indices, void *stream)
     {
-        if (device_id >= device_count_ || device_id < 0 || !data_device || n <= 0 || k <= 0)
+        if (device_id >= device_count_ || device_id < 0 || !data_device ||
+            n <= 0 || k <= 0 || k > sampling_math::kMaxTopK ||
+            !out_values || !out_indices)
             return false;
 
-        // Clamp k to n
-        if (k > n)
-            k = n;
+        const int requested_k = k;
+        const int clamped_k = std::min(k, n);
 
         // Lazily allocate per-device result buffers
         if (topk_buffers_.empty())
@@ -2083,8 +2084,8 @@ namespace llaminar2
 
         auto &bufs = topk_buffers_[device_id];
 
-        // Reallocate if k grew beyond previous allocation
-        if (bufs.allocated_k < k)
+        // Reallocate if clamped_k grew beyond previous allocation
+        if (bufs.allocated_k < clamped_k)
         {
             HIP_CHECK_OR_THROW(hipSetDevice(device_id));
             if (bufs.values_ptr)
@@ -2092,14 +2093,14 @@ namespace llaminar2
             if (bufs.indices_ptr)
                 HIP_WARN_IF_FAIL(hipFree(bufs.indices_ptr));  // clearing old buffer before realloc
 
-            hipError_t err = hipMalloc(&bufs.values_ptr, k * sizeof(float));
+            hipError_t err = hipMalloc(&bufs.values_ptr, static_cast<size_t>(clamped_k) * sizeof(float));
             if (err != hipSuccess)
             {
                 bufs.values_ptr = nullptr;
                 bufs.allocated_k = 0;
                 return false;
             }
-            err = hipMalloc(&bufs.indices_ptr, k * sizeof(int));
+            err = hipMalloc(&bufs.indices_ptr, static_cast<size_t>(clamped_k) * sizeof(int));
             if (err != hipSuccess)
             {
                 HIP_WARN_IF_FAIL(hipFree(bufs.values_ptr));   // rollback after malloc fail
@@ -2107,14 +2108,14 @@ namespace llaminar2
                 bufs.allocated_k = 0;
                 return false;
             }
-            bufs.allocated_k = k;
+            bufs.allocated_k = clamped_k;
         }
 
         // Launch kernel
         HIP_CHECK_OR_THROW(hipSetDevice(device_id));
         hipStream_t s = requireExplicitStream(stream, "ROCmBackend::topKF32");
         if (!rocmOps_topk_f32(
-                static_cast<const float *>(data_device), n, k,
+                static_cast<const float *>(data_device), n, clamped_k,
                 static_cast<float *>(bufs.values_ptr),
                 static_cast<int *>(bufs.indices_ptr),
                 device_id, s))
@@ -2123,9 +2124,17 @@ namespace llaminar2
         }
 
         HIP_CHECK_OR_THROW(hipStreamSynchronize(s));
-        HIP_CHECK_OR_THROW(hipMemcpyAsync(out_values, bufs.values_ptr, k * sizeof(float), hipMemcpyDeviceToHost, s));
-        HIP_CHECK_OR_THROW(hipMemcpyAsync(out_indices, bufs.indices_ptr, k * sizeof(int), hipMemcpyDeviceToHost, s));
+        HIP_CHECK_OR_THROW(hipMemcpyAsync(out_values, bufs.values_ptr, static_cast<size_t>(clamped_k) * sizeof(float), hipMemcpyDeviceToHost, s));
+        HIP_CHECK_OR_THROW(hipMemcpyAsync(out_indices, bufs.indices_ptr, static_cast<size_t>(clamped_k) * sizeof(int), hipMemcpyDeviceToHost, s));
         HIP_CHECK_OR_THROW(hipStreamSynchronize(s));
+
+        // Clear any tail slots [clamped_k, requested_k) so reused host buffers
+        // cannot leak stale values/indices from a wider shard.
+        for (int i = clamped_k; i < requested_k; ++i)
+        {
+            out_values[i] = -std::numeric_limits<float>::infinity();
+            out_indices[i] = -1;
+        }
 
         return true;
     }

@@ -380,7 +380,7 @@ ALLOWANCES: tuple[Allowance, ...] = (
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixCache.cpp", "DeviceGraphOrchestrator::sampleGreedyFromAllPositionLogitsOnDeviceRows", "backend_sync_compute", 2),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::sampleOnDeviceAtLogicalPosition", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/LogitsGatherer.cpp", "LogitsGatherer::copyLocalSpanToHost", "backend_sync_copy", 1),
-        ("src/v2/execution/local_execution/orchestrators/DeviceSampler.cpp", "DeviceSampler::sample", "backend_sync_compute", 1),
+        ("src/v2/execution/local_execution/orchestrators/DeviceSampler.cpp", "DeviceSampler::sampleFromLocalInfos", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceSampler.cpp", "DeviceSampler::sampleGreedyFromLocalInfos", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceSampler.cpp", "DeviceSampler::sampleGreedyRowsFromLocalInfos", "backend_sync_compute", 1),
         ("src/v2/transfer/TransferEngine.cpp", "TransferEngine::waitForEventWithProxy", "backend_event", 1),

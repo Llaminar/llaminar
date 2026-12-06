@@ -11294,6 +11294,64 @@ namespace
         freeDevice(d_ptr);
     }
 
+    TEST_P(GPUSamplingTest, TopK_ShortShardClampsAndClearsTailSlots)
+    {
+        // Reproduces the short-shard buffer-reuse witness:
+        // k = 3 on [20, 19, 18, 17] followed by k = 3 on [0] reusing the same
+        // host output buffers must clear tail slots [1..2] to (-inf, -1) rather
+        // than leaving stale (19, 1) / (18, 2) behind.
+        const std::vector<float> wide = {20.0f, 19.0f, 18.0f, 17.0f};
+        const std::vector<float> single = {0.0f};
+        void *d_wide = uploadLogits(wide);
+        void *d_single = uploadLogits(single);
+        ASSERT_NE(d_wide, nullptr);
+        ASSERT_NE(d_single, nullptr);
+
+        constexpr int k = 3;
+        std::vector<float> values(k, 0.0f);
+        std::vector<int> indices(k, -1);
+
+        ASSERT_TRUE(topKF32(d_wide, static_cast<int>(wide.size()),
+                            k, device_id_, values.data(), indices.data()));
+        EXPECT_FLOAT_EQ(values[0], 20.0f);
+        EXPECT_FLOAT_EQ(values[1], 19.0f);
+        EXPECT_FLOAT_EQ(values[2], 18.0f);
+        EXPECT_EQ(indices[0], 0);
+        EXPECT_EQ(indices[1], 1);
+        EXPECT_EQ(indices[2], 2);
+
+        ASSERT_TRUE(topKF32(d_single, static_cast<int>(single.size()),
+                            k, device_id_, values.data(), indices.data()));
+        EXPECT_FLOAT_EQ(values[0], 0.0f);
+        EXPECT_EQ(indices[0], 0);
+        EXPECT_TRUE(std::isinf(values[1]) && values[1] < 0.0f);
+        EXPECT_EQ(indices[1], -1);
+        EXPECT_TRUE(std::isinf(values[2]) && values[2] < 0.0f);
+        EXPECT_EQ(indices[2], -1);
+
+        freeDevice(d_single);
+        freeDevice(d_wide);
+    }
+
+    TEST_P(GPUSamplingTest, TopK_InvalidArgumentsRejected)
+    {
+        void *d_ptr = uploadLogits(standard_logits_);
+        ASSERT_NE(d_ptr, nullptr);
+
+        std::vector<float> values(4, 0.0f);
+        std::vector<int> indices(4, -1);
+        const int n = static_cast<int>(standard_logits_.size());
+
+        EXPECT_FALSE(topKF32(d_ptr, n, 0, device_id_, values.data(), indices.data()));
+        EXPECT_FALSE(topKF32(d_ptr, n, -1, device_id_, values.data(), indices.data()));
+        EXPECT_FALSE(topKF32(d_ptr, n, sampling_math::kMaxTopK + 1,
+                             device_id_, values.data(), indices.data()));
+        EXPECT_FALSE(topKF32(d_ptr, n, 2, device_id_, nullptr, indices.data()));
+        EXPECT_FALSE(topKF32(d_ptr, n, 2, device_id_, values.data(), nullptr));
+
+        freeDevice(d_ptr);
+    }
+
     // =========================================================================
     // REAL-WORLD SCENARIO TESTS
     // =========================================================================

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -77,11 +78,27 @@ namespace llaminar2
             int32_t *out_tokens);
 
         /**
-         * @brief GPU-side sampling with top-k/top-p support.
+         * @brief Callback selecting up to shard_k top logits from one shard row.
+         *
+         * Implementations must write at most shard_k entries (where
+         * 1 <= shard_k <= min(params.top_k, info.vocab_local)) into
+         * out_values[0..shard_k-1] and out_indices[0..shard_k-1], using local
+         * column indices in [0, info.vocab_local).
+         */
+        using ShardTopKSelector = std::function<bool(
+            const LogitsLocalInfo &info,
+            int row,
+            int shard_k,
+            float *out_values,
+            int *out_indices)>;
+
+        /**
+         * @brief GPU-side sampling with bounded top-k/top-p support.
          *
          * For greedy params, delegates to sampleGreedy(). For non-greedy,
-         * runs per-device top-k on GPU, then host-side merge + softmax +
-         * nucleus filtering + multinomial sampling.
+         * requires 1 <= params.top_k <= sampling_math::kMaxTopK (256); disabled
+         * top-k (<= 0) and values above kMaxTopK return -1 instead of silently
+         * clamping and truncating full-vocabulary top-p support.
          *
          * @param runners Device runners with logits_local on GPU
          * @param params Sampling parameters (temperature, top_k, top_p, seed)
@@ -92,6 +109,34 @@ namespace llaminar2
         static int sample(const std::vector<std::unique_ptr<IInferenceRunner>> &runners,
                           const SamplingParams &params,
                           float threshold);
+
+        /**
+         * @brief Bounded top-k/top-p sampling across already-collected local logits views.
+         *
+         * Applies the same explicit vocab_offset mapping, lower-global-ID tie
+         * breaking, per-shard min(top_k, vocab_local) selection, and local-index
+         * bounds checks across GPU and CPU shard views. Rejects top_k <= 0 or
+         * top_k > sampling_math::kMaxTopK with -1 instead of silently clamping.
+         */
+        static int sampleFromLocalInfos(const std::vector<LogitsLocalInfo> &infos,
+                                        const SamplingParams &params,
+                                        float threshold,
+                                        int row = 0);
+
+        /**
+         * @brief Bounded top-k/top-p merge over local logits views using an explicit shard selector.
+         *
+         * Shares the exact production offset resolution, short-shard k clamping,
+         * local-index bounds validation, deterministic tie sorting, and nucleus
+         * sampling while allowing device-free contract tests to replay backend
+         * top-k behaviors.
+         */
+        static int sampleFromLocalInfosWithTopKSelector(
+            const std::vector<LogitsLocalInfo> &infos,
+            const SamplingParams &params,
+            float threshold,
+            int row,
+            const ShardTopKSelector &shard_topk_selector);
     };
 
 } // namespace llaminar2
