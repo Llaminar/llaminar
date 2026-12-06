@@ -977,4 +977,46 @@ TEST(QwenSparseAttention, RunningAnchorAndContractiveGateRoundingCertificates)
     EXPECT_EQ(sRet, sFull); // Exact 32-bit FP32 scale word match!
     EXPECT_EQ(cRet, cFull); // Exact all-32 int8 codes match!
 }
+
+/**
+ * @test Straddling chunks across v=2051 skip dead R=max(0,2051-p) index-Q rows on CPU
+ * while preserving mandatory K preparation and bit-exact selected IDs & pooled keys.
+ */
+TEST(QwenSparseAttention, DeadVLe2051StraddlingChunkRankingOnlyParity)
+{
+    ThreadPolicy workers;
+    omp_set_num_threads(4);
+    constexpr int rows = 64, tokens = 2560;
+    for (const int prefix : {2048, 2049, 2050, 2051, 2052})
+    {
+        SCOPED_TRACE(::testing::Message() << "prefix=" << prefix);
+        SparseFixture allLive(prefix, rows, tokens, 13);
+        SparseFixture rankingOnly(prefix, rows, tokens, 13);
+        allLive.p.query_demand = QwenSparseQueryDemand::AllLive;
+        rankingOnly.p.query_demand = QwenSparseQueryDemand::RankingOnly;
+        allLive.p.pool_selection = rankingOnly.p.pool_selection = QwenSparsePoolSelection::Bounded512_512;
+
+        const int deadRows = std::max(0, std::min(rows, QwenSparseFirstRankingLogicalRow - prefix));
+        const std::uint32_t poisonBits = 0x7fc44000u + static_cast<unsigned>(prefix);
+        float poison{};
+        std::memcpy(&poison, &poisonBits, sizeof(poison));
+        for (int r = 0; r < deadRows; ++r)
+            std::fill_n(rankingOnly.query.data() + std::size_t(r) * 512, 512, std::numeric_limits<float>::quiet_NaN());
+        std::fill(rankingOnly.prepared.begin(), rankingOnly.prepared.end(), poison);
+
+        ASSERT_NO_THROW(cpuQwenSparseIndexer(allLive.p));
+        ASSERT_NO_THROW(cpuQwenSparseIndexer(rankingOnly.p));
+
+        for (int r = 0; r < deadRows; ++r)
+            for (int d = 0; d < 512; ++d)
+                ASSERT_EQ(detail::floatBits(rankingOnly.prepared[std::size_t(r) * 512 + d]), poisonBits)
+                    << "Dead row " << r << " touched at prefix=" << prefix;
+        for (int r = deadRows; r < rows; ++r)
+            ASSERT_EQ(std::memcmp(allLive.prepared.data() + std::size_t(r) * 512,
+                                  rankingOnly.prepared.data() + std::size_t(r) * 512, 512 * sizeof(float)), 0);
+        ASSERT_EQ(std::memcmp(allLive.pools.data(), rankingOnly.pools.data(), allLive.pools.size() * sizeof(float)), 0);
+        ASSERT_EQ(allLive.selected, rankingOnly.selected);
+        ASSERT_EQ(allLive.count, rankingOnly.count);
+    }
+}
 } // namespace llaminar2::qwen4exp

@@ -6,6 +6,8 @@
  * core exports no experiment entry and no runtime execution policy is added.
  */
 #include "QwenSparseFP16OnlineRescaleProbe.h"
+#include "kernels/qwen4exp/QwenSparseAttention.h"
+#include "kernels/qwen4exp/QwenSparseGPU.cuh"
 #include "kernels/rocm/attention/ROCmQwenSparseOnlineRescale.cuh"
 #include <stdexcept>
 namespace llaminar2::qwen4exp::online_rescale_trial
@@ -140,6 +142,32 @@ void runRunningAnchorSkipProbe(
         static_cast<RunningAnchorResult *>(results_dev),
         count);
     const auto status = hipGetLastError();
+    if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
+}
+
+void launchSharedKVFixedFP32Attention(const QwenSparseAttention &p, int group_heads, hipStream_t stream)
+{
+    if (!stream || stream == hipStreamLegacy || stream == hipStreamPerThread)
+        throw std::invalid_argument("Shared-KV FixedFP32 probe requires exact nondefault stream");
+    validateQwenSparseAttention(p);
+    if (!p.gpu_partials || p.kv.keys.codec != TensorType::FP16 || p.kv.values.codec != TensorType::FP16)
+        throw std::invalid_argument("Shared-KV FixedFP32 probe requires native FP16 KV and admitted partials");
+    auto dispatch = [&]<int GH>() {
+        const int headGroups = (p.query_head_start % GH + p.query_heads + GH - 1) / GH;
+        const dim3 grid(p.row_capacity, headGroups, QwenSparsePartitions);
+        if (p.kv.key_policy.transformsOnRead())
+            rocm_sparse_detail::selectedAttentionPartitionsSharedKV<TensorType::FP16, TensorType::FP16, true, GH><<<grid, 256, 0, stream>>>(p);
+        else
+            rocm_sparse_detail::selectedAttentionPartitionsSharedKV<TensorType::FP16, TensorType::FP16, false, GH><<<grid, 256, 0, stream>>>(p);
+    };
+    if (group_heads == 4) dispatch.template operator()<4>();
+    else if (group_heads == 6) dispatch.template operator()<6>();
+    else if (group_heads == 12) dispatch.template operator()<12>();
+    else throw std::invalid_argument("Shared-KV probe requires group_heads in {4, 6, 12}");
+    auto status = hipGetLastError();
+    if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
+    rocm_sparse_detail::reduceAttentionPartitions<TensorType::FP16><<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+    status = hipGetLastError();
     if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
 }
 }

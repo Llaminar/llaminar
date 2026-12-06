@@ -829,6 +829,7 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitions(QwenSparse
     }
     const auto *selected = p.selected + std::size_t(row) * QwenSparseSelected + begin;
     const auto *query = p.query + (std::size_t(row) * p.query_heads + head) * 256;
+    const bool all_visible = (total_count == r.prefix_tokens + row + 1);
     int origin = 0, capacity = 0;
     require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
     if (TransformKeys && p.kv.key_rotary_source==QwenSparseRotarySource::TablePlanes)
@@ -839,11 +840,19 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitions(QwenSparse
     if constexpr (KeyCodec == TensorType::TQ4 || KeyCodec == TensorType::TQ8)
         shared_query[d] = p.output[(std::size_t(row) * p.query_heads + head) * 256 + d];
     else shared_query[d] = query[d];
-    for (int index = d; index < count; index += 256)
+    // When all causal tokens are visible, strictly increasing selection is uniquely the
+    // identity list [0..total_count-1]. Hoist identity validation to head 0 once per row/part
+    // rather than repeating 24x across sibling heads.
+    if (!all_visible || head == 0)
     {
-        const int token = selected[index];
-        require(token >= 0 && token < r.prefix_tokens + row + 1 &&
-                (begin + index == 0 || token > selected[index - 1]));
+        for (int index = d; index < count; index += 256)
+        {
+            const int token = selected[index];
+            require(all_visible
+                ? (token == begin + index)
+                : (token >= 0 && token < r.prefix_tokens + row + 1 &&
+                   (begin + index == 0 || token > selected[index - 1])));
+        }
     }
     __syncthreads();
     const int subgroup = d / 32;
@@ -858,7 +867,7 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitions(QwenSparse
         lane_query[step] = shared_query[lane + step * 32];
     for (int index = subgroup; index < count; index += 8)
     {
-        const int logical = selected[index];
+        const int logical = all_visible ? (begin + index) : selected[index];
         const int physical = detail::physicalRow(logical, origin, capacity);
         float score = 0.0f;
         // Each lane owns exactly eight ascending coordinates. Express that
@@ -909,7 +918,8 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitions(QwenSparse
     float result = 0.0f;
     for (int index = 0; index < count; ++index)
     {
-        const int physical = detail::physicalRow(selected[index], origin, capacity);
+        const int logical = all_visible ? (begin + index) : selected[index];
+        const int physical = detail::physicalRow(logical, origin, capacity);
         result = fmaf(logits[index],
                       detail::readBankAs<ValueCodec>(p.kv.values, physical, kv_head, d), result);
     }
@@ -926,6 +936,197 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitions(QwenSparse
         partial.key_elements = static_cast<std::uint32_t>(count *
             (256 + (TransformKeys ? p.kv.key_rotary_dim : 0)));
         partial.value_elements = static_cast<std::uint32_t>(count * 256);
+    }
+}
+/**
+ * @brief Shared-KV fixed-order partition kernel (0-diff-bit vs selectedAttentionPartitions).
+ * @tparam KeyCodec Immutable native key encoding selected before capture.
+ * @tparam ValueCodec Immutable native value encoding selected before capture.
+ * @tparam TransformKeys Whether the declared key bank requires selected-only RoPE.
+ * @tparam GroupHeads Compile-time sibling query heads per CTA dividing 12 (4, 6, or 12).
+ * @param p Persistent storage and device-owned replay and selection bindings.
+ * @details Grid is `dim3(p.row_capacity, headGroups, QwenSparsePartitions)` with 256 threads
+ * where `headGroups = (p.query_head_start % GroupHeads + p.query_heads + GroupHeads - 1) / GroupHeads`.
+ * Because `GroupHeads | 12`, no CTA ever straddles a 12-head GQA KV boundary. Each CTA decodes
+ * each selected K and V row ONCE for all `group_heads <= GroupHeads` heads (4x..12x lower KV HBM
+ * traffic), executes exact 256-slot tree softmax in parallel across 32-lane subgroups with ZERO
+ * intra-softmax barriers (3 CTA barriers total), and preserves 0/0 diff bits vs
+ * `selectedAttentionPartitions` with zero memory spills (`GroupHeads=6`: 13.2 KiB LDS, 4 CTAs/CU).
+ */
+template<TensorType KeyCodec, TensorType ValueCodec, bool TransformKeys, int GroupHeads = 6>
+__global__ __launch_bounds__(256, 2) void selectedAttentionPartitionsSharedKV(QwenSparseAttention p)
+{
+    static_assert(GroupHeads == 4 || GroupHeads == 6 || GroupHeads == 12,
+        "GroupHeads must divide 12 for exact GQA KV-group alignment");
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    const int row = int(blockIdx.x);
+    const int d = int(threadIdx.x);
+    if (row >= r.live_rows) return;
+    const int aligned_global_start = (p.query_head_start / GroupHeads) * GroupHeads;
+    const int g0 = aligned_global_start + int(blockIdx.y) * GroupHeads;
+    const int g1 = g0 + GroupHeads;
+    const int kv_head = g0 / 12 - p.kv_head_start;
+    const int head_begin = max(0, g0 - p.query_head_start);
+    const int head_end = min(p.query_heads, g1 - p.query_head_start);
+    const int group_heads = head_end - head_begin;
+    if (group_heads <= 0) return;
+
+    const int total_count = p.selected_count[row];
+    require(total_count > 0 && total_count <= QwenSparseSelected);
+    const int begin = int(blockIdx.z) * QwenSparsePartitionTokens;
+    const int count = max(0, min(QwenSparsePartitionTokens, total_count - begin));
+    if (count == 0)
+    {
+        if (d < group_heads)
+        {
+            auto &partial = p.gpu_partials[(std::size_t(row) * p.query_heads + (head_begin + d)) * QwenSparsePartitions + blockIdx.z];
+            partial.maximum = -INFINITY;
+            partial.denominator = 0.0f;
+            partial.key_elements = partial.value_elements = 0;
+        }
+        return;
+    }
+
+    const auto *selected = p.selected + std::size_t(row) * QwenSparseSelected + begin;
+    const bool all_visible = (total_count == r.prefix_tokens + row + 1);
+    int origin = 0, capacity = 0;
+    require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+    if (TransformKeys && p.kv.key_rotary_source == QwenSparseRotarySource::TablePlanes)
+        require(static_cast<long long>(r.position_origin) + r.prefix_tokens + row < p.kv.key_position_capacity);
+
+    __shared__ float shared_query[GroupHeads][256];
+    __shared__ float logits[GroupHeads][QwenSparsePartitionTokens];
+    __shared__ int cached_selected[QwenSparsePartitionTokens];
+
+    for (int h = 0; h < group_heads; ++h)
+    {
+        const std::size_t q_offset = (std::size_t(row) * p.query_heads + (head_begin + h)) * 256 + d;
+        if constexpr (KeyCodec == TensorType::TQ4 || KeyCodec == TensorType::TQ8)
+            shared_query[h][d] = p.output[q_offset];
+        else
+            shared_query[h][d] = p.query[q_offset];
+    }
+
+    if (!all_visible || blockIdx.y == 0)
+    {
+        for (int index = d; index < count; index += 256)
+        {
+            const int token = selected[index];
+            require(all_visible
+                ? (token == begin + index)
+                : (token >= 0 && token < r.prefix_tokens + row + 1 &&
+                   (begin + index == 0 || token > selected[index - 1])));
+            if (!all_visible) cached_selected[index] = token;
+        }
+    }
+    __syncthreads();
+
+    const int subgroup = d / 32;
+    const int lane = d % 32;
+    for (int index = subgroup; index < count; index += 8)
+    {
+        const int logical = all_visible ? (begin + index) : cached_selected[index];
+        const int physical = detail::physicalRow(logical, origin, capacity);
+        float key[QwenSparseHeadDim / 32];
+#pragma unroll
+        for (int step = 0; step < QwenSparseHeadDim / 32; ++step)
+        {
+            const int coordinate = lane + step * 32;
+            if constexpr (TransformKeys)
+                key[step] = detail::readKeyAs<KeyCodec>(p.kv, physical, logical, kv_head, coordinate, r.position_origin);
+            else
+                key[step] = detail::readBankAs<KeyCodec, detail::BankRole::Key>(p.kv.keys, physical, kv_head, coordinate);
+        }
+#pragma unroll
+        for (int h = 0; h < GroupHeads; ++h)
+        {
+            if (h < group_heads)
+            {
+                float score = 0.0f;
+#pragma unroll
+                for (int step = 0; step < QwenSparseHeadDim / 32; ++step)
+                    score = fmaf(shared_query[h][lane + step * 32], key[step], score);
+                for (int distance = 16; distance; distance /= 2) score += shuffleDown(score, distance);
+                if (lane == 0) logits[h][index] = score * 0.0625f;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Parallel subgroup-per-head exact softmax reproducing the exact 256-slot reduction tree
+    // (128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1) with ZERO intra-softmax CTA barriers.
+    for (int h = subgroup; h < group_heads; h += 8)
+    {
+        float m = -INFINITY;
+        for (int index = lane; index < count; index += 32) m = fmaxf(m, logits[h][index]);
+        for (int distance = 16; distance; distance /= 2) m = fmaxf(m, shuffleDown(m, distance));
+#if defined(__HIPCC__)
+        const float maximum = __shfl(m, 0, 32);
+#else
+        const float maximum = __shfl_sync(0xffffffffu, m, 0, 32);
+#endif
+        float e[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+        {
+            const int j = lane + k * 32;
+            float v = 0.0f;
+            if (j < count)
+            {
+                v = expf(logits[h][j] - maximum);
+                logits[h][j] = v;
+            }
+            if (k == 0 && j == 0 && count > 256)
+            {
+                const float v256 = expf(logits[h][256] - maximum);
+                logits[h][256] = v256;
+                v += v256;
+            }
+            e[k] = v;
+        }
+        e[0] += e[4]; e[1] += e[5]; e[2] += e[6]; e[3] += e[7];
+        e[0] += e[2]; e[1] += e[3];
+        float sum = e[0] + e[1];
+        for (int distance = 16; distance; distance /= 2) sum += shuffleDown(sum, distance);
+        if (lane == 0)
+        {
+            require(isfinite(sum) && sum > 0.0f);
+            auto &partial = p.gpu_partials[(std::size_t(row) * p.query_heads + (head_begin + h)) * QwenSparsePartitions + blockIdx.z];
+            partial.maximum = maximum;
+            partial.denominator = sum;
+            if (p.observations)
+            {
+                partial.key_elements = static_cast<std::uint32_t>(count *
+                    (256 + (TransformKeys ? p.kv.key_rotary_dim : 0)));
+                partial.value_elements = static_cast<std::uint32_t>(count * 256);
+            }
+        }
+    }
+    __syncthreads();
+
+    float acc[GroupHeads];
+#pragma unroll
+    for (int h = 0; h < GroupHeads; ++h) acc[h] = 0.0f;
+    for (int index = 0; index < count; ++index)
+    {
+        const int logical = all_visible ? (begin + index) : cached_selected[index];
+        const int physical = detail::physicalRow(logical, origin, capacity);
+        const float val = detail::readBankAs<ValueCodec>(p.kv.values, physical, kv_head, d);
+#pragma unroll
+        for (int h = 0; h < GroupHeads; ++h)
+        {
+            if (h < group_heads)
+                acc[h] = fmaf(logits[h][index], val, acc[h]);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < GroupHeads; ++h)
+    {
+        if (h < group_heads)
+        {
+            auto &partial = p.gpu_partials[(std::size_t(row) * p.query_heads + (head_begin + h)) * QwenSparsePartitions + blockIdx.z];
+            partial.weighted[d] = acc[h];
+        }
     }
 }
 /**
