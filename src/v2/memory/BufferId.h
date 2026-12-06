@@ -313,6 +313,9 @@ namespace llaminar2
         DSPARK_PROBABILITY, ///< Actual compact q consumed by the verifier.
         DSPARK_HEAD_MIX, ///< Fixed draft HC head coefficients, distinct from layer mixer scratch.
         DSPARK_VERIFY_ACCEPTED_COUNTS, ///< Device-owned evaluated and accepted row counts.
+        DSPARK_VERIFY_DECISION_RECEIPT, ///< Transient native decision consumed after frontier publication.
+        DSPARK_VERIFY_GREEDY_IDS, ///< Target winner IDs and disjoint argmax partials.
+        DSPARK_VERIFY_GREEDY_VALUES, ///< Target winner scores and disjoint argmax partials.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -721,6 +724,9 @@ namespace llaminar2
         case BufferId::DSPARK_PROBABILITY: return "DSPARK_PROBABILITY";
         case BufferId::DSPARK_HEAD_MIX: return "DSPARK_HEAD_MIX";
         case BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS: return "DSPARK_VERIFY_ACCEPTED_COUNTS";
+        case BufferId::DSPARK_VERIFY_DECISION_RECEIPT: return "DSPARK_VERIFY_DECISION_RECEIPT";
+        case BufferId::DSPARK_VERIFY_GREEDY_IDS: return "DSPARK_VERIFY_GREEDY_IDS";
+        case BufferId::DSPARK_VERIFY_GREEDY_VALUES: return "DSPARK_VERIFY_GREEDY_VALUES";
         case BufferId::_COUNT:
             return "_COUNT";
         }

@@ -951,9 +951,8 @@ void verifyOriginalCUDAOwners(Proof proof)
                 auto storage = TransferEngine::instance().admitGPUActivationRoot({11u}, TensorType::INT32, worker, stream);
                 auto *c = static_cast<std::int32_t *>(control->gpu_data_ptr());
                 auto *words = static_cast<std::int32_t *>(storage->gpu_data_ptr());
-                auto receiptRoot = TransferEngine::instance().admitGPUActivationRoot(
-                    {(sizeof(DSparkGenerationDecision) + sizeof(std::int32_t) - 1) / sizeof(std::int32_t)}, TensorType::INT32, worker, stream);
-                auto *receipt = static_cast<DSparkGenerationDecision *>(receiptRoot->gpu_data_ptr());
+                auto *receipt = static_cast<DSparkGenerationDecision *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_DECISION_RECEIPT, device));
+                ASSERT_TRUE(receipt);
                 auto *targetTokens = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_INPUT_TOKENS, device));
                 const auto *joinedFrontier = cache->deviceSequenceCachedTokenCountPtr();
                 auto publication = acceptedParent->createOrderedTimelineFragment();
@@ -1090,10 +1089,9 @@ void verifyOriginalCUDAOwners(Proof proof)
                 auto exact = worker.worker()->createGraphCapture(stream);
                 ASSERT_TRUE(exact);
                 auto sampler = exact->createOrderedTimelineFragment();
-                auto values = TransferEngine::instance().admitGPUActivationRoot({6u}, TensorType::FP32, worker, stream);
-                auto ids = TransferEngine::instance().admitGPUActivationRoot({6u}, TensorType::INT32, worker, stream);
-                auto *v = static_cast<float *>(values->gpu_data_ptr());
-                auto *i = static_cast<std::int32_t *>(ids->gpu_data_ptr());
+                auto *v = static_cast<float *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_VALUES, device));
+                auto *i = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_IDS, device));
+                ASSERT_TRUE(v && i);
                 ASSERT_TRUE(sampler && sampler->beginCapture());
                 recordDSparkCUDAGreedyTargetDecision(*backend, device,
                     {static_cast<const float *>(arena.getDevicePtr(BufferId::ALL_POSITION_LOGITS, device)), i, v, i + 3, v + 3, 3},

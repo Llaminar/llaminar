@@ -31,6 +31,7 @@
 #include "DeepSeekV4DSparkCPUAcceptedState.h"
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include "loaders/ModelContext.h"
 #include "execution/local_execution/graph/DeviceRequestQueryBinding.h"
 #include "DeepSeekV4VerifierAttentionGraph.h"
@@ -305,6 +306,15 @@ std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierAct
             .shape = {1u, rows}, .tensor_type = BufferTensorType::INT32, .device = device}});
     roots.push_back({BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, {.name = "dspark_accepted_counts", .role = BufferRole::INOUT,
         .shape = {1u, 2u}, .tensor_type = BufferTensorType::INT32, .device = device}});
+    constexpr auto receiptWords = (sizeof(deepseek4::DSparkGenerationDecision) + sizeof(std::int32_t) - 1) / sizeof(std::int32_t);
+    roots.push_back({BufferId::DSPARK_VERIFY_DECISION_RECEIPT, {.name = "dspark_decision_receipt", .role = BufferRole::INOUT,
+        .shape = {1u, receiptWords}, .tensor_type = BufferTensorType::INT32, .device = device}});
+    // One partial per admitted row is sufficient for the strided reduction. The
+    // exact child supplies its own width; this declaration does not launch work.
+    for (auto [id, type] : {std::pair{BufferId::DSPARK_VERIFY_GREEDY_IDS, BufferTensorType::INT32},
+                            std::pair{BufferId::DSPARK_VERIFY_GREEDY_VALUES, BufferTensorType::FP32}})
+        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
+            .shape = {2u, rows}, .tensor_type = type, .device = device}});
     return roots;
 }
 
