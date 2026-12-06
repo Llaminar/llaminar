@@ -8,7 +8,9 @@
  */
 #include "DeepSeekV4DSparkVerificationReplay.generated.h"
 #include "backends/BackendManager.h"
+#include "backends/cuda/CUDAGraphCapture.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGreedyTarget.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDACompactTarget.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include <cuda_runtime_api.h>
@@ -280,6 +282,60 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
         EXPECT_EQ(result.next(), c.next);
         EXPECT_EQ(result.nextToken(), c.nextToken);
         EXPECT_EQ(result.stoppedOnToken(), c.stops != 0);
+    }
+}
+
+/** @test Independent point-mass q yields exact acceptance, recovery and bonus through native compact p. */
+TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, CompactTargetPointMassContract)
+{
+    check(cudaSetDevice(0));
+    const auto device = DeviceId::cuda(0);
+    auto *backend = getBackendFor(device);
+    ASSERT_TRUE(backend);
+    DeviceBuffer<float, 32> logits;
+    DeviceBuffer<float, 2> mass;
+    DeviceBuffer<std::int32_t, 2> tokens, ids, counts;
+    DeviceBuffer<float, 512> partialValues;
+    DeviceBuffer<std::int32_t, 512> partialIds;
+    DeviceBuffer<std::int32_t, 1> width, frontier, remaining, leading, draftId;
+    DeviceBuffer<float, 1> draftMass;
+    DeviceBuffer<std::uint64_t, 1> seed;
+    DeviceBuffer<deepseek4::DSparkVerificationRow, 1> compared;
+    DeviceBuffer<deepseek4::DSparkGenerationDecision, 1> output;
+    TestStream stream;
+    width.upload(std::array<std::int32_t, 1>{2});
+    frontier.upload(std::array<std::int32_t, 1>{7});
+    remaining.upload(std::array<std::int32_t, 1>{4});
+    leading.upload(std::array<std::int32_t, 1>{0});
+    tokens.upload(std::array<std::int32_t, 2>{1, 2});
+    draftId.upload(std::array<std::int32_t, 1>{2});
+    draftMass.upload(std::array<float, 1>{1});
+    seed.upload(std::array<std::uint64_t, 1>{42});
+    const deepseek4::DSparkCUDAGenerationDecisionArgs args{32, 16, 2, width.data(), tokens.data(), frontier.data(),
+        remaining.data(), leading.data(), nullptr, 0, output.data(), nullptr, nullptr, counts.data()};
+    CUDAGraphCapture leaf(stream.handle, device.ordinal);
+    ASSERT_TRUE(leaf.beginCapture());
+    deepseek4::recordDSparkCUDACompactTargetDecision(*backend, device,
+        {logits.data(), ids.data(), mass.data(), partialIds.data(), partialValues.data(), 512},
+        {1, 0.94f, 0.8f}, {draftId.data(), draftMass.data(), 1}, seed.data(), compared.data(), args,
+        ExplicitGPUStream(stream.handle));
+    ASSERT_TRUE(leaf.endCapture());
+    ASSERT_TRUE(leaf.instantiate());
+    using Next = deepseek4::DSparkNextCondition;
+    for (int winner : {2, 5, 2})
+    {
+        std::array<float, 32> input{};
+        input[winner] = 2;
+        input[16 + 4] = 2;
+        logits.upload(input);
+        ASSERT_TRUE(leaf.launch());
+        check(cudaStreamSynchronize(stream.handle));
+        EXPECT_EQ(ids.read(), (std::array<std::int32_t, 2>{winner, 4}));
+        EXPECT_EQ(mass.read(), (std::array<float, 2>{1, 1}));
+        EXPECT_EQ(counts.read(), (std::array<std::int32_t, 2>{2, winner == 2 ? 2 : 1}));
+        const auto result = output.read().front();
+        EXPECT_EQ(result.next(), winner == 2 ? Next::FreshBonus : Next::CarriedCorrection);
+        EXPECT_EQ(result.nextToken(), winner == 2 ? 4 : 5);
     }
 }
 } // namespace llaminar2::test
