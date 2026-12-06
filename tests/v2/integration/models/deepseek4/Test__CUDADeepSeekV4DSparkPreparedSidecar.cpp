@@ -890,21 +890,8 @@ void verifyOriginalCUDAOwners(Proof proof)
                     kernels->zeroBank(pool->gpu_data_ptr(), pool->size_bytes(), stream);
                     TransferEngine::publishDeviceWrite(pool, device, stream);
                 }
-                auto grouped = target->config();
-                grouped.grouped_mtp_verifier = true;
-                grouped.compute_all_position_logits = true;
-                grouped.deepseek_v4_verifier = verifierLayout;
-                DeepSeekV4Graph verifier(grouped, mpi);
-                verifier.setModelContext(model);
-                verifier.setWeightBindings(makeModelWeightBindings(*runner->frozenWeightSet(), device));
-                verifier.setPreparedWeightStore(runner->preparedWeightStore());
-                verifier.setArena(&arena);
-                auto bindings = target->buffers();
-                bindings.logits = dynamic_cast<TensorBase *>(arena.getTensor(BufferId::ALL_POSITION_LOGITS));
-                for (auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
-                                BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
-                    bindings.layer_buffers.extensions.insert_or_assign(id, dynamic_cast<TensorBase *>(arena.getTensor(id)));
-                verifier.setBuffers(bindings);
+                auto verifier = target->makeCUDAExactVerifier(arena, verifierLayout);
+                const auto &grouped = verifier->config();
                 std::vector<ComputeGraph> graphs;
                 for (int rows : {1, 3})
                 {
@@ -920,7 +907,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                     input.token_ids_device = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_INPUT_TOKENS, device));
                     input.position_ids_device = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_POSITION_IDS, device));
                     ForwardOutput output;
-                    auto &graph = graphs.emplace_back(verifier.buildForwardGraph(input, output));
+                    auto &graph = graphs.emplace_back(verifier->buildForwardGraph(input, output));
                     std::size_t post = 0;
                     for (const auto &name : graph.getExecutionOrder())
                         post += graph.getNode(name)->stage->name() == "deepseek4_resident_post_attention";

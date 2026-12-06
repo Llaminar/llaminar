@@ -40,6 +40,15 @@ public:
     /** @brief Construct a declaration; the production factory injects its model context next. */
     explicit DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPIContext> mpi = nullptr);
 
+    /**
+     * @brief Derive an exact CUDA verifier from this prepared ordinary target.
+     * @param arena Admitted verifier view borrowing the original cache roots.
+     * @param pending Exact verifier workspace layout for the original device.
+     * @return Builder retaining the original model and prepared weight bindings.
+     */
+    [[nodiscard]] std::unique_ptr<DeepSeekV4Graph> makeCUDAExactVerifier(
+        BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending) const;
+
     std::string architectureName() const override { return "deepseek4"; }
     GraphSchema getSchema() const override;
     GraphResolverConfig getResolverConfig(int seq_len) const override;

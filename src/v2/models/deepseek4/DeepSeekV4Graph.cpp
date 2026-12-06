@@ -261,6 +261,39 @@ void DeepSeekV4Graph::requireOriginalCUDAPrefillTapeInput(const ForwardInput &in
         throw std::invalid_argument("DeepSeek-V4 native prefill HC tape rejects a substituted request, count or cache frontier");
 }
 
+std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
+    BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending) const
+{
+    const auto device = config_.default_device;
+    if (!device.is_cuda() || !arena_ || !model_ctx_ || !prepared_weight_store_ ||
+        config_.deepseek_v4_verifier || !pending || pending->geometry().device != device ||
+        pending->bankLayout().contextLimit() != config_.max_seq_len)
+        throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier requires its original prepared target and matching layout");
+    auto grouped = config_;
+    grouped.grouped_mtp_verifier = true;
+    grouped.compute_all_position_logits = true;
+    grouped.deepseek_v4_verifier = std::move(pending);
+    auto builder = std::make_unique<DeepSeekV4Graph>(grouped, mpi_ctx_);
+    builder->setModelContext(model_ctx_);
+    builder->setWeightBindings(weight_bindings_);
+    builder->setPreparedWeightStore(prepared_weight_store_);
+    builder->setArena(&arena);
+    auto bindings = buffers_;
+    const auto root = [&](BufferId id) {
+        auto *tensor = dynamic_cast<TensorBase *>(arena.getTensor(id));
+        if (!tensor || tensor->home_device() != device || tensor->transferStorageOwner() != tensor ||
+            tensor->native_type() != TensorType::FP32 || !tensor->gpu_data_ptr())
+            throw std::invalid_argument(std::string("DeepSeek-V4 exact CUDA verifier lost its admitted FP32 root ") + bufferIdName(id));
+        return tensor;
+    };
+    bindings.logits = root(BufferId::ALL_POSITION_LOGITS);
+    for (auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
+                    BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
+        bindings.layer_buffers.extensions.insert_or_assign(id, root(id));
+    builder->setBuffers(bindings);
+    return builder;
+}
+
 ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
 {
     if (std::holds_alternative<CPUPairedDefinitionRetired>(cpu_capture_))
