@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include "kernels/gdn/GDNPreparedQK.h"
 #include "execution/mtp/GenerationRequestSeeds.h"
+#include "memory/DeviceArgmaxArenaGeometry.h"
 #include "execution/mtp/MTPTerminalGatherGeometry.h"
 #include "execution/moe/MoEProjectionArenaGeometry.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
@@ -756,6 +757,7 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
             "MoE projection transaction arena");
     bytes = checkedAdd(bytes, GenerationRequestSeedGeometry(
         geometry.batch_size, geometry.generation_request_capacity).bytes(), "resident generation request seeds");
+    bytes = checkedAdd(bytes, DeviceArgmaxArenaGeometry::bytes(), "resident device argmax partials");
     LOG_DEBUG("[ActivationMemoryEstimator] DeepSeek-V4 device arena: total=" << bytes << " B, declared DeepSeek-V4 roots="
               << dsv4 << " B (context pools=" << deepSeekV4PersistentPoolBytes(*profile.deepseek_v4, geometry.context_tokens)
               << " B, indexer score scratch="

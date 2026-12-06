@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator core lifecycle, rendezvous, trace logger, and initialization.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "memory/DeviceArgmaxArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 
@@ -3343,18 +3344,17 @@ namespace llaminar2
                 static_cast<size_t>(stochastic_draft_row_capacity_) *
                 kStochasticTopKPartialBlocks *
                 kStochasticTopKSmallKCap;
-            constexpr size_t kArgmaxPartialCapacity = 1024;
-            if (!arena_->registerBuffer(BufferId::ARGMAX_PARTIAL_VALS, 1, kArgmaxPartialCapacity,
-                                        "FP32", state_.device_id))
+            for (const auto [id, type] : {std::pair{BufferId::ARGMAX_PARTIAL_VALS, BufferTensorType::FP32},
+                                          std::pair{BufferId::ARGMAX_PARTIAL_IDXS, BufferTensorType::INT32}})
             {
-                LOG_ERROR("[DeviceGraphOrchestrator] Failed to register ARGMAX_PARTIAL_VALS buffer");
-                return false;
-            }
-            if (!arena_->registerBuffer(BufferId::ARGMAX_PARTIAL_IDXS, 1, kArgmaxPartialCapacity,
-                                        "INT32", state_.device_id))
-            {
-                LOG_ERROR("[DeviceGraphOrchestrator] Failed to register ARGMAX_PARTIAL_IDXS buffer");
-                return false;
+                // The DeepSeek arena quote includes these device-written roots;
+                // preserve the existing declaration for other model arenas.
+                using Storage = BufferDescriptor::StoragePolicy;
+                if (!arena_->registerBuffer(id, BufferDescriptor{
+                        .name = bufferIdName(id), .shape = {1, DeviceArgmaxArenaGeometry::partial_capacity},
+                        .tensor_type = type, .device = state_.device_id,
+                        .storage = config.deepseek_v4 ? Storage::DeviceOnly : Storage::Standard}))
+                    throw std::logic_error(std::string("Failed to register argmax arena root: ") + bufferIdName(id));
             }
             if (!arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_TOKEN_IDS,
                                         static_cast<size_t>(stochastic_target_row_capacity_),

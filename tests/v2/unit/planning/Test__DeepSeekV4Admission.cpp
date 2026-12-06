@@ -22,6 +22,7 @@
 #include "backends/DeviceId.h"
 #include "execution/debug/BufferRole.h"
 #include "memory/GraphArenaStorageLayout.h"
+#include "memory/DeviceArgmaxArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "planning/ActivationMemoryEstimator.h"
@@ -121,8 +122,9 @@ TEST(DeepSeekV4Admission, GPUArenaPricesEveryRegisteredRootOnce)
         const auto small = graphGeometry(rows, 32768), large = graphGeometry(rows, 1 << 20);
         const std::size_t admitted = ActivationMemoryEstimator::estimate(profile, small, device);
         const auto layout = ActivationMemoryEstimator::declareSchemaStorage(profile, small, device);
-        const std::size_t seeds = admitted - linearRootBytes(layout, false);
-        EXPECT_EQ(seeds, sizeof(std::uint64_t)) << "only the request seed bank lies outside the schema";
+        const std::size_t supplemental = admitted - linearRootBytes(layout, false);
+        EXPECT_EQ(supplemental, sizeof(std::uint64_t) + DeviceArgmaxArenaGeometry::bytes())
+            << "request seeds and device argmax partials lie outside the schema";
         // The declared DeepSeek-V4 roots are exactly the extension inventory.
         const std::size_t trunk = 2ull * rows * 3 * 4096 * sizeof(float);
         EXPECT_EQ(linearRootBytes(layout, true) + trunk, deepSeekV4ArenaExtensionBytes(releaseGeometry(), rows, 32768));
@@ -327,7 +329,7 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
             EXPECT_EQ(linearRootBytes(admitted, false), linearRootBytes(actual, false));
             if (device.is_gpu())
                 EXPECT_EQ(ActivationMemoryEstimator::estimate(profile, geometry, device),
-                          linearRootBytes(actual, false) + sizeof(std::uint64_t));
+                          linearRootBytes(actual, false) + sizeof(std::uint64_t) + DeviceArgmaxArenaGeometry::bytes());
         }
 }
 
