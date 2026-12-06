@@ -135,6 +135,9 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
     // raw KV projection, and the attention output projection before TP sum.
     for (const auto id : {BufferId::NORMALIZED, BufferId::K_PROJ, BufferId::ATTN_PROJ})
         resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // The local residual trunk is produced by device embedding/HC or the
+    // ordered pipeline ingress, never by a host mirror of this GPU root.
+    resolver.gpu_root_storage.emplace(BufferId::HIDDEN_STATE, BufferDescriptor::StoragePolicy::DeviceOnly);
     return resolver;
 }
 

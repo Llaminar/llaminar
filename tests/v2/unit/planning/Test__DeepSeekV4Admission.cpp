@@ -303,7 +303,7 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
             using Policy = BufferDescriptor::StoragePolicy;
             const auto expected = device.is_gpu() ? Policy::DeviceOnly : Policy::Standard;
             for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
-                                  BufferId::NORMALIZED, BufferId::K_PROJ, BufferId::ATTN_PROJ})
+                                  BufferId::NORMALIZED, BufferId::K_PROJ, BufferId::ATTN_PROJ, BufferId::HIDDEN_STATE})
             {
                 ASSERT_TRUE(want.contains(id));
                 EXPECT_EQ(want.at(id)->storage, expected) << bufferIdName(id);
