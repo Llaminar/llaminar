@@ -129,11 +129,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 : (hosted ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<true, Domain::AllCodebooks, FloatingRoutes>)
                           : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, FloatingRoutes>));
         };
-        if (exact && (hosted || floating || sharded || a.dsparkTape.bank ||
+        if (exact && (hosted || floating || sharded ||
             a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated ||
             a.ownership.demand != MoEGroupedPlanDemand::None || a.commit.shared != a.verifierShared.output))
             throw std::invalid_argument("DeepSeek-V4 exact post requires its complete local native expert owner");
-        const auto *const kernel = exact ? (reduced
+        const auto *const kernel = exact && a.dsparkTape.bank ? (reduced
+            ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::Reduced, true, true>)
+            : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::LocalProjection, true, true>))
+            : exact ? (reduced
             ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::Reduced, false, true>)
             : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::LocalProjection, false, true>))
             : floating ? entry.template operator()<true>() : entry.template operator()<false>();
@@ -583,7 +586,7 @@ namespace llaminar2::deepseek4::cuda
         DSparkHCTapeView dsparkTape{};
         if (b.dsparkTape)
         {
-            if (reduced || role != post::NativePrefillPostRole::DeviceOnly ||
+            if ((reduced && !exact) || role != post::NativePrefillPostRole::DeviceOnly ||
                 ownership != moe::ResidentWholeExpertOwnership::FullyReplicated || b.terminal.hidden != width ||
                 b.terminal.hc != b.ffnRead.hc)
                 throw std::invalid_argument("DeepSeek-V4 DSpark tape requires its original complete local FFN writer");

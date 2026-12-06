@@ -444,6 +444,8 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                     llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp),
                     span(sharedCodes), span(sharedScales), span(shared)};
                 exact.shared.reset();
+                exact.dsparkTape = backend::DSparkHCTape{
+                    span(hcTape).subspan(1, widthRows * tapeLayers * width), widthRows, tapeLayers, tapeOrdinal};
                 const auto program = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device, exact, generation);
                 ASSERT_TRUE(capture.beginCapture());
                 program.record(stream_, generation);
@@ -460,8 +462,21 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                 reset();
                 upload(attention, randomVector(attention.count, 541u, 0.71875f));
                 upload(residual, randomVector(residual.count, 542u, 0.21875f));
+                upload(hcTape, std::vector<float>(hcTape.count, guard));
                 ASSERT_TRUE(capture->launch());
                 const auto actual = download(layerTrunk);
+                auto expectedTape = std::vector<float>(hcTape.count, guard);
+                const int live = capture == &singletonExact ? 1 : 3;
+                for (int row = 0; row < live; ++row)
+                    for (int col = 0; col < width; ++col)
+                    {
+                        float mean = actual[row * hc * width + col];
+                        for (int lane = 1; lane < hc; ++lane)
+                            mean += actual[(row * hc + lane) * width + col];
+                        expectedTape[1 + (row * tapeLayers + tapeOrdinal) * width + col] = mean / hc;
+                    }
+                const auto tape = download(hcTape);
+                EXPECT_EQ(std::memcmp(tape.data(), expectedTape.data(), tape.size() * sizeof(float)), 0);
                 const auto cells = static_cast<std::size_t>(capture == &singletonExact ? hc * width : 3 * hc * width);
                 ASSERT_TRUE(std::isfinite(actual.front()));
                 EXPECT_NE(actual.front(), guard);
