@@ -86,7 +86,7 @@
             const int group = warp / kDirectGroupWarps, sub = warp % kDirectGroupWarps;
             const int groupBase = LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock + group * 32;
             float cells[4];
-            directPartitionParallelGroup<CodebookId>(cells, LLAMINAR_IMMA_DIRECT_STAGE + group * kDirectStageFloats,
+            directPartitionParallelGroup<CodebookId, false>(cells, LLAMINAR_IMMA_DIRECT_STAGE + group * kDirectStageFloats,
                 A_int8, scales_A, K, k_partitions, rows, descriptor.payload, weight_meta, N, groupBase, lane, sub);
             const int groupThread = sub * 32 + lane;
 #pragma unroll

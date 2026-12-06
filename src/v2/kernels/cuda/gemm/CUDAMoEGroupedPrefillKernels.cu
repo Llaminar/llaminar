@@ -395,7 +395,7 @@ namespace
      * @param rows Source activation rows of local rows lane/4 and lane/4+8 (-1 when inactive).
      * @param total Out: running fold of this thread's four cells (groupThread*4 + i of the 16x32 block).
      */
-    template<uint8_t CodebookId>
+    template<uint8_t CodebookId, bool Prefetch = true>
     __device__ __forceinline__ void directPartitionParallelGroup(float (&total)[4], float *stage,
         const int8_t *input, const float *scales, int k, int kPartitions, const int (&rows)[2],
         const uint8_t *payload, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
@@ -416,12 +416,15 @@ namespace
                 const int begin = partition * blocksPerPartition;
                 const int end = min(blocksPerRow, begin + blocksPerPartition);
                 DirectBlockOperands<CodebookId> current, next;
-                if (begin < end)
+                if (Prefetch && begin < end)
                     loadDirectBlockOperands<CodebookId>(current, input, scales, k, blocksPerRow, begin, rows,
                         payload, meta, n, colBase, lane);
                 for (int block = begin; block < end; ++block)
                 {
-                    if (block + 1 < end)
+                    if (!Prefetch)
+                        loadDirectBlockOperands<CodebookId>(current, input, scales, k, blocksPerRow, block, rows,
+                            payload, meta, n, colBase, lane);
+                    else if (block + 1 < end)
                         loadDirectBlockOperands<CodebookId>(next, input, scales, k, blocksPerRow, block + 1, rows,
                             payload, meta, n, colBase, lane);
 #pragma unroll
@@ -439,7 +442,7 @@ namespace
                                     dot[e], current.weightScale[g][e & 1], current.activationScale[h]));
                         }
                     }
-                    if (block + 1 < end) current = next;
+                    if (Prefetch && block + 1 < end) current = next;
                 }
                 float *slab = stage + sub * kRows * 32;
 #pragma unroll
