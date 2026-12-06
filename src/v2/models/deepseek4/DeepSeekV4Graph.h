@@ -41,6 +41,15 @@ public:
     explicit DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPIContext> mpi = nullptr);
 
     /**
+     * @brief Declare exact CUDA verifier activation roots for PMA admission.
+     * @param model Original target geometry.
+     * @param pending Participant-local pending layout and maximum retained width.
+     * @return Physical root declarations shared by planning and materialization.
+     */
+    [[nodiscard]] static std::vector<GraphArenaStorageEntry> declareCUDAExactVerifierActivations(
+        const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending);
+
+    /**
      * @brief Derive an exact CUDA verifier from this prepared ordinary target.
      * @param arena Admitted verifier view borrowing the original cache roots.
      * @param pending Exact verifier workspace layout for the original device.

@@ -262,6 +262,31 @@ void DeepSeekV4Graph::requireOriginalCUDAPrefillTapeInput(const ForwardInput &in
         throw std::invalid_argument("DeepSeek-V4 native prefill HC tape rejects a substituted request, count or cache frontier");
 }
 
+std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierActivations(
+    const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending)
+{
+    const auto &geometry = pending.geometry();
+    const auto device = geometry.device;
+    if (!device.is_cuda() || geometry.maxRows <= 0 ||
+        geometry.heads != model.heads() || geometry.headDim != model.headDim() ||
+        pending.bankLayout().layers() != static_cast<std::size_t>(model.layers()))
+        throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier activation quote does not match the target");
+    const auto rows = static_cast<std::size_t>(geometry.maxRows);
+    std::vector<GraphArenaStorageEntry> roots(pending.entries().begin(), pending.entries().end());
+    for (auto [id, columns] : {std::pair{BufferId::MOE_EXPERT_INDICES, model.expertsUsed()},
+                             std::pair{BufferId::MOE_EXPERT_WEIGHTS, model.expertsUsed()},
+                             std::pair{BufferId::MOE_COMBINED_OUTPUT, model.hidden()},
+                             std::pair{BufferId::MOE_SHARED_EXPERT_OUTPUT, model.hidden()}})
+        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
+            .shape = {rows, static_cast<std::size_t>(columns)}, .tensor_type = BufferTensorType::FP32, .device = device}});
+    roots.push_back({BufferId::ALL_POSITION_LOGITS, {.name = "verifier_logits", .role = BufferRole::OUTPUT,
+        .shape = {rows, static_cast<std::size_t>(model.vocab())}, .tensor_type = BufferTensorType::FP32, .device = device}});
+    for (auto id : {BufferId::MTP_VERIFIER_INPUT_TOKENS, BufferId::MTP_VERIFIER_POSITION_IDS})
+        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INPUT,
+            .shape = {1u, rows}, .tensor_type = BufferTensorType::INT32, .device = device}});
+    return roots;
+}
+
 std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending) const
 {

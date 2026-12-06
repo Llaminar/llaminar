@@ -700,18 +700,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         const DeepSeekV4Config targetConfig(loader.getModel());
         verifierLayout = std::make_shared<const DeepSeekV4VerifierWorkspace>(deepSeekV4ArchiveGeometry(targetConfig, context),
             DeepSeekV4VerifierWorkspaceGeometry{device, 3, targetConfig.heads(), targetConfig.headDim(), targetConfig.indexerTopK()});
-        verifierRoots.assign(verifierLayout->entries().begin(), verifierLayout->entries().end());
-        for (auto [id, columns] : {std::pair{BufferId::MOE_EXPERT_INDICES, targetConfig.expertsUsed()},
-                                 std::pair{BufferId::MOE_EXPERT_WEIGHTS, targetConfig.expertsUsed()},
-                                 std::pair{BufferId::MOE_COMBINED_OUTPUT, targetConfig.hidden()},
-                                 std::pair{BufferId::MOE_SHARED_EXPERT_OUTPUT, targetConfig.hidden()}})
-            verifierRoots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
-                .shape = {3u, static_cast<std::size_t>(columns)}, .tensor_type = BufferTensorType::FP32, .device = device}});
-        verifierRoots.push_back({BufferId::ALL_POSITION_LOGITS, {.name = "verifier_logits", .role = BufferRole::OUTPUT,
-            .shape = {3u, static_cast<std::size_t>(targetConfig.vocab())}, .tensor_type = BufferTensorType::FP32, .device = device}});
-        for (auto id : {BufferId::MTP_VERIFIER_INPUT_TOKENS, BufferId::MTP_VERIFIER_POSITION_IDS})
-            verifierRoots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INPUT,
-                .shape = {1u, 3u}, .tensor_type = BufferTensorType::INT32, .device = device}});
+        verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(targetConfig, *verifierLayout);
         for (const auto &entry : verifierRoots)
             plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, entry.descriptor.sizeBytes());
     }
