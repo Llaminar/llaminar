@@ -774,10 +774,26 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             before.same_priority_moves, after.same_priority_moves);
     }
 
+    /** @return JSON representation of one latency distribution summary. */
+    static nlohmann::json benchmarkLatencySummaryToJson(
+        const BenchmarkLatencySummary &summary)
+    {
+        return nlohmann::json{
+            {"mean", summary.mean_ms},
+            {"p50", summary.p50_ms},
+            {"p90", summary.p90_ms},
+            {"p99", summary.p99_ms},
+            {"max", summary.max_ms},
+            {"samples", summary.samples}};
+    }
+
     /** @return JSON representation of one measured adaptive-policy request. */
     static nlohmann::json benchmarkIterationToJson(
         const BenchmarkIterationResult &iteration)
     {
+        nlohmann::json tpot_json = benchmarkLatencySummaryToJson(iteration.tpot_ms);
+        tpot_json["by_request"] = iteration.tpot_by_request_ms;
+
         nlohmann::json result{
             {"iteration", iteration.iteration},
             {"tokens", {{"prefill", iteration.prefill_tokens},
@@ -791,7 +807,12 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
               {"decode", iteration.decode_tokens_per_sec},
               {"decode_after_prefill",
                iteration.decode_after_prefill_tokens_per_sec}}},
+            {"inter_token_latency_ms",
+             benchmarkLatencySummaryToJson(iteration.inter_token_latency_ms)},
+            {"tpot_ms", std::move(tpot_json)},
             {"generated_token_ids", iteration.generated_token_ids},
+            {"generated_token_ids_by_request",
+             iteration.generated_token_ids_by_request},
             {"moe_runtime_movement_epoch_start",
              iteration.moe_runtime_movement_epoch_start},
             {"moe_runtime_movement_epoch",
@@ -885,6 +906,20 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
         const double fraction = position - static_cast<double>(lower_index);
         return samples[lower_index] +
                (samples[upper_index] - samples[lower_index]) * fraction;
+    }
+
+    static BenchmarkLatencySummary summarizeLatencyMs(const std::vector<double> &samples)
+    {
+        BenchmarkLatencySummary summary;
+        if (samples.empty())
+            return summary;
+        summary.mean_ms = meanLatencyMs(samples);
+        summary.p50_ms = percentileLatencyMs(samples, 0.50);
+        summary.p90_ms = percentileLatencyMs(samples, 0.90);
+        summary.p99_ms = percentileLatencyMs(samples, 0.99);
+        summary.max_ms = *std::max_element(samples.begin(), samples.end());
+        summary.samples = samples.size();
+        return summary;
     }
 
     /**
@@ -1019,9 +1054,21 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                                     {"p50", result.decode_latency_p50_ms},
                                     {"p90", result.decode_latency_p90_ms},
                                     {"samples", result.decode_token_latencies_ms.size()}}},
+            {"inter_token_latency_ms",
+             benchmarkLatencySummaryToJson(result.decode_inter_token_latency_ms)},
+            {"tpot_ms",
+             [&]()
+             {
+                 nlohmann::json tpot =
+                     benchmarkLatencySummaryToJson(result.decode_tpot_ms);
+                 tpot["by_request"] = result.decode_tpot_by_request_ms;
+                 return tpot;
+             }()},
             {"iterations", nlohmann::json::array()},
             {"generated_text_bytes", result.generated_text.size()},
             {"generated_token_ids", result.generated_token_ids},
+            {"generated_token_ids_by_request",
+             result.generated_token_ids_by_request},
             {"runtime_state", {{"initialized", state.initialized},
                                 {"architecture", state.architecture},
                                 {"execution_path", state.execution_path},
@@ -1509,13 +1556,22 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
 
             /*
              * `n_tokens` is a per-request target. Throughput is reported as
-             * aggregate emitted tokens so the request-batched lane measures the
-             * amortized verifier transaction instead of hiding batch width.
-             * Generated text/token ids remain request-0 only for compact human
-             * inspection and stable JSON output.
+             * aggregate emitted tokens across active slots, while every active
+             * slot retains its complete emitted token sequence in
+             * `generated_token_ids_by_request` (request 0 also populates
+             * `generated_token_ids` / `generated_text` for compact inspection).
+             * Time-to-next-visible-emission (ITL) is tracked per request slot
+             * without smearing across co-emitted burst tokens or batch width,
+             * and separated from per-request TPOT (`wait_ms / k_r`).
              */
+            result.generated_token_ids_by_request.resize(static_cast<size_t>(request_batch));
+            for (auto &slot_tokens : result.generated_token_ids_by_request)
+                slot_tokens.reserve(static_cast<size_t>(std::max(0, n_tokens)));
             std::vector<int> generated_by_request(static_cast<size_t>(request_batch), 0);
             std::vector<bool> complete_by_request(static_cast<size_t>(request_batch), false);
+            std::vector<std::chrono::high_resolution_clock::time_point>
+                last_visible_emission_by_request(static_cast<size_t>(request_batch), start);
+            std::vector<double> elapsed_ms_by_request(static_cast<size_t>(request_batch), 0.0);
 
             auto all_requests_done = [&]() {
                 for (int i = 0; i < request_batch; ++i)
@@ -1575,6 +1631,7 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                 }
 
                 int emitted_this_step = 0;
+                std::vector<int> emitted_this_step_by_request(static_cast<size_t>(request_batch), 0);
                 for (int request = 0; request < request_batch; ++request)
                 {
                     const size_t request_index = static_cast<size_t>(request);
@@ -1586,10 +1643,13 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                         step.tokens_by_request[request_index].size(),
                         static_cast<size_t>(std::max(0, remaining))));
 
+                    int request_emitted = 0;
                     for (int j = 0; j < step_token_count; ++j)
                     {
                         const int32_t token =
                             step.tokens_by_request[request_index][static_cast<size_t>(j)];
+                        result.generated_token_ids_by_request[request_index].push_back(token);
+                        ++request_emitted;
                         if (request == 0)
                         {
                             result.generated_token_ids.push_back(token);
@@ -1605,9 +1665,10 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                         }
                     }
 
-                    generated_by_request[request_index] += step_token_count;
-                    tokens_generated += step_token_count;
-                    emitted_this_step += step_token_count;
+                    emitted_this_step_by_request[request_index] = request_emitted;
+                    generated_by_request[request_index] += request_emitted;
+                    tokens_generated += request_emitted;
+                    emitted_this_step += request_emitted;
 
                     if (!step.is_complete_by_request.empty() &&
                         step.is_complete_by_request[request_index])
@@ -1656,13 +1717,49 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                 if (emitted_this_step > 0)
                 {
                     const auto step_end = std::chrono::high_resolution_clock::now();
+                    const double step_elapsed_ms =
+                        std::chrono::duration<double, std::milli>(step_end - step_start).count();
                     const double per_token_ms =
-                        std::chrono::duration<double, std::milli>(step_end - step_start).count() /
-                        static_cast<double>(emitted_this_step);
+                        step_elapsed_ms / static_cast<double>(emitted_this_step);
                     result.token_latencies_ms.insert(
                         result.token_latencies_ms.end(),
                         static_cast<size_t>(emitted_this_step),
                         per_token_ms);
+
+                    // Record time-to-next-visible-emission (ITL) once per active
+                    // emitting slot without smearing across burst tokens or batch
+                    // width, and record per-request TPOT amortized only over that
+                    // slot's own emitted tokens.
+                    for (int request = 0; request < request_batch; ++request)
+                    {
+                        const size_t request_index = static_cast<size_t>(request);
+                        const int slot_emitted = emitted_this_step_by_request[request_index];
+                        if (slot_emitted <= 0)
+                            continue;
+                        const double wait_ms =
+                            std::chrono::duration<double, std::milli>(
+                                step_end - last_visible_emission_by_request[request_index])
+                                .count();
+                        last_visible_emission_by_request[request_index] = step_end;
+                        elapsed_ms_by_request[request_index] += wait_ms;
+                        result.inter_token_latencies_ms.push_back(wait_ms);
+                        result.tpot_samples_ms.insert(
+                            result.tpot_samples_ms.end(),
+                            static_cast<size_t>(slot_emitted),
+                            wait_ms / static_cast<double>(slot_emitted));
+                    }
+                }
+            }
+
+            result.tpot_by_request_ms.resize(static_cast<size_t>(request_batch), 0.0);
+            for (int request = 0; request < request_batch; ++request)
+            {
+                const size_t request_index = static_cast<size_t>(request);
+                if (generated_by_request[request_index] > 0)
+                {
+                    result.tpot_by_request_ms[request_index] =
+                        elapsed_ms_by_request[request_index] /
+                        static_cast<double>(generated_by_request[request_index]);
                 }
             }
 
@@ -1675,6 +1772,8 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
 
         if (runner_->supportsDecodeStep())
         {
+            auto last_visible_emission = start;
+            double total_visible_elapsed_ms = 0.0;
             while (tokens_generated < n_tokens)
             {
                 const auto step_start = std::chrono::high_resolution_clock::now();
@@ -1711,6 +1810,11 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                     auto end = std::chrono::high_resolution_clock::now();
                     result.time_ms = std::chrono::duration<double, std::milli>(end - start).count();
                     result.tokens_generated = tokens_generated;
+                    result.generated_token_ids_by_request = {result.generated_token_ids};
+                    result.tpot_by_request_ms = {
+                        tokens_generated > 0
+                            ? total_visible_elapsed_ms / static_cast<double>(tokens_generated)
+                            : 0.0};
                     if (step.is_complete)
                     {
                         result.success = true;
@@ -1723,10 +1827,12 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                 }
 
                 int stop_reached = 0;
+                int emitted_this_step = 0;
                 for (int j = 0; j < step_token_count; ++j)
                 {
                     const int32_t token = step.tokens[static_cast<size_t>(j)];
                     result.generated_token_ids.push_back(token);
+                    ++emitted_this_step;
                     if (!tokenizer_->is_stop_token(token))
                     {
                         result.generated_text += tokenizer_->decode_token(token);
@@ -1738,21 +1844,38 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                     }
                 }
 
-                tokens_generated += step_token_count;
+                tokens_generated += emitted_this_step;
+
+                auto record_scalar_step_latency = [&]()
+                {
+                    if (emitted_this_step <= 0)
+                        return;
+                    const auto step_end = std::chrono::high_resolution_clock::now();
+                    const double step_elapsed_ms =
+                        std::chrono::duration<double, std::milli>(step_end - step_start).count();
+                    const double per_token_ms =
+                        step_elapsed_ms / static_cast<double>(emitted_this_step);
+                    result.token_latencies_ms.insert(
+                        result.token_latencies_ms.end(),
+                        static_cast<size_t>(emitted_this_step),
+                        per_token_ms);
+
+                    const double wait_ms =
+                        std::chrono::duration<double, std::milli>(
+                            step_end - last_visible_emission)
+                            .count();
+                    last_visible_emission = step_end;
+                    total_visible_elapsed_ms += wait_ms;
+                    result.inter_token_latencies_ms.push_back(wait_ms);
+                    result.tpot_samples_ms.insert(
+                        result.tpot_samples_ms.end(),
+                        static_cast<size_t>(emitted_this_step),
+                        wait_ms / static_cast<double>(emitted_this_step));
+                };
 
                 if (stop_reached != 0)
                 {
-                    if (step_token_count > 0)
-                    {
-                        const auto step_end = std::chrono::high_resolution_clock::now();
-                        const double per_token_ms =
-                            std::chrono::duration<double, std::milli>(step_end - step_start).count() /
-                            static_cast<double>(step_token_count);
-                        result.token_latencies_ms.insert(
-                            result.token_latencies_ms.end(),
-                            static_cast<size_t>(step_token_count),
-                            per_token_ms);
-                    }
+                    record_scalar_step_latency();
                     break;
                 }
 
@@ -1761,7 +1884,7 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                                     : std::chrono::high_resolution_clock::time_point{};
                 const bool maintenance_success =
                     runner_->maybeApplyDecodeBoundaryMaintenance(
-                        static_cast<uint64_t>(step_token_count));
+                        static_cast<uint64_t>(emitted_this_step));
                 record_decode_loop_interval(
                     "orchestrated_maintenance",
                     maintenance_start,
@@ -1779,19 +1902,14 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                     return result;
                 }
 
-                if (step_token_count > 0)
-                {
-                    const auto step_end = std::chrono::high_resolution_clock::now();
-                    const double per_token_ms =
-                        std::chrono::duration<double, std::milli>(step_end - step_start).count() /
-                        static_cast<double>(step_token_count);
-                    result.token_latencies_ms.insert(
-                        result.token_latencies_ms.end(),
-                        static_cast<size_t>(step_token_count),
-                        per_token_ms);
-                }
+                record_scalar_step_latency();
             }
 
+            result.generated_token_ids_by_request = {result.generated_token_ids};
+            result.tpot_by_request_ms = {
+                tokens_generated > 0
+                    ? total_visible_elapsed_ms / static_cast<double>(tokens_generated)
+                    : 0.0};
             auto end = std::chrono::high_resolution_clock::now();
             result.success = true;
             result.time_ms = std::chrono::duration<double, std::milli>(end - start).count();
@@ -1799,6 +1917,8 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             return result;
         }
 
+        auto last_visible_emission = start;
+        double total_visible_elapsed_ms = 0.0;
         for (int i = 0; i < n_tokens; ++i)
         {
             const auto token_start = std::chrono::high_resolution_clock::now();
@@ -1892,9 +2012,22 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                 decode_step_cb_();
 
             const auto token_end = std::chrono::high_resolution_clock::now();
-            result.token_latencies_ms.push_back(
-                std::chrono::duration<double, std::milli>(token_end - token_start).count());
+            const double token_ms =
+                std::chrono::duration<double, std::milli>(token_end - token_start).count();
+            const double wait_ms =
+                std::chrono::duration<double, std::milli>(token_end - last_visible_emission).count();
+            last_visible_emission = token_end;
+            total_visible_elapsed_ms += wait_ms;
+            result.token_latencies_ms.push_back(token_ms);
+            result.inter_token_latencies_ms.push_back(wait_ms);
+            result.tpot_samples_ms.push_back(wait_ms);
         }
+
+        result.generated_token_ids_by_request = {result.generated_token_ids};
+        result.tpot_by_request_ms = {
+            tokens_generated > 0
+                ? total_visible_elapsed_ms / static_cast<double>(tokens_generated)
+                : 0.0};
 
         auto end = std::chrono::high_resolution_clock::now();
         double time_ms = std::chrono::duration<double, std::milli>(end - start).count();
@@ -2504,6 +2637,10 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
         std::vector<double> decode_times;
         std::vector<int> decode_token_counts;
         std::vector<double> decode_token_latencies_ms;
+        std::vector<double> decode_inter_token_latencies_ms;
+        std::vector<double> decode_tpot_samples_ms;
+        std::vector<double> decode_tpot_by_request_sum_ms;
+        std::vector<int> decode_tpot_by_request_counts;
         std::string last_generated_text;
 
         logGPUMemorySnapshot("pre-iter-loop");
@@ -2638,14 +2775,49 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                     &iteration_result,
                     decode_result.token_latencies_ms,
                     config.moe_rebalance.window_size);
+                iteration_result.inter_token_latency_ms =
+                    summarizeLatencyMs(decode_result.inter_token_latencies_ms);
+                iteration_result.tpot_ms =
+                    summarizeLatencyMs(decode_result.tpot_samples_ms);
+                iteration_result.tpot_by_request_ms = decode_result.tpot_by_request_ms;
                 decode_token_latencies_ms.insert(
                     decode_token_latencies_ms.end(),
                     decode_result.token_latencies_ms.begin(),
                     decode_result.token_latencies_ms.end());
+                decode_inter_token_latencies_ms.insert(
+                    decode_inter_token_latencies_ms.end(),
+                    decode_result.inter_token_latencies_ms.begin(),
+                    decode_result.inter_token_latencies_ms.end());
+                decode_tpot_samples_ms.insert(
+                    decode_tpot_samples_ms.end(),
+                    decode_result.tpot_samples_ms.begin(),
+                    decode_result.tpot_samples_ms.end());
+                if (decode_tpot_by_request_sum_ms.size() <
+                    decode_result.tpot_by_request_ms.size())
+                {
+                    decode_tpot_by_request_sum_ms.resize(
+                        decode_result.tpot_by_request_ms.size(), 0.0);
+                    decode_tpot_by_request_counts.resize(
+                        decode_result.tpot_by_request_ms.size(), 0);
+                }
+                for (size_t slot = 0; slot < decode_result.tpot_by_request_ms.size(); ++slot)
+                {
+                    if (slot < decode_result.generated_token_ids_by_request.size() &&
+                        !decode_result.generated_token_ids_by_request[slot].empty())
+                    {
+                        decode_tpot_by_request_sum_ms[slot] +=
+                            decode_result.tpot_by_request_ms[slot];
+                        decode_tpot_by_request_counts[slot] += 1;
+                    }
+                }
                 last_generated_text = decode_result.generated_text;
                 iteration_result.generated_token_ids =
                     decode_result.generated_token_ids;
+                iteration_result.generated_token_ids_by_request =
+                    decode_result.generated_token_ids_by_request;
                 result.generated_token_ids = std::move(decode_result.generated_token_ids);
+                result.generated_token_ids_by_request =
+                    std::move(decode_result.generated_token_ids_by_request);
                 const PrefixRuntimeStateSnapshot iteration_state =
                     runner_ ? runner_->prefixStateProbe() : PrefixRuntimeStateSnapshot{};
                 /* Request reset also resets the runner-owned MTP ledger. Copy
@@ -2713,6 +2885,22 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             result.decode_latency_p50_ms = percentileLatencyMs(decode_token_latencies_ms, 0.50);
             result.decode_latency_p90_ms = percentileLatencyMs(decode_token_latencies_ms, 0.90);
             result.decode_token_latencies_ms = std::move(decode_token_latencies_ms);
+            result.decode_inter_token_latency_ms =
+                summarizeLatencyMs(decode_inter_token_latencies_ms);
+            result.decode_inter_token_latencies_ms =
+                std::move(decode_inter_token_latencies_ms);
+            result.decode_tpot_ms = summarizeLatencyMs(decode_tpot_samples_ms);
+            result.decode_tpot_samples_ms = std::move(decode_tpot_samples_ms);
+            result.decode_tpot_by_request_ms.resize(decode_tpot_by_request_sum_ms.size(), 0.0);
+            for (size_t slot = 0; slot < decode_tpot_by_request_sum_ms.size(); ++slot)
+            {
+                if (decode_tpot_by_request_counts[slot] > 0)
+                {
+                    result.decode_tpot_by_request_ms[slot] =
+                        decode_tpot_by_request_sum_ms[slot] /
+                        static_cast<double>(decode_tpot_by_request_counts[slot]);
+                }
+            }
             result.decode_success = true;
             result.generated_text = last_generated_text;
         }
@@ -2728,6 +2916,12 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             result.decode_latency_mean_ms = 0.0;
             result.decode_latency_p50_ms = 0.0;
             result.decode_latency_p90_ms = 0.0;
+            result.decode_inter_token_latencies_ms.clear();
+            result.decode_inter_token_latency_ms = {};
+            result.decode_tpot_samples_ms.clear();
+            result.decode_tpot_ms = {};
+            result.decode_tpot_by_request_ms.clear();
+            result.generated_token_ids_by_request.clear();
         }
 
         // Calculate totals
@@ -2817,6 +3011,23 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             table << "" << "Throughput" << throughput_ss.str() << fort::endr;
             table << "" << "After prefill" << after_prefill_ss.str()
                   << fort::endr;
+            if (result.decode_inter_token_latency_ms.samples > 0)
+            {
+                std::ostringstream itl_ss;
+                itl_ss << std::fixed << std::setprecision(2)
+                       << result.decode_inter_token_latency_ms.mean_ms << " ms mean, "
+                       << result.decode_inter_token_latency_ms.p90_ms << " ms p90, "
+                       << result.decode_inter_token_latency_ms.max_ms << " ms max";
+                table << "" << "ITL (visible)" << itl_ss.str() << fort::endr;
+            }
+            if (result.decode_tpot_ms.samples > 0)
+            {
+                std::ostringstream tpot_ss;
+                tpot_ss << std::fixed << std::setprecision(2)
+                        << result.decode_tpot_ms.mean_ms << " ms mean, "
+                        << result.decode_tpot_ms.p90_ms << " ms p90";
+                table << "" << "TPOT (per-req)" << tpot_ss.str() << fort::endr;
+            }
         }
         else
         {

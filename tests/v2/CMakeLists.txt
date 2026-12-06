@@ -9803,6 +9803,16 @@ add_v2_test(V2_Integration_BenchmarkCampaignObservePolicy
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_BenchmarkCampaignObservePolicy)
 
+# Multi-slot benchmark runs must retain every active request slot's tokens and
+# separate visible-emission ITL from per-request TPOT without burst smearing.
+add_v2_test(V2_Integration_BenchmarkBatchTokensAndITLContract
+    COMMAND $<TARGET_FILE:v2_test_benchmark_runner_cpu>
+        --gtest_filter=Test__BenchmarkRunnerCPU.RetainsAllActiveSlotTokensAcrossB1To8WithPermutedStaggeredUnequalDepths:Test__BenchmarkRunnerCPU.SeparatesVisibleEmissionITLFromPerRequestTPOTUnderBurstyAndStaggeredSteps
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Benchmark;MTP;Batching;Latency;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_BenchmarkBatchTokensAndITLContract)
+
 # Test: PerfStatsCollector (unified structured perf counter export)
 add_executable(v2_test_perf_stats_collector unit/utils/Test__PerfStatsCollector.cpp)
 target_include_directories(v2_test_perf_stats_collector PRIVATE

@@ -2248,6 +2248,10 @@ TEST(Test__BenchmarkRunnerCPU, UsesRequestBatchedDecodeStepWhenMTPBatchRequested
         << "Request-batched decode reports aggregate generated tokens across requests";
     EXPECT_THAT(result.generated_token_ids, ::testing::ElementsAre(100, 101, 102))
         << "Human-readable generated tokens stay request-0 only";
+    ASSERT_EQ(result.generated_token_ids_by_request.size(), 2u)
+        << "Batched benchmark must retain emitted token ids for every active slot";
+    EXPECT_THAT(result.generated_token_ids_by_request[0], ::testing::ElementsAre(100, 101, 102));
+    EXPECT_THAT(result.generated_token_ids_by_request[1], ::testing::ElementsAre(110, 111, 112));
     EXPECT_EQ(runner->lastPrefillBatch(), 2);
     EXPECT_EQ(runner->lastRequestBatch(), 2);
     EXPECT_GT(runner->batchPrefillCalls(), 0);
@@ -4484,4 +4488,309 @@ TEST(Test__BenchmarkRunnerCPU, CampaignLookupTerminalBracketsPreserveOriginalSco
     EXPECT_EQ(retained.at("after_request")[0].at("tags"), nlohmann::json(local.tags));
     EXPECT_EQ(retained.at("after_request")[0].at("sequence_digest_lo"), 123);
     EXPECT_EQ(retained.at("after_request")[0].at("sequence_minimum_words"), nlohmann::json::array({3, 4}));
+}
+
+namespace
+{
+    /**
+     * @brief Deterministic mock runner exercising B = 1..8 permuted slots,
+     * staggered arrivals/finishes, unequal acceptance depths, and timed bursts.
+     */
+    class MockStaggeredBurstyDecodeRunner : public MockCPUInferenceRunner
+    {
+    public:
+        struct ScriptedStep
+        {
+            std::vector<std::vector<int32_t>> tokens_by_request;
+            std::vector<bool> complete_by_request;
+            int sleep_ms = 0;
+        };
+
+        explicit MockStaggeredBurstyDecodeRunner(
+            int batch_size,
+            std::vector<ScriptedStep> script)
+            : batch_size_(batch_size), script_(std::move(script))
+        {
+        }
+
+        bool supportsDecodeStep() const override { return true; }
+
+        bool supportsPrefillBatchForBenchmark(int request_batch) const override
+        {
+            return request_batch > 1 && request_batch == batch_size_;
+        }
+
+        bool prefillBatchForBenchmark(
+            const std::vector<std::vector<int>> &token_batches) override
+        {
+            return static_cast<int>(token_batches.size()) == batch_size_;
+        }
+
+        bool supportsDecodeStepBatchForBenchmark(int request_batch) const override
+        {
+            return request_batch > 1 && request_batch == batch_size_;
+        }
+
+        void setDecodeSamplingParams(const SamplingParams &) override {}
+        void setDecodeStepTokenBudget(int max_tokens) override { budget_ = max_tokens; }
+
+        DecodeStepOutput decodeStepForBenchmark() override
+        {
+            if (batch_size_ != 1)
+                return DecodeStepOutput{{}, false, "unexpected scalar step for batched runner"};
+            if (step_index_ >= script_.size())
+                return DecodeStepOutput{{}, true, ""};
+            const auto &step = script_[step_index_++];
+            if (step.sleep_ms > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(step.sleep_ms));
+            const bool done = !step.complete_by_request.empty() && step.complete_by_request[0];
+            return DecodeStepOutput{step.tokens_by_request[0], done, ""};
+        }
+
+        DecodeBatchStepOutput decodeBatchStepForBenchmark(int request_batch) override
+        {
+            if (request_batch != batch_size_)
+                return DecodeBatchStepOutput{{}, {}, "unexpected batch width"};
+            if (step_index_ >= script_.size())
+            {
+                return DecodeBatchStepOutput{
+                    std::vector<std::vector<int32_t>>(static_cast<size_t>(batch_size_)),
+                    std::vector<bool>(static_cast<size_t>(batch_size_), true),
+                    ""};
+            }
+            const auto &step = script_[step_index_++];
+            if (step.sleep_ms > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(step.sleep_ms));
+            return DecodeBatchStepOutput{
+                step.tokens_by_request,
+                step.complete_by_request,
+                ""};
+        }
+
+        bool maybeApplyDecodeBoundaryMaintenance(uint64_t) override { return true; }
+
+        void clear_cache() override
+        {
+            MockCPUInferenceRunner::clear_cache();
+            step_index_ = 0;
+        }
+
+    private:
+        int batch_size_ = 1;
+        int budget_ = 0;
+        size_t step_index_ = 0;
+        std::vector<ScriptedStep> script_;
+    };
+    struct ScopedRuntimeDebugIterations
+    {
+        std::optional<ScopedEnv> warmup_env;
+        std::optional<ScopedEnv> iter_env;
+        ScopedRuntimeDebugIterations(const char *warmups, const char *iters)
+        {
+            warmup_env.emplace("LLAMINAR_BENCHMARK_WARMUP_ITERATIONS", warmups);
+            iter_env.emplace("LLAMINAR_BENCHMARK_ITERATIONS", iters);
+            mutableDebugEnv().runtime_debug.reload();
+        }
+        ~ScopedRuntimeDebugIterations()
+        {
+            iter_env.reset();
+            warmup_env.reset();
+            mutableDebugEnv().runtime_debug.reload();
+        }
+    };
+} // namespace
+
+TEST(Test__BenchmarkRunnerCPU, RetainsAllActiveSlotTokensAcrossB1To8WithPermutedStaggeredUnequalDepths)
+{
+    ScopedRuntimeDebugIterations iter_guard("0", "2");
+
+    for (int B = 1; B <= 8; ++B)
+    {
+        // Build a permuted slot identity mapping so slot indices != logical ids.
+        std::vector<int> slot_identity(static_cast<size_t>(B), 0);
+        for (int r = 0; r < B; ++r)
+            slot_identity[static_cast<size_t>(r)] = (B - 1 - r) * 100 + 17;
+
+        std::vector<std::vector<int32_t>> expected_by_slot(static_cast<size_t>(B));
+        std::vector<MockStaggeredBurstyDecodeRunner::ScriptedStep> script;
+        constexpr int kSteps = 4;
+        for (int s = 0; s < kSteps; ++s)
+        {
+            MockStaggeredBurstyDecodeRunner::ScriptedStep step;
+            step.tokens_by_request.resize(static_cast<size_t>(B));
+            step.complete_by_request.assign(static_cast<size_t>(B), false);
+            for (int r = 0; r < B; ++r)
+            {
+                const size_t idx = static_cast<size_t>(r);
+                // Staggered arrival on odd slots (emit 0 on step 0), unequal
+                // acceptance depths (1..4), and staggered early completion on
+                // slot B-1 at step 2 when B > 1.
+                const bool delayed_arrival = (B > 1 && (r % 2 == 1) && s == 0);
+                const bool already_finished = (B > 1 && r == B - 1 && s > 2);
+                const bool finish_now = (B > 1 && r == B - 1 && s == 2);
+                if (delayed_arrival || already_finished)
+                    continue;
+
+                const int depth = 1 + ((r + s) % 4);
+                for (int k = 0; k < depth; ++k)
+                {
+                    const int32_t tok = static_cast<int32_t>(
+                        slot_identity[idx] + static_cast<int>(expected_by_slot[idx].size()));
+                    step.tokens_by_request[idx].push_back(tok);
+                    expected_by_slot[idx].push_back(tok);
+                }
+                if (finish_now)
+                    step.complete_by_request[idx] = true;
+            }
+            script.push_back(std::move(step));
+        }
+
+        // Request budget large enough for every scripted slot sequence.
+        int max_slot_tokens = 0;
+        int total_expected_tokens = 0;
+        for (const auto &seq : expected_by_slot)
+        {
+            max_slot_tokens = std::max(max_slot_tokens, static_cast<int>(seq.size()));
+            total_expected_tokens += static_cast<int>(seq.size());
+        }
+        // Final completion step for slots that haven't hit n_predict yet.
+        MockStaggeredBurstyDecodeRunner::ScriptedStep tail_complete;
+        tail_complete.tokens_by_request.resize(static_cast<size_t>(B));
+        tail_complete.complete_by_request.assign(static_cast<size_t>(B), true);
+        script.push_back(std::move(tail_complete));
+
+        auto runner = std::make_shared<MockStaggeredBurstyDecodeRunner>(B, std::move(script));
+        BenchmarkRunner benchmark(runner, createMockTokenizer());
+
+        OrchestrationConfig config;
+        config.prompt = "Hello world";
+        config.n_predict = max_slot_tokens;
+        config.mtp.enabled = true;
+        config.mtp.max_request_batch = B;
+
+        const BenchmarkResult result = benchmark.run(config);
+        ASSERT_TRUE(result.success) << "B=" << B << ": " << result.failure_reason;
+        EXPECT_EQ(result.decode_tokens, total_expected_tokens) << "B=" << B;
+        ASSERT_EQ(result.generated_token_ids_by_request.size(), static_cast<size_t>(B));
+        EXPECT_EQ(result.generated_token_ids, expected_by_slot[0]);
+        for (int r = 0; r < B; ++r)
+        {
+            EXPECT_EQ(
+                result.generated_token_ids_by_request[static_cast<size_t>(r)],
+                expected_by_slot[static_cast<size_t>(r)])
+                << "B=" << B << " slot=" << r;
+        }
+
+        ASSERT_EQ(result.iterations.size(), 2u);
+        const auto doc = nlohmann::json::parse(benchmarkResultToJsonString(result, &config));
+        ASSERT_EQ(doc.at("generated_token_ids_by_request").size(), static_cast<size_t>(B));
+        for (int r = 0; r < B; ++r)
+        {
+            EXPECT_EQ(
+                doc.at("generated_token_ids_by_request")[static_cast<size_t>(r)]
+                    .get<std::vector<int32_t>>(),
+                expected_by_slot[static_cast<size_t>(r)]);
+        }
+        for (const auto &iter_json : doc.at("iterations"))
+        {
+            ASSERT_EQ(
+                iter_json.at("generated_token_ids_by_request").size(),
+                static_cast<size_t>(B));
+            for (int r = 0; r < B; ++r)
+            {
+                EXPECT_EQ(
+                    iter_json.at("generated_token_ids_by_request")[static_cast<size_t>(r)]
+                        .get<std::vector<int32_t>>(),
+                    expected_by_slot[static_cast<size_t>(r)]);
+            }
+        }
+    }
+}
+
+TEST(Test__BenchmarkRunnerCPU, SeparatesVisibleEmissionITLFromPerRequestTPOTUnderBurstyAndStaggeredSteps)
+{
+    ScopedRuntimeDebugIterations iter_guard("0", "1");
+
+    // 1. Scalar bursty MTP (B = 1): 4 tokens emitted together after an 8 ms step,
+    //    then 1 token after a 2 ms step. ITL must report 2 visible emissions
+    //    (max >= 7 ms), NEVER smeared to 8/4 = 2 ms, while TPOT reports 5
+    //    per-token amortized samples (~2 ms mean).
+    {
+        std::vector<MockStaggeredBurstyDecodeRunner::ScriptedStep> scalar_script = {
+            {{{10, 11, 12, 13}}, {false}, /*sleep_ms=*/8},
+            {{{14}}, {true}, /*sleep_ms=*/2},
+        };
+        auto runner = std::make_shared<MockStaggeredBurstyDecodeRunner>(1, std::move(scalar_script));
+        BenchmarkRunner benchmark(runner, createMockTokenizer());
+
+        OrchestrationConfig config;
+        config.prompt = "Hello world";
+        config.n_predict = 5;
+        config.mtp.enabled = true;
+        config.mtp.max_request_batch = 1;
+
+        const BenchmarkResult result = benchmark.run(config);
+        ASSERT_TRUE(result.success) << result.failure_reason;
+        EXPECT_EQ(result.decode_inter_token_latency_ms.samples, 2u)
+            << "ITL must count visible emission steps, not smear across burst tokens";
+        EXPECT_EQ(result.decode_tpot_ms.samples, 5u)
+            << "TPOT must cover every emitted token";
+        EXPECT_GT(result.decode_inter_token_latency_ms.max_ms,
+                  result.decode_tpot_ms.mean_ms * 2.5)
+            << "Burst step wait (~8 ms) must remain visible in ITL rather than smeared to TPOT (~2 ms)";
+        ASSERT_EQ(result.decode_tpot_by_request_ms.size(), 1u);
+        EXPECT_NEAR(result.decode_tpot_by_request_ms[0], result.decode_tpot_ms.mean_ms, 0.25);
+
+        const auto doc = nlohmann::json::parse(benchmarkResultToJsonString(result, &config));
+        EXPECT_EQ(doc.at("inter_token_latency_ms").at("samples"), 2u);
+        EXPECT_EQ(doc.at("tpot_ms").at("samples"), 5u);
+        EXPECT_GT(doc.at("inter_token_latency_ms").at("max").get<double>(),
+                  doc.at("tpot_ms").at("mean").get<double>() * 2.5);
+    }
+
+    // 2. Batched staggered & unequal acceptance depths (B = 3):
+    //    Step 1 (6 ms): slot 0 emits 4 tokens, slot 1 emits 0 (staggered), slot 2 emits 1.
+    //    Step 2 (6 ms): slot 0 emits 1 token,  slot 1 emits 2 tokens,     slot 2 finishes (0).
+    //    - Slot 1 waits across BOTH steps (~12 ms) before its first visible emission.
+    //    - Per-request TPOT must NOT divide by aggregate batch tokens (5 + 3 = 8):
+    //      slot 0 (~12/5 = 2.4 ms), slot 1 (~12/2 = 6.0 ms), slot 2 (~6/1 = 6.0 ms).
+    {
+        std::vector<MockStaggeredBurstyDecodeRunner::ScriptedStep> batch_script = {
+            {{{100, 101, 102, 103}, {}, {300}}, {false, false, true}, /*sleep_ms=*/6},
+            {{{104}, {200, 201}, {}}, {true, true, true}, /*sleep_ms=*/6},
+        };
+        auto runner = std::make_shared<MockStaggeredBurstyDecodeRunner>(3, std::move(batch_script));
+        BenchmarkRunner benchmark(runner, createMockTokenizer());
+
+        OrchestrationConfig config;
+        config.prompt = "Hello world";
+        config.n_predict = 5;
+        config.mtp.enabled = true;
+        config.mtp.max_request_batch = 3;
+
+        const BenchmarkResult result = benchmark.run(config);
+        ASSERT_TRUE(result.success) << result.failure_reason;
+        // 4 visible emissions across slots: slot0@step1, slot2@step1, slot0@step2, slot1@step2.
+        EXPECT_EQ(result.decode_inter_token_latency_ms.samples, 4u);
+        EXPECT_EQ(result.decode_tpot_ms.samples, 8u);
+        // Slot 1 waited through both ~6 ms steps (~12 ms), exceeding a single step.
+        EXPECT_GT(result.decode_inter_token_latency_ms.max_ms, 10.0);
+        ASSERT_EQ(result.decode_tpot_by_request_ms.size(), 3u);
+        // Slot 0 emitted 5 tokens over ~12 ms (~2.4 ms/tok); slot 1 emitted 2 over ~12 ms (~6 ms/tok).
+        EXPECT_LT(result.decode_tpot_by_request_ms[0], result.decode_tpot_by_request_ms[1] * 0.65);
+        // Legacy aggregate decode_latency_mean_ms divides step by total batch tokens (~12/8 = 1.5 ms),
+        // strictly smaller than true per-request TPOT (~3.75 ms) and visible ITL (~7.5 ms).
+        EXPECT_GT(result.decode_tpot_ms.mean_ms, result.decode_latency_mean_ms * 1.5);
+        EXPECT_GT(result.decode_inter_token_latency_ms.mean_ms, result.decode_tpot_ms.mean_ms * 1.5);
+
+        const auto doc = nlohmann::json::parse(benchmarkResultToJsonString(result, &config));
+        ASSERT_EQ(doc.at("tpot_ms").at("by_request").size(), 3u);
+        ASSERT_EQ(doc.at("generated_token_ids_by_request").size(), 3u);
+        EXPECT_EQ(doc.at("generated_token_ids_by_request")[0],
+                  nlohmann::json::array({100, 101, 102, 103, 104}));
+        EXPECT_EQ(doc.at("generated_token_ids_by_request")[1],
+                  nlohmann::json::array({200, 201}));
+        EXPECT_EQ(doc.at("generated_token_ids_by_request")[2],
+                  nlohmann::json::array({300}));
+    }
 }
