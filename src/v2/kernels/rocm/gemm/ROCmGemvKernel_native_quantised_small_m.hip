@@ -794,6 +794,51 @@ __global__ void gemv_native_quantised_small_m_kernel_t(
  * Preserves the exact ascending-KB serial-M1 FP32 accumulation order with zero
  * intermediate global partial buffers and a single GPU graph compute node.
  */
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__) && defined(__clang__)
+namespace
+{
+using SmallMSlcRsrc = __amdgpu_buffer_rsrc_t;
+
+__device__ __forceinline__ SmallMSlcRsrc small_m_make_slc_rsrc(const void* ptr) noexcept
+{
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u));
+    const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u >> 32u));
+    void* const uptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
+    return __builtin_amdgcn_make_buffer_rsrc(uptr, 0, 0xFFFFFFFFu, 0x00020000u);
+}
+
+__device__ __forceinline__ uint4 small_m_slc_load4(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    using i32x4 = int __attribute__((ext_vector_type(4)));
+    const i32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, static_cast<int>(voff), static_cast<int>(soff), 2);
+    return make_uint4(
+        static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]),
+        static_cast<uint32_t>(v[2]), static_cast<uint32_t>(v[3]));
+}
+
+__device__ __forceinline__ uint2 small_m_slc_load2(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    using i32x2 = int __attribute__((ext_vector_type(2)));
+    const i32x2 v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, static_cast<int>(voff), static_cast<int>(soff), 2);
+    return make_uint2(static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]));
+}
+
+__device__ __forceinline__ uint16_t small_m_slc_load16(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    return static_cast<uint16_t>(
+        __builtin_amdgcn_raw_buffer_load_b16(rsrc, static_cast<int>(voff), static_cast<int>(soff), 2));
+}
+
+__device__ __forceinline__ uint32_t small_m_q6_expand_qh(uint32_t packed_fields) noexcept
+{
+    const uint32_t sep_nib = (packed_fields | (packed_fields << 12)) & 0x000F000Fu;
+    const uint32_t sel = (sep_nib * 0x00000041u) & 0x03030303u;
+    return __builtin_amdgcn_perm(0u, 0x1000F0E0u, sel);
+}
+} // namespace
+#endif
+
 template <int TILE_N, int ROWS_PER_TILE, NativeQuantisedFormat FMT, bool WithBias, bool Fold>
 __device__ __forceinline__ void gemv_native_quantised_small_m_fused_kb_body(
     const int8_t* __restrict__ d_A_int8,
@@ -831,6 +876,244 @@ __device__ __forceinline__ void gemv_native_quantised_small_m_fused_kb_body(
     #pragma unroll
     for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
         total[tile_row] = 0.0f;
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__) && defined(__clang__)
+    if constexpr (!WithBias && FMT == NATIVE_QUANTISED_Q8_0)
+    {
+        constexpr unsigned kPayBytes = 32u;
+        const uint64_t total_pay_bytes = static_cast<uint64_t>(blocks_per_row) * static_cast<uint64_t>(N) * kPayBytes;
+        if (__builtin_expect(total_pay_bytes < 0x7F000000ull, 1))
+        {
+            // 1-superblock (8 K-blocks = 2.3 KB LDS!) activation staging + slc-only 2-in-flight Ping-Pong A/B!
+            // Keeps MI50 L1D coalesced, bypasses 4 MB L2, and runs identically across M = 2..16!
+            __shared__ alignas(16) int4 s_a[ROWS_PER_TILE * 16];
+            __shared__ float s_sc[ROWS_PER_TILE * 8];
+            const unsigned tid = threadIdx.x;
+            const unsigned tile_rows_live = (row_base < active_m)
+                ? min(static_cast<unsigned>(ROWS_PER_TILE), active_m - row_base) : 0u;
+            const SmallMSlcRsrc r_pay = small_m_make_slc_rsrc(payload_base);
+            const SmallMSlcRsrc r_pri = small_m_make_slc_rsrc(meta.primary);
+            const auto* sec_base = static_cast<const uint16_t*>(meta.secondary);
+            const SmallMSlcRsrc r_sec = (FMT == NATIVE_QUANTISED_Q6_K && sec_base)
+                ? small_m_make_slc_rsrc(sec_base) : r_pri;
+            const bool is_coded = (FMT == NATIVE_QUANTISED_Q6_K) && meta.coded();
+            const uint32_t sb_phase = meta.superblock_phase;
+            const uint32_t step_w = static_cast<uint32_t>(N) * kPayBytes;
+            const uint32_t step_sc = static_cast<uint32_t>(N) * 2u;
+            const uint32_t voff_w = static_cast<uint32_t>(n) * kPayBytes;
+            const uint32_t voff_w1 = voff_w + 16u;
+            const uint32_t voff_sc = static_cast<uint32_t>(n) * 2u;
+
+            #pragma unroll 1
+            for (unsigned kb = 0; kb < kblocks; ++kb)
+            {
+                const unsigned b_start = kb * b_per;
+                const unsigned b_end = min(b_start + b_per, blocks_per_row);
+                float part[ROWS_PER_TILE];
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                    part[r] = 0.0f;
+
+                uint32_t sb_cached = 0xFFFFFFFFu;
+                uint16_t d_cached = 0u;
+
+                #pragma unroll 1
+                for (unsigned cb0 = b_start; cb0 < b_end; cb0 += 8u)
+                {
+                    const unsigned cb1 = min(cb0 + 8u, b_end);
+                    const unsigned cblks = cb1 - cb0;
+                    const unsigned vec_cnt = tile_rows_live * (cblks << 1);
+                    const unsigned cvecs = cblks << 1;
+                    for (unsigned idx = tid; idx < vec_cnt; idx += TILE_N)
+                    {
+                        const unsigned rr = idx / cvecs;
+                        const unsigned vv = idx - rr * cvecs;
+                        const size_t src_off = static_cast<size_t>(row_base + rr) * static_cast<size_t>(K) +
+                                               static_cast<size_t>(cb0) * 32u + static_cast<size_t>(vv) * 16u;
+                        s_a[rr * 16u + vv] = *reinterpret_cast<const int4*>(d_A_int8 + src_off);
+                    }
+                    const unsigned sc_cnt = tile_rows_live * cblks;
+                    for (unsigned idx = tid; idx < sc_cnt; idx += TILE_N)
+                    {
+                        const unsigned rr = idx / cblks;
+                        const unsigned bb = idx - rr * cblks;
+                        s_sc[rr * 8u + bb] = d_scale_A_blockwise[
+                            static_cast<size_t>(row_base + rr) * static_cast<size_t>(blocks_per_row) + cb0 + bb];
+                    }
+                    __syncthreads();
+
+                    if constexpr (FMT == NATIVE_QUANTISED_Q6_K)
+                    {
+                        struct Q6Raw { uint4 ql; uint2 qh; uint16_t pri; uint16_t sec; };
+                        auto fetch6 = [&](unsigned b) __attribute__((always_inline)) -> Q6Raw {
+                            const uint32_t soff_w = b * step_w;
+                            const uint32_t soff_sc = b * step_sc;
+                            Q6Raw r;
+                            r.ql = small_m_slc_load4(r_pay, voff_w, soff_w);
+                            r.qh = small_m_slc_load2(r_pay, voff_w1, soff_w);
+                            if (is_coded)
+                            {
+                                r.sec = small_m_slc_load16(r_pri, voff_sc, soff_sc);
+                                const uint32_t sb = (b + sb_phase) >> 3;
+                                if (sb != sb_cached)
+                                {
+                                    sb_cached = sb;
+                                    d_cached = small_m_slc_load16(r_sec, voff_sc, sb * step_sc);
+                                }
+                                r.pri = d_cached;
+                            }
+                            else
+                            {
+                                r.pri = small_m_slc_load16(r_pri, voff_sc, soff_sc);
+                                r.sec = small_m_slc_load16(r_sec, voff_sc, soff_sc);
+                            }
+                            return r;
+                        };
+                        auto consume6 = [&](unsigned lb, const Q6Raw& raw) __attribute__((always_inline)) {
+                            int32_t dlo[ROWS_PER_TILE];
+                            {
+                                const int32_t w0 = static_cast<int32_t>((raw.ql.x & 0x0F0F0F0Fu) | small_m_q6_expand_qh(raw.qh.x & 0xFFu));
+                                const int32_t w1 = static_cast<int32_t>((raw.ql.y & 0x0F0F0F0Fu) | small_m_q6_expand_qh((raw.qh.x >> 8) & 0xFFu));
+                                const int32_t w2 = static_cast<int32_t>((raw.ql.z & 0x0F0F0F0Fu) | small_m_q6_expand_qh((raw.qh.x >> 16) & 0xFFu));
+                                const int32_t w3 = static_cast<int32_t>((raw.ql.w & 0x0F0F0F0Fu) | small_m_q6_expand_qh(raw.qh.x >> 24));
+                                #pragma unroll
+                                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                                {
+                                    if (static_cast<unsigned>(r) < tile_rows_live)
+                                    {
+                                        const int4 a0 = s_a[static_cast<unsigned>(r) * 16u + (lb << 1)];
+                                        int32_t dv = ::llaminar2::rocm_integer_contract::signedDot4(a0.x, w0, 0);
+                                        dv = ::llaminar2::rocm_integer_contract::signedDot4(a0.y, w1, dv);
+                                        dv = ::llaminar2::rocm_integer_contract::signedDot4(a0.z, w2, dv);
+                                        dlo[r] = ::llaminar2::rocm_integer_contract::signedDot4(a0.w, w3, dv);
+                                    }
+                                }
+                            }
+                            {
+                                const int32_t w4 = static_cast<int32_t>(((raw.ql.x >> 4) & 0x0F0F0F0Fu) | small_m_q6_expand_qh(raw.qh.y & 0xFFu));
+                                const int32_t w5 = static_cast<int32_t>(((raw.ql.y >> 4) & 0x0F0F0F0Fu) | small_m_q6_expand_qh((raw.qh.y >> 8) & 0xFFu));
+                                const int32_t w6 = static_cast<int32_t>(((raw.ql.z >> 4) & 0x0F0F0F0Fu) | small_m_q6_expand_qh((raw.qh.y >> 16) & 0xFFu));
+                                const int32_t w7 = static_cast<int32_t>(((raw.ql.w >> 4) & 0x0F0F0F0Fu) | small_m_q6_expand_qh(raw.qh.y >> 24));
+                                const auto ws = rocm_native_quantised_load_dual_weight_scales<NATIVE_QUANTISED_Q6_K>(raw.pri, raw.sec);
+                                #pragma unroll
+                                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                                {
+                                    if (static_cast<unsigned>(r) < tile_rows_live)
+                                    {
+                                        const int4 a1 = s_a[static_cast<unsigned>(r) * 16u + (lb << 1) + 1u];
+                                        int32_t dhi = ::llaminar2::rocm_integer_contract::signedDot4(a1.x, w4, 0);
+                                        dhi = ::llaminar2::rocm_integer_contract::signedDot4(a1.y, w5, dhi);
+                                        dhi = ::llaminar2::rocm_integer_contract::signedDot4(a1.z, w6, dhi);
+                                        dhi = ::llaminar2::rocm_integer_contract::signedDot4(a1.w, w7, dhi);
+                                        part[r] = rocm_native_quantised_commit_dual_scale_block(
+                                            part[r], dlo[r], dhi, ws.low, ws.high, s_sc[static_cast<unsigned>(r) * 8u + lb]);
+                                    }
+                                }
+                            }
+                        };
+                        Q6Raw rA = fetch6(cb0);
+                        unsigned b = cb0;
+                        if (cb0 + 1u < cb1)
+                        {
+                            Q6Raw rB = fetch6(cb0 + 1u);
+                            #pragma unroll 1
+                            for (; b + 1u < cb1; b += 2u)
+                            {
+                                consume6(b - cb0, rA);
+                                if (b + 2u < cb1) rA = fetch6(b + 2u);
+                                consume6(b + 1u - cb0, rB);
+                                if (b + 3u < cb1) rB = fetch6(b + 3u);
+                            }
+                        }
+                        if (b < cb1)
+                            consume6(b - cb0, rA);
+                    }
+                    else
+                    {
+                        struct Q8Raw { uint4 p0; uint4 p1; uint16_t sc; };
+                        auto fetch8 = [&](unsigned b) __attribute__((always_inline)) -> Q8Raw {
+                            const uint32_t soff_w = b * step_w;
+                            const uint32_t soff_sc = b * step_sc;
+                            return {small_m_slc_load4(r_pay, voff_w, soff_w),
+                                    small_m_slc_load4(r_pay, voff_w1, soff_w),
+                                    small_m_slc_load16(r_pri, voff_sc, soff_sc)};
+                        };
+                        auto consume8 = [&](unsigned lb, const Q8Raw& raw) __attribute__((always_inline)) {
+                            const float ws = rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(raw.sc, 0);
+                            #pragma unroll
+                            for (int r = 0; r < ROWS_PER_TILE; ++r)
+                            {
+                                if (static_cast<unsigned>(r) < tile_rows_live)
+                                {
+                                    const int4 a0 = s_a[static_cast<unsigned>(r) * 16u + (lb << 1)];
+                                    const int4 a1 = s_a[static_cast<unsigned>(r) * 16u + (lb << 1) + 1u];
+                                    int32_t d = ::llaminar2::rocm_integer_contract::signedDot4(a0.x, static_cast<int32_t>(raw.p0.x), 0);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a0.y, static_cast<int32_t>(raw.p0.y), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a0.z, static_cast<int32_t>(raw.p0.z), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a0.w, static_cast<int32_t>(raw.p0.w), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a1.x, static_cast<int32_t>(raw.p1.x), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a1.y, static_cast<int32_t>(raw.p1.y), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a1.z, static_cast<int32_t>(raw.p1.z), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a1.w, static_cast<int32_t>(raw.p1.w), d);
+                                    part[r] = rocm_native_quantised_commit_single_scale_block(
+                                        part[r], d, ws, s_sc[static_cast<unsigned>(r) * 8u + lb]);
+                                }
+                            }
+                        };
+                        Q8Raw rA = fetch8(cb0);
+                        unsigned b = cb0;
+                        if (cb0 + 1u < cb1)
+                        {
+                            Q8Raw rB = fetch8(cb0 + 1u);
+                            #pragma unroll 1
+                            for (; b + 1u < cb1; b += 2u)
+                            {
+                                consume8(b - cb0, rA);
+                                if (b + 2u < cb1) rA = fetch8(b + 2u);
+                                consume8(b + 1u - cb0, rB);
+                                if (b + 3u < cb1) rB = fetch8(b + 3u);
+                            }
+                        }
+                        if (b < cb1)
+                            consume8(b - cb0, rA);
+                    }
+                    __syncthreads();
+                }
+
+                if (kblocks == 1)
+                {
+                    #pragma unroll
+                    for (int r = 0; r < ROWS_PER_TILE; ++r)
+                        total[r] = part[r];
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int r = 0; r < ROWS_PER_TILE; ++r)
+                        total[r] = rocm_native_quantised_accumulate_rn(total[r], part[r]);
+                }
+            }
+
+            if (n_base < N)
+            {
+                float* out_base = projection.output;
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                {
+                    const unsigned row = row_base + r;
+                    if (row >= active_m)
+                        continue;
+                    const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+                    float value = total[r];
+                    if constexpr (Fold)
+                        value = destination_fold.applyUpdate(value, out_base, out_idx, static_cast<int>(n_base));
+                    out_base[out_idx] = value;
+                }
+            }
+            return;
+        }
+    }
+#endif
 
     #pragma unroll 1
     for (unsigned kb = 0; kb < kblocks; ++kb)

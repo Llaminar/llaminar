@@ -1323,6 +1323,77 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
             return device_fp32_contract::add(
                 acc, device_native_quantised_contract::singleScaleBlock(d, s_lo, meta.x));
         }
+        else if constexpr (CB == 12)
+        {
+            const std::uint32_t idx0 = raw.p0.x;
+            const std::uint32_t idx1 = raw.p0.y;
+            const std::uint32_t raw_signs = raw.p0.z;
+            const std::uint32_t signs32 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<12u>(raw_signs);
+            const std::uint32_t *grid32 = iq3_lds_grid ? iq3_lds_grid : decoder.d_iq3xxs_grid;
+            std::int32_t d = 0;
+            {
+                const int4 a0 = loadA0();
+                const std::uint32_t g0 = grid32[idx0 & 0xFFu];
+                const std::uint32_t g1 = grid32[(idx0 >> 8u) & 0xFFu];
+                const std::uint32_t g2 = grid32[(idx0 >> 16u) & 0xFFu];
+                const std::uint32_t g3 = grid32[(idx0 >> 24u) & 0xFFu];
+                d = rocm_integer_contract::signedDot4(a0.x, static_cast<std::int32_t>(applySigns4NonZero(g0, signs32 & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a0.y, static_cast<std::int32_t>(applySigns4NonZero(g1, (signs32 >> 4u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a0.z, static_cast<std::int32_t>(applySigns4NonZero(g2, (signs32 >> 8u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a0.w, static_cast<std::int32_t>(applySigns4NonZero(g3, (signs32 >> 12u) & 0x0Fu)), d);
+            }
+            {
+                const int4 a1 = loadA1();
+                const std::uint32_t g4 = grid32[idx1 & 0xFFu];
+                const std::uint32_t g5 = grid32[(idx1 >> 8u) & 0xFFu];
+                const std::uint32_t g6 = grid32[(idx1 >> 16u) & 0xFFu];
+                const std::uint32_t g7 = grid32[(idx1 >> 24u) & 0xFFu];
+                d = rocm_integer_contract::signedDot4(a1.x, static_cast<std::int32_t>(applySigns4NonZero(g4, (signs32 >> 16u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a1.y, static_cast<std::int32_t>(applySigns4NonZero(g5, (signs32 >> 20u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a1.z, static_cast<std::int32_t>(applySigns4NonZero(g6, (signs32 >> 24u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a1.w, static_cast<std::int32_t>(applySigns4NonZero(g7, (signs32 >> 28u) & 0x0Fu)), d);
+            }
+            float s_lo;
+            if (isSb())
+            {
+                const std::uint32_t code =
+                    ((raw_signs >> 7u) & 1u) | ((raw_signs >> 14u) & 2u) |
+                    ((raw_signs >> 21u) & 4u) | ((raw_signs >> 28u) & 8u);
+                const float df = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sbWord())));
+                const float raw_sc = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(df, 0.5f + static_cast<float>(code)), 0.5f);
+                s_lo = __fadd_rn(__half2float(__float2half_rn(raw_sc)), 0.0f);
+            }
+            else
+            {
+                s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+            }
+            const float2 meta = loadMeta();
+            return device_fp32_contract::add(
+                acc, device_native_quantised_contract::singleScaleBlock(d, s_lo, meta.x));
+        }
+        else if constexpr (CB == 19)
+        {
+            std::int32_t d = 0;
+            {
+                const int4 a0 = loadA0();
+                d = rocm_integer_contract::signedDot4(a0.x, static_cast<std::int32_t>(raw.p0.x), d);
+                d = rocm_integer_contract::signedDot4(a0.y, static_cast<std::int32_t>(raw.p0.y), d);
+                d = rocm_integer_contract::signedDot4(a0.z, static_cast<std::int32_t>(raw.p0.z), d);
+                d = rocm_integer_contract::signedDot4(a0.w, static_cast<std::int32_t>(raw.p0.w), d);
+            }
+            {
+                const int4 a1 = loadA1();
+                d = rocm_integer_contract::signedDot4(a1.x, static_cast<std::int32_t>(raw.p1.x), d);
+                d = rocm_integer_contract::signedDot4(a1.y, static_cast<std::int32_t>(raw.p1.y), d);
+                d = rocm_integer_contract::signedDot4(a1.z, static_cast<std::int32_t>(raw.p1.z), d);
+                d = rocm_integer_contract::signedDot4(a1.w, static_cast<std::int32_t>(raw.p1.w), d);
+            }
+            const float s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+            const float2 meta = loadMeta();
+            return device_fp32_contract::add(
+                acc, device_native_quantised_contract::singleScaleBlock(d, s_lo, meta.x));
+        }
         else
         {
             std::int32_t w[8];
