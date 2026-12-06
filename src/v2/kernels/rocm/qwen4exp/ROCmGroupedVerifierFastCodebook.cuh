@@ -118,6 +118,89 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
     }
 #endif
 
+    /**
+     * @brief Forced VMEM L1D-cached buffer loads (`aux = 0`, NEVER promoted to K$ `s_load_*` on GFX9!).
+     *
+     * Sharing ONE caller-owned `r_scratch = makeSlcBufferRsrc(inv.scratch)` across all scratch
+     * tables costs only 4 SGPRs total, avoids `s_waitcnt vmcnt(0)` stalls, and permits
+     * `gridBarrier1024<false>` (omitting `s_dcache_inv` to keep `bank`/`rt`/`inv` hot in K$).
+     */
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    __device__ __forceinline__ std::uint32_t loadBufL1D32(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        return static_cast<std::uint32_t>(__builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_off, 0, 0));
+    }
+
+    __device__ __forceinline__ std::uint16_t loadBufL1D16(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        return static_cast<std::uint16_t>(__builtin_amdgcn_raw_buffer_load_b16(rsrc, byte_off, 0, 0));
+    }
+
+    __device__ __forceinline__ std::uint8_t loadBufL1D8(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        return static_cast<std::uint8_t>(__builtin_amdgcn_raw_buffer_load_b8(rsrc, byte_off, 0, 0));
+    }
+#endif
+
+    __device__ __forceinline__ std::uint32_t loadVecL1D32(const void *uniform_base, std::uint32_t byte_off) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        const std::uint64_t addr =
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(uniform_base)) +
+            static_cast<std::uint64_t>(byte_off);
+        std::uint32_t v;
+        __asm__ volatile("global_load_dword %0, %1, off\n\ts_waitcnt vmcnt(0)"
+                         : "=&v"(v) : "v"(addr) : "memory");
+        return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const std::uint32_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(uniform_base) + static_cast<std::uintptr_t>(byte_off));
+        return *p;
+#else
+        return *reinterpret_cast<const std::uint32_t *>(
+            static_cast<const std::uint8_t *>(uniform_base) + byte_off);
+#endif
+    }
+
+    __device__ __forceinline__ std::uint16_t loadVecL1D16(const void *uniform_base, std::uint32_t byte_off) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        const std::uint64_t addr =
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(uniform_base)) +
+            static_cast<std::uint64_t>(byte_off);
+        std::uint32_t v;
+        __asm__ volatile("global_load_ushort %0, %1, off\n\ts_waitcnt vmcnt(0)"
+                         : "=&v"(v) : "v"(addr) : "memory");
+        return static_cast<std::uint16_t>(v);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const std::uint16_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(uniform_base) + static_cast<std::uintptr_t>(byte_off));
+        return *p;
+#else
+        return *reinterpret_cast<const std::uint16_t *>(
+            static_cast<const std::uint8_t *>(uniform_base) + byte_off);
+#endif
+    }
+
+    __device__ __forceinline__ std::uint8_t loadVecL1D8(const void *uniform_base, std::uint32_t byte_off) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        const std::uint64_t addr =
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(uniform_base)) +
+            static_cast<std::uint64_t>(byte_off);
+        std::uint32_t v;
+        __asm__ volatile("global_load_ubyte %0, %1, off\n\ts_waitcnt vmcnt(0)"
+                         : "=&v"(v) : "v"(addr) : "memory");
+        return static_cast<std::uint8_t>(v);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(uniform_base) + static_cast<std::uintptr_t>(byte_off));
+        return *p;
+#else
+        return *(static_cast<const std::uint8_t *>(uniform_base) + byte_off);
+#endif
+    }
+
     /** @brief Non-temporal 16B float4 store (`glc+slc`) for streaming recurrent state writes. */
     __device__ __forceinline__ void storeG4NT(void *ptr, float4 v) noexcept
     {

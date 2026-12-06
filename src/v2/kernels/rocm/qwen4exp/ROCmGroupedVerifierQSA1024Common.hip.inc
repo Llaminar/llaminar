@@ -737,7 +737,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         const int c_begin = (bid * H) / gdim;
         const int c_end = ((bid + 1) * H) / gdim;
         const int my_cols = c_end - c_begin;
-        if (live == 1)
+        if (live == 1 && my_cols > 0)
         {
             const auto up_wo = fast_cb::hoistUniformPlanes(inv.wo.quantised, static_cast<std::uint32_t>(H));
             const DirectRowMajorStore st{inv.attn_proj_out, H};
@@ -745,18 +745,21 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             float2 *lds_meta = nullptr;
             stageActQ8Chunk1024(attn_q8, attn_meta, 0, 1, F, lds_raw, lds_q8, lds_meta);
             auto *lds_fold = reinterpret_cast<float *>(lds_raw + kDense1024FoldOffBytes);
-            const int n_tiles = (H + 63) >> 6;
+            // 60-CTA balanced 1-pass 64-col `M=1 Wo` (all 60/60 CUs active vs 40/60 tiles!).
+            const int n_sub = (my_cols + 63) >> 6;
+            const int step = (my_cols + n_sub - 1) / n_sub;
 #pragma unroll 1
-            for (int t = bid; t < n_tiles; t += gdim)
+            for (int sc = c_begin; sc < c_end; sc += step)
             {
+                const int end_c = (c_end < sc + step) ? c_end : (sc + step);
                 denseQuantisedProjSingleRow64Tile1024<WoCB>(
-                    up_wo, inv.wo.k_partitions, 0, t * 64, H, F,
+                    up_wo, inv.wo.k_partitions, 0, sc, end_c, F,
                     lds_q8, lds_meta, decoder, lds_fold, st);
-                if (t + gdim < n_tiles)
+                if (sc + step < c_end)
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
         }
-        else if (my_cols > 0)
+        else if (live > 1 && my_cols > 0)
         {
             const auto up_wo = fast_cb::hoistUniformPlanes(inv.wo.quantised, static_cast<std::uint32_t>(H));
             const DirectRowMajorStore st{inv.attn_proj_out, H};
