@@ -1088,16 +1088,13 @@ void verifyOriginalCUDAOwners(Proof proof)
                 };
                 auto exact = worker.worker()->createGraphCapture(stream);
                 ASSERT_TRUE(exact);
-                auto sampler = exact->createOrderedTimelineFragment();
                 const auto *i = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_IDS, device));
                 ASSERT_TRUE(i);
-                ASSERT_TRUE(sampler && sampler->beginCapture());
-                recordDSparkCUDAArenaGreedyTargetDecision(*backend, device, arena,
+                recordDSparkCUDAGreedyTargetBody(*exact, *children[2], *backend, device, arena,
                     {grouped.max_seq_len, static_cast<int>(geometry.vocab()), 3, words, nullptr, joinedFrontier,
                      c + kDeviceGenerationControlRemainingTokenCount, c + kDeviceGenerationControlNextLeadingCommittedOutputCount,
-                     nullptr, 0, nullptr, nullptr, nullptr, nullptr}, ExplicitGPUStream(stream));
-                ASSERT_TRUE(sampler->endCapture());
-                sealDSparkCUDAExactTargetBody(*exact, *children[2], *sampler, std::min(1024, 32 + 8 * grouped.n_layers));
+                     nullptr, 0, nullptr, nullptr, nullptr, nullptr}, ExplicitGPUStream(stream),
+                    std::min(1024, 32 + 8 * grouped.n_layers));
                 const std::array steps{
                     GPUOrderedTimelineStep{.name = "exact target and decision", .capture = exact.get()},
                     GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
