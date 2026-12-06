@@ -535,16 +535,22 @@ namespace llaminar2::cuda::retained_prefill_gdn
 
                 // 3. In-place unit lower-triangular inversion L_inv = (I + M)^{-1}
                 //    Row-by-row forward substitution across 64 threads (j < i).
+                //    MUST separate reading row M[i][p] from writing L_inv[i][j] via __syncthreads()
+                //    so Warp 1 (j=32..63) and sm_86 ITS threads cannot overwrite M[i][p] while
+                //    earlier threads (j < p) are still reading it!
                 for (int i = 1; i < clen; ++i)
                 {
+                    float s = 0.0f;
                     if (tid < i)
                     {
                         const int j = tid;
-                        float s = -sh.wy.mat[i][j];
+                        s = -sh.wy.mat[i][j];
                         for (int p = j + 1; p < i; ++p)
                             s = fmaf(-sh.wy.mat[i][p], sh.wy.mat[p][j], s);
-                        sh.wy.mat[i][j] = s;
                     }
+                    __syncthreads();
+                    if (tid < i)
+                        sh.wy.mat[i][tid] = s;
                     __syncthreads();
                 }
 
