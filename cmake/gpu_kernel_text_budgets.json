@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "description": "Code-owned GPU kernel .text size and private-memory budgets enforced on Release and Integration builds by scripts/build/gpu_text_guard.py via cmake/GpuSpillGuard.cmake.",
+  "hip": {
+    "warn_text_bytes": 131072,
+    "default_max_text_bytes": 524288,
+    "default_forbid_private_memory": false,
+    "rules": [
+      {
+        "pattern": "*ShardGen.hip",
+        "max_text_bytes": 851968,
+        "reason": "Universal multi-codebook fallback shards compile all supported NativeQuantised codebooks in one entry point (measured max 792.3 KB)."
+      },
+      {
+        "pattern": "ROCmArgmaxKernels.hip",
+        "max_text_bytes": 16384,
+        "forbid_private_memory": true,
+        "reason": "Hot decode terminal argmax kernels must fit well within a single L1I cache with zero private memory."
+      },
+      {
+        "pattern": "ROCmPeerPushReductionKernels.hip",
+        "max_text_bytes": 32768,
+        "reason": "Hot decode cross-rank PeerPush kernels must fit inside a single 32 KB gfx906/gfx1100 L1I cache."
+      },
+      {
+        "pattern": "ROCmGroupedVerifierMTPInputMix.hip",
+        "max_text_bytes": 98304,
+        "forbid_private_memory": true,
+        "reason": "Hot decode MTP input-mix kernels must stay compact with zero private memory."
+      }
+    ]
+  },
+  "cuda": {
+    "warn_text_bytes": 131072,
+    "default_max_text_bytes": 524288,
+    "default_forbid_private_memory": false,
+    "rules": []
+  }
+}

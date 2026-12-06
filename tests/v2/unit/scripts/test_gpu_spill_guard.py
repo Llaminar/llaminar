@@ -335,17 +335,23 @@ class InspectionDiagnosticTest(unittest.TestCase):
                    "--llvm-bin", "/sdk/llvm", "--config", "Release", "--policy-id", "v1", "--",
                    "ccache", "clang++", "--offload-arch=gfx906", "--offload-arch=gfx1100",
                    "-o", "object with spaces.o", "-c", "source with spaces.hip"]
+        chained = [sys.executable, str(ROOT / "scripts/build/gpu_text_guard.py"),
+                   "--language", "hip", "--tool-bin", "/sdk/llvm", "--config", "Release",
+                   "--policy-id", "t1", "--budgets", str(ROOT / "cmake/gpu_kernel_text_budgets.json"),
+                   "--", *command]
         args = argparse.Namespace(ninja="/active/ninja")
-        with patch.object(proof.subprocess, "check_output", return_value=shlex.join(command)), \
-                patch.object(proof.subprocess, "run", return_value=subprocess.CompletedProcess(
-                    [], 1, "", "HIP bundle inspection: targets=''")) as replay:
-            diagnostic = proof.failed_hip_inspection(args, Path("/private/build"), "clean")
-        self.assertIn("exit=1", diagnostic)
-        self.assertIn("targets=''", diagnostic)
-        actual = replay.call_args.args[0]
-        self.assertEqual(actual[:2], [sys.executable, "-c"])
-        self.assertEqual(actual[3:], command[2:])
-        self.assertEqual(replay.call_args.kwargs["cwd"], Path("/private/build"))
+        for label, emitted in (("direct", command), ("chained_text_guard", chained)):
+            with self.subTest(label=label), \
+                    patch.object(proof.subprocess, "check_output", return_value=shlex.join(emitted)), \
+                    patch.object(proof.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 1, "", "HIP bundle inspection: targets=''")) as replay:
+                diagnostic = proof.failed_hip_inspection(args, Path("/private/build"), "clean")
+            self.assertIn("exit=1", diagnostic)
+            self.assertIn("targets=''", diagnostic)
+            actual = replay.call_args.args[0]
+            self.assertEqual(actual[:2], [sys.executable, "-c"])
+            self.assertEqual(actual[3:], command[2:])
+            self.assertEqual(replay.call_args.kwargs["cwd"], Path("/private/build"))
 
     def test_ambiguous_or_indirect_launcher_is_rejected(self):
         command = shlex.join([sys.executable, str(ROOT / "scripts/build/gpu_spill_guard.py"), "--"])
@@ -548,13 +554,23 @@ class CompilerProofTest(unittest.TestCase):
         """Synthetic evidence tests admission only, never certifies a compiler."""
         observations = []
         for config, variant, attempt in proof.cases():
-            rejected = config != "Debug" and variant in ("spill", "helper")
+            spill_rejected = config != "Debug" and variant in ("spill", "helper")
+            text_rejected = config != "Debug" and variant == "text_bloat"
+            private_rejected = config != "Debug" and variant == "private_forbidden"
+            rejected = spill_rejected or text_rejected or private_rejected
+            if spill_rejected:
+                diagnostic = "register spills are forbidden; Registers are spilled"
+            elif text_rejected:
+                diagnostic = "kernel .text size / private-memory limit exceeded: exceeds limit 64 B"
+            elif private_rejected:
+                diagnostic = "kernel .text size / private-memory limit exceeded: private/local memory is forbidden"
+            else:
+                diagnostic = "scalar-to-vector register moves; no memory spill"
             observations.append({
                 "config": config, "variant": variant, "attempt": attempt,
                 "returncode": 1 if rejected else 0,
                 "objects_present": not rejected,
-                "diagnostic": ("register spills are forbidden; Registers are spilled" if rejected
-                               else "scalar-to-vector register moves; no memory spill"),
+                "diagnostic": diagnostic,
             })
         return {"schema": 1, "language": language, "compiler": "/absent/compiler",
                 "architectures": "a;b", "compiler_version": "fixture compiler",

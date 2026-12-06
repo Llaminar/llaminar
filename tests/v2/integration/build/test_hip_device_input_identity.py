@@ -23,7 +23,8 @@ INPUTS = (
     "tests/v2/integration/build/test_hip_device_input_identity.py",
     "tests/v2/integration/build/hip_device_input_identity/CMakeLists.txt",
     "tests/v2/integration/build/hip_device_input_identity/probe.hip",
-    "cmake/GpuSpillGuard.cmake", "scripts/build/gpu_spill_guard.py",
+    "cmake/GpuSpillGuard.cmake", "cmake/gpu_kernel_text_budgets.json",
+    "scripts/build/gpu_spill_guard.py", "scripts/build/gpu_text_guard.py",
 )
 STAGES = (("cold512", 512), ("warm512", 512), ("changed256", 256),
           ("warm256", 256), ("restored512", 512), ("invalid", None), ("reset512", 512))

@@ -13,7 +13,20 @@
 #include <cuda_runtime.h>
 #endif
 
-#if PROBE_KIND == 6
+#if PROBE_KIND == 7
+/** @brief Register-light multi-instruction kernel exceeding a tight 64 B text budget. */
+__global__ void text_bloat_probe(const float *input, float *output)
+{
+    float acc = input[threadIdx.x];
+#pragma unroll
+    for (int i = 1; i <= 16; ++i)
+    {
+        acc = acc * 1.0001f + input[threadIdx.x + i * 256];
+        asm volatile("" ::: "memory");
+    }
+    output[threadIdx.x] = acc;
+}
+#elif PROBE_KIND == 6
 /** @brief Symbols must not manufacture debug-only scratch saves in optimized helpers. */
 __device__ __noinline__ float register_only_helper(float value)
 {

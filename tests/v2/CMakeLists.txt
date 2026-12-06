@@ -6501,6 +6501,24 @@ set_tests_properties(V2_Integration_HIPFinalAllocationRemarkRouting PROPERTIES
     TIMEOUT 30
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HIPFinalAllocationRemarkRouting)
+add_test(NAME V2_Unit_GPUKernelTextGuard
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_text_guard.py
+)
+set_tests_properties(V2_Unit_GPUKernelTextGuard PROPERTIES
+    LABELS "V2;Unit;DeviceFree;Build;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Integration_GPUKernelTextGuard
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_text_guard.py
+)
+set_tests_properties(V2_Integration_GPUKernelTextGuard PROPERTIES
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Build;Regression"
+    TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GPUKernelTextGuard)
+
 foreach(V2_SPILL_LANGUAGE CUDA HIP)
     if(CMAKE_${V2_SPILL_LANGUAGE}_COMPILER)
         set(V2_SPILL_PROOF "${CMAKE_CURRENT_BINARY_DIR}/v2_gpu_spill_compilation_${V2_SPILL_LANGUAGE}.json")
@@ -6517,10 +6535,13 @@ foreach(V2_SPILL_LANGUAGE CUDA HIP)
                 --cmake ${CMAKE_COMMAND} --ninja ${CMAKE_MAKE_PROGRAM}
             DEPENDS "${V2_SPILL_SCRIPT}"
                 integration/build/CMakeLists.txt
+                integration/build/GpuSpillProbe.h
                 integration/build/gpu_spill_probe.cu
                 integration/build/gpu_spill_probe.hip
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/GpuSpillGuard.cmake
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/gpu_kernel_text_budgets.json
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/build/gpu_spill_guard.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/build/gpu_text_guard.py
                 ${CMAKE_${V2_SPILL_LANGUAGE}_COMPILER}
             VERBATIM
         )
@@ -6565,7 +6586,9 @@ if(CMAKE_HIP_COMPILER)
             integration/build/hip_device_input_identity/CMakeLists.txt
             integration/build/hip_device_input_identity/probe.hip
             ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/GpuSpillGuard.cmake
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/gpu_kernel_text_budgets.json
             ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/build/gpu_spill_guard.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/build/gpu_text_guard.py
             ${CMAKE_HIP_COMPILER} ${V2_HIP_IDENTITY_CCACHE}
         VERBATIM)
     add_custom_target(v2_hip_device_input_identity DEPENDS "${V2_HIP_IDENTITY_PROOF}")
