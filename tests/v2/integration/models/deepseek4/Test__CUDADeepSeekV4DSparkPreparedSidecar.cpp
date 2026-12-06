@@ -25,6 +25,8 @@
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/LMHeadStage.h"
 #include "execution/local_execution/device/WorkspaceAllocator.h"
 #include "kernels/KernelFactory.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
@@ -55,6 +57,7 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <set>
@@ -942,7 +945,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 executor.setArena(&arena);
                 auto ctx = IDeviceContext::create(device, 1);
                 ASSERT_TRUE(ctx);
-                // Record each exact child without launching against an unseeded cache.
+                std::vector<std::unique_ptr<IGPUGraphCapture>> children;
                 for (auto &graph : graphs)
                 {
                     auto native = worker.worker()->createGraphCapture(stream);
@@ -950,7 +953,85 @@ void verifyOriginalCUDAOwners(Proof proof)
                     ASSERT_TRUE(native->instantiate());
                     EXPECT_GT(native->nodeCount(), 0u);
                     EXPECT_LE(native->nodeCount(), static_cast<std::size_t>(std::min(1024, 32 + 8 * grouped.n_layers)));
+                    children.push_back(std::move(native));
                 }
+                const auto tracePath = std::filesystem::path(std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY")) / "context.json";
+                ASSERT_EQ(sha256FileHex(tracePath), "39002dc4a011d855655af2efaaf5ae18516acda4ba85a2a7ffae75fb5aa973c2");
+                const auto tokens = nlohmann::json::parse(std::ifstream(tracePath)).at("prompt").get<std::vector<std::int32_t>>();
+                ASSERT_GE(tokens.size(), 3u);
+                const std::int32_t positions[]{0, 1, 2};
+                auto *backend = getBackendFor(device);
+                ASSERT_TRUE(backend);
+                const auto upload = [&](BufferId id, const std::int32_t *src) {
+                    ASSERT_TRUE(backend->hostToDeviceOnStream(arena.getDevicePtr(id, device), src, sizeof(positions), device.ordinal, stream));
+                    arena.markWritten(id, device, stream);
+                };
+                ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_INPUT_TOKENS, tokens.data()));
+                ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_POSITION_IDS, positions));
+                std::vector<float> wide, anchor;
+                std::vector<float> wideHeadInput(geometry.hidden()), singletonHeadInput(geometry.hidden());
+                const auto raw = BufferId::DSPARK_VERIFY_PENDING_RAW;
+                const auto rawBytes = arena.getTensor(raw)->size_bytes();
+                std::vector<std::byte> wideRaw(rawBytes), singletonRaw(rawBytes);
+                std::array<std::vector<float>, 2> headTrunk, headMixes;
+                for (int child : {1, 0, 1})
+                {
+                    const std::size_t rows = child == 0 ? 1 : 3;
+                    std::vector<float> logits(rows * geometry.vocab());
+                    ASSERT_TRUE(children[child]->launch());
+                    ASSERT_TRUE(backend->deviceToHostOnStream(logits.data(), arena.getDevicePtr(BufferId::ALL_POSITION_LOGITS, device),
+                        logits.size() * sizeof(float), device.ordinal, stream));
+                    const auto *headNode = graphs[child].getNode("lm_head");
+                    ASSERT_TRUE(headNode);
+                    const auto *head = dynamic_cast<const LMHeadStage *>(headNode->stage.get());
+                    ASSERT_TRUE(head);
+                    const auto *input = dynamic_cast<const TensorBase *>(head->getParams().hidden_states);
+                    ASSERT_TRUE(input && input->gpu_data_ptr());
+                    auto &rawSnapshot = child == 0 ? singletonRaw : wideRaw;
+                    ASSERT_TRUE(backend->deviceToHostOnStream(rawSnapshot.data(), arena.getDevicePtr(raw, device),
+                        rawSnapshot.size(), device.ordinal, stream));
+                    const auto *mixNode = graphs[child].getNode("hc_head_mixes");
+                    ASSERT_TRUE(mixNode);
+                    const auto *mix = dynamic_cast<const GEMMStage *>(mixNode->stage.get());
+                    ASSERT_TRUE(mix);
+                    const auto &p = mix->getParams();
+                    const auto observe = [&](const ITensor *tensor, int cells, std::vector<float> &row) {
+                        const auto *root = dynamic_cast<const TensorBase *>(tensor);
+                        ASSERT_TRUE(root && root->gpu_data_ptr());
+                        row.resize(cells);
+                        ASSERT_TRUE(backend->deviceToHostOnStream(row.data(), root->gpu_data_ptr(),
+                            row.size() * sizeof(float), device.ordinal, stream));
+                    };
+                    ASSERT_NO_FATAL_FAILURE(observe(p.A, p.k, headTrunk[child]));
+                    ASSERT_NO_FATAL_FAILURE(observe(p.C, p.n, headMixes[child]));
+                    auto &headInput = child == 0 ? singletonHeadInput : wideHeadInput;
+                    ASSERT_TRUE(backend->deviceToHostOnStream(headInput.data(), input->gpu_data_ptr(),
+                        headInput.size() * sizeof(float), device.ordinal, stream));
+                    ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                    EXPECT_TRUE(std::ranges::all_of(logits, [](float x) { return std::isfinite(x); }));
+                    if (child == 0) anchor = std::move(logits);
+                    else if (wide.empty()) wide = std::move(logits);
+                    else EXPECT_EQ(std::memcmp(wide.data(), logits.data(), wide.size() * sizeof(float)), 0);
+                }
+                for (int layer = 0; layer < grouped.n_layers; ++layer)
+                {
+                    const auto view = verifierLayout->bankLayout().view(layer, DeepSeekV4PendingBank::Raw);
+                    EXPECT_EQ(std::memcmp(wideRaw.data() + view.offsetBytes, singletonRaw.data() + view.offsetBytes, view.rowBytes), 0)
+                        << "Divergent pending KV at layer " << layer;
+                }
+                const auto checkHeadBoundary = [](const auto &rows, const char *boundary) {
+                    ASSERT_EQ(rows[0].size(), rows[1].size());
+                    EXPECT_EQ(std::memcmp(rows[0].data(), rows[1].data(), rows[0].size() * sizeof(float)), 0) << boundary;
+                };
+                checkHeadBoundary(headTrunk, "Final HC trunk");
+                checkHeadBoundary(headMixes, "Head HC projection");
+                EXPECT_EQ(std::memcmp(wideHeadInput.data(), singletonHeadInput.data(), wideHeadInput.size() * sizeof(float)), 0)
+                    << "Divergence before the LM-head projection";
+                const auto mismatch = std::mismatch(anchor.begin(), anchor.end(), wide.begin(),
+                    [](const float &one, const float &three) { return std::memcmp(&one, &three, sizeof(float)) == 0; });
+                if (mismatch.first != anchor.end())
+                    ADD_FAILURE() << "First divergent vocabulary column " << (mismatch.first - anchor.begin())
+                                  << ": singleton " << std::hexfloat << *mismatch.first << ", grouped " << *mismatch.second;
             });
         }
         if (tape)

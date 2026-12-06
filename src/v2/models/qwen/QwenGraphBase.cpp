@@ -339,7 +339,10 @@ namespace llaminar2
             return (device.is_cpu() || device.is_cuda() || device.is_rocm()) &&
                    layout.compute_all_positions &&
                    layout.seq_len > 1 &&
-                   config.usesMTPGroupedDecodeEquivalentRows();
+                   // DSpark's admitted exact target owns this arithmetic even
+                   // when it borrows an ordinary target with MTP disabled.
+                   (config.usesMTPGroupedDecodeEquivalentRows() ||
+                    (device.is_cuda() && config.deepseek_v4_verifier));
         }
 
         /**

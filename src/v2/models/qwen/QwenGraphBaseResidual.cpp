@@ -620,6 +620,8 @@ std::string QwenGraphBase::addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::
         .k = k,
         .a_buffer_id = trunk_id,
         .c_buffer_id = buffers.idFor(BufferId::DSV4_HC_MIXES),
+        .force_decode_equivalent_verifier_prefill = device.is_cuda() && config_.deepseek_v4_verifier &&
+            fn == weight_bindings_.deepseek_v4_head.fn && rows > 1,
         .prefill_live_rows = std::move(liveRows),
         .prepared_ref = preparedRefForGraphWeight(fn, device),
         .prepared_store = prepared_weight_store_,
