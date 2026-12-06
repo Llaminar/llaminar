@@ -97,11 +97,34 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
     const bool router_quant = (!inv.router_weights_fp16 && inv.router_weights_alt.encoding == WeightEncoding::NativeQuantised);
     const int router_cb = router_quant ? int(inv.router_weights_alt.quantised.codebook_id) : 19;
 
-    const PrefillHCFFNCodebookShard shard = selectPrefillHCFFNCodebookShard(
-        int(inv.hc_down.weights.codebook_id), int(inv.hc_up_weights.codebook_id),
-        sh_g_cb, sh_u_cb, sh_d_cb,
-        inv.routed_gate_up_codebook_mask, inv.routed_down_codebook_mask,
-        inj_quant, router_quant, router_cb, inj_cb);
+    const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
+    const bool rt_bps1 = (inv.routed_down_k_partitions == (inv.routed_intermediate / 32));
+    const bool sh_bps1 = (!has_shared) || (inv.shared_down.k_partitions == (inv.shared_intermediate / 32));
+    const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+    const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
+    const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
+    const bool hc_allwarp_ok = (inv.hc_down.weights.codebook_id == 19u) && (inv.hc_up_weights.codebook_id == 19u) &&
+        (!inj_quant || inj_cb == 19) && !router_quant && (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
+        (hd_kb <= hd_slots0 + hd_slots1) && (hardware.sm_count >= 24);
+    const bool fast_fp32_gu_ok =
+        (inv.routed_intermediate <= 1024) && ((inv.routed_intermediate & 31) == 0) &&
+        (!has_shared || (inv.shared_intermediate <= 1024 && (inv.shared_intermediate & 31) == 0 &&
+                         inv.shared_intermediate * 2 <= inv.hidden));
+    const bool specialized_sched_ok = rt_bps1 && sh_bps1 && fast_fp32_gu_ok;
+
+    PrefillHCFFNCodebookShard shard = specialized_sched_ok
+        ? selectPrefillHCFFNCodebookShard(
+              int(inv.hc_down.weights.codebook_id), int(inv.hc_up_weights.codebook_id),
+              sh_g_cb, sh_u_cb, sh_d_cb,
+              inv.routed_gate_up_codebook_mask, inv.routed_down_codebook_mask,
+              inj_quant, router_quant, router_cb, inj_cb)
+        : PrefillHCFFNCodebookShard::GeneralCompat;
+    if (shard != PrefillHCFFNCodebookShard::GeneralCompat &&
+        shard != PrefillHCFFNCodebookShard::ShardIQd &&
+        !hc_allwarp_ok)
+    {
+        shard = PrefillHCFFNCodebookShard::GeneralCompat;
+    }
 
     const void *entry = detail::lookupVerifierHCFFNShard1Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShard2Entry(shard);
@@ -118,7 +141,11 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
                      << "hc=(" << int(inv.hc_down.weights.codebook_id) << "," << int(inv.hc_up_weights.codebook_id)
                      << ") sh=(" << sh_g_cb << "," << sh_u_cb << "," << sh_d_cb
                      << ") gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
-                     << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec);
+                     << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec
+                     << " allwarp=" << hc_allwarp_ok << " sched=" << specialized_sched_ok
+                     << " rtr_q=" << router_quant << " inj_q=" << inj_quant << " inj_cb=" << inj_cb
+                     << " hd_kb=" << hd_kb << " slots=" << (hd_slots0 + hd_slots1)
+                     << " rt_bps1=" << rt_bps1 << " sh_bps1=" << sh_bps1 << " fp32gu=" << fast_fp32_gu_ok);
         }
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_verifier_hcffn_compat_codebook_dispatches", 1.0,
@@ -127,11 +154,20 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
              {"dn_mask", std::to_string(inv.routed_down_codebook_mask)}});
     }
 
+    // 23,072 B CTA SMEM fits 2 CTAs/SM (160 CTAs on 82-SM sm_86 -> exact 1-wave M1 DN!).
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
-        hardware.sm_count > 16 ? 8u : (hardware.sm_count > 4 ? 4u : (hardware.sm_count > 2 ? 2u : 0u)));
-    const auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
+        hardware.sm_count > 4 ? 2u : 0u);
+    auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);
+    if (shard != PrefillHCFFNCodebookShard::GeneralCompat && admitted.maximumGrid() <= 32u)
+    {
+        shard = PrefillHCFFNCodebookShard::GeneralCompat;
+        entry = detail::lookupVerifierHCFFNShardCompatEntry();
+        admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
+            device, entry, kThreads, 0u, workspace_generation,
+            NativeResidentLaunchPolicy::Cooperative, co_residency);
+    }
     if (admitted.resources().private_bytes != 0u)
         throw std::invalid_argument("CUDAGroupedVerifierHCFFN requires zero register spills");
     const unsigned grid = admitted.maximumGrid();

@@ -424,9 +424,9 @@ __device__ __forceinline__ void accumulateSparseHalfValuePanel16(
  * @tparam Transform Whether selected keys require the declared 64-dim pre-RoPE transform.
  * @tparam Parts Closed arithmetic stream count: 8 (prefill/uniform) or 33 (single-request decode).
  */
-template<bool Transform, int Parts = QwenSparsePartitions>
+template<bool Transform, int Parts = QwenSparsePartitions, bool TreeMask = false>
 __global__ __launch_bounds__(32 * (Parts == 33 ? 6 : 4), 4)
-void selectedAttentionFP16Tiles(QwenSparseAttention p)
+void selectedAttentionFP16Tiles(QwenSparseAttention p, const std::uint16_t* spec_ancestor_mask = nullptr)
 {
     static_assert(Parts == 8 || Parts == 33, "Closed FP16 partition program");
     constexpr int GroupHeads = (Parts == 33) ? 6 : 4;
@@ -449,7 +449,7 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
     require(total > 0 && total <= QwenSparseSelected);
 
     const int visible = r.prefix_tokens + row + 1;
-    const bool allVisible = (Parts == 33) && (total == visible);
+    const bool allVisible = (!TreeMask) && (Parts == 33) && (total == visible);
     const int first = int(blockIdx.z) * 64;
     if (first >= total)
     {
@@ -592,12 +592,36 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
                 tile_buf[1] + t1 * SparseKeyPanelStrideHalf2, score0, score1);
             if (t0 >= count) score0 = -INFINITY;
             if (t1 >= count) score1 = -INFINITY;
+            if constexpr (TreeMask)
+            {
+                const std::uint16_t anc_mask = __ldg(spec_ancestor_mask + row);
+                if (t0 < count)
+                {
+                    const int logical0 = indices[begin + t0];
+                    if (logical0 >= r.prefix_tokens)
+                    {
+                        const int spec_idx = logical0 - r.prefix_tokens;
+                        if (spec_idx >= 16 || ((anc_mask >> spec_idx) & 1u) == 0u)
+                            score0 = -INFINITY;
+                    }
+                }
+                if (t1 < count)
+                {
+                    const int logical1 = indices[begin + t1];
+                    if (logical1 >= r.prefix_tokens)
+                    {
+                        const int spec_idx = logical1 - r.prefix_tokens;
+                        if (spec_idx >= 16 || ((anc_mask >> spec_idx) & 1u) == 0u)
+                            score1 = -INFINITY;
+                    }
+                }
+            }
             tileMaximum = fmaxf(score0, score1);
 #pragma unroll
             for (int distance = 16; distance > 0; distance >>= 1)
                 tileMaximum = fmaxf(tileMaximum, __shfl_xor_sync(0xffffffffu, tileMaximum, distance, 32));
-            const float exp0 = (t0 < count) ? expf(score0 - tileMaximum) : 0.0f;
-            const float exp1 = (t1 < count) ? expf(score1 - tileMaximum) : 0.0f;
+            const float exp0 = (TreeMask ? (t0 < count && isfinite(score0)) : (t0 < count)) ? expf(score0 - tileMaximum) : 0.0f;
+            const float exp1 = (TreeMask ? (t1 < count && isfinite(score1)) : (t1 < count)) ? expf(score1 - tileMaximum) : 0.0f;
             probabilities[wave][t0] = __float2half_rn(exp0 * 0x1p-7f);
             probabilities[wave][t1] = __float2half_rn(exp1 * 0x1p-7f);
             tileDenominator = exp0 + exp1;

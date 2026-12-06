@@ -134,6 +134,9 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
         std::size_t scratch_off[10] = {};
+
+        /// Optional device-resident prefix-tree metadata (nullptr = zero-overhead linear chain).
+        const grouped_verifier::VerifierTreeMeta *tree_meta = nullptr;
     };
 
     /** @brief Compute exact 64B-aligned overlaid scratch offsets for M=1..16 GDN Grouped Verifier. */
@@ -200,7 +203,8 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         int n_v_heads,
         int device_ordinal,
         void *stream,
-        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous);
+        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+        const grouped_verifier::VerifierTreeMeta *tree_meta = nullptr);
 
     /** @brief Host-indexed variant for tests/non-device restore. */
     bool launchCUDAGroupedVerifierGDNRestoreRecurrenceCompactHostRow(
@@ -211,5 +215,6 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         int n_v_heads,
         int device_ordinal,
         void *stream,
-        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous);
+        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+        const grouped_verifier::VerifierTreeMeta *tree_meta = nullptr);
 } // namespace llaminar2::cuda::grouped_verifier_gdn

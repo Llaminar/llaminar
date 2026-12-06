@@ -389,63 +389,6 @@ namespace
             proj.output[col_base + tid] = total;
     }
 
-    /** @brief Exact stride-256 floating projection row (BF16/FP16/FP32) matching floating_tiny_block_projection_kernel. */
-    __device__ __forceinline__ void qsaCompleteFloatingRow(
-        const float *mixed,
-        const void *weights,
-        CUDARetainedQSAIndexerFormat format,
-        unsigned row,
-        float *output,
-        float *partials_flat)
-    {
-        const unsigned tid = threadIdx.x;
-        float sum = 0.0f;
-        const std::size_t row_base = static_cast<std::size_t>(row) * kHidden;
-        if (format == CUDARetainedQSAIndexerFormat::BF16)
-        {
-            const auto *w = static_cast<const std::uint16_t *>(weights) + row_base;
-#pragma unroll 1
-            for (unsigned j = tid; j < kHidden; j += kThreads)
-            {
-                const float wv = __uint_as_float(static_cast<std::uint32_t>(w[j]) << 16);
-                sum += mixed[j] * wv;
-            }
-        }
-        else if (format == CUDARetainedQSAIndexerFormat::FP16)
-        {
-            const auto *w = static_cast<const std::uint16_t *>(weights) + row_base;
-#pragma unroll 1
-            for (unsigned j = tid; j < kHidden; j += kThreads)
-            {
-                const float wv = __half2float(__ushort_as_half(w[j]));
-                sum += mixed[j] * wv;
-            }
-        }
-        else
-        {
-            const auto *w = static_cast<const float *>(weights) + row_base;
-#pragma unroll 1
-            for (unsigned j = tid; j < kHidden; j += kThreads)
-                sum += mixed[j] * w[j];
-        }
-        partials_flat[tid] = sum;
-        __syncthreads();
-        if (tid < 32u)
-        {
-            const float low = (partials_flat[tid] + partials_flat[tid + 128u]) +
-                              (partials_flat[tid + 64u] + partials_flat[tid + 192u]);
-            const float high = (partials_flat[tid + 32u] + partials_flat[tid + 160u]) +
-                               (partials_flat[tid + 96u] + partials_flat[tid + 224u]);
-            float result = low + high;
-#pragma unroll
-            for (int stride = 16; stride > 0; stride >>= 1)
-                result += __shfl_down_sync(0xffffffffu, result, stride);
-            if (tid == 0u)
-                output[row] = result;
-        }
-        __syncthreads();
-    }
-
     /** @brief Exact 256-dim per-head RMSNorm matching rmsnorm_fp32_kernel. */
     __device__ __forceinline__ float qsaHeadRMSNorm256(
         float val, const float *gamma, float eps, float *warp_sums)
@@ -584,18 +527,54 @@ namespace
             const unsigned total_f_rows = key_f_rows + qry_f_rows;
             if (total_f_rows > 0u)
             {
-                const unsigned shift = total_q_tiles % num_ctas;
-                const unsigned shifted_bid = (bid + num_ctas - shift) % num_ctas;
-                float *partials_flat = &shared.proj.partials[0][0];
+                // Roofline 1-warp/col float4 x uint2 BF16/FP16/FP32 Indexer Key & Query matching CUDAGroupedVerifierQSA 0-ULP!
+                const unsigned g_warp = warp * num_ctas + bid;
+                const unsigned total_warps = num_ctas * 8u;
+                constexpr unsigned k_vec4 = kHidden >> 2;
+                const float4 *xp = reinterpret_cast<const float4 *>(mixed);
 #pragma unroll 1
-                for (unsigned r = shifted_bid; r < total_f_rows; r += num_ctas)
+                for (unsigned r = g_warp; r < total_f_rows; r += total_warps)
                 {
                     const bool is_key = r < key_f_rows;
                     const void *fw = is_key ? inv.qsa_key.floating_weights : inv.qsa_query.floating_weights;
                     const auto fmt = is_key ? inv.qsa_key.format : inv.qsa_query.format;
                     const unsigned row_idx = is_key ? r : (r - key_f_rows);
                     float *fout = is_key ? inv.qsa_key.floating_output : inv.qsa_query.floating_output;
-                    qsaCompleteFloatingRow(mixed, fw, fmt, row_idx, fout, partials_flat);
+                    const std::size_t w_off = static_cast<std::size_t>(row_idx) * kHidden;
+                    float s = 0.0f;
+#pragma unroll 1
+                    for (unsigned kv = lane; kv < k_vec4; kv += 32u)
+                    {
+                        float4 wf;
+                        if (fmt == CUDARetainedQSAIndexerFormat::BF16)
+                        {
+                            const uint2 w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(fw) + w_off)[kv];
+                            wf = make_float4(
+                                __uint_as_float((w2.x & 0xffffu) << 16), __uint_as_float(w2.x & 0xffff0000u),
+                                __uint_as_float((w2.y & 0xffffu) << 16), __uint_as_float(w2.y & 0xffff0000u));
+                        }
+                        else if (fmt == CUDARetainedQSAIndexerFormat::FP16)
+                        {
+                            const uint2 w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(fw) + w_off)[kv];
+                            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.x));
+                            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.y));
+                            wf = make_float4(f0.x, f0.y, f1.x, f1.y);
+                        }
+                        else
+                        {
+                            wf = reinterpret_cast<const float4 *>(static_cast<const float *>(fw) + w_off)[kv];
+                        }
+                        const float4 xf = __ldg(xp + kv);
+                        s = fmaf(xf.x, wf.x, s);
+                        s = fmaf(xf.y, wf.y, s);
+                        s = fmaf(xf.z, wf.z, s);
+                        s = fmaf(xf.w, wf.w, s);
+                    }
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        s += __shfl_xor_sync(0xffffffffu, s, off);
+                    if (lane == 0u)
+                        fout[row_idx] = s;
                 }
             }
         }
@@ -1097,7 +1076,7 @@ CUDARetainedQSAPreAdmission prepareCUDARetainedQSAPreAttention(
                 : reinterpret_cast<const void *>(&cudaRetainedQSAPreAttentionKernel<kQSADynamicCodebook>);
     const auto &hw = cudaHardwareMetadata().at(device.ordinal);
     const unsigned sms = static_cast<unsigned>(std::max(1, hw.sm_count));
-    const unsigned reserve = (sms > 16u) ? 8u : 0u;
+    const unsigned reserve = (sms > 16u) ? 2u : 0u;
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(reserve);
 
     auto native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
@@ -1163,7 +1142,7 @@ CUDARetainedQSAPostAdmission prepareCUDARetainedQSAPostAttention(
 
     const auto &hw = cudaHardwareMetadata().at(device.ordinal);
     const unsigned sms = static_cast<unsigned>(std::max(1, hw.sm_count));
-    const unsigned reserve = (sms > 16u) ? 8u : 0u;
+    const unsigned reserve = (sms > 16u) ? 2u : 0u;
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(reserve);
 
     auto native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(

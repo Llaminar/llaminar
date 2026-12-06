@@ -134,6 +134,9 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
         std::size_t scratch_off[8] = {};
+
+        /// Optional device-resident prefix-tree metadata (nullptr = zero-overhead linear chain).
+        const grouped_verifier::VerifierTreeMeta *tree_meta = nullptr;
     };
 
     /** @brief Complete immutable M = 1..16 QSA Post-Attention Verifier invocation. */

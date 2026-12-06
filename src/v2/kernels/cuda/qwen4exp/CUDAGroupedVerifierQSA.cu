@@ -76,8 +76,16 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
         throw std::runtime_error("CUDAGroupedVerifierQSAPre failed to initialize device IQ lookup tables");
 
     const std::uint8_t wq_cb = inv.wq.weights.codebook_id;
-    const bool inj_fast = (inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
-        (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u);
+    const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+    const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
+    const unsigned hd_slots1 = (static_cast<unsigned>(inv.local_q_heads) * 256u) / static_cast<unsigned>(inv.low_rank);
+    const unsigned hd_slots2 = (inv.fa_gate != nullptr) ? hd_slots1 : 0u;
+    const bool hc_allwarp_ok =
+        ((inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
+         (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u)) &&
+        (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
+        (hd_kb <= hd_slots0 + hd_slots1 + hd_slots2) &&
+        (hardware.sm_count > 18);
     const bool key_fast = !inv.qsa_key_out || (inv.qsa_key_float.encoding != WeightEncoding::Absent) ||
         (inv.qsa_key_quant.weights.valid() &&
          (inv.qsa_key_quant.weights.codebook_id == 19u || inv.qsa_key_quant.weights.codebook_id == wq_cb));
@@ -85,29 +93,44 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
         (inv.qsa_query_quant.weights.valid() &&
          (inv.qsa_query_quant.weights.codebook_id == 19u || inv.qsa_query_quant.weights.codebook_id == wq_cb));
 
-    const VerifierQSACodebookMode mode = selectVerifierQSAPreCodebookMode(
+    VerifierQSACodebookMode mode = selectVerifierQSAPreCodebookMode(
         inv.hc_down.weights.codebook_id, inv.hc_up_weights.codebook_id,
         wq_cb, inv.wk.weights.codebook_id, inv.wv.weights.codebook_id,
-        key_fast, query_fast, inj_fast);
+        key_fast, query_fast, hc_allwarp_ok);
 
     const void *entry = detail::lookupVerifierQSAPreShard1Entry(mode);
     if (!entry) entry = detail::lookupVerifierQSAPreShardCompatEntry();
+
+    // 20,992 B CTA SMEM fits 2 CTAs/SM (160 CTAs on 82-SM sm_86 -> 3 waves Wq/Wk/Wv, exact 1 wave Wo!).
+    const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
+        hardware.sm_count > 4 ? 2u : 0u);
+    auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
+        device, entry, kThreads, 0u, workspace_generation,
+        NativeResidentLaunchPolicy::Cooperative, co_residency);
+    if (!isVerifierQSACompatCodebookMode(mode) && admitted.maximumGrid() <= 32u)
+    {
+        mode = VerifierQSACodebookMode::GeneralCompat;
+        entry = detail::lookupVerifierQSAPreShardCompatEntry();
+        admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
+            device, entry, kThreads, 0u, workspace_generation,
+            NativeResidentLaunchPolicy::Cooperative, co_residency);
+    }
 
     if (isVerifierQSACompatCodebookMode(mode))
     {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true, std::memory_order_relaxed))
-            LOG_WARN("[CUDAGroupedVerifierQSAPre] Dispatching guarded GeneralCompat shard for wq_cb=" << int(wq_cb));
+            LOG_WARN("[CUDAGroupedVerifierQSAPre] Dispatching guarded GeneralCompat shard for wq_cb=" << int(wq_cb)
+                     << " wk=" << int(inv.wk.weights.codebook_id) << " wv=" << int(inv.wv.weights.codebook_id)
+                     << " hc=(" << int(inv.hc_down.weights.codebook_id) << "," << int(inv.hc_up_weights.codebook_id)
+                     << ") allwarp=" << hc_allwarp_ok << " key_ok=" << key_fast << " qry_ok=" << query_fast
+                     << " hd_kb=" << hd_kb << " slots=" << (hd_slots0 + hd_slots1 + hd_slots2)
+                     << " inj_enc=" << int(inv.hc_injection.encoding) << " inj_cb=" << int(inv.hc_injection_quant.weights.codebook_id));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_verifier_qsa_pre_compat_codebook_dispatches", 1.0,
             "setup", device.toString(), {{"wq_cb", std::to_string(wq_cb)}});
     }
 
-    const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
-        hardware.sm_count > 16 ? 8u : (hardware.sm_count > 4 ? 4u : (hardware.sm_count > 2 ? 2u : 0u)));
-    const auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
-        device, entry, kThreads, 0u, workspace_generation,
-        NativeResidentLaunchPolicy::Cooperative, co_residency);
     if (admitted.resources().private_bytes != 0u)
         throw std::invalid_argument("CUDAGroupedVerifierQSAPre requires zero register spills");
     const unsigned grid = admitted.maximumGrid();
@@ -169,8 +192,10 @@ GroupedVerifierQSAPostAdmission prepareCUDAGroupedVerifierQSAPost(
             "setup", device.toString(), {{"wo_cb", std::to_string(wo_cb)}});
     }
 
+    // 20,992 B CTA SMEM fits 2 CTAs/SM (160 CTAs on 82-SM sm_86 -> exact 1-wave 160-tile Wo!).
+    (void)cudaFuncSetAttribute(entry, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
-        hardware.sm_count > 16 ? 8u : (hardware.sm_count > 4 ? 4u : (hardware.sm_count > 2 ? 2u : 0u)));
+        hardware.sm_count > 4 ? 2u : 0u);
     const auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);

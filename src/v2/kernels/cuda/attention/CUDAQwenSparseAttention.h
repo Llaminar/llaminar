@@ -42,6 +42,20 @@ void cudaQwenSparseFP16Attention(const QwenSparseAttention &params, cudaStream_t
  * @param stream Exact non-default CUDA producer/consumer stream.
  */
 void cudaQwenSparseFP16TilesOnly(const QwenSparseAttention &params, cudaStream_t stream);
+/** @brief Tree-masked FP16 tiled producer kernel (gating speculative KV rows by ancestor_mask[row]).
+ * @param params Native FP16 KV bindings, sealed arithmetic program, and exclusive partial scratch.
+ * @param spec_ancestor_mask Optional device array `[row_capacity]` of 16-bit ancestor bitmasks (nullptr = chain).
+ * @param stream Exact non-default CUDA producer/consumer stream.
+ */
+void cudaQwenSparseFP16TilesOnlyTree(
+    const QwenSparseAttention &params,
+    const std::uint16_t *spec_ancestor_mask,
+    cudaStream_t stream);
+/** @brief Tree-masked FP16 tiled sparse attention (tiles + reduction). */
+void cudaQwenSparseFP16AttentionTree(
+    const QwenSparseAttention &params,
+    const std::uint16_t *spec_ancestor_mask,
+    cudaStream_t stream);
 /** @brief Enqueue accepted raw-tail publication without changing the canonical frontier.
  * @param params Device-owned acceptance decision and persistent partial-key publication.
  * @param stream Exact non-default CUDA producer/consumer stream.

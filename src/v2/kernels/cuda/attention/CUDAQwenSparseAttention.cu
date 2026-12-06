@@ -148,6 +148,58 @@ void cudaQwenSparseFP16TilesOnly(const QwenSparseAttention &p, cudaStream_t stre
     else
         launch.template operator()<8>();
 }
+void cudaQwenSparseFP16TilesOnlyTree(
+    const QwenSparseAttention &p,
+    const std::uint16_t *spec_ancestor_mask,
+    cudaStream_t stream)
+{
+    if (!spec_ancestor_mask)
+    {
+        cudaQwenSparseFP16TilesOnly(p, stream);
+        return;
+    }
+    requireStream(stream);
+    if (p.arithmetic != QwenSparseAttentionArithmetic::TileFP16WithFP32Totals &&
+        p.arithmetic != QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
+        throw std::invalid_argument("CUDA FP16 tiled tree entry requires a sealed FP16 arithmetic program");
+    validateQwenSparseAttention(p);
+    if (!p.gpu_partials || p.kv.keys.codec != TensorType::FP16 || p.kv.values.codec != TensorType::FP16)
+        throw std::invalid_argument("CUDA FP16 tiled tree attention requires native FP16 KV and admitted scratch");
+    for (const auto *bank : {&p.kv.keys, &p.kv.values})
+        if (reinterpret_cast<std::uintptr_t>(bank->data) % 16 || bank->token_stride_bytes % 16 || bank->head_stride_bytes % 16)
+            throw std::invalid_argument("CUDA FP16 tiled tree attention requires 16-byte aligned native bank rows");
+    if (p.kv.key_policy.transformsOnRead() && p.kv.key_rotary_dim != 64)
+        throw std::invalid_argument("CUDA FP16 tiled tree attention requires the explicit 64-coordinate pre-RoPE policy");
+    const auto launch = [&]<int Parts>() {
+        constexpr int GroupHeads = (Parts == 33) ? 6 : 4;
+        constexpr int Threads = GroupHeads * 32;
+        const dim3 grid(p.row_capacity,
+            (p.query_head_start % GroupHeads + p.query_heads + GroupHeads - 1) / GroupHeads, Parts);
+        if (p.kv.key_policy.transformsOnRead())
+            cuda_sparse_detail::selectedAttentionFP16Tiles<true, Parts, true><<<grid, Threads, 0, stream>>>(p, spec_ancestor_mask);
+        else
+            cuda_sparse_detail::selectedAttentionFP16Tiles<false, Parts, true><<<grid, Threads, 0, stream>>>(p, spec_ancestor_mask);
+        checkLaunch();
+    };
+    if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
+        launch.template operator()<33>();
+    else
+        launch.template operator()<8>();
+}
+void cudaQwenSparseFP16AttentionTree(
+    const QwenSparseAttention &p,
+    const std::uint16_t *spec_ancestor_mask,
+    cudaStream_t stream)
+{
+    cudaQwenSparseFP16TilesOnlyTree(p, spec_ancestor_mask, stream);
+    if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
+        cuda_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 33>
+            <<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+    else
+        cuda_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 8>
+            <<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+    checkLaunch();
+}
 void cudaQwenSparseFP16Attention(const QwenSparseAttention &p, cudaStream_t stream)
 {
     cudaQwenSparseFP16TilesOnly(p, stream);

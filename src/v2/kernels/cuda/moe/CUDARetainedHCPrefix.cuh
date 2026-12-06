@@ -347,27 +347,68 @@ namespace llaminar2::cuda::moe
     {
         const unsigned tid = threadIdx.x;
         constexpr unsigned k = 4u * Hidden;
+        const float* x = prefix.norm.output;
         float sum = 0.0f;
         if (prefix.injection_type == RetainedHCInjectionType::BF16)
         {
             const auto* w_row = static_cast<const std::uint16_t*>(prefix.injection_weights) +
                                 static_cast<std::size_t>(row) * k;
-            for (unsigned j = tid; j < k; j += 256u)
-                sum += prefix.norm.output[j] * __uint_as_float(static_cast<std::uint32_t>(w_row[j]) << 16);
+            unsigned j = tid;
+            for (; j + 768u < k; j += 1024u)
+            {
+                const float x0 = __ldg(x + j);
+                const float w0 = __uint_as_float(static_cast<std::uint32_t>(__ldg(w_row + j)) << 16);
+                const float x1 = __ldg(x + j + 256u);
+                const float w1 = __uint_as_float(static_cast<std::uint32_t>(__ldg(w_row + j + 256u)) << 16);
+                const float x2 = __ldg(x + j + 512u);
+                const float w2 = __uint_as_float(static_cast<std::uint32_t>(__ldg(w_row + j + 512u)) << 16);
+                const float x3 = __ldg(x + j + 768u);
+                const float w3 = __uint_as_float(static_cast<std::uint32_t>(__ldg(w_row + j + 768u)) << 16);
+                sum = fmaf(x0, w0, sum);
+                sum = fmaf(x1, w1, sum);
+                sum = fmaf(x2, w2, sum);
+                sum = fmaf(x3, w3, sum);
+            }
+            for (; j < k; j += 256u)
+                sum = fmaf(__ldg(x + j), __uint_as_float(static_cast<std::uint32_t>(__ldg(w_row + j)) << 16), sum);
         }
         else if (prefix.injection_type == RetainedHCInjectionType::FP16)
         {
             const auto* w_row = static_cast<const std::uint16_t*>(prefix.injection_weights) +
                                 static_cast<std::size_t>(row) * k;
-            for (unsigned j = tid; j < k; j += 256u)
-                sum += prefix.norm.output[j] * __half2float(__ushort_as_half(w_row[j]));
+            unsigned j = tid;
+            for (; j + 768u < k; j += 1024u)
+            {
+                const float x0 = __ldg(x + j), w0 = __half2float(__ushort_as_half(__ldg(w_row + j)));
+                const float x1 = __ldg(x + j + 256u), w1 = __half2float(__ushort_as_half(__ldg(w_row + j + 256u)));
+                const float x2 = __ldg(x + j + 512u), w2 = __half2float(__ushort_as_half(__ldg(w_row + j + 512u)));
+                const float x3 = __ldg(x + j + 768u), w3 = __half2float(__ushort_as_half(__ldg(w_row + j + 768u)));
+                sum = fmaf(x0, w0, sum);
+                sum = fmaf(x1, w1, sum);
+                sum = fmaf(x2, w2, sum);
+                sum = fmaf(x3, w3, sum);
+            }
+            for (; j < k; j += 256u)
+                sum = fmaf(__ldg(x + j), __half2float(__ushort_as_half(__ldg(w_row + j))), sum);
         }
         else
         {
             const auto* w_row = static_cast<const float*>(prefix.injection_weights) +
                                 static_cast<std::size_t>(row) * k;
-            for (unsigned j = tid; j < k; j += 256u)
-                sum += prefix.norm.output[j] * w_row[j];
+            unsigned j = tid;
+            for (; j + 768u < k; j += 1024u)
+            {
+                const float x0 = __ldg(x + j), w0 = __ldg(w_row + j);
+                const float x1 = __ldg(x + j + 256u), w1 = __ldg(w_row + j + 256u);
+                const float x2 = __ldg(x + j + 512u), w2 = __ldg(w_row + j + 512u);
+                const float x3 = __ldg(x + j + 768u), w3 = __ldg(w_row + j + 768u);
+                sum = fmaf(x0, w0, sum);
+                sum = fmaf(x1, w1, sum);
+                sum = fmaf(x2, w2, sum);
+                sum = fmaf(x3, w3, sum);
+            }
+            for (; j < k; j += 256u)
+                sum = fmaf(__ldg(x + j), __ldg(w_row + j), sum);
         }
         partials[tid] = sum;
         __syncthreads();

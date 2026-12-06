@@ -678,16 +678,63 @@ namespace
                 }
             }
 
-            // Tail-shadow FP16RNE/BF16/FP16/FP32 Alpha & Beta rows on CTAs with spare capacity.
-            if (h_begin < h_end)
+            // 1-warp/col vectorized float4 x uint2 Alpha & Beta matching CUDAGroupedVerifierGDN 0-ULP!
+            const bool any_fp16rne = (args.half.alpha_type == CUDARetainedGDNControlType::FP16RNE ||
+                                      args.half.beta_type == CUDARetainedGDNControlType::FP16RNE);
+            if (!any_fp16rne)
             {
-                if (args.half.alpha_type == CUDARetainedGDNControlType::FP16RNE ||
-                    args.half.beta_type == CUDARetainedGDNControlType::FP16RNE)
+                const unsigned g_warp = warp * gridDim.x + blockIdx.x;
+                const unsigned total_warps = gridDim.x * 8u;
+                constexpr unsigned k_vec4 = kHidden >> 2;
+                const float4 *xp = reinterpret_cast<const float4 *>(mixed);
+                for (unsigned h = g_warp; h < half_tasks; h += total_warps)
                 {
-                    for (unsigned idx = tid; idx < kHidden; idx += kThreads)
-                        shared.p2.mixed_fp16[idx] = __float2half_rn(mixed[idx]);
-                    __syncthreads();
+                    const bool is_beta = h >= static_cast<unsigned>(args.half.heads);
+                    const unsigned row = is_beta ? (h - static_cast<unsigned>(args.half.heads)) : h;
+                    const auto ctrl_type = is_beta ? args.half.beta_type : args.half.alpha_type;
+                    const std::size_t w_off = static_cast<std::size_t>(row) * kHidden;
+                    const void *w_base = is_beta ? args.half.beta_weights : args.half.alpha_weights;
+                    float s = 0.0f;
+#pragma unroll 1
+                    for (unsigned kv = lane; kv < k_vec4; kv += 32u)
+                    {
+                        float4 wf;
+                        if (ctrl_type == CUDARetainedGDNControlType::BF16)
+                        {
+                            const uint2 w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(w_base) + w_off)[kv];
+                            wf = make_float4(
+                                __uint_as_float((w2.x & 0xffffu) << 16), __uint_as_float(w2.x & 0xffff0000u),
+                                __uint_as_float((w2.y & 0xffffu) << 16), __uint_as_float(w2.y & 0xffff0000u));
+                        }
+                        else if (ctrl_type == CUDARetainedGDNControlType::FP16)
+                        {
+                            const uint2 w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(w_base) + w_off)[kv];
+                            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.x));
+                            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.y));
+                            wf = make_float4(f0.x, f0.y, f1.x, f1.y);
+                        }
+                        else
+                        {
+                            wf = reinterpret_cast<const float4 *>(static_cast<const float *>(w_base) + w_off)[kv];
+                        }
+                        const float4 xf = __ldg(xp + kv);
+                        s = fmaf(xf.x, wf.x, s);
+                        s = fmaf(xf.y, wf.y, s);
+                        s = fmaf(xf.z, wf.z, s);
+                        s = fmaf(xf.w, wf.w, s);
+                    }
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        s += __shfl_xor_sync(0xffffffffu, s, off);
+                    if (lane == 0u)
+                        (is_beta ? args.half.beta_output : args.half.alpha_output)[row] = s;
                 }
+            }
+            else if (h_begin < h_end)
+            {
+                for (unsigned idx = tid; idx < kHidden; idx += kThreads)
+                    shared.p2.mixed_fp16[idx] = __float2half_rn(mixed[idx]);
+                __syncthreads();
                 float *partials_flat = &shared.p2.partials[0][0];
                 for (unsigned h = h_begin; h < h_end; ++h)
                 {
@@ -1266,7 +1313,7 @@ CUDARetainedGDNAdmission prepareCUDARetainedGDN(
     // Reserve up to 8 SMs for co-resident graph services and collectives so cooperative grid.sync()
     // never starves or deadlocks under multi-rank/multi-stream overlap.
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
-        hardware.sm_count > 16 ? 8u : (hardware.sm_count > 4 ? 4u : (hardware.sm_count > 2 ? 2u : 0u)));
+        hardware.sm_count > 16 ? 2u : (hardware.sm_count > 4 ? 2u : 0u));
     const auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);
