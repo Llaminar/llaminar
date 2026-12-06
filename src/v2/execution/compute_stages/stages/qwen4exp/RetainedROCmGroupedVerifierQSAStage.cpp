@@ -1503,6 +1503,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
             gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
             *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
             wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
+            wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
             isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
@@ -1760,6 +1761,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
             gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
             *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
             wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
+            wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
             isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))

@@ -379,9 +379,14 @@
             false;
 #endif
         const bool use_fused_p3 = ((!GeneralCodebooks && !kAllowIQ4NLHC) || inv.hc_up.quantised.codebook_id == 19) && ((inv.hidden & 63) == 0);
+        // Phase 1b reads FP32 hc_normalized_out for FP16/BF16 injection weights on every shard
+        // (specialized and universal alike), so never suppress normalized-row publication for them.
         const bool need_norm_fp32 = !use_fused_p3 ||
-            (GeneralCodebooks && inv.hc_injection.encoding != WeightEncoding::Absent &&
-             inv.hc_injection.encoding != WeightEncoding::FP32 && inv.hc_injection_out != nullptr);
+            (inv.hc_injection_out != nullptr &&
+             (inv.hc_injection.encoding == WeightEncoding::FP16 ||
+              inv.hc_injection.encoding == WeightEncoding::BF16 ||
+              (GeneralCodebooks && inv.hc_injection.encoding != WeightEncoding::Absent &&
+               inv.hc_injection.encoding != WeightEncoding::FP32)));
         phase1HCWriteNormQ8Inj<ShortChunk, (!GeneralCodebooks && !kAllowIQ4NLHC)>(
             inv, smem, live_rows,
             reinterpret_cast<int8_t *>(sp(kOffNormQ8)),

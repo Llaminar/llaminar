@@ -498,7 +498,10 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             const int h = task - r * n_q;
             const auto *pbase = inv.gpu_partials + (static_cast<std::size_t>(r) * n_q + h) * parts;
 
-            // Exact ascending online-max partial merge matching CUDARetainedQSAPostAttention
+            // Exact ascending online-max partial merge matching CUDARetainedQSAPostAttention:
+            // preserve zero-partition fmaf(0.0f, 0.0f, acc) so -0.0f canonicalizes identically
+            // to +0.0f across trailing empty partitions, and fail closed on non-positive or
+            // non-finite denominators just like qsaRequire(isfinite(sum) && sum > 0.0f).
             float max_val = -INFINITY;
             for (int p = 0; p < parts; ++p)
                 max_val = fmaxf(max_val, pbase[p].maximum);
@@ -509,14 +512,14 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             {
                 const float pm = pbase[p].maximum;
                 const float pd = pbase[p].denominator;
-                if (pd > 0.0f && isfinite(pm))
-                {
-                    const float sc = expf(pm - max_val);
-                    denom = fmaf(pd, sc, denom);
-                    num = fmaf(pbase[p].weighted[tid], sc, num);
-                }
+                const float sc = (pd == 0.0f) ? 0.0f : expf(pm - max_val);
+                const float weighted = (pd == 0.0f) ? 0.0f : pbase[p].weighted[tid];
+                denom = fmaf(pd, sc, denom);
+                num = fmaf(weighted, sc, num);
             }
-            const float attn_val = (denom > 0.0f) ? (num / denom) : 0.0f;
+            if (!(isfinite(denom) && denom > 0.0f))
+                __trap();
+            const float attn_val = num / denom;
             const std::size_t off = static_cast<std::size_t>(r) * feature_dim + h * 256u + tid;
             const float gate = 1.0f / (1.0f + expf(-inv.fa_gate[off]));
             const float gated = attn_val * gate;

@@ -1142,6 +1142,7 @@ void lowerRetainedCUDAQSAAttention(ComputeGraph &graph,
         gp.input != sel->output.tensor || gp.output != sel->output.tensor || !gp.gate_buffer_id ||
         wp.m != 1 || wp.n != kHidden || wp.k != sel->queryHeads * kHeadDim ||
         wp.A != gp.output || !isNativeQuantisedTensor(wp.B) ||
+        wp.quantized_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
         wp.bias || wp.bias_tensor || wp.alpha != 1.0f || wp.beta != 0.0f ||
         !wp.prepared_store || !wp.prepared_ref || !wp.c_buffer_id)
         return;

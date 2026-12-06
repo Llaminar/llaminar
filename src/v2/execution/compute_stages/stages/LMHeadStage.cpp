@@ -7,6 +7,7 @@
  */
 
 #include "LMHeadStage.h"
+#include "StageWeightBytesEstimate.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "../../../utils/DebugEnv.h"
 #include "../../../tensors/Tensors.h"
@@ -357,9 +358,12 @@ namespace llaminar2
                                     : ((params_.seq_len > 1) ? 1 : params_.seq_len);
         // Read: hidden [m, d_model], lm_head [vocab_size, d_model]
         // Write: logits [m, vocab_size]
-        size_t hidden_bytes = effective_m * params_.d_model * sizeof(float);
-        size_t weight_bytes = params_.vocab_size * params_.d_model * sizeof(float); // Approximation for quantized
-        size_t output_bytes = effective_m * params_.vocab_size * sizeof(float);
+        const size_t hidden_bytes = static_cast<size_t>(effective_m) * params_.d_model * sizeof(float);
+        const size_t weight_bytes = estimatedWeightMatrixBytes(
+            params_.lm_head_weight,
+            static_cast<size_t>(params_.vocab_size),
+            static_cast<size_t>(params_.d_model));
+        const size_t output_bytes = static_cast<size_t>(effective_m) * params_.vocab_size * sizeof(float);
         return hidden_bytes + weight_bytes + output_bytes;
     }
 

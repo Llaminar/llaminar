@@ -27,6 +27,12 @@
 #include <vector>
 
 #include "execution/compute_stages/ComputeStages.h"
+#include "execution/compute_stages/stages/FusedQKVGEMMStage.h"
+#include "execution/compute_stages/stages/GDNProjectionStage.h"
+#include "execution/compute_stages/stages/LMHeadStage.h"
+#include "execution/compute_stages/stages/StageWeightBytesEstimate.h"
+#include <fstream>
+#include <sstream>
 #include "../../../utils/CPURoPETestBinding.h"
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/moe/DeviceMoETransferSlotDirectory.h"
@@ -1750,4 +1756,158 @@ TEST_F(ComputeStagesTest, AllreduceStage_EstimatedFlops)
     size_t flops = stage.estimatedFlops();
     // May be 0 or small value
     EXPECT_GE(flops, 0);
+}
+
+// =============================================================================
+// Weight-Format Memory Estimators & Live Audit Contract Regressions
+// =============================================================================
+
+namespace
+{
+    /** @brief Minimal metadata-only ITensor stub mirroring PreparedCPUWeightTensor (size_bytes()==0). */
+    class MetadataOnlyWeightTensor final : public ITensor
+    {
+    public:
+        MetadataOnlyWeightTensor(std::vector<std::size_t> dims, TensorType type)
+            : shape_(std::move(dims)), type_(type) {}
+
+        int native_type_id() const override { return static_cast<int>(type_); }
+        const std::vector<std::size_t> &shape() const override { return shape_; }
+        std::size_t numel() const override
+        {
+            std::size_t n = 1;
+            for (const std::size_t d : shape_)
+                n *= d;
+            return n;
+        }
+        DeviceId home_device() const override { return DeviceId::cpu(); }
+        std::size_t size_bytes() const override { return 0; }
+        const float *data() const override { return nullptr; }
+        float *mutable_data() override { return nullptr; }
+        const void *raw_data() const override { return nullptr; }
+        void *raw_mutable_data() override { return nullptr; }
+        const void *active_data_ptr() const override { return nullptr; }
+        void *active_mutable_data_ptr() override { return nullptr; }
+        const void *gpu_data_ptr() const override { return nullptr; }
+        void *gpu_data_ptr() override { return nullptr; }
+        void to_fp32(float *) const override {}
+
+    private:
+        std::vector<std::size_t> shape_;
+        TensorType type_;
+    };
+
+    std::string readRepoSource(const char *rel_path)
+    {
+        const std::string full = std::string(LLAMINAR_SOURCE_DIR) + "/" + rel_path;
+        std::ifstream ifs(full);
+        if (!ifs)
+            return {};
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    }
+} // namespace
+
+TEST_F(ComputeStagesTest, EstimatedMemoryBytesReflectActualWeightFormats)
+{
+    // QFN LM head geometry [248320, 2560] in Q8_0: 675,430,400 B (not 2,542,796,800 B FP32).
+    constexpr int kVocab = 248320;
+    constexpr int kHidden = 2560;
+    MetadataOnlyWeightTensor qfn_lm_head({kVocab, kHidden}, TensorType::Q8_0);
+    LMHeadStage::Params lm_params{};
+    lm_params.lm_head_weight = &qfn_lm_head;
+    lm_params.seq_len = 1;
+    lm_params.d_model = kHidden;
+    lm_params.vocab_size = kVocab;
+    LMHeadStage lm_stage(lm_params);
+    const std::size_t expected_lm_weights = 675430400ULL;
+    const std::size_t expected_lm_total =
+        static_cast<std::size_t>(kHidden) * sizeof(float) +
+        expected_lm_weights +
+        static_cast<std::size_t>(kVocab) * sizeof(float);
+    EXPECT_EQ(lm_stage.estimatedMemoryBytes(), expected_lm_total);
+    EXPECT_EQ(static_cast<std::size_t>(kVocab) * kHidden * sizeof(float) - expected_lm_weights,
+              1867366400ULL);
+
+    // Real materialized Q8_0Tensor and Q4_KTensor weights on GEMMStage, FusedQKVGEMMStage, GDNProjectionStage.
+    std::vector<uint8_t> q8_raw(64ULL * 128ULL / 32ULL * sizeof(Q8_0Block), 0);
+    Q8_0Tensor q8_w({64, 128}, q8_raw);
+    ASSERT_EQ(q8_w.size_bytes(), 8704ULL);
+
+    GEMMStage::Params gemm_p{};
+    gemm_p.m = 4;
+    gemm_p.n = 64;
+    gemm_p.k = 128;
+    gemm_p.B = &q8_w;
+    GEMMStage gemm_stage(gemm_p);
+    EXPECT_EQ(gemm_stage.estimatedMemoryBytes(),
+              4ULL * 128ULL * sizeof(float) + 8704ULL + 4ULL * 64ULL * sizeof(float));
+
+    FusedQKVGEMMStage::Params qkv_p{};
+    qkv_p.m = 2;
+    qkv_p.k = 128;
+    qkv_p.n_q = 64;
+    qkv_p.n_k = 64;
+    qkv_p.n_v = 64;
+    qkv_p.wq = &q8_w;
+    qkv_p.wk = &q8_w;
+    qkv_p.wv = &q8_w;
+    FusedQKVGEMMStage qkv_stage(qkv_p);
+    EXPECT_EQ(qkv_stage.estimatedMemoryBytes(),
+              2ULL * 128ULL * sizeof(float) + 3ULL * 8704ULL + 2ULL * 192ULL * sizeof(float));
+
+    GDNProjectionStage::Params gdn_p{};
+    gdn_p.m = 2;
+    gdn_p.k = 128;
+    gdn_p.n_qkv = 64;
+    gdn_p.n_z = 64;
+    gdn_p.n_a = 64;
+    gdn_p.n_b = 64;
+    gdn_p.w_qkv = &q8_w;
+    gdn_p.w_z = &q8_w;
+    gdn_p.w_a = &q8_w;
+    gdn_p.w_b = &q8_w;
+    GDNProjectionStage gdn_stage(gdn_p);
+    EXPECT_EQ(gdn_stage.estimatedMemoryBytes(),
+              2ULL * 128ULL * sizeof(float) + 4ULL * 8704ULL + 2ULL * 256ULL * sizeof(float));
+
+    // Spot-check exact block byte formulas for core shipping codebooks.
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::Q4_K, 256), sizeof(Q4_KBlock));
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::IQ4_XS, 256), sizeof(IQ4_XSBlock));
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::MXFP4, 32), sizeof(MXFP4Block));
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::FP16, 128), 256ULL);
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::BF16, 128), 256ULL);
+}
+
+TEST_F(ComputeStagesTest, RetainedLoweringAndKernelAuditContracts)
+{
+    // 1. No dangling read_node->device dereference after lowerLocalMegakernelRegion destroys member nodes.
+    const std::string moe_pipe = readRepoSource("src/v2/execution/compute_stages/stages/MoEIntermediateShardPipeline.cpp");
+    ASSERT_FALSE(moe_pipe.empty());
+    EXPECT_EQ(moe_pipe.find("read_node->device.toString(),\n        {{\"layer\""), std::string::npos);
+
+    // 2. Specialized ROCm prefill HCFFN shards must publish hc_normalized_out for FP16/BF16 injection weights.
+    const std::string hcffn_kern = readRepoSource("src/v2/kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNKernel.hip.inc");
+    ASSERT_FALSE(hcffn_kern.empty());
+    EXPECT_NE(hcffn_kern.find("inv.hc_injection.encoding == WeightEncoding::FP16"), std::string::npos);
+    EXPECT_NE(hcffn_kern.find("inv.hc_injection.encoding == WeightEncoding::BF16"), std::string::npos);
+
+    // 3. All retained QSA post-attention matchers must gate wo_proj on SingleQ8 precision.
+    for (const char *path : {
+             "src/v2/execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp",
+             "src/v2/execution/compute_stages/stages/qwen4exp/RetainedROCmQSAAttentionStage.cpp",
+             "src/v2/execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.cpp",
+             "src/v2/execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp"})
+    {
+        const std::string src = readRepoSource(path);
+        ASSERT_FALSE(src.empty()) << path;
+        EXPECT_NE(src.find("wp.quantized_operand_precision"), std::string::npos) << path;
+    }
+
+    // 4. CUDA grouped verifier QSA fold must match M1 CUDARetainedQSA zero-partition fmaf & denom trap.
+    const std::string cuda_gv_qsa = readRepoSource("src/v2/kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cuh");
+    ASSERT_FALSE(cuda_gv_qsa.empty());
+    EXPECT_NE(cuda_gv_qsa.find("if (!(isfinite(denom) && denom > 0.0f))"), std::string::npos);
+    EXPECT_NE(cuda_gv_qsa.find("(pd == 0.0f) ? 0.0f : pbase[p].weighted[tid]"), std::string::npos);
 }

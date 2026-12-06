@@ -19711,11 +19711,19 @@ add_v2_test(V2_Unit_StageParamsBase
 # Verifies correctness, precision preservation, FLOP estimation, and backend compatibility
 add_executable(v2_test_compute_stages unit/execution/compute_stages/Test__ComputeStages.cpp)
 target_link_libraries(v2_test_compute_stages llaminar2_core GTest::gtest GTest::gtest_main)
+target_compile_definitions(v2_test_compute_stages PRIVATE
+    LLAMINAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")
 add_v2_test(V2_Unit_ComputeStages
     COMMAND $<TARGET_FILE:v2_test_compute_stages>
     LABELS "V2;Unit;ComputeStage;GEMM;RMSNorm;RoPE;SwiGLU;ResidualAdd;Precision"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_StageWeightAndAuditContracts
+    COMMAND $<TARGET_FILE:v2_test_compute_stages>
+        --gtest_filter=ComputeStagesTest.EstimatedMemoryBytesReflectActualWeightFormats:ComputeStagesTest.RetainedLoweringAndKernelAuditContracts
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ComputeStage;Admission;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_StageWeightAndAuditContracts)
 
 add_v2_test(V2_Integration_DeviceMoEArrivalForwardDeclaration
     COMMAND $<TARGET_FILE:v2_test_compute_stages>

@@ -943,6 +943,7 @@ bool lowerRetainedROCmPrefillQSA(
         !kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx) ||
         !kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx) ||
         kp.m != M || kp.n != 128 || kp.k != H || kp.bias || kp.bias_tensor ||
+        kp.quantized_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
         !kp.prepared_store || !kp.prepared_ref || !kp.C || !kp.c_buffer_id || kp.A != qkv.input)
     {
         LOG_DEBUG("[RetainedROCmPrefillQSA] " << layerPrefix << " param guard skipped lowering");
@@ -953,6 +954,7 @@ bool lowerRetainedROCmPrefillQSA(
     {
         const auto &qp = query_stage->getParams();
         if (qp.m != M || qp.n != 512 || qp.k != H || qp.bias || qp.bias_tensor ||
+            qp.quantized_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
             !qp.prepared_store || !qp.prepared_ref || !qp.C || !qp.c_buffer_id || qp.A != qkv.input)
             return false;
     }
@@ -999,6 +1001,7 @@ bool lowerRetainedROCmPrefillQSA(
     const auto &up = up_stage->getParams();
 
     if (norm_stage->getParams().rows.capacity != M ||
+        dp.quantized_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
         up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
         !up.hc_residual_down.has_value() ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
@@ -1205,6 +1208,7 @@ bool lowerRetainedROCmPrefillQSA(
             gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
             *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
             wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
+            wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
             isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))

@@ -16,6 +16,7 @@
  */
 
 #include "GDNProjectionStage.h"
+#include "StageWeightBytesEstimate.h"
 #include "kernels/common/VerifierGDNBundle.h"
 #include "kernels/common/Q8ResidualCorrection.h"
 #ifdef HAVE_ROCM
@@ -950,10 +951,16 @@ namespace llaminar2
     size_t GDNProjectionStage::estimatedMemoryBytes() const
     {
         const size_t M = static_cast<size_t>(params_.m);
+        const size_t K = static_cast<size_t>(params_.k);
         // Read input once, read 4 weight matrices, write 4 outputs
-        const size_t input_bytes = M * params_.k * sizeof(float);
+        const size_t input_bytes = M * K * sizeof(float);
         const size_t output_bytes = M * (params_.n_qkv + params_.n_z + params_.n_a + params_.n_b) * sizeof(float);
-        return input_bytes + output_bytes;
+        const size_t weight_bytes =
+            estimatedWeightMatrixBytes(params_.w_qkv, static_cast<size_t>(params_.n_qkv), K) +
+            estimatedWeightMatrixBytes(params_.w_z, static_cast<size_t>(params_.n_z), K) +
+            estimatedWeightMatrixBytes(params_.w_a, static_cast<size_t>(params_.n_a), K) +
+            estimatedWeightMatrixBytes(params_.w_b, static_cast<size_t>(params_.n_b), K);
+        return input_bytes + weight_bytes + output_bytes;
     }
 
     bool GDNProjectionStage::supportsBackend(ComputeBackendType backend) const

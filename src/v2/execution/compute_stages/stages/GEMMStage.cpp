@@ -17,6 +17,7 @@
  */
 
 #include "GEMMStage.h"
+#include "StageWeightBytesEstimate.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
@@ -1482,13 +1483,10 @@ namespace llaminar2
     size_t GEMMStage::estimatedMemoryBytes() const
     {
         // A: m * k reads, B: k * n reads, C: m * n writes (+ reads if beta != 0)
-        size_t a_bytes = static_cast<size_t>(params_.m) * params_.k * sizeof(float);
-        size_t c_bytes = static_cast<size_t>(params_.m) * params_.n * sizeof(float);
-
-        // B may be quantized, so we estimate based on tensor
-        // For now, assume FP32 - tensor introspection would be better
-        size_t b_bytes = static_cast<size_t>(params_.k) * params_.n * sizeof(float);
-
+        const size_t a_bytes = static_cast<size_t>(params_.m) * params_.k * sizeof(float);
+        const size_t c_bytes = static_cast<size_t>(params_.m) * params_.n * sizeof(float);
+        const size_t b_bytes = estimatedWeightMatrixBytes(
+            params_.B, static_cast<size_t>(params_.n), static_cast<size_t>(params_.k));
         return a_bytes + b_bytes + c_bytes;
     }
 

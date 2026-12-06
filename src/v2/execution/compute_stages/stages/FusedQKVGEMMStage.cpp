@@ -10,6 +10,7 @@
 
 #include "execution/diagnostics/QueryKVGeometryObservation.h"
 #include "FusedQKVGEMMStage.h"
+#include "StageWeightBytesEstimate.h"
 #include "kernels/common/VerifierProjectionBundle.h"
 #include "../ComputeStageUtils.h"
 #include "../../../utils/DebugEnv.h"
@@ -539,17 +540,23 @@ namespace llaminar2
     size_t FusedQKVGEMMStage::estimatedMemoryBytes() const
     {
         // Input: m * k reads (shared)
-        size_t input_bytes = static_cast<size_t>(params_.m) * params_.k * sizeof(float);
+        const size_t input_bytes = static_cast<size_t>(params_.m) * params_.k * sizeof(float);
 
         const int projected_columns =
             (includesQuery() ? params_.n_q : 0) + params_.n_k + params_.n_v;
-        size_t output_bytes = static_cast<size_t>(params_.m) *
-                              projected_columns * sizeof(float);
+        const size_t output_bytes = static_cast<size_t>(params_.m) *
+                                    projected_columns * sizeof(float);
 
-        // Weight reads (approximate - actual depends on quantization format)
-        // Quantized weights are ~4-8 bits/element, but we estimate conservatively
-        size_t weight_bytes = static_cast<size_t>(params_.k) *
-                              projected_columns * sizeof(float) / 4;
+        size_t weight_bytes = 0;
+        if (includesQuery())
+        {
+            weight_bytes += estimatedWeightMatrixBytes(
+                params_.wq, static_cast<size_t>(params_.n_q), static_cast<size_t>(params_.k));
+        }
+        weight_bytes += estimatedWeightMatrixBytes(
+            params_.wk, static_cast<size_t>(params_.n_k), static_cast<size_t>(params_.k));
+        weight_bytes += estimatedWeightMatrixBytes(
+            params_.wv, static_cast<size_t>(params_.n_v), static_cast<size_t>(params_.k));
 
         return input_bytes + output_bytes + weight_bytes;
     }

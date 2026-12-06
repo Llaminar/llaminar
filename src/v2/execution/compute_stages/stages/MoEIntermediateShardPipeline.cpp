@@ -1758,6 +1758,7 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
     for (const auto &name : member_names)
         member_refs.push_back(composer.ref(name));
 
+    const std::string device_label = read_node->device.toString();
     try
     {
         auto replacement = std::make_unique<ROCmRetainedPrefillHCFFNStage>(std::move(decl));
@@ -1775,7 +1776,7 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
 
     PerfStatsCollector::addCounter("forward_graph",
         "qfn_rocm_retained_prefill_hc_ffn_lowered", 1.0,
-        "setup", read_node->device.toString(),
+        "setup", device_label,
         {{"layer", std::to_string(binding->layer)},
          {"terminal", gate_name},
          {"absorbed_injection", inj_params.has_value() ? "1" : "0"}});
@@ -2091,6 +2092,7 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
     for (const auto &name : member_names)
         member_refs.push_back(composer.ref(name));
 
+    const std::string device_label = read_node->device.toString();
     try
     {
         auto replacement = std::make_unique<ROCmRetainedGroupedVerifierHCFFNStage>(std::move(decl));
@@ -2108,7 +2110,7 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
 
     PerfStatsCollector::addCounter("forward_graph",
         "qfn_rocm_grouped_verifier_hc_ffn_lowered", 1.0,
-        "setup", read_node->device.toString(),
+        "setup", device_label,
         {{"layer", std::to_string(binding->layer)},
          {"terminal", terminal_name},
          {"absorbed_injection", inj_params.has_value() ? "1" : "0"}});
