@@ -10,6 +10,7 @@
 #pragma once
 
 #include "CUDADeepSeekV4PrefillOutputTiles.cuh"
+#include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "CUDADeepSeekV4PostAttentionRouting.cuh"
 #include "kernels/cuda/moe/CUDAOriginalBF16RouterLogits.cuh"
 
@@ -36,6 +37,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         PrefillOutputScratch attention;
         wave::ResidentProjectionScratch projection;
         cuda_detail::HCReadScratch ffnRead;
+        hc_warp::Scratch ffnReadWarp;
         float routerWarpSums[routing::kBF16RouterRowTile][32];
         ScoredPostAttentionScratch<ExpertCapacity, TopKCapacity, cuda_detail::kThreads> routing;
     };
@@ -78,11 +80,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         else
             publishResidentAttentionHC(a.attention.trunk, rows, grid);
         wave::publishResidentProjectionWave<Domain>(a.ffnMix, a.mixBank, rows, scratch.projection, grid);
-        for (auto row = blockIdx.x; row < rows; row += gridDim.x)
-        {
-            cuda_detail::executeHCReadRow(a.ffnRead, static_cast<int>(row), scratch.ffnRead);
-            __syncthreads();
-        }
+        hc_warp::publishRows(a.ffnRead, rows, scratch.ffnReadWarp);
         grid.sync();
         const auto experts = static_cast<unsigned>(a.routes.selection.experts);
         const auto hidden = static_cast<unsigned>(a.ffnRead.hidden);

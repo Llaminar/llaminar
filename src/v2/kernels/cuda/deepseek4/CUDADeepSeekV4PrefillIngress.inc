@@ -10,6 +10,7 @@
  */
 #include "CUDADeepSeekV4PrefillIngress.h"
 #include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
+#include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
 #include "kernels/common/NativeCooperativeKernel.cuh"
@@ -50,6 +51,7 @@ namespace
     {
         wave::ResidentProjectionScratch projection;
         cuda_detail::HCReadScratch hc;
+        hc_warp::Scratch hcWarp;
         cuda_detail::HeadNormRopeTileScratch head;
         float grouped[cuda_detail::kProjectionRowTile][cuda_detail::kProjectionColumns];
     };
@@ -111,11 +113,7 @@ namespace
     __device__ __forceinline__ void publishIngressAfterMix(const PrefillIngressArgs &a, unsigned rows,
         PrefillIngressScratch &scratch, cooperative_groups::grid_group grid)
     {
-        for (auto row = blockIdx.x; row < rows; row += gridDim.x)
-        {
-            cuda_detail::executeHCReadRow(a.read, static_cast<int>(row), scratch.hc);
-            __syncthreads();
-        }
+        hc_warp::publishRows(a.read, rows, scratch.hcWarp);
         grid.sync();
         wave::publishResidentProjectionWave(a.normalized, a.bank, rows, scratch.projection, grid);
         for (auto task = blockIdx.x; task < 2u * rows; task += gridDim.x)
