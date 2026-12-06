@@ -68,4 +68,41 @@ namespace llaminar2::cuda::floating_projection
             result += __shfl_down_sync(0xffffffffu, result, stride);
         return result;
     }
+
+    /**
+     * @brief Map the original 256 logical float-dot lanes onto one physical warp.
+     * @param k Positive original reduction width.
+     * @param activation Returns the original activation at a logical K column.
+     * @param weight Returns its original prepared weight at that column.
+     * @return Original block dot result in physical lane zero.
+     * @details Each physical lane owns eight disjoint original lanes. It does
+     * not interleave their accumulators, and combines them in exactly the
+     * block tree's 128/64/32 order, including empty-lane identities. Thus a
+     * resident vocabulary wave may process eight independent columns per CTA
+     * without shared storage or changing which FP32 operation owns a rounding.
+     */
+    template <class Activation, class Weight>
+    __device__ __forceinline__ float originalWarpDot(int k, Activation activation, Weight weight)
+    {
+        constexpr int width = 32;
+        constexpr int sections = kOriginalBlockThreads / width;
+        static_assert(sections == 8);
+        const int lane = static_cast<int>(threadIdx.x) & (width - 1);
+        float virtualLane[sections]{};
+#pragma unroll
+        for (int section = 0; section < sections; ++section)
+        {
+            float value = 0.0f;
+            for (int c = lane + section * width; c < k; c += kOriginalBlockThreads)
+                value += activation(c) * weight(c);
+            virtualLane[section] = value;
+        }
+        const float low = (virtualLane[0] + virtualLane[4]) + (virtualLane[2] + virtualLane[6]);
+        const float high = (virtualLane[1] + virtualLane[5]) + (virtualLane[3] + virtualLane[7]);
+        float result = low + high;
+#pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1)
+            result += __shfl_down_sync(0xffffffffu, result, stride);
+        return result;
+    }
 } // namespace llaminar2::cuda::floating_projection
