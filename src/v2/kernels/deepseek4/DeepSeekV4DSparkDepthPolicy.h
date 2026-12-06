@@ -191,6 +191,48 @@ struct DSparkTargetInputRows
     return true;
 }
 
+/** @brief Preallocated CUDA selector views into the original request receipt, schedule and confidence row. */
+struct DSparkCUDAVerificationDepthArgs
+{
+    DSparkVerificationDepthMode mode;
+    int blockRows;
+    int contextLimit;      ///< Admitted target context, not a draft allocation extent.
+    int draftContextLimit; ///< Exact original authenticated draft positional limit.
+    int vocab;
+    const DSparkDepthBand *bands;
+    int bandCount;
+    const std::int32_t *activeRequests;
+    const std::int32_t *frontier;
+    const std::int32_t *remainingOutputs;
+    const std::int32_t *anchor;
+    const std::int32_t *leadingOutputAlreadyEmitted; ///< Original controller's canonical 0/1 word.
+    const std::int32_t *stopIds;
+    int stopCount;
+    const float *confidence;
+    DSparkVerificationPrice price;
+    std::int32_t *targetInputRows; ///< Exact retained leaf selector, published after the target operand slice.
+    DSparkTargetInputRows input;   ///< Transient target operands, prepared on the same controller edge.
+    std::uint32_t *exactWidthPredicates; ///< One native predicate per admitted child, indexed by width minus one.
+    const std::int32_t *activeStopCount = nullptr; ///< Original admitted request cursor, bounded by stopCount.
+};
+
+/**
+ * @brief Publish exact verifier operands and width on the controller's original CUDA stream.
+ * @param args Existing immutable geometry and device-resident request/control views.
+ * @param exactStream Required original stream of this bounded control edge.
+ * @details The resident controller consumes the selected shape; the host never
+ * reads it back and never chooses a verifier graph from it.
+ */
+void runCUDADeepSeekV4DSparkSelectDepth(const DSparkCUDAVerificationDepthArgs &args, void *exactStream);
+
+/**
+ * @brief Publish whether a full proposal block can contribute at least one valid comparison.
+ * @details Run before the draft graph. Neither this publisher nor a zero-width
+ * target selection reads draft outputs. The original controller and admitted
+ * schedule are identical to the downstream selection's inputs.
+ */
+void runCUDADeepSeekV4DSparkGateDraft(const DSparkCUDAVerificationDepthArgs &args,
+    std::uint32_t *draftPredicate, void *exactStream);
 } // namespace llaminar2::deepseek4
 
 #undef LLAMINAR_DSPARK_DEPTH_HD

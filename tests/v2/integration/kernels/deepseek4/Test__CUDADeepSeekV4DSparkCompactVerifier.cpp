@@ -12,6 +12,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGreedyTarget.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDACompactTarget.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include <cuda_runtime_api.h>
@@ -369,6 +370,44 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, CompactTargetPointMassContract)
         const auto result = output.read().front();
         EXPECT_EQ(result.next(), winner == 2 ? Next::FreshBonus : Next::CarriedCorrection);
         EXPECT_EQ(result.nextToken(), winner == 2 ? 4 : 5);
+    }
+}
+/** @test Retained selector overwrites every predicate but only writes live verifier operands. */
+TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, ExactTargetWidthContract)
+{
+    check(cudaSetDevice(0));
+    using namespace deepseek4;
+    TestStream stream;
+    DeviceBuffer<DSparkDepthBand, 1> bands;
+    DeviceBuffer<std::int32_t, 4> request;
+    DeviceBuffer<std::int32_t, 1> remaining, width;
+    DeviceBuffer<std::int32_t, 2> proposal;
+    DeviceBuffer<std::int32_t, 3> tokens, positions;
+    DeviceBuffer<std::uint32_t, 3> predicates;
+    DeviceBuffer<std::uint32_t, 1> draft;
+    bands.upload(std::array{DSparkDepthBand{1, 1, 2}});
+    request.upload(std::array<std::int32_t, 4>{1, 7, 1, 0});
+    proposal.upload(std::array<std::int32_t, 2>{2, 3});
+    const DSparkCUDAVerificationDepthArgs args{.mode = DSparkVerificationDepthMode::Fixed,
+        .blockRows = 2, .contextLimit = 32, .draftContextLimit = 32, .vocab = 16,
+        .bands = bands.data(), .bandCount = 1, .activeRequests = request.data(), .frontier = request.data() + 1,
+        .remainingOutputs = remaining.data(), .anchor = request.data() + 2, .leadingOutputAlreadyEmitted = request.data() + 3,
+        .stopIds = nullptr, .stopCount = 0, .confidence = nullptr, .price = {}, .targetInputRows = width.data(),
+        .input = {proposal.data(), tokens.data(), positions.data(), 3}, .exactWidthPredicates = predicates.data()};
+    VerifierLeaf gate(stream.handle, 1, [&] { runCUDADeepSeekV4DSparkGateDraft(args, draft.data(), stream.handle); });
+    VerifierLeaf selector(stream.handle, 1, [&] { runCUDADeepSeekV4DSparkSelectDepth(args, stream.handle); });
+    for (const int live : {3, 1, 2, 3})
+    {
+        remaining.upload(std::array<std::int32_t, 1>{live});
+        tokens.upload(std::array<std::int32_t, 3>{-9, -9, -9});
+        positions.upload(std::array<std::int32_t, 3>{-9, -9, -9});
+        gate.run();
+        selector.run();
+        EXPECT_EQ(draft.read()[0], live > 1 ? 1u : 0u);
+        EXPECT_EQ(width.read()[0], live);
+        EXPECT_EQ(predicates.read(), (std::array<std::uint32_t, 3>{live == 1, live == 2, live == 3}));
+        EXPECT_EQ(tokens.read(), (std::array<std::int32_t, 3>{1, live >= 2 ? 2 : -9, live == 3 ? 3 : -9}));
+        EXPECT_EQ(positions.read(), (std::array<std::int32_t, 3>{7, live >= 2 ? 8 : -9, live == 3 ? 9 : -9}));
     }
 }
 } // namespace llaminar2::test

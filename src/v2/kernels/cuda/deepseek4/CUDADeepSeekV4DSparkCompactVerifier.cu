@@ -10,6 +10,7 @@
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <stdexcept>
@@ -176,7 +177,134 @@ __global__ void finalizeResponse(const DSparkGenerationDecision *decision, const
 {
     (void)finalizeDSparkResponse(*decision, targetTokens, *committedFrontier, output);
 }
+/** @brief Report CUDA submission failure on the original timeline. */
+void verifyLaunch(const char *role)
+{
+    if (const auto status = cudaGetLastError(); status != cudaSuccess)
+        throw std::runtime_error(std::string(role) + ": " + cudaGetErrorString(status));
+}
+
+/** @brief Check two native intervals without overflowing pointer arithmetic. */
+bool nativeRangesOverlap(const void *p, std::size_t n, const void *q, std::size_t m)
+{
+    const auto a = reinterpret_cast<std::uintptr_t>(p), b = reinterpret_cast<std::uintptr_t>(q);
+    return n && m && (a <= b ? b - a < n : a - b < m);
+}
+
+/** @return Exact admitted stop extent; a corrupted bound is a fatal protocol error, never a clamp. */
+__device__ __forceinline__ int liveStopCount(int capacity, const std::int32_t *published)
+{
+    const int count = published ? *published : capacity;
+    if (count < 0 || count > capacity) __trap();
+    return count;
+}
+
+/** @brief Read the same width/stop controls before drafting and after genuine draft confidence is ready. */
+__device__ DSparkVerificationDepthInput originalDepthInput(const DSparkCUDAVerificationDepthArgs &a, int frontier, int anchor)
+{
+    const int carried = *a.leadingOutputAlreadyEmitted;
+    if (frontier < 0 || frontier >= a.contextLimit || anchor < 0 || anchor >= a.vocab || (carried != 0 && carried != 1))
+        __trap();
+    bool stop = false;
+    const int count = liveStopCount(a.stopCount, a.activeStopCount);
+    for (int i = 0; i < count; ++i)
+        if (a.stopIds[i] == anchor) stop = true;
+    const int cap = dsparkScheduledDepth(a.bands, a.bandCount, *a.activeRequests, a.blockRows);
+    // The full fixed drafter and the admitted target family may differ in width.
+    // Reject a misbound schedule even on a tail that happens to shrink it.
+    if (cap < 0 || cap >= a.input.capacityRows) __trap();
+    return {.blockRows = a.blockRows, .scheduledCap = cap,
+        .remainingContext = a.contextLimit - frontier, .remainingOutputs = *a.remainingOutputs,
+        .anchorVisibility = carried ? DSparkAnchorVisibility::AlreadyEmitted : DSparkAnchorVisibility::PendingOutput,
+        .anchorIsStop = stop, .remainingDraftPositions = a.draftContextLimit - frontier};
+}
+
+/** @brief Bound control work only: skip the entire fixed block if no proposal can ever be consumed. */
+__global__ void gateDraftBlock(DSparkCUDAVerificationDepthArgs a, std::uint32_t *predicate)
+{
+    const auto live = originalDepthInput(a, *a.frontier, *a.anchor);
+    const int possible = dsparkComparisonCapacity(live);
+    if (possible < 0) __trap();
+    *predicate = possible > 0 ? 1u : 0u;
+}
+
+/** @brief Bound control work only: read the real proposal confidence and select one exact target leaf. */
+__global__ void selectTargetDepth(DSparkCUDAVerificationDepthArgs a)
+{
+    const int frontier = *a.frontier, anchor = *a.anchor;
+    const auto selection = chooseDSparkVerificationDepth(a.mode, originalDepthInput(a, frontier, anchor), a.confidence, a.price);
+    if (!publishDSparkTargetInputRows(selection, frontier, anchor, a.contextLimit, a.vocab, a.input)) __trap();
+    // Every admitted condition is overwritten, including children larger
+    // than this transaction. They are control words, not target work items.
+    const int width = selection.targetInputRows();
+    for (int child = 0; child < a.input.capacityRows; ++child)
+        a.exactWidthPredicates[child] = (child + 1 == width) ? 1u : 0u;
+    *a.targetInputRows = width;
+}
+
 } // namespace
+
+void runCUDADeepSeekV4DSparkGateDraft(const DSparkCUDAVerificationDepthArgs &a, std::uint32_t *predicate, void *stream)
+{
+    const auto native = reinterpret_cast<cudaStream_t>(ExplicitGPUStream(stream).get());
+    if (a.blockRows <= 0 || a.contextLimit <= 0 || a.draftContextLimit < a.contextLimit || a.draftContextLimit < a.blockRows ||
+        a.vocab <= 0 || !a.bands || a.bandCount <= 0 ||
+        !a.activeRequests || !a.frontier || !a.remainingOutputs || !a.anchor || !a.leadingOutputAlreadyEmitted ||
+        a.stopCount < 0 || (a.stopCount && !a.stopIds) || !predicate ||
+        a.input.capacityRows <= 0 || a.input.capacityRows - 1 > a.blockRows)
+        throw std::invalid_argument("DeepSeek-V4 DSpark draft gate requires original request and schedule controls");
+    for (const auto *word : {a.activeRequests, a.frontier, a.remainingOutputs, a.anchor, a.leadingOutputAlreadyEmitted})
+        if (nativeRangesOverlap(predicate, sizeof(*predicate), word, sizeof(*word)))
+            throw std::invalid_argument("DeepSeek-V4 DSpark draft predicate aliases an input control");
+    gateDraftBlock<<<1, 1, 0, native>>>(a, predicate);
+    verifyLaunch("gateDraftBlock");
+}
+
+void runCUDADeepSeekV4DSparkSelectDepth(const DSparkCUDAVerificationDepthArgs &a, void *stream)
+{
+    const auto native = reinterpret_cast<cudaStream_t>(ExplicitGPUStream(stream).get());
+    if (a.blockRows <= 0 || a.contextLimit <= 0 || a.draftContextLimit < a.contextLimit || a.draftContextLimit < a.blockRows ||
+        a.vocab <= 0 || !a.bands || a.bandCount <= 0 || !a.activeRequests || !a.frontier || !a.remainingOutputs || !a.anchor ||
+        !a.leadingOutputAlreadyEmitted || a.stopCount < 0 || (a.stopCount > 0 && !a.stopIds) ||
+        !a.targetInputRows || !a.input.tokens || !a.input.positions || !a.input.proposals || !a.exactWidthPredicates ||
+        a.input.capacityRows <= 0 || a.input.capacityRows - 1 > a.blockRows || a.input.capacityRows > a.contextLimit)
+        throw std::invalid_argument("DeepSeek-V4 DSpark invalid native depth selection and target input operands");
+    // A price is needed for every admitted target leaf, not for unadmitted
+    // comparisons just because the fixed drafter produced a longer block.
+    if (a.mode == DSparkVerificationDepthMode::ConfidenceCost &&
+        (!a.confidence || !a.price.transactionNanoseconds || a.price.entries < a.input.capacityRows))
+        throw std::invalid_argument("DeepSeek-V4 DSpark needs a complete measured curve for the admitted target widths");
+    // All four publications name independent intervals; interior aliases
+    // would otherwise corrupt still-live input or arm a second native child.
+    struct Range { const void *base; std::size_t bytes; };
+    const auto overlap = [](Range x, Range y) {
+        const auto xb = reinterpret_cast<std::uintptr_t>(x.base), yb = reinterpret_cast<std::uintptr_t>(y.base);
+        return x.bytes && y.bytes && (xb <= yb ? yb - xb < x.bytes : xb - yb < y.bytes);
+    };
+    const auto bytes = static_cast<std::size_t>(a.input.capacityRows) * sizeof(std::int32_t);
+    const Range destinations[]{{a.input.tokens, bytes}, {a.input.positions, bytes}, {a.targetInputRows, sizeof(std::int32_t)},
+        {a.exactWidthPredicates, static_cast<std::size_t>(a.input.capacityRows) * sizeof(std::uint32_t)}};
+    const auto checkSource = [&](Range source) {
+        for (const auto &out : destinations)
+            if (overlap(out, source)) throw std::invalid_argument("DeepSeek-V4 DSpark target input outputs overlap a source");
+    };
+    for (const auto *p : {a.frontier, a.activeRequests, a.remainingOutputs, a.anchor, a.leadingOutputAlreadyEmitted})
+        checkSource({p, sizeof(*p)});
+    checkSource({a.input.proposals, static_cast<std::size_t>(a.blockRows) * sizeof(*a.input.proposals)});
+    checkSource({a.stopIds, static_cast<std::size_t>(a.stopCount) * sizeof(*a.stopIds)});
+    checkSource({a.bands, static_cast<std::size_t>(a.bandCount) * sizeof(*a.bands)});
+    if (a.mode == DSparkVerificationDepthMode::ConfidenceCost)
+    {
+        checkSource({a.confidence, static_cast<std::size_t>(a.blockRows) * sizeof(*a.confidence)});
+        checkSource({a.price.transactionNanoseconds, static_cast<std::size_t>(a.price.entries) * sizeof(*a.price.transactionNanoseconds)});
+    }
+    for (std::size_t i = 0; i < std::size(destinations); ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            if (overlap(destinations[i], destinations[j]))
+                throw std::invalid_argument("DeepSeek-V4 DSpark target input outputs overlap each other");
+    selectTargetDepth<<<1, 1, 0, native>>>(a);
+    verifyLaunch("selectTargetDepth");
+}
 
 void runCUDADeepSeekV4DSparkFinalizeResponse(const DSparkGenerationDecision *decision, const std::int32_t *targetTokens,
     const std::int32_t *committedFrontier, DSparkResponsePublication output, void *exactStream)
