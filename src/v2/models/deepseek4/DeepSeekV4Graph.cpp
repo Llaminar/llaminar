@@ -131,6 +131,10 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
     for (const auto &entry : deepSeekV4BufferDeclarations())
         if (entry.spec.semantic == BufferSemantic::Scratch)
             resolver.gpu_root_storage.emplace(entry.id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // Inherited attention slots have the same local producers: HC read,
+    // raw KV projection, and the attention output projection before TP sum.
+    for (const auto id : {BufferId::NORMALIZED, BufferId::K_PROJ, BufferId::ATTN_PROJ})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
     return resolver;
 }
 
