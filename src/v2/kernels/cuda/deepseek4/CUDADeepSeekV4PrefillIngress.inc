@@ -9,6 +9,7 @@
  * attention observes only the original completed bank frontiers.
  */
 #include "CUDADeepSeekV4PrefillIngress.h"
+#include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
 #include "kernels/common/NativeCooperativeKernel.cuh"
@@ -25,6 +26,9 @@ namespace
     namespace wave = ::llaminar2::cuda::resident_projection;
     using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
 
+    /** @brief Original fixed draft/verifier or original counted prefill query ownership. */
+    enum class QueryFinishOwner : std::uint8_t { FixedCTA, CountedWarp };
+
     /** @brief Complete device operand image. Count and positions remain original device storage. */
     struct PrefillIngressArgs
     {
@@ -35,6 +39,7 @@ namespace
         HeadNormRopeArgs bottleneck, rawFinish;
         wave::ResidentProjectionWave<2> query;
         HeadNormRopeArgs queryFinish, indexFinish;
+        QueryFinishOwner queryOwner = QueryFinishOwner::FixedCTA;
         wave::ResidentDenseK32Bank bank;
         IngressCompactStateBinding compressedAttention, compressedIndexer;
         HCWriteArgs priorFFN;
@@ -52,8 +57,13 @@ namespace
     /** @return Largest useful wave in the positive prefix, bounded by exact compiled residency. */
     __device__ __host__ unsigned prefillIngressGrid(const PrefillIngressArgs &a, unsigned rows, unsigned resident)
     {
-        const auto primaryHeads = static_cast<unsigned>(a.queryFinish.heads + a.indexFinish.heads) * rows;
-        auto peak = primaryHeads > 2u * rows ? primaryHeads : 2u * rows;
+        const auto queries = static_cast<unsigned>(a.queryFinish.heads) * rows;
+        const auto indexHeads = static_cast<unsigned>(a.indexFinish.heads) * rows;
+        const auto queryCTAs = (queries + counted_query::kWarpsPerCTA - 1) / counted_query::kWarpsPerCTA;
+        const auto headCTAs = a.queryOwner == QueryFinishOwner::CountedWarp
+            ? (queryCTAs > indexHeads ? queryCTAs : indexHeads)
+            : queries + indexHeads;
+        auto peak = headCTAs > 2u * rows ? headCTAs : 2u * rows;
         const auto mix = wave::residentProjectionWavePeak(a.mix, rows), normalized = wave::residentProjectionWavePeak(a.normalized, rows);
         const auto query = wave::residentProjectionWavePeak(a.query, rows);
         if (mix > peak) peak = mix;
@@ -118,12 +128,29 @@ namespace
         grid.sync();
         wave::publishResidentProjectionWave(a.query, a.bank, rows, scratch.projection, grid);
         const auto primary = rows * static_cast<unsigned>(a.queryFinish.heads);
-        for (auto task = blockIdx.x; task < primary + rows * static_cast<unsigned>(a.indexFinish.heads); task += gridDim.x)
+        const auto indexHeads = rows * static_cast<unsigned>(a.indexFinish.heads);
+        if (a.queryOwner == QueryFinishOwner::CountedWarp)
         {
-            const bool index = task >= primary;
-            cuda_detail::executeHeadNormRopeTile(index ? a.indexFinish : a.queryFinish,
-                static_cast<int>(index ? task - primary : task), scratch.head);
-            __syncthreads();
+            const auto first = blockIdx.x * counted_query::kWarpsPerCTA + threadIdx.x / 32u;
+            for (auto task = first; task < primary; task += gridDim.x * counted_query::kWarpsPerCTA)
+                counted_query::publishHead(a.queryFinish, task);
+            // Index QAT has separate source/target ranges and still owns the
+            // original CTA-sized scratch. Query warps use no shared memory.
+            for (auto task = blockIdx.x; task < indexHeads; task += gridDim.x)
+            {
+                cuda_detail::executeHeadNormRopeTile(a.indexFinish, static_cast<int>(task), scratch.head);
+                __syncthreads();
+            }
+        }
+        else
+        {
+            for (auto task = blockIdx.x; task < primary + indexHeads; task += gridDim.x)
+            {
+                const bool index = task >= primary;
+                cuda_detail::executeHeadNormRopeTile(index ? a.indexFinish : a.queryFinish,
+                    static_cast<int>(index ? task - primary : task), scratch.head);
+                __syncthreads();
+            }
         }
     }
 
@@ -263,6 +290,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         b.queryBottleneck.heads != 1 || b.rawFinish.heads != 1 ||
         (b.indexer && (!b.compressor || !head(b.indexer->queryFinish, b.indexer->query))))
         throw std::invalid_argument("DeepSeek-V4 prefill ingress requires its original exact eligible prefix and operator roles");
+    if (extent.count && !counted_query::admits(b.queryFinish))
+        throw std::invalid_argument("DeepSeek-V4 counted prefill query requires the original FP32 RMS/RoPE role");
     PrefillIngressArgs a{.rows = inv.rows,
         .mix = {.input = b.read.trunk, .reduction = static_cast<unsigned>(b.read.hc * b.read.hidden)}, .read = b.read,
         .normalized = {.input = b.read.output, .reduction = static_cast<unsigned>(b.read.hidden)},
@@ -271,7 +300,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         .queryFinish = b.queryFinish,
         // A standalone head operation defaults to one head. The absent
         // indexer is zero work, not a head with an unbound activation pointer.
-        .indexFinish = {.heads = 0}};
+        .indexFinish = {.heads = 0},
+        .queryOwner = extent.count ? QueryFinishOwner::CountedWarp : QueryFinishOwner::FixedCTA};
     const auto bind = [&](auto &target, const DecodeProjectionOutput &p) {
         wave::bindResidentProjection(target, device, p.weights, p.output, p.columns, rows);
     };
