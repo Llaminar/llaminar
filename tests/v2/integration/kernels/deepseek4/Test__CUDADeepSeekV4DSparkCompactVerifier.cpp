@@ -8,6 +8,7 @@
  */
 #include "DeepSeekV4DSparkVerificationReplay.generated.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -206,5 +207,44 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, OriginalPairLawsAndRetainedLiveG
     Json literalExpected = Json::array();
     for (const auto &row : rows) literalExpected.push_back(row.at("expected"));
     verify(literalLeaf, full, literalExpected);
+}
+
+/** @test Retained target decisions preserve literal correction, bonus and stop outcomes across requests. */
+TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
+{
+    check(cudaSetDevice(0));
+    DeviceBuffer<std::int32_t, 3> tokens, winners;
+    DeviceBuffer<std::int32_t, 1> width, frontier, remaining, leading, stop, activeStops;
+    DeviceBuffer<deepseek4::DSparkGenerationDecision, 1> output;
+    TestStream stream;
+    width.upload(std::array<std::int32_t, 1>{3});
+    frontier.upload(std::array<std::int32_t, 1>{7});
+    remaining.upload(std::array<std::int32_t, 1>{6});
+    leading.upload(std::array<std::int32_t, 1>{0});
+    tokens.upload(std::array<std::int32_t, 3>{1, 2, 3});
+    stop.upload(std::array<std::int32_t, 1>{2});
+    const deepseek4::DSparkCUDAGenerationDecisionArgs args{32, 16, 3, width.data(), tokens.data(), frontier.data(),
+        remaining.data(), leading.data(), stop.data(), 1, output.data(), nullptr, activeStops.data()};
+    VerifierLeaf leaf(stream.handle, 1, [&] {
+        deepseek4::runCUDADeepSeekV4DSparkDecide(args, {winners.data(), tokens.data() + 1},
+            {winners.data(), 3}, stream.handle);
+    });
+    using Next = deepseek4::DSparkNextCondition;
+    struct Case { std::array<std::int32_t, 3> argmax; int stops, committed, nextToken; Next next; };
+    for (const auto &c : {Case{{2, 3, 4}, 0, 3, 4, Next::FreshBonus}, Case{{5, 3, 4}, 0, 1, 5, Next::CarriedCorrection},
+                         Case{{2, 3, 4}, 1, 2, -1, Next::Terminal}, Case{{2, 3, 4}, 0, 3, 4, Next::FreshBonus}})
+    {
+        winners.upload(c.argmax);
+        activeStops.upload(std::array<std::int32_t, 1>{c.stops});
+        leaf.run();
+        const auto result = output.read().front();
+        EXPECT_TRUE(result.valid());
+        EXPECT_EQ(result.originalFrontier(), 7);
+        EXPECT_EQ(result.executedRows(), 3);
+        EXPECT_EQ(result.prefix().targetRowsToCommit, c.committed);
+        EXPECT_EQ(result.next(), c.next);
+        EXPECT_EQ(result.nextToken(), c.nextToken);
+        EXPECT_EQ(result.stoppedOnToken(), c.stops != 0);
+    }
 }
 } // namespace llaminar2::test

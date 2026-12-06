@@ -8,6 +8,7 @@
  */
 #include "backends/ExplicitGPUStream.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -125,6 +126,38 @@ void launchCompactVerifier(const DSparkCompactVerifyArgs &a, DrawSource source, 
     if (const auto status = cudaGetLastError(); status != cudaSuccess)
         throw std::runtime_error(std::string("DeepSeek-V4 DSpark compact verifier launch failed: ") + cudaGetErrorString(status));
 }
+/** @brief Resolve one exact target leaf; sample a bonus only on a live full-acceptance boundary. */
+template <class Rows, class Boundary>
+__global__ void resolveTargetDecision(DSparkCUDAGenerationDecisionArgs a, Rows rows, Boundary boundary)
+{
+    const int frontier = *a.frontier, leading = *a.leadingOutputAlreadyEmitted;
+    if (*a.targetInputRows != a.width || frontier < 0 || frontier >= a.contextLimit || (leading != 0 && leading != 1))
+        __trap();
+    const int stops = a.activeStopCount ? *a.activeStopCount : a.stopCount;
+    if (stops < 0 || stops > a.stopCount) __trap();
+    const auto decision = DSparkGenerationDecision::resolve({.anchor = a.targetInputTokens[0],
+        .anchorVisibility = leading ? DSparkAnchorVisibility::AlreadyEmitted : DSparkAnchorVisibility::PendingOutput,
+        .remainingOutputs = *a.remainingOutputs, .remainingContext = a.contextLimit - frontier, .vocab = a.vocab,
+        .proposals = a.width - 1, .stopTokens = a.stopIds, .stopCount = stops,
+        .budgetBoundary = a.budgetBoundary ? *a.budgetBoundary : DSparkBudgetBoundary::Terminal},
+        {a.targetInputTokens, a.width, frontier}, rows, boundary);
+    if (!decision.valid()) __trap();
+    *a.receipt = decision;
+}
+
+/** @brief Admit one bounded control launch; the result never aliases committed state. */
+template <class Rows, class Boundary>
+void launchDecision(const DSparkCUDAGenerationDecisionArgs &a, Rows rows, Boundary boundary, void *stream)
+{
+    const auto native = reinterpret_cast<cudaStream_t>(ExplicitGPUStream(stream).get());
+    if (a.width <= 0 || a.width > a.contextLimit || a.vocab <= 0 || !a.targetInputRows || !a.targetInputTokens ||
+        !a.frontier || !a.remainingOutputs || !a.leadingOutputAlreadyEmitted || a.stopCount < 0 ||
+        (a.stopCount && !a.stopIds) || !a.receipt || boundary.liveRows != a.width || (a.width > 1 && !rows.bound()))
+        throw std::invalid_argument("DeepSeek-V4 DSpark decision needs a complete exact target leaf");
+    resolveTargetDecision<<<1, 1, 0, native>>>(a, rows, boundary);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess)
+        throw std::runtime_error(std::string("DeepSeek-V4 DSpark decision launch failed: ") + cudaGetErrorString(status));
+}
 } // namespace
 
 void runCUDADeepSeekV4DSparkCompactVerifier(const DSparkCompactVerifyArgs &a, DSparkSeededVerifierControl control, void *stream)
@@ -135,5 +168,22 @@ void runCUDADeepSeekV4DSparkCompactVerifier(const DSparkCompactVerifyArgs &a, DS
 void replayCUDADeepSeekV4DSparkCompactVerifier(const DSparkCompactVerifyArgs &a, const DSparkVerificationDraws *draws, void *stream)
 {
     launchCompactVerifier(a, RecordedVerificationDraws{draws}, stream);
+}
+void runCUDADeepSeekV4DSparkDecide(const DSparkCUDAGenerationDecisionArgs &a,
+    DSparkStochasticPublicationRows rows, DSparkSeededCompactBoundary boundary, void *stream)
+{
+    if (!boundary.ids || !boundary.probabilities || !boundary.seed || boundary.support <= 0 ||
+        boundary.support > boundary.rowStride || boundary.support > a.vocab)
+        throw std::invalid_argument("DeepSeek-V4 DSpark decision needs the native compact target sampler and request seed");
+    launchDecision(a, rows, boundary, stream);
+}
+
+void runCUDADeepSeekV4DSparkDecide(const DSparkCUDAGenerationDecisionArgs &a,
+    DSparkGreedyPublicationRows rows, DSparkGreedyBoundary boundary, void *stream)
+{
+    if (!boundary.argmax || (a.width > 1 && (boundary.argmax != rows.targetArgmax || !a.targetInputTokens ||
+                                              a.targetInputTokens + 1 != rows.proposals)))
+        throw std::invalid_argument("DeepSeek-V4 DSpark greedy decision needs the original target argmax and exact proposal input");
+    launchDecision(a, rows, boundary, stream);
 }
 } // namespace llaminar2::deepseek4

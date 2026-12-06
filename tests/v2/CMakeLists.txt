@@ -10579,7 +10579,7 @@ if(HAVE_CUDA)
     target_link_libraries(v2_test_cuda_deepseek4_dspark_compact_verifier PRIVATE llaminar2_core CUDA::cudart GTest::gtest_main)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkCompactVerifierReplay
         COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_compact_verifier>
-            --gtest_filter=CUDADeepSeekV4DSparkCompactVerifierReplay.OriginalPairLawsAndRetainedLiveGrid
+            --gtest_filter=CUDADeepSeekV4DSparkCompactVerifierReplay.*
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;Replay;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
