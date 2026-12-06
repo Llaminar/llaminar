@@ -90,7 +90,16 @@
                 blocks_per_row,
                 block_begin + blocks_per_partition);
 
-            for (int block = block_begin; block < block_end; ++block)
+            if constexpr (directFragments && !kStreamContributions)
+            {
+                const int r = lane / 4;
+                const int rows[2] = {r < active_rows ? grouped_row_base + r : -1,
+                                     r + 8 < active_rows ? grouped_row_base + r + 8 : -1};
+                directGroupedPartition<CodebookId>(partial, A_int8, scales_A, K, blocks_per_row,
+                    block_begin, block_end, rows, descriptor.payload, weight_meta, N, column_base, lane);
+            }
+            // The pipelined partition above consumed every block of a direct tile.
+            for (int block = (directFragments && !kStreamContributions) ? block_end : block_begin; block < block_end; ++block)
             {
                 uint32_t a_fragment[4], b_fragment[2];
                 if constexpr (directFragments)

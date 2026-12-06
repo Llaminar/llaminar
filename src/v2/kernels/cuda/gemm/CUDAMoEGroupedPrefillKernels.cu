@@ -314,6 +314,72 @@ namespace
      *         representation branch; a NativeQuantisedMetadataReadFormTag reads
      *         it with that compile-time form (see loadBlockMetadataAs()).
      */
+    /**
+     * @brief One K partition of a direct-fragment (Q8/MXFP4) grouped IMMA tile, software pipelined.
+     *
+     * Exactly the arithmetic of the per-block loop: for each live output
+     * element, partial = fadd_rn(partial, singleScaleBlock(dot, weightScale,
+     * activationScale)) over ascending K32 blocks, one exact s8 m16n8k32 MMA
+     * per block. Only the schedule differs: fragments, activation scales and
+     * weight scales of kDirectPipelineBlocks consecutive blocks are loaded
+     * before their MMAs, so global latency overlaps instead of serializing.
+     * @param rows Source rows (activation and scale row) of local rows lane/4 and lane/4+8; -1 when inactive.
+     */
+    inline constexpr int kDirectPipelineBlocks = 4;
+    template<uint8_t CodebookId>
+    __device__ __forceinline__ void directGroupedPartition(float (&partial)[4],
+        const int8_t *input, const float *scales, int k, int blocksPerRow, int blockBegin, int blockEnd,
+        const int (&rows)[2], const uint8_t *payload,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta, int n, int columnBase, int lane)
+    {
+        const int r = lane / 4;
+        const int c0 = columnBase + (lane & 3) * 2;
+        for (int first = blockBegin; first < blockEnd; first += kDirectPipelineBlocks)
+        {
+            uint32_t a[kDirectPipelineBlocks][4], b[kDirectPipelineBlocks][2];
+            float activationScale[kDirectPipelineBlocks][2], weightScale[kDirectPipelineBlocks][2];
+#pragma unroll
+            for (int u = 0; u < kDirectPipelineBlocks; ++u)
+            {
+                const int block = first + u;
+                if (block >= blockEnd) break;
+                loadDirectGroupedFragments<CodebookId>(a[u], b[u], input, k, block, rows[0], rows[1],
+                    payload, n, columnBase + r, lane);
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                {
+                    activationScale[u][h] = rows[h] >= 0
+                        ? scales[static_cast<size_t>(rows[h]) * blocksPerRow + block] : 0.0f;
+                    const int column = c0 + h;
+                    weightScale[u][h] = 0.0f;
+                    if (column < n)
+                    {
+                        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(
+                            meta, ::llaminar2::native_quantised_scale::blockMajorAddress(meta, block, column, n));
+                        weightScale[u][h] = llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<CodebookId>(
+                            words.primary, words.secondary);
+                    }
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < kDirectPipelineBlocks; ++u)
+            {
+                if (first + u >= blockEnd) break;
+                int32_t dot[4] = {0, 0, 0, 0};
+                mmaM16N8K32(dot, a[u], b[u]);
+#pragma unroll
+                for (int element = 0; element < 4; ++element)
+                {
+                    const int h = element >> 1, column = c0 + (element & 1);
+                    if (rows[h] < 0 || column >= n) continue;
+                    partial[element] = __fadd_rn(partial[element],
+                        llaminar2::device_native_quantised_contract::singleScaleBlock(
+                            dot[element], weightScale[u][element & 1], activationScale[u][h]));
+                }
+            }
+        }
+    }
+
     template <uint8_t CodebookId, class MetadataForm = void>
     __device__ __forceinline__ float contributionFromMma(
         const int8_t *activation_values,
