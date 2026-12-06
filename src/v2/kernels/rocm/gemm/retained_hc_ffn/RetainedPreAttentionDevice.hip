@@ -229,13 +229,51 @@ __device__ __forceinline__ void preAttnStoreFloatGlobal(float* dst, std::size_t 
 #endif
 }
 
-template<bool InlineConv = false, bool CompactPath = false>
+/** @brief Optional deferred recurrence_state LDS flush retained past Barrier B and overlapped with ssm_out fold. */
+struct DeferredGDNStateFlush
+{
+    unsigned h = 0u;
+    unsigned vi_begin = 0u;
+    unsigned chunk_threads = 0u;
+    unsigned lds_offset_bytes = 0u;
+    bool active = false;
+};
+
+/** @brief Flush deferred recurrence_state entries [idx = start; idx < chunk_threads; idx += stride] via NT stores. */
+__device__ __forceinline__ void flushDeferredGDNStateRange(
+    const DeferredGDNStateFlush& st,
+    const unsigned char* dynamic_storage,
+    float* recurrence_state,
+    unsigned start_idx,
+    unsigned stride)
+{
+    using RawLdsFloat4 = float __attribute__((ext_vector_type(4)));
+    const auto* lds_s0 = (const RawLdsFloat4 __attribute__((opencl_local))*)(
+        (const unsigned char __attribute__((opencl_local))*)(dynamic_storage + st.lds_offset_bytes));
+    const auto* lds_s1 = lds_s0 + st.chunk_threads;
+#pragma unroll 1
+    for (unsigned idx = start_idx; idx < st.chunk_threads; idx += stride) {
+        const unsigned local_vi = idx >> 4;
+        const unsigned key_begin = (idx & 15u) * 8u;
+        const RawLdsFloat4 s0 = lds_s0[idx];
+        const RawLdsFloat4 s1 = lds_s1[idx];
+        float* col_out =
+            recurrence_state + ((st.h * 128u + st.vi_begin + local_vi) * 128u + key_begin);
+        native_nt_store_float4(col_out, s0[0], s0[1], s0[2], s0[3]);
+        native_nt_store_float4(col_out + 4u, s1[0], s1[1], s1[2], s1[3]);
+    }
+}
+
+template<bool InlineConv = false, bool CompactPath = false, bool WithDeferredFlush = false>
 __device__ __forceinline__ void completeProjectionFlatQ8(
     const ProbeProjection& projection, unsigned c_begin, unsigned c_end,
     const PreAttnQ8Block48* activated, unsigned width, float* lds_buf, unsigned lds_floats,
     bool do_conv = false,
     const float* conv_weight = nullptr, const float* conv_bias = nullptr,
-    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr)
+    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr,
+    DeferredGDNStateFlush* deferred_state = nullptr,
+    const unsigned char* deferred_lds_base = nullptr,
+    float* recurrence_state_out = nullptr)
 {
     namespace numeric = llaminar2::device_fp32_contract;
     if (c_begin >= c_end) return;
@@ -256,9 +294,10 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
         (unsigned char __attribute__((opencl_local))*)lds_buf);
 
     const unsigned total_c = c_end - c_begin;
-    const unsigned lds_col_cap = max(1u, lds_floats / blocks);
-    const unsigned chunks = (total_c + lds_col_cap - 1u) / lds_col_cap;
-    const unsigned max_chunk_cols = (total_c + chunks - 1u) / chunks;
+    unsigned max_chunk_cols = total_c;
+    if (__builtin_expect(total_c * blocks > lds_floats, 0)) {
+        max_chunk_cols = max(1u, lds_floats / blocks);
+    }
 #pragma unroll 1
     for (unsigned cb = c_begin; cb < c_end; cb += max_chunk_cols) {
         const unsigned cols = min(max_chunk_cols, c_end - cb);
@@ -367,20 +406,23 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
                 unsigned b = bf;
+                if constexpr (!WithDeferredFlush) {
 #pragma unroll 1
-                for (; b + 4u <= bl; b += 4u) {
-                    float f0 = terms_lds[(b + 0u) * cols + lc];
-                    float f1 = terms_lds[(b + 1u) * cols + lc];
-                    float f2 = terms_lds[(b + 2u) * cols + lc];
-                    float f3 = terms_lds[(b + 3u) * cols + lc];
+                    for (; b + 4u <= bl; b += 4u) {
+                        float f0 = terms_lds[(b + 0u) * cols + lc];
+                        float f1 = terms_lds[(b + 1u) * cols + lc];
+                        float f2 = terms_lds[(b + 2u) * cols + lc];
+                        float f3 = terms_lds[(b + 3u) * cols + lc];
 #if defined(__HIP_DEVICE_COMPILE__)
-                    asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
+                        asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
 #endif
-                    part_acc = numeric::add(part_acc, f0);
-                    part_acc = numeric::add(part_acc, f1);
-                    part_acc = numeric::add(part_acc, f2);
-                    part_acc = numeric::add(part_acc, f3);
+                        part_acc = numeric::add(part_acc, f0);
+                        part_acc = numeric::add(part_acc, f1);
+                        part_acc = numeric::add(part_acc, f2);
+                        part_acc = numeric::add(part_acc, f3);
+                    }
                 }
+#pragma unroll 1
                 for (; b < bl; ++b)
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
                 const float final_total = gdnFold16Ascending(part_acc);
@@ -401,6 +443,19 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
                     }
                 }
             }
+            if constexpr (WithDeferredFlush && !InlineConv && CompactPath) {
+                if (deferred_state->active && cb == c_begin && c_off == 0u) {
+                    const unsigned fold_tid_end = (16u * sub_c + 63u) & ~63u;
+                    const bool overlapped = (fold_tid_end < NT);
+                    if (!overlapped || tid >= fold_tid_end) {
+                        flushDeferredGDNStateRange(
+                            *deferred_state, deferred_lds_base, recurrence_state_out,
+                            overlapped ? (tid - fold_tid_end) : tid,
+                            overlapped ? (NT - fold_tid_end) : NT);
+                    }
+                    deferred_state->active = false;
+                }
+            }
         }
         if (cb + max_chunk_cols < c_end)
             llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
@@ -413,13 +468,16 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
  * Balances all columns in ONE wave across all admitted CUs (concurrent with Alpha/Beta), eliminates
  * 2-wave 64-col tile quantization stalls on UD-IQ4_XS, and preserves exact 0-ULP 16-partition fold.
  */
-template<bool InlineConv = false, bool CompactPath = false>
+template<bool InlineConv = false, bool CompactPath = false, bool WithDeferredFlush = false>
 __device__ __forceinline__ void completeProjectionFlatQ6K(
     const ProbeProjection& projection, unsigned c_begin, unsigned c_end,
     const PreAttnQ8Block48* activated, unsigned width, float* lds_buf, unsigned lds_floats,
     bool do_conv = false,
     const float* conv_weight = nullptr, const float* conv_bias = nullptr,
-    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr)
+    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr,
+    DeferredGDNStateFlush* deferred_state = nullptr,
+    const unsigned char* deferred_lds_base = nullptr,
+    float* recurrence_state_out = nullptr)
 {
     namespace numeric = llaminar2::device_fp32_contract;
     if (c_begin >= c_end) return;
@@ -451,9 +509,10 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
     llaminar2::rocm_q8_residual::NativeDecoder decoder(empty_iq);
 
     const unsigned total_c = c_end - c_begin;
-    const unsigned lds_col_cap = max(1u, lds_floats / blocks);
-    const unsigned chunks = (total_c + lds_col_cap - 1u) / lds_col_cap;
-    const unsigned max_chunk_cols = (total_c + chunks - 1u) / chunks;
+    unsigned max_chunk_cols = total_c;
+    if (__builtin_expect(total_c * blocks > lds_floats, 0)) {
+        max_chunk_cols = max(1u, lds_floats / blocks);
+    }
 #pragma unroll 1
     for (unsigned cb = c_begin; cb < c_end; cb += max_chunk_cols) {
         const unsigned cols = min(max_chunk_cols, c_end - cb);
@@ -587,20 +646,23 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
                 unsigned b = bf;
+                if constexpr (!WithDeferredFlush) {
 #pragma unroll 1
-                for (; b + 4u <= bl; b += 4u) {
-                    float f0 = terms_lds[(b + 0u) * cols + lc];
-                    float f1 = terms_lds[(b + 1u) * cols + lc];
-                    float f2 = terms_lds[(b + 2u) * cols + lc];
-                    float f3 = terms_lds[(b + 3u) * cols + lc];
+                    for (; b + 4u <= bl; b += 4u) {
+                        float f0 = terms_lds[(b + 0u) * cols + lc];
+                        float f1 = terms_lds[(b + 1u) * cols + lc];
+                        float f2 = terms_lds[(b + 2u) * cols + lc];
+                        float f3 = terms_lds[(b + 3u) * cols + lc];
 #if defined(__HIP_DEVICE_COMPILE__)
-                    asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
+                        asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
 #endif
-                    part_acc = numeric::add(part_acc, f0);
-                    part_acc = numeric::add(part_acc, f1);
-                    part_acc = numeric::add(part_acc, f2);
-                    part_acc = numeric::add(part_acc, f3);
+                        part_acc = numeric::add(part_acc, f0);
+                        part_acc = numeric::add(part_acc, f1);
+                        part_acc = numeric::add(part_acc, f2);
+                        part_acc = numeric::add(part_acc, f3);
+                    }
                 }
+#pragma unroll 1
                 for (; b < bl; ++b)
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
                 const float final_total = gdnFold16Ascending(part_acc);
@@ -619,6 +681,19 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
                         preAttnStoreFloatGlobal(conv_state, s_base + 2u, final_total);
                         preAttnStoreFloatGlobal(gdn_recurrence_in, column, sum / (1.0f + expf(-sum)));
                     }
+                }
+            }
+            if constexpr (WithDeferredFlush && !InlineConv && CompactPath) {
+                if (deferred_state->active && cb == c_begin && c_off == 0u) {
+                    const unsigned fold_tid_end = (16u * sub_c + 63u) & ~63u;
+                    const bool overlapped = (fold_tid_end < NT);
+                    if (!overlapped || tid >= fold_tid_end) {
+                        flushDeferredGDNStateRange(
+                            *deferred_state, deferred_lds_base, recurrence_state_out,
+                            overlapped ? (tid - fold_tid_end) : tid,
+                            overlapped ? (NT - fold_tid_end) : NT);
+                    }
+                    deferred_state->active = false;
                 }
             }
         }
@@ -659,9 +734,10 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
     llaminar2::rocm_q8_residual::NativeDecoder decoder(empty_iq);
 
     const unsigned total_c = c_end - c_begin;
-    const unsigned lds_col_cap = max(1u, lds_floats / blocks);
-    const unsigned chunks = (total_c + lds_col_cap - 1u) / lds_col_cap;
-    const unsigned max_chunk_cols = (total_c + chunks - 1u) / chunks;
+    unsigned max_chunk_cols = total_c;
+    if (__builtin_expect(total_c * blocks > lds_floats, 0)) {
+        max_chunk_cols = max(1u, lds_floats / blocks);
+    }
 #pragma unroll 1
     for (unsigned cb = c_begin; cb < c_end; cb += max_chunk_cols) {
         const unsigned cols = min(max_chunk_cols, c_end - cb);
@@ -1034,16 +1110,6 @@ union PreAttentionShared
     PreAttnQ8Block48 out_q8[kMaxFullGDNOutBlocks];
 };
 static_assert(sizeof(PreAttentionShared) == kMaxFullGDNOutBlocks * sizeof(PreAttnQ8Block48));
-
-/** @brief Optional deferred recurrence_state LDS flush retained past Barrier B and ssm_out. */
-struct DeferredGDNStateFlush
-{
-    unsigned h = 0u;
-    unsigned vi_begin = 0u;
-    unsigned chunk_threads = 0u;
-    unsigned lds_offset_bytes = 0u;
-    bool active = false;
-};
 
 /** @brief Execute exact ValueMajor M1 GDN recurrence + last-CTA inline gated RMSNorm + Q8 pack (returns whether this CTA authored Q8 outputs). */
 template<bool CompactPath = false>
@@ -2097,8 +2163,9 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
             ssm_c_begin = static_cast<unsigned>((std::uint64_t(blockIdx.x) * ssm_n) / gridDim.x);
             ssm_c_end = static_cast<unsigned>((std::uint64_t(blockIdx.x + 1u) * ssm_n) / gridDim.x);
         }
-        const unsigned min_ssm_lds_bytes =
-            (((!kIsGeneral ? v_blocks : (v_blocks + 16u)) * max(1u, ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u);
+        const unsigned min_ssm_lds_bytes = (ssm_c_begin < ssm_c_end)
+            ? ((((!kIsGeneral ? v_blocks : (v_blocks + 16u)) * (ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u))
+            : (prefix_bytes + 1u);
         DeferredGDNStateFlush deferred_state{};
         const bool authored_q8 = executeFullGDNRecurrenceAndNorm<CompactPath>(
             full, z, half, gdn_out_q8_global, head_done, shared, dynamic_storage, prefix_bytes,
@@ -2120,13 +2187,15 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         float* ssm_lds = reinterpret_cast<float*>(dynamic_storage);
         const unsigned ssm_lds_floats = (deferred_state.active ? deferred_state.lds_offset_bytes : prefix_bytes) >> 2;
         if constexpr (kOutIsQ8) {
-            completeProjectionFlatQ8<false, CompactPath>(
+            completeProjectionFlatQ8<false, CompactPath, CompactPath>(
                 full.ssm_out, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim,
-                ssm_lds, ssm_lds_floats);
+                ssm_lds, ssm_lds_floats, false, nullptr, nullptr, nullptr, nullptr,
+                &deferred_state, dynamic_storage, full.recurrence_state);
         } else if constexpr (kOutIsQ6K) {
-            completeProjectionFlatQ6K<false, CompactPath>(
+            completeProjectionFlatQ6K<false, CompactPath, CompactPath>(
                 full.ssm_out, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim,
-                ssm_lds, ssm_lds_floats);
+                ssm_lds, ssm_lds_floats, false, nullptr, nullptr, nullptr, nullptr,
+                &deferred_state, dynamic_storage, full.recurrence_state);
         } else if constexpr (kOutIsQ5K) {
             completeProjectionFlatQ5K<false, CompactPath>(
                 full.ssm_out, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim,
@@ -2136,7 +2205,7 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                 full.ssm_out.weights.codebook_id == 19u &&
                 !full.ssm_out.weights.mins && !full.ssm_out.weights.emins);
             if (ssm_is_q8) {
-                completeProjectionFlatQ8<false, CompactPath>(
+                completeProjectionFlatQ8<false, CompactPath, false>(
                     full.ssm_out, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim,
                     ssm_lds, ssm_lds_floats);
             } else {
@@ -2156,22 +2225,12 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                     &shared_iq, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim, ssm_lds, ssm_lds_floats);
             }
         }
-        // Flush deferred recurrence_state from disjoint upper dynamic_storage after ssm_out finishes!
-        if (deferred_state.active && threadIdx.x < deferred_state.chunk_threads) {
-            using RawGlobalFloat4 = float __attribute__((ext_vector_type(4)));
-            using RawLdsFloat4 = float __attribute__((ext_vector_type(4)));
-            const auto* lds_s0 = (const RawLdsFloat4 __attribute__((opencl_local))*)(
-                (const unsigned char __attribute__((opencl_local))*)(dynamic_storage + deferred_state.lds_offset_bytes));
-            const auto* lds_s1 = lds_s0 + deferred_state.chunk_threads;
-            const unsigned tid = threadIdx.x;
-            const unsigned local_vi = tid >> 4;
-            const unsigned key_begin = (tid & 15u) * 8u;
-            const RawLdsFloat4 s0 = lds_s0[tid];
-            const RawLdsFloat4 s1 = lds_s1[tid];
-            float* col_out =
-                full.recurrence_state + ((deferred_state.h * 128u + deferred_state.vi_begin + local_vi) * 128u + key_begin);
-            native_nt_store_float4(col_out, s0[0], s0[1], s0[2], s0[3]);
-            native_nt_store_float4(col_out + 4u, s1[0], s1[1], s1[2], s1[3]);
+        // Fallback flush for non-CompactPath or Q5K/general ssm_out (CompactPath Q8/Q6K always flushes inline above!).
+        if constexpr (!(CompactPath && (kOutIsQ8 || kOutIsQ6K))) {
+            if (deferred_state.active && threadIdx.x < deferred_state.chunk_threads) {
+                flushDeferredGDNStateRange(
+                    deferred_state, dynamic_storage, full.recurrence_state, threadIdx.x, NT);
+            }
         }
     }
 #else

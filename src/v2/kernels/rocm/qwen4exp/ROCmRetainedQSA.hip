@@ -1496,6 +1496,190 @@ namespace
         return r;
     }
 
+    /** @brief Exact 4-CTA-per-head quarter fold (64 elems = 2 Q8 blocks/CTA, 32 CUs parallel, 0-ULP exact). */
+    template <int StorageParts>
+    __device__ __forceinline__ float2 qsaFoldAttentionQuarterIn1024(
+        const llaminar2::qwen4exp::QwenSparseAttention &p,
+        const llaminar2::qwen4exp::QwenSparseAttentionPartial *parts,
+        int fold_parts,
+        ROCmQSAPostShared &shared,
+        float *w_lds,
+        int row,
+        int head,
+        unsigned quarter,
+        unsigned tid)
+    {
+        constexpr bool PerOutputDenominator = (StorageParts == 33);
+        const int fp = __builtin_amdgcn_readfirstlane(fold_parts);
+        const unsigned elem_base = quarter << 6; // 0, 64, 128, 192
+        using RawLdsFloat2 = float __attribute__((ext_vector_type(2)));
+        auto *w_lds2 = (RawLdsFloat2 __attribute__((opencl_local)) *)(
+            (unsigned char __attribute__((opencl_local)) *)w_lds);
+        const auto *w_lds_ro = (const float __attribute__((opencl_local)) *)(
+            (const unsigned char __attribute__((opencl_local)) *)w_lds);
+
+        // Decouple Wave 0 (maximum/denominator/expf) from Waves 1..15 (1..2 coalesced float2 loads/thread
+        // for 64 elements x fp <= 33 partitions = 8.4 KB LDS) so Wave 0 never stalls behind weighted loads!
+        if (tid < 64u)
+        {
+            if constexpr (StorageParts == 33)
+            {
+                const bool in_fp_w0 = (tid < static_cast<unsigned>(fp));
+                float2 md0 = make_float2(-INFINITY, 0.0f);
+                if (in_fp_w0)
+                    md0 = qsaGlobalRead<float2>(&parts[tid].maximum);
+                const float my_max = md0.x;
+                const float my_den = md0.y;
+                if (in_fp_w0)
+                {
+                    shared.fold.cached_denominator[tid] = my_den;
+                    if (quarter == 0u && p.observations)
+                    {
+                        shared.fold.cached_keys[tid] = parts[tid].key_elements;
+                        shared.fold.cached_values[tid] = parts[tid].value_elements;
+                    }
+                }
+                float maximum = my_max;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x108, 0xf, 0xf, false)));
+                maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x104, 0xf, 0xf, false)));
+                maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x102, 0xf, 0xf, false)));
+                maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x101, 0xf, 0xf, false)));
+                const float r0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 0));
+                const float r1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 16));
+                const float r2 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 32));
+                const float r3 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 48));
+                maximum = fmaxf(fmaxf(r0, r1), fmaxf(r2, r3));
+#else
+#pragma unroll
+                for (int offset = 32; offset > 0; offset >>= 1)
+                    maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 64));
+#endif
+                if (in_fp_w0)
+                    shared.fold.scales[tid] = (my_den == 0.0f) ? 0.0f : expf(my_max - maximum);
+            }
+            else if (tid == 0u)
+            {
+                float maximum = -INFINITY;
+#pragma unroll 1
+                for (int part = 0; part < fp; ++part)
+                    maximum = fmaxf(maximum, parts[part].maximum);
+                float sum = 0.0f;
+#pragma unroll 1
+                for (int part = 0; part < fp; ++part)
+                {
+                    const float pd = parts[part].denominator;
+                    const float pm = parts[part].maximum;
+                    shared.fold.cached_denominator[part] = pd;
+                    shared.fold.scales[part] = (pd == 0.0f) ? 0.0f : expf(pm - maximum);
+                    sum = fmaf(pd, shared.fold.scales[part], sum);
+                }
+                qsaROCmRequire(isfinite(sum) && sum > 0.0f);
+                shared.fold.denominator = sum;
+                if (quarter == 0u && p.observations)
+                {
+                    llaminar2::qwen4exp::QwenSparseAttentionObservation obs{};
+#pragma unroll 1
+                    for (int part = 0; part < fp; ++part)
+                    {
+                        obs.key_elements += parts[part].key_elements;
+                        obs.value_elements += parts[part].value_elements;
+                    }
+                    obs.selected_tokens = p.selected_count[row];
+                    p.observations[row * p.query_heads + head] = obs;
+                }
+            }
+        }
+        else
+        {
+            const unsigned slot = tid - 64u; // 0..959 -> 30 partitions x 32 float2s
+            const unsigned part0 = slot >> 5;
+            const unsigned d2 = slot & 31u;
+            const bool has0 = (static_cast<int>(part0) < fp);
+            const bool has1 = (StorageParts > 30) && (part0 < 3u) && (static_cast<int>(part0 + 30u) < fp);
+            float2 w0{}, w1{};
+            if (has0) w0 = qsaGlobalRead<float2>(&parts[part0].weighted[elem_base + d2 * 2u]);
+            if (has1) w1 = qsaGlobalRead<float2>(&parts[part0 + 30u].weighted[elem_base + d2 * 2u]);
+            if (has0) w_lds2[part0 * 32u + d2] = RawLdsFloat2{w0.x, w0.y};
+            if (has1) w_lds2[(part0 + 30u) * 32u + d2] = RawLdsFloat2{w1.x, w1.y};
+        }
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+
+        if (tid >= 64u)
+            return make_float2(0.0f, 1.0f);
+
+        float result = 0.0f;
+        float localDenominator = 0.0f;
+        int part = 0;
+#pragma unroll 1
+        for (; part + 4 <= fp; part += 4)
+        {
+            const float pd0 = shared.fold.cached_denominator[part + 0];
+            const float pd1 = shared.fold.cached_denominator[part + 1];
+            const float pd2 = shared.fold.cached_denominator[part + 2];
+            const float pd3 = shared.fold.cached_denominator[part + 3];
+            const float ps0 = shared.fold.scales[part + 0];
+            const float ps1 = shared.fold.scales[part + 1];
+            const float ps2 = shared.fold.scales[part + 2];
+            const float ps3 = shared.fold.scales[part + 3];
+            float v0 = w_lds_ro[static_cast<unsigned>(part + 0) * 64u + tid];
+            float v1 = w_lds_ro[static_cast<unsigned>(part + 1) * 64u + tid];
+            float v2 = w_lds_ro[static_cast<unsigned>(part + 2) * 64u + tid];
+            float v3 = w_lds_ro[static_cast<unsigned>(part + 3) * 64u + tid];
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+#endif
+            v0 = (pd0 == 0.0f) ? 0.0f : v0;
+            v1 = (pd1 == 0.0f) ? 0.0f : v1;
+            v2 = (pd2 == 0.0f) ? 0.0f : v2;
+            v3 = (pd3 == 0.0f) ? 0.0f : v3;
+            result = fmaf(v0, ps0, result);
+            result = fmaf(v1, ps1, result);
+            result = fmaf(v2, ps2, result);
+            result = fmaf(v3, ps3, result);
+            if constexpr (PerOutputDenominator)
+            {
+                localDenominator = fmaf(pd0, ps0, localDenominator);
+                localDenominator = fmaf(pd1, ps1, localDenominator);
+                localDenominator = fmaf(pd2, ps2, localDenominator);
+                localDenominator = fmaf(pd3, ps3, localDenominator);
+            }
+        }
+#pragma unroll 1
+        for (; part < fp; ++part)
+        {
+            const float pd = shared.fold.cached_denominator[part];
+            const float raw_w = w_lds_ro[static_cast<unsigned>(part) * 64u + tid];
+            const float weighted = (pd == 0.0f) ? 0.0f : raw_w;
+            const float ps = shared.fold.scales[part];
+            result = fmaf(weighted, ps, result);
+            if constexpr (PerOutputDenominator)
+                localDenominator = fmaf(pd, ps, localDenominator);
+        }
+        if (fp < StorageParts)
+            result = fmaf(0.0f, 0.0f, result);
+        if (fp + 1 < StorageParts)
+            result = fmaf(0.0f, 0.0f, result);
+        if constexpr (PerOutputDenominator)
+        {
+            qsaROCmRequire(isfinite(localDenominator) && localDenominator > 0.0f);
+            if (quarter == 0u && tid == 0u && p.observations)
+            {
+                llaminar2::qwen4exp::QwenSparseAttentionObservation obs{};
+#pragma unroll 1
+                for (int part = 0; part < fp; ++part)
+                {
+                    obs.key_elements += shared.fold.cached_keys[part];
+                    obs.value_elements += shared.fold.cached_values[part];
+                }
+                obs.selected_tokens = p.selected_count[row];
+                p.observations[row * p.query_heads + head] = obs;
+            }
+            return make_float2(result, localDenominator);
+        }
+        return make_float2(result, shared.fold.denominator);
+    }
+
     /** @brief Exact ROCm foldAttentionPrefix executed inside a 1024-thread CTA (1-flight 16-wave LDS stage, 0 spills). */
     template <int StorageParts>
     __device__ __forceinline__ float2 qsaFoldAttentionPrefixIn1024(
@@ -2185,9 +2369,13 @@ namespace
         const unsigned wo_k = n_q * 256u;
         const unsigned wo_blocks = wo_k >> 5;
         const unsigned wo_n = static_cast<unsigned>(inv.wo.weights.n);
-        const unsigned phase0_ctas = n_q + (inv.has_commit ? 1u : 0u);
+        const unsigned commit_ctas = inv.has_commit ? 1u : 0u;
+        const bool quarter_phase0 = (num_ctas >= 4u * n_q + commit_ctas);
+        const unsigned phase0_head_ctas = quarter_phase0 ? (4u * n_q) : n_q;
+        const unsigned phase0_ctas = phase0_head_ctas + commit_ctas;
         const bool dedicated_wo_ctas = kHasDedicatedPrefetch && (num_ctas > phase0_ctas);
-        const bool did_phase0 = (bid < n_q) || (inv.has_commit && bid == (n_q % num_ctas));
+        const unsigned commit_bid = phase0_head_ctas % num_ctas;
+        const bool did_phase0 = (bid < phase0_head_ctas) || (inv.has_commit && bid == commit_bid);
         const unsigned wo_workers = dedicated_wo_ctas ? (num_ctas - phase0_ctas) : num_ctas;
         const unsigned wo_rank = dedicated_wo_ctas ? (did_phase0 ? 0u : (bid - phase0_ctas)) : bid;
         const bool run_wo = !dedicated_wo_ctas || !did_phase0;
@@ -2338,6 +2526,95 @@ namespace
                 inv.attention.replay, inv.attention.row_capacity, inv.attention.token_capacity);
             const int live_rows = r.live_rows;
 
+            if (quarter_phase0)
+            {
+                if (bid < phase0_head_ctas)
+                {
+                    const unsigned head = bid >> 2;
+                    const unsigned quarter = bid & 3u;
+                    if (live_rows <= 0)
+                    {
+                        if (quarter == 0u && tid == 0u && inv.attention.observations)
+                            inv.attention.observations[head] = {};
+                    }
+                    else
+                    {
+                        const auto *parts = inv.attention.gpu_partials + static_cast<std::size_t>(head) * Parts;
+                        const unsigned elem_base = quarter << 6;
+                        const unsigned elem = head * 256u + elem_base + tid;
+                        const float fa_gate_val = (tid < 64u) ? qsaGlobalRead<float>(&inv.fa_gate[elem]) : 0.0f;
+                        int fold_parts = 8;
+                        if constexpr (Parts == 33)
+                        {
+                            const int selected = inv.attention.selected_count[0];
+                            qsaROCmRequire(selected > 0 && selected <= llaminar2::qwen4exp::QwenSparseSelected);
+                            if (selected <= 8 * 64)
+                                fold_parts = 8;
+                            else if (selected <= 12 * 64)
+                                fold_parts = 12;
+                            else if (selected <= 16 * 64)
+                                fold_parts = 16;
+                            else if (selected <= 32 * 64)
+                                fold_parts = 32;
+                            else
+                                fold_parts = 33;
+                        }
+                        const float2 folded = qsaFoldAttentionQuarterIn1024<Parts>(
+                            inv.attention, parts, fold_parts, shared,
+                            reinterpret_cast<float *>(dynamic_storage), 0, static_cast<int>(head), quarter, tid);
+
+                        if (tid < 64u)
+                        {
+                            float result = folded.x / folded.y;
+                            const float sig = 1.0f / (1.0f + expf(-fa_gate_val));
+                            result = sig * result;
+                            inv.attention.output[elem] = result;
+
+                            float maximum = fabsf(result);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                            maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x108, 0xf, 0xf, false)));
+                            maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x104, 0xf, 0xf, false)));
+                            maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x102, 0xf, 0xf, false)));
+                            maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x101, 0xf, 0xf, false)));
+                            const float m0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 0));
+                            const float m1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 16));
+                            const float m2 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 32));
+                            const float m3 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 48));
+                            maximum = ((tid & 32u) == 0u) ? fmaxf(m0, m1) : fmaxf(m2, m3);
+#else
+#pragma unroll
+                            for (int shift = 16; shift > 0; shift >>= 1)
+                                maximum = fmaxf(maximum, __shfl_down(maximum, shift, 32));
+                            maximum = __shfl(maximum, 0, 32);
+#endif
+                            const float scale = rocm::decode_equivalent::q8Scale(maximum);
+                            const float inverse = 1.0f / scale;
+                            const int q = rocm::decode_equivalent::quantizeQ8(result, inverse);
+                            const unsigned sub = tid & 31u;
+                            const unsigned blk = (quarter << 1) + (tid >> 5);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                            std::uint32_t packed = static_cast<std::uint8_t>(q);
+                            packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0x55, 0xf, 0xf, true))) << 8;
+                            packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0xaa, 0xf, 0xf, true))) << 16;
+                            packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0xff, 0xf, 0xf, true))) << 24;
+#else
+                            const int base_sub = static_cast<int>(sub & ~3u);
+                            std::uint32_t packed = static_cast<std::uint8_t>(q);
+                            packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 1, 32))) << 8;
+                            packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 2, 32))) << 16;
+                            packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 3, 32))) << 24;
+#endif
+                            auto &dst = wo_q8_global[head * 8u + blk];
+                            if ((sub & 3u) == 0u)
+                                dst.qs[sub >> 2] = __builtin_bit_cast(std::int32_t, packed);
+                            if (sub == 0u)
+                                dst.scale = scale;
+                        }
+                    }
+                }
+            }
+            else
+            {
 #pragma unroll 1
             for (unsigned head = bid; head < n_q; head += num_ctas)
             {
@@ -2422,8 +2699,9 @@ namespace
                 if (head + num_ctas < n_q)
                     llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
             }
+            }
 
-            if (inv.has_commit && bid == (n_q % num_ctas))
+            if (inv.has_commit && bid == commit_bid)
             {
                 const auto &cp = inv.commit;
                 const auto cr = qsaROCmLoadReplay(
@@ -2459,15 +2737,15 @@ namespace
                             static_cast<std::uint64_t>(rem) * 128u * sizeof(float)));
                 }
             }
-            post_grid.syncEx(true);
-            if (!run_wo)
-                return;
         }
-        else
-        {
-            // Prefetching CTAs skip vmcnt(0) so their NT Wo loads stay in flight across the barrier!
-            post_grid.syncEx(false);
-        }
+        unsigned drain_p0 = __builtin_amdgcn_readfirstlane(
+            (did_phase0 && (quarter_phase0 ? ((tid >> 6) < 2u) : ((tid >> 6) < 4u))) ? 1u : 0u);
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : "+s"(drain_p0));
+#endif
+        post_grid.syncEx(drain_p0 != 0u);
+        if (!run_wo)
+            return;
 
         // =====================================================================
         // Phase 1: Load Q8 attn_output into LDS + coalesced Wo projection

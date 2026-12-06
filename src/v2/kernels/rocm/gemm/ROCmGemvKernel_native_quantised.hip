@@ -2475,13 +2475,21 @@ void launchNativeQuantisedSerialGeometry(
                         const int grid_ctas = (N + 31) / 32;
                         // Wide-N (e.g. LMHead 1940 CTAs): 1024t (16 waves/CU, 60 CTAs/wave) minimizes
                         // wave-end tail (2.0%) and keeps all 16 waves on one 32-col slice; mid-N
-                        // (e.g. PLE_1 320 CTAs): 256t (k_waves=4) deepens 3-deep K-loop; PLE_2 (80 CTAs): 512t.
+                        // (e.g. PLE_1 320 CTAs): 128t (k_waves=2, 480 CTAs/wave) packs all 320 CTAs in
+                        // 1 single resident wave (zero 80-CTA tail wave!); PLE_2 (80 CTAs): 512t.
                         const int k_waves = (grid_ctas >= 512) ? kb
-                                          : (grid_ctas >= 180) ? std::min(kb, 4)
+                                          : (grid_ctas >= 180) ? std::min(kb, 2)
                                           : (grid_ctas >= 61)  ? std::min(kb, 8)
                                           : kb;
                         const size_t dyn_lds = static_cast<size_t>(kb) * 32u * sizeof(float);
-                        if(k_waves<=4) {
+                        if(k_waves<=2) {
+                            hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_fused_kb_kernel_t<128,8,HasWork>),
+                                dim3(grid_ctas,1,1),dim3(64*k_waves,1,1),dyn_lds,static_cast<hipStream_t>(stream),
+                                A,payload,meta.primary,output,scale_a,block_scales,N,K,kb,k_waves,work);
+                            actual_producer = make_launch(
+                                reinterpret_cast<const void*>(gemv_native_q8_fused_kb_kernel_t<128,8,HasWork>),
+                                "gemv_native_q8_fused_kb_kernel_t<128,8>", grid_ctas, 1, 64 * k_waves);
+                        } else if(k_waves<=4) {
                             hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_fused_kb_kernel_t<256,4,HasWork>),
                                 dim3(grid_ctas,1,1),dim3(64*k_waves,1,1),dyn_lds,static_cast<hipStream_t>(stream),
                                 A,payload,meta.primary,output,scale_a,block_scales,N,K,kb,k_waves,work);
@@ -2557,11 +2565,15 @@ void launchNativeQuantisedSerialGeometry(
                     {
                         const int grid_ctas = (N + 63) / 64;
                         const int k_waves = (grid_ctas >= 512) ? kb
-                                          : (grid_ctas >= 180) ? std::min(kb, 4)
+                                          : (grid_ctas >= 180) ? std::min(kb, 2)
                                           : (grid_ctas >= 61)  ? std::min(kb, 8)
                                           : kb;
                         const size_t dyn_lds = static_cast<size_t>(kb) * 64u * sizeof(float);
-                        if(k_waves<=4)
+                        if(k_waves<=2)
+                            hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q6k_fused_kb_kernel_t<128,8,Coded,HasWork>),
+                                dim3(grid_ctas,1,1),dim3(64*k_waves,1,1),dyn_lds,static_cast<hipStream_t>(stream),
+                                A,payload,meta,output,scale_a,block_scales,N,K,kb,k_waves,work);
+                        else if(k_waves<=4)
                             hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q6k_fused_kb_kernel_t<256,4,Coded,HasWork>),
                                 dim3(grid_ctas,1,1),dim3(64*k_waves,1,1),dyn_lds,static_cast<hipStream_t>(stream),
                                 A,payload,meta,output,scale_a,block_scales,N,K,kb,k_waves,work);
@@ -2610,11 +2622,15 @@ void launchNativeQuantisedSerialGeometry(
                 else
                 {
                     const int k_waves = (grid_ctas >= 512) ? kb
-                                      : (grid_ctas >= 180) ? std::min(kb, 4)
+                                      : (grid_ctas >= 180) ? std::min(kb, 2)
                                       : (grid_ctas >= 61)  ? std::min(kb, 8)
                                       : kb;
                     const size_t dyn_lds = static_cast<size_t>(kb) * 64u * sizeof(float);
-                    if(k_waves<=4)
+                    if(k_waves<=2)
+                        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_slc_fused_kb_kernel_t<FMT,128,8,HasWork>),
+                            dim3(grid_ctas,1,1),dim3(64*k_waves,1,1),dyn_lds,static_cast<hipStream_t>(stream),
+                            A,payload,meta,output,scale_a,block_scales,N,K,kb,k_waves,work);
+                    else if(k_waves<=4)
                         hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_slc_fused_kb_kernel_t<FMT,256,4,HasWork>),
                             dim3(grid_ctas,1,1),dim3(64*k_waves,1,1),dyn_lds,static_cast<hipStream_t>(stream),
                             A,payload,meta,output,scale_a,block_scales,N,K,kb,k_waves,work);

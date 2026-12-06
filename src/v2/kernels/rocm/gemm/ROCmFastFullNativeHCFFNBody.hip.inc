@@ -3063,15 +3063,15 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
             const std::size_t e0 = std::size_t(b0) * F + col;
             if (__builtin_expect(coded, 1)) {
                 // Zero-clamp slc-only (L1-cached, L2-bypass) 2-in-flight Q4_K pipeline (16 VMEM/SIMD exact cap).
+                // Unconditional L1-cached mn_view loads eliminate the lane-divergent (sb_idx4 != sb_idx0) branch
+                // and its pre-w0/c0 s_waitcnt vmcnt(0) stall!
                 const auto pay_view = full_hc_native::makeSlcBufferView(pay);
                 const auto sc_view = full_hc_native::makeSlcBufferView(sc);
+                const auto mn_view = full_hc_native::makeSlcBufferView(mn);
                 const unsigned sb_idx0 = (b0 + sb_phase) >> 3;
                 const unsigned sb_idx4 = (b0 + 4u + sb_phase) >> 3;
-                const auto* mn32 = reinterpret_cast<const std::uint32_t*>(mn);
-                const std::uint32_t sb_w0 = full_hc_native::ntWeightRead<std::uint32_t>(mn32 + std::size_t(sb_idx0) * F + col);
-                const std::uint32_t sb_w1 = (sb_idx4 != sb_idx0)
-                    ? full_hc_native::ntWeightRead<std::uint32_t>(mn32 + std::size_t(sb_idx4) * F + col)
-                    : sb_w0;
+                const std::uint32_t sb_w0 = full_hc_native::slcBufLoadU32(mn_view, (sb_idx0 * F + col) * 4u);
+                const std::uint32_t sb_w1 = full_hc_native::slcBufLoadU32(mn_view, (sb_idx4 * F + col) * 4u);
                 const auto load_q4_code = [&](unsigned k) -> std::uint32_t {
                     const std::uint32_t bit = bit_shift + (static_cast<std::uint32_t>(e0) + k * F) * 12u;
                     return full_hc_native::slcBufLoadU32(sc_view, bit >> 3);
@@ -4620,13 +4620,33 @@ __device__ __forceinline__ void fastDownPhase(
     }
 }
 
+/** @brief Zero-ds_bpermute 64-lane unsigned max via 4x 1-cycle GFX906 DPP row_shl + 4 readlanes. */
+__device__ __forceinline__ unsigned fastWaveMaxU32(unsigned v) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v) : "v"(v), "v"(v));
+    asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v) : "v"(v), "v"(v));
+    asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:2 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v) : "v"(v), "v"(v));
+    asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v) : "v"(v), "v"(v));
+    const unsigned m0 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(v), 0));
+    const unsigned m1 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(v), 16));
+    const unsigned m2 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(v), 32));
+    const unsigned m3 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(v), 48));
+    const unsigned m01 = (m0 >= m1) ? m0 : m1;
+    const unsigned m23 = (m2 >= m3) ? m2 : m3;
+    return (m01 >= m23) ? m01 : m23;
+#else
+    return __builtin_amdgcn_readfirstlane(router_native::waveMaxU32(v));
+#endif
+}
+
 /**
- * @brief Exact 0-ULP 2-stage raw-logit TopK for 512 experts (T<=4 per wave + 32-lane in-register DPP merge).
+ * @brief Exact 0-ULP 2-stage raw-logit TopK for 512 experts (T<=6 per wave DPP + 48-lane in-register DPP merge).
  *
- * Eliminates Stage 1's 11-iteration loop (cuts to min(sel_ext,4)+1) and Stage 2's per-iteration LDS
- * loads/s_waitcnt/FP-guard branches by holding all 8*4=32 wave candidates in Wave-0 registers and
- * certifying exactness via strict `sel_keys[sel_ext-1] > max(stage_tail[0..7])`. Any NaN/Inf, tail
- * collision, 70.0 range guard, or 1e-5 tie-margin guard returns false for exact softmax fallback.
+ * Uses 1-cycle GFX906 DPP wave max in Stage 1 (zero ds_bpermute!) and holds 8*6=48 candidates in
+ * Wave-0 lanes 0..47 (3 DPP rows, virtually eliminating tail-collision fallbacks), certifying exactness
+ * via strict `sel_keys[sel_ext-1] > max(stage_tail[0..7])`. Any NaN/Inf, tail collision, 70.0 range
+ * guard, or 1e-5 tie-margin guard returns false for exact softmax fallback.
  */
 __device__ __forceinline__ bool fastSelectRawTopK512(
     const float* logits,
@@ -4637,15 +4657,15 @@ __device__ __forceinline__ bool fastSelectRawTopK512(
     const unsigned u_wave = u_tid >> 6;
     const unsigned u_lane = u_tid & 63u;
     const int sel_ext = selection_extent + 1; // 2..16
-    const int per_wave = (sel_ext < 4) ? sel_ext : 4;
+    const int per_wave = (sel_ext < 6) ? sel_ext : 6;
 #if defined(__HIP_DEVICE_COMPILE__)
     auto* stage_keys = (unsigned __attribute__((opencl_local))*)((unsigned char __attribute__((opencl_local))*)selection.expert_probs);
 #else
     auto* stage_keys = reinterpret_cast<unsigned*>(selection.expert_probs);
 #endif
-    auto* stage_ids = stage_keys + 32u;
-    auto* stage_tail = stage_keys + 64u;
-    auto* stage_ok = stage_keys + 72u;
+    auto* stage_ids = stage_keys + 48u;
+    auto* stage_tail = stage_keys + 96u;
+    auto* stage_ok = stage_keys + 104u;
 
     if (u_tid < 512u) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -4661,10 +4681,10 @@ __device__ __forceinline__ bool fastSelectRawTopK512(
         if (u_lane == 0u) stage_ok[u_wave] = w_ok ? 1u : 0u;
         if (__builtin_expect(w_ok, 1)) {
             unsigned key = router_native::orderedRouteKey32(v);
-            const unsigned base = u_wave << 2;
+            const unsigned base = u_wave * 6u;
 #pragma unroll 1
             for (int s = 0; s < per_wave; ++s) {
-                const unsigned best = __builtin_amdgcn_readfirstlane(router_native::waveMaxU32(key));
+                const unsigned best = fastWaveMaxU32(key);
                 const std::uint64_t mask = __ballot(key == best);
                 const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(mask));
                 if (u_lane == 0u) {
@@ -4674,13 +4694,13 @@ __device__ __forceinline__ bool fastSelectRawTopK512(
                 if (u_lane == win_lane) key = 0u;
             }
             if (u_lane == 0u) {
-                for (int s = per_wave; s < 4; ++s) {
+                for (int s = per_wave; s < 6; ++s) {
                     stage_keys[base + static_cast<unsigned>(s)] = 0u;
                     stage_ids[base + static_cast<unsigned>(s)] = 0u;
                 }
             }
-            if (sel_ext > 4) {
-                const unsigned tail_k = __builtin_amdgcn_readfirstlane(router_native::waveMaxU32(key));
+            if (sel_ext > 6) {
+                const unsigned tail_k = fastWaveMaxU32(key);
                 if (u_lane == 0u) stage_tail[u_wave] = tail_k;
             } else if (u_lane == 0u) {
                 stage_tail[u_wave] = 0u;
@@ -4692,10 +4712,10 @@ __device__ __forceinline__ bool fastSelectRawTopK512(
         const bool ok_w = (u_lane < 8u) ? (stage_ok[u_lane] != 0u) : true;
         bool ok = (__ballot(!ok_w) == 0ull);
         if (__builtin_expect(ok, 1)) {
-            unsigned cur_key = (u_lane < 32u) ? stage_keys[u_lane] : 0u;
-            const unsigned cur_id = (u_lane < 32u) ? stage_ids[u_lane] : 0u;
+            unsigned cur_key = (u_lane < 48u) ? stage_keys[u_lane] : 0u;
+            const unsigned cur_id = (u_lane < 48u) ? stage_ids[u_lane] : 0u;
             unsigned max_tail = 0u;
-            if (sel_ext > 4) {
+            if (sel_ext > 6) {
                 unsigned tk = (u_lane < 8u) ? stage_tail[u_lane] : 0u;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
                 asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:4 row_mask:0x1 bank_mask:0xf bound_ctrl:1" : "=v"(tk) : "v"(tk), "v"(tk));
@@ -4713,17 +4733,19 @@ __device__ __forceinline__ bool fastSelectRawTopK512(
             for (int slot = 0; slot < sel_ext; ++slot) {
                 unsigned m = cur_key;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
-                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:8 row_mask:0x3 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
-                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:4 row_mask:0x3 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
-                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:2 row_mask:0x3 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
-                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:1 row_mask:0x3 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:8 row_mask:0x7 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:4 row_mask:0x7 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:2 row_mask:0x7 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
+                asm("s_nop 1\n\tv_max_u32_dpp %0, %1, %2 row_shl:1 row_mask:0x7 bank_mask:0xf bound_ctrl:1" : "=v"(m) : "v"(m), "v"(m));
                 const unsigned m0 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(m), 0));
                 const unsigned m1 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(m), 16));
-                const unsigned best = (m0 >= m1) ? m0 : m1;
+                const unsigned m2 = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(m), 32));
+                const unsigned m01 = (m0 >= m1) ? m0 : m1;
+                const unsigned best = (m01 >= m2) ? m01 : m2;
 #else
                 const unsigned best = __builtin_amdgcn_readfirstlane(router_native::waveMaxU32(m));
 #endif
-                const std::uint64_t eq = __ballot(cur_key == best) & 0xFFFFFFFFull;
+                const std::uint64_t eq = __ballot(cur_key == best) & 0xFFFFFFFFFFFFull;
                 const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(eq));
                 const unsigned winner = static_cast<unsigned>(
                     __builtin_amdgcn_readlane(static_cast<int>(cur_id), static_cast<int>(win_lane)));
@@ -4734,7 +4756,7 @@ __device__ __forceinline__ bool fastSelectRawTopK512(
                 last_key = best;
                 if (u_lane == win_lane) cur_key = 0u;
             }
-            if (sel_ext > 4 && !(last_key > max_tail)) ok = false;
+            if (sel_ext > 6 && !(last_key > max_tail)) ok = false;
             if (__builtin_expect(ok, 1)) {
                 const float my_val = router_native::orderedRouteKey32ToFloat(my_sel_key);
                 const float top0_val = __builtin_bit_cast(float,

@@ -1307,6 +1307,10 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
    }
   } else {
    if constexpr (CompactFastPath) {
+    // Hoist scalar liveRows check ABOVE the 4 non-temporal HC_Down prefetch bursts so LLVM
+    // NEVER emits `s_waitcnt vmcnt(0)` on all 4 cold HBM2 bursts before Bar0!
+    if(a.norm.extent.liveRows)
+     compact_active_row=prefixWaveUniform(*prefixAsGlobal(a.norm.extent.liveRows)!=0);
     // Split-P HC-Down early prefetch: bid 4..gdim-1 partition (16 * R) contiguous (part, col) pairs
     // (~91-92 contiguous columns per CTA = 2,912B payload & 182B scale bursts -> 15x coalescing!)
     // and stream ALL 4 passes with non-temporal (slc) loads while bid 0..3 execute BranchRMSNorm.
@@ -1347,8 +1351,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      ld(pair+1536u,d_w3,d_s3,lb3);
      d_lb0123=(lb0&0xFFu)|((lb1&0xFFu)<<8)|((lb2&0xFFu)<<16)|((lb3&0xFFu)<<24);
     }
-    if(a.norm.extent.liveRows)
-     compact_active_row=prefixWaveUniform(*prefixAsGlobal(a.norm.extent.liveRows)!=0);
    } else {
     // M5d Split ColDown early prefetch: bid 4..gdim-1 own complete contiguous columns and
     // issue up to 2048 Q8 down packets (100% on 60 CUs) into registers while bid 0..3 run Norm!
