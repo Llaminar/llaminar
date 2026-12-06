@@ -43,6 +43,28 @@ namespace llaminar2::rocm::grouped_verifier
     inline constexpr unsigned kMaxBarrierPhases = 16u;
     inline constexpr std::size_t kBarrierWordsPerPhase = 4u;
     inline constexpr std::size_t kBarrierBytes = 512u;
+    inline constexpr std::uint32_t kROCmGDNLeafSuppressedMagic = 0x4C535550u; ///< "LSUP": authenticated leaf-checkpoint suppression tag
+
+    /**
+     * @brief Compact parent-indexed prefix-tree metadata for unified chain & tree MTP verification.
+     *
+     * When `has_tree_metadata == 0` (or the invocation pointer is null), kernels execute the
+     * default linear chain (`parent_row[r] = r - 1`, `logical_depth[r] = r`,
+     * `ancestor_mask[r] = (1u << (r + 1)) - 1u`, `is_leaf_mask = 1u << (live - 1)`).
+     * When `has_tree_metadata != 0`, rows `0..live-1` are ordered topologically (`parent_row[r] < r`)
+     * with root children having `parent_row[r] == -1`.
+     */
+    struct VerifierPrefixTreeMetadata
+    {
+        std::int8_t parent_row[kMaxRows] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+        std::uint8_t logical_depth[kMaxRows] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        std::uint16_t ancestor_mask[kMaxRows] = {
+            0x0001u, 0x0003u, 0x0007u, 0x000Fu, 0x001Fu, 0x003Fu, 0x007Fu, 0x00FFu,
+            0x01FFu, 0x03FFu, 0x07FFu, 0x0FFFu, 0x1FFFu, 0x3FFFu, 0x7FFFu, 0xFFFFu};
+        std::uint16_t is_leaf_mask = 0u; ///< 0 => derive chain leaf `1u << (live - 1)`.
+        std::uint8_t has_tree_metadata = 0u; ///< 0 => chain fast path; non-zero => general prefix tree.
+        std::uint8_t reserved = 0u;
+    };
 
     /** @brief Weight encoding for one grouped verifier projection operand. */
     enum class WeightEncoding : std::uint8_t

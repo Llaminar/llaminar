@@ -33,6 +33,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn
         // Active geometry & live row count authority
         int row_capacity = 0; ///< Captured verifier row capacity (2..16).
         const std::int32_t *live_rows = nullptr; ///< Device-owned live row count (0..row_capacity).
+        const grouped_verifier::VerifierPrefixTreeMetadata *tree_metadata = nullptr; ///< Optional device-owned tree topology (null => chain).
 
         // Phases 1-3: HC Prefix
         VerifierHCPrefixArgs hc{};

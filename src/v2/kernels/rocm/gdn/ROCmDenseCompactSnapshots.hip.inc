@@ -113,6 +113,35 @@ __device__ __forceinline__ float rocm_dense_compact_apply(float state, float dec
 /** @brief Fixed native scheduling width; not a runtime policy or second capacity ledger. */
 constexpr std::size_t kROCmDenseCompactPublisherTileElements = 4096;
 
+/** @brief Authenticated magic word for byte-preserving GDN leaf-checkpoint suppression ("LSUP"). */
+constexpr std::uint32_t kROCmDenseCompactLeafSuppressedMagic = 0x4C535550u;
+
+/** @brief Step back from a leaf-suppressed checkpoint to the nearest materialized checkpoint + exact records. */
+__device__ __forceinline__ void rocm_dense_compact_apply_leaf_suppression(
+    const float *source,
+    const llaminar2::gdn::GDNDenseCompactGeometry &g,
+    std::uint64_t generation,
+    llaminar2::gdn::GDNDenseCompactSelection &selection) noexcept
+{
+    if (selection.retention_mode == llaminar2::gdn::GDNDenseRetentionMode::ExactCorrections &&
+        selection.checkpoint > 0u &&
+        __float_as_uint(source[14]) == kROCmDenseCompactLeafSuppressedMagic)
+    {
+        const std::uint32_t mask = __float_as_uint(source[15]);
+        const std::uint32_t auth = __float_as_uint(source[13]);
+        if (auth == (kROCmDenseCompactLeafSuppressedMagic ^ static_cast<std::uint32_t>(generation) ^ mask))
+        {
+            while (selection.checkpoint > 0u && selection.checkpoint < 32u &&
+                   ((mask >> selection.checkpoint) & 1u) != 0u)
+            {
+                --selection.checkpoint;
+                selection.first_record -= g.checkpoint_interval;
+                selection.update_count += g.checkpoint_interval;
+            }
+        }
+    }
+}
+
 /** @brief Restore accepted dense bytes from immutable retained corrections only.
  * @param p Ordered captured transaction and one accepted count per request.
  * @details Before any destination write, each CTA's lanes partition all request/
@@ -164,6 +193,7 @@ void rocm_gdn_dense_compact_accepted_prefix_kernel(llaminar2::gdn::GDNDenseCompa
     llaminar2::gdn::GDNDenseCompactSelection selection{};
     if (!g.selectForLiveRows(int(__float_as_uint(source[g.published_rows_word])),
             int(action.acceptedCount()), selection)) __builtin_trap();
+    rocm_dense_compact_apply_leaf_suppression(source, g, t.generation, selection);
     const auto checkpoint = selection.checkpoint;
     const auto first = selection.first_record;
     const auto last = first + selection.update_count;
@@ -228,6 +258,7 @@ void rocm_gdn_dense_compact_accepted_prefix_kernel_vector4(
     GDNDenseCompactSelection selection{};
     if (!g.selectForLiveRows(live, int(action.acceptedCount()), selection)) __builtin_trap();
     const auto* source = t.storage + std::size_t(blockIdx.x) * g.headStrideFloats();
+    rocm_dense_compact_apply_leaf_suppression(source, g, t.generation, selection);
     const auto* base = source + g.checkpointOffsetFloats() +
         selection.checkpoint * g.checkpointStrideFloats();
     auto* dst = p.destination_state + blockIdx.x * matrix;
@@ -308,6 +339,7 @@ void rocm_gdn_dense_compact_accepted_prefix_batched_vector4(ROCmBatchedGDNLayerR
     GDNDenseCompactSelection selection{};
     if (!g.selectForLiveRows(live, int(action.acceptedCount()), selection)) __builtin_trap();
     const auto *source = e.storage + std::size_t(head_idx) * g.headStrideFloats();
+    rocm_dense_compact_apply_leaf_suppression(source, g, e.generation, selection);
     const auto *base = source + g.checkpointOffsetFloats() +
         selection.checkpoint * g.checkpointStrideFloats();
     auto *dst = e.destination_state + std::size_t(head_idx) * matrix;

@@ -448,6 +448,7 @@ namespace llaminar2::rocm::grouped_verifier
     }
 
     /** @brief General HC_Up fallback for R > 320. */
+    template <bool TwoTermUp = true>
     __device__ __forceinline__ void fallbackHCUpPrefix1024(
         const VerifierHCPrefixArgs &hc,
         const VerifierHCScratch &sc,
@@ -480,12 +481,15 @@ namespace llaminar2::rocm::grouped_verifier
             if (hc.activated_down_out) hc.activated_down_out[off] = value;
             if (!isfinite(value)) __builtin_trap();
             quantizeBlock32Exact<false>(value, down_p, down_p_meta, off, static_cast<std::size_t>(b));
-            const float p_scale = down_p_meta[b].x;
-            const int p_q = static_cast<int>(down_p[off]);
-            const float residual = device_fp32_contract::add(
-                value, -device_fp32_contract::multiply(p_scale, static_cast<float>(p_q)));
-            if (!isfinite(residual)) __builtin_trap();
-            quantizeBlock32Exact<false>(residual, down_r, down_r_meta, off, static_cast<std::size_t>(b));
+            if constexpr (TwoTermUp)
+            {
+                const float p_scale = down_p_meta[b].x;
+                const int p_q = static_cast<int>(down_p[off]);
+                const float residual = device_fp32_contract::add(
+                    value, -device_fp32_contract::multiply(p_scale, static_cast<float>(p_q)));
+                if (!isfinite(residual)) __builtin_trap();
+                quantizeBlock32Exact<false>(residual, down_r, down_r_meta, off, static_cast<std::size_t>(b));
+            }
         }
         gridBarrier1024(sc.bar, gridDim.x, barrier_phase, true);
         const int total_out = live * H;
@@ -508,28 +512,32 @@ namespace llaminar2::rocm::grouped_verifier
                     const std::size_t qoff = static_cast<std::size_t>(row) * static_cast<std::size_t>(R) + static_cast<std::size_t>(b) * 32u;
                     const std::size_t moff = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_r) + static_cast<std::size_t>(b);
                     const int4 pa0 = fast_cb::loadActInt4(down_p + qoff), pa1 = fast_cb::loadActInt4(down_p + qoff + 16u);
-                    const int4 ra0 = fast_cb::loadActInt4(down_r + qoff), ra1 = fast_cb::loadActInt4(down_r + qoff + 16u);
-                    int dp = 0, dq = 0;
+                    int dp = 0;
                     dp = rocm_integer_contract::signedDot4(pa0.x, static_cast<int>(w0.x), dp);
-                    dq = rocm_integer_contract::signedDot4(ra0.x, static_cast<int>(w0.x), dq);
                     dp = rocm_integer_contract::signedDot4(pa0.y, static_cast<int>(w0.y), dp);
-                    dq = rocm_integer_contract::signedDot4(ra0.y, static_cast<int>(w0.y), dq);
                     dp = rocm_integer_contract::signedDot4(pa0.z, static_cast<int>(w0.z), dp);
-                    dq = rocm_integer_contract::signedDot4(ra0.z, static_cast<int>(w0.z), dq);
                     dp = rocm_integer_contract::signedDot4(pa0.w, static_cast<int>(w0.w), dp);
-                    dq = rocm_integer_contract::signedDot4(ra0.w, static_cast<int>(w0.w), dq);
                     dp = rocm_integer_contract::signedDot4(pa1.x, static_cast<int>(w1.x), dp);
-                    dq = rocm_integer_contract::signedDot4(ra1.x, static_cast<int>(w1.x), dq);
                     dp = rocm_integer_contract::signedDot4(pa1.y, static_cast<int>(w1.y), dp);
-                    dq = rocm_integer_contract::signedDot4(ra1.y, static_cast<int>(w1.y), dq);
                     dp = rocm_integer_contract::signedDot4(pa1.z, static_cast<int>(w1.z), dp);
-                    dq = rocm_integer_contract::signedDot4(ra1.z, static_cast<int>(w1.z), dq);
                     dp = rocm_integer_contract::signedDot4(pa1.w, static_cast<int>(w1.w), dp);
-                    dq = rocm_integer_contract::signedDot4(ra1.w, static_cast<int>(w1.w), dq);
                     sp = device_fp32_contract::add(sp, device_native_quantised_contract::singleScaleBlock(dp, ws_f, down_p_meta[moff].x));
-                    sr = device_fp32_contract::add(sr, device_native_quantised_contract::singleScaleBlock(dq, ws_f, down_r_meta[moff].x));
+                    if constexpr (TwoTermUp)
+                    {
+                        const int4 ra0 = fast_cb::loadActInt4(down_r + qoff), ra1 = fast_cb::loadActInt4(down_r + qoff + 16u);
+                        int dq = 0;
+                        dq = rocm_integer_contract::signedDot4(ra0.x, static_cast<int>(w0.x), dq);
+                        dq = rocm_integer_contract::signedDot4(ra0.y, static_cast<int>(w0.y), dq);
+                        dq = rocm_integer_contract::signedDot4(ra0.z, static_cast<int>(w0.z), dq);
+                        dq = rocm_integer_contract::signedDot4(ra0.w, static_cast<int>(w0.w), dq);
+                        dq = rocm_integer_contract::signedDot4(ra1.x, static_cast<int>(w1.x), dq);
+                        dq = rocm_integer_contract::signedDot4(ra1.y, static_cast<int>(w1.y), dq);
+                        dq = rocm_integer_contract::signedDot4(ra1.z, static_cast<int>(w1.z), dq);
+                        dq = rocm_integer_contract::signedDot4(ra1.w, static_cast<int>(w1.w), dq);
+                        sr = device_fp32_contract::add(sr, device_native_quantised_contract::singleScaleBlock(dq, ws_f, down_r_meta[moff].x));
+                    }
                 }
-                const float v = device_fp32_contract::add(sp, sr);
+                const float v = TwoTermUp ? device_fp32_contract::add(sp, sr) : sp;
                 if (hc.read_logits_out) hc.read_logits_out[row4 + static_cast<std::size_t>(col)] = v;
                 mixed = qwen4exp::branch_norm_native::appendReadBranch(mixed, v, hc.normalized_out[row4 + static_cast<std::size_t>(col)]);
             }
@@ -544,7 +552,7 @@ namespace llaminar2::rocm::grouped_verifier
      * and the global 160 KB `partials` buffer for canonical Q8_0 QFN geometry (`H=2560, R=320, kb=16`),
      * writing compact `10 KB` `raw_down` directly in Phase 2 with ONLY 1 CTA `s_barrier`!
      */
-    template <bool WriteGlobalMixedQ8 = false, bool MoEMixedReciprocal = false>
+    template <bool WriteGlobalMixedQ8 = false, bool MoEMixedReciprocal = false, bool TwoTermUp = true>
     __device__ __forceinline__ void executeVerifierHCPrefix1024Q8(
         const VerifierHCPrefixArgs &hc,
         const VerifierHCScratch &sc,
@@ -1297,7 +1305,14 @@ namespace llaminar2::rocm::grouped_verifier
                             hc.activated_down_out[off] = value;
                         if (__builtin_expect(!isfinite(value), 0))
                             __builtin_trap();
-                        quantizeTwoTermBlock32ToGlobal(value, sc, b, wl);
+                        if constexpr (TwoTermUp)
+                        {
+                            quantizeTwoTermBlock32ToGlobal(value, sc, b, wl);
+                        }
+                        else
+                        {
+                            quantizeBlock32Exact<false>(value, sc.downP(), sc.downPMeta(), off, static_cast<std::size_t>(b));
+                        }
                     }
                     gridBarrier1024(sc.bar, grid_size, barrier_phase, bid < all_blks);
                 }
@@ -1316,15 +1331,19 @@ namespace llaminar2::rocm::grouped_verifier
                         {
                             const auto *gp = reinterpret_cast<const uint4 *>(
                                 sc.downP() + static_cast<std::size_t>(r_base * blocks_r) * 32u);
-                            const auto *gr = reinterpret_cast<const uint4 *>(
-                                sc.downR() + static_cast<std::size_t>(r_base * blocks_r) * 32u);
                             reinterpret_cast<uint4 *>(lds_p)[tid] = fast_cb::loadG4<false>(gp + tid);
-                            reinterpret_cast<uint4 *>(lds_r)[tid] = fast_cb::loadG4<false>(gr + tid);
+                            if constexpr (TwoTermUp)
+                            {
+                                const auto *gr = reinterpret_cast<const uint4 *>(
+                                    sc.downR() + static_cast<std::size_t>(r_base * blocks_r) * 32u);
+                                reinterpret_cast<uint4 *>(lds_r)[tid] = fast_cb::loadG4<false>(gr + tid);
+                            }
                         }
                         if (tid < total_blks)
                         {
                             lds_ps[tid] = sc.downPMeta()[r_base * blocks_r + tid].x;
-                            lds_rs[tid] = sc.downRMeta()[r_base * blocks_r + tid].x;
+                            if constexpr (TwoTermUp)
+                                lds_rs[tid] = sc.downRMeta()[r_base * blocks_r + tid].x;
                         }
                     }
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -1373,7 +1392,6 @@ namespace llaminar2::rocm::grouped_verifier
                                                       float &sp, float &sr) __attribute__((always_inline)) {
                                     const int lidx = rr * blocks_r + bk;
                                     const float ps = lds_ps[lidx];
-                                    const float rs = lds_rs[lidx];
                                     const int4 pa0 = lds_p_i4[lidx * 2];
                                     const int4 pa1 = lds_p_i4[lidx * 2 + 1];
                                     int dp = 0;
@@ -1385,21 +1403,25 @@ namespace llaminar2::rocm::grouped_verifier
                                     dp = rocm_integer_contract::signedDot4(pa1.y, static_cast<int>(w1.y), dp);
                                     dp = rocm_integer_contract::signedDot4(pa1.z, static_cast<int>(w1.z), dp);
                                     dp = rocm_integer_contract::signedDot4(pa1.w, static_cast<int>(w1.w), dp);
-                                    const int4 ra0 = lds_r_i4[lidx * 2];
-                                    const int4 ra1 = lds_r_i4[lidx * 2 + 1];
-                                    int dq = 0;
-                                    dq = rocm_integer_contract::signedDot4(ra0.x, static_cast<int>(w0.x), dq);
-                                    dq = rocm_integer_contract::signedDot4(ra0.y, static_cast<int>(w0.y), dq);
-                                    dq = rocm_integer_contract::signedDot4(ra0.z, static_cast<int>(w0.z), dq);
-                                    dq = rocm_integer_contract::signedDot4(ra0.w, static_cast<int>(w0.w), dq);
-                                    dq = rocm_integer_contract::signedDot4(ra1.x, static_cast<int>(w1.x), dq);
-                                    dq = rocm_integer_contract::signedDot4(ra1.y, static_cast<int>(w1.y), dq);
-                                    dq = rocm_integer_contract::signedDot4(ra1.z, static_cast<int>(w1.z), dq);
-                                    dq = rocm_integer_contract::signedDot4(ra1.w, static_cast<int>(w1.w), dq);
                                     sp = device_fp32_contract::add(
                                         sp, device_native_quantised_contract::singleScaleBlock(dp, ws_f, ps));
-                                    sr = device_fp32_contract::add(
-                                        sr, device_native_quantised_contract::singleScaleBlock(dq, ws_f, rs));
+                                    if constexpr (TwoTermUp)
+                                    {
+                                        const float rs = lds_rs[lidx];
+                                        const int4 ra0 = lds_r_i4[lidx * 2];
+                                        const int4 ra1 = lds_r_i4[lidx * 2 + 1];
+                                        int dq = 0;
+                                        dq = rocm_integer_contract::signedDot4(ra0.x, static_cast<int>(w0.x), dq);
+                                        dq = rocm_integer_contract::signedDot4(ra0.y, static_cast<int>(w0.y), dq);
+                                        dq = rocm_integer_contract::signedDot4(ra0.z, static_cast<int>(w0.z), dq);
+                                        dq = rocm_integer_contract::signedDot4(ra0.w, static_cast<int>(w0.w), dq);
+                                        dq = rocm_integer_contract::signedDot4(ra1.x, static_cast<int>(w1.x), dq);
+                                        dq = rocm_integer_contract::signedDot4(ra1.y, static_cast<int>(w1.y), dq);
+                                        dq = rocm_integer_contract::signedDot4(ra1.z, static_cast<int>(w1.z), dq);
+                                        dq = rocm_integer_contract::signedDot4(ra1.w, static_cast<int>(w1.w), dq);
+                                        sr = device_fp32_contract::add(
+                                            sr, device_native_quantised_contract::singleScaleBlock(dq, ws_f, rs));
+                                    }
                                 };
                                 auto consumeUp = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint16_t sv) __attribute__((always_inline)) {
                                     const float ws_f = __half2float(__ushort_as_half(sv));
@@ -1446,7 +1468,7 @@ namespace llaminar2::rocm::grouped_verifier
 
                                 if (has_r0)
                                 {
-                                    const float v0 = device_fp32_contract::add(sp0, sr0);
+                                    const float v0 = TwoTermUp ? device_fp32_contract::add(sp0, sr0) : sp0;
                                     if (hc.read_logits_out)
                                     {
                                         const std::size_t row4 =
@@ -1457,7 +1479,7 @@ namespace llaminar2::rocm::grouped_verifier
                                 }
                                 if (has_r1)
                                 {
-                                    const float v1 = device_fp32_contract::add(sp1, sr1);
+                                    const float v1 = TwoTermUp ? device_fp32_contract::add(sp1, sr1) : sp1;
                                     if (hc.read_logits_out)
                                     {
                                         const std::size_t row4 =
@@ -1505,7 +1527,7 @@ namespace llaminar2::rocm::grouped_verifier
             }
             else
             {
-                fallbackHCUpPrefix1024(hc, sc, live, H, R, blocks_r, raw_down_dst, barrier_phase);
+                fallbackHCUpPrefix1024<TwoTermUp>(hc, sc, live, H, R, blocks_r, raw_down_dst, barrier_phase);
             }
             gridBarrier1024(sc.bar, grid_size, barrier_phase, true);
 

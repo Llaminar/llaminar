@@ -1432,11 +1432,19 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         float *shared_up_scratch) noexcept
     {
         const int tid = static_cast<int>(threadIdx.x);
-        const bool is_up = __builtin_amdgcn_readfirstlane(tid >= 512) != 0;
-        const int lt = tid & 511;
-        const int r_loc = __builtin_amdgcn_readfirstlane(lt >> 6); // 0..7 (1 wave64 per row -> all 8 rows!)
-        const int p_lane = (lt >> 2) & 15; // 0..15 (16 K-parts)
-        const int c_local = lt & 3;        // 0..3 (4 contiguous cols -> 128 B coalesced Q8_0!)
+        // Silicon-optimal 8-row-in-1-wave layout:
+        //   - wave = 0..15 => is_up = (wave >= 8) (100% wave-uniform descriptor!), p_slot = wave & 7
+        //   - lane = 0..63 => r_loc = lane >> 3 (ALL 8 rows share 1 wave -> 8x hardware wave-dedup = 1.00x HBM2!),
+        //                     p_hi = (lane >> 2) & 1 (2 K-parts/wave -> all 16 K-parts in 1 single pass!),
+        //                     c_local = lane & 3 (4 contiguous cols = 128B coalesced Q8_0!).
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+        const bool is_up = __builtin_amdgcn_readfirstlane(wave >= 8) != 0;
+        const int p_slot = __builtin_amdgcn_readfirstlane(wave & 7);
+        const int lane = tid & 63;
+        const int r_loc = lane >> 3;           // 0..7
+        const int p_hi = (lane >> 2) & 1;      // 0..1
+        const int p_lane = (p_slot << 1) | p_hi; // 0..15 (16 K-parts)
+        const int c_local = lane & 3;          // 0..3 (4 contiguous cols)
         const int col = __builtin_amdgcn_readfirstlane(col_base) + c_local;
         const int bpr = __builtin_amdgcn_readfirstlane(H >> 5);
         const int kb = __builtin_amdgcn_readfirstlane((k_partitions < 1) ? 1 : (k_partitions > bpr ? bpr : k_partitions));
@@ -2484,13 +2492,13 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         //   - CTAs 1..59 quantize compact 5 KB `shared_sw_tmp` -> `shared_q8/meta` in 0.2 us (ZERO extra barrier!).
         {
             const auto *g_mask_all = reinterpret_cast<const std::uint32_t *>(sc.routerLogits());
-            if (tid == 0)
+            if (tid < 64)
             {
                 const auto &binding = *fast_cb::uniformPtr(&rt->intermediate_shard);
                 const int participant_id = __builtin_amdgcn_readfirstlane(
                     static_cast<int>(*fast_cb::uniformPtr(&rt->participant_id)));
                 const std::uint8_t *local_mask_ptr = fast_cb::uniformPtr(bank.local_compute_mask);
-                for (int eid = bid; eid < E; eid += gdim)
+                for (int eid = bid + tid * gdim; eid < E; eid += 64 * gdim)
                 {
                     if ((g_mask_all[eid >> 5] >> (eid & 31)) & 1u)
                     {
