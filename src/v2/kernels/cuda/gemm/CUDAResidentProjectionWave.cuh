@@ -140,13 +140,32 @@ namespace llaminar2::cuda::resident_projection
         const bool owns = column < p.columns;
         const auto weight = static_cast<std::size_t>(column) * reduction;
         float chains[kResidentFloatingRows][kResidentFloatingLaneParts] = {};
-        for (unsigned start = 0u; start < reduction; start += kResidentProjectionThreads)
-        {
+        // Register prefetch of the next K step's activations and weights; the
+        // staged values, their consumers and every chain's order are unchanged.
+        float act[kResidentFloatingRows], w[kResidentFloatingLaneParts];
+        const auto fetch = [&](unsigned start) {
             const unsigned k = start + thread;
 #pragma unroll
             for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
-                tile[r][thread] = r < liveRows && k < reduction ? input(firstRow + r, k) : 0.0f;
+                act[r] = r < liveRows && k < reduction ? input(firstRow + r, k) : 0.0f;
+#pragma unroll
+            for (unsigned part = 0u; part < kResidentFloatingLaneParts; ++part)
+            {
+                const unsigned staged = lane + part * 32u;
+                w[part] = owns && start + staged < reduction ? fp::readWeight<Format>(p.floating, weight + start + staged) : 0.0f;
+            }
+        };
+        fetch(0u);
+        for (unsigned start = 0u; start < reduction; start += kResidentProjectionThreads)
+        {
+#pragma unroll
+            for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
+                tile[r][thread] = act[r];
+            float current[kResidentFloatingLaneParts];
+#pragma unroll
+            for (unsigned part = 0u; part < kResidentFloatingLaneParts; ++part) current[part] = w[part];
             __syncthreads();
+            if (start + kResidentProjectionThreads < reduction) fetch(start + kResidentProjectionThreads);
             if (owns)
             {
 #pragma unroll
@@ -155,10 +174,9 @@ namespace llaminar2::cuda::resident_projection
                     const unsigned staged = lane + part * 32u;
                     if (start + staged < reduction)
                     {
-                        const float w = fp::readWeight<Format>(p.floating, weight + start + staged);
 #pragma unroll
                         for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
-                            chains[r][part] += tile[r][staged] * w;
+                            chains[r][part] += tile[r][staged] * current[part];
                     }
                 }
             }
