@@ -124,66 +124,115 @@ namespace llaminar2::cuda::resident_fixed_k_double::wide
 constexpr unsigned rows = 32, columns = 64, kStage = 32;
 
 /** @brief CTA-exclusive staged K32 operands; same footprint as Scratch. */
-struct Scratch
+struct alignas(16) Scratch
 {
     float a[rows][kStage];
     std::uint16_t b[columns][kStage];
 };
 static_assert(sizeof(Scratch) == 8192);
 
+/** @brief One thread's share of one staged K32 slice: 4 activations and 8 weights. */
+struct Stage
+{
+    float a[4];
+    std::uint16_t b[8];
+};
+
+/** @brief Fetch stage @p s (K32 slice) into registers; exact zeros for absent rows/columns/K. */
+__device__ __forceinline__ void fetch(Stage &st, const Projection &p, const std::uint16_t *weights, unsigned s,
+    unsigned firstRow, unsigned liveRows, unsigned firstColumn, bool vector)
+{
+    const unsigned tid = threadIdx.x, n = p.columns, k = p.reduction, base = s * kStage;
+    const unsigned r = tid / 8u, x4 = tid % 8u * 4u, c = tid / 4u, x8 = tid % 4u * 8u;
+    const float *a = p.activation + static_cast<std::size_t>(firstRow + r) * p.activation_stride + base + x4;
+    const auto *b = weights + static_cast<std::size_t>(firstColumn + c) * k + base + x8;
+    const bool rowLive = r < liveRows, colLive = firstColumn + c < n;
+    if (vector)
+    {
+        // k % 8 == 0 and 16-byte aligned bases: a stage is either fully inside K or fully outside.
+        const bool inK = base + x4 < k;
+        const float4 va = rowLive && inK ? *reinterpret_cast<const float4 *>(a) : make_float4(0.f, 0.f, 0.f, 0.f);
+        st.a[0] = va.x; st.a[1] = va.y; st.a[2] = va.z; st.a[3] = va.w;
+        const uint4 vb = colLive && base + x8 < k ? *reinterpret_cast<const uint4 *>(b) : make_uint4(0u, 0u, 0u, 0u);
+        const std::uint32_t w[4] = {vb.x, vb.y, vb.z, vb.w};
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i)
+        {
+            st.b[2 * i] = static_cast<std::uint16_t>(w[i] & 0xffffu);
+            st.b[2 * i + 1] = static_cast<std::uint16_t>(w[i] >> 16);
+        }
+        return;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+        st.a[i] = rowLive && base + x4 + i < k ? a[i] : 0.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i)
+        st.b[i] = colLive && base + x8 + i < k ? b[i] : std::uint16_t{0};
+}
+
+/** @brief Publish a fetched stage into the swizzled bank (same layout as the scalar staging). */
+__device__ __forceinline__ void store(const Stage &st, Scratch &bank)
+{
+    const unsigned tid = threadIdx.x;
+    const unsigned r = tid / 8u, x4 = tid % 8u * 4u, c = tid / 4u, x8 = tid % 4u * 8u;
+    // XOR with a multiple of four keeps each aligned group of four contiguous.
+    *reinterpret_cast<float4 *>(&bank.a[r][x4 ^ ((r & 7u) * 4u)]) = make_float4(st.a[0], st.a[1], st.a[2], st.a[3]);
+#pragma unroll
+    for (unsigned h = 0; h < 2u; ++h)
+    {
+        const unsigned x = (x8 + 4u * h) ^ ((c & 7u) * 4u);
+        *reinterpret_cast<uint2 *>(&bank.b[c][x]) = make_uint2(
+            static_cast<std::uint32_t>(st.b[4 * h]) | (static_cast<std::uint32_t>(st.b[4 * h + 1]) << 16),
+            static_cast<std::uint32_t>(st.b[4 * h + 2]) | (static_cast<std::uint32_t>(st.b[4 * h + 3]) << 16));
+    }
+}
+
 __device__ __forceinline__ void bf16Tile(const Projection &p,
     unsigned firstRow, unsigned liveRows, unsigned firstColumn, Scratch &bank)
 {
     const auto *weights = static_cast<const std::uint16_t *>(p.weight);
-    const unsigned n = p.columns, k = p.reduction;
+    const unsigned k = p.reduction;
     const unsigned tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
     const unsigned rowBase = warp / 4u * 16u, colBase = warp % 4u * 16u;
     const unsigned kLane = lane % 4u, quad = lane / 4u;
     const auto blocks = contract::halfMMABlocks(static_cast<int>(k));
+    const bool vector = k % 8u == 0u && p.activation_stride % 4u == 0u &&
+        reinterpret_cast<std::uintptr_t>(p.activation) % 16u == 0u && reinterpret_cast<std::uintptr_t>(weights) % 16u == 0u;
+    const unsigned stages = static_cast<unsigned>(blocks) * (kBlock / kStage);
+    Stage next;
+    if (stages) fetch(next, p, weights, 0u, firstRow, liveRows, firstColumn, vector);
+    unsigned s = 0;
     float f[2][2][2] = {};
     for (int partition = 0; partition < contract::kPartitions; ++partition)
     {
         double d[2][2][2] = {};
-        for (int kb = contract::partitionBegin(partition, blocks);
-             kb < contract::partitionBegin(partition + 1, blocks); ++kb)
+        const unsigned end = static_cast<unsigned>(contract::partitionBegin(partition + 1, blocks)) * (kBlock / kStage);
+        for (; s < end; ++s)
         {
-            for (unsigned half = 0; half < kBlock / kStage; ++half)
+            __syncthreads(); // every reader of the previous stage is done
+            store(next, bank);
+            __syncthreads();
+            if (s + 1u < stages) fetch(next, p, weights, s + 1u, firstRow, liveRows, firstColumn, vector);
+#pragma unroll
+            for (unsigned unit = 0; unit < kStage / 4u; ++unit)
             {
-                const unsigned base = static_cast<unsigned>(kb) * kBlock + half * kStage;
-                for (unsigned i = tid; i < rows * kStage; i += 256u)
+                const unsigned x = unit * 4u + kLane;
+                double a[2], b[2];
+#pragma unroll
+                for (unsigned i = 0; i < 2u; ++i)
                 {
-                    const unsigned r = i / kStage, x = i % kStage, dk = base + x;
-                    bank.a[r][x ^ ((r & 7u) * 4u)] = r < liveRows && dk < k
-                        ? p.activation[static_cast<std::size_t>(firstRow + r) * p.activation_stride + dk] : 0.0f;
+                    const unsigned r = rowBase + i * 8u + quad, c = colBase + i * 8u + quad;
+                    const float fA = bank.a[r][x ^ ((r & 7u) * 4u)];
+                    const float fB = __uint_as_float(static_cast<std::uint32_t>(bank.b[c][x ^ ((c & 7u) * 4u)]) << 16);
+                    asm("cvt.f64.f32 %0, %1;" : "=d"(a[i]) : "f"(fA));
+                    asm("cvt.f64.f32 %0, %1;" : "=d"(b[i]) : "f"(fB));
                 }
-                for (unsigned i = tid; i < columns * kStage; i += 256u)
-                {
-                    const unsigned c = i / kStage, x = i % kStage, dk = base + x, col = firstColumn + c;
-                    bank.b[c][x ^ ((c & 7u) * 4u)] = col < n && dk < k
-                        ? weights[static_cast<std::size_t>(col) * k + dk] : std::uint16_t{0};
-                }
-                __syncthreads();
 #pragma unroll
-                for (unsigned unit = 0; unit < kStage / 4u; ++unit)
-                {
-                    const unsigned x = unit * 4u + kLane;
-                    double a[2], b[2];
+                for (unsigned i = 0; i < 2u; ++i)
 #pragma unroll
-                    for (unsigned i = 0; i < 2u; ++i)
-                    {
-                        const unsigned r = rowBase + i * 8u + quad, c = colBase + i * 8u + quad;
-                        const float fA = bank.a[r][x ^ ((r & 7u) * 4u)];
-                        const float fB = __uint_as_float(static_cast<std::uint32_t>(bank.b[c][x ^ ((c & 7u) * 4u)]) << 16);
-                        asm("cvt.f64.f32 %0, %1;" : "=d"(a[i]) : "f"(fA));
-                        asm("cvt.f64.f32 %0, %1;" : "=d"(b[i]) : "f"(fB));
-                    }
-#pragma unroll
-                    for (unsigned i = 0; i < 2u; ++i)
-#pragma unroll
-                        for (unsigned j = 0; j < 2u; ++j)
-                            mma(d[i][j][0], d[i][j][1], a[i], b[j]);
-                }
-                __syncthreads();
+                    for (unsigned j = 0; j < 2u; ++j)
+                        mma(d[i][j][0], d[i][j][1], a[i], b[j]);
             }
         }
 #pragma unroll
@@ -197,6 +246,9 @@ __device__ __forceinline__ void bf16Tile(const Projection &p,
                     f[i][j][e] = partition == 0 ? u : __fadd_rn(f[i][j][e], u);
                 }
     }
+    // The caller may reuse the bank for its next task only after all readers finish.
+    __syncthreads();
+    const unsigned n = p.columns;
 #pragma unroll
     for (unsigned i = 0; i < 2u; ++i)
     {
