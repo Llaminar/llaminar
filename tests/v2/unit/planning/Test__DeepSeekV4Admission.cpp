@@ -415,6 +415,8 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
                 ASSERT_NE(slot, graphLayout.entries().end());
                 ASSERT_NE(claim, admitted.entries().end());
                 EXPECT_EQ(slot->descriptor.shape, claim->descriptor.shape) << declaration.spec.name;
+                if (declaration.id == BufferId::DSV4_IMAGE_BANK || declaration.id == BufferId::DSV4_IMAGE_ROW_MAP)
+                    EXPECT_EQ(slot->descriptor.storage, BufferDescriptor::StoragePolicy::DeviceOnly);
             }
             const auto &formula = resolver.custom_formulas;
             const auto groups = 8 / width + (assignment.local_rank < 8 % width);

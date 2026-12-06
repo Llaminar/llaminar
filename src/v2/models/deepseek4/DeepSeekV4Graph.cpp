@@ -127,8 +127,11 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
                           BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE,
                           BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE})
         resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
-    // All model-declared scratch is produced by the graph, including embedding
-    // output rows (the separate image bank and map have request producers).
+    // Image request producers publish directly to the participant bank/map
+    // from explicit staging or the rooted device encoder, not host mirrors.
+    for (const auto id : {BufferId::DSV4_IMAGE_BANK, BufferId::DSV4_IMAGE_ROW_MAP})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // All model-declared scratch is produced by the graph, including embedding output rows.
     for (const auto &entry : deepSeekV4BufferDeclarations())
         if (entry.spec.semantic == BufferSemantic::Scratch)
             resolver.gpu_root_storage.emplace(entry.id, BufferDescriptor::StoragePolicy::DeviceOnly);
@@ -545,7 +548,7 @@ void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publi
     if (bank)
         for (TensorBase *root : {bank->rows, bank->map})
         {
-            TransferEngine::allocateDeviceStorage(root, device);
+            TransferEngine::prepareDeviceOutput(root, device, publicationStream);
             kernels->zeroBank(root->gpu_data_ptr(), root->size_bytes(), publicationStream);
             TransferEngine::publishDeviceWrite(root, device, publicationStream);
         }
