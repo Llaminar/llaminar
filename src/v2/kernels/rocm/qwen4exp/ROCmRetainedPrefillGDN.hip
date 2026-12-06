@@ -198,7 +198,7 @@ hipError_t prepareROCmRetainedPrefillGDN(
     bound.scratch_off[kOffWyW] = L.wy_w_off;
     bound.scratch_off[kOffWyU] = L.wy_u_off;
     bound.scratch_off[kOffWyQkt] = L.wy_qkt_off;
-    bound.scratch_off[kOffWySh] = L.wy_sh_off;
+    bound.scratch_off[kOffWyTmp] = L.wy_tmp_off;
     bound.scratch_off[kOffWyG] = L.wy_g_off;
     if (is_general)
     {

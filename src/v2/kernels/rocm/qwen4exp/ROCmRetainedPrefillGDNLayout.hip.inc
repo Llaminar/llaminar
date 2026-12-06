@@ -138,7 +138,7 @@ namespace
         kOffWyW = 15,
         kOffWyU = 16,
         kOffWyQkt = 17,
-        kOffWySh = 18,
+        kOffWyTmp = 18,
         kOffWyG = 19,
     };
 
@@ -158,7 +158,7 @@ namespace
         std::size_t down_ps_off = 0;
         std::size_t down_rs_off = 0;
         std::size_t overlay_a_end = 0;
-        // Overlay B (Phases 5-7: GDN conv/rec/out)
+        // Overlay B (Phases 5-7: GDN conv/rec/out; zero S_hist — fused carry-readout keeps S resident in LDS)
         std::size_t q_norm_off = 0;
         std::size_t k_norm_off = 0;
         std::size_t gdn_out_q8_off = 0;
@@ -167,7 +167,7 @@ namespace
         std::size_t wy_w_off = 0;
         std::size_t wy_u_off = 0;
         std::size_t wy_qkt_off = 0;
-        std::size_t wy_sh_off = 0;
+        std::size_t wy_tmp_off = 0;
         std::size_t wy_g_off = 0;
         std::size_t overlay_b_end = 0;
         std::size_t total_bytes = 0;
@@ -215,7 +215,11 @@ namespace
         L.wy_w_off = b; b += align64(ch_total * 64u * 128u * sizeof(float));
         L.wy_u_off = b; b += align64(ch_total * 64u * 128u * sizeof(float));
         L.wy_qkt_off = b; b += align64(ch_total * 64u * 64u * sizeof(float));
-        L.wy_sh_off = b; b += align64(ch_total * 128u * 128u * sizeof(float));
+        // Zero-S_hist WY temporary scratch: holds L_inv [64x64] + Beta [64] per (chunk, head);
+        // Phase 6a0 Gram overlays unused wy_w when nk <= nv (always true for GQA/MHA), or extends wy_tmp if nk > nv.
+        const std::size_t wy_tmp_floats = ch_total * (64u * 64u + 64u) +
+            ((nk > nv) ? (2u * nc * nk * 64u * 64u) : 0u);
+        L.wy_tmp_off = b; b += align64(wy_tmp_floats * sizeof(float));
         L.wy_g_off = b; b += align64(ch_total * static_cast<std::size_t>(kWyGMetaStride) * sizeof(float));
         L.overlay_b_end = b;
 
@@ -345,21 +349,25 @@ namespace
         {
             struct
             {
-                alignas(16) float4 sS[128][4];      //  8,192 B
-                alignas(16) float4 sW[2][16][17];   //  8,704 B -> 16,896 B <= 21,504 B!
-            } a;
+                alignas(16) float4 sS[128][4];         //  8,192 B (incoming S_c[k][v], BV=16 -> 96 CTAs = 1 wave on 4xMI50!)
+                alignas(16) float2 sWQ[16][65];        //  8,320 B (BK=16 packed {W, Q}, 100% 64B cache-line coalesced, 0 bank conflicts!)
+            } a; // 8,192 + 8,320 = 16,512 B <= 21,504 B!
             struct
             {
-                alignas(16) float4 sU[64][4];       //  4,096 B
-                alignas(16) float4 sK[2][16][32];   // 16,384 B -> 20,480 B <= 21,504 B!
-            } b;
-        } wy_state; // 20,480 B (topology-general 0-ULP bit-exact BV=16 double-buffered Phase A + BJ=16 Phase B!)
+                alignas(16) float4 sU[64][4];          //  4,096 B (resident U_corr[64][16]!)
+                union
+                {
+                    alignas(16) float sQKT[64][65];    // 16,640 B (lower-tri M_c[64][65], 0 bank conflicts!)
+                    alignas(16) float4 sK[2][16][32];  // 16,384 B (double-buffered BJ=16 K_dec tile)
+                };
+            } b; // 4,096 + 16,640 = 20,736 B <= 21,504 B!
+        } wy_state; // 20,736 B (zero-S_hist 0-ULP BV=16 BK=16 fused carry + readout, 3 CTAs/CU on gfx906!)
         struct
         {
             alignas(16) float4 sA[2][16][17];
             alignas(16) float4 sB[2][16][17];
             float sSc[64];
-        } wy_out; // 17,664 B (native alignas(16) float4 -> ds_read_b128!)
+        } wy_out; // 17,664 B (used by phase6a2WYBuildWU; native alignas(16) float4 -> ds_read_b128!)
         struct
         {
 #if defined(__GFX9__)

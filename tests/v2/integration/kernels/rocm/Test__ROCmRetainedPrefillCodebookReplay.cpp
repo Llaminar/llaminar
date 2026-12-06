@@ -569,9 +569,10 @@ namespace
         const std::size_t scratch_bytes = gdn::retainedROCmPrefillGDNScratchBytes(M, H, R, n_k, n_v);
         DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
 
+        namespace pgdn = llaminar2::rocm::retained_prefill_gdn;
         auto makeOp = [](const DeviceNativeQuantisedMatrixDesc &desc, int n, int k) {
-            gdn::PrefillProjectionOperand op{};
-            op.encoding = gdn::WeightEncoding::NativeQuantised;
+            pgdn::PrefillProjectionOperand op{};
+            op.encoding = pgdn::WeightEncoding::NativeQuantised;
             op.quantised = desc;
             op.n = n;
             op.k = k;
@@ -1239,5 +1240,331 @@ TEST(ROCmRetainedPrefillCodebookReplay, SyntheticQFNGeometrySpeedupVsShardGen)
             EXPECT_LT(fast_ms, compat_ms) << c.label << " specialized shard must beat ShardGen";
         }
         std::fflush(stdout);
+    });
+}
+
+TEST(ROCmRetainedPrefillCodebookReplay, GDNZeroSHistFusedWYMatchesStagedReferenceBitExact)
+{
+    if (!ensureROCmDevice0Ready()) GTEST_SKIP() << "No ROCm device 0 available";
+    const DeviceId device = DeviceId::rocm(kTestDeviceOrdinal);
+    auto worker = GPUDeviceContextPool::instance().retainAMDContext(kTestDeviceOrdinal);
+    worker->submitAndWait([&] {
+        ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+        ScopedHipStream stream;
+
+        constexpr int H = 512, R = 128, n_k = 2, n_v = 6; // 3 sibling V heads per K head (QFN GQA ratio!)
+        constexpr int DK = 128, DV = 128, C = 64, kGMetaStride = 132;
+        constexpr int N_qkv = (2 * n_k + n_v) * 128;
+        constexpr int N_z = n_v * 128;
+
+        auto hc_dn = prepareMatrix("Q8_0", R, 4 * H, 4101, device, "wy.hcdn");
+        auto hc_up = prepareMatrix("Q8_0", 4 * H, R, 4102, device, "wy.hcup");
+        auto w_qkv = prepareMatrix("Q8_0", N_qkv, H, 4103, device, "wy.qkv");
+        auto w_z = prepareMatrix("Q8_0", N_z, H, 4104, device, "wy.z");
+        auto ssm_out = prepareMatrix("Q8_0", H, N_z, 4105, device, "wy.out");
+
+        namespace pgdn = llaminar2::rocm::retained_prefill_gdn;
+        auto makeOp = [](const DeviceNativeQuantisedMatrixDesc &desc, int n, int k) {
+            pgdn::PrefillProjectionOperand op{};
+            op.encoding = pgdn::WeightEncoding::NativeQuantised;
+            op.quantised = desc;
+            op.n = n;
+            op.k = k;
+            return op;
+        };
+
+        // Verify both full-chunk multiple (M=256 = 4x64) and partial tail chunk (M=211 = 3x64 + 19).
+        for (int M : {256, 211})
+        {
+            const uint32_t seed_base = 5000u + static_cast<uint32_t>(M) * 13u;
+            const int nc = (M + C - 1) / C;
+            const std::size_t ch_total = static_cast<std::size_t>(nc) * n_v;
+
+            DeviceBuf<float> d_trunk(static_cast<std::size_t>(M) * 4 * H);
+            DeviceBuf<float> d_norm_gain(4 * H);
+            DeviceBuf<float> d_norm_out(static_cast<std::size_t>(M) * 4 * H);
+            DeviceBuf<float> d_raw_down(static_cast<std::size_t>(M) * R);
+            DeviceBuf<float> d_act_down(static_cast<std::size_t>(M) * R);
+            DeviceBuf<float> d_read_logits(static_cast<std::size_t>(M) * 4 * H);
+            DeviceBuf<float> d_mixed(static_cast<std::size_t>(M) * H);
+            DeviceBuf<uint16_t> d_wa(static_cast<std::size_t>(n_v) * H);
+            DeviceBuf<uint16_t> d_wb(static_cast<std::size_t>(n_v) * H);
+            DeviceBuf<float> d_qkv_out(static_cast<std::size_t>(M) * N_qkv);
+            DeviceBuf<float> d_z_out(static_cast<std::size_t>(M) * N_z);
+            DeviceBuf<float> d_a_out(static_cast<std::size_t>(M) * n_v);
+            DeviceBuf<float> d_b_out(static_cast<std::size_t>(M) * n_v);
+            DeviceBuf<float> d_conv_w(static_cast<std::size_t>(N_qkv) * 4);
+            DeviceBuf<float> d_conv_state(static_cast<std::size_t>(N_qkv) * 3);
+            DeviceBuf<float> d_gdn_in(static_cast<std::size_t>(M) * N_qkv);
+            DeviceBuf<float> d_a_log(n_v);
+            DeviceBuf<float> d_dt_bias(n_v);
+            DeviceBuf<float> d_rec_state(static_cast<std::size_t>(n_v) * DV * DK);
+            DeviceBuf<float> d_attn_out(static_cast<std::size_t>(M) * N_z);
+            DeviceBuf<float> d_ssm_gamma(DV);
+            DeviceBuf<float> d_attn_proj_out(static_cast<std::size_t>(M) * H);
+            DeviceBuf<int32_t> d_live_rows(1);
+
+            const auto h_init_state = makeDeterministicFloats(d_rec_state.count, seed_base + 1, 0.25f);
+            const auto h_init_conv = makeDeterministicFloats(d_conv_state.count, seed_base + 2, 0.15f);
+            d_trunk.upload(makeDeterministicFloats(d_trunk.count, seed_base + 11, 0.12f), stream.stream);
+            d_norm_gain.upload(std::vector<float>(4 * H, 1.0f), stream.stream);
+            d_wa.upload(floatToFp16Bits(makeDeterministicFloats(d_wa.count, seed_base + 12, 0.08f)), stream.stream);
+            d_wb.upload(floatToFp16Bits(makeDeterministicFloats(d_wb.count, seed_base + 13, 0.15f)), stream.stream);
+            d_conv_w.upload(makeDeterministicFloats(d_conv_w.count, seed_base + 14, 0.25f), stream.stream);
+            std::vector<float> h_a_log(n_v), h_dt_bias(n_v);
+            for (int h = 0; h < n_v; ++h)
+            {
+                h_a_log[h] = -0.35f - 0.1f * static_cast<float>(h);
+                h_dt_bias[h] = -0.2f + 0.15f * static_cast<float>(h);
+            }
+            d_a_log.upload(h_a_log, stream.stream);
+            d_dt_bias.upload(h_dt_bias, stream.stream);
+            d_ssm_gamma.upload(std::vector<float>(DV, 1.0f), stream.stream);
+            d_live_rows.upload(std::vector<int32_t>{M}, stream.stream);
+
+            const std::size_t scratch_bytes = pgdn::retainedROCmPrefillGDNScratchBytes(M, H, R, n_k, n_v);
+            DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+            d_scratch.zero(stream.stream);
+
+            pgdn::PrefillGDNInvocation inv{};
+            inv.row_capacity = M;
+            inv.live_rows = d_live_rows.ptr;
+            inv.hidden = H;
+            inv.low_rank = R;
+            inv.has_previous_write = false;
+            inv.trunk_out = d_trunk.ptr;
+            inv.norm_gain = d_norm_gain.ptr;
+            inv.normalized_out = d_norm_out.ptr;
+            inv.hc_down = makeOp(hc_dn.desc, R, 4 * H);
+            inv.raw_down_out = d_raw_down.ptr;
+            inv.activated_down_out = d_act_down.ptr;
+            inv.hc_up = makeOp(hc_up.desc, 4 * H, R);
+            inv.read_logits_out = d_read_logits.ptr;
+            inv.mixed_out = d_mixed.ptr;
+            inv.w_qkv = makeOp(w_qkv.desc, N_qkv, H);
+            inv.w_z = makeOp(w_z.desc, N_z, H);
+            inv.w_a.encoding = pgdn::WeightEncoding::FP16;
+            inv.w_a.floating_weights = d_wa.ptr;
+            inv.w_a.n = n_v;
+            inv.w_a.k = H;
+            inv.w_b.encoding = pgdn::WeightEncoding::FP16;
+            inv.w_b.floating_weights = d_wb.ptr;
+            inv.w_b.n = n_v;
+            inv.w_b.k = H;
+            inv.qkv_out = d_qkv_out.ptr;
+            inv.z_out = d_z_out.ptr;
+            inv.a_out = d_a_out.ptr;
+            inv.b_out = d_b_out.ptr;
+            inv.conv_weight = d_conv_w.ptr;
+            inv.conv_state = d_conv_state.ptr;
+            inv.gdn_recurrence_in = d_gdn_in.ptr;
+            inv.A_log = d_a_log.ptr;
+            inv.dt_bias = d_dt_bias.ptr;
+            inv.recurrence_state = d_rec_state.ptr;
+            inv.attn_output = d_attn_out.ptr;
+            inv.ssm_norm_gamma = d_ssm_gamma.ptr;
+            inv.n_k_heads = n_k;
+            inv.n_v_heads = n_v;
+            inv.use_qk_l2norm = true;
+            // Production mode: Phase 6d skips overwriting attn_output so d_attn_out retains raw WY O_c.
+            inv.skip_attn_output_store = true;
+            inv.ssm_out = makeOp(ssm_out.desc, H, N_z);
+            inv.attn_proj_out = d_attn_proj_out.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+
+            pgdn::PrefillGDNAdmission adm{};
+            ASSERT_EQ(pgdn::prepareROCmRetainedPrefillGDN(inv, kTestDeviceOrdinal, adm), hipSuccess) << "M=" << M;
+            EXPECT_FALSE(adm.general_codebooks);
+
+            d_conv_state.upload(h_init_conv, stream.stream);
+            d_rec_state.upload(h_init_state, stream.stream);
+            d_attn_out.zero(stream.stream);
+            ASSERT_EQ(pgdn::launchROCmRetainedPrefillGDN(adm, stream.stream), hipSuccess);
+
+            const auto gpu_out = d_attn_out.download(stream.stream);
+            const auto gpu_state = d_rec_state.download(stream.stream);
+            const auto scratch_host = d_scratch.download(stream.stream);
+
+            auto readScratchFloats = [&](int idx, std::size_t count) {
+                std::vector<float> buf(count);
+                std::memcpy(buf.data(), scratch_host.data() + adm.invocation.scratch_off[idx], count * sizeof(float));
+                return buf;
+            };
+            const auto h_q_norm = readScratchFloats(10, static_cast<std::size_t>(M) * n_k * DK);
+            const auto h_k_norm = readScratchFloats(11, static_cast<std::size_t>(M) * n_k * DK);
+            const auto h_w = readScratchFloats(15, ch_total * C * DK);
+            const auto h_u0 = readScratchFloats(16, ch_total * C * DV);
+            const auto h_qkt = readScratchFloats(17, ch_total * C * C);
+            const auto h_g = readScratchFloats(19, ch_total * kGMetaStride);
+            const auto h_gdn_in = d_gdn_in.download(stream.stream);
+            const auto h_a_out = d_a_out.download(stream.stream);
+            const auto h_b_out = d_b_out.download(stream.stream);
+
+            // 1. Exact FP32 staged-S_hist WY oracle (explicit S_hist save + separate full-square readout):
+            //    must agree on 0/N output words AND 0/N final-state words!
+            std::vector<float> ref_state = h_init_state; // [n_v, DV, DK] ValueMajor
+            std::vector<float> s_hist(ch_total * DK * DV, 0.0f);
+            std::vector<float> u_corr(ch_total * C * DV, 0.0f);
+            for (int h = 0; h < n_v; ++h)
+            {
+                const int kh = h % n_k;
+                std::vector<float> S(DK * DV); // S[k, v]
+                for (int v = 0; v < DV; ++v)
+                    for (int k = 0; k < DK; ++k)
+                        S[k * DV + v] = ref_state[(static_cast<std::size_t>(h) * DV + v) * DK + k];
+
+                for (int cid = 0; cid < nc; ++cid)
+                {
+                    const int t0 = cid * C;
+                    const int clen = std::min(C, M - t0);
+                    const std::size_t ch_idx = static_cast<std::size_t>(cid) * n_v + h;
+                    const float *w_src = h_w.data() + ch_idx * C * DK;
+                    const float *u0_src = h_u0.data() + ch_idx * C * DV;
+                    const float *gm = h_g.data() + ch_idx * kGMetaStride;
+                    float *sh_dst = s_hist.data() + ch_idx * DK * DV;
+                    float *uc_dst = u_corr.data() + ch_idx * C * DV;
+
+                    // Staged save of incoming S to S_hist.
+                    std::memcpy(sh_dst, S.data(), static_cast<std::size_t>(DK) * DV * sizeof(float));
+
+                    // U_corr = U0 - W @ S (exact sequential k=0..127 fmaf).
+                    for (int r = 0; r < clen; ++r)
+                    {
+                        for (int v = 0; v < DV; ++v)
+                        {
+                            float acc = 0.0f;
+                            for (int k = 0; k < DK; ++k)
+                                acc = std::fmaf(w_src[r * DK + k], S[k * DV + v], acc);
+                            uc_dst[r * DV + v] = u0_src[r * DV + v] - acc;
+                        }
+                    }
+
+                    // S' = exp(g_end) * S + K_dec^T @ U_corr.
+                    const float cdec = gm[2 * C];
+                    for (int k = 0; k < DK; ++k)
+                    {
+                        for (int v = 0; v < DV; ++v)
+                        {
+                            float sr = S[k * DV + v] * cdec;
+                            for (int j = 0; j < clen; ++j)
+                            {
+                                const float kd = gm[C + j];
+                                const float kj = h_k_norm[(static_cast<std::size_t>(t0 + j) * n_k + kh) * DK + k] * kd;
+                                sr = std::fmaf(kj, uc_dst[j * DV + v], sr);
+                            }
+                            S[k * DV + v] = sr;
+                        }
+                    }
+                }
+                for (int v = 0; v < DV; ++v)
+                    for (int k = 0; k < DK; ++k)
+                        ref_state[(static_cast<std::size_t>(h) * DV + v) * DK + k] = S[k * DV + v];
+            }
+
+            // Separate staged readout pass over S_hist and full-square M_c @ U_corr (j = 0..clen-1).
+            std::vector<float> ref_out(static_cast<std::size_t>(M) * N_z, 0.0f);
+            for (int cid = 0; cid < nc; ++cid)
+            {
+                const int t0 = cid * C;
+                const int clen = std::min(C, M - t0);
+                for (int h = 0; h < n_v; ++h)
+                {
+                    const int kh = h % n_k;
+                    const std::size_t ch_idx = static_cast<std::size_t>(cid) * n_v + h;
+                    const float *sh_src = s_hist.data() + ch_idx * DK * DV;
+                    const float *qkt_src = h_qkt.data() + ch_idx * C * C;
+                    const float *uc_src = u_corr.data() + ch_idx * C * DV;
+                    const float *gm = h_g.data() + ch_idx * kGMetaStride;
+                    for (int r = 0; r < clen; ++r)
+                    {
+                        const float eg = gm[r];
+                        for (int v = 0; v < DV; ++v)
+                        {
+                            float acc = 0.0f;
+                            for (int k = 0; k < DK; ++k)
+                                acc = std::fmaf(h_q_norm[(static_cast<std::size_t>(t0 + r) * n_k + kh) * DK + k],
+                                                sh_src[k * DV + v], acc);
+                            acc *= eg;
+                            for (int j = 0; j < clen; ++j)
+                                acc = std::fmaf(qkt_src[r * C + j], uc_src[j * DV + v], acc);
+                            ref_out[(static_cast<std::size_t>(t0 + r) * n_v + h) * DV + v] = acc;
+                        }
+                    }
+                }
+            }
+
+            std::size_t diff_out_words = 0;
+            for (std::size_t i = 0; i < gpu_out.size(); ++i)
+            {
+                std::uint32_t a = 0, b = 0;
+                std::memcpy(&a, &gpu_out[i], sizeof(a));
+                std::memcpy(&b, &ref_out[i], sizeof(b));
+                if (a != b) ++diff_out_words;
+            }
+            std::size_t diff_state_words = 0;
+            for (std::size_t i = 0; i < gpu_state.size(); ++i)
+            {
+                std::uint32_t a = 0, b = 0;
+                std::memcpy(&a, &gpu_state[i], sizeof(a));
+                std::memcpy(&b, &ref_state[i], sizeof(b));
+                if (a != b) ++diff_state_words;
+            }
+            EXPECT_EQ(diff_out_words, 0u) << "M=" << M << " fused zero-S_hist WY differed on output words vs staged WY";
+            EXPECT_EQ(diff_state_words, 0u) << "M=" << M << " fused zero-S_hist WY differed on final-state words vs staged WY";
+
+            // 2. Independent FP64 token-serial GDN recurrence oracle proving strict lower-tri K*K Gram + block inverse.
+            std::vector<float> serial_out(static_cast<std::size_t>(M) * N_z, 0.0f);
+            std::vector<float> serial_state(static_cast<std::size_t>(n_v) * DV * DK, 0.0f);
+            const int v_in_off = 2 * n_k * DK;
+            for (int h = 0; h < n_v; ++h)
+            {
+                const int kh = h % n_k;
+                std::vector<double> S(static_cast<std::size_t>(DK) * DV);
+                for (int v = 0; v < DV; ++v)
+                    for (int k = 0; k < DK; ++k)
+                        S[static_cast<std::size_t>(k) * DV + v] =
+                            static_cast<double>(h_init_state[(static_cast<std::size_t>(h) * DV + v) * DK + k]);
+                for (int t = 0; t < M; ++t)
+                {
+                    const double x = static_cast<double>(h_a_out[static_cast<std::size_t>(t) * n_v + h]) +
+                                     static_cast<double>(h_dt_bias[h]);
+                    const double sp = (x > 20.0) ? x : std::log1p(std::exp(x));
+                    const double dec = std::exp(static_cast<double>(h_a_log[h]) * sp);
+                    const double bet = 1.0 / (1.0 + std::exp(-static_cast<double>(h_b_out[static_cast<std::size_t>(t) * n_v + h])));
+                    const float *qv = h_q_norm.data() + (static_cast<std::size_t>(t) * n_k + kh) * DK;
+                    const float *kv = h_k_norm.data() + (static_cast<std::size_t>(t) * n_k + kh) * DK;
+                    const float *vv = h_gdn_in.data() + static_cast<std::size_t>(t) * N_qkv + v_in_off + static_cast<std::size_t>(h) * DV;
+                    for (int v = 0; v < DV; ++v)
+                    {
+                        double pred = 0.0;
+                        for (int k = 0; k < DK; ++k)
+                        {
+                            S[static_cast<std::size_t>(k) * DV + v] *= dec;
+                            pred += S[static_cast<std::size_t>(k) * DV + v] * static_cast<double>(kv[k]);
+                        }
+                        const double corr = (static_cast<double>(vv[v]) - pred) * bet;
+                        double o = 0.0;
+                        for (int k = 0; k < DK; ++k)
+                        {
+                            S[static_cast<std::size_t>(k) * DV + v] += static_cast<double>(kv[k]) * corr;
+                            o += S[static_cast<std::size_t>(k) * DV + v] * static_cast<double>(qv[k]);
+                        }
+                        serial_out[(static_cast<std::size_t>(t) * n_v + h) * DV + v] = static_cast<float>(o);
+                    }
+                }
+                for (int v = 0; v < DV; ++v)
+                    for (int k = 0; k < DK; ++k)
+                        serial_state[(static_cast<std::size_t>(h) * DV + v) * DK + k] =
+                            static_cast<float>(S[static_cast<std::size_t>(k) * DV + v]);
+            }
+            const ParityStats out_st = computeParity(gpu_out, serial_out);
+            const ParityStats st_st = computeParity(gpu_state, serial_state);
+            EXPECT_TRUE(out_st.all_finite && st_st.all_finite) << "M=" << M;
+            EXPECT_GT(out_st.cos_sim, 0.999999) << "M=" << M << " out rel_l2=" << out_st.rel_l2 << " max_abs=" << out_st.max_abs;
+            EXPECT_LT(out_st.rel_l2, 1e-5) << "M=" << M << " out rel_l2=" << out_st.rel_l2 << " max_abs=" << out_st.max_abs;
+            EXPECT_GT(st_st.cos_sim, 0.999999) << "M=" << M << " state rel_l2=" << st_st.rel_l2 << " max_abs=" << st_st.max_abs;
+            EXPECT_LT(st_st.rel_l2, 1e-5) << "M=" << M << " state rel_l2=" << st_st.rel_l2 << " max_abs=" << st_st.max_abs;
+        }
     });
 }
