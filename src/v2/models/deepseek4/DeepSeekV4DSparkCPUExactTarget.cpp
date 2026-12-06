@@ -100,7 +100,7 @@ DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &or
     const auto &pending = storage.pending();
     require(device.is_cpu() && original.arena_ && original.prepared_weight_store_ && original.model_ctx_ &&
         original.weight_bindings_.get_layer_weights && capture && *capture && state && &state->cache() == &cache &&
-        active.n_layers == active.deepseek_v4->layers() && !active.deepseek_v4_cpu_verifier && !active.grouped_mtp_verifier &&
+        active.n_layers == active.deepseek_v4->layers() && !active.deepseek_v4_verifier && !active.grouped_mtp_verifier &&
         !active.compute_all_position_logits && device == pending->geometry().device &&
         active.max_seq_len == pending->bankLayout().contextLimit(),
         "requires its prepared paired target, exact cache and admitted activation rows");
@@ -112,7 +112,7 @@ DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &or
     auto grouped = active;
     grouped.grouped_mtp_verifier = true;
     grouped.compute_all_position_logits = true;
-    grouped.deepseek_v4_cpu_verifier = pending;
+    grouped.deepseek_v4_verifier = pending;
     verifier_ = std::make_unique<DeepSeekV4Graph>(grouped, original.mpi_ctx_);
     verifier_->setModelContext(original.model_ctx_);
     verifier_->setWeightBindings(original.weight_bindings_);

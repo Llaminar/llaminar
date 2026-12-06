@@ -167,6 +167,8 @@ private:
     void recordCUDA(const Select &, void *) const;
     void recordCUDA(const Attend &, void *) const;
 #endif
+    /** @brief Authenticate materialized bank addresses and exclude frontier aliasing before recording. */
+    void sealStorage();
     void *recordingStream_ = nullptr;
     const Frame frame_;
     const Operation operation_;

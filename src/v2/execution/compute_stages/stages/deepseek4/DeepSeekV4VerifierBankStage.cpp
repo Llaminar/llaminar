@@ -39,28 +39,30 @@ DeepSeekV4VerifierBankStage::DeepSeekV4VerifierBankStage(DeviceId participant, c
     std::visit([&](const auto &op) { declare(arena, op); }, operation_);
     std::vector<TensorBase *> roots;
     roots.reserve(ports_.size() + weights_.size());
-    const auto f = reinterpret_cast<std::uintptr_t>(frontier.data);
-    for (const auto &p : ports_)
-    {
-        const auto start = reinterpret_cast<std::uintptr_t>((device().is_cpu() ? p.root->raw_data() : p.root->gpu_data_ptr())) + p.offset;
-        require(start && (f < start ? start - f >= sizeof(std::int32_t) : f - start >= p.bytes),
-            "verifier activation intervals alias the frontier authority");
-        roots.push_back(p.root);
-    }
+    for (const auto &p : ports_) roots.push_back(p.root);
     for (const auto *w : weights_) roots.push_back(const_cast<TensorBase *>(w));
     storage_.emplace(participant, roots);
-    if (device().is_cpu()) storage_->seal();
+    if (device().is_cpu()) sealStorage();
 }
 
 template<TensorType Type>
 void DeepSeekV4VerifierBankStage::add(const BufferArena &arena, Qwen4ExpArenaBinding<Type> view, std::size_t bytes, Access access)
 {
     static_assert(Type == TensorType::FP32 || Type == TensorType::INT32);
-    require(view.buffer < BufferId::_COUNT && view.tensor && (device().is_cpu() ? view.tensor->raw_data() != nullptr : view.tensor->gpu_data_ptr() != nullptr) && view.tensor->home_device() == device() &&
-            arena.getTensor(view.buffer) == view.tensor && view.tensor->native_type() == Type &&
-            bytes && bytes % sizeof(std::uint32_t) == 0 && view.byteOffset % alignof(std::uint32_t) == 0 &&
-            view.byteOffset <= view.tensor->size_bytes() && bytes <= view.tensor->size_bytes() - view.byteOffset,
-            "typed arena interval exceeds its original root");
+    if (!(view.buffer < BufferId::_COUNT && view.tensor &&
+          (view.tensor->home_device() == device() ||
+            (device().is_cuda() && access == Access::Read && view.tensor->current_device() == device() &&
+             (view.buffer == BufferId::DSV4_RAW_RING || view.buffer == BufferId::DSV4_COMP_POOL ||
+              view.buffer == BufferId::DSV4_IDX_POOL || view.buffer == BufferId::DSV4_COMP_RING_KV ||
+              view.buffer == BufferId::DSV4_COMP_RING_SCORE || view.buffer == BufferId::DSV4_IDX_RING_KV ||
+              view.buffer == BufferId::DSV4_IDX_RING_SCORE))) &&
+          arena.getTensor(view.buffer) == view.tensor && view.tensor->native_type() == Type &&
+          bytes && bytes % sizeof(std::uint32_t) == 0 && view.byteOffset % alignof(std::uint32_t) == 0 &&
+          view.byteOffset <= view.tensor->size_bytes() && bytes <= view.tensor->size_bytes() - view.byteOffset))
+        throw std::invalid_argument(std::string("DeepSeek-V4 verifier bank interval has foreign geometry: ") +
+            bufferIdName(view.buffer) + " offset=" + std::to_string(view.byteOffset) + " bytes=" + std::to_string(bytes));
+    // Native activation addresses are authenticated by the cold storage seal,
+    // not by graph declaration: the ordinary arena may still be unmaterialized.
     for (const auto &other : ports_)
     {
         require((other.id == view.buffer) == (other.root == view.tensor), "ambiguous arena root identity");
@@ -241,12 +243,25 @@ bool DeepSeekV4VerifierBankStage::execute(IDeviceContext *context)
     return true;
 }
 
+void DeepSeekV4VerifierBankStage::sealStorage()
+{
+    const auto frontier = reinterpret_cast<std::uintptr_t>(frame_.originalFrontier.data);
+    for (const auto &p : ports_)
+    {
+        const auto *base = device().is_cpu() ? p.root->raw_data() : p.root->gpu_data_ptr();
+        const auto start = reinterpret_cast<std::uintptr_t>(base) + p.offset;
+        if (!base || (frontier < start ? start - frontier < sizeof(std::int32_t) : frontier - start < p.bytes))
+            throw std::invalid_argument(std::string("DeepSeek-V4 verifier bank has missing or aliased storage: ") + bufferIdName(p.id));
+    }
+    storage_->seal();
+}
+
 bool DeepSeekV4VerifierBankStage::prepareGraphLaunch(IDeviceContext *context, void *stream)
 {
     require(device().is_cuda() && context && context->deviceId() == device() &&
         reinterpret_cast<std::uintptr_t>(stream) > 2u && (!recordingStream_ || recordingStream_ == stream),
         "bank preparation requires its exact CUDA stream");
-    storage_->seal();
+    sealStorage();
     recordingStream_ = stream;
     return true;
 }

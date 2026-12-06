@@ -137,8 +137,8 @@ namespace llaminar2
         /// Exact DeepSeek-V4 metadata contract (Sinkhorn hyper-connections, compressed sparse
         /// attention, sqrt-softplus routing). Mutually exclusive with flash_next.
         std::shared_ptr<const DeepSeekV4Config> deepseek_v4;
-        /// Exact CPU DSpark tentative bank contract; null for ordinary target execution.
-        std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> deepseek_v4_cpu_verifier;
+        /// Exact participant-local DSpark tentative bank contract; null for ordinary target execution.
+        std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> deepseek_v4_verifier;
 
         /** @return Whether the residual stream is a widened multi-branch trunk. */
         [[nodiscard]] bool usesResidualTrunk() const noexcept { return flash_next || deepseek_v4; }

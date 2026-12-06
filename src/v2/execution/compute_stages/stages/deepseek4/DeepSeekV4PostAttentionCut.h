@@ -116,7 +116,7 @@ namespace llaminar2::deepseek4
 
     /** @brief Authenticate a complete resident post region without expanding or reassigning its expert policy. */
     [[nodiscard]] inline OriginalPostAttentionCut originalPostAttentionCut(ComputeGraph &graph,
-        DeviceId device, const PostAttentionFrontier &frontiers)
+        DeviceId device, const PostAttentionFrontier &frontiers, bool verifier = false)
     {
         const GraphComposer composer(graph);
         composer.requireMember(frontiers.ffnWrite, "DeepSeek-V4 native FFN frontier");
@@ -129,7 +129,18 @@ namespace llaminar2::deepseek4
         OriginalPostAttentionCut out;
         out.terminal = frontiers.ffnWrite;
         out.ffnWrite = ffn;
-        if (frontiers.ffnSum)
+        if (verifier)
+        {
+            composer.requireMember(frontiers.projection, "DeepSeek-V4 verifier output");
+            composer.requireMember(frontiers.attentionWrite, "DeepSeek-V4 verifier attention write");
+            const auto *attention = graph.getNode(frontiers.attentionWrite.name());
+            out.attentionWrite = dynamic_cast<const Prim *>(attention->stage.get());
+            if (frontiers.ffnSum || frontiers.projectionSum || !out.attentionWrite || attention->device != device ||
+                !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
+                !graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projection.name()))
+                throw std::invalid_argument("DeepSeek-V4 verifier FFN requires one local projected attention frontier");
+        }
+        else if (frontiers.ffnSum)
         {
             // wo_b has already been replaced by the original participant's
             // partial producer. Both real sums are outside this contraction.
@@ -162,7 +173,7 @@ namespace llaminar2::deepseek4
         if (visited.contains(frontiers.grouped.name()) || visited.contains(frontiers.projection.name()) ||
             (out.sum && visited.contains(frontiers.projectionSum.name())))
             throw std::invalid_argument("DeepSeek-V4 FFN bypasses its original attention trunk write");
-        if (!out.sum)
+        if (!out.sum && !verifier)
         {
             visited.insert(frontiers.grouped.name());
             visited.insert(frontiers.projection.name());

@@ -40,7 +40,7 @@ DSparkCPUAcceptedState::DSparkCPUAcceptedState(const DSparkCPUExactTargetFamily 
     DeepSeekV4VerifierBankReceipt receipt, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar)
     : arena_(*target.verifier_->arena()), receipt_(receipt), contextLimit_(target.verifier_->config().max_seq_len)
 {
-    const auto &pending = *target.verifier_->config().deepseek_v4_cpu_verifier;
+    const auto &pending = *target.verifier_->config().deepseek_v4_verifier;
     const int widths = pending.geometry().maxRows;
     const auto device = receipt.owner;
     require(sidecar && device.is_cpu() && sidecar->device() == device && pending.geometry().device == device &&

@@ -484,7 +484,7 @@ TEST(DeepSeekV4CPUVerifierTargetGraphContract, RefusesAnOrdinaryOrUnboundTargetF
     EXPECT_THROW((void)ordinary.buildForwardGraph(input, output), std::invalid_argument);
 
     const auto &m = *config.deepseek_v4;
-    config.deepseek_v4_cpu_verifier = std::make_shared<const DeepSeekV4VerifierWorkspace>(
+    config.deepseek_v4_verifier = std::make_shared<const DeepSeekV4VerifierWorkspace>(
         deepSeekV4ArchiveGeometry(m, config.max_seq_len),
         DeepSeekV4VerifierWorkspaceGeometry{config.default_device, 4, m.heads(), m.headDim(), m.indexerTopK()});
     EXPECT_THROW((void)DeepSeekV4Graph(config), std::invalid_argument);

@@ -137,11 +137,13 @@ struct DeepSeekV4VerifierBankProducers
         return Qwen4ExpIntBinding(tensor(slot.root), slot.root, slot.view.offsetBytes);
     };
     const auto committed = [&]<TensorType T>(const DeepSeekV4AuxiliaryState::ReadBank &bank, BufferId id) {
-        auto &root = tensor(id);
-        require(bank.buffer == id && bank.tensor == &root, "read lost its original admitted bank");
+        auto *root = dynamic_cast<TensorBase *>(arena.getTensor(id));
+        require(root && root->transferStorageOwner() == root && bank.buffer == id && bank.tensor == root &&
+            (device.is_cuda() ? root->current_device() == device : root->home_device() == device),
+            "read lost its original admitted bank or native participant");
         // The binding carries the original coherence identity. Verifier
         // stages consume it only as a read and write different pending roots.
-        return Qwen4ExpArenaBinding<T>(root, id, bank.byteOffset);
+        return Qwen4ExpArenaBinding<T>(*root, id, bank.byteOffset);
     };
     const auto carry = [&](const DeepSeekV4AuxiliaryState::ReadBank &bank, BufferId id) {
         return committed.template operator()<TensorType::FP32>(bank, id);

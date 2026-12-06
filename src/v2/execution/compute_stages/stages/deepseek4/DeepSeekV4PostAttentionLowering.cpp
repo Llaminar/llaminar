@@ -429,6 +429,9 @@ namespace
     };
 
     /** @brief Copy only original declarations; reusable preparation never runs any retired model arithmetic. */
+    struct ExactVerifierPostWidth { int rows; };
+    using PostRows = std::variant<AttentionIngressRows, ExactVerifierPostWidth>;
+
     class RetainedPackedPost final : public IComputeStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
         using Program = std::variant<backend::PackedDecodePostAttentionProgram, backend::PackedPrefillPostAttentionProgram>;
@@ -447,10 +450,10 @@ namespace
         };
     public:
         /** @brief Seal the original cut and preserve its external arena and prepared-weight contracts. */
-        RetainedPackedPost(DeviceId device, AttentionIngressRows rows, const ComputeGraph &graph,
+        RetainedPackedPost(DeviceId device, PostRows rows, const ComputeGraph &graph,
             const OriginalPostAttentionCut &cut, std::optional<DSparkPrefillHCTapeBinding> tape)
             : IComputeStage(device), rows_(std::move(rows)),
-              localAttention_(cut.sum ? std::nullopt : std::optional{LocalAttentionProjection{
+              localAttention_((cut.sum || verifier()) ? std::nullopt : std::optional{LocalAttentionProjection{
                   std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation),
                   originalPlainPostProjection(cut.output->getParams(), extent())}}),
               attention_(std::get<Primitive::HCWrite>(cut.attentionWrite->getParams().operation)),
@@ -459,7 +462,7 @@ namespace
               mix_(originalPlainPostProjection(cut.mix->getParams(), extent())),
               router_(cut.router->declaration()), shard_(cut.shard),
               expert_(cut.routed ? cut.routed->declaration() : MoEExpertComputeStage::Params{}),
-              decodeRoutedFormat_(prefill() ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
+              decodeRoutedFormat_((prefill() || verifier()) ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
               hosted_(cut.service ? std::optional{OriginalHostedPublication{cut.fold->params(), cut.dispatch->params(), cut.acquire->params()}}
                                   : std::nullopt), tape_(std::move(tape))
@@ -470,7 +473,7 @@ namespace
                 read_.hc > 0 && read_.hc <= 4 && read_.hidden % 32 == 0 &&
                 attention_.hidden == read_.hidden && terminal_.hidden == read_.hidden &&
                 attention_.hc == read_.hc && terminal_.hc == read_.hc &&
-                (shard_ || (std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation).output.tensor == cut.output->getParams().A &&
+                (shard_ || verifier() || (std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation).output.tensor == cut.output->getParams().A &&
                     attention_.block.tensor == cut.output->getParams().C &&
                     (!cut.sum || (!attention_.block.byteOffset && cut.output->getParams().c_buffer_id == attention_.block.buffer)))) &&
                 cut.mix->getParams().A == read_.trunk.tensor && cut.mix->getParams().C == read_.mixes.tensor &&
@@ -478,7 +481,8 @@ namespace
                 router_.active_row_count_device == e.liveRows && router_.d_model == read_.hidden,
                 "DeepSeek-V4 hosted post lost the original HC/router tensor and live-row lineage");
             requirePost(router_.scoring_function == MoERouterScoringPolicy::Function::SqrtSoftplus && router_.norm_topk_prob &&
-                !router_.force_decode_equivalent_verifier_prefill && !router_.force_grouped_verifier_prefill_for_decode &&
+                router_.force_decode_equivalent_verifier_prefill == (verifier() && e.rows > 1) &&
+                router_.force_grouped_verifier_prefill_for_decode == (verifier() && e.rows > 1) &&
                 !router_.device_rebalance_route_apply && !router_.owned_rows,
                 "DeepSeek-V4 hosted post requires the original ordinary sqrt-softplus router");
             // Static hosted serving also publishes a complete placement bank:
@@ -541,7 +545,8 @@ namespace
                                                             : SharedExpertOutputRole::CompleteContribution) &&
                     shared_->input == router_.input && shared_->seq_len == e.rows && shared_->d_model == read_.hidden &&
                     shared_->active_row_count_device == e.liveRows && (shard_ || cut.combine) &&
-                    !shared_->force_decode_equivalent_verifier_prefill && !shared_->force_grouped_verifier_prefill_for_decode,
+                    !shared_->force_decode_equivalent_verifier_prefill &&
+                    shared_->force_grouped_verifier_prefill_for_decode == (verifier() && e.rows > 1),
                     "DeepSeek-V4 post requires the original shared expert and publication scope");
                 if (shard_)
                     requirePost(shard_->declaration().ungated_shared_fold->shared.tensor == shared_->output,
@@ -572,7 +577,7 @@ namespace
             auto packWidth = std::max(localAttention_ ? densePack(localAttention_->woB) : 0, densePack(mix_));
             // Decode shares its routed and shared packed operands through the
             // MoE banks below; only dense-shared prefill uses the dense bank.
-            if (prefill() && shared_)
+            if ((prefill() || verifier()) && shared_)
                 for (const auto &p : sharedProjections_) packWidth = std::max(packWidth, densePack(p));
             requirements_ = ResidentPostWorkspaceGeometry{e.rows, read_.hidden, routedIntermediate(),
                 router_.num_experts, router_.top_k, packWidth}.declare();
@@ -599,7 +604,7 @@ namespace
                 std::erase_if(contract_.outputs, [&](const auto &output) {
                     return output.id == shard_->declaration().route_partials.id;
                 });
-            else if (prefill()) preparation_ = std::make_unique<MoEExpertComputeStage>(expert_);
+            else if (prefill() || verifier()) preparation_ = std::make_unique<MoEExpertComputeStage>(expert_);
             requirePost(!router_.decode_histogram,
                 "DeepSeek-V4 native CUDA post cannot replace a host router histogram publisher");
             if (hosted_)
@@ -773,14 +778,19 @@ namespace
         int routedIntermediate() const noexcept
         { return shard_ ? shard_->localIntermediate() : expert_.expert_intermediate; }
         /** @return A device-only original demand writer, never an unused hosted duplicate. */
-        bool localDemand() const noexcept { return !hosted_ && !shard_ && router_.collect_device_runtime_histogram; }
+        bool localDemand() const noexcept { return !verifier() && !hosted_ && !shard_ && router_.collect_device_runtime_histogram; }
         /** @return The original device-counted prefix, never inferred from rows=1. */
-        const ExactPrefillIngressRows *prefill() const { return std::get_if<ExactPrefillIngressRows>(&rows_); }
+        const ExactVerifierPostWidth *verifier() const { return std::get_if<ExactVerifierPostWidth>(&rows_); }
+        const ExactPrefillIngressRows *prefill() const
+        {
+            const auto *ordinary = std::get_if<AttentionIngressRows>(&rows_);
+            return ordinary ? std::get_if<ExactPrefillIngressRows>(ordinary) : nullptr;
+        }
         /** @return Exact original CUDA row authority. */
         RowExtent extent() const
         {
             const auto *const p = prefill();
-            return p ? RowExtent{p->rows.physicalRows(), p->rows.captureIdentity().count} : RowExtent{1, nullptr};
+            return p ? RowExtent{p->rows.physicalRows(), p->rows.captureIdentity().count} : RowExtent{verifier() ? verifier()->rows : 1, nullptr};
         }
 
         /** @brief Authenticate local edge, lineage and root before replacing any original graph stage. */
@@ -877,7 +887,7 @@ namespace
         /** @brief Resolve typed physical bindings and seal exactly one native program for the original phase. */
         void bindNativeProgram(IDeviceContext &ctx, void *stream);
 
-        const AttentionIngressRows rows_;
+        const PostRows rows_;
         std::optional<LocalAttentionProjection> localAttention_;
         const Primitive::HCWrite attention_;
         const Primitive::HCRead read_;
@@ -1001,13 +1011,30 @@ namespace
             localOutput->scales = scales;
             return *localOutput;
         };
-        if (const auto *p = prefill())
+        if (prefill() || verifier())
         {
-            prefillWorkspace_ = shard_ ? shard_->prepareResident(*workspace_, stream)
+            const auto *p = prefill();
+            prefillWorkspace_ = verifier() ? preparation_->prepareOriginalResidentVerifierOperands(e.rows, ctx, stream)
+                : shard_ ? shard_->prepareResident(*workspace_, stream)
                                        : preparation_->prepareOriginalResidentPrefillOperands(p->rows, ctx, stream);
             const auto &w = *prefillWorkspace_;
             std::optional<backend::DenseSharedPrefillBinding> shared;
-            if (shared_)
+            std::optional<backend::GroupedVerifierSharedBinding> exactShared;
+            if (shared_ && verifier())
+            {
+                using Policy = CUDAMoEBatchInvariantPolicy;
+                const auto native = [&](PreparedPostProjection &p) {
+                    const auto w = p.bind();
+                    const auto *descriptor = std::get_if<backend::NativeDecodeProjection>(&w);
+                    requirePost(descriptor, "Verifier shared projection requires original native quantised weights");
+                    return descriptor->weights;
+                };
+                const auto k32 = m * shared_->intermediate;
+                exactShared.emplace(backend::GroupedVerifierSharedBinding{native(sharedProjections_[0]),
+                    native(sharedProjections_[1]), native(sharedProjections_[2]), Policy::gate_up_k_partitions,
+                    Policy::down_k_partitions, shared_->swiglu_activation, code(k32), scale(k32), std::span<float>{sharedOutput(), m * width}});
+            }
+            else if (shared_)
             {
                 requirePost(shared_->gate_scratch && shared_->up_scratch, "DeepSeek-V4 prefill post lost dense shared Gate/Up scratch");
                 const auto f = static_cast<std::size_t>(shared_->intermediate);
@@ -1031,8 +1058,8 @@ namespace
                     return backend::FloatingExpertPrefillBinding{routedIntermediate(), original.format,
                         w.activation, original.gate, original.up, original.down, original.swiglu, w.compactDown};
             }, w.projection);
-            program_ = backend::PackedPrefillPostAttentionProgram::prepare(device(), {
-                .rows = p->rows,
+            const backend::PackedPrefillPostAttentionBinding binding{
+                .rows = p ? p->rows : DeviceRowRange::fullyActive(e.rows),
                 .attention = source(packed),
                 .ffnMix = {mix, mixOutput, mix_.n}, .ffnRead = read, .router = route,
                 .routed = {.runtime = w.runtime, .expertCounts = w.counts, .expertOffsets = w.offsets,
@@ -1041,8 +1068,10 @@ namespace
                     .demand = localDemand() ? MoEGroupedPlanDemand::OrdinaryPrefill : MoEGroupedPlanDemand::None},
                 .shared = shared,
                 .combined = combined, .terminal = finalHC, .boundary = endpoints,
-                .dsparkTape = bindTape()}, generation_, sealCoResidentProcessors());
-            if (p->denseGrid) p->denseGrid->bind(std::get<backend::PackedPrefillPostAttentionProgram>(*program_), stream, generation_);
+                .dsparkTape = bindTape(), .verifierShared = exactShared};
+            program_ = verifier() ? backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_)
+                : backend::PackedPrefillPostAttentionProgram::prepare(device(), binding, generation_, sealCoResidentProcessors());
+            if (p && p->denseGrid) p->denseGrid->bind(std::get<backend::PackedPrefillPostAttentionProgram>(*program_), stream, generation_);
         }
         else
         {
@@ -1157,6 +1186,17 @@ void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRo
     auto projection = std::make_unique<RetainedOutputProjection>(device, AttentionIngressRows{std::move(rows)}, cut);
     (void)lowerLocalMegakernelRegion(graph, {.members = {frontier.raw, frontier.grouped, frontier.projection},
         .terminal = frontier.projection, .replacement = std::move(projection)});
+}
+
+void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers)
+{
+    requirePost(device.is_cuda() && width > 0, "DeepSeek-V4 verifier FFN needs exact positive local CUDA rows");
+    const auto cut = originalPostAttentionCut(graph, device, frontiers, true);
+    requirePost(!cut.sum && !cut.shard && !cut.service && !cut.dispatch && !cut.acquire && !cut.fold,
+        "DeepSeek-V4 verifier FFN cannot absorb transport or distributed ownership");
+    auto replacement = std::make_unique<RetainedPackedPost>(device, ExactVerifierPostWidth{width}, graph, cut, std::nullopt);
+    (void)lowerLocalMegakernelRegion(graph, {.members = cut.local, .terminal = cut.terminal,
+        .replacement = std::move(replacement)});
 }
 
 void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, const PostAttentionFrontier &frontiers,

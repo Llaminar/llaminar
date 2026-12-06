@@ -60,6 +60,9 @@ namespace llaminar2::deepseek4
     /** @brief The original layer owns either all experts locally or a real colocated CPU ticket. */
     enum class PostAttentionBoundary { DeviceOnly, ColocatedCPU, LocalIntermediateShard };
 
+    /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
+    void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers);
+
     /**
      * @brief Contract the original CUDA output/FFN region with the declared execution boundary.
      * @param graph Original cold merged attention/FFN declaration.

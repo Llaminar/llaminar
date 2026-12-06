@@ -883,6 +883,14 @@ namespace llaminar2
          */
         [[nodiscard]] ResidentExpertPrefillWorkspace prepareOriginalResidentPrefillOperands(
             const DeviceRowRange &rows, IDeviceContext &ctx, void *stream);
+        /** @brief Bind original packed descriptors and scratch for one fixed grouped verifier child. */
+        [[nodiscard]] ResidentExpertPrefillWorkspace prepareOriginalResidentVerifierOperands(
+            int width, IDeviceContext &ctx, void *stream);
+    private:
+        /** @brief Common physical binding after the authored phase is authenticated. */
+        [[nodiscard]] ResidentExpertPrefillWorkspace prepareOriginalResidentOperands(
+            const DeviceRowRange &rows, IDeviceContext &ctx, void *stream, bool verifier);
+    public:
 #endif
 
         /**

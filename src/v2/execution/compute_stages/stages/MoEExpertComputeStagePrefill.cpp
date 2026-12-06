@@ -14,22 +14,37 @@ namespace llaminar2
     ResidentExpertPrefillWorkspace MoEExpertComputeStage::prepareOriginalResidentPrefillOperands(
         const DeviceRowRange &rows, IDeviceContext &ctx, void *stream)
     {
+        return prepareOriginalResidentOperands(rows, ctx, stream, false);
+    }
+
+    ResidentExpertPrefillWorkspace MoEExpertComputeStage::prepareOriginalResidentVerifierOperands(
+        int width, IDeviceContext &ctx, void *stream)
+    {
+        if (width <= 0) throw std::invalid_argument("Resident verifier requires a positive exact child width");
+        return prepareOriginalResidentOperands(DeviceRowRange::fullyActive(width), ctx, stream, true);
+    }
+
+    ResidentExpertPrefillWorkspace MoEExpertComputeStage::prepareOriginalResidentOperands(
+        const DeviceRowRange &rows, IDeviceContext &ctx, void *stream, bool verifier)
+    {
         const auto row = rows.captureIdentity();
+        const bool grouped = params_.service_phase == MoEOverlayServicePhaseHint::GroupedVerifier;
+        const bool ownedRows = verifier ? grouped && !row.count && !params_.active_row_count_device && params_.participant_count == 1
+            : !grouped && row.count && row.count == params_.active_row_count_device &&
+                !params_.force_decode_equivalent_verifier_prefill && !params_.force_grouped_verifier_prefill_for_decode;
         auto *const table = dynamic_cast<DeviceMoERuntimeTable *>(params_.moe_runtime_table);
         if (!params_.device_id.is_cuda() || ctx.deviceId() != params_.device_id ||
             !bound_workspace_ || bound_workspace_->device() != params_.device_id ||
             reinterpret_cast<std::uintptr_t>(stream) <= 2u || isGraphCaptureActive() ||
-            params_.service_phase == MoEOverlayServicePhaseHint::GroupedVerifier ||
-            !row.count || row.count != params_.active_row_count_device || rows.physicalRows() != params_.seq_len ||
-            row.first_physical_row != 0 || row.repeats_per_row != 1 || row.count_capacity != params_.seq_len ||
-            params_.force_decode_equivalent_verifier_prefill || params_.force_grouped_verifier_prefill_for_decode ||
+            !ownedRows || rows.physicalRows() != params_.seq_len || row.first_physical_row != 0 ||
+            row.repeats_per_row != 1 || row.count_capacity != params_.seq_len ||
             params_.routed_assignment_policy != RoutedExpertAssignmentPolicy::StaticOwner ||
             !params_.runtime_decode_has_explicit_owner_metadata ||
             params_.weight_descriptor_source == MoEDecodeDescriptorSource::IntermediateShardRuntimePlacementTable ||
             params_.prefill_llep_tp_ctx ||
             !table || table->deviceId() != params_.device_id || !table->containsModelLayer(params_.layer_idx) ||
             !table->hasPrefillRouteScratchCapacity(params_.layer_idx, params_.seq_len))
-            throw std::runtime_error("Resident prefill needs an original admitted counted whole-expert stage and its exact runtime workspace");
+            throw std::runtime_error("Resident expert operands require their original admitted row authority and exact runtime workspace");
 
         setGPUStream(stream);
         auto *const native = dynamic_cast<CUDAMoEKernel *>(ensureMoEKernel());

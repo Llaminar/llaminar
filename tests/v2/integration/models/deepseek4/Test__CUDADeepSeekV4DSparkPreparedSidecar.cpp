@@ -6,6 +6,9 @@
  * Check serial load retirement and source-native draft storage separately from
  * the cold paired target graph's same-store HC tape publication contract.
  */
+#include "models/deepseek4/DeepSeekV4Config.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4VerifierWorkspace.h"
 #include "backends/BackendManager.h"
 #include "backends/IGPUGraphCapture.h"
 #include "backends/cuda/CUDAGraphCapture.h"
@@ -581,7 +584,7 @@ void replayCUDAVerifierBankOwner(DeviceGraphOrchestrator &runner, BufferArena &a
 }
 
 /** @brief Each fixture lane tests one independently publishable owner contract. */
-enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention, DraftQKV, DraftPost, WholeDraft, BankOwner };
+enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention, DraftQKV, DraftPost, WholeDraft, BankOwner, VerifierGraph };
 
 void verifyOriginalCUDAOwners(Proof proof)
 {
@@ -590,6 +593,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         qkv = proof == Proof::DraftQKV || proof == Proof::DraftPost;
     const bool post = proof == Proof::DraftPost;
     const bool whole = proof == Proof::WholeDraft;
+    const bool verifierGraph = proof == Proof::VerifierGraph;
     const bool bankOwner = proof == Proof::BankOwner;
     using namespace deepseek4;
     const char *root = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
@@ -683,6 +687,22 @@ void verifyOriginalCUDAOwners(Proof proof)
     }
     std::vector<GraphArenaStorageEntry> attentionRoots;
     std::size_t attentionBytes = 0;
+    std::shared_ptr<const DeepSeekV4VerifierWorkspace> verifierLayout;
+    std::vector<GraphArenaStorageEntry> verifierRoots;
+    if (verifierGraph)
+    {
+        const DeepSeekV4Config targetConfig(loader.getModel());
+        verifierLayout = std::make_shared<const DeepSeekV4VerifierWorkspace>(deepSeekV4ArchiveGeometry(targetConfig, context),
+            DeepSeekV4VerifierWorkspaceGeometry{device, 3, targetConfig.heads(), targetConfig.headDim(), targetConfig.indexerTopK()});
+        verifierRoots.assign(verifierLayout->entries().begin(), verifierLayout->entries().end());
+        verifierRoots.push_back({BufferId::ALL_POSITION_LOGITS, {.name = "verifier_logits", .role = BufferRole::OUTPUT,
+            .shape = {3u, static_cast<std::size_t>(targetConfig.vocab())}, .tensor_type = BufferTensorType::FP32, .device = device}});
+        for (auto id : {BufferId::MTP_VERIFIER_INPUT_TOKENS, BufferId::MTP_VERIFIER_POSITION_IDS})
+            verifierRoots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INPUT,
+                .shape = {1u, 3u}, .tensor_type = BufferTensorType::INT32, .device = device}});
+        for (const auto &entry : verifierRoots)
+            plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, entry.descriptor.sizeBytes());
+    }
     SerialWorkspaceFamilyPlan qkvWorkspace;
     if (bankOwner)
     {
@@ -827,6 +847,62 @@ void verifyOriginalCUDAOwners(Proof proof)
             });
             EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh), bytesBefore);
         }
+        if (verifierGraph)
+        {
+            auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
+            ASSERT_TRUE(runner);
+            auto *target = dynamic_cast<DeepSeekV4Graph *>(runner->graphBuilder());
+            ASSERT_TRUE(target && target->arena());
+            worker.worker()->submitAndWait([&] {
+                auto *stream = worker.worker()->defaultStream();
+                BufferArena arena({.factory = runner->tensorFactory(), .physical_memory_authority = memory});
+                target->arena()->forEachRegistered([&](BufferId id) {
+                    if (std::ranges::any_of(verifierRoots, [id](const auto &r) { return r.id == id; })) return;
+                    auto *root = dynamic_cast<TensorBase *>(target->arena()->getTensor(id));
+                    if (root && !root->is_view() && root->transferStorageOwner() == root)
+                        EXPECT_TRUE(arena.registerExternalBuffer(id, root->shared_from_this()));
+                });
+                for (const auto &entry : verifierRoots)
+                {
+                    auto root = TransferEngine::instance().admitGPUActivationRoot(entry.descriptor.shape,
+                        entry.descriptor.tensor_type == BufferTensorType::FP32 ? TensorType::FP32 : TensorType::INT32, worker, stream);
+                    ASSERT_TRUE(arena.registerExternalBuffer(entry.id, std::move(root)));
+                }
+                ASSERT_TRUE(arena.allocate());
+                auto grouped = target->config();
+                grouped.grouped_mtp_verifier = true;
+                grouped.compute_all_position_logits = true;
+                grouped.deepseek_v4_verifier = verifierLayout;
+                DeepSeekV4Graph verifier(grouped, mpi);
+                verifier.setModelContext(model);
+                verifier.setWeightBindings(makeModelWeightBindings(*runner->frozenWeightSet(), device));
+                verifier.setPreparedWeightStore(runner->preparedWeightStore());
+                verifier.setArena(&arena);
+                auto bindings = target->buffers();
+                bindings.logits = dynamic_cast<TensorBase *>(arena.getTensor(BufferId::ALL_POSITION_LOGITS));
+                verifier.setBuffers(bindings);
+                for (int rows : {1, 3})
+                {
+                    ForwardInput input;
+                    input.device = device;
+                    input.batch_size = 1;
+                    input.seq_len = rows;
+                    input.execution_phase = ForwardExecutionPhase::Decode;
+                    input.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+                    input.position_policy = ForwardPositionPolicy::ExplicitRows;
+                    input.kv_cache = runner->inferenceState().kv_cache.get();
+                    input.device_state_publication_stream = stream;
+                    input.token_ids_device = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_INPUT_TOKENS, device));
+                    input.position_ids_device = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_POSITION_IDS, device));
+                    ForwardOutput output;
+                    const auto graph = verifier.buildForwardGraph(input, output);
+                    std::size_t post = 0;
+                    for (const auto &name : graph.getExecutionOrder())
+                        post += graph.getNode(name)->stage->name() == "deepseek4_resident_post_attention";
+                    EXPECT_EQ(post, static_cast<std::size_t>(grouped.n_layers));
+                }
+            });
+        }
         if (tape)
         {
             auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
@@ -923,5 +999,11 @@ TEST(CUDADeepSeekV4DSparkWholeDraftReplay, OriginalPairGreedyPartialAndWrapped)
 TEST(CUDADeepSeekV4DSparkBankOwnerReplay, RecordedRawKeysUseOriginalArena)
 {
     verifyOriginalCUDAOwners(Proof::BankOwner);
+}
+
+/** @test Original CUDA verifier graph owns one native FFN stage per layer and exact width. */
+TEST(CUDADeepSeekV4DSparkVerifierFFNGraphContract, OriginalTargetOwnsFixedLocalFFN)
+{
+    verifyOriginalCUDAOwners(Proof::VerifierGraph);
 }
 } // namespace llaminar2::test
