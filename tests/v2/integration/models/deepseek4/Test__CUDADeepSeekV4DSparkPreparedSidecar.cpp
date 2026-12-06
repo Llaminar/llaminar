@@ -904,7 +904,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 ASSERT_TRUE(cache && cache->deviceSequenceCachedTokenCountPtr());
                 auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, device));
                 ASSERT_TRUE(receiptRows);
-                auto publisher = verifier->buildCUDAAcceptedBankLeaf(*cache, receiptRows, receiptRows + 1);
+                auto publisher = verifier->buildCUDAAcceptedBankLeaf(*cache);
                 WorkspaceAllocator allocator(memory);
                 ASSERT_TRUE(allocator.allocateForGraphFamily(graphs.back(), Role::GroupedVerifier,
                     {{.graph = &graphs[0], .role = Role::GroupedVerifier}, {.graph = &graphs[1], .role = Role::GroupedVerifier},

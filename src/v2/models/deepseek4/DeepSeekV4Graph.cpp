@@ -323,15 +323,20 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     return builder;
 }
 
-ComputeGraph DeepSeekV4Graph::buildCUDAAcceptedBankLeaf(
-    const IKVCache &cache, const std::int32_t *executedRows, const std::int32_t *acceptedRows) const
+ComputeGraph DeepSeekV4Graph::buildCUDAAcceptedBankLeaf(const IKVCache &cache) const
 {
     const auto device = config_.default_device;
     if (!device.is_cuda() || !arena_ || !config_.deepseek_v4_verifier)
         throw std::invalid_argument("DeepSeek-V4 accepted CUDA bank leaf requires its exact verifier builder");
+    const auto *root = dynamic_cast<const TensorBase *>(arena_->getTensor(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS));
+    if (!root || root->transferStorageOwner() != root || root->home_device() != device ||
+        root->current_device() != device || root->native_type() != TensorType::INT32 ||
+        root->size_bytes() != 2 * sizeof(std::int32_t) || !root->gpu_data_ptr())
+        throw std::invalid_argument("DeepSeek-V4 accepted CUDA bank leaf lost its admitted count root");
+    const auto *counts = static_cast<const std::int32_t *>(root->gpu_data_ptr());
     auto stage = deepseek4::DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(
         *arena_, *config_.deepseek_v4_verifier, cache,
-        {device, cache.deviceSequenceCachedTokenCountPtr(), executedRows, acceptedRows});
+        {device, cache.deviceSequenceCachedTokenCountPtr(), counts, counts + 1});
     ComputeGraph graph;
     const auto name = stage->name();
     graph.addNode(name, std::move(stage), device);
