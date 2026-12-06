@@ -10,6 +10,7 @@
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4VerifierWorkspace.h"
 #include "backends/BackendManager.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
 #include "backends/IGPUGraphCapture.h"
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -941,6 +942,24 @@ void verifyOriginalCUDAOwners(Proof proof)
                 }
                 auto acceptedParent = worker.worker()->createGraphCapture(stream);
                 ASSERT_TRUE(acceptedParent);
+                using namespace sampling_math;
+                auto control = TransferEngine::instance().admitGPUActivationRoot(
+                    {kDeviceGenerationControlCount}, TensorType::INT32, worker, stream);
+                auto storage = TransferEngine::instance().admitGPUActivationRoot({11u}, TensorType::INT32, worker, stream);
+                auto *c = static_cast<std::int32_t *>(control->gpu_data_ptr());
+                auto *words = static_cast<std::int32_t *>(storage->gpu_data_ptr());
+                auto receiptRoot = TransferEngine::instance().admitGPUActivationRoot(
+                    {(sizeof(DSparkGenerationDecision) + sizeof(std::int32_t) - 1) / sizeof(std::int32_t)}, TensorType::INT32, worker, stream);
+                auto *receipt = static_cast<DSparkGenerationDecision *>(receiptRoot->gpu_data_ptr());
+                auto *targetTokens = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_INPUT_TOKENS, device));
+                const auto *joinedFrontier = cache->deviceSequenceCachedTokenCountPtr();
+                auto decision = acceptedParent->createOrderedTimelineFragment();
+                ASSERT_TRUE(decision && decision->beginCapture());
+                runCUDADeepSeekV4DSparkDecide({grouped.max_seq_len, static_cast<int>(geometry.vocab()),
+                    3, words, targetTokens, joinedFrontier, c + kDeviceGenerationControlRemainingTokenCount,
+                    c + kDeviceGenerationControlNextLeadingCommittedOutputCount, nullptr, 0, receipt, nullptr, nullptr, receiptRows},
+                    {words + 1, targetTokens + 1}, {words + 1, 3}, stream);
+                ASSERT_TRUE(decision->endCapture());
                 auto publication = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(publication && executor.captureRetainedGraphFragment(publisher, ctx.get(), publication.get(), "original accepted verifier banks"));
                 auto draftPublication = acceptedParent->createOrderedTimelineFragment();
@@ -957,10 +976,17 @@ void verifyOriginalCUDAOwners(Proof proof)
                     throw;
                 }
                 ASSERT_TRUE(advance->endCapture());
+                auto response = acceptedParent->createOrderedTimelineFragment();
+                ASSERT_TRUE(response && response->beginCapture());
+                runCUDADeepSeekV4DSparkFinalizeResponse(receipt, targetTokens, joinedFrontier,
+                    {c, words + 5, words + 4, 6, static_cast<int>(geometry.vocab())}, stream);
+                ASSERT_TRUE(response->endCapture());
                 const std::array steps{
+                    GPUOrderedTimelineStep{.name = "native acceptance decision", .capture = decision.get()},
                     GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
                     GPUOrderedTimelineStep{.name = "accepted draft context", .capture = draftPublication.get()},
-                    GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()}};
+                    GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()},
+                    GPUOrderedTimelineStep{.name = "canonical response publication", .capture = response.get()}};
                 ASSERT_TRUE(acceptedParent->buildOrderedTimelineTransaction(steps));
                 ASSERT_TRUE(acceptedParent->instantiate());
                 const auto tracePath = std::filesystem::path(std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY")) / "context.json";
@@ -1059,7 +1085,12 @@ void verifyOriginalCUDAOwners(Proof proof)
 
                 // The preceding width-three launch left all its rows pending.
                 // Accept only the first row; submit one ordered native transaction.
-                const std::int32_t receipt[]{3, 1};
+                // A recorded rejection condition isolates the publication edge from sampling arithmetic.
+                const auto correction = (tokens[1] + 1) % static_cast<int>(geometry.vocab());
+                const std::int32_t decisionInputs[]{3, correction, tokens[2], tokens[2], tokens[0], -9, -9, -9, -9, -9, -9};
+                std::array<std::int32_t, kDeviceGenerationControlCount> initialControl{};
+                initialControl[kDeviceGenerationControlOk] = 1;
+                initialControl[kDeviceGenerationControlRemainingTokenCount] = 6;
                 const auto ringId = BufferId::DSV4_RAW_RING;
                 const auto ringBytes = arena.getTensor(ringId)->size_bytes();
                 std::vector<std::byte> before(ringBytes), after(ringBytes);
@@ -1069,9 +1100,13 @@ void verifyOriginalCUDAOwners(Proof proof)
                     ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
                 };
                 ASSERT_NO_FATAL_FAILURE(readRing(before));
-                ASSERT_TRUE(backend->hostToDeviceOnStream(receiptRows, receipt, sizeof(receipt), device.ordinal, stream));
-                arena.markWritten(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, device, stream);
+                ASSERT_TRUE(backend->hostToDeviceOnStream(words, decisionInputs, sizeof(decisionInputs), device.ordinal, stream));
+                ASSERT_TRUE(backend->hostToDeviceOnStream(c, initialControl.data(), sizeof(initialControl), device.ordinal, stream));
                 ASSERT_TRUE(acceptedParent->launch());
+                std::array<std::int32_t, 7> emitted{};
+                ASSERT_TRUE(backend->deviceToHostOnStream(emitted.data(), words + 4, sizeof(emitted), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                EXPECT_EQ(emitted, (std::array<std::int32_t, 7>{correction, tokens[0], correction, -9, -9, -9, -9}));
                 ASSERT_NO_FATAL_FAILURE(readRing(after));
                 const auto layout = paired->manifest().contextLayout();
                 std::vector<std::uint8_t> draftBytes(layout.ringBytes());
