@@ -522,14 +522,15 @@ void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publi
         auto *bank = buffers_.layer_buffers.get(role);
         if (!bank)
             throw std::invalid_argument(std::string("DeepSeek-V4 is missing admitted state bank ") + bufferIdName(role));
-        TransferEngine::allocateDeviceStorage(bank, device);
+        TransferEngine::prepareDeviceOutput(bank, device, publicationStream);
         kernels->zeroBank(bank->gpu_data_ptr(), bank->size_bytes(), publicationStream);
         TransferEngine::publishDeviceWrite(bank, device, publicationStream);
     }
     // Append-only pools need no zeroing (frontiers hide unwritten rows), but
     // prefix restore writes them, so they must exist before attachment.
     for (const BufferId role : {BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL})
-        if (auto *pool = buffers_.layer_buffers.get(role)) TransferEngine::allocateDeviceStorage(pool, device);
+        if (auto *pool = buffers_.layer_buffers.get(role))
+            TransferEngine::prepareDeviceOutput(pool, device, publicationStream);
     attachAuxiliaryState(cache, publicationStream);
 }
 

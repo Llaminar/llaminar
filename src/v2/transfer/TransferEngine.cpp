@@ -4434,8 +4434,20 @@ namespace llaminar2
     {
         DeviceId device;
         std::shared_ptr<PhysicalMemoryAuthority> memory;
-        PhysicalMemoryAllocationLease lease;
+        std::optional<PhysicalMemoryAllocationLease> lease;
     };
+
+    void *TensorBase::allocateAccountedGPUActivation(IBackend &backend, DeviceId device, std::size_t bytes)
+    {
+        auto &owner = *accounted_gpu_activation_;
+        if (owner.device != device || owner.lease || isGraphCaptureActive())
+            throw std::logic_error("GPU activation must allocate once on its declared device outside capture");
+        auto lease = owner.memory->claimNewAllocation(device, PhysicalMemoryOwner::ActivationArena, bytes);
+        void *storage = backend.allocate(bytes, device.gpu_ordinal());
+        if (storage)
+            owner.lease.emplace(std::move(lease));
+        return storage;
+    }
 
     std::shared_ptr<TensorBase> TransferEngine::admitGPUActivationRoot(const std::vector<std::size_t> &shape,
         TensorType type, const PreparedGPUContextUsePermit &original, void *exactStream)
@@ -4448,6 +4460,22 @@ namespace llaminar2
             !worker->ownsCurrentThread() || worker->defaultStream() != exactStream || shape.empty() ||
             (type != TensorType::FP32 && type != TensorType::INT32))
             throw std::invalid_argument("GPU activation admission requires a supported root and the original worker/setup stream");
+        auto root = declareGPUActivationRoot(shape, type, device, memory);
+        prepareDeviceOutput(root.get(), device, exactStream);
+        const auto bytes = root->byte_size();
+        auto *const backend = root->resolveBackend(device);
+        if (!backend || !backend->memset(root->gpu_data_ptr(), 0, bytes, device.ordinal, exactStream))
+            throw std::runtime_error("Failed to initialize the admitted GPU activation root on its original setup stream");
+        publishDeviceWrite(root.get(), device, exactStream);
+        return root;
+    }
+
+    std::shared_ptr<TensorBase> TransferEngine::declareGPUActivationRoot(const std::vector<std::size_t> &shape,
+        TensorType type, DeviceId device, const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    {
+        if (!device.is_gpu() || !memory || isGraphCaptureActive() || shape.empty() ||
+            (type != TensorType::FP32 && type != TensorType::INT32))
+            throw std::invalid_argument("GPU activation declaration requires an admitted device and supported root geometry");
         // Both admitted scalar types are physical four-byte values. Compute the
         // checked extent before either the PMA claim or the native allocation.
         static_assert(sizeof(float) == sizeof(std::int32_t));
@@ -4458,20 +4486,14 @@ namespace llaminar2
                 throw std::invalid_argument("GPU activation admission has an empty or overflowing extent");
             bytes *= dimension;
         }
-        auto lease = memory->claimNewAllocation(device, PhysicalMemoryOwner::ActivationArena, bytes);
         auto root = type == TensorType::FP32
             ? std::shared_ptr<TensorBase>(new FP32Tensor(shape, device, FP32Tensor::MappedStorageConstructionTag{}))
             : std::shared_ptr<TensorBase>(new INT32Tensor(shape, device, INT32Tensor::DeviceOnlyStorageTag{}));
         if (root->byte_size() != bytes || root->raw_host_data_ptr() != nullptr)
             throw std::logic_error("GPU activation shape constructed a different extent or a host shadow");
         root->setGpuOnly();
-        root->accounted_gpu_activation_ = std::make_shared<const TensorBase::AccountedGPUActivation>(
-            TensorBase::AccountedGPUActivation{device, memory, std::move(lease)});
-        prepareDeviceOutput(root.get(), device, exactStream);
-        auto *const backend = root->resolveBackend(device);
-        if (!backend || !backend->memset(root->gpu_data_ptr(), 0, bytes, device.ordinal, exactStream))
-            throw std::runtime_error("Failed to initialize the admitted GPU activation root on its original setup stream");
-        publishDeviceWrite(root.get(), device, exactStream);
+        root->accounted_gpu_activation_ = std::make_shared<TensorBase::AccountedGPUActivation>(
+            TensorBase::AccountedGPUActivation{device, memory, std::nullopt});
         return root;
     }
 
@@ -4481,7 +4503,8 @@ namespace llaminar2
         std::lock_guard lock(tensor.coherence_mutex_);
         const auto &owner = tensor.accounted_gpu_activation_;
         if (!owner || owner->device != device || owner->memory.get() != &memory ||
-            owner->lease.owner() != PhysicalMemoryOwner::ActivationArena || owner->lease.bytes() != tensor.byte_size() ||
+            !owner->lease || owner->lease->owner() != PhysicalMemoryOwner::ActivationArena ||
+            owner->lease->bytes() != tensor.byte_size() ||
             tensor.transferStorageOwner() != &tensor || tensor.home_device() != device || tensor.gpu_device_ != device ||
             !tensor.gpu_data_ptr_ || tensor.raw_host_data_ptr() != nullptr)
             throw std::invalid_argument("GPU activation storage is not the original physical root and allocation claim");

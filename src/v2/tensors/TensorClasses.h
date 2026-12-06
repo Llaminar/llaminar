@@ -2074,7 +2074,9 @@ namespace llaminar2
         std::shared_ptr<const AccountedRawGPUWeight> accounted_raw_gpu_weight_;
         /** @brief Non-migrating mutable device activation and its exact original PMA claim. */
         struct AccountedGPUActivation;
-        std::shared_ptr<const AccountedGPUActivation> accounted_gpu_activation_;
+        std::shared_ptr<AccountedGPUActivation> accounted_gpu_activation_;
+        /** @brief Claim the original arena bytes before allocating; caller holds coherence_mutex_. */
+        void *allocateAccountedGPUActivation(IBackend &backend, DeviceId device, std::size_t bytes);
         std::optional<DeviceId> gpu_device_;      // Which GPU device (nullopt = not on GPU)
         void *device_completion_event_ = nullptr; // Exact event for completion_event_protection_.
         std::optional<DeviceId> event_device_;    // Device where device_completion_event_ was created.

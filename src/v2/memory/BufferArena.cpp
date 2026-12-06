@@ -634,7 +634,33 @@ namespace llaminar2
             std::shared_ptr<TensorBase> tensor;
             try
             {
-                tensor.reset(createTensorForBuffer(b,bid).release());
+                // Persistent model KV roots have no host producer. Preserve the existing
+                // lazy allocation at cache attachment, without allocating a host mirror.
+                const auto kvType = [bid]() -> std::optional<TensorType> {
+                    switch (bid)
+                    {
+                    case BufferId::DSV4_RAW_RING:
+                    case BufferId::DSV4_COMP_POOL:
+                    case BufferId::DSV4_IDX_POOL:
+                        return TensorType::INT32;
+                    case BufferId::DSV4_COMP_RING_KV:
+                    case BufferId::DSV4_COMP_RING_SCORE:
+                    case BufferId::DSV4_IDX_RING_KV:
+                    case BufferId::DSV4_IDX_RING_SCORE:
+                        return TensorType::FP32;
+                    default:
+                        return std::nullopt;
+                    }
+                }();
+                if (b.home_device.is_gpu() && kvType)
+                {
+                    if (!b.dtype || std::string_view(b.dtype) != (*kvType == TensorType::FP32 ? "FP32" : "INT32"))
+                        throw std::logic_error("DeepSeek-V4 device KV root dtype differs from its arena declaration");
+                    tensor = TransferEngine::declareGPUActivationRoot({b.rows, b.cols}, *kvType,
+                        b.home_device, config_.physical_memory_authority);
+                }
+                else
+                    tensor.reset(createTensorForBuffer(b,bid).release());
             }
             catch (const std::exception &error)
             {

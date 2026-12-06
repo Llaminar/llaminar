@@ -1114,7 +1114,8 @@ namespace llaminar2
         if (!gpu_data_ptr_)
         {
             auto alloc_start = std::chrono::high_resolution_clock::now();
-            gpu_data_ptr_ = target_backend->allocate(bytes, backend_device_id);
+            gpu_data_ptr_ = accounted_gpu_activation_ ? allocateAccountedGPUActivation(*target_backend, target_device, bytes)
+                                                      : target_backend->allocate(bytes, backend_device_id);
             auto alloc_end = std::chrono::high_resolution_clock::now();
             auto alloc_us = std::chrono::duration_cast<std::chrono::microseconds>(alloc_end - alloc_start).count();
 
@@ -1779,8 +1780,8 @@ namespace llaminar2
 
     void *TensorBase::getOrAllocateDeviceBuffer(DeviceId device)
     {
-        if (accounted_gpu_activation_ && device != home_device())
-            throw std::invalid_argument("An accounted device activation cannot allocate storage on a second device");
+        if (accounted_gpu_activation_ && (device != home_device() || !gpu_data_ptr_))
+            throw std::invalid_argument("An accounted device activation must allocate through its canonical setup path");
         // Check if this is the current primary device
         if (gpu_device_.has_value() && *gpu_device_ == device)
         {

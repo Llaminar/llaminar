@@ -2739,6 +2739,14 @@ namespace llaminar2
         [[nodiscard]] std::shared_ptr<TensorBase> admitGPUActivationRoot(
             const std::vector<std::size_t> &shape, TensorType type, const PreparedGPUContextUsePermit &original, void *exactStream);
 
+        /** @brief Declare a device-only arena root, without allocation or contents publication.
+         * @details The first physical allocation claims the declared PMA, and native free precedes release.
+         * The producer must initialize any readable extent and publish on its exact stream.
+         */
+        [[nodiscard]] static std::shared_ptr<TensorBase> declareGPUActivationRoot(
+            const std::vector<std::size_t> &shape, TensorType type, DeviceId device,
+            const std::shared_ptr<PhysicalMemoryAuthority> &memory);
+
         /**
          * @brief Authenticate a borrowed live activation against its original PMA and exact device.
          * @param tensor Already admitted native root, not a logical view.

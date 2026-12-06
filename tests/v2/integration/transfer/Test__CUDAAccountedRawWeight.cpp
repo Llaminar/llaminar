@@ -62,6 +62,14 @@ void verifyActivationRoots(const PreparedGPUContextUsePermit &original, IBackend
             EXPECT_EQ(tensor->native_type(), kind);
             EXPECT_EQ(tensor->size_bytes(), bytes);
             EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
+            auto lazy = TransferEngine::declareGPUActivationRoot({3,5}, kind, device, memory);
+            ASSERT_TRUE(lazy);
+            EXPECT_EQ(lazy->gpu_data_ptr(), nullptr);
+            EXPECT_TRUE(lazy->isGpuOnly());
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
+            EXPECT_THROW(transfer.prepareDeviceOutput(lazy.get(), device, stream), std::exception);
+            EXPECT_EQ(lazy->gpu_data_ptr(), nullptr);
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
             EXPECT_THROW((void)transfer.admitGPUActivationRoot({1}, kind, original, stream), std::exception);
             EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
             EXPECT_THROW(transfer.requireGPUActivationRoot(*tensor, *memory, DeviceId::cuda(1)), std::invalid_argument);
@@ -92,6 +100,20 @@ void verifyActivationRoots(const PreparedGPUContextUsePermit &original, IBackend
             tensor.reset();
             EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
             borrower.reset();
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), 0u);
+
+            EXPECT_THROW(transfer.prepareDeviceOutput(lazy.get(), DeviceId::cuda(1), stream), std::invalid_argument);
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), 0u);
+            transfer.prepareDeviceOutput(lazy.get(), device, stream);
+            auto *const storage = lazy->gpu_data_ptr();
+            ASSERT_NE(storage, nullptr);
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
+            transfer.prepareDeviceOutput(lazy.get(), device, stream);
+            EXPECT_EQ(lazy->gpu_data_ptr(), storage);
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
+            transfer.requireGPUActivationRoot(*lazy, *memory, device);
+            EXPECT_THROW(transfer.requireDeviceInput(lazy.get(), device, stream), std::runtime_error);
+            lazy.reset();
             EXPECT_EQ(memory->claimedBytes(device, owner, allocation), 0u);
         }
     });
