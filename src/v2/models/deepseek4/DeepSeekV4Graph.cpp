@@ -142,6 +142,10 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
     // The local residual trunk is produced by device embedding/HC or the
     // ordered pipeline ingress, never by a host mirror of this GPU root.
     resolver.gpu_root_storage.emplace(BufferId::HIDDEN_STATE, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // Terminal row selection writes these compact device operands for the
+    // head. Neither the sampler nor HTTP observes their host storage.
+    for (const auto id : {BufferId::LM_HEAD_INPUT_ROW, BufferId::LM_HEAD_INPUT_ROWS})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
     // Router selections are device-written inputs to the dispatch packer. The
     // CPU tier receives its own published packet, not these canonical roots.
     for (const auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS})

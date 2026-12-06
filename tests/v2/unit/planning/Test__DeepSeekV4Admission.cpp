@@ -306,6 +306,7 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
             const auto expected = device.is_gpu() ? Policy::DeviceOnly : Policy::Standard;
             for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
                                   BufferId::NORMALIZED, BufferId::K_PROJ, BufferId::ATTN_PROJ, BufferId::HIDDEN_STATE,
+                                  BufferId::LM_HEAD_INPUT_ROW, BufferId::LM_HEAD_INPUT_ROWS,
                                   BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
                                   BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH,
                                   BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
