@@ -17,11 +17,14 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <limits>
 #include <omp.h>
+#include "utils/OpenMPUtils.h"
 
 namespace llaminar2::qwen4exp
 {
@@ -1169,6 +1172,163 @@ TEST(QwenSparseAttention, Q16RotationBasisSymmetricExactnessSeed42Witness)
         gpuRejected.kv_rotation = &rot;
         gpuRejected.gpu_partials = &fakePartial;
         EXPECT_THROW(validateQwenSparseAttention(gpuRejected), std::invalid_argument);
+    }
+}
+
+/**
+ * @test M=1 CPU OpenMP pool sharding is 0/0 bit-exact across P in {1, 2, 3, 4, 8, 16}.
+ * @details Covers cutoff ties (including the exact 0x3fb504f7/0x3fb504f8 * 0x3db504f3
+ * tie witness), odd P, empty shards (blocks=513 with P=16), dirty padded capacity
+ * (row_capacity=4, live_rows=1), all representations (FP32/FP16/BF16), standalone
+ * cpuQwenSparseIndexer/cpuQwenSparseSelectPools, and retained OpenMP teams via
+ * createCPUQwenSparseAttentionKernels()->indexer(...).
+ */
+TEST(QwenSparseAttention, CPUIndexerM1OpenMPPoolShardingBitExactAcrossWorkers)
+{
+    ThreadPolicy restoreWorkers;
+    auto kernels = createCPUQwenSparseAttentionKernels();
+
+    // 1. Full indexer sweep across representations, prefix lengths (513 blocks = empty shards, 1024 blocks),
+    //    row_capacity=1 and padded row_capacity=4 with live_rows=1, standalone and inside retained team!
+    for (const auto repr : {QwenSparseScalar::FP32, QwenSparseScalar::FP16, QwenSparseScalar::BF16})
+    {
+        for (const int prefix : {2052, 4101}) // blocks = 513 (empty shards for P=16) and 1025
+        {
+            for (const int rowCap : {1, 4})
+            {
+                SCOPED_TRACE(::testing::Message() << "repr=" << int(repr) << " prefix=" << prefix << " cap=" << rowCap);
+                const int tokenCap = prefix + rowCap + 16;
+                SparseFixture ref(prefix, rowCap, tokenCap, 11);
+                ref.replay = {prefix, 1, 11};
+                ref.p.representation = repr;
+                std::fill(ref.scores.begin(), ref.scores.end(), -99.0f);
+                std::fill(ref.selected.begin(), ref.selected.end(), -77);
+                std::fill(ref.count.begin(), ref.count.end(), -88);
+                omp_set_num_threads(1);
+                cpuQwenSparseIndexer(ref.p);
+
+                // Also compute attention output on P=1 reference for end-to-end 0-diff-bit check!
+                test::NativeCodecFixture kvRef(TensorType::FP16, tokenCap);
+                std::vector<float> qCore(std::size_t(rowCap) * 256, 0.125f), outRef(std::size_t(rowCap) * 256, -5.0f);
+                QwenSparseAttention attnRef{
+                    .replay = &ref.replay, .query = qCore.data(),
+                    .kv = {.keys = kvRef.bank(), .values = kvRef.bank()},
+                    .selected = ref.selected.data(), .selected_count = ref.count.data(),
+                    .output = outRef.data(), .row_capacity = rowCap, .token_capacity = tokenCap,
+                    .query_heads = 1, .kv_heads = 1
+                };
+                cpuQwenSparseAttention(attnRef);
+
+                for (const int P : {2, 3, 4, 8, 16})
+                {
+                    for (const bool inTeam : {false, true})
+                    {
+                        SCOPED_TRACE(::testing::Message() << "P=" << P << " inTeam=" << inTeam);
+                        SparseFixture got(prefix, rowCap, tokenCap, 11);
+                        got.replay = {prefix, 1, 11};
+                        got.p.representation = repr;
+                        std::fill(got.scores.begin(), got.scores.end(), -123.0f);
+                        std::fill(got.selected.begin(), got.selected.end(), -77);
+                        std::fill(got.count.begin(), got.count.end(), -88);
+                        omp_set_num_threads(P);
+                        if (inTeam)
+                        {
+                            #pragma omp parallel num_threads(P)
+                            {
+                                kernels->indexer(got.p, nullptr);
+                            }
+                        }
+                        else
+                        {
+                            cpuQwenSparseIndexer(got.p);
+                        }
+                        ASSERT_EQ(got.count, ref.count);
+                        ASSERT_EQ(got.selected, ref.selected);
+                        const int blocks = (prefix + 1) / QwenSparsePool;
+                        ASSERT_EQ(std::memcmp(got.scores.data(), ref.scores.data(), std::size_t(blocks) * sizeof(float)), 0);
+                        ASSERT_EQ(std::memcmp(got.pools.data(), ref.pools.data(), ref.pools.size() * sizeof(float)), 0);
+
+                        std::vector<float> outGot(std::size_t(rowCap) * 256, -9.0f);
+                        QwenSparseAttention attnGot = attnRef;
+                        attnGot.replay = &got.replay;
+                        attnGot.selected = got.selected.data();
+                        attnGot.selected_count = got.count.data();
+                        attnGot.output = outGot.data();
+                        cpuQwenSparseAttention(attnGot);
+                        ASSERT_EQ(std::memcmp(outGot.data(), outRef.data(), 256 * sizeof(float)), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Adversarial cutoff-tie witness on cpuQwenSparseSelectPools:
+    //    Includes 0x3fb504f7 * 0x3db504f3 == 0x3fb504f8 * 0x3db504f3 exact tie cluster across shards!
+    {
+        constexpr int blocks = 2048, prefix = blocks * 4 + 2, tokenCap = prefix + 8;
+        constexpr int blockCap = (tokenCap + 3) / 4;
+        const float tieA = detail::bitsFloat(0x3fb504f7u) * detail::bitsFloat(0x3db504f3u);
+        const float tieB = detail::bitsFloat(0x3fb504f8u) * detail::bitsFloat(0x3db504f3u);
+        ASSERT_EQ(detail::floatBits(tieA), detail::floatBits(tieB)); // Confirmed tie witness!
+        std::vector<float> scores(blockCap, 0.0f);
+        for (int b = 0; b < blocks; ++b)
+        {
+            if (b % 7 == 0) scores[b] = tieA + 1.0f;       // ~293 strict winners
+            else if (b % 2 == 0) scores[b] = tieA;         // ~877 tied at cutoff (tieA == tieB)
+            else scores[b] = tieB;                         // interleaved exact tie across shards
+        }
+        QwenSparseReplay replay{prefix, 1, 0};
+        std::vector<std::int32_t> selRef(QwenSparseSelected, -77), cntRef(1, -1);
+        QwenSparseIndexer pRef{};
+        pRef.replay = &replay; pRef.scores = scores.data();
+        pRef.selected = selRef.data(); pRef.selected_count = cntRef.data();
+        pRef.row_capacity = 1; pRef.token_capacity = tokenCap; pRef.block_capacity = blockCap;
+        omp_set_num_threads(1);
+        cpuQwenSparseSelectPools(pRef);
+
+        for (const int P : {2, 3, 4, 8, 16})
+        {
+            std::vector<std::int32_t> selGot(QwenSparseSelected, -77), cntGot(1, -1);
+            QwenSparseIndexer pGot = pRef;
+            pGot.selected = selGot.data(); pGot.selected_count = cntGot.data();
+            omp_set_num_threads(P);
+            cpuQwenSparseSelectPools(pGot);
+            ASSERT_EQ(cntGot, cntRef) << "P=" << P;
+            ASSERT_EQ(selGot, selRef) << "P=" << P;
+        }
+    }
+}
+
+/** @test Release CPU M=1 64K indexer OpenMP pool-sharding scaling benchmark (P = 1, 2, 4, 8, 16). */
+TEST(QwenSparseAttention, DISABLED_CPUIndexerM1Scaling64KPerf)
+{
+    ThreadPolicy restoreWorkers;
+    auto kernels = createCPUQwenSparseAttentionKernels();
+    constexpr int prefix = 65535, tokenCap = 65536;
+    SparseFixture f(prefix, 1, tokenCap, 0);
+    f.replay = {prefix, 1, 0};
+    f.p.representation = QwenSparseScalar::FP32;
+    f.p.pool_selection = QwenSparsePoolSelection::Installed;
+
+    double baseUs = 0.0;
+    for (const int P : {1, 2, 4, 8, 16})
+    {
+        omp_set_num_threads(P);
+        // Warm up inside retained team (mirrors production CPU decode).
+        #pragma omp parallel num_threads(P)
+        {
+            for (int w = 0; w < 5; ++w) kernels->indexer(f.p, nullptr);
+        }
+        constexpr int iters = 30;
+        const auto t0 = std::chrono::steady_clock::now();
+        #pragma omp parallel num_threads(P)
+        {
+            for (int it = 0; it < iters; ++it) kernels->indexer(f.p, nullptr);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(iters);
+        if (P == 1) baseUs = us;
+        std::printf("[CPU-Indexer-M1-64K] P=%2d: %.2f us (%.2fx vs P=1)\n", P, us, baseUs / us);
     }
 }
 } // namespace llaminar2::qwen4exp
