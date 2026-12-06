@@ -8,7 +8,7 @@
  */
 #include "backends/ExplicitGPUStream.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
-#include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -170,7 +170,25 @@ void launchDecision(const DSparkCUDAGenerationDecisionArgs &a, Rows rows, Bounda
     if (const auto status = cudaGetLastError(); status != cudaSuccess)
         throw std::runtime_error(std::string("DeepSeek-V4 DSpark decision launch failed: ") + cudaGetErrorString(status));
 }
+/** @brief Publish the response only after observing the joined cache frontier. */
+__global__ void finalizeResponse(const DSparkGenerationDecision *decision, const std::int32_t *targetTokens,
+    const std::int32_t *committedFrontier, DSparkResponsePublication output)
+{
+    (void)finalizeDSparkResponse(*decision, targetTokens, *committedFrontier, output);
+}
 } // namespace
+
+void runCUDADeepSeekV4DSparkFinalizeResponse(const DSparkGenerationDecision *decision, const std::int32_t *targetTokens,
+    const std::int32_t *committedFrontier, DSparkResponsePublication output, void *exactStream)
+{
+    const auto stream = reinterpret_cast<cudaStream_t>(ExplicitGPUStream(exactStream).get());
+    if (!decision || !targetTokens || !committedFrontier || !output.control || !output.response || !output.anchor ||
+        output.responseCapacity <= 0 || output.vocab <= 0)
+        throw std::invalid_argument("DeepSeek-V4 DSpark response needs a receipt, joined frontier and admitted response storage");
+    finalizeResponse<<<1, 1, 0, stream>>>(decision, targetTokens, committedFrontier, output);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess)
+        throw std::runtime_error(std::string("DeepSeek-V4 DSpark response launch failed: ") + cudaGetErrorString(status));
+}
 
 void runCUDADeepSeekV4DSparkCompactVerifier(const DSparkCompactVerifyArgs &a, DSparkSeededVerifierControl control, void *stream)
 {

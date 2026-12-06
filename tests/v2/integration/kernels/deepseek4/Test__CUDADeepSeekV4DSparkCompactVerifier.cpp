@@ -11,6 +11,7 @@
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGreedyTarget.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDACompactTarget.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include <cuda_runtime_api.h>
@@ -257,6 +258,14 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
             {logits.data(), winners.data(), scores.data(), partialIds.data(), partialScores.data(), 3},
             args, ExplicitGPUStream(stream.handle));
     }, true);
+    using namespace sampling_math;
+    DeviceBuffer<std::int32_t, kDeviceGenerationControlCount> control;
+    DeviceBuffer<std::int32_t, 6> response;
+    DeviceBuffer<std::int32_t, 1> anchor, joinedFrontier;
+    VerifierLeaf publish(stream.handle, 1, [&] {
+        deepseek4::runCUDADeepSeekV4DSparkFinalizeResponse(output.data(), tokens.data(), joinedFrontier.data(),
+            {control.data(), response.data(), anchor.data(), 6, 16}, stream.handle);
+    });
     using Next = deepseek4::DSparkNextCondition;
     struct Case { std::array<std::int32_t, 3> argmax; int stops, committed, nextToken; Next next; };
     for (const auto &c : {Case{{2, 3, 4}, 0, 3, 4, Next::FreshBonus}, Case{{5, 3, 4}, 0, 1, 5, Next::CarriedCorrection},
@@ -282,6 +291,30 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
         EXPECT_EQ(result.next(), c.next);
         EXPECT_EQ(result.nextToken(), c.nextToken);
         EXPECT_EQ(result.stoppedOnToken(), c.stops != 0);
+        std::array<std::int32_t, kDeviceGenerationControlCount> initial{};
+        initial[kDeviceGenerationControlOk] = 1;
+        initial[kDeviceGenerationControlRemainingTokenCount] = 6;
+        const std::array<std::int32_t, 6> guards{-9, -9, -9, -9, -9, -9};
+        control.upload(initial);
+        response.upload(guards);
+        anchor.upload(std::array<std::int32_t, 1>{1});
+        joinedFrontier.upload(std::array<std::int32_t, 1>{7});
+        publish.run();
+        EXPECT_EQ(control.read()[kDeviceGenerationControlOk], 0);
+        EXPECT_EQ(response.read(), guards);
+        control.upload(initial);
+        joinedFrontier.upload(std::array<std::int32_t, 1>{7 + c.committed});
+        publish.run();
+        auto expected = guards;
+        expected[0] = 1;
+        expected[1] = c.next == Next::CarriedCorrection ? 5 : 2;
+        if (c.committed == 3) expected[2] = 3;
+        EXPECT_EQ(response.read(), expected);
+        EXPECT_EQ(anchor.read()[0], c.nextToken);
+        const auto published = control.read();
+        EXPECT_EQ(published[kDeviceGenerationControlOk], 1);
+        EXPECT_EQ(published[kDeviceGenerationControlResponseTokenCount], c.committed == 3 ? 3 : 2);
+        EXPECT_EQ(published[kDeviceGenerationControlPublishedStateCommitCount], c.committed);
     }
 }
 
