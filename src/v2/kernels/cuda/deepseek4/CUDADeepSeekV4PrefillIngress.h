@@ -12,6 +12,7 @@
 #include "kernels/common/NativeCooperativeKernel.h"
 
 #include "CUDADeepSeekV4DecodeIngress.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/common/DeviceRowRange.h"
 
 namespace llaminar2::deepseek4::cuda
@@ -24,6 +25,8 @@ namespace llaminar2::deepseek4::cuda
         std::optional<IngressCompactStateBinding> compressedAttention;
         std::optional<IngressCompactStateBinding> compressedIndexer;
         std::optional<HCWriteArgs> priorFFN; ///< Original reduced FFN publication at this ingress boundary.
+        /// Q_B arithmetic selected by the graph owner from the admitted topology (device-only vs hosted).
+        PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
     };
 
     /** @brief Cold-prepared complete pre-attention CUDA prefill program. */

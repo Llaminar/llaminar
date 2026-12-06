@@ -855,6 +855,11 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (tp && prefill_rows)
         prefill_rows->denseGrid = std::make_shared<deepseek4::cuda::DenseTPPrefillGridControl>(
             device, prefill_rows->rows, prefill_rows->positions, policy.ratio == 4);
+    // Certified per topology by the real KLD panel: device-only forwards
+    // select the FP64 fixed-K query wave; the hosted (CPU ticket) lane keeps
+    // the original FP32 chain, matching the hosted post-attention predicate.
+    if (prefill_rows && !hostedDispatchTopologyForForward(device).has_value())
+        prefill_rows->queryArithmetic = deepseek4::PrefillQueryArithmetic::CountedHopperFixedKDouble;
     std::optional<deepseek4::DecodeIngressRegion> ingress;
     std::optional<GraphNodeRef> shortlist;
     if (decode_row || prefill_rows)

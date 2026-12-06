@@ -11,6 +11,7 @@
 #include "DeepSeekV4ExactDecodeRow.h"
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "kernels/common/DeviceRowRange.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include <memory>
 #include <variant>
 
@@ -24,6 +25,8 @@ namespace llaminar2::deepseek4
         DeviceRowRange rows;
         const std::int32_t *positions;
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid; ///< Present only in the declared dense TP layer.
+        /// Q_B arithmetic; the graph owner selects the FP64 policy only for device-only (non-hosted) forwards.
+        PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
         /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
         [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
             DeviceId device, const Qwen4ExpStageRows &stage, const std::int32_t *positions);

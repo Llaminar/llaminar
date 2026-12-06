@@ -12,6 +12,7 @@
 #include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
 #include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 
@@ -328,6 +329,15 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         bind(a.normalized, b.indexer->weights);
         bind(a.query, b.indexer->query);
         a.indexFinish = b.indexer->queryFinish;
+    }
+    if (extent.count && !draftMixer && inv.queryArithmetic == PrefillQueryArithmetic::CountedHopperFixedKDouble)
+    {
+        // Counted device-only prefill only; the hosted lane, fixed draft and
+        // exact verifier keep the original FP32 chain (the hosted lane failed
+        // the unchanged real KLD gates with this policy). Mixed packed/BF16
+        // waves keep packs for Q8.
+        const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+        a.query.fixedKDouble = hardware.sm_major == 9 && hardware.sm_minor == 0;
     }
     const auto bindState = [&](const std::optional<IngressCompactStateBinding> &state,
         const DecodeCompressorInputs *original, CompressedStream kind)

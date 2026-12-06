@@ -7,6 +7,7 @@
  * dirty guards authenticate empty and shrinking native replay.
  */
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
+#include <bit>
 #include <tuple>
 
 /** @test W, HCA and CSA ingress retain FP32 and compact publications across one changing device count. */
@@ -20,7 +21,10 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
     constexpr int hidden = 256, hc = 4, mixWidth = (2 + hc) * hc, heads = 3, dim = 128;
-    constexpr int rank = 128, idxHeads = 2, idxDim = 128, wide = 2 * dim;
+    constexpr int rank = 160, idxHeads = 2, idxDim = 128, wide = 2 * dim;
+    cudaDeviceProp hardware{};
+    CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
+    const bool hopper = hardware.major == 9 && hardware.minor == 0;
     constexpr int capacity = 19;
     DeviceBuffer<std::int32_t> count(3);
     const RowExtent row{capacity, count.data + 1};
@@ -135,6 +139,9 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
             .rawFinish = {row, 1, dim, true, 1e-6f, rawGain.data, positiveRope, false, ActivationQuant::FP8NopeBF16Rope,
                           positions.data, ptr(RawKV)},
             .codes = {codes.data, codes.count}, .scales = {scales.data, scales.count}};
+        // FP32 keeps the same original entry; HCA/CSA exercise Hopper BF16.
+        if (!ratio) inv.queryB = projected(QueryB, rank);
+        const bool fp64QueryB = hopper && ratio != 0;
         if (ratio != 0)
         {
             auto a = projected(CompKV, hidden);
@@ -163,6 +170,8 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                 positiveRope, a.pooled.data + 16}, kv, score};
         };
         backend::PrefillIngressBinding binding{live, inv};
+        // Replay the device-only counted policy (the graph owner's selection for non-hosted forwards).
+        binding.queryArithmetic = ::llaminar2::deepseek4::PrefillQueryArithmetic::CountedHopperFixedKDouble;
         if (ratio == 4)
         {
             binding.priorFFN = HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
@@ -310,6 +319,35 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                 {
                     const auto actual = download(*banks[i]);
                     EXPECT_EQ(std::memcmp(projections[i].data(), actual.data(), actual.size() * sizeof(float)), 0) << i;
+                }
+                if (fp64QueryB)
+                {
+                    // Independently compute the BF16 dots from completed FP32
+                    // Q_A, using precision wider than the device matrices.
+                    // Reuse only the unchanged head finish in this oracle.
+                    constexpr int blockWidth = 64, partitions = 8;
+                    constexpr int blocks = (rank + blockWidth - 1) / blockWidth;
+                    auto ref = std::vector<float>(banks[QueryB]->count, sentinel);
+                    const auto &a = projections[QueryA];
+                    for (int r = 0; r < rows; ++r)
+                        for (int c = 0; c < widths[QueryB]; ++c)
+                        {
+                            float result = 0.0f;
+                            for (int p = 0; p < partitions; ++p)
+                            {
+                                long double part = 0.0L;
+                                const auto begin = p * blocks / partitions * blockWidth;
+                                const auto end = std::min(rank, (p + 1) * blocks / partitions * blockWidth);
+                                for (int k = begin; k < end; ++k)
+                                    part += static_cast<long double>(a[1 + r * rank + k]) *
+                                        std::bit_cast<float>(static_cast<std::uint32_t>(half[c * rank + k]) << 16);
+                                const auto rounded = static_cast<float>(part);
+                                result = p == 0 ? rounded : result + rounded;
+                            }
+                            ref[1 + r * widths[QueryB] + c] = result;
+                        }
+                    upload(*banks[QueryB], ref);
+                    gpu_->headNormRope(oracle.queryFinish, stream_);
                 }
                 for (const auto *state : {&binding.compressedAttention, &binding.compressedIndexer})
                     if (*state)

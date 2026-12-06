@@ -325,6 +325,7 @@ namespace
             if (const auto *p = prefill())
             {
                 cuda::PrefillIngressBinding binding{p->rows, inv};
+                binding.queryArithmetic = p->queryArithmetic;
                 if (decl_.compressor && decl_.compressor->state)
                     binding.compressedAttention = compactBinding(*decl_.compressor->state);
                 if (decl_.indexer && decl_.indexer->compressor.state)

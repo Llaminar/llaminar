@@ -4469,6 +4469,8 @@ namespace llaminar2
             material.runtime.push_back({"deepseek4_prefill_output_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
             // Device-only counted prefill runs the FP64 shared expert; hosted keeps FP32.
             material.runtime.push_back({"deepseek4_prefill_shared_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+            // Device-only counted prefill also runs the FP64 ingress query (Q_B) wave.
+            material.runtime.push_back({"deepseek4_prefill_query_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
         }
         material.topology = {
             {"first_layer_index", std::to_string(prefix_layout_.first_layer_index)},
