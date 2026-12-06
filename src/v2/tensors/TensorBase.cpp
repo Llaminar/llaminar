@@ -1158,6 +1158,9 @@ namespace llaminar2
                         " name=" + (debugName().empty() ? std::string{"(unnamed)"} : debugName()) +
                         " shape=" + shape_text.str() +
                         " dtype=" + dtype_name() +
+                        // This tag describes this root's own lease, not an inference
+                        // from the device-wide committed total or pointer geometry.
+                        " pma_owner=" + (accounted_gpu_activation_ ? "activation_arena" : "not_attested") +
                         " " + vramBomBytes(bytes));
             }
 
