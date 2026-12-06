@@ -142,6 +142,10 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
     // The local residual trunk is produced by device embedding/HC or the
     // ordered pipeline ingress, never by a host mirror of this GPU root.
     resolver.gpu_root_storage.emplace(BufferId::HIDDEN_STATE, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // Router selections are device-written inputs to the dispatch packer. The
+    // CPU tier receives its own published packet, not these canonical roots.
+    for (const auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS})
+        resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
     // Shared-expert scratch and ordered routed/shared fold outputs belong to
     // the local graph participant, not to the CPU expert transport storage.
     for (const auto id : {BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH,
