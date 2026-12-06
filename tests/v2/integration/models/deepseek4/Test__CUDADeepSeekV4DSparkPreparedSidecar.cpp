@@ -25,6 +25,8 @@
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
+#include "execution/local_execution/device/WorkspaceAllocator.h"
+#include "kernels/KernelFactory.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
@@ -695,6 +697,12 @@ void verifyOriginalCUDAOwners(Proof proof)
         verifierLayout = std::make_shared<const DeepSeekV4VerifierWorkspace>(deepSeekV4ArchiveGeometry(targetConfig, context),
             DeepSeekV4VerifierWorkspaceGeometry{device, 3, targetConfig.heads(), targetConfig.headDim(), targetConfig.indexerTopK()});
         verifierRoots.assign(verifierLayout->entries().begin(), verifierLayout->entries().end());
+        for (auto [id, columns] : {std::pair{BufferId::MOE_EXPERT_INDICES, targetConfig.expertsUsed()},
+                                 std::pair{BufferId::MOE_EXPERT_WEIGHTS, targetConfig.expertsUsed()},
+                                 std::pair{BufferId::MOE_COMBINED_OUTPUT, targetConfig.hidden()},
+                                 std::pair{BufferId::MOE_SHARED_EXPERT_OUTPUT, targetConfig.hidden()}})
+            verifierRoots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
+                .shape = {3u, static_cast<std::size_t>(columns)}, .tensor_type = BufferTensorType::FP32, .device = device}});
         verifierRoots.push_back({BufferId::ALL_POSITION_LOGITS, {.name = "verifier_logits", .role = BufferRole::OUTPUT,
             .shape = {3u, static_cast<std::size_t>(targetConfig.vocab())}, .tensor_type = BufferTensorType::FP32, .device = device}});
         for (auto id : {BufferId::MTP_VERIFIER_INPUT_TOKENS, BufferId::MTP_VERIFIER_POSITION_IDS})
@@ -869,6 +877,15 @@ void verifyOriginalCUDAOwners(Proof proof)
                     ASSERT_TRUE(arena.registerExternalBuffer(entry.id, std::move(root)));
                 }
                 ASSERT_TRUE(arena.allocate());
+                // Recording validates committed inputs even though this fixture never launches the graph.
+                auto kernels = llaminar::v2::kernels::KernelFactory::createDeepSeekV4(device);
+                for (auto id : {BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL})
+                {
+                    auto *pool = dynamic_cast<TensorBase *>(arena.getTensor(id));
+                    ASSERT_TRUE(pool && pool->gpu_data_ptr()) << bufferIdName(id);
+                    kernels->zeroBank(pool->gpu_data_ptr(), pool->size_bytes(), stream);
+                    TransferEngine::publishDeviceWrite(pool, device, stream);
+                }
                 auto grouped = target->config();
                 grouped.grouped_mtp_verifier = true;
                 grouped.compute_all_position_logits = true;
@@ -880,7 +897,11 @@ void verifyOriginalCUDAOwners(Proof proof)
                 verifier.setArena(&arena);
                 auto bindings = target->buffers();
                 bindings.logits = dynamic_cast<TensorBase *>(arena.getTensor(BufferId::ALL_POSITION_LOGITS));
+                for (auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
+                                BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
+                    bindings.layer_buffers.extensions.insert_or_assign(id, dynamic_cast<TensorBase *>(arena.getTensor(id)));
                 verifier.setBuffers(bindings);
+                std::vector<ComputeGraph> graphs;
                 for (int rows : {1, 3})
                 {
                     ForwardInput input;
@@ -895,11 +916,40 @@ void verifyOriginalCUDAOwners(Proof proof)
                     input.token_ids_device = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_INPUT_TOKENS, device));
                     input.position_ids_device = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_POSITION_IDS, device));
                     ForwardOutput output;
-                    const auto graph = verifier.buildForwardGraph(input, output);
+                    auto &graph = graphs.emplace_back(verifier.buildForwardGraph(input, output));
                     std::size_t post = 0;
                     for (const auto &name : graph.getExecutionOrder())
                         post += graph.getNode(name)->stage->name() == "deepseek4_resident_post_attention";
                     EXPECT_EQ(post, static_cast<std::size_t>(grouped.n_layers));
+                    for (const auto &name : graph.getExecutionOrder())
+                    {
+                        const auto contract = graph.getNode(name)->stage->bufferContract();
+                        for (const auto *ports : {&contract.inputs, &contract.outputs, &contract.inouts})
+                            for (const auto &port : *ports)
+                                if (auto *root = dynamic_cast<TensorBase *>(arena.getTensor(port.id)); root && !root->gpu_data_ptr())
+                                    ASSERT_TRUE(arena.allocateDeviceStorage(port.id, device)) << name << ' ' << bufferIdName(port.id);
+                    }
+                }
+                const auto &geometry = *grouped.deepseek_v4;
+                using Role = WorkspaceGraphParticipantRole;
+                WorkspaceAllocator allocator(memory);
+                ASSERT_TRUE(allocator.allocateForGraphFamily(graphs.back(), Role::GroupedVerifier,
+                    {{.graph = &graphs.front(), .role = Role::GroupedVerifier}},
+                    {.max_seq_len = 3, .serial_family_max_rows = 3, .serial_family_max_compact_rows = 3,
+                     .n_heads = geometry.heads(), .head_dim = geometry.headDim(), .d_model = geometry.hidden(),
+                     .vocab_size = geometry.vocab(), .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
+                DeviceGraphExecutor executor;
+                executor.setArena(&arena);
+                auto ctx = IDeviceContext::create(device, 1);
+                ASSERT_TRUE(ctx);
+                // Record each exact child without launching against an unseeded cache.
+                for (auto &graph : graphs)
+                {
+                    auto native = worker.worker()->createGraphCapture(stream);
+                    ASSERT_TRUE(native && executor.captureRetainedGraphFragment(graph, ctx.get(), native.get(), "original fixed-width CUDA verifier"));
+                    ASSERT_TRUE(native->instantiate());
+                    EXPECT_GT(native->nodeCount(), 0u);
+                    EXPECT_LE(native->nodeCount(), static_cast<std::size_t>(std::min(1024, 32 + 8 * grouped.n_layers)));
                 }
             });
         }

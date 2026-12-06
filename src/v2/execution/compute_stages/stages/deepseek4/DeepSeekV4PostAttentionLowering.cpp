@@ -837,8 +837,9 @@ namespace
         /** @brief Typed original arena view, including legal subview offsets. */
         float *f32(Qwen4ExpFloatBinding v, std::size_t cells, bool output = false)
         {
-            requirePost(v.tensor && v.tensor->native_type() == TensorType::FP32 && v.byteOffset <= v.tensor->size_bytes() &&
-                cells && cells <= (v.tensor->size_bytes() - v.byteOffset) / sizeof(float), "DeepSeek-V4 post FP32 subview exceeds its original tensor");
+            if (!v.tensor || v.tensor->native_type() != TensorType::FP32 || v.byteOffset > v.tensor->size_bytes() ||
+                !cells || cells > (v.tensor->size_bytes() - v.byteOffset) / sizeof(float))
+                throw std::invalid_argument(std::string("DeepSeek-V4 post has an invalid FP32 interval: ") + bufferIdName(v.buffer));
             if (output && std::find(outputs_.begin(), outputs_.end(), v.tensor) == outputs_.end()) outputs_.push_back(v.tensor);
             return reinterpret_cast<float *>(static_cast<std::byte *>(storage(v.tensor, bufferIdName(v.buffer))) + v.byteOffset);
         }
@@ -949,10 +950,15 @@ namespace
             .mixed = read_.mixed ? f32(*read_.mixed, m * width, true) : nullptr,
             .output = f32(read_.output, m * width, true), .post = f32(*read_.post, m * read_.hc, true),
             .comb = f32(*read_.comb, m * read_.hc * read_.hc, true)};
-        requirePost(router_.gate_weights && router_.gate_weights->native_type() == TensorType::BF16 &&
-            router_.gate_weights->numel() == width * router_.num_experts && router_.output_indices && router_.output_weights &&
-            (!router_.scoring_hash_table || router_.scoring_hash_table->native_type() == TensorType::INT32),
-            "DeepSeek-V4 hosted post requires its original native BF16 gate and typed hash table");
+        requirePost(router_.gate_weights && router_.gate_weights->numel() == width * router_.num_experts,
+            "DeepSeek-V4 retained post router has missing or incompatible gate geometry");
+        if (router_.gate_weights->native_type() != TensorType::BF16)
+            throw std::invalid_argument("DeepSeek-V4 retained post requires a native BF16 router gate; observed type " +
+                std::to_string(static_cast<int>(router_.gate_weights->native_type())));
+        requirePost(router_.output_indices && router_.output_weights,
+            "DeepSeek-V4 retained post router lost its output roots");
+        requirePost(!router_.scoring_hash_table || router_.scoring_hash_table->native_type() == TensorType::INT32,
+            "DeepSeek-V4 retained post router requires a native INT32 hash table");
         const auto route = backend::PrefillBF16RouterBinding{
             .gate = {static_cast<const std::uint16_t *>(storage(router_.gate_weights, "router BF16 gate")), width * router_.num_experts},
             .experts = router_.num_experts, .topK = router_.top_k, .selectionBias = frozenFP32(router_.scoring_selection_bias),
