@@ -214,6 +214,7 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
 {
     check(cudaSetDevice(0));
     DeviceBuffer<std::int32_t, 3> tokens, winners;
+    DeviceBuffer<std::int32_t, 2> counts;
     DeviceBuffer<std::int32_t, 1> width, frontier, remaining, leading, stop, activeStops;
     DeviceBuffer<deepseek4::DSparkGenerationDecision, 1> output;
     TestStream stream;
@@ -224,7 +225,7 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
     tokens.upload(std::array<std::int32_t, 3>{1, 2, 3});
     stop.upload(std::array<std::int32_t, 1>{2});
     const deepseek4::DSparkCUDAGenerationDecisionArgs args{32, 16, 3, width.data(), tokens.data(), frontier.data(),
-        remaining.data(), leading.data(), stop.data(), 1, output.data(), nullptr, activeStops.data()};
+        remaining.data(), leading.data(), stop.data(), 1, output.data(), nullptr, activeStops.data(), counts.data()};
     VerifierLeaf leaf(stream.handle, 1, [&] {
         deepseek4::runCUDADeepSeekV4DSparkDecide(args, {winners.data(), tokens.data() + 1},
             {winners.data(), 3}, stream.handle);
@@ -241,6 +242,7 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
         EXPECT_TRUE(result.valid());
         EXPECT_EQ(result.originalFrontier(), 7);
         EXPECT_EQ(result.executedRows(), 3);
+        EXPECT_EQ(counts.read(), (std::array<std::int32_t, 2>{3, c.committed}));
         EXPECT_EQ(result.prefix().targetRowsToCommit, c.committed);
         EXPECT_EQ(result.next(), c.next);
         EXPECT_EQ(result.nextToken(), c.nextToken);

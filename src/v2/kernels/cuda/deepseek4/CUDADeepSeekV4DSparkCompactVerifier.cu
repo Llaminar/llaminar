@@ -143,6 +143,8 @@ __global__ void resolveTargetDecision(DSparkCUDAGenerationDecisionArgs a, Rows r
         {a.targetInputTokens, a.width, frontier}, rows, boundary);
     if (!decision.valid()) __trap();
     *a.receipt = decision;
+    a.publicationCounts[0] = decision.executedRows();
+    a.publicationCounts[1] = decision.prefix().targetRowsToCommit;
 }
 
 /** @brief Admit one bounded control launch; the result never aliases committed state. */
@@ -152,8 +154,18 @@ void launchDecision(const DSparkCUDAGenerationDecisionArgs &a, Rows rows, Bounda
     const auto native = reinterpret_cast<cudaStream_t>(ExplicitGPUStream(stream).get());
     if (a.width <= 0 || a.width > a.contextLimit || a.vocab <= 0 || !a.targetInputRows || !a.targetInputTokens ||
         !a.frontier || !a.remainingOutputs || !a.leadingOutputAlreadyEmitted || a.stopCount < 0 ||
-        (a.stopCount && !a.stopIds) || !a.receipt || boundary.liveRows != a.width || (a.width > 1 && !rows.bound()))
+        (a.stopCount && !a.stopIds) || !a.receipt || !a.publicationCounts || boundary.liveRows != a.width || (a.width > 1 && !rows.bound()))
         throw std::invalid_argument("DeepSeek-V4 DSpark decision needs a complete exact target leaf");
+    const auto overlaps = [](const void *a, std::size_t n, const void *b, std::size_t m) {
+        const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
+        return x <= y ? y - x < n : x - y < m;
+    };
+    constexpr auto bytes = 2 * sizeof(std::int32_t);
+    if (reinterpret_cast<std::uintptr_t>(a.publicationCounts) % alignof(std::int32_t) ||
+        overlaps(a.publicationCounts, bytes, a.receipt, sizeof(*a.receipt)) ||
+        overlaps(a.publicationCounts, bytes, a.targetInputRows, sizeof(*a.targetInputRows)) ||
+        overlaps(a.publicationCounts, bytes, a.frontier, sizeof(*a.frontier)))
+        throw std::invalid_argument("DeepSeek-V4 DSpark decision needs a disjoint accepted-count root");
     resolveTargetDecision<<<1, 1, 0, native>>>(a, rows, boundary);
     if (const auto status = cudaGetLastError(); status != cudaSuccess)
         throw std::runtime_error(std::string("DeepSeek-V4 DSpark decision launch failed: ") + cudaGetErrorString(status));

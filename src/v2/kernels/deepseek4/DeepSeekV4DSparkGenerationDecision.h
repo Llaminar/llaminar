@@ -177,6 +177,7 @@ struct DSparkCUDAGenerationDecisionArgs
     DSparkGenerationDecision *receipt;  ///< Transient only; do not address durable target or response state.
     const DSparkBudgetBoundary *budgetBoundary = nullptr; ///< Stable device request policy, null for a definitive limit.
     const std::int32_t *activeStopCount = nullptr; ///< Original admitted request cursor, bounded by stopCount.
+    std::int32_t *publicationCounts; ///< Dedicated device root [executed, accepted], never the selector word.
 };
 
 /** @brief Resolve one native seeded compact target decision on the original explicit stream. */
