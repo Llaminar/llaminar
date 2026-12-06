@@ -29,16 +29,18 @@ namespace
         const GroupedVerifierGDNInvocation &inv, bool &needs_iq) noexcept
     {
         needs_iq = false;
-        const bool aux_floating =
-            inv.hc.injection.encoding != WeightEncoding::NativeQuantised &&
+        const bool aux_ok =
+            (inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
+             inv.hc.injection.quantised.codebook_id == 19) &&
             inv.w_a.encoding != WeightEncoding::NativeQuantised &&
-            inv.w_b.encoding != WeightEncoding::NativeQuantised;
+            inv.w_b.encoding != WeightEncoding::NativeQuantised &&
+            inv.hc.hidden <= 20480 && (inv.n_v_heads * 128) <= 20480;
         const int hc_d = inv.hc.hc_down.quantised.codebook_id;
         const int hc_u = inv.hc.hc_up.quantised.codebook_id;
         const int qkv = inv.w_qkv.quantised.codebook_id;
         const int z = inv.w_z.quantised.codebook_id;
         const int out = inv.w_out.quantised.codebook_id;
-        if (aux_floating && hc_d == 19 && hc_u == 19 && qkv == z)
+        if (aux_ok && hc_d == 19 && hc_u == 19 && qkv == z)
         {
             if (const void *fn = detail::getGDNVerifierKernelShardQ8(qkv, out)) return fn;
             if (const void *fn = detail::getGDNVerifierKernelShardQ5(qkv, out)) return fn;
@@ -87,18 +89,20 @@ hipError_t prepareROCmGroupedVerifierGDN(
     if (st != hipSuccess)
         return st;
 
+    const bool uses_gen = (fn == detail::getGDNVerifierKernelShardGen());
+    const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
-        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, kThreads, 0);
+        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
     if (prev_device >= 0 && prev_device != device_ordinal)
         (void)hipSetDevice(prev_device);
     if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
         return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
 
     GroupedVerifierGDNInvocation bound = invocation;
-    if (bound.hc.optional_read_logits_omittable && fn != detail::getGDNVerifierKernelShardGen() &&
+    if (bound.hc.optional_read_logits_omittable && !uses_gen &&
         bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
     {
         bound.hc.read_logits_out = nullptr;
@@ -109,12 +113,13 @@ hipError_t prepareROCmGroupedVerifierGDN(
             return hipErrorInvalidValue;
     }
 
+    const unsigned cap_per_cu = uses_gen ? 4u : 1u;
     const unsigned resident = static_cast<unsigned>(cu_count) *
-                              static_cast<unsigned>(std::min(max_blocks_per_cu, 4));
+                              static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu));
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, resident);
-    admission.block_threads = static_cast<unsigned>(kThreads);
+    admission.block_threads = static_cast<unsigned>(launch_threads);
     admission.device_ordinal = device_ordinal;
     return hipSuccess;
 }

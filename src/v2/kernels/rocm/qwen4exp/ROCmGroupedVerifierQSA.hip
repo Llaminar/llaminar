@@ -33,7 +33,8 @@ namespace
              inv.hc.injection.quantised.codebook_id == 19) &&
             (!inv.has_qsa_indexer ||
              (inv.qsa_key.encoding != WeightEncoding::NativeQuantised &&
-              (!inv.has_query_proj || inv.qsa_query.encoding != WeightEncoding::NativeQuantised)));
+              (!inv.has_query_proj || inv.qsa_query.encoding != WeightEncoding::NativeQuantised))) &&
+            inv.hc.hidden <= 20480;
         const int hcd = inv.hc.hc_down.quantised.codebook_id;
         const int hcu = inv.hc.hc_up.quantised.codebook_id;
         const int q = inv.wq.quantised.codebook_id;
@@ -51,8 +52,11 @@ namespace
     const void *selectQSAPostKernel(const GroupedVerifierQSAPostInvocation &inv, bool &needs_iq) noexcept
     {
         needs_iq = false;
-        if (const void *fn = detail::getQSAPostVerifierKernelFast(inv.wo.quantised.codebook_id))
-            return fn;
+        if (inv.feature_dim <= 20480)
+        {
+            if (const void *fn = detail::getQSAPostVerifierKernelFast(inv.wo.quantised.codebook_id))
+                return fn;
+        }
         needs_iq = true;
         return detail::getQSAPostVerifierKernelGen();
     }
@@ -93,18 +97,20 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     hipError_t st = hipSetDevice(device_ordinal);
     if (st != hipSuccess) return st;
 
+    const bool uses_gen = (fn == detail::getQSAPreVerifierKernelGen());
+    const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
-        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, kThreads, 0);
+        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
     if (prev_device >= 0 && prev_device != device_ordinal)
         (void)hipSetDevice(prev_device);
     if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
         return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
 
     GroupedVerifierQSAPreInvocation bound = invocation;
-    if (bound.hc.optional_read_logits_omittable && fn != detail::getQSAPreVerifierKernelGen() &&
+    if (bound.hc.optional_read_logits_omittable && !uses_gen &&
         bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
     {
         bound.hc.read_logits_out = nullptr;
@@ -115,11 +121,12 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
             return hipErrorInvalidValue;
     }
 
+    const unsigned cap_per_cu = uses_gen ? 4u : 1u;
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, static_cast<unsigned>(cu_count) *
-                                         static_cast<unsigned>(std::min(max_blocks_per_cu, 4)));
-    admission.block_threads = static_cast<unsigned>(kThreads);
+                                         static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
+    admission.block_threads = static_cast<unsigned>(launch_threads);
     admission.device_ordinal = device_ordinal;
     return hipSuccess;
 }
@@ -158,11 +165,13 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     hipError_t st = hipSetDevice(device_ordinal);
     if (st != hipSuccess) return st;
 
+    const bool uses_gen = (fn == detail::getQSAPostVerifierKernelGen());
+    const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
-        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, kThreads, 0);
+        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
     if (prev_device >= 0 && prev_device != device_ordinal)
         (void)hipSetDevice(prev_device);
     if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
@@ -175,11 +184,12 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
             return hipErrorInvalidValue;
     }
 
+    const unsigned cap_per_cu = uses_gen ? 4u : 1u;
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, static_cast<unsigned>(cu_count) *
-                                         static_cast<unsigned>(std::min(max_blocks_per_cu, 4)));
-    admission.block_threads = static_cast<unsigned>(kThreads);
+                                         static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
+    admission.block_threads = static_cast<unsigned>(launch_threads);
     admission.device_ordinal = device_ordinal;
     return hipSuccess;
 }
