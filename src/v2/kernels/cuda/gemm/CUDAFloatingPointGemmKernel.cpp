@@ -67,6 +67,15 @@ extern "C"
         int batch_count,
         int device_id,
         void *stream);
+    bool cudaFp32xBf16_prefill_tc_gemm(
+        const float *d_A,
+        const void *d_B_bf16,
+        float *d_C,
+        int M,
+        int N,
+        int K,
+        int device_id,
+        void *stream);
 }
 
 namespace llaminar2
@@ -486,6 +495,24 @@ namespace llaminar2
                               << " stream=" << gpu_stream_
                               << " workspace=" << effective_workspace);
                     return false;
+                }
+
+                if (precision_ == Precision::BF16 && m > 16 && n >= 64 && k >= 64 &&
+                    !VerifierKernelModeScope::active() && !currentProjectionRowWork(m) &&
+                    !fixed_columns && !VerifierKernelModeScope::rowsFor(m))
+                {
+                    bool success = cudaFp32xBf16_prefill_tc_gemm(
+                        d_A, d_weights_, d_C, m, n, k, cuda_device_id_, gpu_stream_);
+                    if (success && d_mapped_output)
+                    {
+                        success = cudaQuantGemm_copyDeviceToDeviceAsync(
+                            d_mapped_output,
+                            d_C,
+                            static_cast<size_t>(m) * static_cast<size_t>(n),
+                            cuda_device_id_,
+                            gpu_stream_);
+                    }
+                    return success;
                 }
 
                 auto *d_A_array = static_cast<const float **>(

@@ -3302,13 +3302,14 @@ namespace
             }
         }
 
-        // When M > 16 and the (N, M) tile grid already saturates the GPU with >= 4 waves,
-        // accumulate the exact ascending kb K-partitions in registers and publish directly
-        // to d_C in a single launch (0-ULP identical, zero KPAR partials, zero tile loop).
+        // When M >= 2 and the (N, M) tile grid already saturates the GPU with >= 4 waves
+        // (e.g., wide LMHead N=124160 at M=2..16 or shifted prefill M>16), accumulate the
+        // exact ascending kb K-partitions in registers and publish directly to d_C in one
+        // launch (0-ULP identical, zero KPAR partials, zero reduce kernel).
         const int direct_grid_x = (N + 31) / 32;
         const int direct_grid_y = (M + 15) / 16;
         const int sm_count = querySmCount(gemv_ctx);
-        if (M > 16 && static_cast<size_t>(direct_grid_x) * static_cast<size_t>(direct_grid_y) >=
+        if (M >= 2 && static_cast<size_t>(direct_grid_x) * static_cast<size_t>(direct_grid_y) >=
                           static_cast<size_t>(std::max(1, sm_count)) * 4u)
         {
             nativeQuantisedGemvTensorCoreDirectPublish<CB><<<
@@ -4154,6 +4155,14 @@ namespace
 #else
                         return false;
 #endif
+                    }
+                    // Wide vocabulary / LMHead projections (N >= 32768, M >= 2) saturate all SMs
+                    // with >= 4 waves on TensorCoreDirectPublish (0-ULP, zero KPAR partials, zero reduce).
+                    if (!grouped_tensor_core && M >= 2 && N >= 32768 && (K % BLOCK_K) == 0 &&
+                        static_cast<size_t>((N + 31) / 32) >=
+                            static_cast<size_t>(std::max(1, querySmCount(gemv_ctx))) * 4u)
+                    {
+                        grouped_tensor_core = true;
                     }
                 }
             }

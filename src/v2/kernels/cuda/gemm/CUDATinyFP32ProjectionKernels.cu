@@ -201,6 +201,301 @@ namespace
     }
 
     /**
+     * @brief Multi-row (2 <= M <= 16) weight-reuse latency schedule preserving the exact 256-part tree.
+     *
+     * Reads each persistent weight `B[n, k]` ONCE across all active rows `r < M` in the CTA,
+     * eliminating redundant M× weight-bandwidth amplification on wide floating projections
+     * (e.g., PLE BF16 N=10240/2560, K=2560) while keeping every FP32 multiply-add and
+     * 128/64/32/16/8/4/2/1 reduction edge bitwise identical (0-ULP) to serial M=1.
+     */
+    template <int WeightDtype, bool HalfActivation, int MaxRows, class Rows = llaminar2::FloatingProjectionPrefixRows>
+    __global__ __launch_bounds__(TINY_FP32_BLOCK)
+    void floating_tiny_block_multirow_projection_kernel(
+        const float *const *d_A_array, const float *const *d_B_array,
+        float *const *d_C_array, int M, int N, int K,
+        const __grid_constant__ Rows row_range)
+    {
+        static_assert(MaxRows == 8 || MaxRows == 16);
+        const int n = static_cast<int>(blockIdx.x);
+        const int batch = static_cast<int>(blockIdx.z);
+        if (n >= N) return;
+
+        uint32_t active_mask = 0u;
+        const int clamped_m = M < MaxRows ? M : MaxRows;
+        #pragma unroll
+        for (int r = 0; r < MaxRows; ++r)
+        {
+            if (r < clamped_m && row_range.rowIsActiveUniform(r))
+                active_mask |= (1u << r);
+        }
+        if (active_mask == 0u) return;
+
+        const float *a = d_A_array[batch];
+        const float *b = d_B_array[batch];
+        float *c = d_C_array[batch];
+        if (!a || !b || !c) return;
+
+        float sums[MaxRows];
+        #pragma unroll
+        for (int r = 0; r < MaxRows; ++r)
+            sums[r] = 0.0f;
+
+        const size_t b_base = static_cast<size_t>(n) * static_cast<size_t>(K);
+        for (int k = static_cast<int>(threadIdx.x); k < K; k += TINY_FP32_BLOCK)
+        {
+            const float w = projection_weight<WeightDtype>(b, b_base + static_cast<size_t>(k));
+            #pragma unroll
+            for (int r = 0; r < MaxRows; ++r)
+            {
+                if ((active_mask >> r) & 1u)
+                    sums[r] += projection_activation<HalfActivation>(
+                        a, static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(k)) * w;
+            }
+        }
+
+        __shared__ float parts[4][TINY_FP32_BLOCK];
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        #pragma unroll
+        for (int r0 = 0; r0 < MaxRows; r0 += 4)
+        {
+            const uint32_t grp_mask = (active_mask >> r0) & 0xFu;
+            if (grp_mask == 0u) continue;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+            {
+                if ((grp_mask >> j) & 1u)
+                    parts[j][tid] = sums[r0 + j];
+            }
+            __syncthreads();
+            if (warp < 4 && ((grp_mask >> warp) & 1u))
+            {
+                const float *p = parts[warp];
+                const float low = (p[lane] + p[lane + 128]) +
+                                  (p[lane + 64] + p[lane + 192]);
+                const float high = (p[lane + 32] + p[lane + 160]) +
+                                   (p[lane + 96] + p[lane + 224]);
+                float result = low + high;
+                #pragma unroll
+                for (int stride = 16; stride > 0; stride >>= 1)
+                    result += __shfl_down_sync(0xffffffffu, result, stride);
+                if (lane == 0)
+                    c[static_cast<size_t>(r0 + warp) * static_cast<size_t>(N) + n] = result;
+            }
+            __syncthreads();
+        }
+    }
+
+    /**
+     * @brief sm_86+ TF32 Tensor-Core GEMM for wide non-verifier BF16-weight prefill (e.g. PLE).
+     *
+     * Computes `C[M, N] = A_fp32[M, K] @ B_bf16[N, K]^T` in fixed BK=16 ascending K-tile order
+     * (100% batch-invariant across M, zero spills, zero workspace) using `mma.sync.m16n8k8.tf32`
+     * (10-bit TF32 A mantissa, exact 7-bit BF16 B mantissa, FP32 accumulation).
+     */
+    __global__ __launch_bounds__(128, 4)
+    void fp32_x_bf16_prefill_tc_gemm_kernel(
+        const float *__restrict__ A,
+        const uint16_t *__restrict__ B_bf16,
+        float *__restrict__ C,
+        int M,
+        int N,
+        int K)
+    {
+        constexpr int BM = 64;
+        constexpr int BN = 64;
+        constexpr int BK = 16;
+        constexpr int kPad = 4; // Stride 20 floats -> bank-conflict-free SMEM reads
+
+        const int m_base = static_cast<int>(blockIdx.y) * BM;
+        const int n_base = static_cast<int>(blockIdx.x) * BN;
+        if (m_base >= M || n_base >= N) return;
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int warp_m = (warp >> 1) * 32;
+        const int warp_n = (warp & 1) * 32;
+        const int group_id = lane >> 2;
+        const int tid_in_group = lane & 3;
+        const int load_row = tid >> 2;         // 0..31
+        const int load_col = (tid & 3) * 4;    // 0, 4, 8, 12
+
+        __shared__ alignas(16) float smem_a[BM][BK + kPad];
+        __shared__ alignas(16) float smem_b[BN][BK + kPad];
+
+        float acc[2][4][4];
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+                #pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    acc[mi][ni][e] = 0.0f;
+
+        const bool k_aligned4 = ((K & 3) == 0);
+        for (int k0 = 0; k0 < K; k0 += BK)
+        {
+            const int gk = k0 + load_col;
+            const bool full_k4 = k_aligned4 && (gk + 3 < K);
+            #pragma unroll
+            for (int half = 0; half < 2; ++half)
+            {
+                const int r = load_row + half * 32;
+                const int gr = m_base + r;
+                if (gr < M && full_k4)
+                {
+                    const float4 va = __ldg(reinterpret_cast<const float4 *>(
+                        A + static_cast<size_t>(gr) * K + gk));
+                    smem_a[r][load_col + 0] = va.x;
+                    smem_a[r][load_col + 1] = va.y;
+                    smem_a[r][load_col + 2] = va.z;
+                    smem_a[r][load_col + 3] = va.w;
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        smem_a[r][load_col + j] = (gr < M && gk + j < K)
+                            ? A[static_cast<size_t>(gr) * K + gk + j] : 0.0f;
+                }
+
+                const int c = load_row + half * 32;
+                const int gc = n_base + c;
+                if (gc < N && full_k4)
+                {
+                    const uint2 w2 = __ldg(reinterpret_cast<const uint2 *>(
+                        B_bf16 + static_cast<size_t>(gc) * K + gk));
+                    smem_b[c][load_col + 0] = __uint_as_float((w2.x & 0xffffu) << 16);
+                    smem_b[c][load_col + 1] = __uint_as_float(w2.x & 0xffff0000u);
+                    smem_b[c][load_col + 2] = __uint_as_float((w2.y & 0xffffu) << 16);
+                    smem_b[c][load_col + 3] = __uint_as_float(w2.y & 0xffff0000u);
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        smem_b[c][load_col + j] = (gc < N && gk + j < K)
+                            ? bf16_bits_to_float(B_bf16[static_cast<size_t>(gc) * K + gk + j]) : 0.0f;
+                }
+            }
+            __syncthreads();
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            #pragma unroll
+            for (int ks = 0; ks < BK; ks += 8)
+            {
+                uint32_t a_hi[2][4];
+                uint32_t a_lo[2][4];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+                {
+                    const int mr = warp_m + mi * 16 + group_id;
+                    const float fa[4] = {
+                        smem_a[mr][ks + tid_in_group],
+                        smem_a[mr + 8][ks + tid_in_group],
+                        smem_a[mr][ks + tid_in_group + 4],
+                        smem_a[mr + 8][ks + tid_in_group + 4]
+                    };
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                    {
+                        uint32_t hi_u;
+                        asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(hi_u) : "f"(fa[e]));
+                        const float rem = fa[e] - __uint_as_float(hi_u);
+                        uint32_t lo_u;
+                        asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(lo_u) : "f"(rem));
+                        a_hi[mi][e] = hi_u;
+                        a_lo[mi][e] = lo_u;
+                    }
+                }
+                uint32_t b_reg[4][2];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+                {
+                    const int nc = warp_n + ni * 8 + group_id;
+                    // BF16 expanded to FP32 already has 0 in bits [15:0], so bit pattern is exact TF32!
+                    b_reg[ni][0] = __float_as_uint(smem_b[nc][ks + tid_in_group]);
+                    b_reg[ni][1] = __float_as_uint(smem_b[nc][ks + tid_in_group + 4]);
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+                {
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni)
+                    {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]),
+                              "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                            : "r"(a_hi[mi][0]), "r"(a_hi[mi][1]),
+                              "r"(a_hi[mi][2]), "r"(a_hi[mi][3]),
+                              "r"(b_reg[ni][0]), "r"(b_reg[ni][1]));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]),
+                              "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                            : "r"(a_lo[mi][0]), "r"(a_lo[mi][1]),
+                              "r"(a_lo[mi][2]), "r"(a_lo[mi][3]),
+                              "r"(b_reg[ni][0]), "r"(b_reg[ni][1]));
+                    }
+                }
+            }
+#else
+            #pragma unroll
+            for (int ks = 0; ks < BK; ++ks)
+            {
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+                {
+                    const int mr = warp_m + mi * 16 + group_id;
+                    const float a0 = smem_a[mr][ks];
+                    const float a1 = smem_a[mr + 8][ks];
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni)
+                    {
+                        const int nc = warp_n + ni * 8 + tid_in_group * 2;
+                        const float b0 = smem_b[nc][ks];
+                        const float b1 = smem_b[nc + 1][ks];
+                        acc[mi][ni][0] = fmaf(a0, b0, acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(a0, b1, acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(a1, b0, acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(a1, b1, acc[mi][ni][3]);
+                    }
+                }
+            }
+#endif
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+        {
+            const int r0 = m_base + warp_m + mi * 16 + group_id;
+            const int r1 = r0 + 8;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+            {
+                const int c0 = n_base + warp_n + ni * 8 + tid_in_group * 2;
+                const int c1 = c0 + 1;
+                if (r0 < M)
+                {
+                    if (c0 < N) C[static_cast<size_t>(r0) * N + c0] = acc[mi][ni][0];
+                    if (c1 < N) C[static_cast<size_t>(r0) * N + c1] = acc[mi][ni][1];
+                }
+                if (r1 < M)
+                {
+                    if (c0 < N) C[static_cast<size_t>(r1) * N + c0] = acc[mi][ni][2];
+                    if (c1 < N) C[static_cast<size_t>(r1) * N + c1] = acc[mi][ni][3];
+                }
+            }
+        }
+    }
+
+    /**
      * @brief Load one down-projection weight as FP32 for fused verifier rows.
      *
      * The public C++ adapter stores the persistent weight pointer as `void *`.
@@ -359,8 +654,22 @@ namespace
                                 Rows row_range)
     {
         if (m < TINY_PROJECTION_PREFILL_MIN_ROWS)
-            floating_tiny_block_projection_kernel<WeightDtype, HalfActivation, Rows>
-                <<<dim3(n, m, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+        {
+            if (m > 1 && n >= 64)
+            {
+                if (m <= 8)
+                    floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 8, Rows>
+                        <<<dim3(n, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+                else
+                    floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 16, Rows>
+                        <<<dim3(n, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+            }
+            else
+            {
+                floating_tiny_block_projection_kernel<WeightDtype, HalfActivation, Rows>
+                    <<<dim3(n, m, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+            }
+        }
         else if (m >= TINY_PROJECTION_SHARED_MIN_ROWS &&
                  n >= TINY_PROJECTION_SHARED_MIN_COLUMNS &&
                  k >= TINY_PROJECTION_SHARED_MIN_K)
@@ -878,4 +1187,27 @@ extern "C" bool cudaFp16_short_projection_group(
         else width.template operator()<false>();
         return cudaGetLastError() == cudaSuccess;
     });
+}
+
+/** @brief Enqueue sm_86+ TF32 Tensor-Core GEMM for wide non-verifier BF16-weight prefill (e.g., PLE). */
+extern "C" bool cudaFp32xBf16_prefill_tc_gemm(
+    const float *d_A,
+    const void *d_B_bf16,
+    float *d_C,
+    int M,
+    int N,
+    int K,
+    int device_id,
+    void *stream)
+{
+    if (!d_A || !d_B_bf16 || !d_C || M <= 0 || N <= 0 || K <= 0 || !stream)
+        return false;
+    if (cudaSetDevice(device_id) != cudaSuccess)
+        return false;
+    const dim3 grid((static_cast<unsigned>(N) + 63u) / 64u,
+                    (static_cast<unsigned>(M) + 63u) / 64u,
+                    1u);
+    fp32_x_bf16_prefill_tc_gemm_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_A, static_cast<const uint16_t *>(d_B_bf16), d_C, M, N, K);
+    return cudaGetLastError() == cudaSuccess;
 }
