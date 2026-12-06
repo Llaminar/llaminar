@@ -903,12 +903,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 auto *cache = runner->inferenceState().kv_cache.get();
                 ASSERT_TRUE(cache && cache->deviceSequenceCachedTokenCountPtr());
                 auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_POSITION_IDS, device));
-                auto publish = DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(arena, *verifierLayout, *cache,
-                    {device, cache->deviceSequenceCachedTokenCountPtr(), receiptRows + 1, receiptRows + 2});
-                ComputeGraph publisher;
-                const auto publishName = publish->name();
-                publisher.addNode(publishName, std::move(publish), device);
-                publisher.setTerminalNode(publishName);
+                auto publisher = verifier->buildCUDAAcceptedBankLeaf(*cache, receiptRows + 1, receiptRows + 2);
                 WorkspaceAllocator allocator(memory);
                 ASSERT_TRUE(allocator.allocateForGraphFamily(graphs.back(), Role::GroupedVerifier,
                     {{.graph = &graphs[0], .role = Role::GroupedVerifier}, {.graph = &graphs[1], .role = Role::GroupedVerifier},

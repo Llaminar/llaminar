@@ -66,6 +66,16 @@ public:
      */
     [[nodiscard]] std::vector<ComputeGraph> buildCUDAExactVerifierFamily(IKVCache &cache, void *stream);
 
+    /**
+     * @brief Build the CUDA accepted-bank transaction leaf without advancing the cache.
+     * @param cache Original cache owning both committed banks and the device frontier.
+     * @param executedRows Resident count of evaluated target rows.
+     * @param acceptedRows Resident count of target rows to commit.
+     * @return Cold graph borrowing the same arena and pending geometry as the verifier family.
+     */
+    [[nodiscard]] ComputeGraph buildCUDAAcceptedBankLeaf(
+        const IKVCache &cache, const std::int32_t *executedRows, const std::int32_t *acceptedRows) const;
+
     std::string architectureName() const override { return "deepseek4"; }
     GraphSchema getSchema() const override;
     GraphResolverConfig getResolverConfig(int seq_len) const override;

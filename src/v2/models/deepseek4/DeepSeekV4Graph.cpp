@@ -34,6 +34,7 @@
 #include "loaders/ModelContext.h"
 #include "execution/local_execution/graph/DeviceRequestQueryBinding.h"
 #include "DeepSeekV4VerifierAttentionGraph.h"
+#include "DeepSeekV4VerifierBankPublicationStage.h"
 #include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4ImagePreprocess.h"
@@ -318,6 +319,22 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
         bindings.layer_buffers.extensions.insert_or_assign(id, root(id));
     builder->setBuffers(bindings);
     return builder;
+}
+
+ComputeGraph DeepSeekV4Graph::buildCUDAAcceptedBankLeaf(
+    const IKVCache &cache, const std::int32_t *executedRows, const std::int32_t *acceptedRows) const
+{
+    const auto device = config_.default_device;
+    if (!device.is_cuda() || !arena_ || !config_.deepseek_v4_verifier)
+        throw std::invalid_argument("DeepSeek-V4 accepted CUDA bank leaf requires its exact verifier builder");
+    auto stage = deepseek4::DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(
+        *arena_, *config_.deepseek_v4_verifier, cache,
+        {device, cache.deviceSequenceCachedTokenCountPtr(), executedRows, acceptedRows});
+    ComputeGraph graph;
+    const auto name = stage->name();
+    graph.addNode(name, std::move(stage), device);
+    graph.setTerminalNode(name);
+    return graph;
 }
 
 std::vector<ComputeGraph> DeepSeekV4Graph::buildCUDAExactVerifierFamily(IKVCache &cache, void *stream)
