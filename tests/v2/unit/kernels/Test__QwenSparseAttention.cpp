@@ -852,4 +852,129 @@ TEST(QwenSparseAttention, ProvenNoRankingRejectsCrossingReplayBeforePublication)
         EXPECT_THROW(validateQwenSparseSelection(f.p),std::invalid_argument);
     }
 }
+
+/**
+ * @test Formally proven IEEE-754 running-anchor skips and contractive-gate joint rounding-cell
+ * certificates (`BF16`, `FP16`, and `SingleQ8` 32-coord dual scale+code certificate), including
+ * every formally refuted adversarial boundary witness (`-9.7042`, `257/256 ± 2^-28`, `3/2 ± 2^-28`).
+ */
+TEST(QwenSparseAttention, RunningAnchorAndContractiveGateRoundingCertificates)
+{
+    using namespace detail;
+    // 1. Running-anchor IEEE-754 thresholds + negative witness (-9.7042 -> 0x0400 minimum normal!).
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-9.7042f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::PostRoundFTZ),
+              RunningAnchorTileSkip::None);
+    EXPECT_EQ(encodeHalf(std::exp(-9.7042f)), 0x0400u);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-9.71f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::PostRoundFTZ),
+              RunningAnchorTileSkip::SkipPV);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-17.33f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::GradualUnscaled),
+              RunningAnchorTileSkip::SkipPV);
+    EXPECT_EQ(encodeHalf(std::exp(-17.33f)), 0x0000u);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-12.48f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::GradualClassic2m7),
+              RunningAnchorTileSkip::SkipPV);
+    EXPECT_EQ(encodeHalf(0.0078125f * std::exp(-12.48f)), 0x0000u);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-21.5f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::GradualUnscaled),
+              RunningAnchorTileSkip::SkipFull);
+    // Rejects invalid L < 1.0f or tileTokens > 64 or nonfinite inputs.
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-30.0f, 0.0f, 0.5f, 64, RunningAnchorFP16Mode::GradualUnscaled),
+              RunningAnchorTileSkip::None);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-30.0f, 0.0f, 1.0f, 65, RunningAnchorFP16Mode::GradualUnscaled),
+              RunningAnchorTileSkip::None);
+
+    // 2. Refuted BF16 boundary witness: 257/256 sits on the exact BF16 midpoint (margin == 0),
+    //    and adjacent FP32 values (257/256 +/- 2^-23) split across BF16 words 0x3f80 vs 0x3f81!
+    const float bfMid = 257.0f / 256.0f;
+    const float bfMidMinus = std::nextafterf(bfMid, 0.0f);
+    const float bfMidPlus  = std::nextafterf(bfMid, 2.0f);
+    EXPECT_EQ(openCellMarginBF16(bfMid), 0.0);
+    EXPECT_NE(encodeBF16(bfMidMinus), encodeBF16(bfMidPlus));
+    EXPECT_LE(openCellMarginBF16(bfMidMinus), std::ldexp(1.0, -22));
+
+    // 3. Refuted unit-scale SingleQ8 boundary witness: 3/2 +/- 2^-22 crosses code 1 -> 2,
+    //    AND scale-word shift when amax perturbation exceeds 0.5 ULP of amax*(1/127) rejects!
+    {
+        float x[32]{};
+        float delta[32]{};
+        x[0] = 127.0f; // fixes scale = 127 * (1/127) = 1.0f
+        x[1] = std::nextafterf(1.5f, 0.0f);
+        delta[1] = 1.0e-5f; // crosses 1.5!
+        EXPECT_FALSE(certifySingleQ8Group32(x, delta));
+        // Interior coordinate 1.25f with perturbation 1e-5 (>> FP32 half-ULP) MUST certify!
+        x[1] = 1.25f;
+        delta[1] = 1.0e-5f;
+        EXPECT_TRUE(certifySingleQ8Group32(x, delta));
+        // Perturbing amax enough to change the 32-bit scale word MUST fail Certificate 1!
+        delta[0] = 1.0e-4f;
+        EXPECT_FALSE(certifySingleQ8Group32(x, delta));
+    }
+
+    // 4. Multi-tile contractive-gate joint omission replay across BF16, FP16, and SingleQ8 (0 diff bits!).
+    // 1 hot retained tile (Z_R = 64.0) + 3 cold omitted tiles (gaps -10, -12, -14, n=64 each, |V|<=2).
+    const double zR = 64.0;
+    const double wOmit = 64.0 * (std::exp(-10.0) + std::exp(-12.0) + std::exp(-14.0));
+    float yRetained[32]{}, gate[32]{}, gatedRetained[32]{}, gatedFull[32]{}, radii[32]{};
+    std::uint32_t rng = 0x2468ace1u;
+    for (int d = 0; d < 32; ++d)
+    {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        const double yr = (double(int(rng & 255u) - 128) / 64.0);
+        const double vOmit = (double(int((rng >> 8) & 255u) - 128) / 128.0);
+        const double g = (double(int((rng >> 16) & 255u) - 128) / 32.0); // gate in [-4, 4]
+        const double sig = 1.0 / (1.0 + std::exp(-g));
+        const double yFull = (zR * yr + wOmit * vOmit) / (zR + wOmit);
+        yRetained[d] = static_cast<float>(yr);
+        gate[d] = static_cast<float>(g);
+        gatedRetained[d] = static_cast<float>(sig * yr);
+        gatedFull[d] = static_cast<float>(sig * yFull);
+        const double mDev = std::fabs(yr) + 1.0; // |V_omit| <= 1.0
+        radii[d] = static_cast<float>(gatedMultiTileOmissionRadius(g, zR, wOmit, mDev) * (1.0 + 1e-6) + 1e-7);
+    }
+    // Verify BF16 & FP16 open-cell certificates match bit-for-bit whenever certified.
+    int bfCert = 0, fp16Cert = 0;
+    for (int d = 0; d < 32; ++d)
+    {
+        if (static_cast<double>(radii[d]) < openCellMarginBF16(gatedRetained[d]))
+        {
+            ++bfCert;
+            EXPECT_EQ(encodeBF16(gatedRetained[d]), encodeBF16(gatedFull[d]));
+        }
+        if (static_cast<double>(radii[d]) < openCellMarginFP16(gatedRetained[d]))
+        {
+            ++fp16Cert;
+            EXPECT_EQ(encodeHalf(gatedRetained[d]), encodeHalf(gatedFull[d]));
+        }
+    }
+    EXPECT_GT(bfCert, 20);
+    EXPECT_GT(fp16Cert, 15);
+
+    // SingleQ8 32-coord dual certificate on a group where scale is anchored (amax = 2.0f, delta_amax small -> 0 diff bits!).
+    float q8Ret[32]{}, q8Full[32]{}, q8Delta[32]{};
+    const double wSmall = 64.0 * std::exp(-18.0);
+    for (int d = 0; d < 32; ++d)
+    {
+        const double yr = (d == 0) ? 2.0 : (0.125 * double((d % 15) - 7));
+        const double vOmit = (d & 1) ? 0.5 : -0.5;
+        const double g = (d == 0) ? 0.0 : -1.0; // sigma(0)=0.5, sigma(-1)=0.2689
+        const double sig = 1.0 / (1.0 + std::exp(-g));
+        const double yFull = (zR * yr + wSmall * vOmit) / (zR + wSmall);
+        q8Ret[d] = static_cast<float>(sig * yr);
+        q8Full[d] = static_cast<float>(sig * yFull);
+        q8Delta[d] = static_cast<float>(gatedMultiTileOmissionRadius(g, zR, wSmall, std::fabs(yr) + 0.5) * 1.01 + 1e-10);
+    }
+    ASSERT_TRUE(certifySingleQ8Group32(q8Ret, q8Delta));
+    auto encodeQ8 = [](const float v[32], std::uint32_t &scaleBits, std::array<std::int8_t, 32> &codes) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
+        scaleBits = floatBits(amax * (1.0f / 127.0f));
+        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        for (int i = 0; i < 32; ++i)
+            codes[i] = static_cast<std::int8_t>(std::clamp(int(std::rintf(v[i] * inv)), -127, 127));
+    };
+    std::uint32_t sRet = 0, sFull = 0;
+    std::array<std::int8_t, 32> cRet{}, cFull{};
+    encodeQ8(q8Ret, sRet, cRet);
+    encodeQ8(q8Full, sFull, cFull);
+    EXPECT_EQ(sRet, sFull); // Exact 32-bit FP32 scale word match!
+    EXPECT_EQ(cRet, cFull); // Exact all-32 int8 codes match!
+}
 } // namespace llaminar2::qwen4exp

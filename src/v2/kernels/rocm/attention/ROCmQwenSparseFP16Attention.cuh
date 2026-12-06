@@ -960,13 +960,18 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
         }
 
         // Validate membership & resolve physical ring rows once per token (tid < 64).
+        // On allVisible identity rows, every head group shares the identical immutable list;
+        // validating once on local group 0 preserves trap-on-corruption while removing redundant reads.
         if (tid < static_cast<unsigned>(count))
         {
-            const int logical = indices[first + int(tid)];
             if (allVisible)
-                require(logical == first + int(tid));
+            {
+                if (blockIdx.y == 0u)
+                    require(indices[first + int(tid)] == first + int(tid));
+            }
             else
             {
+                const int logical = indices[first + int(tid)];
                 require(logical >= 0 && logical < visible &&
                     (first + int(tid) == 0 || logical > indices[first + int(tid) - 1]));
                 phys_rows[tid] = detail::physicalRow(logical, origin, capacity);
@@ -1259,12 +1264,17 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
         const int count = min(64, total - begin);
         if (lane < count)
         {
-            const int logical = indices[begin + lane];
             if (allVisible)
-                require(logical == begin + lane);
+            {
+                if (blockIdx.y == 0u && wave == 0)
+                    require(indices[begin + lane] == begin + lane);
+            }
             else
+            {
+                const int logical = indices[begin + lane];
                 require(logical >= 0 && logical < r.prefix_tokens + row + 1 &&
                     (begin + lane == 0 || logical > indices[begin + lane - 1]));
+            }
         }
         float score = 0.0f;
         SparseHalfRetainedKeyRows retainedKeyRows;
@@ -2144,10 +2154,11 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
         return;
     }
 
-    // 8,192 + 64 + 128 + 256 + 12,480 = 21,120 B <= 21,504 B (exact 3 CTAs/CU on gfx906!)
+    // 8,192 + 64 + 256 + 256 + 12,480 = 21,248 B <= 21,504 B (exact 3 CTAs/CU on gfx906!)
+    // sML[ri][0]=eff_tm, [1]=td, [2]=prev_sc or dn_sc (computed ONCE per row), [3]=up_sc.
     __shared__ __align__(16) half2 sQ[128][BM];
     __shared__ float sM_old[BM];
-    __shared__ float sML[BM][2];
+    __shared__ float sML[BM][4];
     __shared__ int sPhys[BN];
     __shared__ __align__(16) union
     {
@@ -2198,7 +2209,8 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
         for (int begin = firstTok; begin < maxTotal; begin += Parts * BN)
         {
             const int maxCount = __builtin_amdgcn_readfirstlane(min(BN, maxTotal - begin));
-            // Parallel identity-selection proof across all 4 waves (4 rows per wave)
+            // Parallel identity-selection proof hoisted to local head 0 (all heads share one immutable list).
+            if (head == 0)
             {
                 const int t = fa2FreshTid();
                 const int wave = t >> 6, lane = t & 63;
@@ -2334,10 +2346,16 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
             }
             __syncthreads();
 
-            // Fused local-max Softmax + sML update + packed half2 u.pv.sP publication.
-            // Subtracting the local tile max `tm` keeps every tile's peak probability at 1.0f
-            // (full 10-bit FP16 mantissa, zero BOS attention-sink underflow across tiles), with
-            // exact FP32 pre/post-PV rescaling when `tm < rowM` (for `rowM - tm <= 40.0f`).
+            // Fused local-max Softmax + sML[0..3] update + packed half2 u.pv.sP publication.
+            // Exact no-cutoff native FA2 (repairs disproved -40.0f whole-tile cutoff):
+            // subtracting local `tm` keeps every tile's peak probability at 1.0f (full 10-bit
+            // FP16 mantissa, exact normal outputs such as the -41 witness `0x1ee6a405`).
+            // For ultra-cold tiles with `m_old - tm > 64.0f`, clamping the lift anchor to
+            // `m_old - 64.0f` prevents `expf(m_old - eff_tm)` from overflowing FP32 `FLT_MAX`
+            // (since max |O| * expf(64) < 8.4e35 < 3.4e38) while preserving exact FP16 weights
+            // down to `m_old - tm ~ 81.3f` and skipping lift/restore only when every packed
+            // FP16 weight is identically 0x0000. All rescale exponentials are evaluated ONCE
+            // at lane 0 and cached in `sML[ri][2..3]` (deduplicating pre/post-PV `expf`).
             {
                 const int t = fa2FreshTid();
                 const int wave = t >> 6, lane = t & 63;
@@ -2355,23 +2373,53 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
 #pragma unroll
                         for (int d = 32; d; d >>= 1) tm = fmaxf(tm, __shfl_xor(tm, d, 64));
                         const float m_old = sM_old[ri];
-                        if (tm >= m_old - 40.0f)
+                        if (__builtin_isfinite(m_old) && tm < m_old)
+                        {
+                            const float eff_tm = fmaxf(tm, m_old - 64.0f);
+                            const float ex = (lane < cnt) ? expf(v - eff_tm) : 0.0f;
+                            lo = __half_as_ushort(__float2half_rn(ex));
+                            const std::uint64_t any_nz = __ballot(lo != 0u);
+                            float td = ex;
+#pragma unroll
+                            for (int d = 32; d; d >>= 1) td += __shfl_xor(td, d, 64);
+                            if (lane == 0)
+                            {
+                                if (any_nz != 0ull)
+                                {
+                                    sML[ri][0] = eff_tm;
+                                    sML[ri][1] = td;
+                                    sML[ri][2] = expf(eff_tm - m_old);
+                                    sML[ri][3] = expf(m_old - eff_tm);
+                                }
+                                else
+                                {
+                                    sML[ri][0] = m_old;
+                                    sML[ri][1] = 0.0f;
+                                    sML[ri][2] = 1.0f;
+                                    sML[ri][3] = 1.0f;
+                                }
+                            }
+                        }
+                        else
                         {
                             const float ex = (lane < cnt) ? expf(v - tm) : 0.0f;
                             lo = __half_as_ushort(__float2half_rn(ex));
                             float td = ex;
 #pragma unroll
                             for (int d = 32; d; d >>= 1) td += __shfl_xor(td, d, 64);
-                            if (lane == 0) { sML[ri][0] = tm; sML[ri][1] = td; sM_old[ri] = fmaxf(m_old, tm); }
-                        }
-                        else
-                        {
-                            if (lane == 0) { sML[ri][0] = m_old; sML[ri][1] = 0.0f; }
+                            if (lane == 0)
+                            {
+                                sML[ri][0] = tm;
+                                sML[ri][1] = td;
+                                sML[ri][2] = (__builtin_isfinite(m_old) && tm > m_old) ? expf(m_old - tm) : 1.0f;
+                                sML[ri][3] = 1.0f;
+                                sM_old[ri] = fmaxf(m_old, tm);
+                            }
                         }
                     }
                     else
                     {
-                        if (lane == 0) { sML[ri][0] = sM_old[ri]; sML[ri][1] = 0.0f; }
+                        if (lane == 0) { sML[ri][0] = sM_old[ri]; sML[ri][1] = 0.0f; sML[ri][2] = 1.0f; sML[ri][3] = 1.0f; }
                     }
                     const std::uint16_t hi = static_cast<std::uint16_t>(__shfl_xor(int(lo), 1, 64));
                     if ((lane & 1) == 0)
@@ -2432,9 +2480,14 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
                             rowM[i] = tm;
                             rowL[i] = td;
                         }
-                        else if (tm >= rowM[i])
+                        else if (tm == rowM[i])
                         {
-                            const float prev_sc = expf(rowM[i] - tm);
+                            // Exact tie: rescale factor is 1.0f; elide 256 multiplies and 1 expf (0 diff bits).
+                            rowL[i] += td;
+                        }
+                        else if (tm > rowM[i])
+                        {
+                            const float prev_sc = sML[ri][2];
 #pragma unroll
                             for (int j = 0; j < 4; ++j) O[i][j] *= prev_sc;
                             rowL[i] = fmaf(rowL[i], prev_sc, td);
@@ -2442,9 +2495,9 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
                         }
                         else
                         {
-                            // Sink tile (tm < rowM[i], delta <= 40.0f): lift O to local tm scale before PV.
-                            const float up_sc = expf(rowM[i] - tm);
-                            const float dn_sc = expf(tm - rowM[i]);
+                            // Sink tile (tm < rowM[i]): lift O with overflow-safe cached up_sc and update rowL with cached dn_sc.
+                            const float up_sc = sML[ri][3];
+                            const float dn_sc = sML[ri][2];
 #pragma unroll
                             for (int j = 0; j < 4; ++j) O[i][j] *= up_sc;
                             rowL[i] = fmaf(td, dn_sc, rowL[i]);
@@ -2484,7 +2537,7 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
                 }
                 if (tc + 16 < maxCount) { __syncthreads(); stageV(); __syncthreads(); }
             }
-            // Restore O back from local `tm` scale to `rowM[i]` scale on sink tiles (0 extra VGPRs/LDS!)
+            // Restore O back from local `tm` scale to `rowM[i]` scale using cached `dn_sc` (0 extra expf/VGPRs!)
             {
                 const int mr4_pv = fa2FreshTid() & 3;
 #pragma unroll
@@ -2494,7 +2547,7 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
                     const float tm = sML[ri][0];
                     if (sML[ri][1] > 0.0f && tm < rowM[i])
                     {
-                        const float dn_sc = expf(tm - rowM[i]);
+                        const float dn_sc = sML[ri][2];
 #pragma unroll
                         for (int j = 0; j < 4; ++j) O[i][j] *= dn_sc;
                     }
@@ -2734,7 +2787,9 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
                 }
                 __syncthreads();
 
-                // Parallel 4-wave local-max softmax + sML + packed half2 u.pv.sP publication
+                // Parallel 4-wave local-max softmax + sML[0..3] + packed half2 u.pv.sP publication.
+                // Exact no-cutoff native FA2 (repairs disproved -40.0f whole-tile cutoff) with
+                // overflow-safe lift clamping at `m_old - 64.0f` and single-eval cached rescales.
                 {
                     const int t = fa2FreshTid(), wave = t >> 6, lane = t & 63;
                     for (int hi = wave; hi < gSize; hi += 4)
@@ -2743,19 +2798,49 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
                         float tm = v;
 #pragma unroll
                         for (int d = 32; d; d >>= 1) tm = fmaxf(tm, __shfl_xor(tm, d, 64));
+                        const float m_old = rowM[hi];
                         std::uint16_t lo = 0u;
-                        if (tm >= rowM[hi] - 40.0f)
+                        if (__builtin_isfinite(m_old) && tm < m_old)
+                        {
+                            const float eff_tm = fmaxf(tm, m_old - 64.0f);
+                            const float ex = (lane < count) ? expf(v - eff_tm) : 0.0f;
+                            lo = __half_as_ushort(__float2half_rn(ex));
+                            const std::uint64_t any_nz = __ballot(lo != 0u);
+                            float td = ex;
+#pragma unroll
+                            for (int d = 32; d; d >>= 1) td += __shfl_xor(td, d, 64);
+                            if (lane == 0)
+                            {
+                                if (any_nz != 0ull)
+                                {
+                                    sML[hi][0] = eff_tm;
+                                    sML[hi][1] = td;
+                                    sML[hi][2] = expf(eff_tm - m_old);
+                                    sML[hi][3] = expf(m_old - eff_tm);
+                                }
+                                else
+                                {
+                                    sML[hi][0] = m_old;
+                                    sML[hi][1] = 0.0f;
+                                    sML[hi][2] = 1.0f;
+                                    sML[hi][3] = 1.0f;
+                                }
+                            }
+                        }
+                        else
                         {
                             const float ex = (lane < count) ? expf(v - tm) : 0.0f;
                             lo = __half_as_ushort(__float2half_rn(ex));
                             float td = ex;
 #pragma unroll
                             for (int d = 32; d; d >>= 1) td += __shfl_xor(td, d, 64);
-                            if (lane == 0) { sML[hi][0] = tm; sML[hi][1] = td; }
-                        }
-                        else
-                        {
-                            if (lane == 0) { sML[hi][0] = rowM[hi]; sML[hi][1] = 0.0f; }
+                            if (lane == 0)
+                            {
+                                sML[hi][0] = tm;
+                                sML[hi][1] = td;
+                                sML[hi][2] = (__builtin_isfinite(m_old) && tm > m_old) ? expf(m_old - tm) : 1.0f;
+                                sML[hi][3] = 1.0f;
+                            }
                         }
                         const std::uint16_t hi_b = static_cast<std::uint16_t>(__shfl_xor(int(lo), 1, 64));
                         if ((lane & 1) == 0)
@@ -2800,17 +2885,22 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
                                 rowM[hi] = tm;
                                 rowL[hi] = td;
                             }
-                            else if (tm >= rowM[hi])
+                            else if (tm == rowM[hi])
                             {
-                                const float prev_sc = expf(rowM[hi] - tm);
+                                // Exact tie: elide 256 multiplies and 1 expf (0 diff bits).
+                                rowL[hi] += td;
+                            }
+                            else if (tm > rowM[hi])
+                            {
+                                const float prev_sc = sML[hi][2];
                                 o_val[hi] *= prev_sc;
                                 rowL[hi] = fmaf(rowL[hi], prev_sc, td);
                                 rowM[hi] = tm;
                             }
                             else
                             {
-                                const float up_sc = expf(rowM[hi] - tm);
-                                const float dn_sc = expf(tm - rowM[hi]);
+                                const float up_sc = sML[hi][3];
+                                const float dn_sc = sML[hi][2];
                                 o_val[hi] *= up_sc;
                                 rowL[hi] = fmaf(td, dn_sc, rowL[hi]);
                             }
@@ -2843,7 +2933,7 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
                 for (int hi = 0; hi < GMAX; ++hi)
                 {
                     if (hi < gSize && sML[hi][1] > 0.0f && sML[hi][0] < rowM[hi])
-                        o_val[hi] *= expf(sML[hi][0] - rowM[hi]);
+                        o_val[hi] *= sML[hi][2];
                 }
                 if (begin + Parts * BN < total) __syncthreads();
                 consumed += count;
