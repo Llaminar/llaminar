@@ -667,7 +667,8 @@ namespace
             {
                 const std::uint32_t e = blk * n_cols + (cb + lc);
                 wv = full_hc_native::slcBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
-                sv = (half_part == 0u) ? full_hc_native::slcBufLoadU16(sc_view, e << 1) : 0u;
+                // Branch-free L1-hit scale load on both lanes removes EXEC-mask divergence in TwoWay loop.
+                sv = full_hc_native::slcBufLoadU16(sc_view, e << 1);
             };
             const auto consume_task = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv)
             {
@@ -1410,10 +1411,19 @@ namespace
                 }
             }
         }
-        // Exact 128/64 + 6-step wave64 reduction matching reduceFloating256.
+        // Exact 128/64 + 6-step wave64 reduction matching reduceFloating256 (0-ULP bit-identical on lane 0).
         float value = (partial[0] + partial[2]) + (partial[1] + partial[3]);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+        value += __shfl_down(value, 32, 64);
+        value += __shfl_down(value, 16, 64);
+        value += qsaDppMove<0x108>(value);
+        value += qsaDppMove<0x104>(value);
+        value += qsaDppMove<0x102>(value);
+        value += qsaDppMove<0x101>(value);
+#else
         for (unsigned stride = 32u; stride > 0u; stride >>= 1)
             value += __shfl_down(value, stride, 64);
+#endif
         if (lane == 0u)
             output[row] = value;
     }
@@ -1434,10 +1444,18 @@ namespace
             float sum_sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
             sum_sq += __shfl_xor(sum_sq, 32);
             sum_sq += __shfl_xor(sum_sq, 16);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            sum_sq += qsaDppMove<0x108>(sum_sq);
+            sum_sq += qsaDppMove<0x104>(sum_sq);
+            sum_sq += qsaDppMove<0x102>(sum_sq);
+            sum_sq += qsaDppMove<0x101>(sum_sq);
+            sum_sq = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, sum_sq), 0));
+#else
             sum_sq += __shfl_xor(sum_sq, 8);
             sum_sq += __shfl_xor(sum_sq, 4);
             sum_sq += __shfl_xor(sum_sq, 2);
             sum_sq += __shfl_xor(sum_sq, 1);
+#endif
             const float inv_rms = rsqrtf(sum_sq * (1.0f / 256.0f) + eps);
             const float4 g = reinterpret_cast<const float4 *>(gamma)[lane];
             v.x = v.x * inv_rms * g.x;
@@ -1878,7 +1896,7 @@ namespace
         return make_float2(result, shared.fold.denominator);
     }
 
-    /** @brief Exact 0-ULP ProvenNoRanking pool block preparation inside a 1024-thread CTA (bit-exact with preparePools). */
+    /** @brief Exact 0-ULP 2-barrier bursted ProvenNoRanking pool block preparation (bit-exact with preparePools). */
     __device__ __forceinline__ void qsaROCmPreparePoolBlockIn1024(
         const llaminar2::qwen4exp::QwenSparseIndexer &p,
         const llaminar2::qwen4exp::QwenSparseReplay &r,
@@ -1896,18 +1914,24 @@ namespace
                         position < p.position_capacity) &&
                        block < p.block_capacity);
         float value = 0.0f;
+        float kn = 0.0f;
         if (tid < 128u)
         {
-            float pooled = 0.0f;
-            for (int member = 0; member < 4; ++member)
+            const int part_base = (r.prefix_tokens / 4) * 4;
+            float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+            auto load_m = [&](int member) -> float
             {
                 const int token = block * 4 + member;
-                const float raw = token < r.prefix_tokens
-                    ? p.partial_keys[static_cast<std::size_t>(token - (r.prefix_tokens / 4) * 4) * 128u + tid]
+                return token < r.prefix_tokens
+                    ? p.partial_keys[static_cast<std::size_t>(token - part_base) * 128u + tid]
                     : p.raw_keys[static_cast<std::size_t>(token - r.prefix_tokens) * 128u + tid];
-                const float rounded = qsa_detail::roundRepresentation(raw, p.representation);
-                pooled = (member == 0) ? rounded : (pooled + rounded);
-            }
+            };
+            r0 = load_m(0); r1 = load_m(1); r2 = load_m(2); r3 = load_m(3);
+            kn = p.key_norm[tid];
+            float pooled = qsa_detail::roundRepresentation(r0, p.representation);
+            pooled = pooled + qsa_detail::roundRepresentation(r1, p.representation);
+            pooled = pooled + qsa_detail::roundRepresentation(r2, p.representation);
+            pooled = pooled + qsa_detail::roundRepresentation(r3, p.representation);
             value = qsa_detail::roundRepresentation(
                 qsa_detail::roundRepresentation(pooled * 0.25f, p.representation), p.representation);
             shared_128[tid] = value * value;
@@ -1915,30 +1939,39 @@ namespace
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
         if (tid < 64u)
         {
-            // Exact binary reduction tree matching width=64..1 with 0 extra __syncthreads() (0-ULP bit-identical).
+            // Exact binary reduction tree matching width=64..1 with GFX906 1-cycle DPP (0-ULP bit-identical).
             float acc = shared_128[tid] + shared_128[tid + 64u];
             acc += __shfl_down(acc, 32, 64);
             acc += __shfl_down(acc, 16, 64);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            acc += qsaDppMove<0x108>(acc);
+            acc += qsaDppMove<0x104>(acc);
+            acc += qsaDppMove<0x102>(acc);
+            acc += qsaDppMove<0x101>(acc);
+#else
             acc += __shfl_down(acc, 8, 64);
             acc += __shfl_down(acc, 4, 64);
             acc += __shfl_down(acc, 2, 64);
             acc += __shfl_down(acc, 1, 64);
+#endif
             if (tid == 0u)
-                shared_128[0] = acc;
+                shared_128[128] = acc;
         }
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
         float normalized = 0.0f;
+        const bool reg_rope64 = (p.rotary_dim == 64);
         if (tid < 128u)
         {
-            const float inverse = 1.0f / sqrtf(shared_128[0] / 128.0f + p.norm_epsilon);
-            normalized = qsa_detail::roundRepresentation((value * inverse) * p.key_norm[tid], p.representation);
+            const float inverse = 1.0f / sqrtf(shared_128[128] / 128.0f + p.norm_epsilon);
+            normalized = qsa_detail::roundRepresentation((value * inverse) * kn, p.representation);
+            if (!reg_rope64)
+                shared_128[tid] = normalized;
         }
-        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
-        if (tid < 128u)
-            shared_128[tid] = normalized;
-        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+        if (!reg_rope64)
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
         if (tid < 128u)
         {
+            const float shfl_p = (reg_rope64 && tid < 64u) ? __shfl_xor(normalized, 32, 64) : 0.0f;
             float result = normalized;
             if (static_cast<int>(tid) < p.rotary_dim)
             {
@@ -1951,9 +1984,11 @@ namespace
                     reinterpret_cast<const float *>(&p.inverse_frequencies));
                 const float cosine = qsa_detail::roundRepresentation(nativeCosine, p.representation);
                 const float sine = qsa_detail::roundRepresentation(nativeSine, p.representation);
-                const float partner = static_cast<int>(tid) < half
-                    ? -shared_128[tid + static_cast<unsigned>(half)]
-                    : shared_128[tid - static_cast<unsigned>(half)];
+                const float partner = reg_rope64
+                    ? ((static_cast<int>(tid) < 32) ? -shfl_p : shfl_p)
+                    : (static_cast<int>(tid) < half
+                           ? -shared_128[tid + static_cast<unsigned>(half)]
+                           : shared_128[tid - static_cast<unsigned>(half)]);
                 const float first = qsa_detail::roundRepresentation(normalized * cosine, p.representation);
                 const float second = qsa_detail::roundRepresentation(partner * sine, p.representation);
                 result = qsa_detail::roundRepresentation(first + second, p.representation);
@@ -2134,10 +2169,17 @@ namespace
 
             if (!is_floating_cta)
             {
-                const unsigned wq_ctas = max(1u, min(q_ctas - 2u, (q_ctas * wq_n + (q_total >> 1)) / q_total));
+                unsigned wq_ctas = max(1u, min(q_ctas - 2u, (q_ctas * wq_n + (q_total >> 1)) / q_total));
                 const unsigned kv_ctas = q_ctas - wq_ctas;
-                const unsigned wk_ctas = max(1u, min(kv_ctas - 1u, (kv_ctas * wk_n + ((wk_n + wv_n) >> 1)) / (wk_n + wv_n)));
-                const unsigned wv_ctas = kv_ctas - wk_ctas;
+                unsigned wk_ctas = max(1u, min(kv_ctas - 1u, (kv_ctas * wk_n + ((wk_n + wv_n) >> 1)) / (wk_n + wv_n)));
+                unsigned wv_ctas = kv_ctas - wk_ctas;
+                // Zero-division minimax balance for odd kv_ctas: e.g. 57 CTAs -> (45,6,6) max 92 vs (46,6,5) max 103!
+                if ((kv_ctas & 1u) != 0u && wk_n == wv_n && wq_ctas > 1u &&
+                    wq_n * wv_ctas < wv_n * (wq_ctas - 1u))
+                {
+                    --wq_ctas;
+                    ++wv_ctas;
+                }
                 ROCmRetainedQSAProjection proj = inv.wq;
                 unsigned sb = bid, sc = wq_ctas, sn = wq_n;
                 bool split_q = true;
@@ -2157,9 +2199,11 @@ namespace
                     sn = wk_n;
                     split_q = false;
                 }
-                const unsigned s0 = static_cast<unsigned>((std::uint64_t(sb) * sn) / sc);
-                const unsigned s1 = static_cast<unsigned>((std::uint64_t(sb + 1u) * sn) / sc);
-                // Single unified call site keeps .text L1I-compact (~32 KB) with zero kernarg alloca!
+                const auto sc_div = full_hc_native::PrefixFastDiv32::make(sc);
+                unsigned s0 = 0u, s1 = 0u, rem = 0u;
+                sc_div.divmod(sb * sn, s0, rem);
+                sc_div.divmod((sb + 1u) * sn, s1, rem);
+                // Single unified call site keeps .text L1I-compact (<32 KB) with zero kernarg alloca!
                 run_quant_proj(proj, s0, s1, split_q);
             }
             else
@@ -2264,40 +2308,31 @@ namespace
 #pragma unroll 1
         for (unsigned h = global_wave; h < total_heads; h += wave_stride)
         {
-            if (h < n_q)
+            const bool is_q = (h < n_q);
+            const unsigned head_idx = is_q ? h : (h - n_q);
+            auto *qk4 = reinterpret_cast<float4 *>((is_q ? inv.Q : inv.wk.output) + static_cast<std::size_t>(head_idx) * 256u);
+            const float4 out = qsaROCmWave64NormAndRoPE(
+                qk4[lane], is_q ? inv.q_norm_gamma : inv.k_norm_gamma, inv.qk_norm_eps,
+                is_q ? true : !inv.skip_k_rope, pos, static_cast<unsigned>(inv.rotary_dim), inv.rope_neg_log_theta, lane);
+            qk4[lane] = out;
+            if (!is_q)
             {
-                auto *q4 = reinterpret_cast<float4 *>(inv.Q + static_cast<std::size_t>(h) * 256u);
-                const float4 out = qsaROCmWave64NormAndRoPE(
-                    q4[lane], inv.q_norm_gamma, inv.qk_norm_eps,
-                    true, pos, static_cast<unsigned>(inv.rotary_dim), inv.rope_neg_log_theta, lane);
-                q4[lane] = out;
-            }
-            else
-            {
-                const unsigned kv_h = h - n_q;
-                auto *k4 = reinterpret_cast<float4 *>(inv.wk.output + static_cast<std::size_t>(kv_h) * 256u);
-                const auto *v4 = reinterpret_cast<const float4 *>(inv.wv.output + static_cast<std::size_t>(kv_h) * 256u);
-                const float4 kv = qsaROCmWave64NormAndRoPE(
-                    k4[lane], inv.k_norm_gamma, inv.qk_norm_eps,
-                    !inv.skip_k_rope, pos, static_cast<unsigned>(inv.rotary_dim), inv.rope_neg_log_theta, lane);
+                const auto *v4 = reinterpret_cast<const float4 *>(inv.wv.output + static_cast<std::size_t>(head_idx) * 256u);
                 const float4 vv = v4[lane];
-                k4[lane] = kv;
-
                 const std::size_t byte_off =
                     static_cast<std::size_t>(old_head) * inv.kv_token_stride_bytes +
-                    static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
-                auto *dst_k = reinterpret_cast<_Float16 *>(
-                    static_cast<unsigned char *>(inv.kv_keys_data) + byte_off) + lane * 4u;
-                auto *dst_v = reinterpret_cast<_Float16 *>(
-                    static_cast<unsigned char *>(inv.kv_values_data) + byte_off) + lane * 4u;
-                dst_k[0] = static_cast<_Float16>(kv.x);
-                dst_k[1] = static_cast<_Float16>(kv.y);
-                dst_k[2] = static_cast<_Float16>(kv.z);
-                dst_k[3] = static_cast<_Float16>(kv.w);
-                dst_v[0] = static_cast<_Float16>(vv.x);
-                dst_v[1] = static_cast<_Float16>(vv.y);
-                dst_v[2] = static_cast<_Float16>(vv.z);
-                dst_v[3] = static_cast<_Float16>(vv.w);
+                    static_cast<std::size_t>(head_idx) * inv.kv_head_stride_bytes;
+                using RawF16x4 = _Float16 __attribute__((ext_vector_type(4)));
+                auto *dst_k4 = reinterpret_cast<RawF16x4 *>(
+                    static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
+                auto *dst_v4 = reinterpret_cast<RawF16x4 *>(
+                    static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
+                dst_k4[lane] = RawF16x4{
+                    static_cast<_Float16>(out.x), static_cast<_Float16>(out.y),
+                    static_cast<_Float16>(out.z), static_cast<_Float16>(out.w)};
+                dst_v4[lane] = RawF16x4{
+                    static_cast<_Float16>(vv.x), static_cast<_Float16>(vv.y),
+                    static_cast<_Float16>(vv.z), static_cast<_Float16>(vv.w)};
             }
         }
 
