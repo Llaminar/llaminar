@@ -9,6 +9,7 @@
  * Canonical consumer-local compact KV slices additionally cover every logical
  * degree1..8; these are CPU operation tests, not multi-device model certification.
  */
+#include "kernels/cpu/rotation/ActivationRotation.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
 #include "kernels/qwen4exp/QwenSparseMath.h"
 #include "kernels/qwen4exp/QwenSparseQueryRowWork.h"
@@ -1017,6 +1018,157 @@ TEST(QwenSparseAttention, DeadVLe2051StraddlingChunkRankingOnlyParity)
         ASSERT_EQ(std::memcmp(allLive.pools.data(), rankingOnly.pools.data(), allLive.pools.size() * sizeof(float)), 0);
         ASSERT_EQ(allLive.selected, rankingOnly.selected);
         ASSERT_EQ(allLive.count, rankingOnly.count);
+    }
+}
+
+/**
+ * @test CPU explicit Q16_1 randomized Hadamard rotation exactness witness (seed=42, D=256).
+ * @details Reproduces the Track 5 basis-mismatch witness (q = 16 e_19, k_0 = +q, k_1 = -q,
+ * v_0 = +4 e_67, v_1 = -4 e_67, gate = 0.75f). Previously CPU QSA treated only TQ4/TQ8 as
+ * rotated, causing a 17.0 logit error and 0.0625 cosine when KVCacheAppendStage rotated Q16_1
+ * K/V via ActivationRotation(256, 256, 42). With symmetric query rotation before Q.K and
+ * inverse value rotation before the coordinatewise sigmoid gate, BOTH rotated and unrotated
+ * Q16_1 match the exact analytic FP32 output with 0.0 error and 1.0000 cosine, and unsupported
+ * codecs/dimensions/GPU partials fail hard before execution.
+ */
+TEST(QwenSparseAttention, Q16RotationBasisSymmetricExactnessSeed42Witness)
+{
+    ThreadPolicy workers;
+    omp_set_num_threads(2);
+    const ActivationRotation rot(256, 256, 42);
+    constexpr int blockSize = 32;
+    constexpr std::size_t blocksPerHead = 256 / blockSize;
+    constexpr std::size_t blockBytes = 8 + 2 * blockSize;
+    constexpr std::size_t headBytes = blocksPerHead * blockBytes;
+
+    auto packQ16 = [&](const float src[256], unsigned char *dst) {
+        for (int b = 0; b < 256 / blockSize; ++b)
+        {
+            float amax = 0.0f;
+            for (int i = 0; i < blockSize; ++i)
+                amax = std::max(amax, std::fabs(src[b * blockSize + i]));
+            // Exact binary scale when amax is a power of 2 or 0 -> zero quantization error on witness!
+            const float d = amax > 0.0f ? (amax / 1024.0f) : 0.0f;
+            const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
+            auto *blk = dst + std::size_t(b) * blockBytes;
+            float sum = 0.0f;
+            auto *qs = reinterpret_cast<std::int16_t *>(blk + 8);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const int q = static_cast<int>(std::lround(src[b * blockSize + i] * inv));
+                qs[i] = static_cast<std::int16_t>(std::clamp(q, -32767, 32767));
+                sum += static_cast<float>(qs[i]) * d;
+            }
+            std::memcpy(blk, &d, sizeof(float));
+            std::memcpy(blk + 4, &sum, sizeof(float));
+        }
+    };
+
+    std::array<float, 256> q{}, k0{}, k1{}, v0{}, v1{};
+    q[19] = 16.0f;
+    k0[19] = 16.0f;  k1[19] = -16.0f;
+    v0[67] = 4.0f;   v1[67] = -4.0f;
+
+    // Exact analytic FP32 output: logit_0 = +16, logit_1 = -16, gate = sigma(0.75)
+    const double p0 = 1.0 / (1.0 + std::exp(-32.0));
+    const double p1 = 1.0 - p0;
+    const double sig = 1.0 / (1.0 + std::exp(-0.75));
+    std::array<float, 256> expected{};
+    expected[67] = static_cast<float>((p0 * 4.0 + p1 * (-4.0)) * sig);
+
+    auto runCase = [&](bool rotated) -> std::vector<float> {
+        std::vector<unsigned char> kStorage(2 * headBytes, 0), vStorage(2 * headBytes, 0);
+        auto k0w = k0, k1w = k1, v0w = v0, v1w = v1;
+        if (rotated)
+        {
+            rot.rotate_inplace(k0w.data(), 256);
+            rot.rotate_inplace(k1w.data(), 256);
+            rot.rotate_inplace(v0w.data(), 256);
+            rot.rotate_inplace(v1w.data(), 256);
+        }
+        packQ16(k0w.data(), kStorage.data());
+        packQ16(k1w.data(), kStorage.data() + headBytes);
+        packQ16(v0w.data(), vStorage.data());
+        packQ16(v1w.data(), vStorage.data() + headBytes);
+
+        QwenSparseReplay replay{1, 1, 0};
+        std::vector<std::int32_t> selected(QwenSparseSelected, 0);
+        selected[0] = 0; selected[1] = 1;
+        std::int32_t count = 2;
+        std::vector<float> query(12 * 256, 0.0f), gate(12 * 256, 0.75f), output(12 * 256, -99.0f);
+        for (int h = 0; h < 12; ++h)
+            std::copy_n(q.data(), 256, query.data() + std::size_t(h) * 256);
+
+        QwenSparseNativeBank kBank{kStorage.data(), headBytes, headBytes, TensorType::Q16_1, blockSize};
+        QwenSparseNativeBank vBank{vStorage.data(), headBytes, headBytes, TensorType::Q16_1, blockSize};
+        QwenSparseAttention attn{
+            .replay = &replay, .query = query.data(),
+            .kv = {.keys = kBank, .values = vBank},
+            .selected = selected.data(), .selected_count = &count,
+            .gate = gate.data(), .output = output.data(),
+            .row_capacity = 1, .token_capacity = 2,
+            .query_heads = 12, .kv_heads = 1,
+            .kv_rotation = rotated ? &rot : nullptr
+        };
+        cpuQwenSparseAttention(attn);
+        return output;
+    };
+
+    for (const bool rotated : {false, true})
+    {
+        SCOPED_TRACE(rotated ? "rotated_q16_1" : "unrotated_q16_1");
+        const auto out = runCase(rotated);
+        for (int h = 0; h < 12; ++h)
+        {
+            double maxErr = 0.0, dot = 0.0, nOut = 0.0, nExp = 0.0;
+            for (int d = 0; d < 256; ++d)
+            {
+                const double a = out[std::size_t(h) * 256 + d];
+                const double e = expected[d];
+                maxErr = std::max(maxErr, std::fabs(a - e));
+                dot += a * e;
+                nOut += a * a;
+                nExp += e * e;
+            }
+            const double cosine = dot / (std::sqrt(nOut) * std::sqrt(nExp));
+            EXPECT_LT(maxErr, 1.0e-5) << "head=" << h;
+            EXPECT_GT(cosine, 0.999999) << "head=" << h;
+        }
+    }
+
+    // Hard-rejection checks: non-Q16_1 codec, wrong block dim, and GPU partials MUST throw!
+    {
+        QwenSparseReplay replay{1, 1, 0};
+        std::vector<std::int32_t> selected(QwenSparseSelected, 0);
+        selected[0] = 0; selected[1] = 1;
+        std::int32_t count = 2;
+        std::vector<float> query(256, 0.0f), out(256, 0.0f);
+        test::NativeCodecFixture fp16(TensorType::FP16, 4);
+        QwenSparseAttention badCodec{
+            .replay = &replay, .query = query.data(),
+            .kv = {.keys = fp16.bank(), .values = fp16.bank()},
+            .selected = selected.data(), .selected_count = &count,
+            .output = out.data(), .row_capacity = 1, .token_capacity = 4,
+            .query_heads = 1, .kv_heads = 1, .kv_rotation = &rot
+        };
+        EXPECT_THROW(cpuQwenSparseAttention(badCodec), std::invalid_argument);
+
+        test::NativeCodecFixture q16(TensorType::Q16_1, 4);
+        const ActivationRotation wrongDim(256, 128, 42);
+        QwenSparseAttention badDim{
+            .replay = &replay, .query = query.data(),
+            .kv = {.keys = q16.bank(), .values = q16.bank()},
+            .selected = selected.data(), .selected_count = &count,
+            .output = out.data(), .row_capacity = 1, .token_capacity = 4,
+            .query_heads = 1, .kv_heads = 1, .kv_rotation = &wrongDim
+        };
+        EXPECT_THROW(cpuQwenSparseAttention(badDim), std::invalid_argument);
+
+        QwenSparseAttentionPartial fakePartial{};
+        QwenSparseAttention gpuRejected = badDim;
+        gpuRejected.kv_rotation = &rot;
+        gpuRejected.gpu_partials = &fakePartial;
+        EXPECT_THROW(validateQwenSparseAttention(gpuRejected), std::invalid_argument);
     }
 }
 } // namespace llaminar2::qwen4exp

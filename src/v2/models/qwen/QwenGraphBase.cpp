@@ -5179,7 +5179,7 @@ namespace llaminar2
             .kvHeadStart=kv_cache ? kv_cache->kv_head_start() : 0,
             .keyPolicy=execution_policy.key_cache,
             .projectionInputReady=prefix+"attn_norm",.preparedQueryReady=rope_dependency,
-            .nativeCacheReady={}};
+            .nativeCacheReady={},.kvRotation=config_.kv_rotation};
         consumer.requireLayerIdentity();
         const auto model_preparation=addModelAttentionPreparation(graph,consumer);
         auto append_dependencies=cache_source_dependencies;

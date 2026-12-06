@@ -13,6 +13,7 @@
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "execution/local_execution/graph/StageVerifier.h"
 #include "kernels/cpu/CPURingKVCache.h"
+#include "kernels/cpu/rotation/ActivationRotation.h"
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
 #include "kernels/qwen4exp/QwenSparseMath.h"
 #include "kernels/qwen4exp/QwenSparseAttentionArithmetic.h"
@@ -1256,5 +1257,81 @@ TEST(QwenSparseAttentionStage, AttentionEvidenceCPUExecutionRequiresSuccessfulNa
         EXPECT_TRUE(PerfStatsCollector::snapshot({"gpu_graph_inventory"}).empty());
         EXPECT_TRUE(std::all_of(fixture.output.data(), fixture.output.data() + 3 * 6144,
             [](float value) { return value == 1.0f; }));
+    }
+}
+
+/** @test Stage propagates CPU Q16_1 kvRotation into capture identity and rejects invalid codecs/devices. */
+TEST(QwenSparseAttentionStage, Q16RotationCaptureIdentityAndHardRejection)
+{
+    llaminar::v2::ThreadCountGuard threads(1);
+    CPUDeviceContext context(DeviceId::cpu(), 1);
+    MPIContext mpi(0, 1, MPI_COMM_WORLD);
+    CPURingKVCacheQ16_1 q16Cache(mpi, 1, 1, 8, 2, 256);
+    CPURingKVCacheFP32 fp32Cache(mpi, 1, 1, 8, 2, 256);
+    SparseArithmeticCaptureFixture fixture;
+    const ActivationRotation rot(256, 256, 42);
+    const ActivationRotation badDim(256, 128, 42);
+
+    // 1. Capture identity distinguishes rotated vs unrotated Q16_1 stages.
+    auto pUnrot = fixture.params(q16Cache);
+    auto pRot = fixture.params(q16Cache);
+    std::get<Stage::SelectedAttention>(pRot.operation).kvRotation = &rot;
+    Stage sUnrot(pUnrot), sRot(pRot);
+    EXPECT_NE(sUnrot.graphCaptureVariantSignature(), sRot.graphCaptureVariantSignature());
+
+    // 2. Non-Q16_1 cache, wrong block_dim, and GPU participants MUST fail hard at construction.
+    auto pBadCodec = fixture.params(fp32Cache);
+    std::get<Stage::SelectedAttention>(pBadCodec.operation).kvRotation = &rot;
+    EXPECT_THROW(Stage{pBadCodec}, std::invalid_argument);
+
+    auto pBadDim = fixture.params(q16Cache);
+    std::get<Stage::SelectedAttention>(pBadDim.operation).kvRotation = &badDim;
+    EXPECT_THROW(Stage{pBadDim}, std::invalid_argument);
+
+#ifdef HAVE_ROCM
+    SparseArithmeticMetadataCache metaCache(mpi);
+    auto pGpu = fixture.params(metaCache, DeviceId::rocm(0));
+    std::get<Stage::SelectedAttention>(pGpu.operation).kvRotation = &rot;
+    EXPECT_THROW(Stage{pGpu}, std::invalid_argument);
+#endif
+
+    // 3. Real stage execution on rotated Q16_1 matches unrotated basis witness.
+    FP32Tensor keys({2, 512}), values({2, 512});
+    std::fill_n(keys.mutable_data(), keys.numel(), 0.0f);
+    std::fill_n(values.mutable_data(), values.numel(), 0.0f);
+    for (int kv = 0; kv < 2; ++kv)
+    {
+        keys.mutable_data()[kv * 256 + 19] = 16.0f;
+        keys.mutable_data()[512 + kv * 256 + 19] = -16.0f;
+        values.mutable_data()[kv * 256 + 67] = 4.0f;
+        values.mutable_data()[512 + kv * 256 + 67] = -4.0f;
+    }
+    rot.rotate_rows_inplace(keys.mutable_data(), 2, 512);
+    rot.rotate_rows_inplace(values.mutable_data(), 2, 512);
+    const auto view = q16Cache.acquireSparseAttentionNativeView(0, 0, nullptr, {}, nullptr);
+    const auto q16BlockSize = static_cast<Q16BlockSize>(view.keys.q16_block_size);
+    Q16_1Tensor kQ16({2, 512}, q16BlockSize), vQ16({2, 512}, q16BlockSize);
+    ASSERT_TRUE(kQ16.copyFrom_fp32(keys.data()));
+    ASSERT_TRUE(vQ16.copyFrom_fp32(values.data()));
+    ASSERT_TRUE(q16Cache.importLogicalBlock({0, 0, 0, 2, nullptr}, kQ16.raw_data(), vQ16.raw_data()));
+
+    std::fill_n(fixture.query.mutable_data(), fixture.query.numel(), 0.0f);
+    for (int h = 0; h < 24; ++h)
+        fixture.query.mutable_data()[h * 256 + 19] = 16.0f;
+    auto *replay = static_cast<int *>(fixture.replay.raw_mutable_data());
+    replay[0] = 1; replay[1] = 1; replay[2] = 0;
+    auto *selected = static_cast<int *>(fixture.selected.raw_mutable_data());
+    auto *counts = static_cast<int *>(fixture.counts.raw_mutable_data());
+    selected[0] = 0; selected[1] = 1; counts[0] = 2;
+
+    std::fill_n(fixture.output.mutable_data(), fixture.output.numel(), -99.0f);
+    ASSERT_TRUE(sRot.execute(&context));
+    for (int h = 0; h < 24; ++h)
+    {
+        for (int d = 0; d < 256; ++d)
+        {
+            const float expected = (d == 67) ? 4.0f : 0.0f;
+            EXPECT_NEAR(fixture.output.data()[h * 256 + d], expected, 1.0e-3f) << "head=" << h << " d=" << d;
+        }
     }
 }

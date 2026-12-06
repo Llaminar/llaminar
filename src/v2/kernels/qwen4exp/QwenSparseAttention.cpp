@@ -275,6 +275,13 @@ void validateQwenSparseAttention(const QwenSparseAttention &p)
         break;
     default: throw std::invalid_argument("Qwen sparse attention: invalid key-cache transform policy");
     }
+    if (p.kv_rotation)
+    {
+        if (p.kv.keys.codec != TensorType::Q16_1 || p.kv.values.codec != TensorType::Q16_1)
+            throw std::invalid_argument("Qwen sparse attention: kv_rotation requires native Q16_1 K/V banks");
+        if (p.gpu_partials != nullptr)
+            throw std::invalid_argument("Qwen sparse attention: kv_rotation is CPU-only and unsupported on GPU execution");
+    }
 }
 void validateQwenSparsePartialCommit(const QwenSparsePartialCommit &p)
 {

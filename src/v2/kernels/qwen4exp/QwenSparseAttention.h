@@ -21,6 +21,10 @@
 #include "kernels/attention/AttentionDeviceParams.h"
 #include "kernels/attention/AttentionExecutionPolicy.h"
 
+namespace llaminar2
+{
+class ActivationRotation;
+}
 namespace llaminar2::qwen4exp
 {
 inline constexpr int QwenSparseIndexHeads = 4; ///< Indexer query heads.
@@ -242,6 +246,7 @@ struct QwenSparseAttention
     int query_head_start = 0; ///< First global Q head in this participant's contiguous shard.
     int kv_head_start = 0; ///< First global KV head stored in the native banks.
     QwenSparseAttentionArithmetic arithmetic = kDefaultQwenSparseAttentionArithmetic; ///< Sealed arithmetic, independent of row/context geometry.
+    const ActivationRotation *kv_rotation = nullptr; ///< Optional CPU Q16_1 randomized Hadamard rotation matching KVCacheAppendStage.
 };
 
 /** @brief Immutable captured preparation programs, selected only by admitted row capacity. */

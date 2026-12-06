@@ -14,6 +14,7 @@
  */
 #pragma once
 #include "CPUQwenSparseNativeCodec.h"
+#include "kernels/cpu/rotation/ActivationRotation.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -163,6 +164,12 @@ public:
         const auto replay=*p.replay;validateReplay(replay,p.row_capacity,p.token_capacity);
         if(p.kv.key_policy.encoding!=attention::AttentionKeyCacheEncoding::PostRotary)
             throw std::invalid_argument("CPU Qwen sparse attention requires canonical post-RoPE cache publication");
+        if(p.kv_rotation)
+        {
+            if(p.kv.keys.codec!=TensorType::Q16_1||p.kv.values.codec!=TensorType::Q16_1||
+               p.kv_rotation->total_dim()!=QwenSparseHeadDim||p.kv_rotation->block_dim()!=QwenSparseHeadDim)
+                throw std::invalid_argument("CPU Qwen sparse attention: kv_rotation requires Q16_1 K/V with exact 256-dim rotation");
+        }
         const auto keys=native_bank::Binding::bind(p.kv.keys,detail::BankRole::Key,p.kv_heads,p.token_capacity);
         const auto values=native_bank::Binding::bind(p.kv.values,detail::BankRole::Value,p.kv_heads,p.token_capacity);
         const auto rowHeads=std::size_t(p.row_capacity)*p.query_heads;
@@ -199,8 +206,8 @@ public:
     [[nodiscard]] int queryHeadStart()const noexcept{return p_.query_head_start;}
     /** @return Cold-admitted execution ISA for register-group sizing. */
     [[nodiscard]] ISALevel isa()const noexcept{return isa_;}
-    /** @return Whether either key or value bank uses a rotated basis (TQ4/TQ8). */
-    [[nodiscard]] bool isRotated()const noexcept{return detail::isRotated(p_.kv.keys)||detail::isRotated(p_.kv.values);}
+    /** @return Whether either key or value bank uses a rotated basis (TQ4/TQ8 or Q16_1 kv_rotation). */
+    [[nodiscard]] bool isRotated()const noexcept{return detail::isRotated(p_.kv.keys)||detail::isRotated(p_.kv.values)||p_.kv_rotation!=nullptr;}
     /** @return Selected token count for admitted live row @p row. */
     [[nodiscard]] int selectedCount(int row)const noexcept{return p_.selected_count[row];}
     /**
@@ -331,6 +338,14 @@ private:
                     rotatedQueries[h][c]=native::dot<256>(p_.kv.keys.rotations[kvHead]+c*256,q,isa_);
                     if(!std::isfinite(rotatedQueries[h][c]))native::rejectCodec();
                 }
+                queries[h]=rotatedQueries[h];
+            }
+            else if(p_.kv_rotation)
+            {
+                std::copy_n(q,256,rotatedQueries[h]);
+                p_.kv_rotation->rotate_inplace(rotatedQueries[h],256);
+                for(int c=0;c<256;++c)
+                    if(!std::isfinite(rotatedQueries[h][c]))native::rejectCodec();
                 queries[h]=rotatedQueries[h];
             }
             else queries[h]=q;
@@ -544,6 +559,8 @@ private:
         {
             const int rowHead=row*p_.query_heads+headBegin+h;
             float*output=outputs[h];
+            if(p_.kv_rotation)
+                p_.kv_rotation->inverse_rotate_inplace(output,256);
             for(int c=0;c<256;++c)
             {
                 if(p_.gate)

@@ -18,6 +18,7 @@
 
 namespace llaminar2
 {
+class ActivationRotation;
 /** @brief Canonical construction-only phase; definition belongs to IGraphBuilder. */
 enum class ForwardExecutionPhase : std::uint8_t;
 /** @brief Packed prior codec binding; it cannot be reinterpreted as an FP32 arena tensor. */
@@ -94,6 +95,7 @@ public:
         qwen4exp::QwenSparseAttentionArithmetic arithmetic = qwen4exp::kDefaultQwenSparseAttentionArithmetic; ///< Resolved immutable program; copied to native args and capture identity.
         std::optional<ForwardExecutionPhase> executionPhase; ///< Original graph phase for cold admission/counters only; never forwarded as a native arithmetic switch.
         int retainedMtpCandidateRows = 0; ///< Existing canonical retained R; proves33 Decode capacity without a new admission ledger.
+        const ActivationRotation *kvRotation = nullptr; ///< Optional CPU Q16_1 Hadamard rotation matching KVCacheAppendStage.
     };
     /** @brief Publish only the accepted raw incomplete pool; frontier is published separately. */
     struct CommitPartial

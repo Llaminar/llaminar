@@ -357,6 +357,7 @@ std::vector<std::string> Qwen4ExpSparseAttentionBuilder::appendRequests(ComputeG
         attention.arithmetic=p.attentionArithmetic;
         attention.executionPhase=p.executionPhase;
         attention.retainedMtpCandidateRows=p.retainedMtpCandidateRows;
+        attention.kvRotation=c.kvRotation;
         attention.keyRotarySource=p.rotarySource==qwen4exp::QwenSparseRotarySource::AnalyticTheta ?
             qwen4exp::QwenSparseRotarySource::CanonicalEngineTheta : p.rotarySource;
         if(c.keyPolicy.transformsOnRead() && p.rotarySource==qwen4exp::QwenSparseRotarySource::TablePlanes) {

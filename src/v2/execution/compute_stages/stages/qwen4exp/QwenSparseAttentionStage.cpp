@@ -9,6 +9,7 @@
  * setup; failed recording never becomes execution evidence.
  */
 #include "QwenSparseAttentionStage.h"
+#include "kernels/cpu/rotation/ActivationRotation.h"
 #include "kernels/qwen4exp/QwenSparseQueryRowWork.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "../../../../kernels/KernelFactory.h"
@@ -171,6 +172,13 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
                 require(a.native.cache.k_precision()==ActivationPrecision::FP16 && a.native.cache.v_precision()==ActivationPrecision::FP16 &&
                     (!a.native.keyPolicy.transformsOnRead() || a.keyRotaryDim==64),
                     "QSA fp16_tile requires native FP16 K/V and the explicit 64-coordinate pre-RoPE policy");
+            if(a.kvRotation)
+                require(device().is_cpu() &&
+                    a.native.cache.k_precision()==ActivationPrecision::Q16_1 &&
+                    a.native.cache.v_precision()==ActivationPrecision::Q16_1 &&
+                    a.kvRotation->total_dim()==qwen4exp::QwenSparseHeadDim &&
+                    a.kvRotation->block_dim()==qwen4exp::QwenSparseHeadDim,
+                    "QSA kvRotation requires CPU Q16_1 native K/V banks with exact 256-dim rotation");
             require(a.queryHeads > 0 && a.kvHeads > 0 && a.queryHeadStart >= 0 && a.kvHeadStart >= 0 &&
                 a.queryHeadStart+a.queryHeads <= 24 && a.kvHeadStart+a.kvHeads <= 2 &&
                 a.queryHeadStart/12 >= a.kvHeadStart && (a.queryHeadStart+a.queryHeads-1)/12 < a.kvHeadStart+a.kvHeads,
@@ -416,7 +424,7 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .gpu_partials=a.gpuPartials ? pointer<qwen4exp::QwenSparseAttentionPartial>(*a.gpuPartials,Access::Output) : nullptr,
                 .observations=a.observations ? pointer<qwen4exp::QwenSparseAttentionObservation>(*a.observations,Access::Output) : nullptr,
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.query_heads=a.queryHeads,.kv_heads=a.kvHeads,
-                .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.arithmetic=a.arithmetic},stream);
+                .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation},stream);
             if (device().is_cpu())
                 publishAttentionProgram("qsa", "attention_program_executions", "execute");
         },
@@ -598,6 +606,7 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
         mix(attention->queryHeadStart);mix(attention->kvHeadStart);
         mix(attention->keyPositionCapacity);mix(attention->keyRotaryDim);
         mix(static_cast<uint64_t>(attention->keyRotarySource));
+        mix(reinterpret_cast<std::uintptr_t>(attention->kvRotation));
         for(const auto& weight:weights_){mix(reinterpret_cast<std::uintptr_t>(weight.tensor));mix(weight.elements);}
     }
     if(retained) {

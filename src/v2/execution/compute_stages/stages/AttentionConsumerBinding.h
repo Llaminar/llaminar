@@ -18,6 +18,7 @@ namespace llaminar2
 {
 class TensorBase;
 class IKVCache;
+class ActivationRotation;
 struct LayerWeights;
 /** @brief Exact existing activation identity with no stage-owned storage. */
 struct AttentionArenaTensor
@@ -40,6 +41,7 @@ struct AttentionConsumerBinding
     int queryRows, requests, queryHeads, kvHeads, queryHeadStart, kvHeadStart;
     attention::AttentionKeyCachePolicy keyPolicy; ///< Same immutable encoding used by native cache append.
     std::string projectionInputReady, preparedQueryReady, nativeCacheReady; ///< Exact graph producers.
+    const ActivationRotation *kvRotation = nullptr; ///< Optional CPU Q16_1 randomized Hadamard rotation matching KVCacheAppendStage.
     /** @brief Authenticate the public cache ordinal before any append or auxiliary attachment.
      * @throws std::invalid_argument For a conflicting source or cache-layer projection.
      */
