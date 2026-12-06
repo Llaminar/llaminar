@@ -792,4 +792,306 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         }
     }
 
+    /**
+     * @brief L1I-compact (<= 32 KB), 4-barrier, 1.000x-HBM2 `glc|slc` MI50 QSA Pre megakernel for
+     *        canonical grouped verification (`M <= 8`, `H = 2560`, `R = 320`, `gdim = 60`, `BF16` indexer).
+     */
+    template <int HcCB, int QkvCB>
+    __global__ __launch_bounds__(kThreads1024, 1)
+    void groupedVerifierQSAPreCompact8Kernel(GroupedVerifierQSAPreInvocation inv)
+    {
+        static_assert(HcCB == 19, "Compact8 QSA Pre requires Q8_0 HC prefix");
+        static_assert(fast_cb::kHasFastPath<QkvCB>, "Compact8 QSA Pre requires fast QKV codebook");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int H = 2560;
+        constexpr int R = 320;
+        constexpr int kGrid = 60;
+        __shared__ VerifierQSA1024Shared shared;
+
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        const int tid = static_cast<int>(threadIdx.x);
+        const int bid = static_cast<int>(blockIdx.x);
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+        const int lane = tid & 63;
+
+        // Step 0: exact prepareReplay + snapshotPrior on CTA 0 (runs even for live == 0).
+        if (bid == 0)
+        {
+            const int prefix0 = __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens);
+            const int ring_head0 = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
+            const int cap0 = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
+            const int first_pos = inv.position_ids_device ? inv.position_ids_device[0] : inv.first_position;
+            if (ring_head0 < 0 || ring_head0 >= cap0 || prefix0 < 0 || prefix0 > cap0 ||
+                live < 0 || live > inv.row_capacity ||
+                static_cast<long long>(prefix0) + live > cap0 ||
+                first_pos < prefix0 ||
+                static_cast<long long>(first_pos) + live > 0x7fffffffLL)
+            {
+                __builtin_trap();
+            }
+            const int origin = (ring_head0 >= prefix0) ? (ring_head0 - prefix0) : (ring_head0 - prefix0 + cap0);
+            if (tid == 0)
+                *inv.replay_out = {prefix0, live, first_pos - prefix0};
+            if (tid < inv.row_capacity)
+            {
+                if (tid >= live)
+                {
+                    inv.row_params_out[tid] = {};
+                }
+                else
+                {
+                    if (inv.position_ids_device && inv.position_ids_device[tid] != first_pos + tid)
+                        __builtin_trap();
+                    inv.row_params_out[tid] = {prefix0 + tid + 1, cap0, first_pos + tid, 0, origin, cap0};
+                }
+            }
+            if (inv.has_snapshot_prior)
+            {
+                const int prior_rows = live ? (prefix0 % 4) : 0;
+                if (tid < 128)
+                {
+                    for (int r = 0; r < prior_rows; ++r)
+                        inv.transaction_prior->partial[r * 128 + tid] = inv.accepted_partial[r * 128 + tid];
+                }
+                if (tid == 0)
+                {
+                    inv.transaction_prior->replay = {prefix0, live, first_pos - prefix0};
+                    inv.transaction_prior->row_capacity = inv.row_capacity;
+                    *inv.prior_traffic = {16u, static_cast<std::uint32_t>(prior_rows * 128 * sizeof(float))};
+                    addWorkCounterChecked1024(
+                        inv.prior_work_counters.control, inv.prior_work_counters.words,
+                        qwen4exp::QwenSparseWorkCounter::PriorHeader, 16u);
+                    addWorkCounterChecked1024(
+                        inv.prior_work_counters.control, inv.prior_work_counters.words,
+                        qwen4exp::QwenSparseWorkCounter::PriorPayload,
+                        static_cast<std::uint64_t>(prior_rows) * 128u * sizeof(float));
+                }
+            }
+            if (live == 0 && inv.has_retain_candidates && tid == 0)
+            {
+                if (inv.retained_copied_bytes)
+                    *inv.retained_copied_bytes = 0u;
+            }
+        }
+        if (live == 0)
+            return;
+
+        std::size_t tail_off = 0;
+        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
+        rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
+        unsigned barrier_phase = 0u;
+
+        // Phases 1-3: 100%-0-ULP Compact8 HC Prefix -> mixed_out + mixed_q8
+        //             (FP32 Injection deferred to Phase 5 idle waves 4..7 -> 0 us critical path!)
+        executeVerifierHCPrefix1024Compact8<true, false, true>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+
+        // Phase 4: Single-Pass 2x8w (120 groups, ZERO seam crossing!) Wq/Wk/Wv + Compact8 BF16 Indexer
+        const int q_stride = __builtin_amdgcn_readfirstlane(inv.local_q_heads * 256);
+        const int kv_stride = __builtin_amdgcn_readfirstlane(inv.local_kv_heads * 256);
+        const int wq_n = __builtin_amdgcn_readfirstlane(inv.wq.n);
+        {
+            const int n_tot = wq_n + (kv_stride << 1);
+            const int g_q_est = __builtin_amdgcn_readfirstlane((120 * wq_n + (n_tot >> 1)) / n_tot);
+            const int g_kv = __builtin_amdgcn_readfirstlane((120 - g_q_est) >> 1);
+            const int g_q = 120 - (g_kv << 1);
+
+            auto *lds_raw = reinterpret_cast<std::uint8_t *>(shared.prefix);
+            auto *lds_fold = reinterpret_cast<float *>(lds_raw + kDense1024FoldOffBytes);
+            std::int8_t *lds_q8 = nullptr;
+            float2 *lds_meta = nullptr;
+            stageActQ8Chunk1024(hc_sc.mixed_q8, hc_sc.mixed_meta, 0, live, H, lds_raw, lds_q8, lds_meta);
+
+            const int grp = __builtin_amdgcn_readfirstlane(wave >> 3); // 0..1
+            const int my_gid = (bid << 1) | grp;
+            const bool is_q = (my_gid < g_q);
+            const bool is_k = (!is_q && my_gid < g_q + g_kv);
+            const int my_n = is_q ? wq_n : kv_stride;
+            const int local_g = is_q ? my_gid : (is_k ? (my_gid - g_q) : (my_gid - g_q - g_kv));
+            const int g_den = is_q ? g_q : g_kv;
+            const int c0 = __builtin_amdgcn_readfirstlane((local_g * my_n) / g_den);
+            const int c1 = __builtin_amdgcn_readfirstlane(((local_g + 1) * my_n) / g_den);
+            const auto up = fast_cb::hoistUniformPlanes(
+                is_q ? inv.wq.quantised : (is_k ? inv.wk.quantised : inv.wv.quantised),
+                static_cast<std::uint32_t>(my_n));
+            const int kp = is_q ? inv.wq.k_partitions : (is_k ? inv.wk.k_partitions : inv.wv.k_partitions);
+            const QSAQkvStore1024 st{
+                is_q ? inv.Q_out : (is_k ? inv.K_out : inv.V_out),
+                inv.fa_gate_out,
+                is_q ? q_stride : kv_stride,
+                is_q};
+            denseQuantisedProj2x8Compact8<QkvCB>(
+                up, kp, c0, c1 - c0, live, H, lds_q8, lds_meta, decoder, lds_fold, st);
+
+            const bool run_query =
+                inv.has_query_proj &&
+                (!inv.query_ranking_only_guard ||
+                 (__builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) + live >
+                  qwen4exp::QwenSparseFirstRankingLogicalRow));
+            const int t_bf = 32 + (run_query ? 128 : 0);
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            for (int bt = bid; bt < t_bf; bt += kGrid)
+            {
+                const bool is_key = (bt < 32);
+                const void *fw = is_key ? inv.qsa_key.floating_weights : inv.qsa_query.floating_weights;
+                float *dst = is_key ? inv.raw_key_out : inv.query_out;
+                const int n_cols = is_key ? 128 : 512;
+                const int c0 = (is_key ? bt : (bt - 32)) << 2;
+                floatingProj4Cols8RowsBF16Compact8(fw, n_cols, c0, live, inv.hc.mixed_out, dst, shared.prefix);
+                if (bt + kGrid < t_bf)
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            }
+        }
+        if (tid == 0)
+            reinterpret_cast<std::uint32_t *>(shared.prefix + 256)[0] = 0u;
+        gridBarrier1024<false>(hc_sc.bar, kGrid, barrier_phase, true);
+
+        // Phase 5: 60-CU-Wide Wave64 Q/K RMSNorm + RoPE + FP16 KV Append + RetainCandidates
+        //          + 100%-Overlapped Deferred 4-Wave FP32 Injection on idle waves 4..7!
+        runDeferredFP32Injection4Wave1024(inv.hc, live, shared.prefix);
+        {
+            const int total_q_heads = live * inv.local_q_heads;
+            const int total_kv_heads = live * inv.local_kv_heads;
+            const int total_heads = total_q_heads + total_kv_heads;
+            const int ring_head = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
+            const int kv_cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
+            for (int base = 0; base < total_heads; base += kGrid * 16)
+            {
+                const int task = base + wave * kGrid + bid;
+                if (task < total_heads)
+                {
+                    if (task < total_q_heads)
+                    {
+                        const int row = task / inv.local_q_heads;
+                        const int h = task - row * inv.local_q_heads;
+                        const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
+                        float *q_head = inv.Q_out +
+                                        static_cast<std::size_t>(row) * static_cast<std::size_t>(q_stride) +
+                                        static_cast<std::size_t>(h) * 256u;
+                        qsaNormAndRoPE256Wave64(
+                            q_head, inv.q_norm_gamma, inv.qk_norm_eps,
+                            true, pos, inv.rotary_dim, inv.rope_neg_log_theta,
+                            false, nullptr, lane);
+                    }
+                    else
+                    {
+                        const int kv_task = task - total_q_heads;
+                        const int row = kv_task / inv.local_kv_heads;
+                        const int kh = kv_task - row * inv.local_kv_heads;
+                        const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
+                        const int slot = (ring_head + row) % kv_cap;
+                        const std::size_t kv_off =
+                            static_cast<std::size_t>(slot) * inv.kv_token_stride_bytes +
+                            static_cast<std::size_t>(kh) * inv.kv_head_stride_bytes;
+                        float *k_head = inv.K_out +
+                                        static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
+                                        static_cast<std::size_t>(kh) * 256u;
+                        qsaNormAndRoPE256Wave64(
+                            k_head, inv.k_norm_gamma, inv.qk_norm_eps,
+                            !inv.skip_k_rope, pos, inv.rotary_dim, inv.rope_neg_log_theta,
+                            true, static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off, lane);
+                        const float *v_head = inv.V_out +
+                                              static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
+                                              static_cast<std::size_t>(kh) * 256u;
+                        const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
+                        auto *dst_v2 = reinterpret_cast<uint2 *>(
+                                           static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off) +
+                                       lane;
+                        *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                    }
+                }
+            }
+        }
+
+        if (inv.has_retain_candidates)
+        {
+            const int total_floats = live * 128;
+            for (int idx = bid * kThreads1024 + tid; idx < total_floats; idx += kGrid * kThreads1024)
+                inv.retained_raw_key_out[idx] = inv.raw_key_out[idx];
+            if (bid == 0 && tid == 0)
+            {
+                const std::uint64_t bytes = static_cast<std::uint64_t>(total_floats) * sizeof(float);
+                if (inv.retained_copied_bytes)
+                    *inv.retained_copied_bytes = bytes;
+                addWorkCounterChecked1024(
+                    inv.retain_work_counters.control, inv.retain_work_counters.words,
+                    qwen4exp::QwenSparseWorkCounter::CandidatePayload, bytes);
+            }
+        }
+#else
+        (void)inv;
+        __builtin_trap();
+#endif
+    }
+
+    /**
+     * @brief L1I-compact, 1.000x-HBM2 `glc|slc` MI50 QSA Post megakernel (`M <= 8`, `H = 2560`, `F <= 2560`, `gdim = 60`).
+     */
+    template <int WoCB>
+    __global__ __launch_bounds__(kThreads1024, 1)
+    void groupedVerifierQSAPostCompact8Kernel(GroupedVerifierQSAPostInvocation inv)
+    {
+        static_assert(fast_cb::kHasFastPath<WoCB>, "Compact8 QSA Post requires fast Wo codebook");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int H = 2560;
+        constexpr int kGrid = 60;
+        __shared__ alignas(64) std::uint8_t lds_raw[kPrefix1024LdsFloats * sizeof(float)];
+
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        if (live == 0)
+            return;
+
+        auto *raw = static_cast<std::uint8_t *>(inv.scratch);
+        auto *bar = reinterpret_cast<std::uint32_t *>(raw);
+        std::size_t off = align64(kBarrierBytes);
+        auto *attn_q8 = reinterpret_cast<std::int8_t *>(raw + off);
+        off += align64(static_cast<std::size_t>(inv.row_capacity) *
+                       static_cast<std::size_t>(inv.feature_dim) * sizeof(std::int8_t));
+        auto *attn_meta = reinterpret_cast<float2 *>(raw + off);
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int bid = static_cast<int>(blockIdx.x);
+        const int F = __builtin_amdgcn_readfirstlane(inv.feature_dim);
+        unsigned barrier_phase = 0u;
+
+        // Phase 1: 60-CU-Balanced sigmoid(fa_gate) * attn + SingleQ8
+        {
+            const int total_blocks = live * (F >> 5);
+            const int sg = tid >> 5;
+            const int wl = tid & 31;
+            for (int base = 0; base < total_blocks; base += kGrid * 32)
+            {
+                const int blk = base + sg * kGrid + bid;
+                if (blk < total_blocks)
+                {
+                    const std::size_t elem = static_cast<std::size_t>(blk) * 32u + static_cast<std::size_t>(wl);
+                    const float sig = 1.0f / (1.0f + expf(-inv.fa_gate[elem]));
+                    const float gated = sig * inv.attn_in_out[elem];
+                    inv.attn_in_out[elem] = gated;
+                    quantizeBlock32Exact(gated, attn_q8, attn_meta, elem, static_cast<std::size_t>(blk));
+                }
+            }
+            gridBarrier1024<false>(bar, kGrid, barrier_phase, bid < total_blocks);
+        }
+
+        // Phase 2: Single-Pass 1x16w Balanced 42..43 col/CTA Wo [2560, F]
+        {
+            const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
+            const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
+            rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
+            const auto up_wo = fast_cb::hoistUniformPlanes(inv.wo.quantised, static_cast<std::uint32_t>(H));
+            const DirectRowMajorStore st{inv.attn_proj_out, H};
+            auto *lds_fold = reinterpret_cast<float *>(lds_raw + kDense1024FoldOffBytes);
+            std::int8_t *lds_q8 = nullptr;
+            float2 *lds_meta = nullptr;
+            stageActQ8Chunk1024(attn_q8, attn_meta, 0, live, F, lds_raw, lds_q8, lds_meta);
+            denseQuantisedProj1x16Compact8<WoCB>(
+                up_wo, inv.wo.k_partitions, c0, c1 - c0, live, F,
+                lds_q8, lds_meta, decoder, lds_fold, st);
+        }
+#else
+        (void)inv;
+        __builtin_trap();
+#endif
+    }
+
 } // namespace llaminar2::rocm::grouped_verifier_qsa::detail

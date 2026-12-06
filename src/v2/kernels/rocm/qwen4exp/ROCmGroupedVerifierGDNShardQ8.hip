@@ -11,4 +11,13 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         if (qkv == 19 && out == 8)  return reinterpret_cast<const void *>(groupedVerifierGDN1024Kernel<19, 19, 8>);
         return nullptr;
     }
+
+    const void *getGDNVerifierCompact8KernelShardQ8(int qkv, int out) noexcept
+    {
+        if (qkv == 19 && out == 19) return reinterpret_cast<const void *>(groupedVerifierGDNCompact8Kernel<19, 19, 19>);
+        if (qkv == 8  && out == 19) return reinterpret_cast<const void *>(groupedVerifierGDNCompact8Kernel<19, 8, 19>);
+        if (qkv == 8  && out == 8)  return reinterpret_cast<const void *>(groupedVerifierGDNCompact8Kernel<19, 8, 8>);
+        if (qkv == 19 && out == 8)  return reinterpret_cast<const void *>(groupedVerifierGDNCompact8Kernel<19, 19, 8>);
+        return nullptr;
+    }
 } // namespace llaminar2::rocm::grouped_verifier_gdn::detail

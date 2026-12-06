@@ -18,12 +18,23 @@ namespace detail
     const void *getGDNVerifierKernelShardQ8(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardQ5(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardQ4(int qkv, int out) noexcept;
+    const void *getGDNVerifierCompact8KernelShardQ8(int qkv, int out) noexcept;
+    const void *getGDNVerifierCompact8KernelShardQ5(int qkv, int out) noexcept;
+    const void *getGDNVerifierCompact8KernelShardQ4(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardGen() noexcept;
 } // namespace detail
 
 namespace
 {
     using namespace grouped_verifier;
+
+    const void *selectGroupedVerifierGDNCompact8Kernel(int qkv, int out) noexcept
+    {
+        if (const void *fn = detail::getGDNVerifierCompact8KernelShardQ8(qkv, out)) return fn;
+        if (const void *fn = detail::getGDNVerifierCompact8KernelShardQ5(qkv, out)) return fn;
+        if (const void *fn = detail::getGDNVerifierCompact8KernelShardQ4(qkv, out)) return fn;
+        return nullptr;
+    }
 
     const void *selectGroupedVerifierGDNKernel(
         const GroupedVerifierGDNInvocation &inv, bool &needs_iq) noexcept
@@ -92,7 +103,54 @@ hipError_t prepareROCmGroupedVerifierGDN(
     const bool uses_gen = (fn == detail::getGDNVerifierKernelShardGen());
     const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
+    int warp_size = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
+    if (st == hipSuccess)
+        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+
+    GroupedVerifierGDNInvocation bound = invocation;
+    if (bound.hc.optional_read_logits_omittable && !uses_gen &&
+        bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
+    {
+        bound.hc.read_logits_out = nullptr;
+    }
+
+    if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
+        bound.row_capacity >= 1 && bound.row_capacity <= 8 &&
+        bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
+        bound.hc.hc_down.quantised.codebook_id == 19 &&
+        bound.hc.hc_up.quantised.codebook_id == 19 &&
+        bound.hc.hc_down.k_partitions == 16 &&
+        bound.hc.read_logits_out == nullptr &&
+        bound.tree_metadata == nullptr &&
+        ((bound.hc.injection.encoding == WeightEncoding::Absent) ||
+         (bound.hc.injection.encoding == WeightEncoding::FP32 &&
+          bound.hc.injection.n == 4 && bound.hc.injection.k == 10240)) &&
+        ((bound.w_a.encoding == WeightEncoding::FP32 || bound.w_a.encoding == WeightEncoding::FP16) && bound.w_a.k == 2560) &&
+        ((bound.w_b.encoding == WeightEncoding::FP32 || bound.w_b.encoding == WeightEncoding::FP16) && bound.w_b.k == 2560) &&
+        bound.w_qkv.quantised.codebook_id == bound.w_z.quantised.codebook_id &&
+        bound.w_qkv.k_partitions >= 1 && bound.w_qkv.k_partitions <= 16 &&
+        bound.w_z.k_partitions >= 1 && bound.w_z.k_partitions <= 16 &&
+        bound.w_out.k_partitions >= 1 && bound.w_out.k_partitions <= 16)
+    {
+        const int n_z = bound.n_v_heads * 128;
+        const int n_qkv = bound.n_k_heads * 256 + n_z;
+        const int n_tot = n_qkv + n_z;
+        if (n_z > 0 && n_z <= 2560 && n_qkv > 0 && n_tot <= 5120)
+        {
+            const int g_qkv = (120 * n_qkv + (n_tot >> 1)) / n_tot;
+            const int g_z = 120 - g_qkv;
+            if (g_qkv > 0 && g_z > 0 && ((n_qkv + g_qkv - 1) / g_qkv) <= 44 && ((n_z + g_z - 1) / g_z) <= 44)
+            {
+                if (const void *compact_fn = selectGroupedVerifierGDNCompact8Kernel(
+                        bound.w_qkv.quantised.codebook_id, bound.w_out.quantised.codebook_id))
+                {
+                    fn = compact_fn;
+                }
+            }
+        }
+    }
+
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
         st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
@@ -101,12 +159,6 @@ hipError_t prepareROCmGroupedVerifierGDN(
     if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
         return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
 
-    GroupedVerifierGDNInvocation bound = invocation;
-    if (bound.hc.optional_read_logits_omittable && !uses_gen &&
-        bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
-    {
-        bound.hc.read_logits_out = nullptr;
-    }
     if (needs_iq)
     {
         if (!rocmNativeEmbeddingIQTableView(device_ordinal, &bound.iq_tables))

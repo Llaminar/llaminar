@@ -20,4 +20,22 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         if (wo == 5)  return reinterpret_cast<const void *>(groupedVerifierQSAPost1024Kernel<5>);
         return nullptr;
     }
+
+    const void *getQSAPreVerifierCompact8KernelFast(int qkv) noexcept
+    {
+        if (qkv == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact8Kernel<19, 19>);
+        if (qkv == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact8Kernel<19, 8>);
+        if (qkv == 7)  return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact8Kernel<19, 7>);
+        if (qkv == 5)  return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact8Kernel<19, 5>);
+        return nullptr;
+    }
+
+    const void *getQSAPostVerifierCompact8KernelFast(int wo) noexcept
+    {
+        if (wo == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPostCompact8Kernel<19>);
+        if (wo == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPostCompact8Kernel<8>);
+        if (wo == 7)  return reinterpret_cast<const void *>(groupedVerifierQSAPostCompact8Kernel<7>);
+        if (wo == 5)  return reinterpret_cast<const void *>(groupedVerifierQSAPostCompact8Kernel<5>);
+        return nullptr;
+    }
 } // namespace llaminar2::rocm::grouped_verifier_qsa::detail

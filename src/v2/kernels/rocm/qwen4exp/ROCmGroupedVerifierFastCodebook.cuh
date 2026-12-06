@@ -116,6 +116,36 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
     {
         return static_cast<std::uint8_t>(__builtin_amdgcn_raw_buffer_load_b8(rsrc, byte_off, 0, 2));
     }
+
+    /**
+     * @brief GFX9 `glc|slc` (aux=3) streaming raw buffer loads bypassing BOTH 16 KB TCP L1D and 4 MB L2.
+     *
+     * Use ONLY for contiguous zero-hole wave accesses (e.g., 32-col x 2-half Q8_0 = 1024 B/wave,
+     * 64-col Q4_K = 1024 B/wave, 64-lane FP32 float4 = 1024 B/wave) where 16 waves/CU would
+     * otherwise thrash MI50's 16 KB TCP L1D with zero intra-CU reuse.
+     */
+    __device__ __forceinline__ uint4 loadBufNt4(
+        __amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off, std::uint32_t soff = 0u) noexcept
+    {
+        const i32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, byte_off, static_cast<int>(soff), 3);
+        return make_uint4(
+            static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[1]),
+            static_cast<std::uint32_t>(v[2]), static_cast<std::uint32_t>(v[3]));
+    }
+
+    __device__ __forceinline__ std::uint32_t loadBufNt32(
+        __amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off, std::uint32_t soff = 0u) noexcept
+    {
+        return static_cast<std::uint32_t>(
+            __builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_off, static_cast<int>(soff), 3));
+    }
+
+    __device__ __forceinline__ std::uint16_t loadBufNt16(
+        __amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off, std::uint32_t soff = 0u) noexcept
+    {
+        return static_cast<std::uint16_t>(
+            __builtin_amdgcn_raw_buffer_load_b16(rsrc, byte_off, static_cast<int>(soff), 3));
+    }
 #endif
 
     /**

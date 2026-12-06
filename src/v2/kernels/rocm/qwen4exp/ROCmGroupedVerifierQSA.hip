@@ -17,6 +17,8 @@ namespace detail
 {
     const void *getQSAPreVerifierKernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierKernelFast(int wo) noexcept;
+    const void *getQSAPreVerifierCompact8KernelFast(int qkv) noexcept;
+    const void *getQSAPostVerifierCompact8KernelFast(int wo) noexcept;
     const void *getQSAPreVerifierKernelGen() noexcept;
     const void *getQSAPostVerifierKernelGen() noexcept;
 } // namespace detail
@@ -100,7 +102,53 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     const bool uses_gen = (fn == detail::getQSAPreVerifierKernelGen());
     const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
+    int warp_size = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
+    if (st == hipSuccess)
+        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+
+    GroupedVerifierQSAPreInvocation bound = invocation;
+    if (bound.hc.optional_read_logits_omittable && !uses_gen &&
+        bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
+    {
+        bound.hc.read_logits_out = nullptr;
+    }
+
+    if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
+        bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
+        bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
+        bound.hc.hc_down.quantised.codebook_id == 19 &&
+        bound.hc.hc_up.quantised.codebook_id == 19 &&
+        bound.hc.hc_down.k_partitions == 16 &&
+        bound.hc.read_logits_out == nullptr &&
+        bound.has_qsa_indexer &&
+        bound.qsa_key.encoding == WeightEncoding::BF16 &&
+        (!bound.has_query_proj || bound.qsa_query.encoding == WeightEncoding::BF16) &&
+        ((bound.hc.injection.encoding == WeightEncoding::Absent) ||
+         (bound.hc.injection.encoding == WeightEncoding::FP32 &&
+          bound.hc.injection.n == 4 && bound.hc.injection.k == 10240)) &&
+        bound.wq.quantised.codebook_id == bound.wk.quantised.codebook_id &&
+        bound.wk.quantised.codebook_id == bound.wv.quantised.codebook_id &&
+        bound.wq.k_partitions >= 1 && bound.wq.k_partitions <= 16 &&
+        bound.wk.k_partitions >= 1 && bound.wk.k_partitions <= 16 &&
+        bound.wv.k_partitions >= 1 && bound.wv.k_partitions <= 16)
+    {
+        const int kv_stride = bound.local_kv_heads * 256;
+        const int n_tot = bound.wq.n + (kv_stride << 1);
+        if (bound.wq.n > 0 && kv_stride > 0 && n_tot <= 5120)
+        {
+            const int g_q_est = (120 * bound.wq.n + (n_tot >> 1)) / n_tot;
+            const int g_kv = (120 - g_q_est) >> 1;
+            const int g_q = 120 - (g_kv << 1);
+            if (g_q > 0 && g_kv > 0 &&
+                ((bound.wq.n + g_q - 1) / g_q) <= 44 && ((kv_stride + g_kv - 1) / g_kv) <= 44)
+            {
+                if (const void *compact_fn = detail::getQSAPreVerifierCompact8KernelFast(bound.wq.quantised.codebook_id))
+                    fn = compact_fn;
+            }
+        }
+    }
+
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
         st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
@@ -109,12 +157,6 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
         return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
 
-    GroupedVerifierQSAPreInvocation bound = invocation;
-    if (bound.hc.optional_read_logits_omittable && !uses_gen &&
-        bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
-    {
-        bound.hc.read_logits_out = nullptr;
-    }
     if (needs_iq)
     {
         if (!rocmNativeEmbeddingIQTableView(device_ordinal, &bound.iq_tables))
@@ -168,7 +210,20 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     const bool uses_gen = (fn == detail::getQSAPostVerifierKernelGen());
     const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
+    int warp_size = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
+    if (st == hipSuccess)
+        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+
+    if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
+        invocation.row_capacity >= 2 && invocation.row_capacity <= 8 &&
+        invocation.hidden == 2560 && invocation.feature_dim > 0 && invocation.feature_dim <= 2560 &&
+        invocation.wo.k_partitions >= 1 && invocation.wo.k_partitions <= 16)
+    {
+        if (const void *compact_fn = detail::getQSAPostVerifierCompact8KernelFast(invocation.wo.quantised.codebook_id))
+            fn = compact_fn;
+    }
+
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
         st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
