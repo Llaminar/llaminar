@@ -881,22 +881,10 @@ void verifyOriginalCUDAOwners(Proof proof)
                 }
                 auto verifier = target->makeCUDAExactVerifier(arena, verifierLayout);
                 const auto &grouped = verifier->config();
-                std::vector<ComputeGraph> graphs;
-                for (int rows : {1, 3})
+                auto graphs = verifier->buildCUDAExactVerifierFamily(*runner->inferenceState().kv_cache, stream);
+                ASSERT_EQ(graphs.size(), 3u);
+                for (auto &graph : graphs)
                 {
-                    ForwardInput input;
-                    input.device = device;
-                    input.batch_size = 1;
-                    input.seq_len = rows;
-                    input.execution_phase = ForwardExecutionPhase::Decode;
-                    input.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
-                    input.position_policy = ForwardPositionPolicy::ExplicitRows;
-                    input.kv_cache = runner->inferenceState().kv_cache.get();
-                    input.device_state_publication_stream = stream;
-                    input.token_ids_device = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_INPUT_TOKENS, device));
-                    input.position_ids_device = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_POSITION_IDS, device));
-                    ForwardOutput output;
-                    auto &graph = graphs.emplace_back(verifier->buildForwardGraph(input, output));
                     std::size_t post = 0;
                     for (const auto &name : graph.getExecutionOrder())
                         post += graph.getNode(name)->stage->name() == "deepseek4_resident_post_attention";
@@ -923,7 +911,8 @@ void verifyOriginalCUDAOwners(Proof proof)
                 publisher.setTerminalNode(publishName);
                 WorkspaceAllocator allocator(memory);
                 ASSERT_TRUE(allocator.allocateForGraphFamily(graphs.back(), Role::GroupedVerifier,
-                    {{.graph = &graphs.front(), .role = Role::GroupedVerifier}, {.graph = &publisher, .role = Role::GroupedVerifier}},
+                    {{.graph = &graphs[0], .role = Role::GroupedVerifier}, {.graph = &graphs[1], .role = Role::GroupedVerifier},
+                     {.graph = &publisher, .role = Role::GroupedVerifier}},
                     {.max_seq_len = 3, .serial_family_max_rows = 3, .serial_family_max_compact_rows = 3,
                      .n_heads = geometry.heads(), .head_dim = geometry.headDim(), .d_model = geometry.hidden(),
                      .vocab_size = geometry.vocab(), .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
@@ -976,12 +965,13 @@ void verifyOriginalCUDAOwners(Proof proof)
                 std::array<std::vector<float>, 2> headTrunk, headMixes;
                 for (int child : {1, 0, 1})
                 {
+                    const int leaf = child == 0 ? 0 : 2;
                     const std::size_t rows = child == 0 ? 1 : 3;
                     std::vector<float> logits(rows * geometry.vocab());
-                    ASSERT_TRUE(children[child]->launch());
+                    ASSERT_TRUE(children[leaf]->launch());
                     ASSERT_TRUE(backend->deviceToHostOnStream(logits.data(), arena.getDevicePtr(BufferId::ALL_POSITION_LOGITS, device),
                         logits.size() * sizeof(float), device.ordinal, stream));
-                    const auto *headNode = graphs[child].getNode("lm_head");
+                    const auto *headNode = graphs[leaf].getNode("lm_head");
                     ASSERT_TRUE(headNode);
                     const auto *head = dynamic_cast<const LMHeadStage *>(headNode->stage.get());
                     ASSERT_TRUE(head);
@@ -990,7 +980,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                     auto &rawSnapshot = child == 0 ? singletonRaw : wideRaw;
                     ASSERT_TRUE(backend->deviceToHostOnStream(rawSnapshot.data(), arena.getDevicePtr(raw, device),
                         rawSnapshot.size(), device.ordinal, stream));
-                    const auto *mixNode = graphs[child].getNode("hc_head_mixes");
+                    const auto *mixNode = graphs[leaf].getNode("hc_head_mixes");
                     ASSERT_TRUE(mixNode);
                     const auto *mix = dynamic_cast<const GEMMStage *>(mixNode->stage.get());
                     ASSERT_TRUE(mix);

@@ -320,6 +320,42 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     return builder;
 }
 
+std::vector<ComputeGraph> DeepSeekV4Graph::buildCUDAExactVerifierFamily(IKVCache &cache, void *stream)
+{
+    const auto &layout = config_.deepseek_v4_verifier;
+    const auto device = config_.default_device;
+    if (!device.is_cuda() || !layout || !arena_ || !stream)
+        throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier family requires its admitted builder and stream");
+    const auto width = layout->geometry().maxRows;
+    const auto inputRoot = [&](BufferId id) {
+        auto *root = dynamic_cast<TensorBase *>(arena_->getTensor(id));
+        if (!root || root->home_device() != device || root->transferStorageOwner() != root ||
+            root->native_type() != TensorType::INT32 ||
+            root->size_bytes() != static_cast<std::size_t>(width) * sizeof(std::int32_t) || !root->gpu_data_ptr())
+            throw std::invalid_argument(std::string("DeepSeek-V4 exact CUDA verifier lost its admitted row input ") + bufferIdName(id));
+        return static_cast<const std::int32_t *>(root->gpu_data_ptr());
+    };
+    ForwardInput input;
+    input.device = device;
+    input.batch_size = 1;
+    input.execution_phase = ForwardExecutionPhase::Decode;
+    input.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+    input.position_policy = ForwardPositionPolicy::ExplicitRows;
+    input.kv_cache = &cache;
+    input.device_state_publication_stream = stream;
+    input.token_ids_device = inputRoot(BufferId::MTP_VERIFIER_INPUT_TOKENS);
+    input.position_ids_device = inputRoot(BufferId::MTP_VERIFIER_POSITION_IDS);
+    std::vector<ComputeGraph> family;
+    family.reserve(width);
+    for (int rows = 1; rows <= width; ++rows)
+    {
+        input.seq_len = rows;
+        ForwardOutput output;
+        family.push_back(buildForwardGraph(input, output));
+    }
+    return family;
+}
+
 ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
 {
     if (std::holds_alternative<CPUPairedDefinitionRetired>(cpu_capture_))

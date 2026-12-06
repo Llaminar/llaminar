@@ -58,6 +58,14 @@ public:
     [[nodiscard]] std::unique_ptr<DeepSeekV4Graph> makeCUDAExactVerifier(
         BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending) const;
 
+    /**
+     * @brief Build every exact width of this admitted CUDA verifier.
+     * @param cache Original target cache retained by the caller.
+     * @param stream Exact native stream for all leaves.
+     * @return Graphs indexed by width minus one, borrowing this builder's arena.
+     */
+    [[nodiscard]] std::vector<ComputeGraph> buildCUDAExactVerifierFamily(IKVCache &cache, void *stream);
+
     std::string architectureName() const override { return "deepseek4"; }
     GraphSchema getSchema() const override;
     GraphResolverConfig getResolverConfig(int seq_len) const override;
