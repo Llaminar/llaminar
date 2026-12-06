@@ -2344,13 +2344,16 @@ namespace llaminar2::cuda::moe
             else
                 route_plan = observe ? reinterpret_cast<const void*>(retainedQFNM1TopKPlanKernel<true, false>)
                                      : reinterpret_cast<const void*>(retainedQFNM1TopKPlanKernel<false, false>);
-            const bool shared_gu_q8 =
-                arguments.shared.gate.codebook_id == native_formats::Q8_0.codebook_id &&
-                arguments.shared.up.codebook_id == native_formats::Q8_0.codebook_id;
-            const bool shared_down_q8 =
-                arguments.shared.down.codebook_id == native_formats::Q8_0.codebook_id;
-            const uint8_t suffix_gate_key = shared_gu_q8 ? gate : uint8_t{0xFFu};
-            const uint8_t suffix_down_key = shared_down_q8 ? down : uint8_t{0xFFu};
+            const auto is_fast_shared_cb = [](uint8_t cb) noexcept {
+                return cb == native_formats::Q8_0.codebook_id || cb == native_formats::Q6_K.codebook_id;
+            };
+            const bool shared_gu_fast =
+                is_fast_shared_cb(arguments.shared.gate.codebook_id) &&
+                is_fast_shared_cb(arguments.shared.up.codebook_id);
+            const bool shared_down_fast =
+                is_fast_shared_cb(arguments.shared.down.codebook_id);
+            const uint8_t suffix_gate_key = shared_gu_fast ? gate : uint8_t{0xFFu};
+            const uint8_t suffix_down_key = shared_down_fast ? down : uint8_t{0xFFu};
             suffix_gate_up = retainedQFNM1SuffixGateUpShard0(suffix_gate_key);
             if (!suffix_gate_up)
                 suffix_gate_up = retainedQFNM1SuffixGateUpShard1(suffix_gate_key);
@@ -2421,12 +2424,12 @@ namespace llaminar2::cuda::moe
             if (record_ready)
                 record_ready();
             const unsigned shared_gate_up_tasks =
-                retained_suffix_gate_up_k_splits * static_cast<unsigned>(arguments.shared.gate.n / 32);
-            // Size SuffixGateUp to exact guaranteed live shared-expert tasks (capped at 2 CTAs/SM
-            // of availableProcessors) and SuffixDown to hidden / 16 (160 CTAs x 10 half-warps =
-            // 10 warps/SM) while leaving >1,000 free threads/SM for instant co-resident dispatch.
+                (retained_suffix_gate_up_k_splits * 2u) * static_cast<unsigned>(arguments.shared.gate.n / 32);
+            // Size SuffixGateUp to exact guaranteed live shared-expert tasks (160 tasks = 8 K-splits x
+            // 2 col-halves x 10 shared packets -> 2+ CTAs/SM at 20+ warps/SM with 0 idle CTAs when
+            // local_count == 0, capped at 3 CTAs/SM of availableProcessors) and SuffixDown to hidden / 16.
             const unsigned gate_up_grid =
-                std::min(shared_gate_up_tasks, route_prefix_->availableProcessors() * 2u);
+                std::min(shared_gate_up_tasks, route_prefix_->availableProcessors() * 3u);
             if (cudaLaunchKernel(suffix_gate_up_, dim3(gate_up_grid, 1),
                     dim3(retained_suffix_gate_up_threads), parameters, 0, native) != cudaSuccess ||
                 cudaLaunchKernel(suffix_down_, dim3(kQFNDecodeGateUpK / 16, 1),

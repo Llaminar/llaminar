@@ -35,6 +35,7 @@
 
 #include "kernels/common/ProjectionWorkLaunch.h"
 #include "kernels/cuda/gemm/CUDANativeQuantisedDecodeCommon.cuh"
+#include "kernels/cuda/gemm/CUDACooperativeWeightDecode.cuh"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
 #include "kernels/cuda/gemm/CUDACanonicalKpartFold.h"
 #include "kernels/cuda/gemm/GroupedDp4aLaunchGeometry.h"
@@ -618,18 +619,15 @@ namespace
         int sum_hi = 0;
         int subgroup_sums[4] = {0, 0, 0, 0};
 
-#pragma unroll
-        for (int group = 0; group < 8; ++group)
+        if constexpr (Traits::is_asymmetric || Traits::is_dual_scale_asym || Traits::is_iq1_m)
         {
-            const int group_sum =
-                llaminar2::cuda_native_quantised::sum_packed_i8(
-                    a_vals[group]);
-            sum_a += group_sum;
-            if (group < 4)
-                sum_lo += group_sum;
-            else
-                sum_hi += group_sum;
-            subgroup_sums[group / 2] += group_sum;
+            subgroup_sums[0] = __dp4a(a_vals[1], 0x01010101, __dp4a(a_vals[0], 0x01010101, 0));
+            subgroup_sums[1] = __dp4a(a_vals[3], 0x01010101, __dp4a(a_vals[2], 0x01010101, 0));
+            subgroup_sums[2] = __dp4a(a_vals[5], 0x01010101, __dp4a(a_vals[4], 0x01010101, 0));
+            subgroup_sums[3] = __dp4a(a_vals[7], 0x01010101, __dp4a(a_vals[6], 0x01010101, 0));
+            sum_lo = subgroup_sums[0] + subgroup_sums[1];
+            sum_hi = subgroup_sums[2] + subgroup_sums[3];
+            sum_a = sum_lo + sum_hi;
         }
 
         // One authority reconstructs the staged words for either metadata
@@ -2323,7 +2321,6 @@ namespace
         constexpr int kRows = 16;
         constexpr int kColumns = 8;
         constexpr int kWarpsPerBlock = 4;
-        constexpr int kWordsPerBlock = BLOCK_K / sizeof(int32_t);
         const int warp = threadIdx.x / warpSize;
         const int lane = threadIdx.x % warpSize;
         const int column_base =
@@ -2344,10 +2341,20 @@ namespace
             blocks_per_row,
             block_begin + blocks_per_split);
 
+        using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CB>;
+        constexpr bool kStageMetadata = (CB != 19);
+        constexpr bool kNeedsSums =
+            Traits::is_asymmetric || Traits::is_dual_scale_asym || Traits::is_iq1_m;
         __shared__ __align__(16) int8_t
             shared_a[kWarpsPerBlock][kRows * BLOCK_K];
         __shared__ __align__(16) int8_t
             shared_b[kWarpsPerBlock][kColumns * BLOCK_K];
+        __shared__ float shared_scale_a[kWarpsPerBlock][kStageMetadata ? kRows : 1];
+        __shared__ uint16_t shared_primary[kWarpsPerBlock][kStageMetadata ? kColumns : 1];
+        __shared__ uint16_t shared_secondary[kWarpsPerBlock][(kStageMetadata && Traits::requires_secondary_metadata) ? kColumns : 1];
+        __shared__ uint32_t shared_emin[kWarpsPerBlock][Traits::is_dual_scale_asym ? kColumns : 1];
+        __shared__ uint16_t shared_iq1m_qh[kWarpsPerBlock][Traits::is_iq1_m ? kColumns : 1];
+        __shared__ int shared_sub_sums[kWarpsPerBlock][kNeedsSums ? (kRows * 4) : 1];
         int8_t *warp_a = shared_a[warp];
         int8_t *warp_b = shared_b[warp];
 
@@ -2368,42 +2375,57 @@ namespace
             *reinterpret_cast<int4 *>(
                 warp_a + local_row * BLOCK_K + half * sizeof(int4)) =
                 activation;
-
-            /* Eight lanes decode the eight output columns once per K block. */
-            if (lane < kColumns)
+            if constexpr (kNeedsSums)
             {
-                int32_t packed_groups[kWordsPerBlock];
-                const int column = column_base + lane;
-                if (column < N)
+                const int s0 = __dp4a(activation.y, 0x01010101, __dp4a(activation.x, 0x01010101, 0));
+                const int s1 = __dp4a(activation.w, 0x01010101, __dp4a(activation.z, 0x01010101, 0));
+                shared_sub_sums[warp][local_row * 4 + half * 2] = s0;
+                shared_sub_sums[warp][local_row * 4 + half * 2 + 1] = s1;
+            }
+            if constexpr (kStageMetadata)
+            {
+                if (half == 0)
                 {
-                    const size_t linear =
-                        static_cast<size_t>(block) * N + column;
-                    const uint8_t *payload = d_payload +
-                        linear * llaminar2::cuda_native_quantised::
-                                     payload_bytes_for_codebook<CB>();
-                    llaminar2::cuda_native_quantised::decode_groups_vec<CB>(
-                        payload,
-                        packed_groups);
+                    shared_scale_a[warp][local_row] = (global_row < active_m)
+                        ? d_scales_A[static_cast<size_t>(global_row) * blocks_per_row + block]
+                        : 0.0f;
                 }
-                else
+            }
+
+            /* Cooperatively decode/load the 8 output columns (16-lane int4 for Q8_0, 32-lane decode for others). */
+            llaminar2::cuda_native_quantised::decodeMmaBFragment32Lane<CB>(
+                d_payload, warp_b, block, N, column_base, lane);
+
+            /* Stage weight metadata once per warp for non-Q8_0 codebooks (Q8_0 reads L1-resident scales directly). */
+            if constexpr (kStageMetadata)
+            {
+                if (lane < kColumns)
                 {
-#pragma unroll
-                    for (int group = 0; group < kWordsPerBlock; ++group)
-                        packed_groups[group] = 0;
+                    const int col = column_base + lane;
+                    uint16_t prim = 0u, sec = 0u, qh = 0u;
+                    uint32_t emin = 0u;
+                    if (col < N)
+                    {
+                        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CB>(
+                            d_meta, ::llaminar2::native_quantised_scale::blockMajorAddress(d_meta, block, col, N));
+                        prim = words.primary;
+                        sec = words.secondary;
+                        emin = words.emin;
+                        if constexpr (Traits::is_iq1_m)
+                        {
+                            const uint8_t *pay = d_payload +
+                                (static_cast<size_t>(block) * N + col) * Traits::payload_bytes;
+                            qh = static_cast<uint16_t>(pay[4]) | (static_cast<uint16_t>(pay[5]) << 8);
+                        }
+                    }
+                    shared_primary[warp][lane] = prim;
+                    if constexpr (Traits::requires_secondary_metadata)
+                        shared_secondary[warp][lane] = sec;
+                    if constexpr (Traits::is_dual_scale_asym)
+                        shared_emin[warp][lane] = emin;
+                    if constexpr (Traits::is_iq1_m)
+                        shared_iq1m_qh[warp][lane] = qh;
                 }
-                *reinterpret_cast<int4 *>(warp_b + lane * BLOCK_K) =
-                    make_int4(
-                        packed_groups[0],
-                        packed_groups[1],
-                        packed_groups[2],
-                        packed_groups[3]);
-                *reinterpret_cast<int4 *>(
-                    warp_b + lane * BLOCK_K + sizeof(int4)) =
-                    make_int4(
-                        packed_groups[4],
-                        packed_groups[5],
-                        packed_groups[6],
-                        packed_groups[7]);
             }
             __syncwarp();
 
@@ -2420,8 +2442,7 @@ namespace
 
             int32_t dot_lo[4] = {0, 0, 0, 0};
             int32_t dot_hi[4] = {0, 0, 0, 0};
-            if constexpr (llaminar2::cuda_native_quantised::
-                              CodebookTraits<CB>::is_dual_scale)
+            if constexpr (Traits::is_dual_scale)
             {
                 const uint32_t b_lo[2] = {b_fragment[0], 0u};
                 const uint32_t b_hi[2] = {0u, b_fragment[1]};
@@ -2436,37 +2457,60 @@ namespace
 #pragma unroll
             for (int element = 0; element < 4; ++element)
             {
-                const int row = row_base +
-                    verifierMmaFragmentRow(lane, element);
-                const int column = column_base +
-                    verifierMmaFragmentColumn(lane, element);
+                const int local_row_f = verifierMmaFragmentRow(lane, element);
+                const int local_col_f = verifierMmaFragmentColumn(lane, element);
+                const int row = row_base + local_row_f;
+                const int column = column_base + local_col_f;
                 if (row >= active_m || column >= N)
                     continue;
 
-                const int local_fragment_row =
-                    verifierMmaFragmentRow(lane, element);
-                const int32_t *activation_words =
-                    reinterpret_cast<const int32_t *>(
-                        warp_a + local_fragment_row * BLOCK_K);
-                const size_t linear =
-                    static_cast<size_t>(block) * N + column;
-                const uint8_t *payload = d_payload +
-                    linear * llaminar2::cuda_native_quantised::
-                                 payload_bytes_for_codebook<CB>();
-                const float scale_a = d_scales_A[
-                    static_cast<size_t>(row) * blocks_per_row + block];
-                const float contribution =
-                    native_quantised_block_contribution_from_dots_rn<CB>(
-                        activation_words,
-                        dot_lo[element],
-                        dot_hi[element],
-                        payload,
-                        d_meta,
-                        ::llaminar2::native_quantised_scale::blockMajorAddress(d_meta, block, column, N),
-                        scale_a);
-                accumulator[element] = __fadd_rn(
-                    accumulator[element],
-                    contribution);
+                if constexpr (!kStageMetadata)
+                {
+                    const float scale_a = d_scales_A[static_cast<size_t>(row) * blocks_per_row + block];
+                    const uint16_t prim = d_meta.primary[static_cast<size_t>(block) * N + column];
+                    const float ws = llaminar2::cuda_native_quantised::fp16_bits_to_float(prim);
+                    const float contribution =
+                        llaminar2::device_native_quantised_contract::singleScaleBlock(
+                            dot_lo[element], ws, scale_a);
+                    accumulator[element] = __fadd_rn(accumulator[element], contribution);
+                }
+                else
+                {
+                    int sg0 = 0, sg1 = 0, sg2 = 0, sg3 = 0, sum_lo = 0, sum_hi = 0, sum_a = 0;
+                    if constexpr (kNeedsSums)
+                    {
+                        sg0 = shared_sub_sums[warp][local_row_f * 4 + 0];
+                        sg1 = shared_sub_sums[warp][local_row_f * 4 + 1];
+                        sg2 = shared_sub_sums[warp][local_row_f * 4 + 2];
+                        sg3 = shared_sub_sums[warp][local_row_f * 4 + 3];
+                        sum_lo = sg0 + sg1;
+                        sum_hi = sg2 + sg3;
+                        sum_a = sum_lo + sum_hi;
+                    }
+                    const uint16_t sec_bits = Traits::requires_secondary_metadata ? shared_secondary[warp][local_col_f] : uint16_t{0};
+                    const uint32_t emin_bits = Traits::is_dual_scale_asym ? shared_emin[warp][local_col_f] : 0u;
+                    const uint16_t iq1m_qh = Traits::is_iq1_m ? shared_iq1m_qh[warp][local_col_f] : uint16_t{0};
+                    const float contribution =
+                        llaminar2::cuda_native_quantised::
+                            native_quantised_block_contribution_from_reduced_terms_rn<CB>(
+                                dot_lo[element],
+                                dot_hi[element],
+                                shared_scale_a[warp][local_row_f],
+                                shared_primary[warp][local_col_f],
+                                sec_bits,
+                                emin_bits,
+                                sum_a,
+                                sum_lo,
+                                sum_hi,
+                                iq1m_qh,
+                                sg0,
+                                sg1,
+                                sg2,
+                                sg3);
+                    accumulator[element] = __fadd_rn(
+                        accumulator[element],
+                        contribution);
+                }
             }
             __syncwarp();
         }

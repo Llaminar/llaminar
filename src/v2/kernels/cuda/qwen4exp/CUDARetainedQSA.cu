@@ -18,6 +18,7 @@
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/common/NativeCounter64.h"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedQuantisedSubTile.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
@@ -106,95 +107,10 @@ namespace
         dst_codes[lane] = static_cast<int8_t>(q);
     }
 
-    /** @brief Coalesced 256B/warp 8-column Q8_0 sub-tile (zero register spills). */
-    __device__ __forceinline__ float qsaAccumulateQ8SubTile8(
-        const DeviceNativeQuantisedMatrixDesc &w,
-        const uint16_t *w_scales,
-        const int8_t *act_codes,
-        const float *act_scales,
-        unsigned col_sub,
-        unsigned blk_begin,
-        unsigned blk_end,
-        unsigned lane)
-    {
-        const unsigned n = static_cast<unsigned>(w.n);
-        const unsigned col_in_sub = lane >> 2;
-        const unsigned q_part = lane & 3u;
-        const unsigned col = col_sub + col_in_sub;
-        const bool valid_col = col < n;
-        if (blk_begin >= blk_end)
-            return 0.0f;
+    constexpr uint8_t kQSADynamicCodebook = 0xFFu;
 
-        unsigned elem = blk_begin * n + col;
-        float sum = 0.0f;
-#pragma unroll 1
-        for (unsigned b = blk_begin; b < blk_end; ++b)
-        {
-            const int2 w2 = valid_col
-                ? reinterpret_cast<const int2 *>(w.payload + static_cast<std::size_t>(elem) * 32u)[q_part]
-                : make_int2(0, 0);
-            const int2 a2 = reinterpret_cast<const int2 *>(act_codes + b * 32u)[q_part];
-            int d = __dp4a(w2.x, a2.x, 0);
-            d = __dp4a(w2.y, a2.y, d);
-            d += __shfl_xor_sync(0xffffffffu, d, 1);
-            d += __shfl_xor_sync(0xffffffffu, d, 2);
-            if (q_part == 0u && valid_col)
-            {
-                const float ws = __half2float(__ushort_as_half(w_scales[elem]));
-                sum = __fadd_rn(sum,
-                    device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
-            }
-            elem += n;
-        }
-        return sum;
-    }
-
-    /** @brief Coalesced 512B/warp 16-column Q8_0 sub-tile (2 lanes/col int4, zero register spills). */
-    __device__ __forceinline__ float qsaAccumulateQ8SubTile16(
-        const DeviceNativeQuantisedMatrixDesc &w,
-        const uint16_t *w_scales,
-        const int8_t *act_codes,
-        const float *act_scales,
-        unsigned col_sub,
-        unsigned blk_begin,
-        unsigned blk_end,
-        unsigned lane)
-    {
-        const unsigned n = static_cast<unsigned>(w.n);
-        const unsigned col_in_sub = lane >> 1; // 0..15
-        const unsigned half_part = lane & 1u;  // 0..1 (16B int4 per lane)
-        const unsigned col = col_sub + col_in_sub;
-        const bool valid_col = col < n;
-        if (blk_begin >= blk_end)
-            return 0.0f;
-
-        unsigned elem = blk_begin * n + col;
-        float sum = 0.0f;
-#pragma unroll 1
-        for (unsigned b = blk_begin; b < blk_end; ++b)
-        {
-            const int4 w4 = valid_col
-                ? reinterpret_cast<const int4 *>(w.payload + static_cast<std::size_t>(elem) * 32u)[half_part]
-                : make_int4(0, 0, 0, 0);
-            const int4 a4 = reinterpret_cast<const int4 *>(act_codes + b * 32u)[half_part];
-            int d = __dp4a(w4.x, a4.x, 0);
-            d = __dp4a(w4.y, a4.y, d);
-            d = __dp4a(w4.z, a4.z, d);
-            d = __dp4a(w4.w, a4.w, d);
-            d += __shfl_xor_sync(0xffffffffu, d, 1);
-            if (half_part == 0u && valid_col)
-            {
-                const float ws = __half2float(__ushort_as_half(w_scales[elem]));
-                sum = __fadd_rn(sum,
-                    device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
-            }
-            elem += n;
-        }
-        return sum;
-    }
-
-    /** @brief Complete 32-column Q8_0 projection tile, optionally deinterleaving Wq directly into Q + fa_gate. */
-    template <bool GeneralCodebooks>
+    /** @brief Complete 32-column Q8_0 / Q6_K / Q5_K / General projection tile, optionally deinterleaving Wq directly into Q + fa_gate. */
+    template <uint8_t CodebookId>
     __device__ __forceinline__ void qsaCompleteTile32(
         const CUDARetainedQSAProjection &proj,
         unsigned col_base,
@@ -205,6 +121,7 @@ namespace
         float *dst_q,
         float *dst_gate)
     {
+        constexpr bool kGeneral = (CodebookId == kQSADynamicCodebook);
         const unsigned tid = threadIdx.x;
         const unsigned warp = tid >> 5;
         const unsigned lane = tid & 31u;
@@ -219,46 +136,90 @@ namespace
         for (unsigned p_base = 0u; p_base < kb; p_base += kMaxKPartitions)
         {
             const unsigned chunk = min(kMaxKPartitions, kb - p_base);
-            if constexpr (!GeneralCodebooks)
+            if constexpr (!kGeneral)
             {
                 const auto *w_scales = static_cast<const uint16_t *>(w.scales);
-                if ((chunk & 3u) == 0u)
+                if constexpr (CodebookId == 19u)
                 {
-                    // 512B/warp LDG.E.128 path (2 sub-tiles x 16 cols, 1 shuffle/block).
-                    const unsigned col_in_sub = lane >> 1;
-                    const unsigned half_part = lane & 1u;
-                    const unsigned total_warp_tasks = 2u * chunk;
-#pragma unroll 1
-                    for (unsigned task = warp; task < total_warp_tasks; task += 8u)
+                    if ((chunk & 3u) == 0u)
                     {
-                        const unsigned dp = task >> 1;
-                        const unsigned p = p_base + dp;
-                        const unsigned st = task & 1u;
-                        const unsigned blk_begin = p * bps;
-                        const unsigned blk_end = min(blocks, blk_begin + bps);
-                        const float sum = qsaAccumulateQ8SubTile16(
-                            w, w_scales, act_codes, act_scales, col_base + st * 16u, blk_begin, blk_end, lane);
-                        if (half_part == 0u)
-                            partials[dp][st * 16u + col_in_sub] = sum;
+                        // 2 sub-tiles x 16 cols (2 lanes/col, 1 shuffle/block, <=64 regs).
+                        const unsigned col_in_sub = lane >> 1;
+                        const unsigned half_part = lane & 1u;
+                        const unsigned total_warp_tasks = 2u * chunk;
+#pragma unroll 1
+                        for (unsigned task = warp; task < total_warp_tasks; task += 8u)
+                        {
+                            const unsigned dp = task >> 1;
+                            const unsigned p = p_base + dp;
+                            const unsigned st = task & 1u;
+                            const unsigned blk_begin = p * bps;
+                            const unsigned blk_end = min(blocks, blk_begin + bps);
+                            const float sum = subtile_detail::accumulateQ8SubTile16Lean(
+                                w, w_scales, act_codes, act_scales, col_base + st * 16u, 16u, blk_begin, blk_end, lane);
+                            if (half_part == 0u)
+                                partials[dp][st * 16u + col_in_sub] = sum;
+                        }
+                    }
+                    else
+                    {
+                        const unsigned col_in_sub = lane >> 2;
+                        const unsigned q_part = lane & 3u;
+                        const unsigned total_warp_tasks = 4u * chunk;
+#pragma unroll 1
+                        for (unsigned task = warp; task < total_warp_tasks; task += 8u)
+                        {
+                            const unsigned dp = task >> 2;
+                            const unsigned p = p_base + dp;
+                            const unsigned st = task & 3u;
+                            const unsigned blk_begin = p * bps;
+                            const unsigned blk_end = min(blocks, blk_begin + bps);
+                            const float sum = subtile_detail::accumulateQ8SubTile8Pipelined(
+                                w, w_scales, act_codes, act_scales, col_base + st * 8u, blk_begin, blk_end, lane);
+                            if (q_part == 0u)
+                                partials[dp][st * 8u + col_in_sub] = sum;
+                        }
                     }
                 }
                 else
                 {
-                    const unsigned col_in_sub = lane >> 2;
-                    const unsigned q_part = lane & 3u;
-                    const unsigned total_warp_tasks = 4u * chunk;
+                    // 1-lane/col vectorized Q6_K / Q5_K (768B/640B coalesced across 32 contiguous
+                    // cols/warp, 0 shuffles, 100% active metadata & FP32 publication, 4 CTAs/SM).
+                    const unsigned col = col_base + lane;
+                    const bool is_q8_indexer = (w.codebook_id == 19u);
 #pragma unroll 1
-                    for (unsigned task = warp; task < total_warp_tasks; task += 8u)
+                    for (unsigned dp = warp; dp < chunk; dp += 8u)
                     {
-                        const unsigned dp = task >> 2;
                         const unsigned p = p_base + dp;
-                        const unsigned st = task & 3u;
                         const unsigned blk_begin = p * bps;
                         const unsigned blk_end = min(blocks, blk_begin + bps);
-                        const float sum = qsaAccumulateQ8SubTile8(
-                            w, w_scales, act_codes, act_scales, col_base + st * 8u, blk_begin, blk_end, lane);
-                        if (q_part == 0u)
-                            partials[dp][st * 8u + col_in_sub] = sum;
+                        float sum = 0.0f;
+                        if (is_q8_indexer)
+                        {
+                            if (col < n)
+                            {
+#pragma unroll 1
+                                for (unsigned b = blk_begin; b < blk_end; ++b)
+                                {
+                                    const std::size_t lin = static_cast<std::size_t>(b) * n + col;
+                                    const float ws = __half2float(__ushort_as_half(w_scales[lin]));
+                                    sum = __fadd_rn(sum, moe::retainedHCQ8Contribution(
+                                        w.payload + lin * 32u, act_codes + b * 32u, ws, act_scales[b]));
+                                }
+                            }
+                        }
+                        else if constexpr (CodebookId == 8u)
+                        {
+                            sum = subtile_detail::accumulateQ6KLaneRange(
+                                w, act_codes, act_scales, col, blk_begin, blk_end);
+                        }
+                        else
+                        {
+                            static_assert(CodebookId == 7u);
+                            sum = subtile_detail::accumulateQ5KLaneRange(
+                                w, act_codes, act_scales, col, blk_begin, blk_end);
+                        }
+                        partials[dp][lane] = sum;
                     }
                 }
             }
@@ -318,8 +279,8 @@ namespace
         }
     }
 
-    /** @brief Dynamic <=16-column single-wave Wo projection tile (2 lanes/col int4 for Q8_0, general for all 18 codebooks). */
-    template <bool GeneralCodebooks>
+    /** @brief Dynamic <=16-column single-wave Wo projection tile (Q8_0/Q6_K/Q5_K fast 2-lanes/col, or general all-19 codebooks). */
+    template <uint8_t CodebookId>
     __device__ __forceinline__ void qsaCompleteTileDynamic16(
         const CUDARetainedQSAProjection &proj,
         unsigned col_base,
@@ -328,6 +289,7 @@ namespace
         const float *act_scales,
         float (*partials)[16])
     {
+        constexpr bool kGeneral = (CodebookId == kQSADynamicCodebook);
         const unsigned tid = threadIdx.x;
         const unsigned warp = tid >> 5;
         const unsigned lane = tid & 31u;
@@ -342,46 +304,50 @@ namespace
         for (unsigned p_base = 0u; p_base < kb; p_base += kMaxKPartitions)
         {
             const unsigned chunk = min(kMaxKPartitions, kb - p_base);
-            if constexpr (!GeneralCodebooks)
+            if constexpr (!kGeneral)
             {
-                const unsigned col_in_tile = lane >> 1; // 0..15
-                const unsigned half_part = lane & 1u;   // 0..1 (16B = int4 per lane)
-                const auto *w_scales = static_cast<const uint16_t *>(w.scales);
-                const unsigned col = col_base + col_in_tile;
-                const bool valid_col = (col_in_tile < col_count) && (col < n);
-#pragma unroll 1
-                for (unsigned dp = warp; dp < chunk; dp += 8u)
+                if constexpr (CodebookId == 19u)
                 {
-                    const unsigned p = p_base + dp;
-                    const unsigned blk_begin = p * bps;
-                    const unsigned blk_end = min(blocks, blk_begin + bps);
-                    float sum = 0.0f;
-                    if (blk_begin < blk_end)
-                    {
-                        unsigned elem = blk_begin * n + col;
+                    const unsigned col_in_tile = lane >> 1; // 0..15
+                    const unsigned half_part = lane & 1u;   // 0..1
+                    const auto *w_scales = static_cast<const uint16_t *>(w.scales);
 #pragma unroll 1
-                        for (unsigned b = blk_begin; b < blk_end; ++b)
-                        {
-                            const int4 w4 = valid_col
-                                ? reinterpret_cast<const int4 *>(w.payload + static_cast<std::size_t>(elem) * 32u)[half_part]
-                                : make_int4(0, 0, 0, 0);
-                            const int4 a4 = reinterpret_cast<const int4 *>(act_codes + b * 32u)[half_part];
-                            int d = __dp4a(w4.x, a4.x, 0);
-                            d = __dp4a(w4.y, a4.y, d);
-                            d = __dp4a(w4.z, a4.z, d);
-                            d = __dp4a(w4.w, a4.w, d);
-                            d += __shfl_xor_sync(0xffffffffu, d, 1);
-                            if (half_part == 0u && valid_col)
-                            {
-                                const float ws = __half2float(__ushort_as_half(w_scales[elem]));
-                                sum = __fadd_rn(sum,
-                                    device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
-                            }
-                            elem += n;
-                        }
+                    for (unsigned dp = warp; dp < chunk; dp += 8u)
+                    {
+                        const unsigned p = p_base + dp;
+                        const unsigned blk_begin = p * bps;
+                        const unsigned blk_end = min(blocks, blk_begin + bps);
+                        const float sum = subtile_detail::accumulateQ8SubTile16Pipelined(
+                            w, w_scales, act_codes, act_scales, col_base, col_count, blk_begin, blk_end, lane);
+                        if (half_part == 0u && col_in_tile < col_count)
+                            partials[dp][col_in_tile] = sum;
                     }
-                    if (half_part == 0u && col_in_tile < col_count)
-                        partials[dp][col_in_tile] = sum;
+                }
+                else
+                {
+                    const unsigned half_warp = tid >> 4;
+                    const unsigned col_in_tile = tid & 15u;
+                    const unsigned col = col_base + col_in_tile;
+#pragma unroll 1
+                    for (unsigned dp = half_warp; dp < chunk; dp += 16u)
+                    {
+                        const unsigned p = p_base + dp;
+                        const unsigned blk_begin = p * bps;
+                        const unsigned blk_end = min(blocks, blk_begin + bps);
+                        float sum = 0.0f;
+                        if (col_in_tile < col_count)
+                        {
+                            if constexpr (CodebookId == 8u)
+                                sum = subtile_detail::accumulateQ6KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                            else
+                            {
+                                static_assert(CodebookId == 7u);
+                                sum = subtile_detail::accumulateQ5KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                            }
+                        }
+                        if (col_in_tile < col_count)
+                            partials[dp][col_in_tile] = sum;
+                    }
                 }
             }
             else
@@ -508,11 +474,12 @@ namespace
         return val * inv_rms * gamma[tid];
     }
 
-    /** @brief Resident cooperative CUDA QSA Pre-Attention megakernel. */
-    template <bool GeneralCodebooks>
-    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 4)
+    /** @brief Resident cooperative CUDA QSA Pre-Attention megakernel (4-CTA/SM for Q8/Q6_K/Q5_K, 2-CTA/SM General). */
+    template <uint8_t ProjCodebook>
+    __global__ __launch_bounds__(kThreads, ProjCodebook == kQSADynamicCodebook ? 2 : 4)
     void cudaRetainedQSAPreAttentionKernel(const __grid_constant__ CUDARetainedQSAPreInvocation inv)
     {
+        constexpr bool kGeneral = (ProjCodebook == kQSADynamicCodebook);
         __shared__ CUDARetainedQSAPreShared shared;
         const auto grid = cooperative_groups::this_grid();
         const unsigned tid = threadIdx.x;
@@ -538,7 +505,7 @@ namespace
             static_cast<unsigned char *>(inv.scratch) + kScratchHcDownDoneOffset);
         if (bid == 0u && tid < 32u)
             hc_down_done[tid] = 0u;
-        moe::publishRetainedHCPrefix<false, false, kHidden, true, GeneralCodebooks>(
+        moe::publishRetainedHCPrefix<false, false, kHidden, true, kGeneral>(
             inv.hc, shared.hc, grid, nullptr, hc_down_done);
 
         // =====================================================================
@@ -605,7 +572,7 @@ namespace
                     proj = &inv.qsa_query.quantised;
                     col_base = (tile - wq_tiles - wk_tiles - wv_tiles - key_q_tiles) << 5;
                 }
-                qsaCompleteTile32<GeneralCodebooks>(
+                qsaCompleteTile32<ProjCodebook>(
                     *proj, col_base, shared.proj.act_codes, shared.proj.act_scales,
                     shared.proj.partials, split_q, inv.Q, inv.fa_gate);
             }
@@ -865,8 +832,8 @@ namespace
     }
 
     /** @brief Resident cooperative CUDA QSA Post-Attention megakernel (fold + commit + gate + Wo). */
-    template <int Parts, bool GeneralCodebooks>
-    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 4)
+    template <int Parts, uint8_t WoCodebook>
+    __global__ __launch_bounds__(kThreads, WoCodebook == kQSADynamicCodebook ? 2 : 4)
     void cudaRetainedQSAPostAttentionKernel(const __grid_constant__ CUDARetainedQSAPostInvocation inv)
     {
         static_assert(Parts == 8 || Parts == 33, "Closed CUDA FP16 QSA partition program");
@@ -995,7 +962,7 @@ namespace
         {
             const unsigned col_base = tile * cols_per_cta;
             const unsigned col_count = min(cols_per_cta, wo_n - col_base);
-            qsaCompleteTileDynamic16<GeneralCodebooks>(
+            qsaCompleteTileDynamic16<WoCodebook>(
                 inv.wo, col_base, col_count, shared.wo.act_codes, shared.wo.act_scales, shared.wo.partials);
         }
     }
@@ -1102,15 +1069,39 @@ CUDARetainedQSAPreAdmission prepareCUDARetainedQSAPreAttention(
         throw std::invalid_argument("CUDARetainedQSAPreAttention received invalid projection descriptors");
     }
 
-    const bool all_q8 =
+    const bool hc_q8 =
         hc.down.codebook_id == 19u && !hc.down.mins && !hc.down.emins &&
-        hc.up.weights.codebook_id == 19u && !hc.up.weights.mins && !hc.up.weights.emins &&
-        isQ8Proj(invocation.wq) && isQ8Proj(invocation.wk) && isQ8Proj(invocation.wv) &&
+        hc.up.weights.codebook_id == 19u && !hc.up.weights.mins && !hc.up.weights.emins;
+    const auto indexer_matches = [](const CUDARetainedQSAIndexerProj &p, uint8_t target_cb) noexcept {
+        return p.format != CUDARetainedQSAIndexerFormat::NativeQuantised ||
+               isQ8Proj(p.quantised) ||
+               p.quantised.weights.codebook_id == target_cb;
+    };
+    const bool all_q8 =
+        hc_q8 && isQ8Proj(invocation.wq) && isQ8Proj(invocation.wk) && isQ8Proj(invocation.wv) &&
         isQ8OrFloatingIndexer(invocation.qsa_key) && isQ8OrFloatingIndexer(invocation.qsa_query);
+    const bool all_q6 =
+        hc_q8 &&
+        invocation.wq.weights.codebook_id == 8u &&
+        invocation.wk.weights.codebook_id == 8u &&
+        invocation.wv.weights.codebook_id == 8u &&
+        indexer_matches(invocation.qsa_key, 8u) &&
+        indexer_matches(invocation.qsa_query, 8u);
+    const bool all_q5 =
+        hc_q8 &&
+        invocation.wq.weights.codebook_id == 7u &&
+        invocation.wk.weights.codebook_id == 7u &&
+        invocation.wv.weights.codebook_id == 7u &&
+        indexer_matches(invocation.qsa_key, 7u) &&
+        indexer_matches(invocation.qsa_query, 7u);
 
     const void *fn = all_q8
-        ? reinterpret_cast<const void *>(&cudaRetainedQSAPreAttentionKernel<false>)
-        : reinterpret_cast<const void *>(&cudaRetainedQSAPreAttentionKernel<true>);
+        ? reinterpret_cast<const void *>(&cudaRetainedQSAPreAttentionKernel<19u>)
+        : all_q6
+            ? reinterpret_cast<const void *>(&cudaRetainedQSAPreAttentionKernel<8u>)
+            : all_q5
+                ? reinterpret_cast<const void *>(&cudaRetainedQSAPreAttentionKernel<7u>)
+                : reinterpret_cast<const void *>(&cudaRetainedQSAPreAttentionKernel<kQSADynamicCodebook>);
     const auto &hw = cudaHardwareMetadata().at(device.ordinal);
     const unsigned sms = static_cast<unsigned>(std::max(1, hw.sm_count));
     const unsigned reserve = (sms > 16u) ? 8u : 0u;
@@ -1162,11 +1153,20 @@ CUDARetainedQSAPostAdmission prepareCUDARetainedQSAPostAttention(
     const bool parts33 =
         a.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33;
     const bool q8_wo = isQ8Proj(invocation.wo);
+    const bool q6_wo = invocation.wo.weights.codebook_id == 8u;
+    const bool q5_wo = invocation.wo.weights.codebook_id == 7u;
+    auto select_post = [&]<int Parts>() -> const void * {
+        if (q8_wo)
+            return reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<Parts, 19u>);
+        if (q6_wo)
+            return reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<Parts, 8u>);
+        if (q5_wo)
+            return reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<Parts, 7u>);
+        return reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<Parts, kQSADynamicCodebook>);
+    };
     const void *fn = parts33
-        ? (q8_wo ? reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<33, false>)
-                 : reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<33, true>))
-        : (q8_wo ? reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<8, false>)
-                 : reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<8, true>));
+        ? select_post.template operator()<33>()
+        : select_post.template operator()<8>();
 
     const auto &hw = cudaHardwareMetadata().at(device.ordinal);
     const unsigned sms = static_cast<unsigned>(std::max(1, hw.sm_count));

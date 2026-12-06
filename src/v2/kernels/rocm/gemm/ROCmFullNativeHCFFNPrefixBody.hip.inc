@@ -126,6 +126,87 @@ __device__ __forceinline__ T ntWeightRead(const void* pointer) {
  return weightRead<T>(pointer);
 #endif
 }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+/**
+ * @brief Wave-uniform raw buffer descriptor for GFX9 `slc`-only (L1-cached, L2-bypass) reads.
+ *
+ * Unlike `__builtin_nontemporal_load` (`glc + slc`), `aux = 2` (`slc` without `glc`) keeps the
+ * CU L1 vector cache active so straddling codebooks (20B Q5_K, 24B Q6_K, 12B IQ3_XXS) coalesce
+ * across 64B cache lines at full HBM2 bandwidth while bypassing L2 to preserve L2-hot state.
+ */
+struct SlcBufferView {
+ __amdgpu_buffer_rsrc_t rsrc;
+};
+using SlcRawUint4 = std::uint32_t __attribute__((ext_vector_type(4)));
+using SlcRawUint3 = std::uint32_t __attribute__((ext_vector_type(3)));
+using SlcRawUint2 = std::uint32_t __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ SlcBufferView makeSlcBufferView(const void* base) noexcept {
+ const auto bits = reinterpret_cast<std::uintptr_t>(base);
+ const std::uint32_t lo = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits)));
+ const std::uint32_t hi = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits >> 32)));
+ void* uniform_base = reinterpret_cast<void*>((std::uintptr_t(hi) << 32) | std::uintptr_t(lo));
+ return {__builtin_amdgcn_make_buffer_rsrc(uniform_base, 0, 0x7FFFFFFFu, 0x00020000u)};
+}
+__device__ __forceinline__ int4 slcBufLoadInt4(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const SlcRawUint4 r = __builtin_amdgcn_raw_buffer_load_b128(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+ return make_int4(static_cast<int>(r[0]), static_cast<int>(r[1]),
+                  static_cast<int>(r[2]), static_cast<int>(r[3]));
+}
+__device__ __forceinline__ uint3 slcBufLoadUint3(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const SlcRawUint3 r = __builtin_amdgcn_raw_buffer_load_b96(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+ return make_uint3(r[0], r[1], r[2]);
+}
+__device__ __forceinline__ std::uint64_t slcBufLoadU64(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const SlcRawUint2 r = __builtin_amdgcn_raw_buffer_load_b64(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+ return std::uint64_t(r[0]) | (std::uint64_t(r[1]) << 32);
+}
+__device__ __forceinline__ std::uint32_t slcBufLoadU32(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return __builtin_amdgcn_raw_buffer_load_b32(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+}
+__device__ __forceinline__ std::uint16_t slcBufLoadU16(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return __builtin_amdgcn_raw_buffer_load_b16(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+}
+#else
+struct SlcBufferView {
+ const std::uint8_t* base;
+};
+__device__ __forceinline__ SlcBufferView makeSlcBufferView(const void* base) noexcept {
+ return {static_cast<const std::uint8_t*>(base)};
+}
+__device__ __forceinline__ int4 slcBufLoadInt4(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return ntWeightRead<int4>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+__device__ __forceinline__ uint3 slcBufLoadUint3(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const std::uint8_t* p = v.base + std::size_t(voff) + std::size_t(soff);
+ return make_uint3(ntWeightRead<std::uint32_t>(p),
+                   ntWeightRead<std::uint32_t>(p + 4u),
+                   ntWeightRead<std::uint32_t>(p + 8u));
+}
+__device__ __forceinline__ std::uint64_t slcBufLoadU64(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return ntWeightRead<std::uint64_t>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+__device__ __forceinline__ std::uint32_t slcBufLoadU32(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return weightRead<std::uint32_t>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+__device__ __forceinline__ std::uint16_t slcBufLoadU16(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return weightRead<std::uint16_t>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+#endif
 /** @brief Qualified global-address weight acquisition for the sole canonical up body. */
 struct GlobalWeightReader {
  /** @brief Load the existing operand without changing its numeric interpretation.
@@ -940,12 +1021,14 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   unsigned d_lb0123=0u,d_p_min=0u;
   unsigned d_c_begin=0u,d_cols_all=0u;
   bool did_early_prefetch=false;
+  float4 def_p4{},def_n4{};
 
   if(bid<4u) {
    if constexpr (CompactFastPath) {
     // Unified M=1 row-authority fast path: issue gain/residual/block loads FIRST and overlap
     // the wave-uniform scalar gate load + expf/div and optional liveRows scalar read so bid 0..3
-    // never stall before issuing HBM2 loads!
+    // never stall before issuing HBM2 loads! Defer the 20 KB residual+norm.output global writes
+    // to Phase 2 (overlapped with bid 4..59 HC_Down!) so Bar1 drains only 2.8 KB Q8 codes/scales!
     auto post_lds=arena_lds+256u;
     auto post_lds4=prefixAsLds<PrefixRawFloat4>(post_lds);
     const bool has_res=prefixWaveUniform(prefix.write.residual!=nullptr);
@@ -954,7 +1037,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     const float* gain_p=a.norm.gain+base;
     const float* src_p=(has_res?prefix.write.residual:a.norm.input)+base;
     const float* blk_p=prefix.write.block;
-    float* out_p=prefix.write.output+base;
     float4 my_g4{},my_p4{},my_b4{};
     if(tid<quads) {
      my_g4=weightRead<float4>(gain_p+4u*tid);
@@ -972,15 +1054,9 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
        my_p4.y=qwen4exp::branch_norm_native::residualValue(my_p4.y,gate,my_b4.y);
        my_p4.z=qwen4exp::branch_norm_native::residualValue(my_p4.z,gate,my_b4.z);
        my_p4.w=qwen4exp::branch_norm_native::residualValue(my_p4.w,gate,my_b4.w);
-       // Store to LDS BEFORE global_store_dwordx4 so ds_write_b128 never stalls on vmcnt(0)
-       // and the residual global store runs 100% overlapped with the RMSNorm reduction!
-       prefixLdsStoreFloat4(post_lds4,tid,my_p4);
-       PrefixRawFloat4 ro;
-       ro[0]=my_p4.x;ro[1]=my_p4.y;ro[2]=my_p4.z;ro[3]=my_p4.w;
-       reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(out_p))[tid]=ro;
-      } else {
-       prefixLdsStoreFloat4(post_lds4,tid,my_p4);
       }
+      prefixLdsStoreFloat4(post_lds4,tid,my_p4);
+      def_p4=my_p4;
      }
      workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
      if(__builtin_expect(H==2560u,1)) {
@@ -1062,9 +1138,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
       val.y=normalizedElement(my_p4.y,inverse,my_g4.y,OriginalNormalizedProducts{});
       val.z=normalizedElement(my_p4.z,inverse,my_g4.z,OriginalNormalizedProducts{});
       val.w=normalizedElement(my_p4.w,inverse,my_g4.w,OriginalNormalizedProducts{});
-      PrefixRawFloat4 out4;
-      out4[0]=val.x;out4[1]=val.y;out4[2]=val.z;out4[3]=val.w;
-      reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(a.norm.output)+base)[tid]=out4;
+      def_n4=val;
       signed char* codes=a.input_codes+base;
       float* scales=a.input_scales+std::size_t(bid)*(H>>5);
       prefixNormQ8Four(val,reinterpret_cast<signed char*>(prefixAsGlobal(codes)+(tid>>3)*32u),
@@ -1264,7 +1338,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
        const unsigned blk=p*down_per+k_off;
        const unsigned lin=blk*R+col;
        wv=ntWeightRead<int4>(wp+((lin<<5)|(hp<<4)));
-       if(hp==0u)sv=ntWeightRead<unsigned short>(ws_bytes+(lin<<1));
+       sv=ntWeightRead<unsigned short>(ws_bytes+(lin<<1));
       }
      };
      ld(pair,d_w0,d_s0,lb0);
@@ -1319,8 +1393,13 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   }
   // NoDrainBar1: only bid < 4 wrote global memory before Bar1 (in CompactFastPath, only waves
   // covering tid < quads wrote global memory); bid >= 4 only issued read-only prefetches.
-  const bool drain_b0=CompactFastPath?(bid<4u&&tid<(((H>>2)+63u)&~63u)):(bid<4u);
-  grid.syncEx(drain_b0);
+  const unsigned wave_id=prefixWaveUniform(tid>>6);
+  const unsigned quad_waves=prefixWaveUniform(((H>>2)+63u)>>6);
+  unsigned d0_u=CompactFastPath?((bid<4u&&wave_id<quad_waves)?1u:0u):((bid<4u)?1u:0u);
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("":"+s"(d0_u));
+#endif
+  grid.syncEx(d0_u!=0u);
 
   // Phase 2: Injection on bid < 4; Split-P (CompactFastPath) or M5d ColDown on bid >= 4.
   const unsigned total_parts=prefixWaveUniform(unsigned(a.partitions));
@@ -1328,8 +1407,19 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   if constexpr (CompactFastPath) {
    const unsigned down_per=down_blocks>>4;
    if(bid<4u) {
-    if(__builtin_expect(compact_active_row,1)&&a.injection.weights&&a.injection.rows.activeRows()!=0)
-     prefixCompactInjection256(a,arena);
+    // Phase 2 on bid 0..3: flush deferred 20 KB residual+norm.output writes from Phase 1 registers
+    // 100% overlapped with bid 4..59's 2.80 us HC_Down! Injection moves to Phase 3 (zero Bar2 stall!).
+    if(__builtin_expect(compact_active_row,1)&&tid<(H>>2)) {
+     const auto base=std::size_t(bid)*H;
+     if(prefixWaveUniform(prefix.write.residual!=nullptr)) {
+      PrefixRawFloat4 ro;
+      ro[0]=def_p4.x;ro[1]=def_p4.y;ro[2]=def_p4.z;ro[3]=def_p4.w;
+      reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(prefix.write.output)+base)[tid]=ro;
+     }
+     PrefixRawFloat4 no;
+     no[0]=def_n4.x;no[1]=def_n4.y;no[2]=def_n4.z;no[3]=def_n4.w;
+     reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(a.norm.output)+base)[tid]=no;
+    }
     selective_b1=true;
    } else if(__builtin_expect(compact_active_row,1)&&d_cols_all>0u) {
     const unsigned pc_begin=d_c_begin;
@@ -1597,21 +1687,31 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     down(a,slow_owner,slow_panel,Packet{},Packet{},false,arena,words);
    }
   }
-  const bool drain_b1=selective_b1?((bid<4u)?(tid<64u):(tid<128u)):true;
-  grid.syncEx(drain_b1); // All down_partials/raw_down ready; input_codes/scales may now become the shorter up banks.
+  unsigned d1_u=CompactFastPath
+   ?((bid<4u)?((wave_id<quad_waves)?1u:0u):(selective_b1?((wave_id<2u)?1u:0u):1u))
+   :(selective_b1?((bid<4u)?((wave_id==0u)?1u:0u):((wave_id<2u)?1u:0u)):1u);
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("":"+s"(d1_u));
+#endif
+  grid.syncEx(d1_u!=0u); // All down_partials/raw_down AND norm.output/write.output ready before Phase 3!
  }
 
- // Phase 3: Publication + Coalesced PairUp + CoalNV Mix (CompactFastPath) / General Up2P (!CompactFastPath).
+ // Phase 3: Injection on bid 0..3 overlapped with 56-CTA PairUp + CoalNV Mix on bid 4..gdim-1!
  if constexpr (CompactFastPath) {
   const unsigned up_groups=prefixWaveUniform(unsigned(a.up.weights.blocks_per_row));
   unsigned up_first=0u,up_end=0u;
-  prefixPartitionRangeCompact(bid,H,gdim,up_first,up_end);
+  if(bid>=4u)
+   prefixPartitionRangeCompact(bid-4u,H,gdim-4u,up_first,up_end);
   const unsigned up_n=up_end-up_first;
   const unsigned up_cols=4u*up_n;
   const unsigned up_tasks=up_groups*up_cols;
 
   if(__builtin_expect(compact_active_row,1)) {
-   // Wave-rebalanced overlap:
+   if(bid<4u) {
+    if(a.injection.weights&&a.injection.rows.activeRows()!=0)
+     prefixCompactInjection256(a,arena);
+   } else {
+   // Wave-rebalanced overlap on 56 HC_Up CTAs (45..46 cols/CTA -> <=1840 tasks, 100% 4-burst!):
    // - Waves 0..5 own Pass 3 of PairUp (t=pair+1536) and hit ld_pair at cycle 0.
    // - Waves 6..8 (disjoint from Pass 3 and publication) load L2-hot norm.output -> lds_nv BEFORE ld_pair.
    // - Waves 11..15 (disjoint from Pass 3) load L2-hot down_partials[0..15] and fold raw_val BEFORE ld_pair,
@@ -1646,6 +1746,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     raw_val=device_fp32_contract::add(raw_val,dpa);raw_val=device_fp32_contract::add(raw_val,dpb);
     raw_val=device_fp32_contract::add(raw_val,dpc);raw_val=device_fp32_contract::add(raw_val,dpd);
     raw_val=device_fp32_contract::add(raw_val,dpe);raw_val=device_fp32_contract::add(raw_val,dpf);
+    if(bid==4u)prefixAsGlobal(a.raw_down)[pub_tid]=raw_val;
    }
 
    const unsigned nv_base=prefixWaveUniform((up_cols<=320u)?384u:0u);
@@ -1656,34 +1757,89 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     lds_nv[nv_i]=weightRead<float>(a.norm.output+(br_c*H+up_first+ch_c));
    }
 
-   int4 up_w0{},up_w1{},up_w2{},up_w3{};
-   unsigned short up_s0=0u,up_s1=0u,up_s2=0u,up_s3=0u;
-   unsigned up_b0123=0u;
+   int4 up_w0{},up_w1{};
+   unsigned short up_s0=0u,up_s1=0u;
+   unsigned up_b01=0u;
    const std::uint8_t* w_pay=prefixWaveUniform(a.up.weights.payload);
    const std::uint8_t* w_sc_bytes=reinterpret_cast<const std::uint8_t*>(prefixWaveUniform(a.up.weights.scales));
-   unsigned b0=0u,b1=0u,b2=0u,b3=0u;
-   const auto ld_pair=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
-    if(t<up_tasks) {
-     unsigned q=0u,ch=0u;
-     div_n.divmod(t,q,ch);
-     blk_out=q>>2;
-     const unsigned lin=blk_out*up_n_tot+(q&3u)*H+up_first+ch;
-     wv=ntWeightRead<int4>(w_pay+((lin<<5)|(hp<<4)));
-     if(hp==0u)sv=ntWeightRead<unsigned short>(w_sc_bytes+(lin<<1));
-    }
+   unsigned b0=0u,b1=0u;
+   const auto ld_pair_u=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
+    unsigned q=0u,ch=0u;
+    div_n.divmod(t,q,ch);
+    blk_out=q>>2;
+    const unsigned lin=blk_out*up_n_tot+(q&3u)*H+up_first+ch;
+    wv=ntWeightRead<int4>(w_pay+((lin<<5)|(hp<<4)));
+    // Unconditional scale read: adjacent even/odd lanes share the exact same uint16_t address,
+    // coalescing to 1 transaction in hardware while eliminating exec divergence that breaks vmcnt(N).
+    sv=ntWeightRead<unsigned short>(w_sc_bytes+(lin<<1));
    };
-   ld_pair(pair,up_w0,up_s0,b0);
-   ld_pair(pair+512u,up_w1,up_s1,b1);
-   ld_pair(pair+1024u,up_w2,up_s2,b2);
-   ld_pair(pair+1536u,up_w3,up_s3,b3);
-   up_b0123=(b0&0xFFu)|((b1&0xFFu)<<8)|((b2&0xFFu)<<16)|((b3&0xFFu)<<24);
+   const auto ld_pair_clamped=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
+    ld_pair_u((t<up_tasks)?t:0u,wv,sv,blk_out);
+   };
+   // Prefetch ONLY Passes 0 & 1 (4 VMEM/wave x 4 waves/SIMD = 16 exact VMEM FIFO fit, zero overflow!)
+   // branch-free before workgroupJoin, then software-pipeline Passes 2 & 3 after workgroupJoin.
+   const bool full_3pass=prefixWaveUniform(up_tasks>=1536u);
+   if(up_tasks>0u) {
+    ld_pair_clamped(pair,up_w0,up_s0,b0);
+    ld_pair_clamped(pair+512u,up_w1,up_s1,b1);
+   }
+   up_b01=(b0&0xFFu)|((b1&0xFFu)<<8);
 
    if(is_pub) {
-    if(bid==0u)prefixAsGlobal(a.raw_down)[pub_tid]=raw_val;
     prefixCompactHCDownPublish(raw_val,local,pub_tid);
    }
    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-   if(__builtin_expect(bid==0u,0)) {
+   auto p_codes4=prefixAsLds<const PrefixRawInt4>(local.primary);
+   auto r_codes4=prefixAsLds<const PrefixRawInt4>(local.residual);
+   auto p_scales=prefixAsLds<const float>(local.primary_scales);
+   auto r_scales=prefixAsLds<const float>(local.residual_scales);
+   const auto cons_pair_u=[&](unsigned t,unsigned blk,int4 wv,unsigned short sb) {
+    const int4 pa=prefixLdsLoadInt4(p_codes4,blk*2u+hp);
+    const int4 ra=prefixLdsLoadInt4(r_codes4,blk*2u+hp);
+    int dp=0,dq=0;
+    dp=rocm_integer_contract::signedDot4(pa.x,wv.x,dp);
+    dq=rocm_integer_contract::signedDot4(ra.x,wv.x,dq);
+    dp=rocm_integer_contract::signedDot4(pa.y,wv.y,dp);
+    dq=rocm_integer_contract::signedDot4(ra.y,wv.y,dq);
+    dp=rocm_integer_contract::signedDot4(pa.z,wv.z,dp);
+    dq=rocm_integer_contract::signedDot4(ra.z,wv.z,dq);
+    dp=rocm_integer_contract::signedDot4(pa.w,wv.w,dp);
+    dq=rocm_integer_contract::signedDot4(ra.w,wv.w,dq);
+    const int dp_full=prefixPairSumXor1(dp);
+    const int dq_full=prefixPairSumXor1(dq);
+    if(hp==0u) {
+     unsigned sb_u=sb;
+#if defined(__HIP_DEVICE_COMPILE__)
+     // Anchor v_cvt_f32_f16 after workgroupJoin so LLVM never inserts s_waitcnt vmcnt(0) pre-barrier!
+     asm volatile("":"+v"(sb_u));
+#endif
+     const float ps=p_scales[blk];
+     const float rs=r_scales[blk];
+     const float ws=__half2float(__ushort_as_half(static_cast<unsigned short>(sb_u)));
+     lds_p[t]=device_native_quantised_contract::singleScaleBlock(dp_full,ws,ps);
+     lds_q[t]=device_native_quantised_contract::singleScaleBlock(dq_full,ws,rs);
+    }
+   };
+   if(__builtin_expect(full_3pass,1)) {
+    unsigned b2=0u,b3=0u;
+    int4 up_w2{};
+    unsigned short up_s2=0u;
+    ld_pair_u(pair+1024u,up_w2,up_s2,b2);
+    cons_pair_u(pair,up_b01&0xFFu,up_w0,up_s0);
+    const bool has_p3=(pair+1536u<up_tasks);
+    if(has_p3)ld_pair_u(pair+1536u,up_w0,up_s0,b3);
+    cons_pair_u(pair+512u,(up_b01>>8)&0xFFu,up_w1,up_s1);
+    cons_pair_u(pair+1024u,b2,up_w2,up_s2);
+    if(has_p3)cons_pair_u(pair+1536u,b3,up_w0,up_s0);
+   } else {
+#pragma unroll 1
+    for(unsigned t=pair;t<up_tasks;t+=512u) {
+     unsigned bt=0u;
+     ld_pair_u(t,up_w0,up_s0,bt);
+     cons_pair_u(t,bt,up_w0,up_s0);
+    }
+   }
+   if(__builtin_expect(bid==4u,0)) {
     if(tid<R) {
      prefixAsGlobal(a.publication.primary)[tid]=local.primary[tid];
      prefixAsGlobal(a.publication.residual)[tid]=local.residual[tid];
@@ -1693,43 +1849,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      prefixAsGlobal(a.publication.residualScales)[tid]=local.residual_scales[tid];
     }
    }
-   auto p_codes4=prefixAsLds<const PrefixRawInt4>(local.primary);
-   auto r_codes4=prefixAsLds<const PrefixRawInt4>(local.residual);
-   auto p_scales=prefixAsLds<const float>(local.primary_scales);
-   auto r_scales=prefixAsLds<const float>(local.residual_scales);
-   const auto cons_pair=[&](unsigned t,unsigned blk,int4 wv,unsigned short sb) {
-    if(t<up_tasks) {
-     const int4 pa=prefixLdsLoadInt4(p_codes4,blk*2u+hp);
-     const int4 ra=prefixLdsLoadInt4(r_codes4,blk*2u+hp);
-     int dp=0,dq=0;
-     dp=rocm_integer_contract::signedDot4(pa.x,wv.x,dp);
-     dq=rocm_integer_contract::signedDot4(ra.x,wv.x,dq);
-     dp=rocm_integer_contract::signedDot4(pa.y,wv.y,dp);
-     dq=rocm_integer_contract::signedDot4(ra.y,wv.y,dq);
-     dp=rocm_integer_contract::signedDot4(pa.z,wv.z,dp);
-     dq=rocm_integer_contract::signedDot4(ra.z,wv.z,dq);
-     dp=rocm_integer_contract::signedDot4(pa.w,wv.w,dp);
-     dq=rocm_integer_contract::signedDot4(ra.w,wv.w,dq);
-     const int dp_full=prefixPairSumXor1(dp);
-     const int dq_full=prefixPairSumXor1(dq);
-     if(hp==0u) {
-      unsigned sb_u=sb;
-#if defined(__HIP_DEVICE_COMPILE__)
-      // Anchor v_cvt_f32_f16 after workgroupJoin so LLVM never inserts s_waitcnt vmcnt(0) pre-barrier!
-      asm volatile("":"+v"(sb_u));
-#endif
-      const float ps=p_scales[blk];
-      const float rs=r_scales[blk];
-      const float ws=__half2float(__ushort_as_half(static_cast<unsigned short>(sb_u)));
-      lds_p[t]=device_native_quantised_contract::singleScaleBlock(dp_full,ws,ps);
-      lds_q[t]=device_native_quantised_contract::singleScaleBlock(dq_full,ws,rs);
-     }
-    }
-   };
-   cons_pair(pair,up_b0123&0xFFu,up_w0,up_s0);
-   cons_pair(pair+512u,(up_b0123>>8)&0xFFu,up_w1,up_s1);
-   cons_pair(pair+1024u,(up_b0123>>16)&0xFFu,up_w2,up_s2);
-   cons_pair(pair+1536u,(up_b0123>>24)&0xFFu,up_w3,up_s3);
    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
    auto lds_p_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_p);
    auto lds_q_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_q);
@@ -1798,9 +1917,15 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     mixed=fmaf(sg3,n3,mixed);
     prefixAsGlobal(a.mixed)[up_first+ch]=mixed*0.25f;
    }
+   }
   }
-  const bool drain_b2=(bid==0u)?true:((up_cols<=320u)?(tid<up_cols):true);
-  grid.syncEx(drain_b2);
+  const unsigned w2_id=prefixWaveUniform(tid>>6);
+  const unsigned up_waves=prefixWaveUniform((up_cols+63u)>>6);
+  unsigned d2_u=(bid<4u)?((w2_id==0u)?1u:0u):((bid==4u)?1u:((up_cols<=320u)?((w2_id<up_waves)?1u:0u):1u));
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("":"+s"(d2_u));
+#endif
+  grid.syncEx(d2_u!=0u);
  } else {
   const bool publish=prefixWaveUniform(a.publication.rows.activeRows()!=0);
   const bool up_active=prefixWaveUniform(

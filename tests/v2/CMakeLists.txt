@@ -17184,7 +17184,8 @@ add_executable(v2_test_mtp_reversible_proposal_gate
     unit/mtp/Test__MTPReversibleProposalGate.cpp
     unit/mtp/Test__MTPSurvivalScoreInterval.cpp
     unit/mtp/Test__MTPSurvivalDepthSelector.cpp
-    unit/mtp/Test__MTPPublicationWitness.cpp)
+    unit/mtp/Test__MTPPublicationWitness.cpp
+    unit/mtp/Test__MTPPrefixTreeOptimizations.cpp)
 target_include_directories(v2_test_mtp_reversible_proposal_gate PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
 target_link_libraries(v2_test_mtp_reversible_proposal_gate PRIVATE GTest::gtest_main)
@@ -17204,7 +17205,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPReversiblePropo
 
 # Same-exposure integer bounds and bounded proposals are device-free; runtime
 # capture tests separately prove their use by the real resident controller.
-foreach(_survival_suite MTPSurvivalScoreInterval MTPSurvivalDepthSelector MTPPublicationWitness)
+foreach(_survival_suite MTPSurvivalScoreInterval MTPSurvivalDepthSelector MTPPublicationWitness MTPPrefixTreeOptimizations)
     add_v2_test(V2_Integration_${_survival_suite}
         COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
             --gtest_filter=${_survival_suite}.*
