@@ -14,7 +14,7 @@
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4VerifierCarryProjection.h"
 #include "DeepSeekV4Weights.h"
-#include "execution/compute_stages/stages/deepseek4/DeepSeekV4CPUVerifierBankStage.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 
 #include <cmath>
@@ -82,7 +82,7 @@ struct DeepSeekV4VerifierBankProducers
     PreparedWeightStore &store, int liveRows, Qwen4ExpNativeIntInput frontier,
     const DeepSeekV4VerifierBankInputs &inputs, const DeepSeekV4VerifierQueryInputs &query)
 {
-    using Stage = DeepSeekV4CPUVerifierBankStage;
+    using Stage = DeepSeekV4VerifierBankStage;
     using Bank = DeepSeekV4PendingBank;
     const auto device = layout.geometry().device;
     const auto &banks = layout.bankLayout();
@@ -90,7 +90,7 @@ struct DeepSeekV4VerifierBankProducers
     const auto require = [](bool ok, const char *why) {
         if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 verifier bank graph: ") + why);
     };
-    require(device.is_cpu(), "CPU composer cannot bind a foreign participant");
+    require(device.is_cpu() || device.is_cuda(), "verifier bank composer cannot bind a foreign participant");
     const auto requireProducer = [&](const std::string &name) {
         const auto *node = graph.getNode(name);
         require(node && node->device == device, "original operand has no participant-local producer edge");
@@ -115,6 +115,16 @@ struct DeepSeekV4VerifierBankProducers
             throw std::invalid_argument(std::string("DeepSeek-V4 verifier lost its original arena root ") + bufferIdName(id));
         return *root;
     };
+    const auto offsets = [&]() -> std::optional<Qwen4ExpIntBinding> {
+        if (!device.is_cuda()) return std::nullopt;
+        constexpr auto id = BufferId::DSPARK_VERIFY_WORK_OFFSETS;
+        return Qwen4ExpIntBinding(tensor(id), id);
+    }();
+    const auto partial = [&]() -> std::optional<Qwen4ExpFloatBinding> {
+        if (!device.is_cuda()) return std::nullopt;
+        constexpr auto id = BufferId::DSPARK_VERIFY_ATTN_PARTIALS;
+        return Qwen4ExpFloatBinding(tensor(id), id);
+    }();
     const auto pendingFloat = [&](Bank bank) {
         const auto slot = layout.pending(participantLayer, bank);
         require(slot.view.capacityRows >= liveRows, "absent or undersized pending projection interval");
@@ -219,7 +229,7 @@ struct DeepSeekV4VerifierBankProducers
             std::make_unique<Stage>(device, arena, frame, Stage::Select{
                 model.indexerHeads(), layout.geometry().indexerTopK, idxFormat, scale, idx.query, idx.weights,
                 pool(Bank::IndexerPool, idxFormat.entryBytes(), original.idxPool, BufferId::DSV4_IDX_POOL),
-                *selected, Qwen4ExpFloatBinding(tensor(scratch), scratch)})});
+                *selected, Qwen4ExpFloatBinding(tensor(scratch), scratch), offsets})});
         attentionDeps.push_back(name);
     }
     const float scale = 1.f / std::sqrt(static_cast<float>(model.headDim()));
@@ -227,8 +237,9 @@ struct DeepSeekV4VerifierBankProducers
         Stage::Attend{layout.geometry().heads, policy.ratio, selected ? layout.geometry().indexerTopK : 0,
             format, scale, policy.rope, query.query, inputs.currentKey,
             Qwen4ExpImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor),
-            records(original.ring, BufferId::DSV4_RAW_RING), liveRows > 1 ? raw : std::nullopt,
-            pool(Bank::AttentionPool, format.entryBytes(), original.compPool, BufferId::DSV4_COMP_POOL), selected, query.output})});
+            records(original.ring, BufferId::DSV4_RAW_RING), liveRows > 1 || device.is_cuda() ? raw : std::nullopt,
+            pool(Bank::AttentionPool, format.entryBytes(), original.compPool, BufferId::DSV4_COMP_POOL), selected, query.output,
+            partial, offsets})});
     for (const auto &node : nodes) require(!graph.getNode(node.name), "duplicate verifier attention producer");
     for (auto &node : nodes)
     {

@@ -8,7 +8,7 @@
  * representations so accidental reuse of the ordinary chunk reader is visible.
  */
 #include "backends/BackendManager.h"
-#include "execution/compute_stages/stages/deepseek4/DeepSeekV4CPUVerifierBankStage.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierCompressor.h"
 #include "memory/BufferArena.h"
@@ -345,10 +345,10 @@ protected:
 };
 } // namespace
 
-TEST(DeepSeekV4CPUVerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAndReusesOriginalFrontier)
+TEST(DeepSeekV4VerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAndReusesOriginalFrontier)
 {
     using B = BufferId;
-    using Stage = DeepSeekV4CPUVerifierBankStage;
+    using Stage = DeepSeekV4VerifierBankStage;
     constexpr int maxRows = 4;
     const auto device = DeviceId::cpu();
     const DeepSeekV4Config model(deepSeekV4MetadataFixture());

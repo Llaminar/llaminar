@@ -1,10 +1,12 @@
 /**
- * @file DeepSeekV4CPUVerifierBankStage.cpp
- * @brief Authenticate tentative CPU graph writers against the original arena and controller.
+ * @file DeepSeekV4VerifierBankStage.cpp
+ * @brief Authenticate tentative participant-local graph writers against the original arena and controller.
  */
-#include "DeepSeekV4CPUVerifierBankStage.h"
+#include "DeepSeekV4VerifierBankStage.h"
 
 #include "memory/BufferArena.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "kernels/deepseek4/DeepSeekV4VerifierScratchGeometry.h"
 #include "tensors/Tensors.h"
 
 #include <algorithm>
@@ -20,16 +22,16 @@ namespace
 /** @brief Reject broken native declarations before entering a retained leaf. */
 void require(bool valid, const char *why)
 {
-    if (!valid) throw std::invalid_argument(std::string("DeepSeek-V4 CPU verifier bank stage: ") + why);
+    if (!valid) throw std::invalid_argument(std::string("DeepSeek-V4 verifier bank stage: ") + why);
 }
 } // namespace
 
-DeepSeekV4CPUVerifierBankStage::DeepSeekV4CPUVerifierBankStage(DeviceId participant, const BufferArena &arena,
+DeepSeekV4VerifierBankStage::DeepSeekV4VerifierBankStage(DeviceId participant, const BufferArena &arena,
     Frame frame, Operation operation)
     : IComputeStage(participant), frame_(frame), operation_(std::move(operation))
 {
-    require(participant.is_valid() && participant.is_cpu() && arena.isAllocated() &&
-        frame_.rows > 0 && frame_.rows <= frame_.contextLimit && frame_.window > 1, "invalid CPU retained child geometry");
+    require(participant.is_valid() && (participant.is_cpu() || participant.is_cuda()) && arena.isAllocated() &&
+        frame_.rows > 0 && frame_.rows <= frame_.contextLimit && frame_.window > 1, "invalid retained child geometry");
     const auto frontier = frame_.originalFrontier;
     require(frontier.owner == participant && frontier.data && frontier.capacity == 1 &&
         reinterpret_cast<std::uintptr_t>(frontier.data) % alignof(std::int32_t) == 0,
@@ -40,21 +42,21 @@ DeepSeekV4CPUVerifierBankStage::DeepSeekV4CPUVerifierBankStage(DeviceId particip
     const auto f = reinterpret_cast<std::uintptr_t>(frontier.data);
     for (const auto &p : ports_)
     {
-        const auto start = reinterpret_cast<std::uintptr_t>(p.root->raw_data()) + p.offset;
+        const auto start = reinterpret_cast<std::uintptr_t>((device().is_cpu() ? p.root->raw_data() : p.root->gpu_data_ptr())) + p.offset;
         require(start && (f < start ? start - f >= sizeof(std::int32_t) : f - start >= p.bytes),
             "verifier activation intervals alias the frontier authority");
         roots.push_back(p.root);
     }
     for (const auto *w : weights_) roots.push_back(const_cast<TensorBase *>(w));
     storage_.emplace(participant, roots);
-    storage_->seal();
+    if (device().is_cpu()) storage_->seal();
 }
 
 template<TensorType Type>
-void DeepSeekV4CPUVerifierBankStage::add(const BufferArena &arena, Qwen4ExpArenaBinding<Type> view, std::size_t bytes, Access access)
+void DeepSeekV4VerifierBankStage::add(const BufferArena &arena, Qwen4ExpArenaBinding<Type> view, std::size_t bytes, Access access)
 {
     static_assert(Type == TensorType::FP32 || Type == TensorType::INT32);
-    require(view.buffer < BufferId::_COUNT && view.tensor && view.tensor->raw_data() && view.tensor->home_device() == device() &&
+    require(view.buffer < BufferId::_COUNT && view.tensor && (device().is_cpu() ? view.tensor->raw_data() != nullptr : view.tensor->gpu_data_ptr() != nullptr) && view.tensor->home_device() == device() &&
             arena.getTensor(view.buffer) == view.tensor && view.tensor->native_type() == Type &&
             bytes && bytes % sizeof(std::uint32_t) == 0 && view.byteOffset % alignof(std::uint32_t) == 0 &&
             view.byteOffset <= view.tensor->size_bytes() && bytes <= view.tensor->size_bytes() - view.byteOffset,
@@ -68,7 +70,7 @@ void DeepSeekV4CPUVerifierBankStage::add(const BufferArena &arena, Qwen4ExpArena
     ports_.push_back({view.tensor, view.buffer, view.byteOffset, bytes, access});
 }
 
-void DeepSeekV4CPUVerifierBankStage::add(Qwen4ExpImmutableWeightBinding weight, std::size_t elements)
+void DeepSeekV4VerifierBankStage::add(Qwen4ExpImmutableWeightBinding weight, std::size_t elements)
 {
     require(weight.tensor && weight.tensor->home_device() == device() && weight.tensor->native_type() == TensorType::FP32 && elements > 0 &&
             weight.tensor->numel() == elements &&
@@ -77,7 +79,7 @@ void DeepSeekV4CPUVerifierBankStage::add(Qwen4ExpImmutableWeightBinding weight, 
     weights_.push_back(weight.tensor);
 }
 
-void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const PackRaw &op)
+void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const PackRaw &op)
 {
     require(op.format.valid() && op.format.headDim <= kMaxHeadDim && op.pending.buffer == BufferId::DSPARK_VERIFY_PENDING_RAW,
             "invalid raw record format or non-tentative destination");
@@ -86,7 +88,7 @@ void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const Pac
     add(arena, op.pending, rows * op.format.entryBytes(), Access::Write);
 }
 
-void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const Compress &op)
+void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Compress &op)
 {
     const auto &g = op.geometry;
     require((g.ratio == 4 || g.ratio == 128) && g.headDim > 0 && g.headDim <= kMaxHeadDim &&
@@ -118,7 +120,7 @@ void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const Com
     add(op.gain, g.headDim);
 }
 
-void DeepSeekV4CPUVerifierBankStage::declarePool(const BufferArena &arena, const std::optional<PackedPool> &pool,
+void DeepSeekV4VerifierBankStage::declarePool(const BufferArena &arena, const std::optional<PackedPool> &pool,
     CompressedStream stream, int ratio, int entryBytes)
 {
     const int committed = ratio == 0 ? 0 : frame_.contextLimit / ratio;
@@ -134,7 +136,7 @@ void DeepSeekV4CPUVerifierBankStage::declarePool(const BufferArena &arena, const
     add(arena, pool->pending, static_cast<std::size_t>(pending) * entryBytes, Access::Read);
 }
 
-void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const Select &op)
+void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Select &op)
 {
     require(op.heads > 0 && frame_.rows <= std::numeric_limits<int>::max() / op.heads && op.topK > 0 &&
             op.format.valid() && op.format.headDim <= kMaxHeadDim && std::isfinite(op.weightScale) && op.weightScale > 0,
@@ -146,10 +148,17 @@ void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const Sel
     require(op.selected.buffer == BufferId::DSPARK_VERIFY_IDX_SELECTED && op.scores.buffer == BufferId::DSPARK_VERIFY_IDX_SCORES,
             "selector cannot publish into another stage's workspace");
     add(arena, op.selected, rows * op.topK * sizeof(std::int32_t), Access::Write);
-    add(arena, op.scores, rows * op.topK * sizeof(float), Access::Write);
+    require(op.offsets.has_value() == device().is_cuda(), "selector schedule belongs only to CUDA");
+    if (op.offsets)
+    {
+        require(op.offsets->buffer == BufferId::DSPARK_VERIFY_WORK_OFFSETS, "foreign selector schedule");
+        add(arena, *op.offsets, (rows + 1) * sizeof(std::int32_t), Access::Write);
+    }
+    const auto slots = device().is_cuda() ? quoteCUDADeepSeekV4VerifierIndexerScoreFloats(frame_.rows, frame_.contextLimit) : rows * op.topK;
+    if (slots) add(arena, op.scores, slots * sizeof(float), Access::Write);
 }
 
-void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const Attend &op)
+void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Attend &op)
 {
     require(op.heads > 0 && frame_.rows <= std::numeric_limits<int>::max() / op.heads && op.format.valid() &&
         op.format.headDim <= kMaxHeadDim && op.format.ropeDim == op.rope.ropeDim &&
@@ -163,12 +172,12 @@ void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const Att
     add(arena, op.currentKeys, rows * op.format.headDim * sizeof(float), Access::Read);
     require(op.committedRaw.buffer == BufferId::DSV4_RAW_RING, "sparse reader needs the original committed raw ring");
     add(arena, op.committedRaw, frame_.window * entry, Access::Read);
-    require(op.pendingRaw.has_value() == (rows > 1), "only grouped readers borrow earlier raw rows");
+    require(op.pendingRaw.has_value() == (rows > 1 || device().is_cuda()), "only grouped readers borrow earlier raw rows");
     if (op.pendingRaw)
     {
         require(op.pendingRaw->buffer == BufferId::DSPARK_VERIFY_PENDING_RAW && op.committedRaw.tensor != op.pendingRaw->tensor,
                 "tentative raw records do not have disjoint original ownership");
-        add(arena, *op.pendingRaw, (rows - 1) * entry, Access::Read);
+        add(arena, *op.pendingRaw, (device().is_cuda() ? rows : rows - 1) * entry, Access::Read);
     }
     declarePool(arena, op.pool, CompressedStream::Attention, op.ratio, op.format.entryBytes());
     if (op.selected)
@@ -176,31 +185,114 @@ void DeepSeekV4CPUVerifierBankStage::declare(const BufferArena &arena, const Att
         require(op.selected->buffer == BufferId::DSPARK_VERIFY_IDX_SELECTED, "sparse reader needs the original tentative shortlist");
         add(arena, *op.selected, rows * op.topK * sizeof(std::int32_t), Access::Read);
     }
+    require(op.offsets.has_value() == device().is_cuda() && op.partial.has_value() == device().is_cuda(),
+        "split operands belong only to CUDA");
+    if (op.offsets)
+    {
+        require(op.offsets->buffer == BufferId::DSPARK_VERIFY_WORK_OFFSETS &&
+            op.partial->buffer == BufferId::DSPARK_VERIFY_ATTN_PARTIALS, "foreign split scratch");
+        add(arena, *op.offsets, (rows + 1) * sizeof(std::int32_t), Access::Write);
+        add(arena, *op.partial, quoteCUDADeepSeekV4VerifierSparsePartialFloats(frame_.rows, op.heads, op.format.headDim) * sizeof(float), Access::Write);
+    }
     add(arena, op.output, queryBytes, Access::Write);
     add(op.sinks, op.heads);
 }
 
 template<class T, TensorType Type>
-T *DeepSeekV4CPUVerifierBankStage::address(Qwen4ExpArenaBinding<Type> view)
+T *DeepSeekV4VerifierBankStage::address(Qwen4ExpArenaBinding<Type> view) const
 {
+    if (device().is_cuda()) return reinterpret_cast<T *>(static_cast<std::byte *>(view.tensor->gpu_data_ptr()) + view.byteOffset);
     if constexpr (std::is_const_v<T>)
         return reinterpret_cast<T *>(static_cast<const std::byte *>(view.tensor->raw_data()) + view.byteOffset);
     else
         return reinterpret_cast<T *>(static_cast<std::byte *>(view.tensor->raw_mutable_data()) + view.byteOffset);
 }
 
-const float *DeepSeekV4CPUVerifierBankStage::address(Qwen4ExpImmutableWeightBinding weight)
-{ return static_cast<const float *>(weight.tensor->raw_data()); }
+const float *DeepSeekV4VerifierBankStage::address(Qwen4ExpImmutableWeightBinding weight) const
+{ return static_cast<const float *>(device().is_cpu() ? weight.tensor->raw_data() : weight.tensor->gpu_data_ptr()); }
 
-bool DeepSeekV4CPUVerifierBankStage::execute(IDeviceContext *context)
+bool DeepSeekV4VerifierBankStage::execute(IDeviceContext *context)
 {
-    if (!ensureContext(context, "DeepSeek-V4 CPU verifier bank stage")) return false;
+    if (!ensureContext(context, "DeepSeek-V4 verifier bank stage")) return false;
     storage_->validate();
-    std::visit([&](const auto &op) { run(op); }, operation_);
+    if (device().is_cpu())
+        std::visit([&](const auto &op) { run(op); }, operation_);
+    else
+    {
+#ifdef HAVE_CUDA
+        const auto ex = gpuExecution();
+        require(isGraphCaptureActive() && recordingStream_ && ex.nativeStream() == recordingStream_,
+            "CUDA bank execution requires its exact retained timeline");
+        for (const auto &p : ports_)
+        {
+            if (p.access != Access::Write) ex.requirePreparedInput(p.root);
+            if (p.access != Access::Read) ex.requirePreparedOutput(p.root);
+        }
+        for (const auto *w : weights_) ex.requirePreparedInput(const_cast<TensorBase *>(w));
+        std::visit([&](const auto &op) { recordCUDA(op, recordingStream_); }, operation_);
+        for (const auto &p : ports_) if (p.access != Access::Read) ex.publish(p.root);
+#else
+        throw std::logic_error("CUDA verifier bank kernels are not compiled");
+#endif
+    }
     return true;
 }
 
-DeepSeekV4VerifierFrame DeepSeekV4CPUVerifierBankStage::cpuFrame() const
+bool DeepSeekV4VerifierBankStage::prepareGraphLaunch(IDeviceContext *context, void *stream)
+{
+    require(device().is_cuda() && context && context->deviceId() == device() &&
+        reinterpret_cast<std::uintptr_t>(stream) > 2u && (!recordingStream_ || recordingStream_ == stream),
+        "bank preparation requires its exact CUDA stream");
+    storage_->seal();
+    recordingStream_ = stream;
+    return true;
+}
+
+GraphLaunchPreparationPolicy DeepSeekV4VerifierBankStage::graphLaunchPreparationPolicy() const
+{ return device().is_cuda() ? GraphLaunchPreparationPolicy::CaptureOnly : IComputeStage::graphLaunchPreparationPolicy(); }
+
+bool DeepSeekV4VerifierBankStage::supportsGraphCaptureAfterLaunchPreparation() const { return device().is_cuda(); }
+bool DeepSeekV4VerifierBankStage::isGraphCapturable() const { return device().is_cuda() && recordingStream_; }
+
+#ifdef HAVE_CUDA
+void DeepSeekV4VerifierBankStage::recordCUDA(const PackRaw &op, void *stream) const
+{
+    runCUDADeepSeekV4VerifierPackRaw({frame_.rows, op.format, address<const float>(op.current),
+        address<std::uint8_t>(op.pending)}, stream);
+}
+
+void DeepSeekV4VerifierBankStage::recordCUDA(const Compress &op, void *stream) const
+{
+    runCUDADeepSeekV4VerifierCompressor({frame_.rows, frame_.contextLimit, op.geometry, frame_.originalFrontier.data,
+        address<const float>(op.pendingKV), address<float>(op.pendingGate), address(op.ape),
+        address<const float>(op.committedKV), address<const float>(op.committedScore), address(op.gain),
+        op.epsilon, op.rope, op.pendingPool ? address<std::uint8_t>(*op.pendingPool) : nullptr}, stream);
+}
+
+void DeepSeekV4VerifierBankStage::recordCUDA(const Select &op, void *stream) const
+{
+    runCUDADeepSeekV4VerifierIndexer({frame_.rows, frame_.contextLimit, op.heads, op.format, op.topK, op.weightScale,
+        frame_.originalFrontier.data, address<const float>(op.query), address<const float>(op.weights),
+        op.pool ? address<const std::uint8_t>(op.pool->committed) : nullptr,
+        op.pool ? address<const std::uint8_t>(op.pool->pending) : nullptr,
+        frame_.contextLimit >= 4 ? address<float>(op.scores) : nullptr, address<std::int32_t>(op.selected),
+        address<std::int32_t>(*op.offsets)}, stream);
+}
+
+void DeepSeekV4VerifierBankStage::recordCUDA(const Attend &op, void *stream) const
+{
+    runCUDADeepSeekV4VerifierSparseAttention({frame_.rows, frame_.contextLimit, frame_.window, op.heads, op.format,
+        op.scale, op.rope, op.ratio, op.topK, frame_.originalFrontier.data, address<const float>(op.query),
+        address<const float>(op.currentKeys), address(op.sinks), address<const std::uint8_t>(op.committedRaw),
+        address<const std::uint8_t>(*op.pendingRaw),
+        op.pool ? address<const std::uint8_t>(op.pool->committed) : nullptr,
+        op.pool ? address<const std::uint8_t>(op.pool->pending) : nullptr,
+        op.selected ? address<const std::int32_t>(*op.selected) : nullptr, address<float>(op.output),
+        address<float>(*op.partial), address<std::int32_t>(*op.offsets)}, stream);
+}
+#endif
+
+DeepSeekV4VerifierFrame DeepSeekV4VerifierBankStage::cpuFrame() const
 {
     const auto frame = DeepSeekV4VerifierFrame::fromFrontier(*frame_.originalFrontier.data,
         frame_.rows, frame_.contextLimit, frame_.window);
@@ -208,8 +300,8 @@ DeepSeekV4VerifierFrame DeepSeekV4CPUVerifierBankStage::cpuFrame() const
     return frame;
 }
 
-DeepSeekV4VerifierPackedKeys DeepSeekV4CPUVerifierBankStage::cpuPool(const std::optional<PackedPool> &pool,
-    DeepSeekV4VerifierRange completed, int entryBytes)
+DeepSeekV4VerifierPackedKeys DeepSeekV4VerifierBankStage::cpuPool(const std::optional<PackedPool> &pool,
+    DeepSeekV4VerifierRange completed, int entryBytes) const
 {
     if (!pool) return {};
     const auto bytes = static_cast<std::size_t>(entryBytes);
@@ -217,14 +309,14 @@ DeepSeekV4VerifierPackedKeys DeepSeekV4CPUVerifierBankStage::cpuPool(const std::
             {address<const std::uint8_t>(pool->pending), completed.size() * bytes}};
 }
 
-void DeepSeekV4CPUVerifierBankStage::run(const PackRaw &op) const
+void DeepSeekV4VerifierBankStage::run(const PackRaw &op) const
 {
     const auto rows = static_cast<std::size_t>(frame_.rows);
     runCPUDeepSeekV4VerifierPackRaw(cpuFrame(), op.format, {address<const float>(op.current), rows * op.format.headDim},
         {address<std::uint8_t>(op.pending), rows * op.format.entryBytes()});
 }
 
-void DeepSeekV4CPUVerifierBankStage::run(const Compress &op) const
+void DeepSeekV4VerifierBankStage::run(const Compress &op) const
 {
     const auto frame = cpuFrame();
     const auto &g = op.geometry;
@@ -239,7 +331,7 @@ void DeepSeekV4CPUVerifierBankStage::run(const Compress &op) const
         {pool, static_cast<std::size_t>(completed.size()) * g.entryBytes()}});
 }
 
-void DeepSeekV4CPUVerifierBankStage::run(const Select &op) const
+void DeepSeekV4VerifierBankStage::run(const Select &op) const
 {
     const auto frame = cpuFrame();
     const auto completed = frame.pendingPoolRows(4, frame_.rows);
@@ -250,7 +342,7 @@ void DeepSeekV4CPUVerifierBankStage::run(const Select &op) const
         {address<std::int32_t>(op.selected), slots}});
 }
 
-void DeepSeekV4CPUVerifierBankStage::run(const Attend &op) const
+void DeepSeekV4VerifierBankStage::run(const Attend &op) const
 {
     const auto frame = cpuFrame();
     const auto completed = frame.pendingPoolRows(op.ratio, frame_.rows);
@@ -265,7 +357,7 @@ void DeepSeekV4CPUVerifierBankStage::run(const Attend &op) const
         cpuPool(op.pool, completed, op.format.entryBytes()), {selected, rows * op.topK}, {address<float>(op.output), values}});
 }
 
-std::uint64_t DeepSeekV4CPUVerifierBankStage::graphCaptureVariantSignature() const
+std::uint64_t DeepSeekV4VerifierBankStage::graphCaptureVariantSignature() const
 {
     storage_->validateIfSealed();
     std::uint64_t h = 0x4453504b424b0001ULL;
@@ -303,11 +395,11 @@ std::uint64_t DeepSeekV4CPUVerifierBankStage::graphCaptureVariantSignature() con
         mix(p.offset); mix(p.bytes); mix(static_cast<std::uint64_t>(p.access));
     }
     for (const auto *weight : weights_) mix(reinterpret_cast<std::uintptr_t>(weight));
-    mix(storage_->preparedIdentity());
+    if (storage_->isSealed()) mix(storage_->preparedIdentity());
     return h ? h : 1;
 }
 
-StageBufferContract DeepSeekV4CPUVerifierBankStage::bufferContract() const
+StageBufferContract DeepSeekV4VerifierBankStage::bufferContract() const
 {
     StageBufferContract contract;
     for (const auto &first : ports_)
@@ -332,7 +424,7 @@ StageBufferContract DeepSeekV4CPUVerifierBankStage::bufferContract() const
     return contract;
 }
 
-ComputeStageType DeepSeekV4CPUVerifierBankStage::type() const
+ComputeStageType DeepSeekV4VerifierBankStage::type() const
 {
     if (std::holds_alternative<PackRaw>(operation_)) return ComputeStageType::DEEPSEEK_V4_RAW_STORE;
     if (std::holds_alternative<Compress>(operation_)) return ComputeStageType::DEEPSEEK_V4_COMPRESSOR_POOL;
@@ -340,7 +432,7 @@ ComputeStageType DeepSeekV4CPUVerifierBankStage::type() const
     return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION;
 }
 
-std::string DeepSeekV4CPUVerifierBankStage::name() const
+std::string DeepSeekV4VerifierBankStage::name() const
 {
     if (std::holds_alternative<PackRaw>(operation_)) return "deepseek4_verifier_pack_raw";
     if (std::holds_alternative<Compress>(operation_)) return "deepseek4_verifier_compress";
@@ -348,12 +440,12 @@ std::string DeepSeekV4CPUVerifierBankStage::name() const
     return "deepseek4_verifier_sparse";
 }
 
-bool DeepSeekV4CPUVerifierBankStage::supportsBackend(ComputeBackendType backend) const
+bool DeepSeekV4VerifierBankStage::supportsBackend(ComputeBackendType backend) const
 {
-    return backend == ComputeBackendType::CPU;
+    return device().is_cpu() ? backend == ComputeBackendType::CPU : backend == ComputeBackendType::GPU_CUDA;
 }
 
-StageDumpInfo DeepSeekV4CPUVerifierBankStage::buildDumpInfoImpl() const
+StageDumpInfo DeepSeekV4VerifierBankStage::buildDumpInfoImpl() const
 {
     StageDumpInfo dump;
     dump.addScalarInt("verifier_live_rows", frame_.rows);

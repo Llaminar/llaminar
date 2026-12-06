@@ -10614,9 +10614,9 @@ add_v2_test(V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
         --gtest_filter=DeepSeekV4CPUVerifierIndexer.*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;ByteExact;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-add_v2_test(V2_Integration_DeepSeekV4CPUVerifierBankStageContract
+add_v2_test(V2_Integration_DeepSeekV4VerifierBankStageContract
     COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_verifier_target_arithmetic>
-        --gtest_filter=DeepSeekV4CPUVerifierBankStageContract.*
+        --gtest_filter=DeepSeekV4VerifierBankStageContract.*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;ByteExact;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 add_v2_test(V2_Integration_DeepSeekV4CPUVerifierTargetGraphContract
@@ -10627,7 +10627,7 @@ add_v2_test(V2_Integration_DeepSeekV4CPUVerifierTargetGraphContract
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerifierTargetGraphContract
     V2_Integration_DeepSeekV4CPUVerifierSparseAttentionSerialByteContract
     V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
-    V2_Integration_DeepSeekV4CPUVerifierBankStageContract)
+    V2_Integration_DeepSeekV4VerifierBankStageContract)
 
 set(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY "" CACHE PATH
     "Directory with the authenticated target.gguf, draft.gguf and context.json for the native DSpark target replay")
@@ -10728,7 +10728,14 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;PMA;Replay"
             ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
             MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkWholeDraftReplay
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkBankOwnerReplay
+            COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_prepared_sidecar>
+                --gtest_filter=CUDADeepSeekV4DSparkBankOwnerReplay.RecordedRawKeysUseOriginalArena
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;PMA;Replay"
+            ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkBankOwnerReplay
+            V2_Integration_CUDA_DeepSeekV4DSparkWholeDraftReplay
             V2_Integration_CUDA_DeepSeekV4DSparkPreparedSidecarLifecycle
             V2_Integration_CUDA_DeepSeekV4DSparkPrefillHCTapeContract
             V2_Integration_CUDA_DeepSeekV4DSparkCommittedContextReplay

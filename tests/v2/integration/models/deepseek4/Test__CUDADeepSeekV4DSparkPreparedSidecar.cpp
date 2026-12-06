@@ -16,6 +16,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAQKVWave.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDADraftPost.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDADraftGraph.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAMarkovStage.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
@@ -514,8 +515,73 @@ void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &aren
 #include "DeepSeekV4DSparkCUDAQKVReplay.inc"
 #include "DeepSeekV4DSparkCUDADraftGraphReplay.inc"
 
+/** @brief Replay recorded QAT input through the typed retained raw-bank stage. */
+void replayCUDAVerifierBankOwner(DeviceGraphOrchestrator &runner, BufferArena &arena,
+    const deepseek4::DeepSeekV4DSparkManifest &m, const PreparedGPUContextUsePermit &permit)
+{
+    using namespace deepseek4;
+    using B = BufferId;
+    using Stage = DeepSeekV4VerifierBankStage;
+    const auto device = permit.device();
+    auto *cache = runner.inferenceState().kv_cache.get();
+    auto *backend = getBackendFor(device);
+    const auto &worker = permit.worker();
+    const auto stream = worker->defaultStream();
+    ASSERT_TRUE(cache && backend && stream);
+    constexpr int rows = 2;
+    const auto format = m.kvFormat();
+    const auto frontier = cache->deviceSequenceCachedTokenCountPtr();
+    ASSERT_TRUE(frontier);
+    const Stage::Frame frame{rows, m.contextLimit(), m.window(), {device, frontier, 1}};
+    auto &key = dynamic_cast<TensorBase &>(*arena.getTensor(B::DSPARK_KV));
+    auto &bank = dynamic_cast<TensorBase &>(*arena.getTensor(B::DSPARK_VERIFY_PENDING_RAW));
+    // Keep guard words at both sides of the actual tentative interval.
+    const Stage::PackRaw op{format, Qwen4ExpFloatBinding(key, B::DSPARK_KV),
+        Qwen4ExpIntBinding(bank, B::DSPARK_VERIFY_PENDING_RAW, sizeof(std::uint32_t))};
+    auto stage = std::make_unique<Stage>(device, arena, frame, op);
+    auto ctx = IDeviceContext::create(device, 1);
+    ASSERT_TRUE(ctx);
+    EXPECT_THROW(stage->prepareGraphLaunch(ctx.get(), nullptr), std::invalid_argument);
+    ComputeGraph graph;
+    auto name = stage->name();
+    graph.addNode(name, std::move(stage), device);
+    graph.setTerminalNode(name);
+    DeviceGraphExecutor executor;
+    executor.setArena(&arena);
+    auto native = worker->createGraphCapture(stream);
+    ASSERT_TRUE(native && executor.captureRetainedGraphFragment(graph, ctx.get(), native.get(), "CUDA verifier raw bank owner"));
+    ASSERT_TRUE(native->instantiate());
+    EXPECT_EQ(native->nodeCount(), 1u);
+    const auto dir = std::filesystem::path(std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY"));
+    ASSERT_EQ(sha256FileHex(dir / "proposal-cuda-native.json"), "f0a247dc99fee9b6667ef5f277fe3c9826d1d1a0214fa5c8503167c22c2d08a1");
+    const auto trace = nlohmann::json::parse(std::ifstream(dir / "proposal-cuda-native.json"));
+    std::vector<std::uint8_t> initial(bank.size_bytes(), 0xa5), result(initial.size()), first;
+    for (auto scenario : {1u, 2u, 1u})
+    {
+        const auto src = trace.at("cases").at(scenario).at("variants").at(0).at("observed").at("draft0_block_kv").at("values").get<std::vector<float>>();
+        ASSERT_GE(src.size(), static_cast<std::size_t>(rows*format.headDim));
+        const auto upload = [&](B id, const void *ptr, std::size_t bytes) {
+            return backend->hostToDeviceOnStream(arena.getDevicePtr(id, device), ptr, bytes, device.ordinal, stream) &&
+                (arena.markWritten(id, device, stream), true);
+        };
+        ASSERT_TRUE(upload(B::DSPARK_KV, src.data(), key.size_bytes()));
+        ASSERT_TRUE(upload(B::DSPARK_VERIFY_PENDING_RAW, initial.data(), initial.size()));
+        ASSERT_TRUE(native->launch());
+        ASSERT_TRUE(backend->deviceToHostOnStream(result.data(), bank.gpu_data_ptr(), result.size(), device.ordinal, stream));
+        ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+        EXPECT_TRUE(std::equal(result.begin(), result.begin()+4, initial.begin()));
+        EXPECT_TRUE(std::equal(result.end()-4, result.end(), initial.end()-4));
+        EXPECT_NE(result, initial);
+        if (scenario == 1)
+        {
+            if (first.empty()) first = result;
+            else EXPECT_EQ(first, result);
+        }
+    }
+}
+
 /** @brief Each fixture lane tests one independently publishable owner contract. */
-enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention, DraftQKV, DraftPost, WholeDraft };
+enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention, DraftQKV, DraftPost, WholeDraft, BankOwner };
 
 void verifyOriginalCUDAOwners(Proof proof)
 {
@@ -524,6 +590,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         qkv = proof == Proof::DraftQKV || proof == Proof::DraftPost;
     const bool post = proof == Proof::DraftPost;
     const bool whole = proof == Proof::WholeDraft;
+    const bool bankOwner = proof == Proof::BankOwner;
     using namespace deepseek4;
     const char *root = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
     ASSERT_TRUE(root && *root);
@@ -617,6 +684,17 @@ void verifyOriginalCUDAOwners(Proof proof)
     std::vector<GraphArenaStorageEntry> attentionRoots;
     std::size_t attentionBytes = 0;
     SerialWorkspaceFamilyPlan qkvWorkspace;
+    if (bankOwner)
+    {
+        const auto format = quote.manifest().kvFormat();
+        attentionRoots = {{BufferId::DSPARK_KV, {.name = "recorded_key", .role = BufferRole::INPUT,
+            .shape = {2u, static_cast<std::size_t>(format.headDim)}, .tensor_type = BufferTensorType::FP32, .device = device}},
+            {BufferId::DSPARK_VERIFY_PENDING_RAW, {.name = "pending_raw_with_guards", .role = BufferRole::OUTPUT,
+            .shape = {1u, 2u + 2u*static_cast<std::size_t>(format.entryBytes())/sizeof(std::uint32_t)},
+            .tensor_type = BufferTensorType::INT32, .device = device}}};
+        for (const auto &entry : attentionRoots) attentionBytes += entry.descriptor.sizeBytes();
+        plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, attentionBytes);
+    }
     if (whole)
     {
         const auto &m = quote.manifest();
@@ -698,7 +776,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         EXPECT_TRUE(sidecar.globalGemm(DSparkGlobalWeight::MainProjection).weights_converted());
         EXPECT_THROW((void)sidecar.global(DSparkGlobalWeight::TargetOutput), std::invalid_argument);
         ::testing::Test::RecordProperty("prepared_draft_bytes", std::to_string(quote.retainedBytes()));
-        if (attention || qkv || whole)
+        if (attention || qkv || whole || bankOwner)
         {
             auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
             ASSERT_TRUE(runner);
@@ -717,7 +795,8 @@ void verifyOriginalCUDAOwners(Proof proof)
                 }
                 ASSERT_TRUE(arena.allocate());
                 EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh) - before, attentionBytes);
-                if (whole) ASSERT_NO_FATAL_FAILURE(replayWholeCUDADraft(*runner, arena, draftOwner, worker, memory, qkvWorkspace));
+                if (bankOwner) ASSERT_NO_FATAL_FAILURE(replayCUDAVerifierBankOwner(*runner, arena, draftOwner->manifest(), worker));
+                else if (whole) ASSERT_NO_FATAL_FAILURE(replayWholeCUDADraft(*runner, arena, draftOwner, worker, memory, qkvWorkspace));
                 else if (attention) ASSERT_NO_FATAL_FAILURE(replayCUDADraftBlockAttention(arena, draftOwner, worker));
                 else ASSERT_NO_FATAL_FAILURE(replayCUDADraftQKVWave(arena, draftOwner, worker, memory, qkvWorkspace, post));
             });
@@ -838,5 +917,11 @@ TEST(CUDADeepSeekV4DSparkDraftPostReplay, OriginalStaticExpertDirectoryAndOrdere
 TEST(CUDADeepSeekV4DSparkWholeDraftReplay, OriginalPairGreedyPartialAndWrapped)
 {
     verifyOriginalCUDAOwners(Proof::WholeDraft);
+}
+
+/** @test Recorded native inputs preserve the original typed tentative bank interval and its guards. */
+TEST(CUDADeepSeekV4DSparkBankOwnerReplay, RecordedRawKeysUseOriginalArena)
+{
+    verifyOriginalCUDAOwners(Proof::BankOwner);
 }
 } // namespace llaminar2::test

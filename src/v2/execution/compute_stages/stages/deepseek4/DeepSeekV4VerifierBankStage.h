@@ -1,6 +1,6 @@
 /**
- * @file DeepSeekV4CPUVerifierBankStage.h
- * @brief Typed CPU target verification over committed reads and disjoint tentative outputs.
+ * @file DeepSeekV4VerifierBankStage.h
+ * @brief Typed participant-local target verification over committed reads and disjoint tentative outputs.
  *
  * The exact-width retained leaf borrows one original frontier. It may
  * write tentative state but can never publish accepted rows or advance it.
@@ -17,8 +17,8 @@ namespace llaminar2 { class BufferArena; }
 
 namespace llaminar2::deepseek4
 {
-/** @brief Keep exact grouped CPU bank operands distinct from the ordinary cache mutator. */
-class DeepSeekV4CPUVerifierBankStage final : public IComputeStage
+/** @brief Keep exact grouped bank operands distinct from the ordinary cache mutator. */
+class DeepSeekV4VerifierBankStage final : public IComputeStage
 {
 public:
     /** @brief Fixed physical leaf shape and original read-only controller word. */
@@ -61,7 +61,8 @@ public:
         Qwen4ExpFloatBinding query, weights;
         std::optional<PackedPool> pool;
         Qwen4ExpIntBinding selected;
-        Qwen4ExpFloatBinding scores; ///< Exact bounded CPU heap per input row.
+        Qwen4ExpFloatBinding scores; ///< CPU heap or original CUDA score plane.
+        std::optional<Qwen4ExpIntBinding> offsets; ///< CUDA live score prefix.
     };
     /** @brief Compute original-order sparse attention over the read-only causal view. */
     struct Attend
@@ -77,25 +78,35 @@ public:
         std::optional<PackedPool> pool;
         std::optional<Qwen4ExpIntBinding> selected; ///< CSA only.
         Qwen4ExpFloatBinding output;
+        std::optional<Qwen4ExpFloatBinding> partial; ///< CUDA original serial split layout.
+        std::optional<Qwen4ExpIntBinding> offsets; ///< CUDA live split prefix.
     };
     using Operation = std::variant<PackRaw, Compress, Select, Attend>;
 
     /**
      * @brief Authenticate all cold views and seal original addresses before executing a leaf.
-     * @param participant Original local CPU participant.
+     * @param participant Original local CPU or CUDA participant.
      * @param arena Exact admitted coherence authority for every activation or bank view.
      * @param frame Exact child geometry and borrowed original frontier.
      * @param operation One verifier operation with preallocated, typed operands.
      */
-    DeepSeekV4CPUVerifierBankStage(DeviceId participant, const BufferArena &arena, Frame frame, Operation operation);
+    DeepSeekV4VerifierBankStage(DeviceId participant, const BufferArena &arena, Frame frame, Operation operation);
 
     /** @brief Evaluate exactly the selected grouped operation without changing committed state. */
     bool execute(IDeviceContext *context) override;
+    /** @brief Seal physical storage on the exact native recording stream. */
+    bool prepareGraphLaunch(IDeviceContext *context, void *stream) override;
+    /** @return CUDA views are bound only during cold recording preparation. */
+    GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override;
+    /** @return A cold seal allows capture on this participant. */
+    bool supportsGraphCaptureAfterLaunchPreparation() const override;
+    /** @return Whether this CUDA stage has its exact recording owner. */
+    bool isGraphCapturable() const override;
     /** @return Operation-specific profiler classification. */
     ComputeStageType type() const override;
     /** @return Stable verifier-only operation name. */
     std::string name() const override;
-    /** @return True only for the selected CPU backend. */
+    /** @return True only for the owning participant backend. */
     bool supportsBackend(ComputeBackendType backend) const override;
     /** @return Original root dependencies; section offsets are part of the immutable identity. */
     StageBufferContract bufferContract() const override;
@@ -133,13 +144,13 @@ private:
     /** @brief Declare source-owned sparse operands and a disjoint output. */
     void declare(const BufferArena &, const Attend &);
     /** @return Exact native address of an already authenticated interval. */
-    template<class T, TensorType Type> static T *address(Qwen4ExpArenaBinding<Type>);
+    template<class T, TensorType Type> T *address(Qwen4ExpArenaBinding<Type>) const;
     /** @return Native FP32 address of the original immutable operand. */
-    static const float *address(Qwen4ExpImmutableWeightBinding);
+    const float *address(Qwen4ExpImmutableWeightBinding) const;
     /** @return Family frame derived from the exact live original CPU frontier. */
     DeepSeekV4VerifierFrame cpuFrame() const;
     /** @return Exact visible committed and pending prefixes for the given packed record format. */
-    static DeepSeekV4VerifierPackedKeys cpuPool(const std::optional<PackedPool> &, DeepSeekV4VerifierRange, int entryBytes);
+    DeepSeekV4VerifierPackedKeys cpuPool(const std::optional<PackedPool> &, DeepSeekV4VerifierRange, int entryBytes) const;
     /** @brief Execute the exact-width raw pack into the disjoint pending interval. */
     void run(const PackRaw &) const;
     /** @brief Execute original carry/APE arithmetic and only live pool completions. */
@@ -149,6 +160,14 @@ private:
     /** @brief Execute exact causal sparse work in the original serial arithmetic order. */
     void run(const Attend &) const;
 
+#ifdef HAVE_CUDA
+    /** @brief Record only the selected typed operation, never publish the frontier. */
+    void recordCUDA(const PackRaw &, void *) const;
+    void recordCUDA(const Compress &, void *) const;
+    void recordCUDA(const Select &, void *) const;
+    void recordCUDA(const Attend &, void *) const;
+#endif
+    void *recordingStream_ = nullptr;
     const Frame frame_;
     const Operation operation_;
     std::vector<Port> ports_; ///< Declared only at cold graph construction.
