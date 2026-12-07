@@ -14,6 +14,7 @@
 #include "TensorClasses.h"
 #include "../utils/Logger.h"
 #include "../backends/BackendManager.h"
+#include "../backends/HostMemoryCapacity.h"
 #include <cerrno>
 #include <stdexcept>
 #include <sstream>
@@ -552,10 +553,16 @@ namespace llaminar2
 
         if (rc != 0)
         {
+            // Report the parsed fact and the syscall result as two separate
+            // facts. No cause is inferred from errno alone: EPERM may indicate
+            // a seccomp or container policy, but it does not establish one.
             std::ostringstream oss;
-            oss << "[TensorFactory] set_mempolicy(MPOL_BIND, node=" << numa_node_
-                << ") failed: errno=" << bind_errno << " (" << std::strerror(bind_errno)
-                << "). In Docker, run with --security-opt seccomp=unconfined.";
+            oss << "[TensorFactory] set_mempolicy(MPOL_BIND, node="
+                << numa_node_
+                << ") failed: errno=" << bind_errno
+                << " (" << std::strerror(bind_errno) << ");"
+                << " the memory nodes this process may allocate on are "
+                << describeAllowedMemoryNodes(observeProcessAllowedMemoryNodes());
             throw std::runtime_error(oss.str());
         }
     }

@@ -13,12 +13,16 @@
 #include <stdexcept>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <fstream>
 #include <limits>
 #include <numa.h>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace llaminar2
 {
@@ -58,6 +62,24 @@ namespace llaminar2
             return std::string(
                 std::istreambuf_iterator<char>(stream),
                 std::istreambuf_iterator<char>());
+        }
+
+        /** @brief Parse one node id token; false for empty or non-digit text. */
+        bool parseNodeId(std::string_view token, int &node) noexcept
+        {
+            if (token.empty() ||
+                !std::all_of(token.begin(), token.end(),
+                    [](unsigned char ch) { return std::isdigit(ch); }))
+                return false;
+            unsigned long long value = 0;
+            for (const char ch : token)
+            {
+                value = value * 10ULL + static_cast<unsigned>(ch - '0');
+                if (value > static_cast<unsigned long long>(std::numeric_limits<int>::max()))
+                    return false;
+            }
+            node = static_cast<int>(value);
+            return true;
         }
 
         /** @brief Finalize the one conservative admission-memory definition. */
@@ -206,5 +228,145 @@ namespace llaminar2
                 "Integrated accelerator on NUMA node " + std::to_string(numa_node) +
                 " has no node memory observation on a multi-node host");
         return observeSystemMemoryCapacity();
+    }
+    AllowedMemoryNodesObservation parseProcessAllowedMemoryNodes(
+        std::string_view status_text)
+    {
+        AllowedMemoryNodesObservation observation;
+        constexpr std::string_view field = "Mems_allowed_list:";
+        std::istringstream lines(std::string{status_text});
+        std::string line;
+        while (std::getline(lines, line))
+        {
+            const std::size_t found = line.find(field);
+            if (found == std::string::npos)
+                continue;
+            const std::string list = line.substr(found + field.size());
+            std::vector<int> ids;
+            std::size_t begin = 0;
+            while (begin <= list.size())
+            {
+                const std::size_t comma = list.find(',', begin);
+                const std::size_t end =
+                    comma == std::string::npos ? list.size() : comma;
+                std::string piece = list.substr(begin, end - begin);
+                piece.erase(0, piece.find_first_not_of(" \t"));
+                piece.erase(piece.find_last_not_of(" \t") + 1);
+                if (!piece.empty())
+                {
+                    const std::size_t dash = piece.find('-');
+                    int first = 0;
+                    int last = 0;
+                    if (dash == std::string::npos)
+                    {
+                        if (!parseNodeId(piece, last))
+                            return {}; // Malformed: keep Unknown.
+                        first = last;
+                    }
+                    else
+                    {
+                        if (piece.find('-', dash + 1) != std::string::npos ||
+                            !parseNodeId(piece.substr(0, dash), first) ||
+                            !parseNodeId(piece.substr(dash + 1), last) ||
+                            last < first)
+                        {
+                            return {}; // Malformed or reversed range: Unknown.
+                        }
+                        // A real machine has a handful of memory nodes; a
+                        // huge range is malformed input, not a topology.
+                        if (static_cast<unsigned>(last - first) > 65535u)
+                            return {};
+                    }
+                    for (int node = first; node <= last; ++node)
+                        ids.push_back(node);
+                }
+                if (comma == std::string::npos)
+                    break;
+                begin = comma + 1;
+            }
+            // A field present with zero id pieces is the parsed EMPTY set;
+            // only a missing field or a malformed piece stays Unknown.
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            observation.nodes = std::move(ids);
+            observation.outcome = observation.nodes.empty()
+                ? AllowedMemoryNodesOutcome::Empty
+                : AllowedMemoryNodesOutcome::Parsed;
+            return observation;
+        }
+        return observation; // Field absent: Unknown, not an empty set.
+    }
+
+    AllowedMemoryNodesObservation observeProcessAllowedMemoryNodes(
+        std::string_view status_path)
+    {
+        return parseProcessAllowedMemoryNodes(readTextFile(std::string(status_path)));
+    }
+
+    bool isProcessMemoryNodeAllowed(
+        const AllowedMemoryNodesObservation &allowed,
+        int memory_node) noexcept
+    {
+        // A negative node is the aggregate, intentionally unbound CPU backend
+        // (resolveCPUBackendNUMANode returns -1 when nothing is node-bound).
+        // It binds no memory anywhere, so no process restriction applies to
+        // it whatever the observation: Parsed, Empty or Unknown. Only exact
+        // NUMA-bound endpoints (node >= 0) are tested against the set.
+        if (memory_node < 0)
+            return true;
+        if (allowed.outcome == AllowedMemoryNodesOutcome::Unknown)
+            return true; // Unchanged behaviour: nothing parsed, nothing enforced.
+        if (allowed.outcome == AllowedMemoryNodesOutcome::Empty)
+            return false; // Every NUMA-bound endpoint is disallowed.
+        return std::binary_search(
+            allowed.nodes.begin(), allowed.nodes.end(), memory_node);
+    }
+
+    std::string describeAllowedMemoryNodes(
+        const AllowedMemoryNodesObservation &allowed)
+    {
+        if (allowed.outcome == AllowedMemoryNodesOutcome::Unknown)
+            return "unknown";
+        if (allowed.outcome == AllowedMemoryNodesOutcome::Empty)
+            return "none";
+        std::ostringstream os;
+        bool first_range = true;
+        for (std::size_t index = 0; index < allowed.nodes.size();)
+        {
+            const int first = allowed.nodes[index];
+            int last = first;
+            while (index + 1 < allowed.nodes.size() &&
+                   allowed.nodes[index + 1] == last + 1)
+            {
+                ++index;
+                last = allowed.nodes[index];
+            }
+            if (!first_range)
+                os << ',';
+            first_range = false;
+            if (first == last) os << first;
+            else os << first << '-' << last;
+            ++index;
+        }
+        return os.str();
+    }
+
+    std::string memoryNodeRestrictionReason(
+        const AllowedMemoryNodesObservation &allowed,
+        int requested_node)
+    {
+        if (isProcessMemoryNodeAllowed(allowed, requested_node))
+            return {};
+        std::ostringstream os;
+        os << "CPU endpoint requires memory node " << requested_node
+           << ", but this process is ";
+        if (allowed.outcome == AllowedMemoryNodesOutcome::Empty)
+            os << "allowed to allocate on no memory node";
+        else
+            os << "allowed to allocate only on memory node(s) "
+               << describeAllowedMemoryNodes(allowed);
+        os << " (memory-node restriction of this process, e.g. a cpuset); "
+           << "the endpoint cannot be installed";
+        return os.str();
     }
 } // namespace llaminar2

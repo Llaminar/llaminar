@@ -17,6 +17,7 @@
 #include "config/CliSpec.h"
 #include "planning/ClusterInventoryGatherer.h"
 #include "utils/Logger.h"
+#include <utility>
 
 #include "nlohmann/json.hpp"
 
@@ -434,13 +435,25 @@ namespace llaminar2
         }
 
         // Initialize devices and gather cluster inventory (local or MPI)
-        auto [session, early_exit] = CommandMPI::bootstrap({
-            .subcommand = name(),
-            .argc = argc,
-            .argv = argv,
-            .no_mpi_bootstrap = cfg.no_mpi_bootstrap,
-            .hostfile = cfg.hostfile,
-        });
+        std::optional<std::pair<CommandMPISession, std::optional<int>>> bootstrap;
+        try
+        {
+            bootstrap.emplace(CommandMPI::bootstrap({
+                .subcommand = name(),
+                .argc = argc,
+                .argv = argv,
+                .no_mpi_bootstrap = cfg.no_mpi_bootstrap,
+                .hostfile = cfg.hostfile,
+            }));
+        }
+        catch (const std::exception &error)
+        {
+            // Discovery admission runs in the rank itself; report the exact
+            // reason (for example a memory-node restriction) as a clean failure.
+            std::cerr << "Error: " << error.what() << '\n';
+            return 1;
+        }
+        auto [session, early_exit] = std::move(*bootstrap);
         if (early_exit.has_value())
             return *early_exit;
 

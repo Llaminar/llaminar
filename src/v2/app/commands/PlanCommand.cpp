@@ -19,6 +19,7 @@
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace llaminar2
 {
@@ -104,14 +105,26 @@ namespace llaminar2
 
         // Command bootstrap borrows this exact parsed policy. A second default
         // config would lose backend filters, CPU intent and MPI process bounds.
-        auto [session, early_exit] = CommandMPI::bootstrap({
-            .subcommand = name(),
-            .argc = argc,
-            .argv = argv,
-            .no_mpi_bootstrap = request.mpi_no_bootstrap,
-            .hostfile = request.hostfile,
-            .request = &request,
-        });
+        std::optional<std::pair<CommandMPISession, std::optional<int>>> bootstrap;
+        try
+        {
+            bootstrap.emplace(CommandMPI::bootstrap({
+                .subcommand = name(),
+                .argc = argc,
+                .argv = argv,
+                .no_mpi_bootstrap = request.mpi_no_bootstrap,
+                .hostfile = request.hostfile,
+                .request = &request,
+            }));
+        }
+        catch (const std::exception &error)
+        {
+            // Discovery admission runs in the rank itself (for example the
+            // memory-node restriction below); report it as a clean failure.
+            std::cerr << "Error: automatic planning failed: " << error.what() << '\n';
+            return 1;
+        }
+        auto [session, early_exit] = std::move(*bootstrap);
         if (early_exit.has_value()) return *early_exit;
 
         try

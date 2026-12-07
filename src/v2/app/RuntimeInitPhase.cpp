@@ -22,6 +22,7 @@
 #include "app/ChatTemplateResolver.h"
 #include "backends/BackendManager.h"
 #include "backends/ComputeBackend.h"
+#include "backends/HostMemoryCapacity.h"
 #include "backends/InventoryPrinter.h"
 #include "config/OrchestrationConfigParser.h"
 #include "execution/runner/IOrchestrationRunnerFactory.h"
@@ -271,8 +272,24 @@ namespace llaminar2
         // production inference cannot own.
         if (execution_rank)
         {
-            initCPUBackend(resolveCPUBackendNUMANode(
-                config, *execution_rank, execution_size, numa));
+            const int backend_node = resolveCPUBackendNUMANode(
+                config, *execution_rank, execution_size, numa);
+            // The rank itself will bind and allocate on this node, so the
+            // rank observes its own process restriction (a launcher's set
+            // does not speak for a rank on another host) and rejects before
+            // any weight is mapped or tensor allocated. Only exact
+            // NUMA-bound endpoints are tested: the aggregate backend (-1,
+            // nothing bound) is never restricted, an unknown set keeps
+            // today's behaviour, and a disallowed node that is merely
+            // visible never rejects a topology that uses only allowed nodes.
+            if (backend_node >= 0)
+            {
+                const std::string restriction = memoryNodeRestrictionReason(
+                    observeProcessAllowedMemoryNodes(), backend_node);
+                if (!restriction.empty())
+                    throw std::runtime_error(restriction);
+            }
+            initCPUBackend(backend_node);
         }
         else
         {

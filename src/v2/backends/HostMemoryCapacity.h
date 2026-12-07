@@ -14,7 +14,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace llaminar2
 {
@@ -107,4 +110,83 @@ namespace llaminar2
      *         otherwise the machine-wide `/proc/meminfo` observation.
      */
     [[nodiscard]] HostMemoryCapacityObservation observeIntegratedAcceleratorPool(int numa_node);
+    /**
+     * @brief Outcome of one allowed-memory-node observation.
+     *
+     * The three outcomes are deliberately distinct and must never be merged:
+     * a parsed non-empty set, a parsed EMPTY set (field present, no node), and
+     * unknown (file missing/unreadable, field absent, malformed text). An empty
+     * set is not unknown: every NUMA-bound endpoint is then disallowed.
+     */
+    enum class AllowedMemoryNodesOutcome : std::uint8_t
+    {
+        Parsed,  ///< `nodes` holds the ascending unique allowed node ids.
+        Empty,   ///< The field was present but contained no node id.
+        Unknown, ///< File missing/unreadable, field absent, or malformed text.
+    };
+
+    /**
+     * @brief One observation of the memory nodes this process may allocate on.
+     *
+     * Linux exposes the effective task restriction (for example a cpuset) as
+     * `Mems_allowed_list` in `/proc/self/status`. The observation is
+     * process-owned: a launcher's set never speaks for a rank on another host.
+     */
+    struct AllowedMemoryNodesObservation
+    {
+        AllowedMemoryNodesOutcome outcome = AllowedMemoryNodesOutcome::Unknown;
+        std::vector<int> nodes; ///< Ascending unique ids; valid when Parsed.
+    };
+
+    /**
+     * @brief Parse Linux `Mems_allowed_list` grammar from process status text.
+     *
+     * Compatible with the kernel nodemask list grammar (`0`, `0-1`, sparse
+     * `0,2-3`), surrounding whitespace tolerated. Exposed so device-free tests
+     * lock down the three outcomes; never a merged outcome.
+     *
+     * @param status_text Complete contents of a Linux process status file.
+     */
+    [[nodiscard]] AllowedMemoryNodesObservation parseProcessAllowedMemoryNodes(
+        std::string_view status_text);
+
+    /**
+     * @brief Observe the allowed memory nodes of this process.
+     *
+     * One self-status read; missing/unreadable file gives Unknown and no
+     * restriction (see isProcessMemoryNodeAllowed).
+     *
+     * @param status_path Process status file; override for tests only.
+     */
+    [[nodiscard]] AllowedMemoryNodesObservation observeProcessAllowedMemoryNodes(
+        std::string_view status_path = "/proc/self/status");
+
+    /**
+     * @brief Whether one memory node may be bound by this process.
+     *
+     * Unknown keeps today's behaviour (no restriction applied); a parsed EMPTY
+     * set disallows every NUMA-bound endpoint. Only the node asked about is
+     * tested: a disallowed node merely visible never rejects an allowed topology.
+     */
+    [[nodiscard]] bool isProcessMemoryNodeAllowed(
+        const AllowedMemoryNodesObservation &allowed,
+        int memory_node) noexcept;
+
+    /**
+     * @brief Compact `0,2-3` description of the observed allowed set.
+     * @return Ranges for Parsed, `none` for Empty, `unknown` for Unknown.
+     */
+    [[nodiscard]] std::string describeAllowedMemoryNodes(
+        const AllowedMemoryNodesObservation &allowed);
+
+    /**
+     * @brief Restriction reason for a requested memory node; empty when allowed.
+     *
+     * Names the requested node, the allowed set and the cause (memory-node
+     * restriction of this process, e.g. a cpuset). Never mentions Docker or
+     * seccomp, and never suggests substituting another endpoint.
+     */
+    [[nodiscard]] std::string memoryNodeRestrictionReason(
+        const AllowedMemoryNodesObservation &allowed,
+        int requested_node);
 } // namespace llaminar2

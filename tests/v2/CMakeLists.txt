@@ -3568,6 +3568,16 @@ add_v2_test(V2_Integration_IntegratedAcceleratorPoolCapacity
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_IntegratedAcceleratorPoolCapacity)
 
+# A placement on a memory node outside the process allowed set must fail early
+# and precisely instead of dying late in mbind/set_mempolicy with a misleading
+# Docker/seccomp hint. Device-free lock of the parser outcomes and decision.
+add_v2_test(V2_Integration_AllowedMemoryNodeRestriction
+    COMMAND $<TARGET_FILE:v2_unit_host_memory_capacity>
+        --gtest_filter=AllowedMemoryNodes.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;NUMA;Memory;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_AllowedMemoryNodeRestriction)
+
 # Test: DeviceWorkspaceManager - Per-device GPU workspace buffer management
 add_executable(v2_unit_device_workspace_manager unit/execution/local_execution/device/Test__DeviceWorkspaceManager.cpp)
 target_link_libraries(v2_unit_device_workspace_manager 
