@@ -655,7 +655,7 @@ namespace
     {
         if (m < TINY_PROJECTION_PREFILL_MIN_ROWS)
         {
-            if (m > 1 && n >= 64)
+            if (m > 1 && m <= 16 && n >= 64)
             {
                 if (m <= 8)
                     floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 8, Rows>

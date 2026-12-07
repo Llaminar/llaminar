@@ -3572,8 +3572,9 @@ namespace
         {
             const int q6_grid_x = (N + 127) / 128;
             const int q6_grid_y = (M + 15) / 16;
-            if (M >= 2 && static_cast<size_t>(q6_grid_x) * static_cast<size_t>(q6_grid_y) >=
-                              static_cast<size_t>(std::max(1, sm_count)) * 4u)
+            if (M >= 2 && (K >= 2048 || M >= 64) &&
+                static_cast<size_t>(q6_grid_x) * static_cast<size_t>(q6_grid_y) >=
+                    static_cast<size_t>(std::max(1, sm_count)) * 4u)
             {
                 llaminar2::cuda_native_quantised_dp_fast::nativeQuantisedGemvDirectPublishQ6Dp4a<<<
                     dim3(q6_grid_x, q6_grid_y, 1),
@@ -3601,8 +3602,12 @@ namespace
         }
         const int direct_grid_x = (N + 31) / 32;
         const int direct_grid_y = (M + 15) / 16;
-        if (M >= 2 && static_cast<size_t>(direct_grid_x) * static_cast<size_t>(direct_grid_y) >=
-                          static_cast<size_t>(std::max(1, sm_count)) * 4u)
+        bool bypass_counted_q8_verifier = false;
+        if constexpr (CB == 19 && std::is_same_v<Rows, llaminar2::DeviceRowRange>)
+            bypass_counted_q8_verifier = (M <= kQFNVocabularyTileRows) && (rows.countOwner() != nullptr);
+        if (M >= 2 && (K >= 2048 || M >= 64) && !bypass_counted_q8_verifier &&
+            static_cast<size_t>(direct_grid_x) * static_cast<size_t>(direct_grid_y) >=
+                static_cast<size_t>(std::max(1, sm_count)) * 4u)
         {
             nativeQuantisedGemvTensorCoreDirectPublish<CB><<<
                 dim3(direct_grid_x, direct_grid_y, 1),
@@ -4448,9 +4453,11 @@ namespace
                         return false;
 #endif
                     }
-                    // Wide vocabulary / LMHead projections (N >= 32768, M >= 2) saturate all SMs
-                    // with >= 4 waves on TensorCoreDirectPublish (0-ULP, zero KPAR partials, zero reduce).
-                    if (!grouped_tensor_core && M >= 2 && N >= 32768 && (K % BLOCK_K) == 0 &&
+                    // Wide vocabulary / LMHead projections (Q6_K/Q8_0 with N >= 32768, K >= 2048,
+                    // or M >= 64 shifted prefill) saturate all SMs with >= 4 waves on DirectPublish
+                    // (0-ULP, zero KPAR partials, zero reduce) without overriding smaller-K generated tables.
+                    if (!grouped_tensor_core && (CB == 8 || CB == 19 || M >= 64) &&
+                        M >= 2 && N >= 32768 && (K >= 2048 || M >= 64) && (K % BLOCK_K) == 0 &&
                         static_cast<size_t>((N + 31) / 32) >=
                             static_cast<size_t>(std::max(1, querySmCount(gemv_ctx))) * 4u)
                     {

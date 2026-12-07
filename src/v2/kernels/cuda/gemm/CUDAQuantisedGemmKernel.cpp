@@ -5083,10 +5083,15 @@ namespace llaminar2
                         {
                             if (uses_ordered_reducer == 0)
                             {
-                                // Direct/wide canonical M=1 policies reduce K in registers without
-                                // touching K-partition partials. Retain a single output row so
-                                // non-null workspace bindings stay valid without reserving unused KPAR scratch.
-                                kpar_bytes = static_cast<size_t>(n) * sizeof(float);
+                                // Direct/wide canonical M=1 policies have kb=1, but grouped
+                                // TensorCoreMma16 two-phase verifiers (e.g., IndependentCount or
+                                // smaller-K LM heads) still stage one K-partition across verifier
+                                // rows before ordered reduction. Size to exact 1 * planned_rows * N.
+                                const int planned_rows = std::min(m, kDefaultNativeQuantisedVerifierRowCapacity);
+                                const size_t planned_bytes =
+                                    static_cast<size_t>(std::max(1, planned_rows)) *
+                                    static_cast<size_t>(n) * sizeof(float);
+                                kpar_bytes = std::min(kpar_bytes, planned_bytes);
                             }
                             else if (planned_k_partitions > 0 && planned_k_partitions < k_groups)
                             {

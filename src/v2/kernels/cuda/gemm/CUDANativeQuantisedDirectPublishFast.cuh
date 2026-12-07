@@ -510,7 +510,7 @@ namespace llaminar2::cuda_native_quantised_dp_fast
             int row_base, active_m;
             while (rowWork.next(row_base, active_m))
             {
-                const int rc = active_m - row_base;
+                const int rc = min(16, active_m - row_base);
                 if (rc <= 8)
                     run_tile(std::integral_constant<int, 8>{}, row_base, rc);
                 else
