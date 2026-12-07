@@ -8549,8 +8549,70 @@ namespace llaminar2
             /** Immutable initial frontier selects sampling versus consumption. */
             sampling_math::DeviceGenerationLeadingRowDisposition ordinary_leading =
                 sampling_math::DeviceGenerationLeadingRowDisposition::PendingResponse;
+            /**
+             * @brief Flattened ordered-timeline executable for one homogeneous
+             *        hosted MTP draft-depth branch on `loop.stream`.
+             *
+             * Collapses acquire -> full/chained sidecars + draft publications ->
+             * verifier preparation + grouped verifier -> state/terminal-hidden
+             * publication -> release -> dispatch-ticket publication into a
+             * single flat HIP graph executable per depth (chunked only when the
+             * cumulative compute nodes exceed `kMaxRecordedGPUGraphComputeNodes`).
+             * Preserves complete capture identity via `source_captures` and
+             * `ticket_publisher_capture`.
+             */
+            struct HostedUnifiedBranchTransaction
+            {
+                std::vector<std::unique_ptr<IGPUGraphCapture>> chunks;
+                std::vector<const IGPUGraphCapture *> source_captures;
+                const IGPUGraphCapture *ticket_publisher_capture = nullptr;
+                size_t unconditional_fragment_count = 0;
+                bool includes_overlay_epoch_boundaries = false;
+                bool includes_ticket_publisher = false;
+
+                [[nodiscard]] bool valid() const noexcept
+                {
+                    if (chunks.empty() || unconditional_fragment_count == 0)
+                        return false;
+                    for (const auto &chunk : chunks)
+                    {
+                        if (!chunk || !chunk->hasExecutable())
+                            return false;
+                    }
+                    return true;
+                }
+
+                void reset() noexcept
+                {
+                    for (auto &chunk : chunks)
+                    {
+                        if (chunk)
+                            chunk->reset();
+                    }
+                    chunks.clear();
+                    source_captures.clear();
+                    ticket_publisher_capture = nullptr;
+                    unconditional_fragment_count = 0;
+                    includes_overlay_epoch_boundaries = false;
+                    includes_ticket_publisher = false;
+                }
+            };
+
             /** Exact semantic branch inventory for hosted heterogeneous replay. */
             std::vector<HostedDeviceGenerationFragment> hosted_fragments;
+            /** Flattened per-depth executables for homogeneous ROCm hosted MTP. */
+            std::array<
+                HostedUnifiedBranchTransaction,
+                sampling_math::DeviceGenerationPolicy::
+                        kMaximumSupportedDraftDepth +
+                    1>
+                hosted_unified_branches{};
+            bool hosted_unified_enabled = false;
+            /** Embedded ticket-publisher capture identity for reuse checks. */
+            const uint32_t *hosted_ticket_maintenance_due = nullptr;
+            const sampling_math::DeviceGenerationDispatchTicket *hosted_ticket_device_ptr = nullptr;
+            const sampling_math::DeviceGenerationDispatchTicket *hosted_mapped_ticket_device_ptr = nullptr;
+            const IRetainedGraphStorageBoundary *hosted_ticket_storage_boundary = nullptr;
             /** Flat source-fragment span owned by each legal draft depth. */
             std::array<
                 size_t,
@@ -8649,6 +8711,13 @@ namespace llaminar2
                 valid = false;
                 launched = false;
                 hosted_advance.reset();
+                for (auto &branch : hosted_unified_branches)
+                    branch.reset();
+                hosted_unified_enabled = false;
+                hosted_ticket_maintenance_due = nullptr;
+                hosted_ticket_device_ptr = nullptr;
+                hosted_mapped_ticket_device_ptr = nullptr;
+                hosted_ticket_storage_boundary = nullptr;
                 source_fragments.clear();
                 hosted_fragments.clear();
                 read_ahead_resources.reset();
@@ -9938,6 +10007,8 @@ namespace llaminar2
             last_device_generation_dispatch_ticket_;
         /** Typed scheduler/ticket/terminal lifecycle for hosted generation. */
         HostedDeviceGenerationCursor hosted_device_generation_cursor_{};
+        /** True while enqueueing ticket observation for a unified branch that already ran ticket_publisher. */
+        bool hosted_ticket_published_by_unified_branch_ = false;
 
         /**
          * @brief Device representation stored in a stochastic verifier row slot.

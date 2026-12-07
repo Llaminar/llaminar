@@ -440,3 +440,205 @@ TEST_P(PipelineMTPStateOwnership, FixedPipelineMTPRetainsPublicationGraphsThroug
 {
     runPublicMTPStreamingProof(MTPDepthPolicyMode::Fixed);
 }
+
+/**
+ * @test Single-device ROCm homogeneous MTP flattens every branch into one
+ *       ordered HIP graph executable on `loop.stream`, preserves bit-exact
+ *       greedy/stochastic tokens across fixed7/fixed15/dynamic depth modes and
+ *       request resets, and never recaptures across requests or seeds.
+ */
+TEST_P(PipelineMTPStateOwnership, SingleDeviceHostedUnifiedMTPTransactionReplay)
+{
+    if (GetParam() != "ROCm")
+        return;
+    PipelineMTPTestStartup startup;
+    initCPUBackend(-1);
+    const DeviceId device = DeviceId::rocm(0);
+    IBackend *const backend = getBackendFor(device);
+    ASSERT_NE(backend, nullptr);
+
+    for (const auto [mode, depth_val] : std::array<std::pair<MTPDepthPolicyMode, int>, 3>{{
+             {MTPDepthPolicyMode::Fixed, 7},
+             {MTPDepthPolicyMode::Fixed, 15},
+             {MTPDepthPolicyMode::Dynamic, 7},
+         }})
+    {
+        SCOPED_TRACE(::testing::Message()
+                     << "mode=" << static_cast<int>(mode) << " depth=" << depth_val);
+        OrdinaryGraphEvidence evidence("generation,forward_graph,mtp");
+        MTPRuntimeConfig mtp;
+        mtp.enabled = true;
+        mtp.verify_mode = MTPVerifyMode::SpeculativeSampling;
+        mtp.draft_tokens = depth_val;
+        mtp.graph_capacity_draft_tokens = depth_val;
+        mtp.depth_policy.mode = mode;
+        mtp.depth_policy.min_depth = 1;
+        mtp.depth_policy.max_depth = depth_val;
+        mtp.depth_policy.initial_depth = depth_val;
+        mtp.depth_policy.window_size = 1;
+        mtp.depth_policy.min_samples = 1;
+        mtp.depth_policy.cooldown_steps = 0;
+        mtp.depth_policy.promote_consecutive_windows = 1;
+
+        auto graph_config = stateConfig(device);
+        graph_config.n_layers = graph_config.total_n_layers = 1;
+        graph_config.layer_types.assign(1, "full_attention");
+        graph_config.kv_cache_precision = KVCachePrecision::FP16;
+        graph_config.max_seq_len = 512;
+        graph_config.mtp = mtp;
+        graph_config.prefix_cache.enabled = false;
+        graph_config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
+
+        auto graph = std::make_shared<OrdinaryDGOGraph>(graph_config);
+        auto owner = DeviceGraphOrchestrator::createForTest({
+            .model_ctx = MockModelContext::createMinimal(),
+            .graph_builder = graph,
+        });
+        auto &context = GPUDeviceContextPool::instance().getContext(device);
+        context.submitAndWait([&] {
+            ASSERT_TRUE(graph->table.ensureOnDevice(device, context.defaultStream()));
+            TransferEngine::publishDeviceWrite(&graph->table, device, context.defaultStream());
+            ASSERT_TRUE(owner->initializeInferenceStateFromArena(1, 512, device));
+        });
+        ASSERT_FALSE(HasFatalFailure());
+        owner->setFrozenWeightSet(makeOrdinaryMTPFrozenWeightSet(*graph, device));
+        ASSERT_TRUE(owner->materializeServingGraphFamilyWithoutLaunch({
+            .prefill_bucket_rows = {256},
+            .prefill_pad_token_id = 0,
+            .main_decode_graph = ServingMainDecodeGraphKind::HistoryBearingSerial,
+        }));
+
+        OrchestrationConfig config;
+        config.max_seq_len = 512;
+        config.prefill_max_bucket_size = 256;
+        config.mtp = mtp;
+        config.prefix_cache.enabled = false;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
+
+        RankExecutionPlan plan;
+        plan.primary_device = GlobalDeviceAddress::fromLocalDeviceId(device);
+        plan.runtime.max_seq_len = 512;
+        plan.runtime.mtp = mtp;
+        plan.runtime.prefix_cache = config.prefix_cache;
+
+        OrchestrationRunner runner(config, plan, std::move(owner));
+        for (const bool greedy : {true, false})
+        {
+            std::optional<std::array<double, 2>> retained_captures;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int repeat = 0; repeat < 6; ++repeat)
+            {
+                SCOPED_TRACE(::testing::Message() << "greedy=" << greedy << " repeat=" << repeat);
+                runner.clearCache();
+                SamplingParams law;
+                law.temperature = greedy ? 0.0F : 1.0F;
+                law.top_k = 4;
+                law.seed = 0xAA000001u + repeat;
+                runner.setSamplingParams(law);
+                runner.setStopTokens({});
+
+                int previous = (repeat * 5) % 32;
+                std::vector<int> prompt(256, previous);
+                ASSERT_TRUE(runner.prefill(prompt)) << runner.lastError();
+                int emitted = 0;
+                for (const int budget : {64, 17, 15, 32})
+                {
+                    runner.setDecodeStepTokenBudget(budget);
+                    const auto result = runner.decodeStep();
+                    ASSERT_TRUE(result.success()) << result.error;
+                    ASSERT_EQ(result.tokens.size(), static_cast<size_t>(budget));
+                    for (const auto token : result.tokens)
+                    {
+                        std::array<int, 4> support;
+                        for (int i = 0; i < 4; ++i)
+                            support[i] = (previous + i + 1) % 32;
+                        std::sort(support.begin(), support.end());
+                        const auto draw = sampling_math::mtp_spec_threshold_from_seed(
+                            law.seed, static_cast<int>(prompt.size()) + emitted, 0);
+                        previous = support[greedy ? 0 : std::min(3, static_cast<int>(draw * 4))];
+                        ASSERT_EQ(token, previous) << "position=" << emitted;
+                        ++emitted;
+                    }
+                    std::array<double, 2> observed{};
+                    for (const auto &record : PerfStatsCollector::snapshot())
+                    {
+                        if (record.domain != "mtp")
+                            continue;
+                        if (record.name == "speculative_state_publication_graph_materializations")
+                            observed[0] += record.value;
+                        if (record.name == "device_generation_loop_graph_materializations")
+                            observed[1] += record.value;
+                    }
+                    if (retained_captures)
+                    {
+                        EXPECT_EQ(observed, *retained_captures)
+                            << "Request reset / seed changes must reuse unified MTP graphs without recapture";
+                    }
+                    else
+                    {
+                        ASSERT_GT(observed[0], 0.0);
+                        ASSERT_GT(observed[1], 0.0);
+                        retained_captures = observed;
+                    }
+                }
+            }
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::cout << "[UnifiedMTPReplay] mode=" << static_cast<int>(mode)
+                      << " depth=" << depth_val << " greedy=" << greedy
+                      << " 6x128tok elapsed_us=" << elapsed_us << std::endl;
+        }
+
+        double unified_launches = 0.0;
+        double tx_submissions = 0.0;
+        double frag_submissions = 0.0;
+        double loop_reuses = 0.0;
+        double ticket_d2h = 0.0;
+        double ticket_observed = 0.0;
+        for (const auto &record : PerfStatsCollector::snapshot())
+        {
+            if (record.domain != "mtp")
+                continue;
+            if (record.name == "hosted_unified_transaction_launches")
+            {
+                unified_launches += record.value;
+                EXPECT_EQ(record.tags.at("chunks"), "1");
+                EXPECT_EQ(record.tags.at("includes_ticket_publisher"), "true");
+            }
+            else if (record.name == "hosted_device_generation_transaction_submissions")
+            {
+                tx_submissions += record.value;
+                EXPECT_EQ(record.tags.at("fragments"), "1");
+            }
+            else if (record.name == "hosted_device_generation_fragment_submissions")
+            {
+                frag_submissions += record.value;
+            }
+            else if (record.name == "device_generation_loop_graph_reuses")
+            {
+                loop_reuses += record.value;
+            }
+            else if (record.name == "device_generation_dispatch_ticket_d2h_submissions")
+            {
+                ticket_d2h += record.value;
+            }
+            else if (record.name == "device_generation_dispatch_tickets_observed")
+            {
+                ticket_observed += record.value;
+            }
+        }
+        std::cout << "[UnifiedMTPReplayStats] mode=" << static_cast<int>(mode)
+                  << " depth=" << depth_val
+                  << " unified_launches=" << unified_launches
+                  << " tx_submissions=" << tx_submissions
+                  << " frag_submissions=" << frag_submissions
+                  << " loop_reuses=" << loop_reuses
+                  << " ticket_d2h=" << ticket_d2h
+                  << " ticket_observed=" << ticket_observed << std::endl;
+        EXPECT_GT(unified_launches, 40.0);
+        EXPECT_EQ(unified_launches, tx_submissions);
+        EXPECT_EQ(frag_submissions, tx_submissions);
+        EXPECT_GT(loop_reuses, 10.0);
+        EXPECT_EQ(ticket_d2h, ticket_observed);
+    }
+}

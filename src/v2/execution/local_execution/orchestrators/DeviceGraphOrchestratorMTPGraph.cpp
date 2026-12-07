@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (22591..27487).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "../../../backends/GPUGraphComputeNodeBudget.h"
 
 namespace llaminar2
 {
@@ -2208,6 +2209,97 @@ namespace llaminar2
                                  IfDeviceSelectorAtLeast;
                   }));
 
+        struct UnifiedBranchPlan
+        {
+            std::vector<GPUOrderedTimelineStep> steps;
+            std::vector<const IGPUGraphCapture *> source_captures;
+            size_t unconditional_fragment_count = 0;
+        };
+        std::array<
+            UnifiedBranchPlan,
+            sampling_math::DeviceGenerationPolicy::kMaximumSupportedDraftDepth + 1>
+            unified_branch_plans{};
+        bool can_unify_hosted_branches =
+            hosted_execution &&
+            !moe_overlay_inference_transaction_coordinator_ &&
+            state_.device_id.is_rocm();
+        if (can_unify_hosted_branches)
+        {
+            for (int depth = minimum_draft_depth;
+                 depth <= maximum_draft_depth && can_unify_hosted_branches;
+                 ++depth)
+            {
+                const size_t branch_index = static_cast<size_t>(depth);
+                const size_t branch_offset = branch_offsets[branch_index];
+                const size_t branch_count = branch_fragment_counts[branch_index];
+                auto &plan = unified_branch_plans[branch_index];
+                plan.steps.reserve(branch_count + 1u);
+                plan.source_captures.reserve(branch_count);
+                for (size_t i = 0; i < branch_count; ++i)
+                {
+                    const auto &fragment =
+                        mtp_device_generation_loop_hosted_fragment_scratch_[branch_offset + i];
+                    if (fragment.execution != DeviceControlledLoopFragmentExecution::Always)
+                        continue;
+                    const IGPUGraphCapture *step_capture = nullptr;
+                    std::string template_error;
+                    switch (fragment.kind)
+                    {
+                    case HostedDeviceGenerationFragment::Kind::CapturedLocal:
+                    case HostedDeviceGenerationFragment::Kind::MoEOverlayEpochAcquire:
+                    case HostedDeviceGenerationFragment::Kind::MoEOverlayEpochRelease:
+                        step_capture = fragment.capture;
+                        break;
+                    case HostedDeviceGenerationFragment::Kind::MTPFullSidecarReplay:
+                        if (auto view = mtpSidecarDeviceLoopGraphTemplate(
+                                MTPSidecarCaptureRole::Full,
+                                request_count,
+                                &template_error))
+                        {
+                            step_capture = view->capture;
+                        }
+                        break;
+                    case HostedDeviceGenerationFragment::Kind::MTPChainedSidecarReplay:
+                        if (auto view = mtpSidecarDeviceLoopGraphTemplate(
+                                MTPSidecarCaptureRole::Chained,
+                                request_count,
+                                &template_error))
+                        {
+                            step_capture = view->capture;
+                        }
+                        break;
+                    case HostedDeviceGenerationFragment::Kind::MTPGroupedVerifierReplay:
+                        if (auto view = mtpAllPositionVerifierDeviceLoopGraphTemplate(
+                                request_count,
+                                depth + 1,
+                                sampling_mode,
+                                &template_error))
+                        {
+                            step_capture = view->capture;
+                        }
+                        break;
+                    default:
+                        step_capture = nullptr;
+                        break;
+                    }
+                    if (!step_capture || !step_capture->hasExecutable() ||
+                        step_capture->nodeCount() == 0u)
+                    {
+                        can_unify_hosted_branches = false;
+                        break;
+                    }
+                    plan.steps.push_back(GPUOrderedTimelineStep{
+                        .name = fragment.name ? fragment.name : "hosted_fragment",
+                        .capture = step_capture,
+                    });
+                    plan.source_captures.push_back(step_capture);
+                    ++plan.unconditional_fragment_count;
+                }
+                if (plan.unconditional_fragment_count == 0u)
+                    can_unify_hosted_branches = false;
+            }
+        }
+
         const bool source_identity_matches = hosted_execution
             ? (loop.hosted_fragments.size() == expected_fragment_count &&
                std::equal(
@@ -2229,6 +2321,41 @@ namespace llaminar2
                    {
                        return source.hasSameExecutionIdentity(candidate);
                    }));
+        bool unified_identity_matches = true;
+        if (hosted_execution)
+        {
+            unified_identity_matches =
+                loop.hosted_unified_enabled == can_unify_hosted_branches &&
+                loop.hosted_ticket_maintenance_due == maintenance_due_device &&
+                loop.hosted_ticket_device_ptr ==
+                    device_generation_storage_.dispatch_tickets_device &&
+                loop.hosted_ticket_storage_boundary ==
+                    retained_storage_boundary_.get();
+            if (unified_identity_matches && can_unify_hosted_branches)
+            {
+                for (int depth = minimum_draft_depth;
+                     depth <= maximum_draft_depth;
+                     ++depth)
+                {
+                    const size_t branch_index = static_cast<size_t>(depth);
+                    const auto &existing =
+                        loop.hosted_unified_branches[branch_index];
+                    const auto &expected = unified_branch_plans[branch_index];
+                    if (!existing.valid() ||
+                        existing.unconditional_fragment_count !=
+                            expected.unconditional_fragment_count ||
+                        existing.includes_overlay_epoch_boundaries !=
+                            include_overlay_epoch_boundaries ||
+                        !existing.includes_ticket_publisher ||
+                        existing.ticket_publisher_capture != loop.capture.get() ||
+                        existing.source_captures != expected.source_captures)
+                    {
+                        unified_identity_matches = false;
+                        break;
+                    }
+                }
+            }
+        }
         if (loop.valid && loop.capture->hasExecutable() &&
             loop.workspace_generation == generation &&
             loop.request_count == request_count &&
@@ -2246,7 +2373,8 @@ namespace llaminar2
             loop.ticket_conditioned_fragment_count ==
                 ticket_conditioned_fragment_count &&
             loop.execution_kind == desired_execution_kind &&
-            source_identity_matches)
+            source_identity_matches &&
+            unified_identity_matches)
         {
             PerfStatsCollector::addCounter(
                 "mtp",
@@ -2387,6 +2515,90 @@ namespace llaminar2
         if (!built)
         {
             return fail(construction_error);
+        }
+
+        if (can_unify_hosted_branches)
+        {
+            /*
+             * Flatten each homogeneous ROCm hosted MTP branch into one ordered
+             * HIP graph executable on `loop.stream` (including the final
+             * dispatch-ticket publication node). This eliminates inter-fragment
+             * launch gaps, cross-stream event bounces, and per-step sidecar /
+             * verifier host bookkeeping while preserving the exact producer DAG
+             * and complete capture identity.
+             */
+            auto &context =
+                GPUDeviceContextPool::instance().getContext(state_.device_id);
+            for (int depth = minimum_draft_depth;
+                 depth <= maximum_draft_depth;
+                 ++depth)
+            {
+                const size_t branch_index = static_cast<size_t>(depth);
+                auto &plan = unified_branch_plans[branch_index];
+                plan.steps.push_back(GPUOrderedTimelineStep{
+                    .name = "dispatch_ticket_publisher",
+                    .capture = loop.capture.get(),
+                });
+
+                auto &compiled = loop.hosted_unified_branches[branch_index];
+                compiled.reset();
+                compiled.source_captures = std::move(plan.source_captures);
+                compiled.ticket_publisher_capture = loop.capture.get();
+                compiled.unconditional_fragment_count =
+                    plan.unconditional_fragment_count;
+                compiled.includes_overlay_epoch_boundaries =
+                    include_overlay_epoch_boundaries;
+                compiled.includes_ticket_publisher = true;
+
+                size_t step_offset = 0u;
+                while (step_offset < plan.steps.size())
+                {
+                    size_t chunk_end = step_offset;
+                    size_t chunk_compute_nodes = 0u;
+                    while (chunk_end < plan.steps.size())
+                    {
+                        const IGPUGraphCapture *const step_cap =
+                            plan.steps[chunk_end].capture;
+                        const size_t step_nodes =
+                            step_cap->computeNodeCount() > 0u
+                                ? step_cap->computeNodeCount()
+                                : step_cap->nodeCount();
+                        if (chunk_end > step_offset &&
+                            chunk_compute_nodes + step_nodes >
+                                kMaxRecordedGPUGraphComputeNodes)
+                        {
+                            break;
+                        }
+                        chunk_compute_nodes += step_nodes;
+                        ++chunk_end;
+                    }
+
+                    auto chunk = context.createGraphCapture(loop.stream.get());
+                    const std::span<const GPUOrderedTimelineStep> chunk_span(
+                        plan.steps.data() + step_offset,
+                        chunk_end - step_offset);
+                    if (!chunk ||
+                        !chunk->buildOrderedTimelineTransaction(chunk_span) ||
+                        !chunk->instantiate())
+                    {
+                        loop.invalidateGraph();
+                        return fail(
+                            "hosted unified MTP branch graph compilation failed for depth " +
+                            std::to_string(depth));
+                    }
+                    compiled.chunks.push_back(std::move(chunk));
+                    step_offset = chunk_end;
+                }
+            }
+            loop.hosted_unified_enabled = true;
+        }
+        if (hosted_execution)
+        {
+            loop.hosted_ticket_maintenance_due = maintenance_due_device;
+            loop.hosted_ticket_device_ptr =
+                device_generation_storage_.dispatch_tickets_device;
+            loop.hosted_ticket_storage_boundary =
+                retained_storage_boundary_.get();
         }
 
         loop.source_fragments.clear();

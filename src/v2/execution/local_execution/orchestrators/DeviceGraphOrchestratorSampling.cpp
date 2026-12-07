@@ -2033,7 +2033,12 @@ namespace llaminar2
         // Admission already published the genuine native ticket with maintenance=0.
         // Replaying the completed-transaction publisher here would read a prior
         // maintenance predicate and manufacture a predecessor boundary.
-        if ((!hosted_device_generation_cursor_.admissionTicketPending() &&
+        // A unified hosted MTP branch also embeds `loop.capture` as its final
+        // node on `scheduler_stream`, so no second graph launch is needed.
+        const bool need_ticket_publisher_launch =
+            !hosted_device_generation_cursor_.admissionTicketPending() &&
+            !hosted_ticket_published_by_unified_branch_;
+        if ((need_ticket_publisher_launch &&
              !loop.capture->launchOnStream(scheduler_stream)) ||
             !backend->deviceToHostOnStream(
                 device_generation_dispatch_ticket_host_scratch_->tickets,
@@ -2419,8 +2424,15 @@ namespace llaminar2
             ordered_branch(
                 loop.hosted_fragments.data() + branch_offset,
                 branch_count);
-        const size_t selected_fragment_count =
-            selection.countSelected(ordered_branch);
+        const bool use_unified_branch =
+            ticket.complete == 0 &&
+            loop.hosted_unified_enabled &&
+            branch_index < loop.hosted_unified_branches.size() &&
+            loop.hosted_unified_branches[branch_index].valid();
+        const size_t selected_fragment_count = use_unified_branch
+            ? ((ticket.maintenance_due != 0 ? 1u : 0u) +
+               loop.hosted_unified_branches[branch_index].chunks.size())
+            : selection.countSelected(ordered_branch);
         if (loop.ordinary_sampling_identity &&
             !waitForDeviceResidentLogicalSequenceStateRowReuse(
                 loop.stream.get(), "ordinary_hosted_transaction_writer"))
@@ -2478,6 +2490,197 @@ namespace llaminar2
             ordered_branch(
                 loop.hosted_fragments.data() + branch_offset,
                 branch_count);
+        const bool use_unified_branch =
+            ticket.complete == 0 &&
+            loop.hosted_unified_enabled &&
+            branch_index < loop.hosted_unified_branches.size() &&
+            loop.hosted_unified_branches[branch_index].valid();
+        if (use_unified_branch)
+        {
+            const auto &unified = loop.hosted_unified_branches[branch_index];
+            const size_t maintenance_offset =
+                (ticket.maintenance_due != 0) ? 1u : 0u;
+            bool submitted = false;
+            const char *submitted_name = "hosted_unified_transaction";
+            if (maintenance_offset == 1u && fragment_index == 0u)
+            {
+                const auto &maintenance = ordered_branch.back();
+                submitted_name = maintenance.name ? maintenance.name
+                                                  : "device_moe_maintenance";
+                submitted =
+                    maintenance.execution ==
+                        DeviceControlledLoopFragmentExecution::
+                            IfDeviceWordNonZero &&
+                    maintenance.capture &&
+                    maintenance.capture->launchOnStream(loop.stream.get());
+            }
+            else
+            {
+                const size_t chunk_index = fragment_index - maintenance_offset;
+                if (chunk_index >= unified.chunks.size() ||
+                    !unified.chunks[chunk_index])
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch chunk index out of bounds index="
+                              << chunk_index << " chunks=" << unified.chunks.size());
+                    return false;
+                }
+                const bool track_overlay_epoch =
+                    unified.includes_overlay_epoch_boundaries &&
+                    static_cast<bool>(moe_overlay_epoch_execution_binding_);
+                const bool is_first_chunk = (chunk_index == 0u);
+                const bool is_last_chunk =
+                    (chunk_index + 1u == unified.chunks.size());
+                IBackend *const backend = track_overlay_epoch
+                    ? getBackendFor(state_.device_id)
+                    : nullptr;
+                const int ordinal = state_.device_id.gpu_ordinal();
+                if (track_overlay_epoch && is_first_chunk)
+                {
+                    if (!backend || !moe_overlay_epoch_released_event_)
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch lacks ExpertOverlay release event ownership");
+                        return false;
+                    }
+                    auto submission =
+                        moe_overlay_epoch_lease_lifecycle_->beginSubmission();
+                    const auto lease_state = submission.state();
+                    if (lease_state != MoEOverlayEpochLeaseState::Idle &&
+                        lease_state !=
+                            MoEOverlayEpochLeaseState::ReleasePublished)
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch overlaps another ExpertOverlay lease phase lease_state="
+                                  << moeOverlayEpochLeaseStateName(lease_state));
+                        return false;
+                    }
+                    if (lease_state ==
+                        MoEOverlayEpochLeaseState::ReleasePublished)
+                    {
+                        void *const release_stream =
+                            submission.publishedReleaseProducerStream();
+                        if (!release_stream)
+                        {
+                            LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch has no published ExpertOverlay release producer");
+                            return false;
+                        }
+                        if (release_stream != loop.stream.get() &&
+                            !backend->streamWaitEvent(
+                                loop.stream.get(),
+                                moe_overlay_epoch_released_event_.get(),
+                                ordinal))
+                        {
+                            LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch could not join prior ExpertOverlay release");
+                            return false;
+                        }
+                    }
+                    submitted = unified.chunks[chunk_index]->launchOnStream(
+                        loop.stream.get());
+                    if (!submitted)
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch launch failed on chunk 0 depth="
+                                  << ticket.next_draft_depth);
+                        return false;
+                    }
+                    moe_overlay_epoch_acquire_producer_stream_ =
+                        loop.stream.get();
+                    if (!submission.commit(
+                            MoEOverlayEpochLeaseState::HostedParent))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch could not commit HostedParent lease");
+                        std::terminate();
+                    }
+                    PerfStatsCollector::addCounter(
+                        "moe_overlay_epoch",
+                        "hosted_parent_acquires",
+                        1.0,
+                        "decode",
+                        state_.device_id.toString(),
+                        {{"parent", "hosted_device_generation_unified_branch"},
+                         {"blocking", "false"}});
+                }
+                else
+                {
+                    if (track_overlay_epoch &&
+                        moe_overlay_epoch_lease_lifecycle_->load() !=
+                            MoEOverlayEpochLeaseState::HostedParent)
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch continuation chunk lost HostedParent lease");
+                        return false;
+                    }
+                    submitted = unified.chunks[chunk_index]->launchOnStream(
+                        loop.stream.get());
+                }
+
+                if (submitted && track_overlay_epoch && is_last_chunk)
+                {
+                    auto submission =
+                        moe_overlay_epoch_lease_lifecycle_->beginSubmission();
+                    if (submission.state() !=
+                            MoEOverlayEpochLeaseState::HostedParent ||
+                        !backend || !moe_overlay_epoch_released_event_ ||
+                        !backend->recordEvent(
+                            moe_overlay_epoch_released_event_.get(),
+                            ordinal,
+                            loop.stream.get()))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch could not publish ExpertOverlay release event");
+                        std::terminate();
+                    }
+                    moe_overlay_epoch_acquire_producer_stream_ = nullptr;
+                    if (!submission.publishRelease(loop.stream.get()))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch could not publish ExpertOverlay release receipt");
+                        std::terminate();
+                    }
+                    PerfStatsCollector::addCounter(
+                        "moe_overlay_epoch",
+                        "hosted_parent_releases",
+                        1.0,
+                        "decode",
+                        state_.device_id.toString(),
+                        {{"parent", "hosted_device_generation_unified_branch"},
+                         {"blocking", "false"}});
+                }
+                if (submitted && is_last_chunk)
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "hosted_unified_transaction_launches",
+                        1.0,
+                        "decode",
+                        state_.device_id.toString(),
+                        {{"depth", std::to_string(ticket.next_draft_depth)},
+                         {"chunks", std::to_string(unified.chunks.size())},
+                         {"flattened_fragments",
+                          std::to_string(unified.unconditional_fragment_count)},
+                         {"includes_ticket_publisher",
+                          unified.includes_ticket_publisher ? "true" : "false"}});
+                }
+            }
+            if (!submitted)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted device-generation submission failed"
+                          << " device=" << state_.device_id.toString()
+                          << " fragment=" << submitted_name
+                          << " depth=" << ticket.next_draft_depth);
+                return false;
+            }
+            if (!loop.hosted_advance.recordSubmission(fragment_index))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted fragment could not advance its exact ordinal cursor");
+                std::terminate();
+            }
+            PerfStatsCollector::addCounterWithSequence(
+                "mtp",
+                "hosted_device_generation_fragment_submissions",
+                1.0,
+                {static_cast<uint64_t>(ticket.transaction_count)},
+                "decode",
+                state_.device_id.toString(),
+                {{"depth", std::to_string(ticket.next_draft_depth)},
+                 {"fragment_index", std::to_string(fragment_index)},
+                 {"fragment", submitted_name}});
+            return true;
+        }
         const HostedDeviceGenerationFragment *const selected =
             selection.selectOrdinal(ordered_branch, fragment_index);
         if (!selected)
@@ -2644,6 +2847,18 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] Ordinary hosted transaction could not publish logical state");
             std::terminate();
         }
+        const size_t branch_index =
+            static_cast<size_t>(ticket.next_draft_depth);
+        const bool used_unified_branch =
+            loop.hosted_unified_enabled &&
+            branch_index < loop.hosted_unified_branches.size() &&
+            loop.hosted_unified_branches[branch_index].valid();
+        const size_t reported_fragment_count = used_unified_branch
+            ? loop.hosted_advance.fragmentCount()
+            : loop.branch_fragment_counts[branch_index];
+        const bool ticket_already_published =
+            used_unified_branch &&
+            loop.hosted_unified_branches[branch_index].includes_ticket_publisher;
         if (!loop.hosted_advance.finish() ||
             !hosted_device_generation_cursor_.finishAdvance(
                 ticket.transaction_count,
@@ -2653,12 +2868,16 @@ namespace llaminar2
             std::terminate();
         }
         last_device_generation_dispatch_ticket_.reset();
-        if (!enqueueDeviceGenerationDispatchTicketObservation())
+        hosted_ticket_published_by_unified_branch_ = ticket_already_published;
+        const bool observation_enqueued =
+            enqueueDeviceGenerationDispatchTicketObservation();
+        hosted_ticket_published_by_unified_branch_ = false;
+        if (!observation_enqueued)
             return false;
         PerfStatsCollector::Tags submission_tags{
             {"depth", std::to_string(ticket.next_draft_depth)},
             {"entry_source", ticket.transaction_count == 0 ? "native_continue_response_admission" : "committed_transaction_ticket"},
-            {"fragments", std::to_string(loop.branch_fragment_counts[static_cast<size_t>(ticket.next_draft_depth)])},
+            {"fragments", std::to_string(reported_fragment_count)},
             {"dynamic_depth_source", "device_controller_ticket"}};
         if (ticket.transaction_count == 0)
         {
