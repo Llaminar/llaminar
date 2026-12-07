@@ -704,24 +704,12 @@ std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase
     const auto work = deepSeekV4HCWork(config_, device, stageRows);
     using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
     const auto live = work == Work::NativeCounted ? prefillCollectiveRows(device, rows) : std::nullopt;
-    // Freeze the family-level arithmetic contract of this operator once. The
-    // CUDA DeepSeek-V4 family runs the terminal head mix through the existing
-    // fixed-order stride-256 FP32 body at every M: M>1 through the typed
-    // MInvariantFixedOrder scope, and M=1 through the kernel's own M==1 branch
-    // on the same body. The frozen value is independent of any individual
-    // bucket width (never "whichever chunk ran last") and is the authority
-    // hashed into durable prefix identity so RAM/SSD terminal payloads cannot
-    // cross an arithmetic contract change.
-    const auto head_mix_family =
-        device.is_cuda() ? PrefillProjectionArithmetic::MInvariantFixedOrder
-                         : PrefillProjectionArithmetic::Ordinary;
-    if (config_.deepseek4_head_mix_arithmetic != head_mix_family &&
-        config_.deepseek4_head_mix_arithmetic == PrefillProjectionArithmetic::Ordinary)
-        config_.deepseek4_head_mix_arithmetic = head_mix_family;
-    // The M-invariant fixed-order policy applies to ordinary prefill only:
-    // the graph builder also constructs this operator at M=1 (single-row/cold
-    // graph), whose serial arithmetic already uses the fixed-order body via
-    // the existing M==1 branch and must not be re-declared here.
+    // The family-level arithmetic contract is frozen in the DeepSeekV4Graph
+    // constructor (single authority, same immutable config object the prefix
+    // identity hashes). Here only the per-call operator selection applies:
+    // the typed M-invariant scope is for ordinary prefill M>1; the M=1
+    // single-row/cold graph already takes the kernel's own fixed-order M==1
+    // branch on the same body and must not be re-declared.
     const std::string mixes = addDeepSeekV4MixGEMM(graph, "hc_head_mixes", head.fn, hidden, input_buffer_id,
         rows, device, live,
         (device.is_cuda() && rows > 1) ? PrefillProjectionArithmetic::MInvariantFixedOrder

@@ -2776,21 +2776,31 @@ TEST(Test__DiskPrefixStorageBackend,
             source.terminalLogitsBytes(), 0xaa);
         std::memcpy(source.terminal_logits, &legacy_word, 4);
 
-        auto disk = DiskPrefixStorageBackend::openShared(
-            archive, 256u, kModelArtifactIdentity, authority, &error);
-        ASSERT_NE(disk, nullptr) << error;
         PrefixArchiveWriteDisposition disposition;
-        ASSERT_TRUE(disk->writeBlock(source, nullptr, nullptr, &error, &disposition)) << error;
+        {
+            auto disk = DiskPrefixStorageBackend::openShared(
+                archive, 256u, kModelArtifactIdentity, authority, &error);
+            ASSERT_NE(disk, nullptr) << error;
+            ASSERT_TRUE(disk->writeBlock(source, nullptr, nullptr, &error, &disposition)) << error;
+        }
+        // ALL disk handles are closed before any reopen below.
         ASSERT_TRUE(ram.release(source));
 
-        // Contract-bearing lookup must MISS the legacy archive (RAM and disk).
+        // Contract-bearing lookup must MISS the legacy archive after a full
+        // handle closure + reopen (fresh index, no shared lifetime).
         const auto contract_key =
             makePrefixCacheKey(contract_fingerprint, 0, 0, 0, {1, 2});
-        EXPECT_FALSE(disk->captureLookupSource(contract_key, layout, &error).has_value());
-        EXPECT_FALSE(disk->beginHydration(contract_key, layout, &error).has_value());
+        {
+            auto disk = DiskPrefixStorageBackend::openShared(
+                archive, 256u, kModelArtifactIdentity, authority, &error);
+            ASSERT_NE(disk, nullptr) << error;
+            EXPECT_FALSE(disk->captureLookupSource(contract_key, layout, &error).has_value());
+            EXPECT_FALSE(disk->beginHydration(contract_key, layout, &error).has_value());
+        }
 
         // Exact-contract archive: same fingerprint → hit with byte-exact
-        // terminal logits, surviving a fresh reopen of the same archive.
+        // terminal logits, surviving a fresh reopen of the same archive with
+        // every previous handle closed.
         RamPrefixStorageBackend ram2(256u);
         auto fresh = ram2.allocate(contract_key, layout);
         ASSERT_TRUE(fresh.valid());
@@ -2798,7 +2808,12 @@ TEST(Test__DiskPrefixStorageBackend,
         std::fill_n(static_cast<uint8_t *>(fresh.terminal_logits),
             fresh.terminalLogitsBytes(), 0xbb);
         std::memcpy(fresh.terminal_logits, &contract_word, 4);
-        ASSERT_TRUE(disk->writeBlock(fresh, nullptr, nullptr, &error, &disposition)) << error;
+        {
+            auto disk = DiskPrefixStorageBackend::openShared(
+                archive, 256u, kModelArtifactIdentity, authority, &error);
+            ASSERT_NE(disk, nullptr) << error;
+            ASSERT_TRUE(disk->writeBlock(fresh, nullptr, nullptr, &error, &disposition)) << error;
+        }
         ASSERT_TRUE(ram2.release(fresh));
 
         {
@@ -2824,12 +2839,17 @@ TEST(Test__DiskPrefixStorageBackend,
             EXPECT_TRUE(std::all_of(restored.terminal_logits_storage->begin() + 4,
                 restored.terminal_logits_storage->end(),
                 [](uint8_t byte) { return byte == 0xbb; }));
-            // Restart-stability: a second reopen admits the same key once more.
+        }
+        {
+            // Restart-stability: reopened after every prior handle closes and
+            // admits the same key once more with byte-exact bytes.
             auto reopened_again = DiskPrefixStorageBackend::openShared(
                 archive, 256u, kModelArtifactIdentity, authority, &error);
             ASSERT_NE(reopened_again, nullptr) << error;
             auto again = reopened_again->captureLookupSource(contract_key, layout, &error);
             ASSERT_TRUE(again.has_value()) << error;
+            auto ticket = reopened_again->beginHydration(contract_key, layout, &error);
+            ASSERT_TRUE(ticket.has_value()) << error;
         }
     }
     std::filesystem::remove_all(directory);

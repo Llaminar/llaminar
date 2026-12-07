@@ -76,6 +76,20 @@ DeepSeekV4Graph::DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPI
         throw std::invalid_argument("DeepSeek-V4 graph requires an authenticated deepseek4 GGUF configuration");
     if (config_.default_device.is_rocm())
         throw std::invalid_argument(deepseek4::kROCmUnimplemented);
+    // Freeze the family-level arithmetic contract of the terminal head mix
+    // exactly once, here, before any graph build: the graph builder is the
+    // authoritative owner of that operator and its default device is the
+    // execution family. CUDA runs the fixed-order stride-256 FP32 body at
+    // every M (M>1 via the typed scope, M=1 via the kernel's own M==1 branch
+    // on the same body); every other family keeps shape-selected ordinary
+    // arithmetic. The frozen value is what prefix identity hashes (it is
+    // never keyed on whichever chunk executed last), and because it is set
+    // here the fingerprint builder reading graph_builder_->config() observes
+    // the same immutable object with no mutation-order dependence.
+    config_.deepseek4_head_mix_arithmetic =
+        config_.default_device.is_cuda()
+            ? PrefillProjectionArithmetic::MInvariantFixedOrder
+            : PrefillProjectionArithmetic::Ordinary;
     if (const auto &verifier = config_.deepseek_v4_verifier)
     {
         if (!(config_.default_device.is_cpu() || config_.default_device.is_cuda()) || verifier->geometry().device != config_.default_device ||

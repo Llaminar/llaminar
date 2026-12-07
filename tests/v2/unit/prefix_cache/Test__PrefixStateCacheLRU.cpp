@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "execution/prefix_cache/DiskPrefixStorageBackend.h"
+#include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "execution/prefix_cache/PrefixStateCache.h"
 #include "execution/prefix_cache/RamPrefixStorageBackend.h"
 #include "models/deepseek4/DeepSeekV4DSparkEndpointArchive.h"
@@ -2393,4 +2394,156 @@ TEST(Test__PrefixStateCacheLRU, DiskHintReconciliationPreservesSelectedSourceAft
     ASSERT_TRUE(restored.front().kv_storage);
     EXPECT_TRUE(std::all_of(restored.front().kv_storage->begin(),
         restored.front().kv_storage->end(), [](uint8_t byte) { return byte == 0x5a; }));
+}
+
+// ---------------------------------------------------------------------------
+// Durable terminal-payload identity through the production tier coordinator
+// ---------------------------------------------------------------------------
+
+/** @test The production PrefixStateCache (RAM index + coordinated disk tier)
+ * must MISS a terminal-payload archive published under the LEGACY fingerprint
+ * (head-mix contract field absent) and HIT the contract-bearing key with
+ * byte-exact terminal logits, with every disk backend handle closed before
+ * each reopen so no outstanding shared lifetime can mask the miss.
+ */
+TEST(Test__PrefixStateCacheLRU,
+     HeadMixContractLegacyMissAndNewKeyHitThroughCoordinator)
+{
+    const auto directory = tempDir();
+    const auto archive_path = directory / (std::string(kModelSha256) + ".kvcache");
+    {
+        // Real fingerprint values: legacy = pre-fix material (contract field
+        // ABSENT), contract = MInvariantFixedOrder field added.
+        std::vector<PrefixFingerprintField> legacy_fields{
+            {"activation_precision", "fp32"},
+            {"kv_cache_precision", "fp16"},
+            {"k_precision", "fp16"},
+            {"v_precision", "fp16"},
+            {"kv_layout", "0"},
+            {"block_size", "64"},
+            {"terminal_state", "mtp"},
+        };
+        appendProjectionArithmeticFingerprintFields(legacy_fields,
+            GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+        legacy_fields.push_back({"deepseek4_prefill_output_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
+        legacy_fields.push_back({"deepseek4_prefill_shared_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        legacy_fields.push_back({"deepseek4_prefill_query_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        auto contract_fields = legacy_fields;
+        appendDeepSeekV4HeadMixArithmeticFingerprintField(contract_fields,
+            PrefillProjectionArithmetic::MInvariantFixedOrder);
+        const uint64_t legacy_fingerprint =
+            hashPrefixFingerprintFields("runtime", legacy_fields);
+        const uint64_t contract_fingerprint =
+            hashPrefixFingerprintFields("runtime", contract_fields);
+        ASSERT_NE(legacy_fingerprint, contract_fingerprint);
+
+        const uint32_t legacy_word = 0x40cda8a9u;
+        const uint32_t contract_word = 0x40cd9c4eu;
+
+        auto make_layout = []() {
+            PrefixPayloadLayout layout;
+            layout.block_size = 1;
+            layout.fa_layers = 1;
+            layout.total_layers = 1;
+            layout.bytes_per_fa_layer_k = 8u;
+            layout.bytes_per_fa_layer_v = 8u;
+            layout.includes_terminal_logits = true;
+            layout.terminal_logits_bytes = 12u;
+            return layout;
+        };
+        const auto layout = make_layout();
+        const auto legacy_key =
+            makePrefixCacheKey(legacy_fingerprint, 0, 0, 0, {1});
+        const auto contract_key =
+            makePrefixCacheKey(contract_fingerprint, 0, 0, 0, {1});
+
+        std::string error;
+        {
+            // Publish the legacy block, then CLOSE the disk handle completely
+            // before any reopen (no shared lifetime can hide the miss).
+            auto disk = makeDiskBackend(directory, 1024u);
+            ASSERT_TRUE(disk->ready()) << error;
+            auto ram = std::make_shared<RamPrefixStorageBackend>(256u);
+            PrefixStateCache cache(256u, ram, disk);
+            auto legacy = ram->allocate(legacy_key, layout);
+            ASSERT_TRUE(legacy.valid());
+            ASSERT_TRUE(legacy.terminal_logits);
+            std::fill_n(static_cast<uint8_t *>(legacy.terminal_logits),
+                legacy.terminalLogitsBytes(), 0xaa);
+            std::memcpy(legacy.terminal_logits, &legacy_word, 4);
+            ASSERT_TRUE(insertAfterArchivePublication(cache, *disk, legacy));
+            ram->release(legacy);
+            ASSERT_TRUE(disk->waitForPersistence(&error)) << error;
+            cache.publishCompletedPersistence();
+            // Legacy key is resident in the RAM index at this point.
+            EXPECT_TRUE(cache.find(legacy_key).has_value());
+            // Contract key must be a RAM/coordinator MISS now (and below,
+            // after disk reopen, still a miss without stale terminal bytes).
+            EXPECT_FALSE(cache.find(contract_key).has_value());
+        }
+        // All handles went out of scope: the disk backend is fully closed.
+
+        {
+            // Contract-bearing block published through a fresh disk handle.
+            auto disk = makeDiskBackend(directory, 1024u);
+            ASSERT_TRUE(disk->ready()) << error;
+            auto ram = std::make_shared<RamPrefixStorageBackend>(256u);
+            PrefixStateCache cache(256u, ram, disk);
+            // The legacy block must not be discoverable after the production
+            // disk-entry restore pass: reopening the archive within the
+            // contract fingerprint shows no legacy record.
+            ASSERT_TRUE(cache.installDiscoveredDiskEntries(contract_fingerprint, layout, &error)) << error;
+            EXPECT_FALSE(cache.find(legacy_key).has_value());
+            auto fresh = ram->allocate(contract_key, layout);
+            ASSERT_TRUE(fresh.valid());
+            ASSERT_TRUE(fresh.terminal_logits);
+            std::fill_n(static_cast<uint8_t *>(fresh.terminal_logits),
+                fresh.terminalLogitsBytes(), 0xbb);
+            std::memcpy(fresh.terminal_logits, &contract_word, 4);
+            // Persist the contract record to the archive directly so the
+            // later reopen can discover it from disk (production harvest
+            // demotion semantics would also persist it, but an explicit
+            // writeBlock is the deterministic restore fixture here).
+            std::string write_error;
+            ASSERT_TRUE(disk->writeBlock(fresh, nullptr, nullptr, &write_error)) << write_error;
+            ram->release(fresh);
+            ASSERT_TRUE(disk->waitForPersistence(&error)) << error;
+            // Legacy must remain a miss under the contract fingerprint even
+            // with the archive fully written.
+            EXPECT_FALSE(cache.find(legacy_key).has_value());
+        }
+
+        {
+            // Reopen after every prior handle is closed: restart-stable hit,
+            // legacy remains a miss (no cross-contract restore). This mirrors
+            // the production lookup backoff path: disk metadata first, then the
+            // request-owned lookup plan selects and materializes the chosen
+            // source (DeviceGraphOrchestrator::lookupPrefix semantics).
+            auto disk = makeDiskBackend(directory, 1024u);
+            ASSERT_TRUE(disk->ready()) << error;
+            auto ram = std::make_shared<RamPrefixStorageBackend>(256u);
+            auto cache = std::make_shared<PrefixStateCache>(256u, ram, disk);
+            ASSERT_TRUE(cache->installDiscoveredDiskEntries(contract_fingerprint, layout, &error)) << error;
+            EXPECT_FALSE(cache->isDiskResident(legacy_key));
+            auto lookup = cache->beginLookup();
+            // Legacy fingerprint never selects; contract fingerprint does.
+            EXPECT_FALSE(lookup->selectLongest(legacy_fingerprint, 0, 0, 0, {1}).has_value());
+            auto selected = lookup->selectLongest(contract_fingerprint, 0, 0, 0, {1});
+            ASSERT_TRUE(selected.has_value()) << contract_key.toHex();
+            const auto restored = lookup->materialize({*selected});
+            ASSERT_EQ(restored.size(), 1u);
+            ASSERT_TRUE(restored.front().terminal_logits_storage);
+            uint32_t word = 0;
+            std::memcpy(&word, restored.front().terminal_logits_storage->data(), 4);
+            EXPECT_EQ(word, contract_word) << "restart terminal logits byte-exact";
+            EXPECT_TRUE(std::all_of(restored.front().terminal_logits_storage->begin() + 4,
+                restored.front().terminal_logits_storage->end(),
+                [](uint8_t byte) { return byte == 0xbb; }));
+
+        }
+    }
+    std::filesystem::remove_all(directory);
 }

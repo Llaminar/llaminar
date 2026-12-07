@@ -17772,6 +17772,19 @@ add_v2_test(V2_Integration_PrefixRichRestoreSectionOwnership_CPU
     LABELS "V2;Integration;ProductionTestPreflight;PrefixCache;PhysicalMemoryAuthority;Lifecycle;Regression;CPU"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixRichRestoreSectionOwnership_CPU)
+
+# Durable terminal-payload identity through the production tier coordinator:
+# RAM/disk lookup admission under the DeepSeek-V4 head-mix arithmetic
+# contract (legacy-absent miss, new-key hit with byte-exact terminal row,
+# restart-stable after all disk handles close).
+add_v2_test(V2_Integration_PrefixCacheHeadMixContractCoordinatorAdmission
+    COMMAND $<TARGET_FILE:v2_test_prefix_state_cache_lru>
+        --gtest_filter=Test__PrefixStateCacheLRU.HeadMixContractLegacyMissAndNewKeyHitThroughCoordinator
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;PrefixCache;RAM;Disk;Admission;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_PrefixCacheHeadMixContractCoordinatorAdmission)
 add_v2_test(V2_Integration_PrefixRestoreCapacityRetirement_CPU
     COMMAND $<TARGET_FILE:v2_test_prefix_state_cache_lru>
         --gtest_filter=Test__PrefixStateCacheLRU.AdmissionRetiresCompletedRestoreSourcesBeforePhysicalCapacity

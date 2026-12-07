@@ -10,16 +10,21 @@ focused regression fixtures (320 KB total).
 - Base model organization: `Deepseek Ai`
 - Base model repo: `https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`
 - Quantization: unsloth (`UD-IQ3_XXS`), repo metadata `general.repo_url=https://huggingface.co/unsloth`
-- License (GGUF `general.license`): **mit**
+- License: the originating model repository's `LICENSE` file is the MIT
+  license text with the verbatim notice `Copyright (c) 2023 DeepSeek`
+  (fetched from
+  `https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/raw/main/LICENSE`).
+  The redistributed copy in `LICENSES/` is the identical text. The GGUF
+  `general.license=mit` metadata agrees.
 
 ## Files
 
 - `output_hc_fn_weight.f32` — 4×16,384 little-endian FP32 values = the
   `output_hc_fn.weight` tensor of that model (DSV4 terminal head-mix matrix
   `[4, 16384]`), read from shard 2 of the GGUF. Original model weight slice,
-  redistributed under the MIT notice in
-  `LICENSES/DeepSeek-V4-Flash-Vision-Exp-MIT.txt` (required by the MIT
-  copyright/permission notice condition). sha256
+  redistributed together with the verbatim originating MIT notice in
+  `LICENSES/DeepSeek-V4-Flash-Vision-Exp-MIT.txt` (the MIT condition requires
+  the copyright + permission notice to accompany copies). sha256
   `95041712a501c5321d67139289c05fd783a20e8294d95a82ae3f03f422df4e8a`.
 
 - `hc_headmix_synthetic_row.f32` — 16,384 little-endian FP32 values generated

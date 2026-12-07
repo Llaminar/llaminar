@@ -19,6 +19,7 @@
 #include "tensors/Tensors.h"
 #include "utils/MPIContext.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
 #include "models/deepseek4/DeepSeekV4VerifierBankGraph.h"
@@ -502,5 +503,73 @@ TEST(DeepSeekV4CPUVerifierTargetGraphContract, RefusesAnOrdinaryOrUnboundTargetF
     input.token_ids = tokens.data();
     input.position_ids = positions.data();
     EXPECT_THROW((void)verifier.buildForwardGraph(input, output), std::invalid_argument); // No original committed cache.
+}
+/**
+ * @test The production graph builder freezes the family-level terminal
+ * head-mix arithmetic contract at construction, and the production prefix
+ * fingerprint records exactly that frozen value through the same typed
+ * authority. CUDA families use MInvariantFixedOrder; CPU families stay
+ * Ordinary; the value never depends on an individual bucket M. This drives the
+ * real DeepSeekV4Graph + DeepSeekV4GraphConfigBuilder path used in production
+ * (the same default-device flow InferenceRunnerFactory wires), not a
+ * hand-authored field list.
+ */
+TEST(DeepSeekV4CPUVerifierTargetGraphContract, HeadMixArithmeticFreezesPerFamilyAtConstruction)
+{
+    const auto populate = [](DeviceId device) {
+        GraphConfig config;
+        config.default_device = device;
+        config.max_seq_len = 256;
+        DeepSeekV4GraphConfigBuilder::populateFromDirectory(deepSeekV4MetadataFixture(), config);
+        return config;
+    };
+
+    // CUDA family: frozen MInvarariantFixedOrder, visible through the same
+    // config() the prefix fingerprint builder reads, with no per-bucket M.
+    {
+        auto config = populate(DeviceId::cuda(0));
+        DeepSeekV4Graph cuda_graph(config);
+        EXPECT_EQ(cuda_graph.config().deepseek4_head_mix_arithmetic,
+                  PrefillProjectionArithmetic::MInvariantFixedOrder);
+        std::vector<PrefixFingerprintField> runtime{
+            {"activation_precision", "fp32"},
+            {"kv_cache_precision", "fp16"},
+            {"k_precision", "fp16"},
+            {"v_precision", "fp16"},
+            {"kv_layout", "0"},
+            {"block_size", "64"},
+            {"terminal_state", "mtp"},
+        };
+        appendProjectionArithmeticFingerprintFields(runtime,
+            GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+        runtime.push_back({"deepseek4_prefill_output_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
+        runtime.push_back({"deepseek4_prefill_shared_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        runtime.push_back({"deepseek4_prefill_query_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        appendDeepSeekV4HeadMixArithmeticFingerprintField(runtime,
+            cuda_graph.config().deepseek4_head_mix_arithmetic);
+        const auto &field = *std::find_if(runtime.begin(), runtime.end(),
+            [](const auto &f) { return f.name == "deepseek4_head_mix_arithmetic"; });
+        EXPECT_EQ(field.value, "m-invariant-fixed-order-stride256-v1");
+        // The contract is family-level: no field carries a bucket M.
+        for (const auto &f : runtime)
+            EXPECT_NE(f.name, "m");
+    }
+
+    // CPU family: stays Ordinary (shape-selected), never declared M-invariant.
+    {
+        auto config = populate(DeviceId::cpu());
+        DeepSeekV4Graph cpu_graph(config);
+        EXPECT_EQ(cpu_graph.config().deepseek4_head_mix_arithmetic,
+                  PrefillProjectionArithmetic::Ordinary);
+        // Non-CUDA families keep the exact prior runtime material: appending
+        // the head-mix authority with Ordinary yields a distinct key from the
+        // CUDA contract but must still be the documented stable name.
+        EXPECT_EQ(std::string(prefillProjectionArithmeticName(
+                      PrefillProjectionArithmetic::Ordinary)),
+            "shape-selected-cublas-v1");
+    }
 }
 } // namespace llaminar2::test

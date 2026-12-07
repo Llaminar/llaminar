@@ -1,13 +1,6 @@
 MIT License
 
-Copyright (c) 2025 DeepSeek AI and the DeepSeek-V4-Flash-Vision-Exp
-contributors (base model), and Quantization authors (unsloth) for the
-UD-IQ3_XXS quantized release.
-
-This license accompanies the redistributed numeric weight slice
-`output_hc_fn_weight.f32` (the `output_hc_fn.weight` tensor of
-DeepSeek-V4-Flash-Vision-Exp-UD-IQ3_XXS-00001-of-00004.gguf), as declared
-by the GGUF metadata `general.license = mit`.
+Copyright (c) 2023 DeepSeek
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
