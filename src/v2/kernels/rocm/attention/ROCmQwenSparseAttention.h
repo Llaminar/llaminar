@@ -17,6 +17,15 @@ namespace llaminar2::qwen4exp
  */
 void rocmQwenSparseIndexer(const QwenSparseIndexer &params, hipStream_t stream);
 /**
+ * @brief Single-launch fused ProvenNoRanking (`v <= 2051`) pool preparation + identity selection.
+ * @param params Persistent device bindings with `query_demand == ProvenNoRanking`.
+ * @param stream Exact non-default HIP producer/consumer stream.
+ * @details Executes `preparePoolBlock` and identity token emission (`output[t] = t`, `selected_count`)
+ * in parallel across disjoint 128-thread CTAs with 512 B LDS (eliminating the second launch and 42 KiB
+ * LDS reservation of `selectPoolsBounded<1024,1024>` while preserving 0 differing output bits).
+ */
+void rocmQwenSparseIndexerProvenNoRankingFused(const QwenSparseIndexer &params, hipStream_t stream);
+/**
  * @brief Select immutable stored FP32 scores with an explicit private candidate.
  * @param params Original device replay, admitted score/output banks and selection policy.
  * @param stream Exact non-default producer/consumer stream, retained by the caller.

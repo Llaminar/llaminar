@@ -412,6 +412,63 @@ __global__ __launch_bounds__(256, 4) void scorePoolsSingleRow(QwenSparseIndexer 
     if (tid < n_out)
         p.scores[std::size_t(row) * p.block_capacity + (k_start + tid)] = sOut[tid];
 }
+
+/**
+ * @brief Single-launch fused ProvenNoRanking (`v <= 2051`) pool preparation + identity selection.
+ * @details First `pool_blocks` CTAs execute `preparePoolBlock` (bit-exact with `preparePools`);
+ * remaining `select_rows` CTAs execute identity selection (`output[t] = t`, `selected_count = visible`)
+ * with 512 B total LDS (zero 42 KiB bounded-storage reservation, zero inter-kernel launch gap).
+ */
+__global__ __launch_bounds__(128, 4) void preparePoolsAndNoRankingSelect(
+    const QwenSparseIndexer p)
+{
+    const int pool_blocks = (p.row_capacity + 6) / 4;
+    const int physical_block = int(blockIdx.x);
+    __shared__ float shared[128];
+    if (physical_block < pool_blocks)
+    {
+        rocm_sparse_detail::preparePoolBlock(p, physical_block, shared);
+        return;
+    }
+    const auto r = rocm_sparse_detail::indexerReplay(p);
+    rocm_sparse_detail::require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    const int tid = int(threadIdx.x);
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : (physical_block - pool_blocks);
+    if (row < 0 || row >= p.row_capacity)
+        return;
+    if (row >= r.live_rows)
+    {
+        if (tid == 0)
+        {
+            p.selected_count[row] = 0;
+            if (p.selection_observations)
+                p.selection_observations[row] = {0, 0, 0, 0};
+        }
+        return;
+    }
+    const int visible = r.prefix_tokens + row + 1;
+    rocm_sparse_detail::require(visible <= QwenSparseSelected);
+    auto *output = p.selected + std::size_t(row) * QwenSparseSelected;
+    for (int token = tid; token < visible; token += 128)
+        output[token] = token;
+    if (tid == 0)
+    {
+        p.selected_count[row] = visible;
+        if (p.selection_observations)
+            p.selection_observations[row] = {0, 0, 0, 0};
+    }
+}
+}
+void rocmQwenSparseIndexerProvenNoRankingFused(const QwenSparseIndexer &p, hipStream_t stream)
+{
+    requireStream(stream);
+    validateQwenSparseIndexer(p);
+    if (p.query_demand != QwenSparseQueryDemand::ProvenNoRanking)
+        throw std::invalid_argument("rocmQwenSparseIndexerProvenNoRankingFused requires ProvenNoRanking");
+    const auto preparation = qwenSparsePreparationGrid(p.row_capacity);
+    const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
+    preparePoolsAndNoRankingSelect<<<preparation.pool_blocks + select_rows, 128, 0, stream>>>(p);
+    checkLaunch();
 }
 void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
 {
@@ -739,7 +796,14 @@ class ROCmQwenSparseAttentionKernels final : public IQwenSparseAttentionKernels
 {
 public:
     /** @copydoc IQwenSparseAttentionKernels::indexer */
-    void indexer(const QwenSparseIndexer &p, void *stream) const override { rocmQwenSparseIndexer(p, static_cast<hipStream_t>(stream)); }
+    void indexer(const QwenSparseIndexer &p, void *stream) const override
+    {
+        auto hipStream = static_cast<hipStream_t>(stream);
+        if (p.query_demand == QwenSparseQueryDemand::ProvenNoRanking)
+            rocmQwenSparseIndexerProvenNoRankingFused(p, hipStream);
+        else
+            rocmQwenSparseIndexer(p, hipStream);
+    }
     /** @copydoc IQwenSparseAttentionKernels::attention */
     void attention(const QwenSparseAttention &p, void *stream) const override { rocmQwenSparseAttention(p, static_cast<hipStream_t>(stream)); }
     /** @copydoc IQwenSparseAttentionKernels::prepareReplay */

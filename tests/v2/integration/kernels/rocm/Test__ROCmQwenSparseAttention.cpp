@@ -1454,5 +1454,143 @@ TEST(ROCmQwenSparseAttention, FP16PrefillFA2Sparse1RowBitExactReplay)
         ASSERT_EQ(std::memcmp(outFull.data(), outAgain.data(), outFull.size() * sizeof(float)), 0) << tp.name;
     }
 }
+
+/**
+ * @test Bit-exact replay of single-launch fused ProvenNoRanking (`preparePoolsAndNoRankingSelect`)
+ *       and 2-barrier `prepareHead` across M={1,8,16,64}, N={595,2048,2051}, representations
+ *       {FP32,FP16,BF16}, rotary_dim={32,64,128}, AnalyticTheta & TablePlanes, terminal_row_only,
+ *       and large-to-small partial/empty replay (`live = M -> 3 -> 0 -> M`) on one captured graph.
+ */
+TEST(ROCmQwenSparseAttention, ProvenNoRankingFusedBitExactReplay)
+{
+    struct CapturedGraph final
+    {
+        hipStream_t stream = nullptr;
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        explicit CapturedGraph(hipStream_t s) : stream(s) {}
+        ~CapturedGraph()
+        {
+            if (stream) (void)hipStreamSynchronize(stream);
+            if (exec) (void)hipGraphExecDestroy(exec);
+            if (graph) (void)hipGraphDestroy(graph);
+        }
+        void launch()
+        {
+            check(hipGraphLaunch(exec, stream));
+            check(hipStreamSynchronize(stream));
+        }
+    };
+
+    struct Spec
+    {
+        const char *name;
+        int rowCap;
+        int prefix;
+        int cap;
+        QwenSparseScalar repr;
+        int rotaryDim;
+        bool analytic;
+        bool terminalOnly;
+        std::vector<int> liveSeq;
+    };
+    const std::vector<Spec> specs = {
+        {"M1_N595_FP32_R64",     1,  594, 2048, QwenSparseScalar::FP32,  64, true,  false, {1, 0, 1}},
+        {"M8_N2048_FP32_R64",    8, 2040, 2048, QwenSparseScalar::FP32,  64, true,  false, {8, 3, 0, 8}},
+        {"M8_N2051_FP16_R64",    8, 2043, 2051, QwenSparseScalar::FP16,  64, false, false, {8, 5, 0}},
+        {"M16_N2048_BF16_R32",  16, 2032, 2048, QwenSparseScalar::BF16,  32, false, false, {16, 7}},
+        {"M16_N2048_FP32_R128", 16, 2032, 2048, QwenSparseScalar::FP32, 128, false, false, {16, 4}},
+        {"M64_N2048_TermOnly",  64, 1984, 2048, QwenSparseScalar::FP32,  64, true,  true,  {64, 17, 0, 64}},
+    };
+
+    for (const auto &sp : specs)
+    {
+        Fixture ref(sp.rowCap, sp.prefix, sp.cap, sp.repr);
+        Fixture fus(sp.rowCap, sp.prefix, sp.cap, sp.repr);
+        Buffer<QwenSparseSelectionObservation> refObs(sp.rowCap), fusObs(sp.rowCap);
+
+        auto configure = [&](Fixture &fx, QwenSparseSelectionObservation *obsPtr) {
+            auto idx = fx.indexer;
+            idx.query = nullptr;
+            idx.query_norm = nullptr;
+            idx.prepared_query = nullptr;
+            idx.scores = nullptr;
+            idx.query_demand = QwenSparseQueryDemand::ProvenNoRanking;
+            idx.pool_selection = sp.rowCap <= 16 ? QwenSparsePoolSelection::Bounded1024_1024
+                                                 : QwenSparsePoolSelection::Bounded512_512;
+            idx.rotary_dim = sp.rotaryDim;
+            idx.terminal_row_only = sp.terminalOnly;
+            idx.selection_observations = obsPtr;
+            if (sp.analytic)
+            {
+                idx.rotary_source = QwenSparseRotarySource::AnalyticTheta;
+                idx.rope_theta = 10000000.0f;
+                idx.inverse_frequencies = makeQwenSparsePowerFrequencies(idx.rope_theta, sp.rotaryDim);
+                idx.cosine = nullptr;
+                idx.sine = nullptr;
+            }
+            return idx;
+        };
+
+        auto refIdx = configure(ref, refObs.data);
+        auto fusIdx = configure(fus, fusObs.data);
+        // For TablePlanes with rotaryDim != 64 (Fixture allocates width=32 pairs), supply exact plane width.
+        std::vector<float> hCos(std::size_t(refIdx.position_capacity) * (sp.rotaryDim / 2), 0.75f);
+        std::vector<float> hSin(std::size_t(refIdx.position_capacity) * (sp.rotaryDim / 2), 0.25f);
+        Buffer<float> dCosRef(hCos.size()), dSinRef(hSin.size()), dCosFus(hCos.size()), dSinFus(hSin.size());
+        if (!sp.analytic && sp.rotaryDim != 64)
+        {
+            dCosRef.upload(hCos.data(), ref.stream);
+            dSinRef.upload(hSin.data(), ref.stream);
+            dCosFus.upload(hCos.data(), fus.stream);
+            dSinFus.upload(hSin.data(), fus.stream);
+            refIdx.cosine = dCosRef.data; refIdx.sine = dSinRef.data;
+            fusIdx.cosine = dCosFus.data; fusIdx.sine = dSinFus.data;
+        }
+
+        // Capture fused ProvenNoRanking graph and assert EXACTLY 1 kernel node!
+        CapturedGraph capFus(fus.stream);
+        check(hipStreamBeginCapture(fus.stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseIndexerProvenNoRankingFused(fusIdx, fus.stream);
+        check(hipStreamEndCapture(fus.stream, &capFus.graph));
+        std::size_t nodeCount = 0;
+        check(hipGraphGetNodes(capFus.graph, nullptr, &nodeCount));
+        ASSERT_EQ(nodeCount, 1u) << sp.name;
+        check(hipGraphInstantiate(&capFus.exec, capFus.graph, nullptr, nullptr, 0));
+
+        const std::vector<float> poolPoison(ref.pools.size, -71.0f);
+        const std::vector<std::int32_t> selPoison(ref.selected.size, -77);
+        const std::vector<std::int32_t> cntPoison(ref.count.size, -99);
+        for (const int live : sp.liveSeq)
+        {
+            ref.pools.upload(poolPoison.data(), ref.stream);
+            ref.selected.upload(selPoison.data(), ref.stream);
+            ref.count.upload(cntPoison.data(), ref.stream);
+            fus.pools.upload(poolPoison.data(), fus.stream);
+            fus.selected.upload(selPoison.data(), fus.stream);
+            fus.count.upload(cntPoison.data(), fus.stream);
+            ref.replay = {sp.prefix, live, 17};
+            fus.replay = {sp.prefix, live, 17};
+            ref.state.upload(&ref.replay, ref.stream);
+            fus.state.upload(&fus.replay, fus.stream);
+            check(hipStreamSynchronize(ref.stream));
+            check(hipStreamSynchronize(fus.stream));
+
+            rocmQwenSparseIndexer(refIdx, ref.stream);
+            check(hipStreamSynchronize(ref.stream));
+            capFus.launch();
+
+            const auto pRef = ref.pools.download(ref.stream), pFus = fus.pools.download(fus.stream);
+            const auto sRef = ref.selected.download(ref.stream), sFus = fus.selected.download(fus.stream);
+            const auto cRef = ref.count.download(ref.stream), cFus = fus.count.download(fus.stream);
+            ASSERT_EQ(std::memcmp(pRef.data(), pFus.data(), pRef.size() * sizeof(float)), 0)
+                << sp.name << " live=" << live << " pooled_keys bit mismatch";
+            ASSERT_EQ(std::memcmp(sRef.data(), sFus.data(), sRef.size() * sizeof(std::int32_t)), 0)
+                << sp.name << " live=" << live << " selected bit mismatch";
+            ASSERT_EQ(std::memcmp(cRef.data(), cFus.data(), cRef.size() * sizeof(std::int32_t)), 0)
+                << sp.name << " live=" << live << " selected_count bit mismatch";
+        }
+    }
+}
 } // namespace llaminar2::qwen4exp::ROCmQwenSparseAttention
 #endif
