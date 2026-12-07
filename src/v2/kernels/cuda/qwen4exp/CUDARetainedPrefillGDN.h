@@ -161,6 +161,13 @@ namespace llaminar2::cuda::retained_prefill_gdn
             off[idx] = cur;
             cur = alignUp64(cur + bytes);
         };
+        // Region A1 (Phases 3b..4 & 6d..7 Q8 staging): strictly dead during Phases 5..6b (WY recurrence)!
+        alloc(7, M * max_q8_dim * sizeof(std::int8_t));
+        alloc(8, M * (max_q8_dim / 32u) * sizeof(float));
+        alloc(9, M * (max_q8_dim / 32u) * 4u * sizeof(std::int16_t));
+        const std::size_t q8_end = cur;
+
+        // Region A2 (Phases 1..3a HC Write/Norm/Down/Up — disjoint from Region A1 during Phase 3a, dead after Phase 3b):
         alloc(0, M * (4u * H) * sizeof(std::int8_t));
         alloc(1, M * (4u * H / 32u) * sizeof(float));
         alloc(2, M * (4u * H / 32u) * 4u * sizeof(std::int16_t));
@@ -168,16 +175,19 @@ namespace llaminar2::cuda::retained_prefill_gdn
         alloc(4, M * (R / 32u) * sizeof(float));
         alloc(5, M * R * sizeof(std::int8_t));
         alloc(6, M * (R / 32u) * sizeof(float));
-        alloc(7, M * max_q8_dim * sizeof(std::int8_t));
-        alloc(8, M * (max_q8_dim / 32u) * sizeof(float));
-        alloc(9, M * (max_q8_dim / 32u) * 4u * sizeof(std::int16_t));
+        const std::size_t region_a_end = cur;
+
+        // Region B (Phases 5..6b GDN WY recurrence): strictly disjoint from BOTH Region A1 (7..9) AND Region A2 (0..6)!
+        // In Phase 7, ssm_out Split-K partials start at `off[0]` (= `q8_end`, strictly disjoint from `7..9`)!
+        cur = 0u;
         alloc(10, M * nk * 128u * sizeof(float));
         alloc(11, M * nk * 128u * sizeof(float));
         alloc(12, nv * nchunks * 64u * sizeof(float));
         alloc(13, nv * M * 128u * sizeof(float));
         alloc(14, nv * M * 128u * sizeof(float));
         alloc(15, nv * nchunks * 64u * 64u * sizeof(float));
-        return cur;
+        (void)q8_end;
+        return (cur > region_a_end) ? cur : region_a_end;
     }
 
     /** @brief Required overlaid scratch bytes for CUDA Prefill GDN. */

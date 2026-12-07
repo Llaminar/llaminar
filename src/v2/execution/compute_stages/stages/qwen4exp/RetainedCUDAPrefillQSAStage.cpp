@@ -679,7 +679,7 @@ namespace
         {
             WorkspaceRequirements req;
             const std::size_t bytes = native::retainedCUDAPrefillQSAPostScratchBytes(
-                decl_.row_capacity, decl_.feature_dim);
+                decl_.row_capacity, decl_.feature_dim, decl_.hidden);
             req.buffers.emplace_back(kPostScratchBank, bytes, 64, true,
                 WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
             return req;
@@ -719,7 +719,7 @@ namespace
                 out.lease = TransferEngine::instance().retainCapturedDeviceStorage(*out.tensor, device(), out.offset + out.bytes);
 
             const std::size_t scratch_bytes = native::retainedCUDAPrefillQSAPostScratchBytes(
-                decl_.row_capacity, decl_.feature_dim);
+                decl_.row_capacity, decl_.feature_dim, decl_.hidden);
             scratch_ = workspace_->retainBuffer(kPostScratchBank, 0, scratch_bytes);
             require(scratch_ && scratch_->data(), "RetainedCUDAPrefillQSAPost failed to retain scratch bank");
 

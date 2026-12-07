@@ -161,7 +161,7 @@ PrefillQSAPostAdmission prepareCUDARetainedPrefillQSAPost(
 
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
     const std::size_t req_scratch = populateCUDAPrefillQSAPostScratchOffsets(
-        inv.row_capacity, inv.feature_dim, inv.scratch_off);
+        inv.row_capacity, inv.feature_dim, inv.scratch_off, inv.hidden);
     if (inv.row_capacity <= 1 || inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.feature_dim <= 0 || (inv.feature_dim % 64) != 0 ||
         !inv.attn_in_out || !inv.fa_gate || !inv.wo_out ||

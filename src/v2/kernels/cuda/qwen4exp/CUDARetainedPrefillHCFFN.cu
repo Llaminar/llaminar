@@ -62,7 +62,8 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
     const std::size_t req_scratch = populateCUDAPrefillHCFFNScratchOffsets(
         inv.row_capacity, inv.hidden, inv.low_rank, inv.num_experts, inv.top_k,
-        inv.routed_intermediate, inv.shared_intermediate, inv.scratch_off);
+        inv.routed_intermediate, inv.shared_intermediate, inv.scratch_off,
+        &inv.overlay_routed_in_partials);
     if (inv.row_capacity <= 1 || inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
         inv.num_experts <= 0 || inv.top_k <= 0 ||

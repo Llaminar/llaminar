@@ -2804,7 +2804,8 @@ namespace llaminar2::cuda::retained_prefill
             if (partials_buf != nullptr && tmn < num_ctas && blocks >= 16)
             {
                 const int max_sk_mem = partials_stride_floats_per_row / max(1, N);
-                const int want_sk = (num_ctas + tmn - 1) / max(1, tmn);
+                // Floor division keeps total = tmn * sk <= num_ctas (1 exact wave on arbitrary SM counts).
+                const int want_sk = num_ctas / max(1, tmn);
                 sk = min(min(want_sk, 16), min(max_sk_mem, blocks / 8));
                 if (sk < 1) sk = 1;
             }
@@ -2961,7 +2962,7 @@ namespace llaminar2::cuda::retained_prefill
         if (partials_buf != nullptr && tiles_mn < num_ctas && blocks >= 16)
         {
             const int max_sk_mem = partials_stride_floats_per_row / max(1, N);
-            const int want_sk = (num_ctas + tiles_mn - 1) / max(1, tiles_mn);
+            const int want_sk = num_ctas / max(1, tiles_mn);
             sk = min(min(want_sk, 16), min(max_sk_mem, blocks / 8));
             if (sk < 1) sk = 1;
         }
@@ -4686,7 +4687,6 @@ namespace llaminar2::cuda::retained_prefill
         float *__restrict__ shared_gate_out,
         int cta_id,
         int num_ctas,
-        __half *__restrict__ fp16_out = nullptr,
         float *row_cache_2560 = nullptr)
     {
         const unsigned tid = static_cast<unsigned>(localTid());
@@ -4725,8 +4725,6 @@ namespace llaminar2::cuda::retained_prefill
                 sum = __fmul_rn(sum, 0.25f);
                 if (mixed_out != nullptr)
                     stcs_f32(mixed_out + r1 + ch, sum);
-                if (fp16_out != nullptr)
-                    fp16_out[r1 + ch] = __float2half_rn(sum);
                 if (q8_codes_out != nullptr)
                     quantizeWarp32BlockQ8(
                         sum,
@@ -4764,8 +4762,6 @@ namespace llaminar2::cuda::retained_prefill
                     sum = __fmul_rn(sum, 0.25f);
                     if (mixed_out != nullptr)
                         stcs_f32(mixed_out + r1 + ch, sum);
-                    if (fp16_out != nullptr)
-                        fp16_out[r1 + ch] = __float2half_rn(sum);
                     const std::size_t q_blk = static_cast<std::size_t>(row) * blocks + blk;
                     quantizeWarp32BlockQ8(
                         sum,
@@ -4831,8 +4827,6 @@ namespace llaminar2::cuda::retained_prefill
                     const float nval = qwen4exp::branch_norm_native::normalizedElement(row_cache_2560[ch], inv_rms, g);
                     if (ffn_normalized_out != nullptr)
                         stcs_f32(ffn_normalized_out + r1 + ch, nval);
-                    if (fp16_out != nullptr)
-                        fp16_out[r1 + ch] = __float2half_rn(nval);
                     const std::size_t q_blk = static_cast<std::size_t>(row) * 80u + blk;
                     quantizeWarp32BlockQ8(
                         nval,
@@ -4894,8 +4888,6 @@ namespace llaminar2::cuda::retained_prefill
                     const float nval = qwen4exp::branch_norm_native::normalizedElement(mv, inv_rms, g);
                     if (ffn_normalized_out != nullptr)
                         stcs_f32(ffn_normalized_out + r1 + ch, nval);
-                    if (fp16_out != nullptr)
-                        fp16_out[r1 + ch] = __float2half_rn(nval);
                     const std::size_t q_blk = static_cast<std::size_t>(row) * blocks + blk;
                     quantizeWarp32BlockQ8(
                         nval,

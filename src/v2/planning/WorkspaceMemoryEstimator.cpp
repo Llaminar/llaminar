@@ -306,7 +306,7 @@ size_t exactMoEWorkspaceBytes(
                     total_rows, profile.d_model, low_rank);
             const std::size_t prefill_qsa_post_bytes =
                 cuda::retained_prefill_qsa::retainedCUDAPrefillQSAPostScratchBytes(
-                    total_rows, local_qsa_q_heads * std::max(1, profile.head_dim));
+                    total_rows, local_qsa_q_heads * std::max(1, profile.head_dim), profile.d_model);
             const std::size_t verifier_qsa_pre_bytes =
                 cuda::grouped_verifier_qsa::groupedVerifierQSAPreScratchBytes(
                     verifier_rows, profile.d_model, low_rank);

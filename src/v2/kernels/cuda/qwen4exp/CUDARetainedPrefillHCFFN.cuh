@@ -384,10 +384,14 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 
         __shared__ detail::PrefillHCFFNShared sh;
         __shared__ unsigned char *s_scratch_base;
+        __shared__ unsigned char *s_rp_base;
         __shared__ volatile int s_ctx[4];
         if (retained_prefill::localTid() == 0)
         {
             s_scratch_base = static_cast<unsigned char *>(inv.scratch);
+            s_rp_base = inv.overlay_routed_in_partials
+                ? reinterpret_cast<unsigned char *>(inv.route_partials)
+                : static_cast<unsigned char *>(inv.scratch);
             s_ctx[0] = live_rows_init;
             s_ctx[1] = static_cast<int>(blockIdx.x);
             s_ctx[2] = static_cast<int>(gridDim.x);
@@ -401,7 +405,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 
         // Read base from SMEM so ptxas cannot global-CSE sptr(15) across grid.sync() barriers into a spill!
         auto sptr = [&](int idx) -> unsigned char * {
-            return s_scratch_base + inv.scratch_off[idx];
+            return ((idx >= 17 && idx <= 21) ? s_rp_base : s_scratch_base) + inv.scratch_off[idx];
         };
 
         // Zero expert_counts & counters before Phase 1 sync
@@ -525,7 +529,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                     inv.hc_up.quantised, live_rows, inv.hidden,
                     inv.trunk_out, inv.hc_norm_gain, reinterpret_cast<const float *>(sptr(2)),
-                    inv.hc_mixed_out, nullptr, ffn_codes, ffn_scales, ffn_sums, cta_id, num_ctas);
+                    inv.hc_mixed_out, ffn_codes, ffn_scales, ffn_sums, cta_id, num_ctas);
                 grid_sync();
                 retained_prefill::phasePrefillSharedGateDotOnly(
                     live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas);
@@ -560,7 +564,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     sh.norm_work.red, live_rows, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
                     apply_ffn_norm, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
                     ffn_codes, ffn_scales, ffn_sums, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas,
-                    nullptr, sh.norm_work.row);
+                    sh.norm_work.row);
                 grid_sync();
             }
 
@@ -1071,16 +1075,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     const int slot = p - row * inv.top_k;
                     const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[p]);
                     const bool is_local = (local_mask == nullptr) || (local_mask[eid] != 0u);
-                    if (!is_local)
-                    {
-                        if constexpr (kCompat)
-                        {
-                            float *dst = inv.route_partials + static_cast<std::size_t>(p) * inv.hidden;
-                            for (int c = tid; c < inv.hidden; c += 256)
-                                dst[c] = 0.0f;
-                        }
-                    }
-                    else
+                    if (is_local)
                     {
                         if (tid == 0)
                         {
@@ -1605,6 +1600,12 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 #pragma unroll 1
                     for (int slot = 0; slot < inv.top_k; ++slot)
                     {
+                        if (local_mask != nullptr)
+                        {
+                            const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[r_slot_base + slot]);
+                            if (local_mask[eid] == 0u)
+                                continue;
+                        }
                         const float w = inv.routing_weights_out[r_slot_base + slot];
                         const float *pp = inv.route_partials + (r_slot_base + slot) * inv.hidden + col;
                         float p0, p1, p2, p3;

@@ -183,10 +183,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
         std::size_t scratch_off[24] = {};
+        bool overlay_routed_in_partials = false;
         NativeEmbeddingIQTables iq_tables{};
     };
 
-    /** @brief Compute exact 64B-aligned scratch offsets & total bytes for CUDA Prefill HC+FFN. */
+    /** @brief Compute exact 64B-aligned overlaid scratch offsets & total bytes for CUDA Prefill HC+FFN. */
     [[nodiscard]] inline std::size_t populateCUDAPrefillHCFFNScratchOffsets(
         int row_capacity,
         int hidden,
@@ -195,7 +196,8 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         int top_k,
         int routed_intermediate,
         int shared_intermediate,
-        std::size_t (&off)[24]) noexcept
+        std::size_t (&off)[24],
+        bool *overlay_routed_in_partials = nullptr) noexcept
     {
         const std::size_t M = static_cast<std::size_t>(row_capacity);
         const std::size_t H = static_cast<std::size_t>(hidden);
@@ -208,13 +210,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 
         std::size_t cur = 0u;
         auto alloc = [&](int idx, std::size_t bytes) { off[idx] = cur; cur = alignUp64(cur + bytes); };
-        alloc(0,  M * (4u * H) * sizeof(std::int8_t));
-        alloc(1,  M * (4u * H / 32u) * sizeof(float));
-        alloc(2,  M * (4u * H / 32u) * 4u * sizeof(std::int16_t));
-        alloc(3,  M * R * sizeof(std::int8_t));
-        alloc(4,  M * (R / 32u) * sizeof(float));
-        alloc(5,  M * R * sizeof(std::int8_t));
-        alloc(6,  M * (R / 32u) * sizeof(float));
+        // Persistent FFN Q8 + routing directory (Phases 3b..9):
         alloc(7,  M * H * sizeof(std::int8_t));
         alloc(8,  M * (H / 32u) * sizeof(float));
         alloc(9,  M * (H / 32u) * 4u * sizeof(std::int16_t));
@@ -225,14 +221,52 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         alloc(14, E * sizeof(std::int32_t));
         alloc(15, (2u * (E + 1u) + 8u) * sizeof(std::uint32_t));
         alloc(16, MK * sizeof(std::int32_t));
-        alloc(17, MK * H * sizeof(std::int8_t));
-        alloc(18, MK * (H / 32u) * sizeof(float));
-        alloc(19, MK * (H / 32u) * 4u * sizeof(std::int16_t));
-        alloc(20, std::max(M * Fs, MK * Fr) * sizeof(float));
-        alloc(21, std::max(M * Fs, MK * Fr) * sizeof(float));
+        const std::size_t overlay_base = cur;
+
+        // Region A (Phases 1..3a HC Write/Norm/Down/Up — strictly dead after Phase 3b):
+        alloc(0,  M * (4u * H) * sizeof(std::int8_t));
+        alloc(1,  M * (4u * H / 32u) * sizeof(float));
+        alloc(2,  M * (4u * H / 32u) * 4u * sizeof(std::int16_t));
+        alloc(3,  M * R * sizeof(std::int8_t));
+        alloc(4,  M * (R / 32u) * sizeof(float));
+        alloc(5,  M * R * sizeof(std::int8_t));
+        alloc(6,  M * (R / 32u) * sizeof(float));
+        const std::size_t region_a_end = cur;
+
+        // Region B (Phases 5b..8 SwiGLU Q8 — strictly disjoint from Region A):
+        cur = overlay_base;
         alloc(22, std::max(M * Fs, MK * Fr) * sizeof(std::int8_t));
         alloc(23, std::max(M * (Fs / 32u), MK * (Fr / 32u)) * (sizeof(float) + 4u * sizeof(std::int16_t)));
-        return cur;
+
+        // Slots 17..21 (scattered Q8 + Compat FP32 gate/up, live ONLY in Phases 5a..7) are strictly
+        // time-disjoint from `inv.route_partials` (live ONLY in Phase 4a..4b Router Split-K and Phase 8..9).
+        // Overlay them into `inv.route_partials` whenever they fit inside `MK * H * sizeof(float)`!
+        std::size_t rp_cur = 0u;
+        std::size_t rp_off[5]{};
+        auto rp_alloc = [&](int rel, std::size_t bytes) { rp_off[rel] = rp_cur; rp_cur = alignUp64(rp_cur + bytes); };
+        rp_alloc(0, MK * H * sizeof(std::int8_t));
+        rp_alloc(1, MK * (H / 32u) * sizeof(float));
+        rp_alloc(2, MK * (H / 32u) * 4u * sizeof(std::int16_t));
+        rp_alloc(3, std::max(M * Fs, MK * Fr) * sizeof(float));
+        rp_alloc(4, std::max(M * Fs, MK * Fr) * sizeof(float));
+        const std::size_t rp_cap = MK * H * sizeof(float);
+        const bool fit_in_rp = (rp_cur <= rp_cap);
+        if (overlay_routed_in_partials != nullptr)
+            *overlay_routed_in_partials = fit_in_rp;
+        if (fit_in_rp)
+        {
+            for (int i = 0; i < 5; ++i)
+                off[17 + i] = rp_off[i];
+        }
+        else
+        {
+            alloc(17, MK * H * sizeof(std::int8_t));
+            alloc(18, MK * (H / 32u) * sizeof(float));
+            alloc(19, MK * (H / 32u) * 4u * sizeof(std::int16_t));
+            alloc(20, std::max(M * Fs, MK * Fr) * sizeof(float));
+            alloc(21, std::max(M * Fs, MK * Fr) * sizeof(float));
+        }
+        return (cur > region_a_end) ? cur : region_a_end;
     }
 
     [[nodiscard]] inline std::size_t retainedCUDAPrefillHCFFNScratchBytes(

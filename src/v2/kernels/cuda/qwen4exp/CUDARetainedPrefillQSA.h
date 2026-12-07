@@ -197,14 +197,19 @@ namespace llaminar2::cuda::retained_prefill_qsa
 
     /** @brief Populate overlaid scratch offsets and return total bytes for QSA Post-Attention prefill. */
     [[nodiscard]] inline std::size_t populateCUDAPrefillQSAPostScratchOffsets(
-        int row_capacity, int feature_dim, std::size_t (&off)[3]) noexcept
+        int row_capacity, int feature_dim, std::size_t (&off)[3], int hidden = 0) noexcept
     {
         const std::size_t M = static_cast<std::size_t>(row_capacity);
         const std::size_t F = static_cast<std::size_t>(feature_dim);
         std::size_t cur = 0u;
         off[0] = cur; cur = alignUp64(cur + M * F * sizeof(std::int8_t));
         off[1] = cur; cur = alignUp64(cur + M * (F / 32u) * sizeof(float));
-        off[2] = cur; cur = alignUp64(cur + M * (F / 32u) * 4u * sizeof(std::int16_t));
+        const std::size_t sums_bytes = M * (F / 32u) * 4u * sizeof(std::int16_t);
+        const std::size_t sk_slots = (M <= 128u) ? 4u : 2u;
+        const std::size_t partials_bytes = (hidden > 0)
+            ? (sk_slots * M * static_cast<std::size_t>(hidden) * sizeof(float))
+            : 0u;
+        off[2] = cur; cur = alignUp64(cur + ((partials_bytes > sums_bytes) ? partials_bytes : sums_bytes));
         return cur;
     }
 
@@ -216,10 +221,10 @@ namespace llaminar2::cuda::retained_prefill_qsa
     }
 
     [[nodiscard]] inline std::size_t retainedCUDAPrefillQSAPostScratchBytes(
-        int row_capacity, int feature_dim) noexcept
+        int row_capacity, int feature_dim, int hidden = 0) noexcept
     {
         std::size_t off[3]{};
-        return populateCUDAPrefillQSAPostScratchOffsets(row_capacity, feature_dim, off);
+        return populateCUDAPrefillQSAPostScratchOffsets(row_capacity, feature_dim, off, hidden);
     }
 
     struct PrefillQSAPreAdmission

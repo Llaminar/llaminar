@@ -19,7 +19,7 @@
  *  - Recomputes `normalizedElement(trunk_out[r, br, ch], inv_rms[r, br], norm_gain[br, ch])` on the fly
  *    using Phase 1's 8 KB `inv_rms` table stored in unused `sptr(2)`.
  *  - Folds branches in exact canonical `0 -> 1 -> 2 -> 3` `appendReadBranch` order, scales by `0.25f`, and
- *    emits `mixed_out`, `fp16_out`, and/or warp-32 Q8 `(codes, scales, sums)` directly from registers.
+ *    emits `mixed_out` and/or warp-32 Q8 `(codes, scales, sums)` directly from registers.
  */
 #pragma once
 
@@ -39,7 +39,6 @@ namespace llaminar2::cuda::retained_prefill
         const float *norm_gain;
         const float *inv_rms_buf;
         float *mixed_out;
-        __half *fp16_out;
         int8_t *q8_codes_out;
         float *q8_scales_out;
         int16_t *q8_sums_out;
@@ -352,14 +351,6 @@ namespace llaminar2::cuda::retained_prefill
                             if (stream_tr) stcs_f32(a.mixed_out + r1_off, sum_v);
                             else           a.mixed_out[r1_off] = sum_v;
                         }
-                        if (a.fp16_out != nullptr)
-                        {
-                            const uint16_t hbits = __half_as_ushort(__float2half_rn(sum_v));
-                            if (stream_tr)
-                                asm volatile("st.global.cs.u16 [%0], %1;" :: "l"(reinterpret_cast<uint16_t *>(a.fp16_out) + r1_off), "h"(hbits));
-                            else
-                                a.fp16_out[r1_off] = __ushort_as_half(hbits);
-                        }
                         if (a.q8_codes_out != nullptr)
                         {
                             const std::size_t q_blk = static_cast<std::size_t>(gr) * a.tiles_n + a.cur_tn;
@@ -382,7 +373,7 @@ namespace llaminar2::cuda::retained_prefill
     }
 
     /**
-     * @brief Fused Two-Term HC Up (`Q8_0`) + ResidualRead + FP16/SingleQ8 publication wrapper.
+     * @brief Fused Two-Term HC Up (`Q8_0`) + ResidualRead + SingleQ8 publication wrapper.
      */
     static __device__ __forceinline__ void persistentFusedHCUpReadQ8(
         PrefillTwoTermImmaShared &sh,
@@ -397,7 +388,6 @@ namespace llaminar2::cuda::retained_prefill
         const float *__restrict__ norm_gain,
         const float *__restrict__ inv_rms_buf,
         float *__restrict__ mixed_out,
-        __half *__restrict__ fp16_out,
         int8_t *__restrict__ q8_codes_out,
         float *__restrict__ q8_scales_out,
         int16_t *__restrict__ q8_sums_out,
@@ -417,7 +407,6 @@ namespace llaminar2::cuda::retained_prefill
             a.norm_gain = norm_gain;
             a.inv_rms_buf = inv_rms_buf;
             a.mixed_out = mixed_out;
-            a.fp16_out = fp16_out;
             a.q8_codes_out = q8_codes_out;
             a.q8_scales_out = q8_scales_out;
             a.q8_sums_out = q8_sums_out;
