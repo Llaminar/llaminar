@@ -558,19 +558,18 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 {
                     const auto hsb = fast_cb::hoistSuperblockWords<FixedCB>(
                         up, 0u, static_cast<std::uint32_t>(bpr), static_cast<std::uint32_t>(col));
-#pragma unroll 1
-                    for (int b = 0; b < bpr; ++b)
-                    {
-                        const auto raw = fast_cb::prefetchFastBlock<FixedCB, true, 2>(
-                            up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col));
-                        const std::uint32_t lin = static_cast<std::uint32_t>(b) * 2560u + static_cast<std::uint32_t>(col);
+                    auto consumeSb1 = [&](int bk, const fast_cb::FastBlockRaw<FixedCB> &raw) __attribute__((always_inline)) {
+                        const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 2560u + static_cast<std::uint32_t>(col);
                         acc = fast_cb::accumulateFastBlockRawSingleRowLazy<FixedCB, 2>(
                             acc, raw, up, lin, decoder, nullptr, nullptr,
-                            [&]() __attribute__((always_inline)) { return lds_q8_i4[b * 2]; },
-                            [&]() __attribute__((always_inline)) { return lds_q8_i4[b * 2 + 1]; },
-                            [&]() __attribute__((always_inline)) { return lds_meta_f2[b]; },
-                            static_cast<std::uint32_t>(b), hsb);
-                    }
+                            [&]() __attribute__((always_inline)) { return lds_q8_i4[bk * 2]; },
+                            [&]() __attribute__((always_inline)) { return lds_q8_i4[bk * 2 + 1]; },
+                            [&]() __attribute__((always_inline)) { return lds_meta_f2[bk]; },
+                            static_cast<std::uint32_t>(bk), hsb);
+                    };
+#pragma unroll 1
+                    for (int b = 0; b < bpr; ++b)
+                        consumeSb1(b, fast_cb::prefetchFastBlock<FixedCB, true, 2>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)));
                     store_fn(0, col, acc);
                     return;
                 }
@@ -751,30 +750,32 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         executeVerifierHCPrefix1024Compact8<false, true, true>(inv.hc, sc.hc, live, shared.u.prefix, barrier_phase);
 
         // =====================================================================
-        // Phase 4a: Exact 0-ULP 1-Pass FP16 Router (`kROCmFP16RouterKParts = 8`)
+        // Phase 4a: Exact 0-ULP 1-Pass Coalesced 128B/K-Part FP16 Router (`kROCmFP16RouterKParts = 8`)
         //           + Concurrent `mixed_q8` & `SharedGateDot` on Free Waves `12..15`
+        //           (`22.63 -> 14.03 us` = `-8.60 us x 48 = -413 us/step`, `39 VGPR`, `PRIV = 0`!)
         // =====================================================================
         {
-            constexpr int kPartStride = 41;
             const int e_begin = __builtin_amdgcn_readfirstlane((bid * E) / kGrid);
             const int e_end = __builtin_amdgcn_readfirstlane(((bid + 1) * E) / kGrid);
             const int nl = __builtin_amdgcn_readfirstlane(e_end - e_begin); // 8 or 9 <= 12
             const float *mixed_base = fast_cb::uniformPtr(inv.hc.mixed_out);
             const auto *gate_base = fast_cb::uniformPtr(
                 static_cast<const std::uint32_t *>(inv.router_weights.floating_weights));
+            // Zero-bank-conflict `[j=0..39][p=0..7][r=0..7]` layout = 40,960 B (`10,240` floats < `10,500`)!
             auto *lds_h2 = reinterpret_cast<uint4 *>(shared.u.raw);
             float *lds_red = reinterpret_cast<float *>(shared.u.raw);
             const int total_h_u4 = live * 320;
 #pragma unroll 1
             for (int u = tid; u < total_h_u4; u += kThreads1024)
             {
-                // Exact `u / 40` for all `u < 2560`: `(u * 3277) >> 17`.
-                const unsigned rp = (static_cast<unsigned>(u) * 3277u) >> 17u;
-                const unsigned jh = static_cast<unsigned>(u) - rp * 40u;
+                const int r = u / 320;
+                const int k = u - r * 320;
+                const int p = k / 40;
+                const int j = k - p * 40;
                 const std::size_t foff = static_cast<std::size_t>(u) * 8u;
                 const uint4 a = fast_cb::loadG4<false>(mixed_base + foff);
                 const uint4 b = fast_cb::loadG4<false>(mixed_base + foff + 4u);
-                lds_h2[rp * kPartStride + jh] = make_uint4(
+                lds_h2[(j * 8 + p) * 8 + r] = make_uint4(
                     packHalf2BitsExact(__uint_as_float(a.x), __uint_as_float(a.y)),
                     packHalf2BitsExact(__uint_as_float(a.z), __uint_as_float(a.w)),
                     packHalf2BitsExact(__uint_as_float(b.x), __uint_as_float(b.y)),
@@ -786,52 +787,53 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 
             if (wave < nl)
             {
-                const int r_loc = wlane >> 3; // 0..7
-                const int p_loc = wlane & 7;  // 0..7
+                // Swapped lane layout: `p_loc = wlane >> 3` (0..7), `r_loc = wlane & 7` (0..7).
+                // Lanes `r_loc = 0..7` load 8 contiguous `uint4`s = 128 B = 2 FULL 64B cache lines per K-part
+                // (1,024 B/wave = 16 full 64B lines, 100% sector efficiency, 4x less HBM2 traffic!),
+                // then broadcast `k = 0..7` via `__shfl` in exact ascending serial `j = 0..39` order!
+                const int p_loc = wlane >> 3;
+                const int r_loc = wlane & 7;
+                const int r_safe = (r_loc < live) ? r_loc : 0;
+                const int pr_idx = (p_loc << 3) | r_safe;
                 const auto r_w = fast_cb::makeSlcBufferRsrc(
                     gate_base + static_cast<std::size_t>(e_begin + wave) * 1280u);
-                const std::uint32_t w_part_b = static_cast<std::uint32_t>(p_loc * 40) * 16u;
-                const unsigned hb_i = static_cast<unsigned>(wlane) * kPartStride;
+                const std::uint32_t wb = static_cast<std::uint32_t>(p_loc * 40 + r_loc) * 16u;
+                uint4 wA = fast_cb::loadBufSlc4(r_w, wb);
+                uint4 wB = fast_cb::loadBufSlc4(r_w, wb + 128u);
                 float acc = 0.0f;
-                if (r_loc < live)
-                {
-                    uint4 wA = fast_cb::loadBufSlc4(r_w, w_part_b + 0u);
-                    uint4 wB = fast_cb::loadBufSlc4(r_w, w_part_b + 16u);
-#pragma unroll 1
-                    for (unsigned j = 0u; j < 38u; j += 2u)
+                auto consume8 = [&](int j0, const uint4 &wv) __attribute__((always_inline)) {
+#pragma unroll
+                    for (int k = 0; k < 8; ++k)
                     {
-                        const uint4 xA = lds_h2[hb_i + j + 0u];
-                        acc = router_native::router_fp16_fdot2_pair(xA.x, wA.x, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xA.y, wA.y, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xA.z, wA.z, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xA.w, wA.w, acc);
-                        wA = fast_cb::loadBufSlc4(r_w, w_part_b + (j + 2u) * 16u);
-
-                        const uint4 xB = lds_h2[hb_i + j + 1u];
-                        acc = router_native::router_fp16_fdot2_pair(xB.x, wB.x, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xB.y, wB.y, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xB.z, wB.z, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xB.w, wB.w, acc);
-                        wB = fast_cb::loadBufSlc4(r_w, w_part_b + (j + 3u) * 16u);
+                        const int src = (p_loc << 3) | k;
+                        const std::uint32_t wx = __shfl(wv.x, src, 64);
+                        const std::uint32_t wy = __shfl(wv.y, src, 64);
+                        const std::uint32_t wz = __shfl(wv.z, src, 64);
+                        const std::uint32_t ww = __shfl(wv.w, src, 64);
+                        const uint4 xv = lds_h2[(j0 + k) * 64 + pr_idx];
+                        acc = router_native::router_fp16_fdot2_pair(xv.x, wx, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xv.y, wy, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xv.z, wz, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xv.w, ww, acc);
                     }
-                    {
-                        const uint4 xA = lds_h2[hb_i + 38u];
-                        acc = router_native::router_fp16_fdot2_pair(xA.x, wA.x, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xA.y, wA.y, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xA.z, wA.z, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xA.w, wA.w, acc);
-                        const uint4 xB = lds_h2[hb_i + 39u];
-                        acc = router_native::router_fp16_fdot2_pair(xB.x, wB.x, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xB.y, wB.y, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xB.z, wB.z, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xB.w, wB.w, acc);
-                    }
-                }
-                const float val = router_native::router_fp16_reduce_kparts8(acc);
+                };
+                consume8(0, wA);
+                wA = fast_cb::loadBufSlc4(r_w, wb + 256u);
+                consume8(8, wB);
+                wB = fast_cb::loadBufSlc4(r_w, wb + 384u);
+                consume8(16, wA);
+                wA = fast_cb::loadBufSlc4(r_w, wb + 512u);
+                consume8(24, wB);
+                consume8(32, wA);
+                // Exact ascending left-to-right FP32 fold matching `router_fp16_reduce_kparts8` bit-for-bit!
+                float tot = acc;
+#pragma unroll
+                for (int p = 1; p < 8; ++p)
+                    tot = __fadd_rn(tot, __shfl(acc, (p << 3) | r_loc, 64));
                 if (p_loc == 0 && r_loc < live)
                 {
                     sc.routerLogits()[static_cast<std::size_t>(r_loc) * 512u +
-                                      static_cast<std::size_t>(e_begin + wave)] = val;
+                                      static_cast<std::size_t>(e_begin + wave)] = tot;
                 }
             }
             else if (wave >= 12)

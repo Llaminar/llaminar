@@ -163,6 +163,12 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
         return make_uint4(r[0], r[1], r[2], r[3]);
     }
 
+    __device__ __forceinline__ uint2 loadBufL1D2(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        const i32x2 v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, byte_off, 0, 0);
+        return make_uint2(static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[1]));
+    }
+
     __device__ __forceinline__ std::uint32_t loadBufL1D32(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
     {
         return static_cast<std::uint32_t>(__builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_off, 0, 0));
@@ -407,6 +413,25 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
 #endif
     }
 
+    /**
+     * @brief 2-cycle GFX9 bit-exact Q5 high-bit scatter (`nib` in 0..15 -> `0x10` per set bit across 4 bytes).
+     *
+     * All 16 partial-product bit positions of `nib * 0x00204081` are pairwise disjoint, so
+     * `((nib * 0x00204081) & 0x01010101) << 4` is 100% bit-exact to `q5HighBitsToPackedBytes`
+     * while collapsing 11 VALU ops -> 2 ops (`v_mul_u32_u24` + `v_and_b32` + fused `v_lshl_or_b32`)
+     * and slashing Q5_K/Q5_0 register pressure by ~20 VGPRs.
+     */
+    __device__ __forceinline__ std::uint32_t q5HighBitsFast(std::uint32_t nib) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        std::uint32_t prod;
+        __asm__("v_mul_u32_u24 %0, 0x00204081, %1" : "=v"(prod) : "v"(nib));
+        return (prod & 0x01010101u) << 4u;
+#else
+        return native_quantised::q5HighBitsToPackedBytes(nib);
+#endif
+    }
+
     /** @brief 3-cycle exact packed-byte sign negation for strictly positive IQ grids (IQ3_XXS, IQ2_S). */
     __device__ __forceinline__ std::uint32_t applySigns4NonZero(
         std::uint32_t grid4, std::uint32_t sign_lo4) noexcept
@@ -496,8 +521,8 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
             {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                 const auto r_mins = makeSlcBufferRsrc(p.mins);
-                h.w0 = loadBufSlc32(r_mins, static_cast<std::uint32_t>(off0) * 4u);
-                h.w1 = loadBufSlc32(r_mins, static_cast<std::uint32_t>(off1) * 4u);
+                h.w0 = loadBufL1D32(r_mins, static_cast<std::uint32_t>(off0) * 4u);
+                h.w1 = loadBufL1D32(r_mins, static_cast<std::uint32_t>(off1) * 4u);
 #else
                 h.w0 = loadG32<false>(static_cast<const std::uint32_t *>(p.mins) + off0);
                 h.w1 = loadG32<false>(static_cast<const std::uint32_t *>(p.mins) + off1);
@@ -507,8 +532,8 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
             {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                 const auto r_mins = makeSlcBufferRsrc(p.mins);
-                const std::uint32_t lo = loadBufSlc16(r_mins, static_cast<std::uint32_t>(off0) * 2u);
-                const std::uint32_t hi = loadBufSlc16(r_mins, static_cast<std::uint32_t>(off1) * 2u);
+                const std::uint32_t lo = loadBufL1D16(r_mins, static_cast<std::uint32_t>(off0) * 2u);
+                const std::uint32_t hi = loadBufL1D16(r_mins, static_cast<std::uint32_t>(off1) * 2u);
                 h.w0 = lo | (hi << 16u);
 #else
                 const std::uint32_t lo = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + off0);
@@ -642,7 +667,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                     const std::uint32_t bit32 = static_cast<std::uint32_t>(p.code_shift) + lin32 * 12u;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                     if constexpr (NT)
-                        r.sc_raw = loadBufSlc32(makeSlcBufferRsrc(p.scales), bit32 >> 3u);
+                        r.sc_raw = loadBufL1D32(makeSlcBufferRsrc(p.scales), bit32 >> 3u);
                     else
 #endif
                         r.sc_raw = loadG32Unaligned<false>(static_cast<const std::uint8_t *>(p.scales) + (bit32 >> 3u));
@@ -652,7 +677,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                     const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 12u;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                     if constexpr (NT)
-                        r.sc_raw = loadBufSlc32(makeSlcBufferRsrc(p.scales), static_cast<std::uint32_t>(bit >> 3));
+                        r.sc_raw = loadBufL1D32(makeSlcBufferRsrc(p.scales), static_cast<std::uint32_t>(bit >> 3));
                     else
 #endif
                         r.sc_raw = loadG32Unaligned<false>(static_cast<const std::uint8_t *>(p.scales) + (bit >> 3));
@@ -662,7 +687,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                             static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                         if constexpr (NT)
-                            r.aux = loadBufSlc32(makeSlcBufferRsrc(p.mins), static_cast<std::uint32_t>(sb) * 4u);
+                            r.aux = loadBufL1D32(makeSlcBufferRsrc(p.mins), static_cast<std::uint32_t>(sb) * 4u);
                         else
 #endif
                             r.aux = loadG32<false>(static_cast<const std::uint32_t *>(p.mins) + sb);
@@ -755,7 +780,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
             if constexpr (NT)
             {
                 r.p0 = loadBufSlc4(makeSlcBufferRsrc(p.payload), lin32 * 16u);
-                r.sc_raw = loadBufSlc16(makeSlcBufferRsrc(p.scales), lin32 * 2u);
+                r.sc_raw = loadBufL1D16(makeSlcBufferRsrc(p.scales), lin32 * 2u);
             }
             else
 #endif
@@ -770,7 +795,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
             if constexpr (NT)
             {
                 r.p0 = loadBufSlc4(makeSlcBufferRsrc(p.payload), lin32 * 16u);
-                r.sc_raw = loadBufSlc8(makeSlcBufferRsrc(p.scales), lin32);
+                r.sc_raw = loadBufL1D8(makeSlcBufferRsrc(p.scales), lin32);
             }
             else
 #endif
@@ -792,7 +817,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                 const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 6u;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                 if constexpr (NT)
-                    r.sc_raw = loadBufSlc32(makeSlcBufferRsrc(p.scales), static_cast<std::uint32_t>(bit >> 3));
+                    r.sc_raw = loadBufL1D32(makeSlcBufferRsrc(p.scales), static_cast<std::uint32_t>(bit >> 3));
                 else
 #endif
                     r.sc_raw = loadG32Unaligned<false>(static_cast<const std::uint8_t *>(p.scales) + (bit >> 3));
@@ -802,7 +827,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                         static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                     if constexpr (NT)
-                        r.aux = loadBufSlc16(makeSlcBufferRsrc(p.mins), static_cast<std::uint32_t>(sb) * 2u);
+                        r.aux = loadBufL1D16(makeSlcBufferRsrc(p.mins), static_cast<std::uint32_t>(sb) * 2u);
                     else
 #endif
                         r.aux = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + sb);
@@ -972,8 +997,8 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
 #pragma unroll
                 for (int g = 0; g < 4; ++g)
                 {
-                    const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4)) & 0xFu);
-                    const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4 + 16)) & 0xFu);
+                    const std::uint32_t hb_lo = q5HighBitsFast((raw.qh >> (g * 4)) & 0xFu);
+                    const std::uint32_t hb_hi = q5HighBitsFast((raw.qh >> (g * 4 + 16)) & 0xFu);
                     w[g] = static_cast<std::int32_t>((words[g] & 0x0F0F0F0Fu) | hb_lo);
                     w[g + 4] = static_cast<std::int32_t>(((words[g] >> 4u) & 0x0F0F0F0Fu) | hb_hi);
                 }
@@ -1002,8 +1027,8 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
 #pragma unroll
             for (int g = 0; g < 4; ++g)
             {
-                const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4)) & 0xFu);
-                const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4 + 16)) & 0xFu);
+                const std::uint32_t hb_lo = q5HighBitsFast((raw.qh >> (g * 4)) & 0xFu);
+                const std::uint32_t hb_hi = q5HighBitsFast((raw.qh >> (g * 4 + 16)) & 0xFu);
                 const std::uint32_t lo = (words[g] & 0x0F0F0F0Fu) | hb_lo;
                 const std::uint32_t hi = ((words[g] >> 4u) & 0x0F0F0F0Fu) | hb_hi;
                 w[g] = static_cast<std::int32_t>((lo + 0x70707070u) ^ 0x80808080u);
@@ -1326,7 +1351,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
 #pragma unroll
                 for (int g = 0; g < 4; ++g)
                 {
-                    const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4)) & 0xFu);
+                    const std::uint32_t hb_lo = q5HighBitsFast((raw.qh >> (g * 4)) & 0xFu);
                     d = rocm_integer_contract::signedDot4(
                         a_lo[g], static_cast<std::int32_t>((words[g] & 0x0F0F0F0Fu) | hb_lo), d);
                 }
@@ -1337,7 +1362,7 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
 #pragma unroll
                 for (int g = 0; g < 4; ++g)
                 {
-                    const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4 + 16)) & 0xFu);
+                    const std::uint32_t hb_hi = q5HighBitsFast((raw.qh >> (g * 4 + 16)) & 0xFu);
                     d = rocm_integer_contract::signedDot4(
                         a_hi[g], static_cast<std::int32_t>(((words[g] >> 4u) & 0x0F0F0F0Fu) | hb_hi), d);
                 }
@@ -1677,10 +1702,10 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                 }
                 else
                 {
-                    w0 = static_cast<std::int32_t>((raw.p0.x & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 0) & 0xFu));
-                    w1 = static_cast<std::int32_t>((raw.p0.y & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 4) & 0xFu));
-                    w2 = static_cast<std::int32_t>((raw.p0.z & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 8) & 0xFu));
-                    w3 = static_cast<std::int32_t>((raw.p0.w & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 12) & 0xFu));
+                    w0 = static_cast<std::int32_t>((raw.p0.x & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 0) & 0xFu));
+                    w1 = static_cast<std::int32_t>((raw.p0.y & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 4) & 0xFu));
+                    w2 = static_cast<std::int32_t>((raw.p0.z & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 8) & 0xFu));
+                    w3 = static_cast<std::int32_t>((raw.p0.w & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 12) & 0xFu));
                 }
                 prefill_universal::staticFor<RMax>([&](auto R) {
                     constexpr int r = R.value;
@@ -1710,10 +1735,10 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                 }
                 else
                 {
-                    w4 = static_cast<std::int32_t>(((raw.p0.x >> 4u) & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 16) & 0xFu));
-                    w5 = static_cast<std::int32_t>(((raw.p0.y >> 4u) & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 20) & 0xFu));
-                    w6 = static_cast<std::int32_t>(((raw.p0.z >> 4u) & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 24) & 0xFu));
-                    w7 = static_cast<std::int32_t>(((raw.p0.w >> 4u) & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 28) & 0xFu));
+                    w4 = static_cast<std::int32_t>(((raw.p0.x >> 4u) & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 16) & 0xFu));
+                    w5 = static_cast<std::int32_t>(((raw.p0.y >> 4u) & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 20) & 0xFu));
+                    w6 = static_cast<std::int32_t>(((raw.p0.z >> 4u) & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 24) & 0xFu));
+                    w7 = static_cast<std::int32_t>(((raw.p0.w >> 4u) & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 28) & 0xFu));
                 }
                 float s_lo, s_mn;
                 if (isSb())
@@ -1759,10 +1784,10 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
         {
             std::int32_t d[RMax]{};
             {
-                const std::int32_t w0 = static_cast<std::int32_t>((((raw.p0.x & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 0) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
-                const std::int32_t w1 = static_cast<std::int32_t>((((raw.p0.y & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 4) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
-                const std::int32_t w2 = static_cast<std::int32_t>((((raw.p0.z & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 8) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
-                const std::int32_t w3 = static_cast<std::int32_t>((((raw.p0.w & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 12) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
+                const std::int32_t w0 = static_cast<std::int32_t>((((raw.p0.x & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 0) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
+                const std::int32_t w1 = static_cast<std::int32_t>((((raw.p0.y & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 4) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
+                const std::int32_t w2 = static_cast<std::int32_t>((((raw.p0.z & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 8) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
+                const std::int32_t w3 = static_cast<std::int32_t>((((raw.p0.w & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 12) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
                 prefill_universal::staticFor<RMax>([&](auto R) {
                     constexpr int r = R.value;
                     if (r < rows)
@@ -1781,10 +1806,10 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                 });
             }
             {
-                const std::int32_t w4 = static_cast<std::int32_t>(((((raw.p0.x >> 4u) & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 16) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
-                const std::int32_t w5 = static_cast<std::int32_t>(((((raw.p0.y >> 4u) & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 20) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
-                const std::int32_t w6 = static_cast<std::int32_t>(((((raw.p0.z >> 4u) & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 24) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
-                const std::int32_t w7 = static_cast<std::int32_t>(((((raw.p0.w >> 4u) & 0x0F0F0F0Fu) | native_quantised::q5HighBitsToPackedBytes((raw.qh >> 28) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
+                const std::int32_t w4 = static_cast<std::int32_t>(((((raw.p0.x >> 4u) & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 16) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
+                const std::int32_t w5 = static_cast<std::int32_t>(((((raw.p0.y >> 4u) & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 20) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
+                const std::int32_t w6 = static_cast<std::int32_t>(((((raw.p0.z >> 4u) & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 24) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
+                const std::int32_t w7 = static_cast<std::int32_t>(((((raw.p0.w >> 4u) & 0x0F0F0F0Fu) | q5HighBitsFast((raw.qh >> 28) & 0xFu)) + 0x70707070u) ^ 0x80808080u);
                 const float s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
                 prefill_universal::staticFor<RMax>([&](auto R) {
                     constexpr int r = R.value;

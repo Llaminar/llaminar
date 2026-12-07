@@ -550,7 +550,8 @@ hipError_t prepareROCmGroupedVerifierHCHead(
         (invocation.row_capacity == 1) &&
         (invocation.hc.hidden == 2560) && (invocation.hc.low_rank == 320) &&
         (invocation.hc.hc_down.k_partitions == 16) &&
-        (invocation.two_term_up || invocation.hc.hc_up.k_partitions <= 1);
+        (invocation.two_term_up || invocation.hc.hc_up.k_partitions <= 1 ||
+         invocation.hc.hc_up.k_partitions == (invocation.hc.low_rank >> 5));
     const void *fn = nullptr;
     int launch_threads = kThreads;
     if (fast_m1_q8)

@@ -260,15 +260,9 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
              invocation.wo.quantised.codebook_id == 19 &&
              invocation.wo.k_partitions == 16)
     {
-        const void *m1_fn = detail::getDenseFAM1PostVerifierKernelFast();
-        int m1_blocks_per_cu = 0;
-        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&m1_blocks_per_cu, m1_fn, 512, 0) == hipSuccess &&
-            m1_blocks_per_cu * cu_count >= 80)
-        {
-            fn = m1_fn;
-            launch_threads = 512;
-            use_densefa_m1_post = true;
-        }
+        fn = detail::getDenseFAM1PostVerifierKernelFast();
+        launch_threads = 1024;
+        use_densefa_m1_post = true;
     }
 
     int max_blocks_per_cu = 0;
@@ -290,7 +284,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = use_densefa_m1_post
-        ? 80u
+        ? 60u
         : std::max(1u, static_cast<unsigned>(cu_count) *
                        static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
     admission.block_threads = static_cast<unsigned>(launch_threads);

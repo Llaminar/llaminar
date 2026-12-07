@@ -1592,7 +1592,7 @@ __global__ __launch_bounds__(256, 4) void gemv_native_quantised_small_m_q8_32x2_
 
             struct Q8HalfRaw { uint4 w; uint16_t sc; };
             auto fetchH = [&](unsigned b) __attribute__((always_inline)) -> Q8HalfRaw {
-                return {small_m_nt_load4(r_pay, voff_w, b * step_w),
+                return {small_m_slc_load4(r_pay, voff_w, b * step_w),
                         small_m_slc_load16(r_pri, voff_sc, b * step_sc)};
             };
             auto consumeH = [&](unsigned b, unsigned lb, const Q8HalfRaw& raw) __attribute__((always_inline)) {
@@ -2015,7 +2015,7 @@ bool rocmLaunch_native_quantised_small_m_fp32(
      * kb==1, PLE_key grid_n=200), using up to 8-row weight reuse across M=2..16!
      */
     if ((M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity ||
-         (grid_n >= 180 && (kb > 1 || (M <= 16 && (FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_Q6_K))))) &&
+         (grid_n >= 160 && (kb > 1 || (M <= 16 && (FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_Q6_K))))) &&
         !wmma && !publication && !hc_down_long_k)
     {
         const auto &hardware = llaminar2::rocmHardwareMetadata().at(device_id);
