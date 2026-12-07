@@ -240,7 +240,13 @@ namespace
         {
             EXPECT_EQ(plan.runtime.mtp.terminal_head_policy, expected);
             if (expected == MTPTerminalHeadPolicy::VocabularySharded)
-                EXPECT_EQ(plan.local_tp_backend, CollectiveBackendType::RCCL);
+            {
+                const auto expected_backend =
+                    plan.primary_device.device_type == DeviceType::CUDA
+                        ? CollectiveBackendType::NCCL
+                        : CollectiveBackendType::RCCL;
+                EXPECT_EQ(plan.local_tp_backend, expected_backend);
+            }
         }
         EXPECT_EQ(config.mtp.terminal_head_policy, MTPTerminalHeadPolicy::Automatic);
     }
@@ -297,12 +303,21 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectOtherGeometryAndSource)
     model = ordinaryQFN();
     model.terminal_head_source.present = false;
     expectOrdinaryQFNPolicy(config, model, cluster, expected);
-    model = ordinaryQFN();
-    model.terminal_head_source.is_superblock = true;
-    expectOrdinaryQFNPolicy(config, model, cluster, expected);
-    model = ordinaryQFN();
-    model.terminal_head_source.codebook_id = native_quantised_formats::Q6_K.codebook_id;
-    expectOrdinaryQFNPolicy(config, model, cluster, expected);
+    // All authenticated native quantised terminal-head codebooks (Q8_0, Q6_K,
+    // superblock-coded or per-block) use VocabularySharded on measured MI50/RTX 3090 domains.
+    for (const auto &source : {
+             NativeQuantisedSourceIdentity{native_quantised_formats::Q6_K.codebook_id, true, true},
+             NativeQuantisedSourceIdentity{native_quantised_formats::Q6_K.codebook_id, false, true},
+             NativeQuantisedSourceIdentity{native_quantised_formats::Q4_K.codebook_id, true, true},
+             NativeQuantisedSourceIdentity{native_quantised_formats::Q8_0.codebook_id, false, true}})
+    {
+        model = ordinaryQFN();
+        model.terminal_head_source = source;
+        expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+        auto mtp_config = config;
+        mtp_config.mtp.enabled = true;
+        expectOrdinaryQFNPolicy(mtp_config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+    }
 }
 
 /** @test Batch demand and true retained capacity stay outside the ordinary M1 default. */
@@ -423,7 +438,18 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectOtherTopologyAndOwnership
             config.tp_devices[ordinal] = address(DeviceType::CUDA, ordinal);
             cluster.ranks.front().gpus[ordinal] = card(DeviceType::CUDA, ordinal);
         }
-        expectOrdinaryQFNPolicy(config, model, cluster, expected);
+        // Homogeneous RTX 3090 domains share VocabularySharded; mixed CUDA+ROCm stays Mirrored.
+        const auto domain_expected =
+            mixed ? expected : MTPTerminalHeadPolicy::VocabularySharded;
+        expectOrdinaryQFNPolicy(config, model, cluster, domain_expected);
+        auto q6_model = model;
+        q6_model.terminal_head_source = {
+            .codebook_id = native_quantised_formats::Q6_K.codebook_id,
+            .is_superblock = true,
+            .present = true};
+        auto mtp_config = config;
+        mtp_config.mtp.enabled = true;
+        expectOrdinaryQFNPolicy(mtp_config, q6_model, cluster, domain_expected);
     }
 }
 

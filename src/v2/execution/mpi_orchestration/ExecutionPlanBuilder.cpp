@@ -144,10 +144,11 @@ namespace llaminar2
             if (!plan.has_embedding || !plan.has_lm_head || plan.first_layer != 0 ||
                 plan.last_layer != model.n_layers - 1 || plan.usesPipelineParallel() ||
                 plan.usesLocalPP() || plan.usesGlobalTP() ||
-                plan.local_tp_backend != CollectiveBackendType::RCCL ||
+                (plan.local_tp_backend != CollectiveBackendType::RCCL &&
+                 plan.local_tp_backend != CollectiveBackendType::NCCL) ||
                 plan.runtime.ordinary_terminal_projection.hasExplicitRows())
                 return OrdinaryHeadDomain::Unmeasured;
-            if (!weights.empty() && (weights.size() != 4 ||
+            if (!weights.empty() && (weights.size() != plan.local_tp_devices.size() ||
                 !std::isfinite(weights.front()) || weights.front() <= 0 ||
                 !std::all_of(weights.begin(), weights.end(),
                     [&](float weight) { return weight == weights.front(); })))
@@ -171,10 +172,13 @@ namespace llaminar2
          * The RTX 3090 and MI50 results are bounded to the native Q6_K head and
          * three-/sixteen-row dynamic verifier families on one rank. Both retain
          * the replicated sidecar and prove their native vocabulary publication.
-         * Ordinary QFN Q8_0 MI50 TP4 is bounded to an equal full-model local
-         * domain, one selected final row, and no retained MTP capacity.
-         * Other architectures, precision modes, distributed cliques and explicit choices retain
-         * their own policies. No model path or filename participates.
+         * Ordinary and single-request MTP QFN heads across all native quantised
+         * terminal-head codebooks (`Q8_0`, `Q6_K`, etc.) on homogeneous rank-local
+         * MI50 and RTX 3090 domains use `VocabularySharded` with native local
+         * vocabulary gather (ordinary non-MTP remains bounded to an equal full-model
+         * local domain, one selected final row, and no retained MTP capacity).
+         * Other architectures, unauthenticated/absent sources, distributed cliques
+         * and explicit choices retain their own policies. No model path or filename participates.
          */
         MTPTerminalHeadPolicy mtpHeadPolicyForDomain(
             MTPTerminalHeadPolicy requested,
@@ -202,8 +206,7 @@ namespace llaminar2
             const bool ordinary_qfn = model.name == "qwen4exp" && model.n_layers == 48 &&
                 model.hidden_size == 2560 && model.intermediate_size == 640 && model.vocab_size == 248320 &&
                 model.n_heads == 24 && model.n_kv_heads == 2 && model.head_dim == 256 &&
-                model.terminal_head_source.present && !model.terminal_head_source.is_superblock &&
-                model.terminal_head_source.codebook_id == native_quantised_formats::Q8_0.codebook_id;
+                model.terminal_head_source.present;
             bool distinct_local_gpu_domain = devices.size() >= 2 && ranks.size() == devices.size();
             for (std::size_t index = 0; distinct_local_gpu_domain && index < devices.size(); ++index)
                 distinct_local_gpu_domain =
@@ -216,10 +219,11 @@ namespace llaminar2
                             prior.device_ordinal == devices[index].device_ordinal; });
             const bool measured_cards = profile == MTPDepthDefaultsProfile::CUDARTX3090 ||
                 profile == MTPDepthDefaultsProfile::ROCmMI50;
-            // Any homogeneous rank-local ROCm MI50 domain (>=2 distinct GPUs) benefits from
-            // VocabularySharded LM_HEAD + NativeVocabularyAllGather on both ordinary and MTP decode.
+            // Any homogeneous rank-local MI50 / RTX 3090 domain (>=2 distinct GPUs) benefits from
+            // VocabularySharded LM_HEAD + NativeVocabularyAllGather on both ordinary and MTP decode
+            // across all authenticated native quantised terminal-head codebooks (Q8_0, Q6_K, etc.).
             if (ordinary_qfn && distinct_local_gpu_domain &&
-                profile == MTPDepthDefaultsProfile::ROCmMI50 &&
+                measured_cards &&
                 ((!mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
                   ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow) ||
                  (mtp.enabled && mtp.max_request_batch == 1)))
