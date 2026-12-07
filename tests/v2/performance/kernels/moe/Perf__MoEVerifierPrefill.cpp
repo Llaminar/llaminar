@@ -3706,7 +3706,7 @@ TEST(Perf__MoEVerifierPrefill, CUDA_B1RoutedExpertDownTileMProductionVsWide)
                         device_ordinal,
                         settings,
                         csv,
-                        timing_csv.get(),
+                        timing_csv,
                         candidate);
                 }
             }
