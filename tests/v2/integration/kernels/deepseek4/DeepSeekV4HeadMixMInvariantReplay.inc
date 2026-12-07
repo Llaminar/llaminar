@@ -5,7 +5,9 @@
  * The A1 boundary evidence (logical row 12977, prompt 12978 IDs) shows the
  * terminal head-mix GEMM ("hc_head_mixes") selecting shape-dependent cuBLAS
  * kernels: identical verified operands produced 58 ULP different bytes at
- * physical M=256 vs M=768 (TF32 reduction signature). The production contract
+ * physical M=256 vs M=768 (TF32 reduction signature). The fixture files'
+ * provenance (MIT-licensed model, exact extraction paths) is documented in
+ * data/PROVENANCE.md. The production contract
  * fix routes that operator through the typed
  * PrefillProjectionArithmetic::MInvariantFixedOrder policy, which selects the
  * fixed stride-256 FP32 batched body for every M. This replay runs exactly

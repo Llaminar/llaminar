@@ -1181,6 +1181,17 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkGreedyMarkovReplay)
+    # Focused M=256/768 replay of the M-invariant fixed-order head-mix
+    # projection (saved real row 12977 + output_hc_fn.weight). Registered by
+    # exact case, not merely via its containing binary, because it guards the
+    # typed arithmetic policy contract that makes chunk sizes byte-invariant.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4HeadMixMInvariantReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.HeadMixM256M768FixedOrderByteIdentity
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Arithmetic;ByteExact;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4HeadMixMInvariantReplay)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4VerifierIndexerReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=CUDADeepSeekV4VerifierIndexerReplay.ExactTilesAndStableSelectionOverOriginalAndPendingKeys
