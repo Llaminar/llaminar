@@ -547,26 +547,69 @@
                 int sh_custom_bid = -1;
                 int sh_custom_gdim = -1;
                 int tile_cursor = router_tiles;
+                bool use_packed_shgu = false;
                 if constexpr (!ShortChunk)
                 {
                     const int gdim = __builtin_amdgcn_readfirstlane(static_cast<int>(gridDim.x));
                     const int sg_cb = __builtin_amdgcn_readfirstlane(static_cast<int>(inv.shared_gate.quantised.codebook_id));
                     const int su_cb = __builtin_amdgcn_readfirstlane(static_cast<int>(inv.shared_up.quantised.codebook_id));
+                    const int n_tail = __builtin_amdgcn_readfirstlane(inv.shared_intermediate & 63);
+                    use_packed_shgu = (sg_cb == 19 && su_cb == 19 && n_tail > 0 && n_tail <= 32);
                     const bool sh_bal_cb = ((sg_cb == 19 || sg_cb == 8) && (su_cb == 19 || su_cb == 8));
-                    const int sh_nt = __builtin_amdgcn_readfirstlane((inv.shared_intermediate + 63) >> 6);
-                    const int sh_tot = __builtin_amdgcn_readfirstlane(2 * m_tiles * sh_nt * sh_sk);
+                    const int sh_nt_tot = use_packed_shgu
+                        ? __builtin_amdgcn_readfirstlane(2 * (inv.shared_intermediate >> 6) + 1)
+                        : __builtin_amdgcn_readfirstlane(2 * ((inv.shared_intermediate + 63) >> 6));
+                    const int sh_tot = __builtin_amdgcn_readfirstlane(m_tiles * sh_nt_tot * sh_sk);
                     const int ov = __builtin_amdgcn_readfirstlane(router_tiles % gdim);
                     const int c_cu = __builtin_amdgcn_readfirstlane(gdim / 3);
-                    if (!rt_is_q8 && sh_bal_cb && (gdim % 3) == 0 && ov > 0 && ov < c_cu && sh_tot <= gdim - 3 * ov)
+                    if (!rt_is_q8 && sh_bal_cb && (gdim % 3) == 0 && ov > 0 && ov < c_cu)
                     {
+                        const int light = c_cu - ov;
                         const int bid = static_cast<int>(blockIdx.x);
                         const int cu_idx = bid % c_cu;
                         const int slot_idx = bid / c_cu;
-                        sh_custom_gdim = gdim - 3 * ov;
-                        sh_custom_bid = (cu_idx < ov) ? sh_tot : (slot_idx * (c_cu - ov) + (cu_idx - ov));
-                        tile_cursor = 0;
+                        if (sh_tot > 2 * light + ov && sh_tot <= 3 * light + ov)
+                        {
+                            // Balanced 60-CU schedule: heavy CUs (4 Router) absorb 1 ShGU tile on idle slot 2
+                            // so light CUs drop from 3 ShGU tiles to 2..2.25 tiles (bijection onto [0, sh_tot)).
+                            const int light_tiles = sh_tot - ov;
+                            if (cu_idx < ov)
+                                sh_custom_bid = (slot_idx == 2) ? (light_tiles + cu_idx) : sh_tot;
+                            else
+                            {
+                                const int lidx = slot_idx * light + (cu_idx - ov);
+                                sh_custom_bid = (lidx < light_tiles) ? lidx : sh_tot;
+                            }
+                            sh_custom_gdim = sh_tot;
+                            tile_cursor = 0;
+                        }
+                        else if (sh_tot <= 3 * light)
+                        {
+                            sh_custom_gdim = 3 * light;
+                            sh_custom_bid = (cu_idx < ov) ? sh_tot : (slot_idx * light + (cu_idx - ov));
+                            tile_cursor = 0;
+                        }
                     }
                 }
+                if constexpr (!ShortChunk)
+                {
+                    if (use_packed_shgu)
+                    {
+                        auto *mixed_q8 = reinterpret_cast<const int8_t *>(sp(kOffMixedQ8));
+                        auto *mixed_scales = reinterpret_cast<const float *>(sp(kOffMixedScales));
+                        const int v_nt = __builtin_amdgcn_readfirstlane(2 * (inv.shared_intermediate >> 6) + 1);
+                        const int sh_tot = __builtin_amdgcn_readfirstlane(m_tiles * v_nt * sh_sk);
+                        phaseQ8Gemm64x64PackedGateUp(
+                            smem, mixed_q8, mixed_scales,
+                            inv.shared_gate.quantised, reinterpret_cast<float *>(sp(kOffSharedGatePartials)),
+                            inv.shared_up.quantised, reinterpret_cast<float *>(sp(kOffSharedUpPartials)),
+                            live_rows, inv.shared_intermediate, inv.hidden, sh_sk,
+                            tile_cursor, tile_cursor + sh_tot, compact_plane_stride,
+                            sh_custom_bid, sh_custom_gdim);
+                    }
+                }
+                if (!use_packed_shgu)
+                {
                 #pragma unroll 1
                 for (int pass = 0; pass < 2; ++pass)
                 {
@@ -660,6 +703,7 @@
                             live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, compact_plane_stride,
                             0, sh_custom_bid, sh_custom_gdim);
                     }
+                }
                 }
             }
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL

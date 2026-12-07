@@ -2477,3 +2477,272 @@ TEST(ROCmRetainedPrefillCodebookReplay, Wave4PLEPrepoolAndTerminalLightconeBitEx
     });
 }
 
+// =============================================================================
+// Wave 4 Replay Regression (Milestone 1 Gate-Closer):
+//   1. phaseQ8Gemm64x64PackedGateUp narrow-tail packing (Fs=160 [nFull=2, nTail=32]
+//      and Fs=32 [nFull=0, nTail=32]) vs ShardGen oracle + 0-ULP back-to-back replay
+//      + partial-bucket (cap=512, live=192) == (cap=192, live=192) bit-exactness.
+//   2. Sched2 CU-balanced heavy-CU slot-2 ShGU absorption across both packed Q8_0
+//      (ShardQ45a, Q4_K/Q5_K) and Q6_K shared experts + Hot32 IQ4_XS (ShardIQb).
+//   3. phase4aRouterGemmFP16Dot2Impl<XIsFP16> peeled unroll-2 ping-pong for BOTH
+//      hc_mixed_internal_fp16=true and hc_mixed_internal_fp16=false.
+// =============================================================================
+TEST(ROCmRetainedPrefillCodebookReplay, Wave4HCFFNPackedShGUAndPipelinedRouterReplay)
+{
+    if (!ensureROCmDevice0Ready()) GTEST_SKIP() << "No ROCm device 0 available";
+    enablePerfStatsForTest();
+    const DeviceId device = DeviceId::rocm(kTestDeviceOrdinal);
+    auto worker = GPUDeviceContextPool::instance().retainAMDContext(kTestDeviceOrdinal);
+    worker->submitAndWait([&] {
+        ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+        ScopedHipStream stream;
+
+        constexpr std::size_t kGuardBytes = 64u * 1024u;
+        auto verifyGuardIntact = [&](DeviceBuf<std::uint8_t> &buf, std::size_t scratch_bytes, const std::string &tag) {
+            std::vector<std::uint8_t> guard(kGuardBytes, 0u);
+            ASSERT_EQ(hipMemcpyAsync(guard.data(), buf.ptr + scratch_bytes, kGuardBytes,
+                                     hipMemcpyDeviceToHost, stream.stream),
+                      hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(stream.stream), hipSuccess);
+            for (std::size_t i = 0; i < kGuardBytes; ++i)
+            {
+                if (guard[i] != 0xa5u)
+                {
+                    ADD_FAILURE() << tag << " scratch guard corrupted at +" << i;
+                    break;
+                }
+            }
+        };
+
+        struct PackedCase
+        {
+            const char *label;
+            const char *sh_gu_fmt;
+            const char *r_gu_fmt;
+            const char *r_dn_fmt;
+            hcffn::PrefillHCFFNCodebookShard expected_shard;
+            int Fs;
+            bool mixed_fp16;
+        };
+        const std::vector<PackedCase> cases = {
+            {"Q45a_PackedFs160_MixedFP16", "Q8_0", "Q4_K", "Q5_K", hcffn::PrefillHCFFNCodebookShard::ShardQ45a, 160, true},
+            {"Q45a_PackedFs160_MixedFP32", "Q8_0", "Q4_K", "Q5_K", hcffn::PrefillHCFFNCodebookShard::ShardQ45a, 160, false},
+            {"Q45a_PackedFs32_MixedFP16", "Q8_0", "Q4_K", "Q5_K", hcffn::PrefillHCFFNCodebookShard::ShardQ45a, 32, true},
+            {"IQb_Q6KShFs160_Hot32_MixedFP16", "Q6_K", "IQ4_XS", "Q5_0", hcffn::PrefillHCFFNCodebookShard::ShardIQb, 160, true},
+        };
+
+        constexpr int H = 512, R = 128, E = 512, top_k = 4, Fr = 64, kPool = 4;
+        for (const auto &c : cases)
+        {
+            const uint32_t seed = 37000u + static_cast<uint32_t>(std::hash<std::string>{}(c.label) & 0xFFFFu);
+            auto hc_dn = prepareMatrix("Q8_0", R, 4 * H, seed + 1, device, std::string(c.label) + ".hcdn");
+            auto hc_up = prepareMatrix("Q8_0", 4 * H, R, seed + 2, device, std::string(c.label) + ".hcup");
+            auto sh_g = prepareMatrix(c.sh_gu_fmt, c.Fs, H, seed + 3, device, std::string(c.label) + ".shg");
+            auto sh_u = prepareMatrix(c.sh_gu_fmt, c.Fs, H, seed + 4, device, std::string(c.label) + ".shu");
+            auto sh_d = prepareMatrix("Q8_0", H, c.Fs, seed + 5, device, std::string(c.label) + ".shd");
+
+            std::vector<PreparedMatrix> rg_pool, ru_pool, rd_pool;
+            std::uint64_t gu_mask = 0, dn_mask = 0;
+            for (int p = 0; p < kPool; ++p)
+            {
+                rg_pool.push_back(prepareMatrix(c.r_gu_fmt, Fr, H, seed + 10 + p * 3, device,
+                                                std::string(c.label) + ".rg" + std::to_string(p)));
+                ru_pool.push_back(prepareMatrix(c.r_gu_fmt, Fr, H, seed + 11 + p * 3, device,
+                                                std::string(c.label) + ".ru" + std::to_string(p)));
+                rd_pool.push_back(prepareMatrix(c.r_dn_fmt, H, Fr, seed + 12 + p * 3, device,
+                                                std::string(c.label) + ".rd" + std::to_string(p)));
+                gu_mask |= (std::uint64_t{1} << rg_pool.back().desc.codebook_id);
+                dn_mask |= (std::uint64_t{1} << rd_pool.back().desc.codebook_id);
+            }
+            std::vector<DeviceNativeQuantisedMatrixDesc> h_g(E), h_u(E), h_d(E);
+            for (int e = 0; e < E; ++e)
+            {
+                h_g[e] = rg_pool[e % kPool].desc;
+                h_u[e] = ru_pool[e % kPool].desc;
+                h_d[e] = rd_pool[e % kPool].desc;
+            }
+            DeviceBuf<DeviceNativeQuantisedMatrixDesc> d_g(E), d_u(E), d_d(E);
+            d_g.upload(h_g, stream.stream);
+            d_u.upload(h_u, stream.stream);
+            d_d.upload(h_d, stream.stream);
+
+            const auto h_trunk_512 = makeDeterministicFloats(512u * 4u * H, seed + 50, 0.05f);
+            const auto h_rt_f16 = floatToFp16Bits(makeDeterministicFloats(static_cast<std::size_t>(E) * H, seed + 51, 0.2f));
+            const auto h_sh_gate = makeDeterministicFloats(H, seed + 52, 0.1f);
+            DeviceBuf<float> d_hc_norm_gain(4 * H), d_ffn_norm_gain(H), d_sh_gate_inp(H);
+            DeviceBuf<uint16_t> d_rt_f16(h_rt_f16.size());
+            d_hc_norm_gain.upload(std::vector<float>(4 * H, 1.0f), stream.stream);
+            d_ffn_norm_gain.upload(std::vector<float>(H, 0.25f), stream.stream);
+            d_sh_gate_inp.upload(h_sh_gate, stream.stream);
+            d_rt_f16.upload(h_rt_f16, stream.stream);
+
+            auto makeOp = [](const DeviceNativeQuantisedMatrixDesc &desc, int n, int k) {
+                hcffn::MatrixOperand op{};
+                op.encoding = hcffn::WeightEncoding::NativeQuantised;
+                op.quantised = desc;
+                op.n = n;
+                op.k = k;
+                return op;
+            };
+
+            struct RunRes
+            {
+                std::vector<float> idx, wt, sh, comb;
+            };
+            auto runOne = [&](int cap_M, int live_m, bool force_oracle, bool check_replay) -> RunRes {
+                std::vector<float> h_trunk(static_cast<std::size_t>(cap_M) * 4u * H, 0.0f);
+                std::memcpy(h_trunk.data(), h_trunk_512.data(), static_cast<std::size_t>(live_m) * 4u * H * sizeof(float));
+
+                DeviceBuf<float> d_trunk(h_trunk.size());
+                DeviceBuf<float> d_hc_norm_out(static_cast<std::size_t>(cap_M) * 4u * H);
+                DeviceBuf<float> d_hc_raw_dn(static_cast<std::size_t>(cap_M) * R);
+                DeviceBuf<float> d_hc_act_dn(static_cast<std::size_t>(cap_M) * R);
+                DeviceBuf<float> d_hc_read_logits(static_cast<std::size_t>(cap_M) * 4u * H);
+                DeviceBuf<float> d_hc_mixed(static_cast<std::size_t>(cap_M) * (H + 32));
+                DeviceBuf<float> d_ffn_norm_out(static_cast<std::size_t>(cap_M) * H);
+                DeviceBuf<float> d_rt_idx(static_cast<std::size_t>(cap_M) * top_k);
+                DeviceBuf<float> d_rt_wt(static_cast<std::size_t>(cap_M) * top_k);
+                DeviceBuf<float> d_sh_out(static_cast<std::size_t>(cap_M) * H);
+                DeviceBuf<float> d_route_p(static_cast<std::size_t>(cap_M) * top_k * H);
+                DeviceBuf<float> d_routed(static_cast<std::size_t>(cap_M) * H);
+                DeviceBuf<float> d_comb(static_cast<std::size_t>(cap_M) * H);
+                DeviceBuf<int32_t> d_live(1);
+
+                d_trunk.upload(h_trunk, stream.stream);
+                d_live.upload(std::vector<int32_t>{live_m}, stream.stream);
+
+                const std::size_t scratch_bytes = hcffn::retainedROCmPrefillHCFFNScratchBytes(cap_M, H, R, E, top_k, Fr, c.Fs);
+                DeviceBuf<std::uint8_t> d_scratch(scratch_bytes + kGuardBytes);
+                std::vector<std::uint8_t> init_s(scratch_bytes + kGuardBytes, 0xa5u);
+                std::memset(init_s.data(), 0, scratch_bytes);
+                d_scratch.upload(init_s, stream.stream);
+
+                hcffn::PrefillHCFFNInvocation inv{};
+                inv.row_capacity = cap_M;
+                inv.live_rows = d_live.ptr;
+                inv.hidden = H;
+                inv.low_rank = R;
+                inv.num_experts = E;
+                inv.top_k = top_k;
+                inv.routed_intermediate = Fr;
+                inv.shared_intermediate = c.Fs;
+                inv.hc_mixed_internal_fp16 = c.mixed_fp16;
+                inv.has_previous_write = false;
+                inv.trunk_out = d_trunk.ptr;
+                inv.hc_norm_gain = d_hc_norm_gain.ptr;
+                inv.hc_normalized_out = d_hc_norm_out.ptr;
+                inv.hc_down = makeOp(hc_dn.desc, R, 4 * H);
+                inv.hc_raw_down_out = d_hc_raw_dn.ptr;
+                inv.hc_activated_down_out = d_hc_act_dn.ptr;
+                inv.hc_up = makeOp(hc_up.desc, 4 * H, R);
+                inv.hc_read_logits_out = d_hc_read_logits.ptr;
+                inv.hc_mixed_out = d_hc_mixed.ptr;
+                inv.ffn_norm_gain = d_ffn_norm_gain.ptr;
+                inv.ffn_normalized_out = d_ffn_norm_out.ptr;
+                inv.router_weights.encoding = hcffn::WeightEncoding::FP16;
+                inv.router_weights.floating_weights = d_rt_f16.ptr;
+                inv.router_weights.n = E;
+                inv.router_weights.k = H;
+                inv.routing_indices_out = d_rt_idx.ptr;
+                inv.routing_weights_out = d_rt_wt.ptr;
+                inv.shared_gate = makeOp(sh_g.desc, c.Fs, H);
+                inv.shared_up = makeOp(sh_u.desc, c.Fs, H);
+                inv.shared_down = makeOp(sh_d.desc, H, c.Fs);
+                inv.shared_gate_inp = d_sh_gate_inp.ptr;
+                inv.shared_output = d_sh_out.ptr;
+                inv.direct_gate_descs = d_g.ptr;
+                inv.direct_up_descs = d_u.ptr;
+                inv.direct_down_descs = d_d.ptr;
+                inv.routed_gate_up_codebook_mask = force_oracle ? ((std::uint64_t{1} << 0) | (std::uint64_t{1} << 17)) : gu_mask;
+                inv.routed_down_codebook_mask = dn_mask;
+                inv.route_partials = d_route_p.ptr;
+                inv.routed_out = d_routed.ptr;
+                inv.combined_out = d_comb.ptr;
+                inv.scratch = d_scratch.ptr;
+                inv.scratch_bytes = scratch_bytes;
+
+                const double compat_before = sumPerfCounter("forward_graph", "rocm_prefill_hcffn_compat_codebook_dispatches");
+                hcffn::PrefillHCFFNAdmission adm{};
+                EXPECT_EQ(hcffn::prepareROCmRetainedPrefillHCFFN(inv, kTestDeviceOrdinal, adm), hipSuccess) << c.label;
+                if (force_oracle)
+                {
+                    EXPECT_EQ(adm.shard, hcffn::PrefillHCFFNCodebookShard::GeneralCompat) << c.label;
+                    EXPECT_TRUE(adm.general_codebooks) << c.label;
+                    EXPECT_DOUBLE_EQ(sumPerfCounter("forward_graph", "rocm_prefill_hcffn_compat_codebook_dispatches"),
+                                     compat_before + 1.0) << c.label;
+                }
+                else
+                {
+                    EXPECT_EQ(adm.shard, c.expected_shard) << c.label;
+                    EXPECT_FALSE(adm.general_codebooks) << c.label;
+                    EXPECT_DOUBLE_EQ(sumPerfCounter("forward_graph", "rocm_prefill_hcffn_compat_codebook_dispatches"),
+                                     compat_before) << c.label;
+                }
+
+                d_sh_out.zero(stream.stream);
+                d_comb.zero(stream.stream);
+                EXPECT_EQ(hcffn::launchROCmRetainedPrefillHCFFN(adm, stream.stream), hipSuccess) << c.label;
+                verifyGuardIntact(d_scratch, scratch_bytes, std::string(c.label) + (force_oracle ? "_oracle" : "_fast"));
+
+                auto idx1 = d_rt_idx.download(stream.stream);
+                auto wt1 = d_rt_wt.download(stream.stream);
+                auto sh1 = d_sh_out.download(stream.stream);
+                auto comb1 = d_comb.download(stream.stream);
+
+                if (check_replay)
+                {
+                    d_sh_out.zero(stream.stream);
+                    d_comb.zero(stream.stream);
+                    EXPECT_EQ(hcffn::launchROCmRetainedPrefillHCFFN(adm, stream.stream), hipSuccess) << c.label;
+                    auto comb2 = d_comb.download(stream.stream);
+                    auto sh2 = d_sh_out.download(stream.stream);
+                    EXPECT_EQ(std::memcmp(sh1.data(), sh2.data(), static_cast<std::size_t>(live_m) * H * sizeof(float)), 0)
+                        << c.label << " shared_output failed 0-ULP replay";
+                    EXPECT_EQ(std::memcmp(comb1.data(), comb2.data(), static_cast<std::size_t>(live_m) * H * sizeof(float)), 0)
+                        << c.label << " combined_out failed 0-ULP replay";
+                }
+
+                return {
+                    std::vector<float>(idx1.begin(), idx1.begin() + static_cast<std::ptrdiff_t>(live_m) * top_k),
+                    std::vector<float>(wt1.begin(), wt1.begin() + static_cast<std::ptrdiff_t>(live_m) * top_k),
+                    std::vector<float>(sh1.begin(), sh1.begin() + static_cast<std::ptrdiff_t>(live_m) * H),
+                    std::vector<float>(comb1.begin(), comb1.begin() + static_cast<std::ptrdiff_t>(live_m) * H),
+                };
+            };
+
+            // Full 512-row LongChunk (triggers Sched2 CU-balanced mapping + PackedShGU + pipelined FP16 Router!)
+            const auto fast512 = runOne(512, 512, false, true);
+            const auto oracle512 = runOne(512, 512, true, false);
+
+            // Router indices & weights must be 0-ULP bit-exact vs ShardGen (identical FP16 Dot2 K-order!)
+            EXPECT_EQ(std::memcmp(fast512.idx.data(), oracle512.idx.data(), fast512.idx.size() * sizeof(float)), 0)
+                << c.label << " routing_indices differed from ShardGen oracle";
+            EXPECT_EQ(std::memcmp(fast512.wt.data(), oracle512.wt.data(), fast512.wt.size() * sizeof(float)), 0)
+                << c.label << " routing_weights differed from ShardGen oracle";
+
+            const ParityStats sh_st = computeParity(fast512.sh, oracle512.sh);
+            EXPECT_TRUE(sh_st.all_finite) << c.label << " shared_output non-finite";
+            EXPECT_GT(sh_st.ref_l2, 1e-4) << c.label << " shared_output degenerate";
+            EXPECT_GT(sh_st.cos_sim, 0.99999) << c.label << " shared_output cos=" << sh_st.cos_sim << " rel_l2=" << sh_st.rel_l2;
+            EXPECT_LT(sh_st.rel_l2, 2e-3) << c.label << " shared_output rel_l2=" << sh_st.rel_l2;
+
+            const ParityStats comb_st = computeParity(fast512.comb, oracle512.comb);
+            EXPECT_TRUE(comb_st.all_finite) << c.label << " combined_out non-finite";
+            EXPECT_GT(comb_st.ref_l2, 1e-4) << c.label << " combined_out degenerate";
+            EXPECT_GT(comb_st.cos_sim, 0.99999) << c.label << " combined_out cos=" << comb_st.cos_sim << " rel_l2=" << comb_st.rel_l2;
+            EXPECT_LT(comb_st.rel_l2, 2e-3) << c.label << " combined_out rel_l2=" << comb_st.rel_l2;
+
+            // Partial-bucket bit-exactness: (cap=512, live=192) == (cap=192, live=192)
+            const auto part512 = runOne(512, 192, false, false);
+            const auto exact192 = runOne(192, 192, false, false);
+            EXPECT_EQ(std::memcmp(part512.idx.data(), exact192.idx.data(), part512.idx.size() * sizeof(float)), 0)
+                << c.label << " partial-bucket routing_indices differed";
+            EXPECT_EQ(std::memcmp(part512.sh.data(), exact192.sh.data(), part512.sh.size() * sizeof(float)), 0)
+                << c.label << " partial-bucket shared_output differed";
+            EXPECT_EQ(std::memcmp(part512.comb.data(), exact192.comb.data(), part512.comb.size() * sizeof(float)), 0)
+                << c.label << " partial-bucket combined_out differed";
+        }
+    });
+}
+
+
