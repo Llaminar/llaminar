@@ -136,7 +136,7 @@ constexpr int SparseKeyPanelStrideHalf2 = 36;
  * @brief Cooperatively load and rotate the 64-coordinate (0..63) key panel when Transform == true.
  * @tparam FullPanel True only when the caller proved count == 64.
  * @tparam IdentityAddressing True only when the caller proved sorted identity [begin, begin+count).
- * @tparam Threads CTA thread count (128 for G4 or 192 for G6).
+ * @tparam Threads CTA thread count (128 for G4, 192 for G6, or 384 for G12).
  */
 template<bool FullPanel, bool IdentityAddressing, int Threads>
 __device__ __forceinline__ void copySparseHalfKeysTransformPanel0(
@@ -144,7 +144,7 @@ __device__ __forceinline__ void copySparseHalfKeysTransformPanel0(
     const std::int32_t* selected, int count, int logicalBegin,
     int kvHead, int origin, int capacity, half2* tile)
 {
-    static_assert(Threads == 128 || Threads == 192, "Closed CUDA cooperative tile-copy geometry");
+    static_assert(Threads == 128 || Threads == 192 || Threads == 384, "Closed CUDA cooperative tile-copy geometry");
     for (int vector = int(threadIdx.x); vector < 64 * 8; vector += Threads)
     {
         const int token = vector / 8;
@@ -187,7 +187,7 @@ __device__ __forceinline__ void copySparseHalfKeysTransformPanel0(
  * @tparam Coordinate 0, 64, 128, or 192.
  * @tparam FullPanel True only when the caller proved count == 64.
  * @tparam IdentityAddressing True only when the caller proved sorted identity [begin, begin+count).
- * @tparam Threads CTA thread count (128 for G4 or 192 for G6).
+ * @tparam Threads CTA thread count (128 for G4, 192 for G6, or 384 for G12).
  */
 template<int Coordinate, bool FullPanel, bool IdentityAddressing, int Threads>
 __device__ __forceinline__ void copySparseHalfKeysPanel64Async(
@@ -195,7 +195,7 @@ __device__ __forceinline__ void copySparseHalfKeysPanel64Async(
     const std::int32_t* selected, int count, int logicalBegin,
     int kvHead, int origin, int capacity, half2* tile)
 {
-    static_assert(Threads == 128 || Threads == 192, "Closed CUDA cooperative tile-copy geometry");
+    static_assert(Threads == 128 || Threads == 192 || Threads == 384, "Closed CUDA cooperative tile-copy geometry");
     for (int vector = int(threadIdx.x); vector < 64 * 8; vector += Threads)
     {
         const int token = vector / 8;
@@ -277,14 +277,14 @@ __device__ __forceinline__ void loadSparseHalfKeys64(
  * @brief Cooperatively issue cp.async for one 16-token x 256-coordinate native FP16 value panel into SMEM.
  * @tparam FullPanel True only when panel_count == 16.
  * @tparam IdentityAddressing True only when sorted identity addressing is proven.
- * @tparam Threads CTA thread count (128 for G4 or 192 for G6).
+ * @tparam Threads CTA thread count (128 for G4, 192 for G6, or 384 for G12).
  */
 template<bool FullPanel, bool IdentityAddressing, int Threads>
 __device__ __forceinline__ void copySparseHalfValuesPanel16Async(
     const QwenSparseAttention& p, const std::int32_t* selected, int panel_count,
     int logicalBegin, int kvHead, int origin, int capacity, half2* tile)
 {
-    static_assert(Threads == 128 || Threads == 192, "Closed CUDA cooperative tile-copy geometry");
+    static_assert(Threads == 128 || Threads == 192 || Threads == 384, "Closed CUDA cooperative tile-copy geometry");
     if constexpr (!FullPanel)
     {
         if (panel_count <= 0)
@@ -423,19 +423,31 @@ __device__ __forceinline__ void accumulateSparseHalfValuePanel16(
  * @brief Produce fixed batch-invariant FP16 tile streams over native sparse KV on CUDA.
  * @tparam Transform Whether selected keys require the declared 64-dim pre-RoPE transform.
  * @tparam Parts Closed arithmetic stream count: 8 (prefill/uniform) or 33 (single-request decode).
+ * @tparam TreeMask Whether speculative tree ancestor masking is enabled.
+ * @tparam GroupHeads Query heads sharing each 64-token KV tile (4, 6, or 12; divides 12).
  */
-template<bool Transform, int Parts = QwenSparsePartitions, bool TreeMask = false>
-__global__ __launch_bounds__(32 * (Parts == 33 ? 6 : 4), 4)
-void selectedAttentionFP16Tiles(QwenSparseAttention p, const std::uint16_t* spec_ancestor_mask = nullptr)
+template<bool Transform, int Parts = QwenSparsePartitions, bool TreeMask = false,
+         int GroupHeads = (Parts == 33 ? 6 : 4)>
+__global__ __launch_bounds__(32 * GroupHeads, (GroupHeads == 12) ? 2 : 4)
+void selectedAttentionFP16Tiles(
+    const __grid_constant__ QwenSparseAttention p,
+    const std::uint16_t* spec_ancestor_mask = nullptr,
+    bool skip_proven_sparse = false)
 {
     static_assert(Parts == 8 || Parts == 33, "Closed FP16 partition program");
-    constexpr int GroupHeads = (Parts == 33) ? 6 : 4;
+    static_assert(GroupHeads == 4 || GroupHeads == 6 || GroupHeads == 12,
+                  "Closed CUDA KV-sharing head group width");
     constexpr int Threads = 32 * GroupHeads;
     static_assert(12 % GroupHeads == 0, "Attention groups must not cross a KV head");
     static_assert(Parts != 33 || QwenSparseSelected <= Parts * 64,
                   "The single-pass 33 schedule requires at most 33 selected tiles");
 
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    if (skip_proven_sparse &&
+        !p.terminal_row_only &&
+        p.token_capacity > QwenSparseSelected &&
+        r.prefix_tokens >= QwenSparseSelected)
+        return;
     const int row = (!Transform && p.terminal_row_only) ? (r.live_rows - 1) : int(blockIdx.x);
     const int wave = int(threadIdx.x) / 32;
     const int lane = int(threadIdx.x) % 32;
@@ -727,5 +739,505 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p, const std::uint16_t* spec
             partial.value_elements = firstConsumer ? consumed * 256 : 0;
         }
     }
+}
+
+/**
+ * @brief Dedicated SM80+ Tensor Core 1-row/CTA proven-sparse (`prefix_tokens >= 2051`) FP16 FA2 kernel.
+ *
+ * Mirrors ROCm's `selectedAttentionFP16PrefillFA2Sparse1Row` using native Ampere `mma.sync.aligned.m16n8k16`
+ * for BOTH `QK^T` and `PV`:
+ * - Grid: `dim3(numKvGroups, p.row_capacity, 1)`, Block: `128` threads (4 warps), `__launch_bounds__(128, 4)`.
+ * - Shares every 64-token selected KV tile across all up to 12 sibling Q heads of one KV group (`1x` KV reads).
+ * - Uses `cp.async` double-buffered `sK[2][64][20]` for `QK^T` and register-prefetched `sV[16][132]` with
+ *   `ldmatrix.x4.trans` for `PV` (zero SMEM transpose, 19.3 KB SMEM -> 4 CTAs/SM, 0B spills).
+ * - Overflow-safe no-cutoff local-max online softmax (`m_old - 64.0f` anchor clamp + `any_nz` ballot,
+ *   passing the `-41` cold-tile witness `0x1ee6a405` and extreme cold tiles without NaN/Inf).
+ * - Direct single-pass (`Parts = 1`) output with optional sigmoid gate and exact traffic observations
+ *   (zero `gpu_partials` writes and zero `reduceAttentionPartitions` launch).
+ * - Dynamic capture-safe guard: exits immediately when `r.prefix_tokens < QwenSparseSelected` so a single
+ *   captured graph seamlessly transitions across short (`<=2051`) and long (`>2051`) contexts.
+ */
+__global__ __launch_bounds__(128, 4)
+void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSparseAttention p)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BN = 64;
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    if (p.terminal_row_only ||
+        p.token_capacity <= QwenSparseSelected ||
+        r.prefix_tokens < QwenSparseSelected)
+        return;
+
+    const int firstKvGroup = p.query_head_start / 12;
+    const int kvGroup = firstKvGroup + int(blockIdx.x);
+    const int kvHead = kvGroup - p.kv_head_start;
+    const int grpLo = max(0, kvGroup * 12 - p.query_head_start);
+    const int grpHi = min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start);
+    const int gSize = grpHi - grpLo;
+    const int row = int(blockIdx.y);
+    if (gSize <= 0 || row >= p.row_capacity)
+        return;
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (row >= r.live_rows)
+    {
+        if (p.observations && tid < gSize)
+            p.observations[row * p.query_heads + (grpLo + tid)] = {};
+        return;
+    }
+
+    const int total = p.selected_count[row];
+    require(total > 0 && total <= QwenSparseSelected);
+    int origin = 0, capacity = 0;
+    require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+
+    struct alignas(16) SharedSoftmaxPhase
+    {
+        alignas(16) float sS[16][68];          // 0 .. 4,352 B
+        alignas(16) std::uint8_t pad[4096];    // 4,352 .. 8,448 B
+        alignas(16) half2 sP[16][36];          // 8,448 .. 10,752 B
+    };
+    struct alignas(16) SharedPVPhase
+    {
+        alignas(16) half2 sV[16][132];         // 0 .. 8,448 B
+        alignas(16) half2 sP[16][36];          // 8,448 .. 10,752 B
+    };
+    static_assert(offsetof(SharedSoftmaxPhase, sP) == offsetof(SharedPVPhase, sP),
+                  "sP must stay disjoint from both sS and sV at identical byte offset");
+
+    __shared__ __align__(16) half2 sQ[16][132];  // 8,448 B
+    __shared__ int sPhys[BN];                    // 256 B
+    __shared__ float sM_old[16];                 // 64 B
+    __shared__ float sML[16][4];                 // 256 B
+    __shared__ __align__(16) union
+    {
+        struct { alignas(16) half2 sK[2][64][20]; } qk;  // 10,240 B
+        SharedSoftmaxPhase sm;                            // 10,752 B
+        SharedPVPhase pv;                                 // 10,752 B
+    } u;
+
+    // Load 1..12 scaled Q heads (rows gSize..15 zeroed) and initialize online-softmax state.
+    if (tid < 16)
+    {
+        sM_old[tid] = -INFINITY;
+        sML[tid][0] = -INFINITY;
+        sML[tid][1] = 0.0f;
+        sML[tid][2] = 1.0f;
+        sML[tid][3] = 1.0f;
+    }
+    for (int idx = tid; idx < 16 * 128; idx += 128)
+    {
+        const int hi = idx >> 7;
+        const int pair = idx & 127;
+        half2 q = __float2half2_rn(0.0f);
+        if (hi < gSize)
+        {
+            const float* src = p.query + (std::size_t(row) * p.query_heads + (grpLo + hi)) * 256 + pair * 2;
+            q = __floats2half2_rn(src[0] * 0.0625f, src[1] * 0.0625f);
+        }
+        sQ[hi][pair] = q;
+    }
+    __syncthreads();
+
+    const auto* keyHeadBase = static_cast<const unsigned char*>(p.kv.keys.data) +
+                              std::size_t(kvHead) * p.kv.keys.head_stride_bytes;
+    const auto* valHeadBase = static_cast<const unsigned char*>(p.kv.values.data) +
+                              std::size_t(kvHead) * p.kv.values.head_stride_bytes;
+    const std::size_t keyTokStride = p.kv.keys.token_stride_bytes;
+    const std::size_t valTokStride = p.kv.values.token_stride_bytes;
+    const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
+
+    // Warp owns 64 output columns (8 x m16n8 tiles); thread holds rows r0=lane>>2 and r1=r0+8.
+    float O[8][4]{};
+    float rowM[2] = {-INFINITY, -INFINITY};
+    float rowL[2] = {0.0f, 0.0f};
+    const int r0 = lane >> 2;
+    const int r1 = r0 + 8;
+
+#pragma unroll 1
+    for (int begin = 0; begin < total; begin += BN)
+    {
+        const int count = min(BN, total - begin);
+        if (tid < BN)
+        {
+            if (tid < count)
+            {
+                const int logical = indices[begin + tid];
+                require(logical >= 0 && logical < r.prefix_tokens + row + 1 &&
+                        (begin + tid == 0 || logical > indices[begin + tid - 1]));
+                sPhys[tid] = detail::physicalRow(logical, origin, capacity);
+            }
+            else
+            {
+                sPhys[tid] = 0;
+            }
+        }
+        __syncthreads();
+
+        // --- Phase 1: QK^T = [16, 256] @ [64, 256]^T -> [16, 64] via mma.m16n8k16 ---
+        float sc[2][4]{};
+        auto issueKChunk = [&](int buf, int dc) __attribute__((always_inline)) {
+            const std::size_t byteBase = std::size_t(dc) * 64u;
+#pragma unroll
+            for (int iter = 0; iter < 2; ++iter)
+            {
+                const int idx = tid + iter * 128;
+                const int tok = idx >> 2;
+                const int vec4 = idx & 3;
+                half2* dst = &u.qk.sK[buf][tok][vec4 * 4];
+                if (tok < count)
+                {
+                    sparseCpAsync16(
+                        dst,
+                        keyHeadBase + std::size_t(sPhys[tok]) * keyTokStride + byteBase + std::size_t(vec4) * 16u);
+                }
+                else
+                {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            sparseCpAsyncCommit();
+        };
+
+        issueKChunk(0, 0);
+        sparseCpAsyncWaitAll();
+        __syncthreads();
+
+        const int q_ar = lane & 15;
+        const int q_ac_h2 = (lane >> 4) * 4;
+        const int k_br0 = warp * 16 + (lane & 7);
+        const int k_br1 = k_br0 + 8;
+        const int k_bc_h2 = ((lane >> 3) & 1) * 4;
+
+#pragma unroll 1
+        for (int dc = 0; dc < 8; ++dc)
+        {
+            const int cur = dc & 1;
+            const int nxt = cur ^ 1;
+            if (dc + 1 < 8)
+                issueKChunk(nxt, dc + 1);
+
+#pragma unroll
+            for (int kh = 0; kh < 2; ++kh)
+            {
+                const int kh_h2 = kh * 8;
+                const unsigned pq = static_cast<unsigned>(
+                    __cvta_generic_to_shared(&sQ[q_ar][dc * 16 + kh_h2 + q_ac_h2]));
+                const unsigned pk0 = static_cast<unsigned>(
+                    __cvta_generic_to_shared(&u.qk.sK[cur][k_br0][kh_h2 + k_bc_h2]));
+                const unsigned pk1 = static_cast<unsigned>(
+                    __cvta_generic_to_shared(&u.qk.sK[cur][k_br1][kh_h2 + k_bc_h2]));
+                unsigned qf[4], kf0[2], kf1[2];
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(qf[0]), "=r"(qf[1]), "=r"(qf[2]), "=r"(qf[3]) : "r"(pq));
+                asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                             : "=r"(kf0[0]), "=r"(kf0[1]) : "r"(pk0));
+                asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                             : "=r"(kf1[0]), "=r"(kf1[1]) : "r"(pk1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+f"(sc[0][0]), "+f"(sc[0][1]), "+f"(sc[0][2]), "+f"(sc[0][3])
+                    : "r"(qf[0]), "r"(qf[1]), "r"(qf[2]), "r"(qf[3]), "r"(kf0[0]), "r"(kf0[1]));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+f"(sc[1][0]), "+f"(sc[1][1]), "+f"(sc[1][2]), "+f"(sc[1][3])
+                    : "r"(qf[0]), "r"(qf[1]), "r"(qf[2]), "r"(qf[3]), "r"(kf1[0]), "r"(kf1[1]));
+            }
+
+            if (dc + 1 < 8)
+            {
+                sparseCpAsyncWaitAll();
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+
+        // Publish QK^T scores into u.sm.sS[16][68].
+        {
+            const int c0 = warp * 16 + (lane & 3) * 2;
+            u.sm.sS[r0][c0 + 0] = sc[0][0];
+            u.sm.sS[r0][c0 + 1] = sc[0][1];
+            u.sm.sS[r1][c0 + 0] = sc[0][2];
+            u.sm.sS[r1][c0 + 1] = sc[0][3];
+            u.sm.sS[r0][c0 + 8] = sc[1][0];
+            u.sm.sS[r0][c0 + 9] = sc[1][1];
+            u.sm.sS[r1][c0 + 8] = sc[1][2];
+            u.sm.sS[r1][c0 + 9] = sc[1][3];
+        }
+        __syncthreads();
+
+        // --- Phase 2: Exact no-cutoff local-max online softmax (4 warps x 3 heads) ---
+        {
+            const int t0 = lane * 2;
+            const int t1 = t0 + 1;
+#pragma unroll 1
+            for (int i = 0; i < 3; ++i)
+            {
+                const int hi = warp * 3 + i;
+                half2 packed = __float2half2_rn(0.0f);
+                if (hi < gSize)
+                {
+                    const float v0 = (t0 < count) ? u.sm.sS[hi][t0] : -INFINITY;
+                    const float v1 = (t1 < count) ? u.sm.sS[hi][t1] : -INFINITY;
+                    float tm = fmaxf(v0, v1);
+#pragma unroll
+                    for (int d = 16; d > 0; d >>= 1)
+                        tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, d, 32));
+                    const float m_old = sM_old[hi];
+                    if (isfinite(m_old) && tm < m_old)
+                    {
+                        const float eff_tm = fmaxf(tm, m_old - 64.0f);
+                        const float e0 = (t0 < count) ? expf(v0 - eff_tm) : 0.0f;
+                        const float e1 = (t1 < count) ? expf(v1 - eff_tm) : 0.0f;
+                        const half h0 = __float2half_rn(e0);
+                        const half h1 = __float2half_rn(e1);
+                        packed = __halves2half2(h0, h1);
+                        const unsigned any_nz = __ballot_sync(
+                            0xffffffffu,
+                            (__half_as_ushort(h0) | __half_as_ushort(h1)) != 0u);
+                        float td = e0 + e1;
+#pragma unroll
+                        for (int d = 16; d > 0; d >>= 1)
+                            td += __shfl_xor_sync(0xffffffffu, td, d, 32);
+                        if (lane == 0)
+                        {
+                            if (any_nz != 0u)
+                            {
+                                sML[hi][0] = eff_tm;
+                                sML[hi][1] = td;
+                                sML[hi][2] = expf(eff_tm - m_old);
+                                sML[hi][3] = expf(m_old - eff_tm);
+                            }
+                            else
+                            {
+                                sML[hi][0] = m_old;
+                                sML[hi][1] = 0.0f;
+                                sML[hi][2] = 1.0f;
+                                sML[hi][3] = 1.0f;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const float e0 = (t0 < count) ? expf(v0 - tm) : 0.0f;
+                        const float e1 = (t1 < count) ? expf(v1 - tm) : 0.0f;
+                        packed = __floats2half2_rn(e0, e1);
+                        float td = e0 + e1;
+#pragma unroll
+                        for (int d = 16; d > 0; d >>= 1)
+                            td += __shfl_xor_sync(0xffffffffu, td, d, 32);
+                        if (lane == 0)
+                        {
+                            sML[hi][0] = tm;
+                            sML[hi][1] = td;
+                            sML[hi][2] = (isfinite(m_old) && tm > m_old) ? expf(m_old - tm) : 1.0f;
+                            sML[hi][3] = 1.0f;
+                            sM_old[hi] = fmaxf(m_old, tm);
+                        }
+                    }
+                }
+                else if (lane == 0)
+                {
+                    sML[hi][0] = -INFINITY;
+                    sML[hi][1] = 0.0f;
+                    sML[hi][2] = 1.0f;
+                    sML[hi][3] = 1.0f;
+                }
+                u.sm.sP[hi][lane] = packed;
+            }
+            u.sm.sP[12 + warp][lane] = __float2half2_rn(0.0f);
+        }
+        __syncthreads();
+
+        // --- Phase 3: PV = [16, 64] @ [64, 256] -> O[16, 256] via mma.m16n8k16 + ldmatrix.trans ---
+        uint4 vp[4];
+        auto issueVChunk = [&](int tc) __attribute__((always_inline)) {
+#pragma unroll
+            for (int iter = 0; iter < 4; ++iter)
+            {
+                const int idx = tid + iter * 128;
+                const int tok = idx >> 5;
+                const int vec = idx & 31;
+                if (tc + tok < count)
+                {
+                    vp[iter] = *reinterpret_cast<const uint4*>(
+                        valHeadBase + std::size_t(sPhys[tc + tok]) * valTokStride + std::size_t(vec) * 16u);
+                }
+                else
+                {
+                    vp[iter] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        };
+        auto stageVChunk = [&]() __attribute__((always_inline)) {
+#pragma unroll
+            for (int iter = 0; iter < 4; ++iter)
+            {
+                const int idx = tid + iter * 128;
+                const int tok = idx >> 5;
+                const int vec = idx & 31;
+                *reinterpret_cast<uint4*>(&u.pv.sV[tok][vec * 4]) = vp[iter];
+            }
+        };
+
+        // Issue V(0) global loads overlapped with O[8][4] online rescale!
+        issueVChunk(0);
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri)
+        {
+            const int hi = (ri == 0) ? r0 : r1;
+            const float tm = sML[hi][0];
+            const float td = sML[hi][1];
+            if (td > 0.0f)
+            {
+                if (rowL[ri] <= 0.0f)
+                {
+                    rowM[ri] = tm;
+                    rowL[ri] = td;
+                }
+                else if (tm == rowM[ri])
+                {
+                    rowL[ri] += td;
+                }
+                else if (tm > rowM[ri])
+                {
+                    const float prev_sc = sML[hi][2];
+#pragma unroll
+                    for (int nt = 0; nt < 8; ++nt)
+                    {
+                        O[nt][ri * 2 + 0] *= prev_sc;
+                        O[nt][ri * 2 + 1] *= prev_sc;
+                    }
+                    rowL[ri] = fmaf(rowL[ri], prev_sc, td);
+                    rowM[ri] = tm;
+                }
+                else
+                {
+                    const float up_sc = sML[hi][3];
+                    const float dn_sc = sML[hi][2];
+#pragma unroll
+                    for (int nt = 0; nt < 8; ++nt)
+                    {
+                        O[nt][ri * 2 + 0] *= up_sc;
+                        O[nt][ri * 2 + 1] *= up_sc;
+                    }
+                    rowL[ri] = fmaf(td, dn_sc, rowL[ri]);
+                }
+            }
+        }
+        stageVChunk();
+        __syncthreads();
+
+        const int v_vr = lane & 15;
+        const int v_vc_off_h2 = (lane >> 4) * 4;
+#pragma unroll 1
+        for (int tc = 0; tc < count; tc += 16)
+        {
+            if (tc + 16 < count)
+                issueVChunk(tc + 16);
+
+            const unsigned pp = static_cast<unsigned>(
+                __cvta_generic_to_shared(&u.pv.sP[q_ar][(tc >> 1) + q_ac_h2]));
+            unsigned pf[4];
+            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(pf[0]), "=r"(pf[1]), "=r"(pf[2]), "=r"(pf[3]) : "r"(pp));
+
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair)
+            {
+                const int n0_h2 = warp * 32 + pair * 8;
+                const unsigned pv_addr = static_cast<unsigned>(
+                    __cvta_generic_to_shared(&u.pv.sV[v_vr][n0_h2 + v_vc_off_h2]));
+                unsigned vf[4];
+                asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(vf[0]), "=r"(vf[1]), "=r"(vf[2]), "=r"(vf[3]) : "r"(pv_addr));
+                const int n0 = pair * 2;
+                const int n1 = n0 + 1;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+f"(O[n0][0]), "+f"(O[n0][1]), "+f"(O[n0][2]), "+f"(O[n0][3])
+                    : "r"(pf[0]), "r"(pf[1]), "r"(pf[2]), "r"(pf[3]), "r"(vf[0]), "r"(vf[1]));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+f"(O[n1][0]), "+f"(O[n1][1]), "+f"(O[n1][2]), "+f"(O[n1][3])
+                    : "r"(pf[0]), "r"(pf[1]), "r"(pf[2]), "r"(pf[3]), "r"(vf[2]), "r"(vf[3]));
+            }
+
+            if (tc + 16 < count)
+            {
+                __syncthreads();
+                stageVChunk();
+                __syncthreads();
+            }
+        }
+
+        // Restore any cold-tile lifted accumulators back to rowM scale.
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri)
+        {
+            const int hi = (ri == 0) ? r0 : r1;
+            if (sML[hi][1] > 0.0f && sML[hi][0] < rowM[ri])
+            {
+                const float dn_sc = sML[hi][2];
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt)
+                {
+                    O[nt][ri * 2 + 0] *= dn_sc;
+                    O[nt][ri * 2 + 1] *= dn_sc;
+                }
+            }
+        }
+        if (begin + BN < total)
+            __syncthreads();
+    }
+
+    // --- Phase 4: Direct FP32 output store + optional sigmoid gate + exact observations ---
+    const int colPair = (lane & 3) * 2;
+#pragma unroll
+    for (int ri = 0; ri < 2; ++ri)
+    {
+        const int hi = (ri == 0) ? r0 : r1;
+        if (hi < gSize)
+        {
+            const int dstHead = grpLo + hi;
+            require(isfinite(rowL[ri]) && rowL[ri] > 0.0f);
+            const std::size_t rowHeadBase = (std::size_t(row) * p.query_heads + dstHead) * 256;
+            float* outRow = p.output + rowHeadBase;
+            const float* gateRow = p.gate ? (p.gate + rowHeadBase) : nullptr;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt)
+            {
+                const int d = warp * 64 + nt * 8 + colPair;
+                float v0 = O[nt][ri * 2 + 0] / rowL[ri];
+                float v1 = O[nt][ri * 2 + 1] / rowL[ri];
+                if (gateRow)
+                {
+                    v0 *= 1.0f / (1.0f + expf(-gateRow[d]));
+                    v1 *= 1.0f / (1.0f + expf(-gateRow[d + 1]));
+                }
+                outRow[d] = v0;
+                outRow[d + 1] = v1;
+            }
+            if (warp == 0 && colPair == 0 && p.observations)
+            {
+                QwenSparseAttentionObservation obs{};
+                obs.selected_tokens = static_cast<std::uint32_t>(total);
+                obs.key_elements = (hi == 0) ? static_cast<std::uint64_t>(total) * 256u : 0u;
+                obs.value_elements = (hi == 0) ? static_cast<std::uint64_t>(total) * 256u : 0u;
+                p.observations[row * p.query_heads + dstHead] = obs;
+            }
+        }
+    }
+#else
+    (void)p;
+    require(false);
+#endif
 }
 } // namespace llaminar2::qwen4exp::cuda_sparse_detail

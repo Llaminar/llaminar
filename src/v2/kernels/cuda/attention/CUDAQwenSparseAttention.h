@@ -17,6 +17,13 @@ namespace llaminar2::qwen4exp
  */
 void cudaQwenSparseIndexer(const QwenSparseIndexer &params, cudaStream_t stream);
 /**
+ * @brief Single-launch fused ProvenNoRanking (`v <= 2051`) pool preparation + identity selection.
+ * @param params Persistent device bindings with `query_demand == ProvenNoRanking`.
+ * @param stream Exact non-default CUDA producer/consumer stream.
+ * @throws std::invalid_argument For non-ProvenNoRanking policy, invalid bindings, or default stream.
+ */
+void cudaQwenSparseIndexerProvenNoRankingFused(const QwenSparseIndexer &params, cudaStream_t stream);
+/**
  * @brief Select immutable stored FP32 scores with an explicit private candidate.
  * @param params Original device replay, admitted score/output banks and selection policy.
  * @param stream Exact non-default producer/consumer stream, retained by the caller.
@@ -37,6 +44,12 @@ void cudaQwenSparseAttention(const QwenSparseAttention &params, cudaStream_t str
  * @throws std::invalid_argument For invalid bindings/alignment/stream; std::runtime_error on launch failure.
  */
 void cudaQwenSparseFP16Attention(const QwenSparseAttention &params, cudaStream_t stream);
+/**
+ * @brief Bit-exact 12-head shared-KV virtual-33 attention (`2x` fewer KV reads at TP1/TP2, 0 diff bits).
+ * @param params Post-RoPE native FP16 KV bindings with `TileFP16WithFP32Totals33` program.
+ * @param stream Exact non-default CUDA producer/consumer stream.
+ */
+void cudaQwenSparseFP16AttentionG12(const QwenSparseAttention &params, cudaStream_t stream);
 /** @brief Enqueue only the FP16 tiled producer kernel (for fusion with RetainedQSAPostAttention).
  * @param params Native FP16 KV bindings, sealed arithmetic program, and exclusive partial scratch.
  * @param stream Exact non-default CUDA producer/consumer stream.
