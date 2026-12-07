@@ -2391,6 +2391,35 @@ namespace llaminar2
             }
             return true;
         }
+        if (operation == NativeRowCollective::AllGather &&
+            rank_ordered_state_ == RankOrderedPreparationState::Ready &&
+            rank_ordered_attachment_ &&
+            dtype == CollectiveDataType::FLOAT32 &&
+            rows.bankElements() <= kCUDAPeerPushLLEconomicalMaxFP32)
+        {
+            if (payload_bytes && rows.payloadReceipt() && payload_bytes != rows.payloadReceipt())
+            {
+                last_error_ = "NCCL live-row peer-push allgather has conflicting payload receipt pointers";
+                return false;
+            }
+            unsigned long long *effective_receipt = rows.payloadReceipt() ? rows.payloadReceipt() : payload_bytes;
+            const bool accepted = launchCUDAPeerPushAllGatherFP32(
+                rank_ordered_attachment_->storage.at(participant)->binding(),
+                static_cast<const float *>(send),
+                static_cast<float *>(receive),
+                rows.rows().countOwner(),
+                rows.rows().capacity(),
+                rows.elementsPerRow(),
+                effective_receipt,
+                nullptr,
+                stream);
+            if (!accepted)
+            {
+                last_error_ = "CUDA peer-push native-rows allgather enqueue failed";
+                return false;
+            }
+            return true;
+        }
         const auto native_op = operation == NativeRowCollective::AllGather ? nccl::ncclSum :
             toNcclRedOpInt(toOpInt(reduction));
         const auto result = nccl::nativeRows(operation, send, receive, rows,

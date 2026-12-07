@@ -279,4 +279,15 @@ namespace llaminar2
     bool launchCUDAPeerPushFP32ViaFP16(const PeerPushBinding &binding, const float *input, float *output,
         const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
         unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one bit-exact CUDA FP32 direct-push allgather on its exact stream.
+     *
+     * Preserves exact 32-bit raw bit patterns (including NaNs and bit-packed integer
+     * indices), maintains rank-major capacity stride `rows * columns`, writes only
+     * `[0, live * columns)` per participant, and leaves inactive tails untouched.
+     */
+    bool launchCUDAPeerPushAllGatherFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
 }

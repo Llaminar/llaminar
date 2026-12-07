@@ -1044,18 +1044,215 @@ namespace llaminar2
                     atomicAdd(metadata_bytes, static_cast<unsigned long long>(live_pairs * sizeof(std::uint32_t) * (layout.participants - 1)));
             }
         }
+
+        /**
+         * @brief Bit-exact FP32 direct-push allgather preserving raw 32-bit patterns and capacity bank stride.
+         *
+         * Uses overlapped LL64 for small payloads (`< kBulk128MinFP32Elements`, e.g. compact
+         * shard-argmax `(value, global_id)` pairs) and Bulk128+flag for larger single-pass banks.
+         * Copies pure `uint32_t` words so bit-packed integer indices (`__int_as_float`) and NaNs
+         * traverse P2P without any FP32 normalization or FTZ modification.
+         */
+        __global__ __launch_bounds__(PeerPushLayout::threads, 5)
+        void cudaPeerPushAllGatherFP32Kernel(PeerPushBinding binding, const float *input, float *output,
+            const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+            unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+        {
+            const auto layout = binding.layout;
+            const int live = live_rows ? *live_rows : int(rows);
+            if (live < 0 || std::size_t(live) > rows)
+                asm volatile("trap;");
+
+            const std::size_t live_elements = std::size_t(live) * columns;
+            const std::size_t block_base = std::size_t(blockIdx.x) * kLLPacketsPerBlock;
+            if (block_base >= live_elements)
+                return;
+
+            const auto own = binding.endpoints[binding.rank];
+            const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const std::uint64_t epoch = nextEpoch(__ldcv(own.flags + flag_index));
+            const std::uint32_t epoch32 = static_cast<std::uint32_t>(epoch);
+            const std::size_t ll_stride = layout.bank_elements / 2u;
+            const std::size_t slot_base = (epoch & 1u) * std::size_t(layout.participants) * ll_stride;
+            const std::size_t rank_stride = rows * columns;
+
+            const auto *in_u32 = reinterpret_cast<const std::uint32_t *>(input);
+            auto *out_u32 = reinterpret_cast<std::uint32_t *>(output);
+
+            bool aborted = false;
+            const bool use_bulk128 = (live_elements >= kBulk128MinFP32Elements);
+            if (use_bulk128)
+            {
+                const std::size_t base = block_base + std::size_t(threadIdx.x) * 4u;
+                const bool active = (threadIdx.x < 128u) && (base < live_elements);
+                uint4 own_u4 = make_uint4(0u, 0u, 0u, 0u);
+                const bool full4 = active && (base + 4u <= live_elements);
+                if (active)
+                {
+                    if (full4 && ((reinterpret_cast<std::uintptr_t>(in_u32 + base) & 15u) == 0u))
+                    {
+                        own_u4 = *reinterpret_cast<const uint4 *>(in_u32 + base);
+                    }
+                    else
+                    {
+                        own_u4.x = in_u32[base];
+                        if (base + 1u < live_elements) own_u4.y = in_u32[base + 1u];
+                        if (base + 2u < live_elements) own_u4.z = in_u32[base + 2u];
+                        if (base + 3u < live_elements) own_u4.w = in_u32[base + 3u];
+                    }
+                    const std::size_t send_off = slot_base + std::size_t(binding.rank) * ll_stride + block_base;
+                    for (int peer = 0; peer < layout.participants; ++peer)
+                    {
+                        if (peer != binding.rank)
+                        {
+                            auto *dst = reinterpret_cast<uint4 *>(
+                                reinterpret_cast<std::uint64_t *>(binding.endpoints[peer].inbox) + send_off);
+                            storeRelaxedSysU128(dst + threadIdx.x, own_u4);
+                        }
+                    }
+                }
+                __syncthreads();
+                for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
+                {
+                    if (peer != binding.rank)
+                        storeReleaseSysU64(binding.endpoints[peer].flags + flag_index, epoch);
+                }
+                for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
+                {
+                    if (peer != binding.rank)
+                    {
+                        const auto peer_flag_idx = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                        if (pollAcquireFlagEpoch(own.flags + peer_flag_idx, epoch, binding.abort))
+                        {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                }
+                if (__syncthreads_or(aborted))
+                    return;
+
+                if (active)
+                {
+                    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+                    for (int peer = 0; peer < layout.participants; ++peer)
+                    {
+                        uint4 rv = own_u4;
+                        if (peer != binding.rank)
+                        {
+                            auto *src = reinterpret_cast<uint4 *>(
+                                reinterpret_cast<std::uint64_t *>(own.inbox) +
+                                slot_base + std::size_t(peer) * ll_stride + block_base);
+                            rv = loadRelaxedSysU128(src + threadIdx.x);
+                            storeRelaxedGpuU128(src + threadIdx.x, zero4);
+                        }
+                        std::uint32_t *peer_out = out_u32 + std::size_t(peer) * rank_stride + base;
+                        if (full4 && ((reinterpret_cast<std::uintptr_t>(peer_out) & 15u) == 0u))
+                        {
+                            *reinterpret_cast<uint4 *>(peer_out) = rv;
+                        }
+                        else
+                        {
+                            peer_out[0] = rv.x;
+                            if (base + 1u < live_elements) peer_out[1] = rv.y;
+                            if (base + 2u < live_elements) peer_out[2] = rv.z;
+                            if (base + 3u < live_elements) peer_out[3] = rv.w;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x == 0u)
+                    __stwt(own.flags + flag_index, epoch);
+                if (blockIdx.x == 0u && threadIdx.x == 0u)
+                {
+                    const std::size_t live_blocks = (live_elements + kLLPacketsPerBlock - 1u) / kLLPacketsPerBlock;
+                    if (payload_bytes)
+                        atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(float) * (layout.participants - 1)));
+                    if (metadata_bytes)
+                        atomicAdd(metadata_bytes, static_cast<unsigned long long>(live_blocks * sizeof(std::uint64_t) * (layout.participants - 1)));
+                }
+                return;
+            }
+
+            const auto *own_inbox = reinterpret_cast<const std::uint64_t *>(own.inbox) + slot_base;
+            const std::size_t idx0 = block_base + threadIdx.x;
+            const std::size_t idx1 = idx0 + PeerPushLayout::threads;
+            const bool valid0 = idx0 < live_elements;
+            const bool valid1 = idx1 < live_elements;
+            const std::uint32_t own0 = valid0 ? in_u32[idx0] : 0u;
+            const std::uint32_t own1 = valid1 ? in_u32[idx1] : 0u;
+            const std::uint64_t pkt0 = (static_cast<std::uint64_t>(epoch32) << 32) | static_cast<std::uint64_t>(own0);
+            const std::uint64_t pkt1 = (static_cast<std::uint64_t>(epoch32) << 32) | static_cast<std::uint64_t>(own1);
+            const std::size_t send_base = slot_base + std::size_t(binding.rank) * ll_stride;
+            for (int peer = 0; peer < layout.participants; ++peer)
+            {
+                if (peer != binding.rank)
+                {
+                    auto *peer_dst = reinterpret_cast<std::uint64_t *>(binding.endpoints[peer].inbox) + send_base;
+                    if (valid0)
+                        storeRelaxedSysU64(peer_dst + idx0, pkt0);
+                    if (valid1)
+                        storeRelaxedSysU64(peer_dst + idx1, pkt1);
+                }
+            }
+
+            if (valid0)
+            {
+                out_u32[std::size_t(binding.rank) * rank_stride + idx0] = own0;
+                for (int peer = 0; peer < layout.participants; ++peer)
+                {
+                    if (peer == binding.rank)
+                        continue;
+                    std::uint32_t pbits = 0u;
+                    if (pollLLPacket(own_inbox + std::size_t(peer) * ll_stride + idx0, epoch32, binding.abort, pbits))
+                    {
+                        aborted = true;
+                        break;
+                    }
+                    out_u32[std::size_t(peer) * rank_stride + idx0] = pbits;
+                }
+            }
+            if (!aborted && valid1)
+            {
+                out_u32[std::size_t(binding.rank) * rank_stride + idx1] = own1;
+                for (int peer = 0; peer < layout.participants; ++peer)
+                {
+                    if (peer == binding.rank)
+                        continue;
+                    std::uint32_t pbits = 0u;
+                    if (pollLLPacket(own_inbox + std::size_t(peer) * ll_stride + idx1, epoch32, binding.abort, pbits))
+                    {
+                        aborted = true;
+                        break;
+                    }
+                    out_u32[std::size_t(peer) * rank_stride + idx1] = pbits;
+                }
+            }
+            if (__syncthreads_or(aborted))
+                return;
+            if (threadIdx.x == 0u)
+                __stwt(own.flags + flag_index, epoch);
+            if (blockIdx.x == 0u && threadIdx.x == 0u)
+            {
+                if (payload_bytes)
+                    atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(float) * (layout.participants - 1)));
+                if (metadata_bytes)
+                    atomicAdd(metadata_bytes, static_cast<unsigned long long>(live_elements * sizeof(std::uint32_t) * (layout.participants - 1)));
+            }
+        }
     } // namespace
 
     bool cudaPeerPushResidentCapacity(std::size_t &capacity)
     {
         capacity = 0;
-        int per_sm_fp32 = 0, per_sm_fp16 = 0, per_sm_fused = 0, per_sm_red = 0, per_sm_bcast = 0, device = -1;
+        int per_sm_fp32 = 0, per_sm_fp16 = 0, per_sm_fused = 0, per_sm_red = 0, per_sm_bcast = 0, per_sm_ag = 0, device = -1;
         if (cudaGetDevice(&device) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_fp32, cudaPeerPushFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_fp16, cudaPeerPushFP16Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_fused, cudaPeerPushFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_red, cudaPeerPushReduceFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_bcast, cudaPeerPushBroadcastFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess)
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_bcast, cudaPeerPushBroadcastFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_ag, cudaPeerPushAllGatherFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess)
         {
             return false;
         }
@@ -1064,6 +1261,7 @@ namespace llaminar2
         if (per_sm_fused < effective) effective = per_sm_fused;
         if (per_sm_red < effective) effective = per_sm_red;
         if (per_sm_bcast < effective) effective = per_sm_bcast;
+        if (per_sm_ag < effective) effective = per_sm_ag;
         if (effective <= 0)
             return false;
         capacity = std::size_t(effective) * std::size_t(cudaHardwareMetadata().at(device).sm_count);
@@ -1184,6 +1382,36 @@ namespace llaminar2
         const std::size_t grid = (needed_blocks < binding.layout.blocks) ? needed_blocks : binding.layout.blocks;
         cudaPeerPushFP32ViaFP16Kernel<<<dim3(grid),
             dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(
+            binding, input, output, live_rows, rows, columns, payload_bytes, metadata_bytes);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool launchCUDAPeerPushAllGatherFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream)
+    {
+        const std::size_t max_fp32 = binding.layout.bank_elements / 2u;
+        if (!binding.endpoints || !binding.abort || binding.rank < 0 ||
+            binding.rank >= binding.layout.participants || binding.layout.participants < 2 ||
+            !input || !output || reinterpret_cast<std::uintptr_t>(stream) <= 2u ||
+            !rows || rows > std::size_t(INT32_MAX) || !columns ||
+            columns > max_fp32 / rows ||
+            binding.layout.bank_elements / PeerPushLayout::elements_per_block != binding.layout.blocks ||
+            reinterpret_cast<std::uintptr_t>(input) % alignof(float) != 0u ||
+            reinterpret_cast<std::uintptr_t>(output) % alignof(float) != 0u ||
+            reinterpret_cast<std::uintptr_t>(live_rows) % alignof(std::int32_t) != 0u)
+            return false;
+        const std::size_t elements = rows * columns;
+        const std::size_t in_bytes = elements * sizeof(float);
+        if (elements > (SIZE_MAX / sizeof(float)) / std::size_t(binding.layout.participants))
+            return false;
+        const std::size_t out_bytes = in_bytes * std::size_t(binding.layout.participants);
+        const auto a = reinterpret_cast<std::uintptr_t>(input), b = reinterpret_cast<std::uintptr_t>(output);
+        if (a > UINTPTR_MAX - in_bytes || b > UINTPTR_MAX - out_bytes ||
+            (a < b + out_bytes && b < a + in_bytes))
+            return false;
+        const std::size_t grid = (elements + kLLPacketsPerBlock - 1u) / kLLPacketsPerBlock;
+        cudaPeerPushAllGatherFP32Kernel<<<dim3(grid), dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(
             binding, input, output, live_rows, rows, columns, payload_bytes, metadata_bytes);
         return cudaGetLastError() == cudaSuccess;
     }

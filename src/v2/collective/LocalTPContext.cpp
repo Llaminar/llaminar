@@ -3634,7 +3634,8 @@ namespace llaminar2
     bool LocalTPContext::rankOrderedFP32OnStream(const void *send, void *banks, void *output,
         const NativeCollectiveRows &rows, int participant, void *stream, const std::string &stage_name)
     {
-        if (!backend_initialized_ || !backend_impl_ || backend_ != CollectiveBackendType::RCCL ||
+        if (!backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::RCCL && backend_ != CollectiveBackendType::NCCL) ||
             !backend_impl_->isMultiGpuSingleProcess() || !banks ||
             !nativeCollectiveRowsValid(NativeRowCollective::AllReduce, send, output, rows,
                 CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM, degree(), participant, stream))

@@ -114,6 +114,42 @@ using sampling_math::kSpeculativeBatchMetaCount;
         int chain_position_increment,
         float *partial_vals, int *partial_idxs, int partial_capacity,
         int device_idx, void *stream, int output_stride);
+    extern "C" bool cudaOps_argmax_f32_rows_shard_local_to_pairs(
+        const float *data,
+        int rows,
+        int local_cols,
+        int row_stride,
+        int vocab_offset,
+        const int *verifier_input_tokens,
+        const int *generated_token_counts,
+        const MTPGreedyPenaltyPolicy *policy,
+        const int *active_rows,
+        float *out_pairs,
+        float *partial_vals,
+        int *partial_idxs,
+        int partial_capacity,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain(
+        const float *gathered_pairs,
+        int participants,
+        float *out_value,
+        int *out_index,
+        int *chain_condition_token,
+        int *chain_position_id,
+        int chain_position_increment,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_rows(
+        const float *gathered_pairs,
+        int rows,
+        int participants,
+        const int *active_rows,
+        float *out_values,
+        int *out_indices,
+        int output_stride,
+        int device_idx,
+        void *stream);
     extern "C" bool cudaOps_retain_mtp_first_transaction_draft_boundary(
         const uint32_t *data_words,
         int word_count,

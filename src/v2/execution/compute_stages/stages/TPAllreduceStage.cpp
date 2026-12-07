@@ -955,8 +955,11 @@ namespace llaminar2
         if (!columns || effective_count % columns)
             throw std::logic_error("Canonical TP reduction requires complete logical rows");
         const std::size_t rows = effective_count / columns;
-        const bool native_push = params_.device_id.is_rocm() &&
-            useNativeRankOrderedPush(local_tp->hasRankOrderedPeerPush(), rows, columns);
+        const std::size_t max_native_elements =
+            params_.device_id.is_cuda() ? (rankOrderedPushMaxElements / 2u) : rankOrderedPushMaxElements;
+        const bool native_push = params_.device_id.is_gpu() &&
+            useNativeRankOrderedPush(local_tp->hasRankOrderedPeerPush(), rows, columns) &&
+            rows <= max_native_elements / columns;
         const bool gathered = native_push
             ? local_tp->rankOrderedFP32OnStream(tensor_data, rank_banks, tensor_data,
                 params_.live_rows ? *params_.live_rows :

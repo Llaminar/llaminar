@@ -2757,6 +2757,42 @@ namespace llaminar2
         void *stream);
     extern "C" bool cudaOps_initialize_generation_logical_state(
         const GenerationLogicalStateInitialization &initialization, int device_idx, void *stream);
+    extern "C" bool cudaOps_argmax_f32_rows_shard_local_to_pairs(
+        const float *data,
+        int rows,
+        int local_cols,
+        int row_stride,
+        int vocab_offset,
+        const int *verifier_input_tokens,
+        const int *generated_token_counts,
+        const MTPGreedyPenaltyPolicy *policy,
+        const int *active_rows,
+        float *out_pairs,
+        float *partial_vals,
+        int *partial_idxs,
+        int partial_capacity,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain(
+        const float *gathered_pairs,
+        int participants,
+        float *out_value,
+        int *out_index,
+        int *chain_condition_token,
+        int *chain_position_id,
+        int chain_position_increment,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_rows(
+        const float *gathered_pairs,
+        int rows,
+        int participants,
+        const int *active_rows,
+        float *out_values,
+        int *out_indices,
+        int output_stride,
+        int device_idx,
+        void *stream);
 
     bool CUDABackend::argmaxF32(const void *data_device, int n, int device_id,
                                 float *out_value, int *out_index, void *stream,
@@ -2997,6 +3033,104 @@ namespace llaminar2
             device_id,
             stream,
             output_stride);
+    }
+
+    bool CUDABackend::enqueueArgmaxF32RowsShardLocalToPairsDevice(
+        const void *local_logits_device,
+        int rows,
+        int local_cols,
+        int vocab_offset,
+        const void *verifier_input_tokens_device,
+        const void *generated_token_counts_device,
+        const void *penalty_policy_device,
+        const void *active_rows_device,
+        void *out_pairs_device,
+        void *partial_vals,
+        void *partial_idxs,
+        int partial_capacity,
+        int device_id,
+        void *stream)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !local_logits_device ||
+            rows <= 0 || local_cols <= 0 || vocab_offset < 0 || !out_pairs_device ||
+            !partial_vals || !partial_idxs || partial_capacity < rows || !stream)
+        {
+            return false;
+        }
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "cuda_argmax_f32_shard_local_to_pairs_launch", "decode");
+        return cudaOps_argmax_f32_rows_shard_local_to_pairs(
+            static_cast<const float *>(local_logits_device),
+            rows, local_cols, local_cols, vocab_offset,
+            static_cast<const int *>(verifier_input_tokens_device),
+            static_cast<const int *>(generated_token_counts_device),
+            static_cast<const MTPGreedyPenaltyPolicy *>(penalty_policy_device),
+            static_cast<const int *>(active_rows_device),
+            static_cast<float *>(out_pairs_device),
+            static_cast<float *>(partial_vals),
+            static_cast<int *>(partial_idxs),
+            partial_capacity, device_id, stream);
+    }
+
+    bool CUDABackend::enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+        const void *gathered_pairs_device,
+        int participants,
+        void *out_value_device,
+        void *out_index_device,
+        void *chain_condition_token_device,
+        void *chain_position_id_device,
+        int chain_position_increment,
+        int device_id,
+        void *stream)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
+            participants < 2 || !out_value_device || !out_index_device ||
+            !chain_condition_token_device || !chain_position_id_device ||
+            chain_position_increment <= 0 || !stream)
+        {
+            return false;
+        }
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "cuda_finalize_shard_argmax_mtp_chain_launch", "decode");
+        return cudaOps_finalize_shard_argmax_publish_mtp_chain(
+            static_cast<const float *>(gathered_pairs_device),
+            participants,
+            static_cast<float *>(out_value_device),
+            static_cast<int *>(out_index_device),
+            static_cast<int *>(chain_condition_token_device),
+            static_cast<int *>(chain_position_id_device),
+            chain_position_increment, device_id, stream);
+    }
+
+    bool CUDABackend::enqueueFinalizeShardArgmaxRowsDevice(
+        const void *gathered_pairs_device,
+        int rows,
+        int participants,
+        const void *active_rows_device,
+        void *out_values_device,
+        void *out_indices_device,
+        int device_id,
+        void *stream,
+        int output_stride)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
+            rows <= 0 || participants < 2 || !out_values_device || !out_indices_device ||
+            output_stride <= 0 || !stream)
+        {
+            return false;
+        }
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "cuda_finalize_shard_argmax_rows_launch", "decode");
+        return cudaOps_finalize_shard_argmax_rows(
+            static_cast<const float *>(gathered_pairs_device),
+            rows, participants,
+            static_cast<const int *>(active_rows_device),
+            static_cast<float *>(out_values_device),
+            static_cast<int *>(out_indices_device),
+            output_stride, device_id, stream);
     }
 
     bool CUDABackend::enqueueRetainMTPFirstTransactionDraftBoundaryDevice(

@@ -196,7 +196,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     std::string terminal_dep = logits_ready;
     const bool use_compact_shard_argmax =
         input.compact_shard_argmax &&
-        device.is_rocm() &&
+        device.is_gpu() &&
         collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
         input.argmax_partial_values_device &&
         input.argmax_partial_indices_device &&

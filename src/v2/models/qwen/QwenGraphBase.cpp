@@ -2794,7 +2794,7 @@ namespace llaminar2
             ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
             : DeviceRowRange::fullyActive(1);
         const bool use_verifier_shard_argmax =
-            device.is_rocm() &&
+            device.is_gpu() &&
             lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
             config_.mtp_verifier_outcome_graph_mode == MTPVerifierOutcomeGraphMode::Greedy &&
             config_.mtp_verifier_outcome_ownership == MTPVerifierOutcomeOwnershipPolicy::ParticipantLocal &&
@@ -3184,7 +3184,7 @@ namespace llaminar2
                 ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
                 : DeviceRowRange::fullyActive(1);
             const bool use_verifier_shard_argmax =
-                device.is_rocm() &&
+                device.is_gpu() &&
                 lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
                 config_.mtp_verifier_outcome_graph_mode == MTPVerifierOutcomeGraphMode::Greedy &&
                 config_.mtp_verifier_outcome_ownership == MTPVerifierOutcomeOwnershipPolicy::ParticipantLocal &&

@@ -4686,7 +4686,7 @@ namespace llaminar2
 
     bool DeviceGraphOrchestrator::shouldUseCompactMTPDraftShardArgmax() const
     {
-        if (!state_.device_id.is_rocm() || !graph_builder_)
+        if (!state_.device_id.is_gpu() || !graph_builder_)
             return false;
         const auto &cfg = graph_builder_->config();
         const auto *global_tp = globalTPContextForMTPCoordination();
