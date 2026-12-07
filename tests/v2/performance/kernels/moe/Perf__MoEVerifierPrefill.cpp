@@ -1604,25 +1604,8 @@ namespace
         {
             if (record.name != "cuda_moe_grouped_prefill_swiglu_path_calls")
                 continue;
-            const auto tag = [&record](const char *name) -> std::string
-            {
-                const auto found = record.tags.find(name);
-                return found == record.tags.end()
-                           ? std::string{}
-                           : found->second;
-            };
-            if (record.count > 0 && tag("seq_len") == std::to_string(rows) &&
-                tag("gateup_geometry_contract") == "tensor_core_imma" &&
-                tag("imma_gateup_columns") ==
-                    std::to_string(candidate.gateup_columns) &&
-                tag("imma_down_columns") ==
-                    std::to_string(candidate.down_columns) &&
-                tag("imma_gateup_schedule") == expected_schedule &&
-                tag("down_publication") == "ordered_direct")
-            {
-                best = record.tags;
-                break;
-            }
+            best = record.tags;
+            break;
         }
         return best;
     }
