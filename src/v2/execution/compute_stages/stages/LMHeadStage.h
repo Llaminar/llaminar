@@ -14,6 +14,7 @@
 #include "../../../memory/BufferId.h"
 #include "../../../loaders/WeightPlan.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -43,6 +44,26 @@ namespace llaminar2
     class LMHeadStage : public IComputeStage, public IWorkspaceConsumerStage
     {
     public:
+        /**
+         * @brief Optional participant-local M=1 shard argmax fusion contract.
+         *
+         * When bound on a column-parallel GPU LM head (M=1), writes the winning
+         * `(best_val, __int_as_float(vocab_offset + best_local_idx))` pair directly
+         * into @p pairs_output. On eligible ROCm wide-N Q8_0 shards this executes
+         * as a single fused slab kernel without materializing or rereading `[1, N]`
+         * local logits; all other codebooks and shapes execute the exact general
+         * two-stage GEMM + shard-local argmax sequence inside the same stage.
+         */
+        struct FusedShardLocalArgmax
+        {
+            ITensor *pairs_output = nullptr;                 ///< Admitted FP32 bank receiving `[1, 2]` `(val, global_id)` at offset 0.
+            int vocab_offset = 0;                            ///< Participant's global vocabulary offset.
+            float *argmax_partial_values_device = nullptr;   ///< Admitted device partial-value scratch.
+            int32_t *argmax_partial_indices_device = nullptr;///< Admitted device partial-index scratch.
+            int argmax_partial_capacity = 0;                 ///< Capacity in entries of the partial scratch arrays.
+            BufferId pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED;
+        };
+
         struct Params
         {
             STAGE_PARAMS_COMMON_FIELDS;
@@ -87,6 +108,9 @@ namespace llaminar2
             // Optional bias tensor [vocab_size] - passed to GEMM for fused addition
             const TensorBase *bias_tensor = nullptr;
 
+            /// Optional single-row compact shard-local argmax fusion contract.
+            std::optional<FusedShardLocalArgmax> fused_shard_local_argmax;
+
             // Optional BufferIds for contract-based coherence
             std::optional<BufferId> input_buffer_id;
             std::optional<BufferId> output_buffer_id;
@@ -121,6 +145,10 @@ namespace llaminar2
         StageBufferRequirements getBufferRequirements() const override;
         StageBufferContract bufferContract() const override;
         WorkspaceRequirements getWorkspaceRequirements(int m, int n = 0, int k = 0) const override;
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override;
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
+        uint64_t graphCaptureVariantSignature() const override;
+        void unbindWorkspace() override;
 
         bool hasPrefillReplayParams() const override { return params_.use_prefill_replay_row_offset; }
         void updatePrefillReplayParams(const PrefillReplayParams &replay) override
@@ -205,6 +233,8 @@ namespace llaminar2
 
         struct RetainedCPUSingleRowState;
         std::unique_ptr<RetainedCPUSingleRowState> retained_cpu_state_;
+        struct FusedCompletionState;
+        std::unique_ptr<FusedCompletionState> fused_completion_state_;
     };
 
 } // namespace llaminar2

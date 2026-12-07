@@ -3,6 +3,7 @@
  * @brief ROCmQuantisedGemmKernel ITensorGemm single and fused-tensor dispatch.
  */
 #include "ROCmQuantisedGemmKernelInternal.h"
+#include "backends/rocm/ROCmHardwareMetadata.h"
 
 namespace llaminar2
 {
@@ -2897,6 +2898,170 @@ namespace llaminar2
             if (all_success)
                 publish_projection_outputs();
             return all_success;
+        }
+
+        ROCmQuantisedGemmKernel::FusedShardLocalArgmaxStatus
+        ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax(
+            const TensorBase *hidden_states,
+            TensorBase *pairs_output,
+            int n,
+            int k,
+            int activation_row_offset,
+            int vocab_offset,
+            const TensorBase *bias,
+            float *partial_vals_device,
+            int32_t *partial_idxs_device,
+            int partial_capacity,
+            uint32_t *completion_counter_device,
+            DeviceWorkspaceManager *workspace)
+        {
+            auto execution_stream = static_cast<hipStream_t>(requireGPUStream());
+            ROCM_KERNEL_PROFILE_SCOPE_STREAM(ROCmKernelType::GEMM, execution_stream);
+
+            DeviceWorkspaceManager *ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (ws && ws != workspace_)
+                workspace_ = ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (ws && ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (ws && ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!hidden_states || !pairs_output ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                activation_row_offset < 0 || vocab_offset < 0 ||
+                !partial_vals_device || !partial_idxs_device ||
+                partial_capacity < 1 || !completion_counter_device)
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Invalid arguments");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            if (!validateROCmWorkspaceBinding(
+                    ws, rocm_device_id_, "ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax"))
+            {
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            const auto *A_fp32 = dynamic_cast<const FP32Tensor *>(hidden_states);
+            auto *pairs_fp32 = dynamic_cast<FP32Tensor *>(pairs_output);
+            if (!A_fp32 || !pairs_fp32)
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Requires FP32 hidden and pairs tensors");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+            const size_t need_input_bytes =
+                (static_cast<size_t>(activation_row_offset) + 1u) * static_cast<size_t>(k) * sizeof(float);
+            if (A_fp32->size_bytes() < need_input_bytes || pairs_fp32->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Tensor storage smaller than declared geometry");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            // Reject ineligible policies/shapes/codebooks before touching activation scratch.
+            ensureWeightsConverted();
+            if (bias != nullptr || pairs_fp32->isMapped() ||
+                countedVerifierRows(1) ||
+                llaminar2::rocm::currentNativeQ8SerialGeometry().has_value() ||
+                !impl_ || !impl_->has_native_quantised ||
+                impl_->native_quantised_codebook_id != 19 ||
+                !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                n < 16384 || (k & 31) != 0)
+            {
+                return FusedShardLocalArgmaxStatus::GeneralRequired;
+            }
+
+            const auto &hw = llaminar2::rocmHardwareMetadata().at(rocm_device_id_);
+            const int total_tiles = (n + 31) / 32;
+            if (hw.compute_units <= 0 || hw.maximum_threads_per_block < 1024 ||
+                total_tiles < hw.compute_units * 16 || partial_capacity < hw.compute_units)
+            {
+                return FusedShardLocalArgmaxStatus::GeneralRequired;
+            }
+
+            validateWorkspace();
+            const bool aligned_nt =
+                ((reinterpret_cast<std::uintptr_t>(impl_->d_A_int8) & 15u) == 0u) &&
+                ((reinterpret_cast<std::uintptr_t>(impl_->d_weights_native_quantised) & 15u) == 0u);
+            const bool slc_32bit_ok =
+                (static_cast<std::uint64_t>(static_cast<std::size_t>(k >> 5)) *
+                 static_cast<std::uint64_t>(n) * 32ull) <= 0x7FFFFF00ULL;
+            if (!aligned_nt || !slc_32bit_ok)
+                return FusedShardLocalArgmaxStatus::GeneralRequired;
+
+            const DeviceId target_device = DeviceId::rocm(rocm_device_id_);
+            TransferEngine::requireDeviceInput(
+                const_cast<FP32Tensor *>(A_fp32), target_device, gpu_stream_);
+            TransferEngine::requireDeviceOutput(
+                pairs_fp32, target_device, gpu_stream_);
+
+            const float *d_input = static_cast<const float *>(A_fp32->gpu_data_ptr());
+            float *d_pairs = static_cast<float *>(pairs_fp32->gpu_data_ptr());
+            if (activation_row_offset > 0 && d_input != nullptr)
+                d_input += static_cast<size_t>(activation_row_offset) * static_cast<size_t>(k);
+
+            if (!d_input || !d_pairs ||
+                !validatePointerDeviceOrLog(d_input, rocm_device_id_, "d_input",
+                    "ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax") ||
+                !validatePointerDeviceOrLog(d_pairs, rocm_device_id_, "d_pairs",
+                    "ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax") ||
+                !validatePointerDeviceOrLog(impl_->d_A_int8, rocm_device_id_, "workspace::QUANT_A",
+                    "ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax") ||
+                !validatePointerDeviceOrLog(impl_->d_scales_A, rocm_device_id_, "workspace::SCALES_A",
+                    "ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax") ||
+                !validatePointerDeviceOrLog(partial_vals_device, rocm_device_id_, "partial_vals_device",
+                    "ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax") ||
+                !validatePointerDeviceOrLog(partial_idxs_device, rocm_device_id_, "partial_idxs_device",
+                    "ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax") ||
+                !validatePointerDeviceOrLog(completion_counter_device, rocm_device_id_, "completion_counter_device",
+                    "ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax"))
+            {
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
+                    d_input, impl_->d_A_int8, impl_->d_scales_A_blockwise, 1, k,
+                    rocm_device_id_, gpu_stream_))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Activation quantization failed");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            const int launch_rc = rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
+                impl_->d_A_int8,
+                impl_->d_weights_native_quantised,
+                impl_->nativeMetadataPlanes(),
+                impl_->d_scales_A,
+                impl_->d_scales_A_blockwise,
+                n,
+                k,
+                vocab_offset,
+                impl_->native_quantised_codebook_id,
+                requireNativeQuantisedArithmeticPolicyCodebook(
+                    impl_->native_quantised_codebook_id,
+                    impl_->native_source_identity),
+                partial_vals_device,
+                partial_idxs_device,
+                partial_capacity,
+                completion_counter_device,
+                d_pairs,
+                rocm_device_id_,
+                gpu_stream_);
+            if (launch_rc == 1)
+            {
+                publishROCmTensorWrite(*pairs_fp32, rocm_device_id_, gpu_stream_);
+                return FusedShardLocalArgmaxStatus::FusedLaunched;
+            }
+            if (launch_rc == 0)
+                return FusedShardLocalArgmaxStatus::GeneralRequired;
+
+            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Fused slab argmax launch failed");
+            return FusedShardLocalArgmaxStatus::Error;
         }
 
     } // namespace rocm

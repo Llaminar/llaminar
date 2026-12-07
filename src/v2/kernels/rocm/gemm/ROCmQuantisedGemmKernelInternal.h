@@ -456,6 +456,27 @@ namespace llaminar2
                 int device_id, void *stream,
                 const float *d_scale_A_blockwise = nullptr);
 
+            /**
+             * @brief Single-launch bit-exact fused wide-N Q8_0 M=1 GEMV + shard-local argmax.
+             * @return 1 when fused kernel launched, 0 when shape/policy requires general two-stage route, -1 on launch error.
+             */
+            int rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
+                const int8_t *d_A_int8,
+                const uint8_t *d_payload,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+                const float *d_scale_A,
+                const float *d_scale_A_blockwise,
+                int N, int K,
+                int vocab_offset,
+                uint8_t codebook_id,
+                uint8_t arithmetic_policy_codebook_id,
+                float *d_partial_vals,
+                int32_t *d_partial_idxs,
+                int partial_capacity,
+                uint32_t *d_completion_counter,
+                float *d_out_pairs,
+                int device_id, void *stream);
+
             bool rocmGemv_native_quantised_small_m_fp32(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,

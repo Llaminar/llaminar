@@ -782,6 +782,34 @@ namespace llaminar2
             bool exportNativeQuantisedSourceIdentity(
                 NativeQuantisedSourceIdentity &out) const override;
 
+            /** @brief Result of attempting the single-launch fused wide-N Q8_0 M=1 LM-head + shard-local argmax path. */
+            enum class FusedShardLocalArgmaxStatus
+            {
+                FusedLaunched,   ///< Single-launch fused Q8_0 slab GEMV+argmax executed directly into pairs output.
+                GeneralRequired, ///< Shape, bias, or codebook requires standard all-codebook GEMM + ShardLocalArgmax.
+                Error,           ///< Fatal stream, workspace, or HIP launch failure.
+            };
+
+            /**
+             * @brief Attempt single-launch fused M=1 LM-head GEMV + shard-local argmax into `(val, global_id)` pairs.
+             *
+             * Preserves exact serial-M1 Q8_0 K-partition arithmetic and lowest-global-ID tie-breaking
+             * without writing or rereading the `[1, N]` local logits tensor.
+             */
+            FusedShardLocalArgmaxStatus multiply_m1_fused_shard_local_argmax(
+                const TensorBase *hidden_states,
+                TensorBase *pairs_output,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                float *partial_vals_device,
+                int32_t *partial_idxs_device,
+                int partial_capacity,
+                uint32_t *completion_counter_device,
+                DeviceWorkspaceManager *workspace);
+
             /**
              * @brief Prepare weights for efficient execution (ITensorGemm interface)
              *

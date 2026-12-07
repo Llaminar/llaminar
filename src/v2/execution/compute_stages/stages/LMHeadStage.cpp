@@ -9,6 +9,12 @@
 #include "LMHeadStage.h"
 #include "StageWeightBytesEstimate.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#ifdef HAVE_ROCM
+#include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#endif
+#include "../../../backends/BackendManager.h"
+#include "../../../backends/IBackend.h"
+#include "../../local_execution/graph/GraphCaptureGuard.h"
 #include "../../../utils/DebugEnv.h"
 #include "../../../tensors/Tensors.h"
 #include "../../../transfer/TransferEngine.h"
@@ -20,6 +26,9 @@
 #include "kernels/common/VerifierProjectionBundle.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace llaminar2
 {
@@ -40,7 +49,133 @@ namespace llaminar2
         bool ready = false;
     };
 
+    struct LMHeadStage::FusedCompletionState
+    {
+        DeviceWorkspaceManager *workspace = nullptr;
+        uint64_t generation = 0;
+        uint32_t *counter_device = nullptr;
+        std::shared_ptr<const WorkspaceBufferLease> lease;
+    };
+
     LMHeadStage::~LMHeadStage() = default;
+
+    GraphLaunchPreparationPolicy LMHeadStage::graphLaunchPreparationPolicy() const
+    {
+        if (params_.fused_shard_local_argmax.has_value() && params_.device_id.is_rocm())
+            return GraphLaunchPreparationPolicy::CaptureOnly;
+        return GraphLaunchPreparationPolicy::None;
+    }
+
+    bool LMHeadStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
+    {
+        (void)ctx;
+        if (stream)
+            setGPUStream(stream);
+        if (!params_.fused_shard_local_argmax.has_value() || !params_.device_id.is_rocm())
+            return true;
+
+#ifdef HAVE_ROCM
+        if (isGraphCaptureActive())
+        {
+            LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Cannot initialize fused shard-local argmax completion counter during graph capture");
+            return false;
+        }
+        void *effective_stream = stream ? stream : gpuStream();
+        if (!effective_stream)
+        {
+            LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Fused shard-local argmax preparation requires an explicit non-null GPU stream");
+            return false;
+        }
+        setGPUStream(effective_stream);
+
+        ITensorGemm *lm_gemm = resolvePreparedKernel("LMHeadStage::prepareGraphLaunch");
+        auto *rocm_gemm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(lm_gemm);
+        if (!rocm_gemm)
+        {
+            // Non-quantized (floating) LM heads execute the general two-stage route.
+            fused_completion_state_.reset();
+            return true;
+        }
+
+        if (!bound_workspace_ ||
+            !bound_workspace_->hasBuffer(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION) ||
+            bound_workspace_->getBufferSize(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION) < sizeof(uint32_t))
+        {
+            LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Bound workspace missing admitted "
+                      << GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION);
+            return false;
+        }
+
+        auto *counter_device = static_cast<uint32_t *>(
+            bound_workspace_->getBuffer(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION));
+        if (!counter_device)
+        {
+            LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Null completion counter device pointer");
+            return false;
+        }
+
+        const uint64_t generation = bound_workspace_->id();
+        if (fused_completion_state_ &&
+            fused_completion_state_->workspace == bound_workspace_ &&
+            fused_completion_state_->generation == generation &&
+            fused_completion_state_->counter_device == counter_device &&
+            fused_completion_state_->lease)
+        {
+            return true;
+        }
+
+        auto lease = bound_workspace_->retainBuffer(
+            GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION, 0, sizeof(uint32_t));
+        const std::vector<std::byte> zeros(sizeof(uint32_t), std::byte{0});
+        // One-time cold zero-publication; every fused launch self-resets the counter on its last arriving CTA.
+        TransferEngine::instance().initializeWorkspaceMetadata(*lease, zeros, effective_stream);
+
+        auto state = std::make_unique<FusedCompletionState>();
+        state->workspace = bound_workspace_;
+        state->generation = generation;
+        state->counter_device = counter_device;
+        state->lease = std::move(lease);
+        fused_completion_state_ = std::move(state);
+        return true;
+#else
+        return true;
+#endif
+    }
+
+    uint64_t LMHeadStage::graphCaptureVariantSignature() const
+    {
+        if (!params_.fused_shard_local_argmax.has_value())
+            return 0;
+        uint64_t signature = 0x4C4D484152474D58ULL;
+        const auto mix = [&](uint64_t value)
+        {
+            signature ^= value + 0x9e3779b97f4a7c15ULL + (signature << 6) + (signature >> 2);
+        };
+        const auto &fused = *params_.fused_shard_local_argmax;
+        mix(static_cast<uint64_t>(params_.device_id.type));
+        mix(static_cast<uint64_t>(params_.device_id.ordinal));
+        mix(static_cast<uint64_t>(params_.seq_len));
+        mix(static_cast<uint64_t>(params_.d_model));
+        mix(static_cast<uint64_t>(params_.vocab_size));
+        mix(static_cast<uint64_t>(params_.serial_equivalent_partition_width));
+        mix(reinterpret_cast<std::uintptr_t>(params_.hidden_states));
+        mix(reinterpret_cast<std::uintptr_t>(params_.lm_head_weight));
+        mix(reinterpret_cast<std::uintptr_t>(params_.logits));
+        mix(reinterpret_cast<std::uintptr_t>(params_.bias_tensor));
+        mix(reinterpret_cast<std::uintptr_t>(fused.pairs_output));
+        mix(static_cast<uint64_t>(fused.vocab_offset));
+        mix(reinterpret_cast<std::uintptr_t>(fused.argmax_partial_values_device));
+        mix(reinterpret_cast<std::uintptr_t>(fused.argmax_partial_indices_device));
+        mix(static_cast<uint64_t>(fused.argmax_partial_capacity));
+        mix(static_cast<uint64_t>(fused.pairs_output_buffer_id));
+        return signature ? signature : 1ULL;
+    }
+
+    void LMHeadStage::unbindWorkspace()
+    {
+        fused_completion_state_.reset();
+        IWorkspaceConsumerStage::unbindWorkspace();
+    }
 
     IComputeStage::CPURetainedTeamMode LMHeadStage::cpuRetainedTeamMode() const noexcept
     {
@@ -228,6 +363,151 @@ namespace llaminar2
             return false;
         }
 
+        if (params_.fused_shard_local_argmax.has_value())
+        {
+            const auto &fused = *params_.fused_shard_local_argmax;
+            if (!params_.device_id.is_gpu() || lm_m != 1 ||
+                !fused.pairs_output || fused.pairs_output == params_.logits ||
+                fused.pairs_output->native_type() != TensorType::FP32 ||
+                fused.pairs_output->size_bytes() < 2u * sizeof(float) ||
+                fused.vocab_offset < 0 ||
+                !fused.argmax_partial_values_device || !fused.argmax_partial_indices_device ||
+                fused.argmax_partial_capacity < 1)
+            {
+                LOG_ERROR("[LMHeadStage] Invalid fused shard-local argmax contract"
+                          << " m=" << lm_m << " vocab_offset=" << fused.vocab_offset
+                          << " partial_capacity=" << fused.argmax_partial_capacity);
+                return false;
+            }
+
+            auto *pairs_output = requireTensorBasePtr(fused.pairs_output, "pairs_output");
+            if (!pairs_output)
+                return false;
+
+            void *const stream = requireGPUStream();
+            if (!stream)
+                return false;
+
+#ifdef HAVE_ROCM
+            if (params_.device_id.is_rocm() &&
+                params_.serial_equivalent_partition_width == 0 &&
+                !params_.verifier_row_range.has_value())
+            {
+                if (auto *rocm_gemm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(lm_gemm))
+                {
+                    const bool completion_ready =
+                        fused_completion_state_ &&
+                        bound_workspace_ &&
+                        fused_completion_state_->workspace == bound_workspace_ &&
+                        fused_completion_state_->generation == bound_workspace_->id() &&
+                        fused_completion_state_->counter_device ==
+                            bound_workspace_->getBuffer(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION) &&
+                        fused_completion_state_->lease != nullptr;
+                    if (!completion_ready)
+                    {
+                        if (isGraphCaptureActive())
+                        {
+                            LOG_ERROR("[LMHeadStage] Fused shard-local argmax completion counter was not prepared before graph capture");
+                            return false;
+                        }
+                        if (!prepareGraphLaunch(ctx, stream))
+                            return false;
+                    }
+
+                    const auto status = rocm_gemm->multiply_m1_fused_shard_local_argmax(
+                        hidden_states,
+                        pairs_output,
+                        params_.vocab_size,
+                        params_.d_model,
+                        lm_activation_offset,
+                        fused.vocab_offset,
+                        params_.bias_tensor,
+                        fused.argmax_partial_values_device,
+                        fused.argmax_partial_indices_device,
+                        fused.argmax_partial_capacity,
+                        fused_completion_state_->counter_device,
+                        bound_workspace_);
+                    if (status == rocm::ROCmQuantisedGemmKernel::FusedShardLocalArgmaxStatus::FusedLaunched)
+                    {
+                        gpuExecution().publish(pairs_output);
+                        if (logits->gpu_data_ptr())
+                            gpuExecution().publish(logits);
+                        PerfStatsCollector::addCounter(
+                            "lm_head",
+                            "rocm_fused_shard_local_argmax",
+                            1.0,
+                            "gemm",
+                            params_.device_id.to_string(),
+                            {{"route", "fused_q8_slab"}});
+                        return true;
+                    }
+                    if (status == rocm::ROCmQuantisedGemmKernel::FusedShardLocalArgmaxStatus::Error)
+                    {
+                        LOG_ERROR("[LMHeadStage] Fused ROCm Q8_0 slab LM-head + shard-local argmax failed");
+                        return false;
+                    }
+                }
+            }
+#endif
+
+            // Complete all-codebook general two-stage path (Q4/Q5/Q6/IQ/floating/bias/small-N/CUDA).
+            const bool gemm_ok = lm_gemm->multiply_tensor(
+                hidden_states,
+                logits,
+                lm_m,
+                params_.vocab_size,
+                params_.d_model,
+                true,
+                1.0f, 0.0f,
+                params_.bias_tensor,
+                params_.mpi_ctx,
+                params_.device_id.toKernelDeviceIndex(),
+                bound_workspace_,
+                lm_activation_offset);
+            if (!gemm_ok)
+            {
+                LOG_ERROR("[LMHeadStage] General LM-head GEMM failed before shard-local argmax");
+                return false;
+            }
+            gpuExecution().publish(logits);
+            gpuExecution().requirePreparedOutput(pairs_output);
+
+            IBackend *backend = getBackendFor(params_.device_id);
+            if (!backend || !logits->gpu_data_ptr() || !pairs_output->gpu_data_ptr())
+            {
+                LOG_ERROR("[LMHeadStage] Missing GPU backend or device storage for general shard-local argmax");
+                return false;
+            }
+            if (!backend->enqueueArgmaxF32RowsShardLocalToPairsDevice(
+                    logits->gpu_data_ptr(),
+                    1,
+                    params_.vocab_size,
+                    fused.vocab_offset,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    pairs_output->gpu_data_ptr(),
+                    fused.argmax_partial_values_device,
+                    fused.argmax_partial_indices_device,
+                    fused.argmax_partial_capacity,
+                    params_.device_id.gpu_ordinal(),
+                    stream))
+            {
+                LOG_ERROR("[LMHeadStage] General shard-local argmax launch failed");
+                return false;
+            }
+            gpuExecution().publish(pairs_output);
+            PerfStatsCollector::addCounter(
+                "lm_head",
+                "rocm_fused_shard_local_argmax",
+                1.0,
+                "gemm",
+                params_.device_id.to_string(),
+                {{"route", "general_two_stage"}});
+            return true;
+        }
+
         // Bias is passed directly to GEMM kernel for fused application.
         // CPU NativeQuantised uses its runtime-row grouped path here for verifier rows;
         // parity tests compare these rows against serial one-token decode.
@@ -410,6 +690,7 @@ namespace llaminar2
         info.addScalarInt("vocab_size", params_.vocab_size);
         info.addScalarBool("compute_all_positions", params_.compute_all_positions);
         info.addScalarBool("has_bias", params_.bias_tensor != nullptr);
+        info.addScalarBool("fused_shard_local_argmax", params_.fused_shard_local_argmax.has_value());
         info.addScalarInt("device_id", params_.device_id.toKernelDeviceIndex());
 
         return info;
@@ -492,6 +773,17 @@ namespace llaminar2
             }
         }
 
+        if (params_.device_id.is_rocm() && params_.fused_shard_local_argmax.has_value())
+        {
+            reqs.buffers.emplace_back(
+                GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION,
+                sizeof(std::uint32_t),
+                256,
+                true,
+                WorkspaceExecutionRegime::Any,
+                WorkspaceContentLifetime::SerialGraphFamily);
+        }
+
         return reqs;
     }
 
@@ -529,6 +821,12 @@ namespace llaminar2
         auto contract = StageBufferContract::build()
                             .addInput(*params_.input_buffer_id)
                             .addOutput(*params_.output_buffer_id);
+        if (params_.fused_shard_local_argmax.has_value())
+        {
+            contract.addOutput(params_.fused_shard_local_argmax->pairs_output_buffer_id);
+            contract.addOutput(BufferId::ARGMAX_PARTIAL_VALS);
+            contract.addOutput(BufferId::ARGMAX_PARTIAL_IDXS);
+        }
         // The projection consumes its store-owned prepared representation.
         if (params_.lm_head_weight)
         {

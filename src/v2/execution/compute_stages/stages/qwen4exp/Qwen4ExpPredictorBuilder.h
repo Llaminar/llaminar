@@ -10,8 +10,10 @@
 #pragma once
 #include "Qwen4ExpPredictorResidualBinding.h"
 #include "Qwen4ExpPredictorGlobalBindings.h"
+#include "../LMHeadStage.h"
 #include "../../../../models/qwen4exp/Qwen4ExpPredictorProjectionGeometry.h"
 #include <array>
+#include <optional>
 #include <span>
 namespace llaminar2 {
 class ComputeGraph;
@@ -108,12 +110,14 @@ public:
      * @param store Existing prepared model store.
      * @param serial_partition_width Existing canonical mirrored-head arithmetic partition, zero otherwise.
      * @param head_ready Exact completed H-wide head-read producer.
-     * @return Participant-local logits producer; caller uses the existing canonical terminal collective.
+     * @param fused_shard_local_argmax Optional M=1 participant-local shard argmax fusion contract.
+     * @return Participant-local logits (or fused shard-argmax pair) producer; caller uses the existing canonical terminal collective.
      * @throws std::exception For unconsumed/foreign head, missing producer or wrong prepared identity.
      */
     static std::string appendVocabulary(ComputeGraph &graph,BufferArena &arena,
         const Qwen4ExpPredictorContext &context,const Qwen4ExpPredictorGlobalBindings &globals,
-        PreparedWeightStore &store,int serial_partition_width,const std::string &head_ready);
+        PreparedWeightStore &store,int serial_partition_width,const std::string &head_ready,
+        std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_local_argmax = std::nullopt);
     /**
      * @brief Append per-branch hidden norm, embedding norm, branch concat and native original FC.
      * @param graph Participant-local graph already containing the canonical embedding producer.

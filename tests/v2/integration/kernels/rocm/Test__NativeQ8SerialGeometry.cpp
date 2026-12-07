@@ -21,10 +21,13 @@
 #include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 #include "kernels/rocm/gemm/ROCmNativeQuantisedSerialGeometry.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#include "execution/compute_stages/stages/LMHeadStage.h"
+#include "execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "tensors/TensorClasses.h"
 #include "transfer/TransferEngine.h"
 #include "utils/GpuPreparedGemmHarness.h"
+#include "utils/PerfStatsCollector.h"
 #include "utils/TestTensorFactory.h"
 
 #include <gtest/gtest.h>
@@ -683,6 +686,299 @@ TEST(NativeQ8SerialGeometry, WideSlabCapturedReplayMatchesSerialAcrossPartitions
         ASSERT_NO_FATAL_FAILURE(proveWide(wide_even, 640, true, -1));
         ASSERT_NO_FATAL_FAILURE(proveWide(wide_even, 2560, true, 1));
         ASSERT_NO_FATAL_FAILURE(proveWide(wide_even, 2560, true, 7));
+    });
+}
+
+/** @test Single-launch fused LMHead + ShardLocalArgmax matches unfused LMHead + ShardLocalArgmax bit-for-bit across ties, odd N, 100x replay, and all codebooks. */
+TEST(NativeQ8SerialGeometry, FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTiesAndCodebooks)
+{
+    GPUDeviceContextPool::instance().getAMDContext(0).submitAndWait([]
+    {
+        const auto device = DeviceId::rocm(0);
+        auto &context = GPUDeviceContextPool::instance().getContext(device);
+        auto device_ctx = IDeviceContext::create(device, 1);
+        ASSERT_NE(device_ctx, nullptr);
+        void *stream = context.defaultStream();
+        auto *backend = getBackendFor(device);
+        ASSERT_NE(backend, nullptr);
+        ASSERT_NE(stream, nullptr);
+        ObservationJoin join{backend, device, stream};
+
+        struct PerfStatsScope
+        {
+            std::optional<std::string> prev_perf;
+            std::optional<std::string> prev_filter;
+            PerfStatsScope()
+            {
+                if (const char *p = std::getenv("LLAMINAR_PERF_STATS_SUMMARY")) prev_perf = p;
+                if (const char *f = std::getenv("LLAMINAR_PERF_STATS_FILTER")) prev_filter = f;
+                setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+                setenv("LLAMINAR_PERF_STATS_FILTER", "lm_head", 1);
+                PerfStatsCollector::reloadConfigurationFromEnvironment();
+                PerfStatsCollector::reset();
+            }
+            ~PerfStatsScope()
+            {
+                if (prev_perf) setenv("LLAMINAR_PERF_STATS_SUMMARY", prev_perf->c_str(), 1);
+                else unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+                if (prev_filter) setenv("LLAMINAR_PERF_STATS_FILTER", prev_filter->c_str(), 1);
+                else unsetenv("LLAMINAR_PERF_STATS_FILTER");
+                PerfStatsCollector::reloadConfigurationFromEnvironment();
+            }
+        } perf_scope;
+
+        const auto &hw = rocmHardwareMetadata().at(device.ordinal);
+        const int cu_count = hw.compute_units;
+        ASSERT_GT(cu_count, 0);
+        const int min_slab_n = cu_count * 16 * 32;
+        constexpr int kArgmaxPartialCapacity = 1024;
+        ASSERT_GE(kArgmaxPartialCapacity, cu_count);
+
+        auto routeCount = [&](const std::string &route) -> double
+        {
+            double total = 0.0;
+            for (const auto &rec : PerfStatsCollector::snapshot({"lm_head"}))
+            {
+                if (rec.name == "rocm_fused_shard_local_argmax")
+                {
+                    const auto it = rec.tags.find("route");
+                    if (it != rec.tags.end() && it->second == route)
+                        total += rec.value;
+                }
+            }
+            return total;
+        };
+
+        auto proveCase = [&](TensorBase *weight,
+                             int n,
+                             int k,
+                             int vocab_offset,
+                             bool expect_fused_q8_slab,
+                             int replays,
+                             const std::string &label,
+                             bool all_negative_input = false)
+        {
+            SCOPED_TRACE(::testing::Message() << label << " N=" << n << " K=" << k
+                                              << " offset=" << vocab_offset
+                                              << " expect_fused=" << expect_fused_q8_slab);
+            auto prepared = makeGpuPreparedGemm(weight, device, "fused_lm_head_argmax." + label);
+            ASSERT_NE(prepared.kernel, nullptr);
+            ASSERT_NE(prepared.store, nullptr);
+
+            auto hidden = TestTensorFactory::createFP32Random({1, std::size_t(k)}, -0.35f, 0.35f, 1337u + n + vocab_offset);
+            if (all_negative_input)
+            {
+                for (int i = 0; i < k; ++i)
+                    hidden->mutable_data()[i] = -std::fabs(hidden->mutable_data()[i]) - 0.05f;
+            }
+            auto logits = TestTensorFactory::createFP32({1, std::size_t(n)});
+            auto ref_pairs = TestTensorFactory::createFP32({1, 4});
+            auto fused_pairs = TestTensorFactory::createFP32({1, 4});
+            auto partial_vals = TestTensorFactory::createFP32({1, std::size_t(kArgmaxPartialCapacity)});
+            auto partial_idxs = TestTensorFactory::createINT32({1, std::size_t(kArgmaxPartialCapacity)});
+
+            for (TensorBase *t : std::array<TensorBase *, 6>{
+                     hidden.get(), logits.get(), ref_pairs.get(), fused_pairs.get(),
+                     partial_vals.get(), partial_idxs.get()})
+            {
+                TransferEngine::prepareDeviceInput(t, device, stream);
+                TransferEngine::requireDeviceInput(t, device, stream);
+            }
+            ObservationJoin case_join{backend, device, stream};
+
+            // 1. Reference unfused LMHeadStage + ShardLocalArgmaxStage.
+            LMHeadStage ref_lm({
+                .device_id = device,
+                .hidden_states = hidden.get(),
+                .lm_head_weight = weight,
+                .logits = logits.get(),
+                .seq_len = 1,
+                .d_model = k,
+                .vocab_size = n,
+                .use_prefill_replay_row_offset = false,
+                .compute_all_positions = true,
+                .prepared_ref = prepared.ref,
+                .prepared_store = prepared.store.get(),
+            });
+            LMHeadStage fused_lm({
+                .device_id = device,
+                .hidden_states = hidden.get(),
+                .lm_head_weight = weight,
+                .logits = logits.get(),
+                .seq_len = 1,
+                .d_model = k,
+                .vocab_size = n,
+                .use_prefill_replay_row_offset = false,
+                .compute_all_positions = true,
+                .fused_shard_local_argmax = LMHeadStage::FusedShardLocalArgmax{
+                    .pairs_output = fused_pairs.get(),
+                    .vocab_offset = vocab_offset,
+                    .argmax_partial_values_device = static_cast<float *>(partial_vals->gpu_data_ptr()),
+                    .argmax_partial_indices_device = static_cast<int32_t *>(partial_idxs->gpu_data_ptr()),
+                    .argmax_partial_capacity = kArgmaxPartialCapacity,
+                    .pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED,
+                },
+                .prepared_ref = prepared.ref,
+                .prepared_store = prepared.store.get(),
+            });
+
+            // Allocate workspace via LMHeadStage::getWorkspaceRequirements (exact production WorkspaceAllocator path).
+            const auto reqs = fused_lm.getWorkspaceRequirements(1, n, k);
+            DeviceWorkspaceManager workspace(device, reqs.total_bytes_with_alignment());
+            ASSERT_TRUE(workspace.allocate(reqs));
+
+            ShardLocalArgmaxStage::Params ref_argmax_params;
+            ref_argmax_params.device_id = device;
+            ref_argmax_params.backend = backend;
+            ref_argmax_params.local_logits = logits.get();
+            ref_argmax_params.pairs_output = ref_pairs.get();
+            ref_argmax_params.rows = DeviceRowRange::fullyActive(1);
+            ref_argmax_params.local_vocabulary = n;
+            ref_argmax_params.vocab_offset = vocab_offset;
+            ref_argmax_params.argmax_partial_values_device = static_cast<float *>(partial_vals->gpu_data_ptr());
+            ref_argmax_params.argmax_partial_indices_device = static_cast<int32_t *>(partial_idxs->gpu_data_ptr());
+            ref_argmax_params.argmax_partial_capacity = kArgmaxPartialCapacity;
+            ShardLocalArgmaxStage ref_argmax(std::move(ref_argmax_params));
+
+            ref_lm.bindWorkspace(&workspace);
+            ref_lm.setGPUStream(stream);
+            ref_argmax.setGPUStream(stream);
+            ASSERT_TRUE(ref_lm.execute(device_ctx.get()));
+            ASSERT_TRUE(ref_argmax.execute(device_ctx.get()));
+            ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+            std::array<std::uint32_t, 2> ref_bits{};
+            ASSERT_TRUE(backend->deviceToHost(ref_bits.data(), ref_pairs->gpu_data_ptr(),
+                                              ref_bits.size() * sizeof(std::uint32_t), device.ordinal, stream));
+            ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+            ref_lm.unbindWorkspace();
+
+            // 2. Fused LMHeadStage inside a real captured HIP graph.
+            EXPECT_EQ(fused_lm.graphLaunchPreparationPolicy(), GraphLaunchPreparationPolicy::CaptureOnly);
+            EXPECT_NE(fused_lm.graphCaptureVariantSignature(), 0ULL);
+
+            fused_lm.bindWorkspace(&workspace);
+            fused_lm.setGPUStream(stream);
+
+            // Prove skipping prepareGraphLaunch() before capture fails fatally inside capture.
+            if (expect_fused_q8_slab)
+            {
+                HIPGraphCapture unprepared_graph(static_cast<hipStream_t>(stream), device.ordinal);
+                ScopedBackendGraphCapture unprepared_capture(unprepared_graph, "unprepared fused lm_head guard");
+                ASSERT_TRUE(unprepared_capture.begin());
+                EXPECT_FALSE(fused_lm.execute(device_ctx.get()));
+                unprepared_capture.finish();
+            }
+
+            ASSERT_TRUE(fused_lm.prepareGraphLaunch(device_ctx.get(), stream));
+            ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+
+            const double before_fused = routeCount("fused_q8_slab");
+            const double before_general = routeCount("general_two_stage");
+
+            HIPGraphCapture graph(static_cast<hipStream_t>(stream), device.ordinal);
+            ScopedBackendGraphCapture capture(graph, "fused lm_head shard argmax capture");
+            ASSERT_TRUE(capture.begin());
+            ASSERT_EQ(hipMemsetAsync(fused_pairs->gpu_data_ptr(), 0xff, 2u * sizeof(float),
+                                     static_cast<hipStream_t>(stream)), hipSuccess);
+            ASSERT_EQ(hipMemsetAsync(partial_vals->gpu_data_ptr(), 0xff,
+                                     static_cast<std::size_t>(cu_count) * sizeof(float),
+                                     static_cast<hipStream_t>(stream)), hipSuccess);
+            ASSERT_EQ(hipMemsetAsync(partial_idxs->gpu_data_ptr(), 0x7f,
+                                     static_cast<std::size_t>(cu_count) * sizeof(int32_t),
+                                     static_cast<hipStream_t>(stream)), hipSuccess);
+            const bool captured_ok = fused_lm.execute(device_ctx.get());
+            capture.finish();
+            ASSERT_TRUE(captured_ok);
+
+            std::vector<GPUGraphKernelNodeInfo> nodes;
+            std::string inspect_error;
+            ASSERT_TRUE(graph.inspectKernelNodes(nodes, &inspect_error)) << inspect_error;
+            if (expect_fused_q8_slab)
+            {
+                // Exactly 2 compute nodes: quantizeActivationsBlockwise + fused slab GEMV+argmax.
+                EXPECT_EQ(nodes.size(), 2u);
+                EXPECT_EQ(routeCount("fused_q8_slab"), before_fused + 1.0);
+                EXPECT_EQ(routeCount("general_two_stage"), before_general);
+            }
+            else
+            {
+                EXPECT_GE(nodes.size(), 3u);
+                EXPECT_EQ(routeCount("general_two_stage"), before_general + 1.0);
+            }
+            for (const auto &node : nodes)
+                EXPECT_EQ(node.local_memory_bytes_per_thread, 0u);
+
+            ASSERT_TRUE(graph.instantiate());
+            std::array<std::uint32_t, 2> observed_bits{};
+            for (int r = 0; r < replays; ++r)
+            {
+                ASSERT_TRUE(graph.launch());
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                ASSERT_TRUE(backend->deviceToHost(observed_bits.data(), fused_pairs->gpu_data_ptr(),
+                                                  observed_bits.size() * sizeof(std::uint32_t),
+                                                  device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                ASSERT_EQ(observed_bits[0], ref_bits[0]) << "replay=" << r << " value bit mismatch";
+                ASSERT_EQ(observed_bits[1], ref_bits[1]) << "replay=" << r << " global_id bit mismatch";
+                const int32_t winner_global = std::bit_cast<int32_t>(observed_bits[1]);
+                EXPECT_GE(winner_global, vocab_offset);
+                EXPECT_LT(winner_global, vocab_offset + n);
+            }
+            fused_lm.unbindWorkspace();
+        };
+
+        const int wide_even = std::max(62080, min_slab_n + 640);
+        const int wide_odd = wide_even + 1;
+        const int single_slab_tail = std::max(31040, min_slab_n + 320);
+
+        // 1. Standard 4xMI50 shard width with multiple vocab offsets and 100x captured replay.
+        {
+            auto q8_wide = TestTensorFactory::createQ8_0Random({std::size_t(wide_even), 2560}, 4242);
+            ASSERT_NO_FATAL_FAILURE(proveCase(q8_wide.get(), wide_even, 2560, 0, true, 100, "q8_wide_off0_100x"));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q8_wide.get(), wide_even, 2560, 62080, true, 5, "q8_wide_off62080"));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q8_wide.get(), wide_even, 2560, 186240, true, 5, "q8_wide_off186240"));
+        }
+
+        // 2. Odd N tail + adversarial exact ties across slab/CTA/tail boundaries (lowest-global-ID tie-break).
+        {
+            auto q8_tie = TestTensorFactory::createQ8_0Random({std::size_t(wide_odd), 2560}, 7777);
+            const std::size_t row_bytes = (2560u / Q8_0Block::BLOCK_SIZE) * sizeof(Q8_0Block);
+            auto *raw = static_cast<uint8_t *>(q8_tie->raw_mutable_data());
+            // Craft an identical winning positive row at cols {31, 1024, min_slab_n, wide_odd - 1}:
+            // col 31 must strictly win every tie!
+            std::vector<Q8_0Block> strong_row(2560u / Q8_0Block::BLOCK_SIZE);
+            for (auto &blk : strong_row)
+            {
+                blk.d = 0x3c00u; // 1.0 in FP16
+                std::fill_n(blk.qs, Q8_0Block::BLOCK_SIZE, int8_t{64});
+            }
+            for (const int col : {31, 1024, min_slab_n, wide_odd - 1})
+                std::memcpy(raw + std::size_t(col) * row_bytes, strong_row.data(), row_bytes);
+            ASSERT_NO_FATAL_FAILURE(proveCase(q8_tie.get(), wide_odd, 2560, 124160, true, 10, "q8_odd_exact_ties"));
+        }
+
+        // 3. All-negative logits (winning logit strictly < 0, tests -FLT_MAX init & tail column winner).
+        {
+            auto q8_neg = TestTensorFactory::createQ8_0Random({std::size_t(single_slab_tail), 2560}, 8888);
+            const std::size_t blocks_per_row = 2560u / Q8_0Block::BLOCK_SIZE;
+            auto *blocks = static_cast<Q8_0Block *>(q8_neg->raw_mutable_data());
+            for (std::size_t r = 0; r < std::size_t(single_slab_tail); ++r)
+            {
+                for (std::size_t b = 0; b < blocks_per_row; ++b)
+                {
+                    auto &blk = blocks[r * blocks_per_row + b];
+                    blk.d = (r == std::size_t(single_slab_tail - 1)) ? 0x2c00u : 0x3c00u; // smallest magnitude at last col
+                    std::fill_n(blk.qs, Q8_0Block::BLOCK_SIZE, int8_t{32});
+                }
+            }
+            ASSERT_NO_FATAL_FAILURE(proveCase(q8_neg.get(), single_slab_tail, 2560, 31040, true, 5, "q8_all_negative_tail", true));
+        }
+
+        // 4. Complete codebook coverage: Q4_0 routes cleanly through general_two_stage with bit-exact parity.
+        {
+            auto q4_wide = TestTensorFactory::createQ4_0Random({std::size_t(single_slab_tail), 2560}, 9999);
+            ASSERT_NO_FATAL_FAILURE(proveCase(q4_wide.get(), single_slab_tail, 2560, 62080, false, 3, "q4_general_two_stage"));
+        }
     });
 }
 } // namespace llaminar2::test

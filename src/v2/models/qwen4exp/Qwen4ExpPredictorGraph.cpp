@@ -181,11 +181,6 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         }
     }
 #endif
-    const auto logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(graph, *arena_, context,
-        globals, *prepared_weight_store_, serialEquivalentLMHeadPartitionWidth(
-            globals.selection().terminal_layout == MTPTerminalLogitsLayout::VocabularyShardPerParticipant,
-            globals.selection().mirrored_head ? FinalHeadPolicy::MirroredMTPFullVocabulary
-                                             : FinalHeadPolicy::PrimaryFullVocabulary), head_ready);
     const bool spans_global = config_.tp_ctx && !config_.tp_ctx->isLocal() && config_.tp_ctx->degree() > 1;
     const auto collective = resolveMTPTerminalLogitsCollective({
         .layout = globals.selection().terminal_layout, .sidecar_produces_logits = true,
@@ -193,7 +188,6 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     if (collective != MTPTerminalLogitsCollective::None &&
         (!output.gathered_logits || output.gathered_logits != arena_->getTensor(BufferId::MTP_LOGITS_GATHERED)))
         throw std::invalid_argument("QFN predictor terminal gather requires its exact admitted target vocabulary role");
-    std::string terminal_dep = logits_ready;
     const bool use_compact_shard_argmax =
         input.compact_shard_argmax &&
         device.is_gpu() &&
@@ -201,7 +195,28 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         input.argmax_partial_values_device &&
         input.argmax_partial_indices_device &&
         input.argmax_partial_capacity >= 1;
-    if (use_compact_shard_argmax)
+    const bool use_fused_lm_head_argmax =
+        use_compact_shard_argmax && rows.tokens().physicalRows() == 1;
+    std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_argmax;
+    if (use_fused_lm_head_argmax)
+    {
+        fused_shard_argmax = LMHeadStage::FusedShardLocalArgmax{
+            .pairs_output = output.gathered_logits,
+            .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+            .argmax_partial_values_device = input.argmax_partial_values_device,
+            .argmax_partial_indices_device = input.argmax_partial_indices_device,
+            .argmax_partial_capacity = input.argmax_partial_capacity,
+            .pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED,
+        };
+    }
+    const auto logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(graph, *arena_, context,
+        globals, *prepared_weight_store_, serialEquivalentLMHeadPartitionWidth(
+            globals.selection().terminal_layout == MTPTerminalLogitsLayout::VocabularyShardPerParticipant,
+            globals.selection().mirrored_head ? FinalHeadPolicy::MirroredMTPFullVocabulary
+                                             : FinalHeadPolicy::PrimaryFullVocabulary),
+        head_ready, std::move(fused_shard_argmax));
+    std::string terminal_dep = logits_ready;
+    if (use_compact_shard_argmax && !use_fused_lm_head_argmax)
     {
         const std::string shard_stage_name = context.prefix + "lm_head_shard_argmax";
         ShardLocalArgmaxStage::Params shard_params;
