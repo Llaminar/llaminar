@@ -24,6 +24,7 @@
 
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifier1024Dense.cuh"
+#include "kernels/rocm/common/ROCmKernargField.h"
 #include "kernels/qwen4exp/QwenSparseTerminalCounters.h"
 
 #include <hip/hip_runtime.h>
@@ -815,14 +816,24 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         const int lane = tid & 63;
 
         // Step 0: exact prepareReplay + snapshotPrior on CTA 0 (runs even for live == 0).
-        if (bid == 0)
+        // Phase-local volatile AS4 kernarg reads prevent LLVM from keeping Step-0/Phase-5 SGPRs
+        // live across Phases 1..4 (eliminates prologue SGPR spills across QSA Pre!).
+        if (__builtin_expect(bid == 0, 0))
         {
-            const int prefix0 = __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens);
-            const int ring_head0 = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
-            const int cap0 = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
-            const int first_pos = inv.position_ids_device ? inv.position_ids_device[0] : inv.first_position;
+            using Inv = GroupedVerifierQSAPreInvocation;
+            const auto *d_cached0 = phaseKernargField<Inv, const std::int32_t *, offsetof(Inv, d_cached_tokens)>();
+            const auto *d_ring0 = phaseKernargField<Inv, const std::int32_t *, offsetof(Inv, d_ring_head)>();
+            const int cap0 = __builtin_amdgcn_readfirstlane(
+                phaseKernargField<Inv, int, offsetof(Inv, kv_token_capacity)>());
+            const int row_cap0 = __builtin_amdgcn_readfirstlane(
+                phaseKernargField<Inv, int, offsetof(Inv, row_capacity)>());
+            const auto *pos_dev0 = phaseKernargField<Inv, const std::int32_t *, offsetof(Inv, position_ids_device)>();
+            const int first_pos0 = phaseKernargField<Inv, int, offsetof(Inv, first_position)>();
+            const int prefix0 = __builtin_amdgcn_readfirstlane(*d_cached0);
+            const int ring_head0 = __builtin_amdgcn_readfirstlane(*d_ring0);
+            const int first_pos = pos_dev0 ? pos_dev0[0] : first_pos0;
             if (ring_head0 < 0 || ring_head0 >= cap0 || prefix0 < 0 || prefix0 > cap0 ||
-                live < 0 || live > inv.row_capacity ||
+                live < 0 || live > row_cap0 ||
                 static_cast<long long>(prefix0) + live > cap0 ||
                 first_pos < prefix0 ||
                 static_cast<long long>(first_pos) + live > 0x7fffffffLL)
@@ -831,46 +842,58 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             }
             const int origin = (ring_head0 >= prefix0) ? (ring_head0 - prefix0) : (ring_head0 - prefix0 + cap0);
             if (tid == 0)
-                *inv.replay_out = {prefix0, live, first_pos - prefix0};
-            if (tid < inv.row_capacity)
             {
+                auto *replay_out0 = phaseKernargField<Inv, qwen4exp::QwenSparseReplay *, offsetof(Inv, replay_out)>();
+                *replay_out0 = {prefix0, live, first_pos - prefix0};
+            }
+            if (tid < row_cap0)
+            {
+                auto *rp_out0 = phaseKernargField<Inv, attention::AttentionDeviceParams *, offsetof(Inv, row_params_out)>();
                 if (tid >= live)
                 {
-                    inv.row_params_out[tid] = {};
+                    rp_out0[tid] = {};
                 }
                 else
                 {
-                    if (inv.position_ids_device && inv.position_ids_device[tid] != first_pos + tid)
+                    if (pos_dev0 && pos_dev0[tid] != first_pos + tid)
                         __builtin_trap();
-                    inv.row_params_out[tid] = {prefix0 + tid + 1, cap0, first_pos + tid, 0, origin, cap0};
+                    rp_out0[tid] = {prefix0 + tid + 1, cap0, first_pos + tid, 0, origin, cap0};
                 }
             }
-            if (inv.has_snapshot_prior)
+            if (phaseKernargField<Inv, bool, offsetof(Inv, has_snapshot_prior)>())
             {
                 const int prior_rows = live ? (prefix0 % 4) : 0;
+                auto *tx_prior0 = phaseKernargField<
+                    Inv, qwen4exp::QwenSparseTransactionPrior *, offsetof(Inv, transaction_prior)>();
                 if (tid < 128)
                 {
+                    const auto *acc_part0 = phaseKernargField<Inv, const float *, offsetof(Inv, accepted_partial)>();
                     for (int r = 0; r < prior_rows; ++r)
-                        inv.transaction_prior->partial[r * 128 + tid] = inv.accepted_partial[r * 128 + tid];
+                        tx_prior0->partial[r * 128 + tid] = acc_part0[r * 128 + tid];
                 }
                 if (tid == 0)
                 {
-                    inv.transaction_prior->replay = {prefix0, live, first_pos - prefix0};
-                    inv.transaction_prior->row_capacity = inv.row_capacity;
-                    *inv.prior_traffic = {16u, static_cast<std::uint32_t>(prior_rows * 128 * sizeof(float))};
+                    tx_prior0->replay = {prefix0, live, first_pos - prefix0};
+                    tx_prior0->row_capacity = row_cap0;
+                    auto *pt0 = phaseKernargField<Inv, qwen4exp::QwenSparsePriorTraffic *, offsetof(Inv, prior_traffic)>();
+                    *pt0 = {16u, static_cast<std::uint32_t>(prior_rows * 128 * sizeof(float))};
+                    const auto pwc_ctrl = phaseKernargField<
+                        Inv, decltype(qwen4exp::QwenSparseWorkCounterRow::control),
+                        offsetof(Inv, prior_work_counters) + offsetof(qwen4exp::QwenSparseWorkCounterRow, control)>();
+                    const auto pwc_words = phaseKernargField<
+                        Inv, decltype(qwen4exp::QwenSparseWorkCounterRow::words),
+                        offsetof(Inv, prior_work_counters) + offsetof(qwen4exp::QwenSparseWorkCounterRow, words)>();
+                    addWorkCounterChecked1024(pwc_ctrl, pwc_words, qwen4exp::QwenSparseWorkCounter::PriorHeader, 16u);
                     addWorkCounterChecked1024(
-                        inv.prior_work_counters.control, inv.prior_work_counters.words,
-                        qwen4exp::QwenSparseWorkCounter::PriorHeader, 16u);
-                    addWorkCounterChecked1024(
-                        inv.prior_work_counters.control, inv.prior_work_counters.words,
-                        qwen4exp::QwenSparseWorkCounter::PriorPayload,
+                        pwc_ctrl, pwc_words, qwen4exp::QwenSparseWorkCounter::PriorPayload,
                         static_cast<std::uint64_t>(prior_rows) * 128u * sizeof(float));
                 }
             }
-            if (live == 0 && inv.has_retain_candidates && tid == 0)
+            if (live == 0 && phaseKernargField<Inv, bool, offsetof(Inv, has_retain_candidates)>() && tid == 0)
             {
-                if (inv.retained_copied_bytes)
-                    *inv.retained_copied_bytes = 0u;
+                auto *ret_bytes0 = phaseKernargField<Inv, std::uint64_t *, offsetof(Inv, retained_copied_bytes)>();
+                if (ret_bytes0)
+                    *ret_bytes0 = 0u;
             }
         }
         if (live == 0)
@@ -878,7 +901,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 
         std::size_t tail_off = 0;
         const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
-        rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
+        constexpr bool kNeedsIQ = (QkvCB == 12 || QkvCB == 13);
+        const NativeEmbeddingIQTables empty_iq{};
+        rocm_q8_residual::NativeDecoder decoder(kNeedsIQ ? inv.iq_tables : empty_iq);
         unsigned barrier_phase = 0u;
 
         // Phases 1-3: 100%-0-ULP Compact8 HC Prefix -> mixed_out + mixed_q8
@@ -1157,7 +1182,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         {
             const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
             const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
-            rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
+            constexpr bool kNeedsIQ = (WoCB == 12 || WoCB == 13);
+            const NativeEmbeddingIQTables empty_iq{};
+            rocm_q8_residual::NativeDecoder decoder(kNeedsIQ ? inv.iq_tables : empty_iq);
             const auto up_wo = fast_cb::hoistUniformPlanes(inv.wo.quantised, static_cast<std::uint32_t>(H));
             const DirectRowMajorStore st{inv.attn_proj_out, H};
             auto *lds_fold = reinterpret_cast<float *>(lds_raw + kDense1024FoldOffBytes);

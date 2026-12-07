@@ -51,18 +51,22 @@ namespace llaminar2::rocm::grouped_verifier
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
         if (__builtin_amdgcn_readfirstlane(threadIdx.x) < 64u)
         {
-            unsigned old = (bid0 == 0u) ? (kStride - members + 1u) : 1u;
+            const unsigned inc = (bid0 == 0u) ? (kStride - members + 1u) : 1u;
+            unsigned old = inc;
             __asm__ volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
                              : "+s"(old) : "s"(counter) : "memory");
             const unsigned before = old & ~kMask;
-            while (true)
+            if (((old + inc) & ~kMask) == before)
             {
-                unsigned cur = 0u;
-                __asm__ volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
-                                 : "=s"(cur) : "s"(counter) : "memory");
-                if ((cur & ~kMask) != before)
-                    break;
-                __builtin_amdgcn_s_sleep(1);
+                while (true)
+                {
+                    unsigned cur = 0u;
+                    __asm__ volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                                     : "=s"(cur) : "s"(counter) : "memory");
+                    if ((cur & ~kMask) != before)
+                        break;
+                    __builtin_amdgcn_s_sleep(1);
+                }
             }
             if constexpr (InvScalarCache)
                 __asm__ volatile("buffer_wbinvl1_vol\n\ts_dcache_inv" ::: "memory");
@@ -1961,103 +1965,110 @@ namespace llaminar2::rocm::grouped_verifier
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            if constexpr (!WriteGlobalMixedQ8)
+            // Unified 100%-balanced 42..43 ch/CTA (`1.024x` vs `2.00x`) 1-lane/col 12-wave (`3` col-waves x
+            // `4` row-pairs) `S32`-scale `HC_Up` (`ZERO` `pairSumXor1`, `ZERO` integer division, `-2.45 us x 96`
+            // vs prior 2-lane `S16`!) + coalesced wave-per-row `ResidualRead -> mixed_out`.
             {
-                // 100%-balanced 42..43 ch/CTA (`1.024x` vs `2.00x`!) for the 48 HCFFN layers:
-                // packs `4 * n_ch` (168..172) cols into 6 full 64-lane waves x 2 row-quads = 12 waves/CTA (`slc`),
-                // followed by zero-division wave-per-row coalesced `ResidualRead -> mixed_out`.
                 const int ch0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
                 const int ch1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
                 const int n_ch = ch1 - ch0; // 42 or 43
                 const int tot_k = n_ch * 4; // 168 or 172
                 if (wave < 12)
                 {
-                    const int wc = __builtin_amdgcn_readfirstlane(wave % 6); // 0..5
-                    const int wr = __builtin_amdgcn_readfirstlane(wave / 6); // 0..1
-                    const int r_base = wr << 2;                              // 0 or 4
-                    const int lc = lane >> 1;                                // 0..31
-                    const int hp = lane & 1;                                 // 0..1
-                    const int k_idx = (wc << 5) + lc;
-                    if (r_base < live && k_idx < tot_k)
+                    const int wc = __builtin_amdgcn_readfirstlane(wave % 3); // 0..2 (64 cols/wave)
+                    const int wr = __builtin_amdgcn_readfirstlane(wave / 3); // 0..3 (row pair 2*wr, 2*wr+1)
+                    const int r0 = wr << 1;
+                    const int k_idx = (wc << 6) + lane;
+                    if (r0 < live && k_idx < tot_k)
                     {
-                        const int br = k_idx / n_ch;
-                        const int c = k_idx - br * n_ch;
+                        const int r1 = (r0 + 1 < live) ? (r0 + 1) : r0;
+                        int br = 0;
+                        int c = k_idx;
+                        if (c >= n_ch) { c -= n_ch; ++br; }
+                        if (c >= n_ch) { c -= n_ch; ++br; }
+                        if (c >= n_ch) { c -= n_ch; ++br; }
                         const int col = br * H + ch0 + c;
                         const auto r_wp = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(hc.hc_up.quantised.payload));
                         const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(hc.hc_up.quantised.scales));
-                        auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
-                            const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 10240u + static_cast<std::uint32_t>(col);
-                            wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
-                            sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
+                        auto ld = [&](int bk, uint4 &w0, uint4 &w1, std::uint16_t &sv) __attribute__((always_inline)) {
+                            const std::uint32_t lin =
+                                static_cast<std::uint32_t>(bk) * 10240u + static_cast<std::uint32_t>(col);
+                            w0 = fast_cb::loadBufSlc4(r_wp, lin << 5u);
+                            w1 = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | 16u);
+                            const std::uint32_t sw = fast_cb::loadBufSlc32(r_ws, (lin & ~1u) << 1u);
+                            sv = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
+                                            : static_cast<std::uint16_t>(sw & 0xFFFFu);
                         };
-                        float sp[2] = {}, sr[2] = {};
-                        auto cs = [&](int bk, const uint4 &wv, std::uint16_t sv) __attribute__((always_inline)) {
+                        float sp0 = 0.0f, sr0 = 0.0f, sp1 = 0.0f, sr1 = 0.0f;
+                        auto cs = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint16_t sv) __attribute__((always_inline)) {
                             const float wsf = __half2float(__ushort_as_half(sv));
-                            const int w0 = static_cast<int>(wv.x), w1 = static_cast<int>(wv.y);
-                            const int w2 = static_cast<int>(wv.z), w3 = static_cast<int>(wv.w);
-#pragma unroll
-                            for (int rp = 0; rp < 2; ++rp)
+                            const int l0 = r0 * 10 + bk;
+                            const int4 p00 = lds_p_i4[l0 << 1], p01 = lds_p_i4[(l0 << 1) | 1];
+                            const int4 q00 = lds_r_i4[l0 << 1], q01 = lds_r_i4[(l0 << 1) | 1];
+                            int dp0 = rocm_integer_contract::signedDot4(p00.x, static_cast<int>(w0.x), 0);
+                            dp0 = rocm_integer_contract::signedDot4(p00.y, static_cast<int>(w0.y), dp0);
+                            dp0 = rocm_integer_contract::signedDot4(p00.z, static_cast<int>(w0.z), dp0);
+                            dp0 = rocm_integer_contract::signedDot4(p00.w, static_cast<int>(w0.w), dp0);
+                            dp0 = rocm_integer_contract::signedDot4(p01.x, static_cast<int>(w1.x), dp0);
+                            dp0 = rocm_integer_contract::signedDot4(p01.y, static_cast<int>(w1.y), dp0);
+                            dp0 = rocm_integer_contract::signedDot4(p01.z, static_cast<int>(w1.z), dp0);
+                            dp0 = rocm_integer_contract::signedDot4(p01.w, static_cast<int>(w1.w), dp0);
+                            sp0 = device_fp32_contract::add(
+                                sp0, device_native_quantised_contract::singleScaleBlock(dp0, wsf, lds_ps[l0]));
+                            int dq0 = rocm_integer_contract::signedDot4(q00.x, static_cast<int>(w0.x), 0);
+                            dq0 = rocm_integer_contract::signedDot4(q00.y, static_cast<int>(w0.y), dq0);
+                            dq0 = rocm_integer_contract::signedDot4(q00.z, static_cast<int>(w0.z), dq0);
+                            dq0 = rocm_integer_contract::signedDot4(q00.w, static_cast<int>(w0.w), dq0);
+                            dq0 = rocm_integer_contract::signedDot4(q01.x, static_cast<int>(w1.x), dq0);
+                            dq0 = rocm_integer_contract::signedDot4(q01.y, static_cast<int>(w1.y), dq0);
+                            dq0 = rocm_integer_contract::signedDot4(q01.z, static_cast<int>(w1.z), dq0);
+                            dq0 = rocm_integer_contract::signedDot4(q01.w, static_cast<int>(w1.w), dq0);
+                            sr0 = device_fp32_contract::add(
+                                sr0, device_native_quantised_contract::singleScaleBlock(dq0, wsf, lds_rs[l0]));
+                            if (r0 + 1 < live)
                             {
-                                const int r0 = r_base + (rp << 1);
-                                if (r0 >= live)
-                                    break;
-                                const int r1 = (r0 + 1 < live) ? (r0 + 1) : r0;
-                                const int l0 = r0 * 10 + bk;
                                 const int l1 = r1 * 10 + bk;
-                                const int4 pa0 = lds_p_i4[(l0 << 1) + hp];
-                                const int4 pa1 = lds_p_i4[(l1 << 1) + hp];
-                                const int4 ra0 = lds_r_i4[(l0 << 1) + hp];
-                                const int4 ra1 = lds_r_i4[(l1 << 1) + hp];
-                                int dp0 = rocm_integer_contract::signedDot4(pa0.x, w0, 0);
-                                dp0 = rocm_integer_contract::signedDot4(pa0.y, w1, dp0);
-                                dp0 = rocm_integer_contract::signedDot4(pa0.z, w2, dp0);
-                                dp0 = rocm_integer_contract::signedDot4(pa0.w, w3, dp0);
-                                int dp1 = rocm_integer_contract::signedDot4(pa1.x, w0, 0);
-                                dp1 = rocm_integer_contract::signedDot4(pa1.y, w1, dp1);
-                                dp1 = rocm_integer_contract::signedDot4(pa1.z, w2, dp1);
-                                dp1 = rocm_integer_contract::signedDot4(pa1.w, w3, dp1);
-                                const int fp0 = pairSumXor1Prefix(dp0);
-                                const int fp1 = pairSumXor1Prefix(dp1);
-                                const int dpm = (hp == 0) ? fp0 : fp1;
-                                const int rm = (hp == 0) ? r0 : r1;
-                                sp[rp] = device_fp32_contract::add(
-                                    sp[rp], device_native_quantised_contract::singleScaleBlock(dpm, wsf, lds_ps[rm * 10 + bk]));
-                                int dq0 = rocm_integer_contract::signedDot4(ra0.x, w0, 0);
-                                dq0 = rocm_integer_contract::signedDot4(ra0.y, w1, dq0);
-                                dq0 = rocm_integer_contract::signedDot4(ra0.z, w2, dq0);
-                                dq0 = rocm_integer_contract::signedDot4(ra0.w, w3, dq0);
-                                int dq1 = rocm_integer_contract::signedDot4(ra1.x, w0, 0);
-                                dq1 = rocm_integer_contract::signedDot4(ra1.y, w1, dq1);
-                                dq1 = rocm_integer_contract::signedDot4(ra1.z, w2, dq1);
-                                dq1 = rocm_integer_contract::signedDot4(ra1.w, w3, dq1);
-                                const int fq0 = pairSumXor1Prefix(dq0);
-                                const int fq1 = pairSumXor1Prefix(dq1);
-                                const int dqm = (hp == 0) ? fq0 : fq1;
-                                sr[rp] = device_fp32_contract::add(
-                                    sr[rp], device_native_quantised_contract::singleScaleBlock(dqm, wsf, lds_rs[rm * 10 + bk]));
+                                const int4 p10 = lds_p_i4[l1 << 1], p11 = lds_p_i4[(l1 << 1) | 1];
+                                const int4 q10 = lds_r_i4[l1 << 1], q11 = lds_r_i4[(l1 << 1) | 1];
+                                int dp1 = rocm_integer_contract::signedDot4(p10.x, static_cast<int>(w0.x), 0);
+                                dp1 = rocm_integer_contract::signedDot4(p10.y, static_cast<int>(w0.y), dp1);
+                                dp1 = rocm_integer_contract::signedDot4(p10.z, static_cast<int>(w0.z), dp1);
+                                dp1 = rocm_integer_contract::signedDot4(p10.w, static_cast<int>(w0.w), dp1);
+                                dp1 = rocm_integer_contract::signedDot4(p11.x, static_cast<int>(w1.x), dp1);
+                                dp1 = rocm_integer_contract::signedDot4(p11.y, static_cast<int>(w1.y), dp1);
+                                dp1 = rocm_integer_contract::signedDot4(p11.z, static_cast<int>(w1.z), dp1);
+                                dp1 = rocm_integer_contract::signedDot4(p11.w, static_cast<int>(w1.w), dp1);
+                                sp1 = device_fp32_contract::add(
+                                    sp1, device_native_quantised_contract::singleScaleBlock(dp1, wsf, lds_ps[l1]));
+                                int dq1 = rocm_integer_contract::signedDot4(q10.x, static_cast<int>(w0.x), 0);
+                                dq1 = rocm_integer_contract::signedDot4(q10.y, static_cast<int>(w0.y), dq1);
+                                dq1 = rocm_integer_contract::signedDot4(q10.z, static_cast<int>(w0.z), dq1);
+                                dq1 = rocm_integer_contract::signedDot4(q10.w, static_cast<int>(w0.w), dq1);
+                                dq1 = rocm_integer_contract::signedDot4(q11.x, static_cast<int>(w1.x), dq1);
+                                dq1 = rocm_integer_contract::signedDot4(q11.y, static_cast<int>(w1.y), dq1);
+                                dq1 = rocm_integer_contract::signedDot4(q11.z, static_cast<int>(w1.z), dq1);
+                                dq1 = rocm_integer_contract::signedDot4(q11.w, static_cast<int>(w1.w), dq1);
+                                sr1 = device_fp32_contract::add(
+                                    sr1, device_native_quantised_contract::singleScaleBlock(dq1, wsf, lds_rs[l1]));
                             }
                         };
-                        uint4 wA{}, wB{};
+                        uint4 wA0{}, wA1{}, wB0{}, wB1{};
                         std::uint16_t sA = 0u, sB = 0u;
-                        ld(0, wA, sA);
+                        ld(0, wA0, wA1, sA);
 #pragma unroll 1
                         for (int b = 0; b < 8; b += 2)
                         {
-                            ld(b + 1, wB, sB);
-                            cs(b, wA, sA);
-                            ld(b + 2, wA, sA);
-                            cs(b + 1, wB, sB);
+                            ld(b + 1, wB0, wB1, sB);
+                            cs(b, wA0, wA1, sA);
+                            ld(b + 2, wA0, wA1, sA);
+                            cs(b + 1, wB0, wB1, sB);
                         }
-                        ld(9, wB, sB);
-                        cs(8, wA, sA);
-                        cs(9, wB, sB);
-#pragma unroll
-                        for (int rp = 0; rp < 2; ++rp)
-                        {
-                            const int rr = r_base + (rp << 1) + hp;
-                            if (rr < live)
-                                lds_logits[(rr * 4 + br) * 44 + c] = device_fp32_contract::add(sp[rp], sr[rp]);
-                        }
+                        ld(9, wB0, wB1, sB);
+                        cs(8, wA0, wA1, sA);
+                        cs(9, wB0, wB1, sB);
+                        lds_logits[(r0 * 4 + br) * 44 + c] = device_fp32_contract::add(sp0, sr0);
+                        if (r0 + 1 < live)
+                            lds_logits[(r1 * 4 + br) * 44 + c] = device_fp32_contract::add(sp1, sr1);
                     }
                 }
                 workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -2080,134 +2091,26 @@ namespace llaminar2::rocm::grouped_verifier
                     hc.mixed_out[static_cast<std::size_t>(wave) * 2560u + static_cast<std::size_t>(ch)] = mixed;
                 }
             }
-            else
-            {
-                // Zero-extra-barrier 60-CTA Aligned-Q8-Block `HC_Up + ResidualRead + In-Register MixedQ8`
-                // for ALL 48 GDN + QSA layers: partitions all 80 Q8-blocks across all 60 CUs (1 or 2 blocks =
-                // 32 or 64 ch/CTA vs old `bid%3==0` 4 blocks on only 20 CUs -> 2x less peak work, 3x more CUs,
-                // 1 single 16-wave pass, 0 integer divisions, 0 global mixed_out reread, 0 extra gridBarrier!).
-                const int q0 = __builtin_amdgcn_readfirstlane((bid * 80) / kGrid);
-                const int q1 = __builtin_amdgcn_readfirstlane(((bid + 1) * 80) / kGrid);
-                const int n_q = q1 - q0;             // 1 (40 CTAs) or 2 (20 CTAs)
-                const int ch0 = q0 << 5;             // aligned to 32 channels
-                const int active_col_waves = n_q << 2; // 4 or 8
-                const int wc = __builtin_amdgcn_readfirstlane(wave & 7);  // 0..7
-                const int wr = __builtin_amdgcn_readfirstlane(wave >> 3); // 0..1
-                const int r_base = wr << 2;                               // 0 or 4
-                const int lc = lane >> 1;                                 // 0..31
-                const int hp = lane & 1;                                  // 0..1
-                if (r_base < live && wc < active_col_waves)
-                {
-                    const int br = __builtin_amdgcn_readfirstlane((n_q == 2) ? (wc >> 1) : wc);
-                    const int c = (n_q == 2) ? (((wc & 1) << 5) | lc) : lc;
-                    const int col = br * H + ch0 + c;
-                    const auto r_wp = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(hc.hc_up.quantised.payload));
-                    const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(hc.hc_up.quantised.scales));
-                    auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
-                        const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 10240u + static_cast<std::uint32_t>(col);
-                        wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
-                        sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
-                    };
-                    float sp[2] = {}, sr[2] = {};
-                    auto cs = [&](int bk, const uint4 &wv, std::uint16_t sv) __attribute__((always_inline)) {
-                        const float wsf = __half2float(__ushort_as_half(sv));
-                        const int w0 = static_cast<int>(wv.x), w1 = static_cast<int>(wv.y);
-                        const int w2 = static_cast<int>(wv.z), w3 = static_cast<int>(wv.w);
-#pragma unroll
-                        for (int rp = 0; rp < 2; ++rp)
-                        {
-                            const int r0 = r_base + (rp << 1);
-                            if (r0 >= live)
-                                break;
-                            const int r1 = (r0 + 1 < live) ? (r0 + 1) : r0;
-                            const int l0 = r0 * 10 + bk;
-                            const int l1 = r1 * 10 + bk;
-                            const int4 pa0 = lds_p_i4[(l0 << 1) + hp];
-                            const int4 pa1 = lds_p_i4[(l1 << 1) + hp];
-                            const int4 ra0 = lds_r_i4[(l0 << 1) + hp];
-                            const int4 ra1 = lds_r_i4[(l1 << 1) + hp];
-                            int dp0 = rocm_integer_contract::signedDot4(pa0.x, w0, 0);
-                            dp0 = rocm_integer_contract::signedDot4(pa0.y, w1, dp0);
-                            dp0 = rocm_integer_contract::signedDot4(pa0.z, w2, dp0);
-                            dp0 = rocm_integer_contract::signedDot4(pa0.w, w3, dp0);
-                            int dp1 = rocm_integer_contract::signedDot4(pa1.x, w0, 0);
-                            dp1 = rocm_integer_contract::signedDot4(pa1.y, w1, dp1);
-                            dp1 = rocm_integer_contract::signedDot4(pa1.z, w2, dp1);
-                            dp1 = rocm_integer_contract::signedDot4(pa1.w, w3, dp1);
-                            const int fp0 = pairSumXor1Prefix(dp0);
-                            const int fp1 = pairSumXor1Prefix(dp1);
-                            const int dpm = (hp == 0) ? fp0 : fp1;
-                            const int rm = (hp == 0) ? r0 : r1;
-                            sp[rp] = device_fp32_contract::add(
-                                sp[rp], device_native_quantised_contract::singleScaleBlock(dpm, wsf, lds_ps[rm * 10 + bk]));
-                            int dq0 = rocm_integer_contract::signedDot4(ra0.x, w0, 0);
-                            dq0 = rocm_integer_contract::signedDot4(ra0.y, w1, dq0);
-                            dq0 = rocm_integer_contract::signedDot4(ra0.z, w2, dq0);
-                            dq0 = rocm_integer_contract::signedDot4(ra0.w, w3, dq0);
-                            int dq1 = rocm_integer_contract::signedDot4(ra1.x, w0, 0);
-                            dq1 = rocm_integer_contract::signedDot4(ra1.y, w1, dq1);
-                            dq1 = rocm_integer_contract::signedDot4(ra1.z, w2, dq1);
-                            dq1 = rocm_integer_contract::signedDot4(ra1.w, w3, dq1);
-                            const int fq0 = pairSumXor1Prefix(dq0);
-                            const int fq1 = pairSumXor1Prefix(dq1);
-                            const int dqm = (hp == 0) ? fq0 : fq1;
-                            sr[rp] = device_fp32_contract::add(
-                                sr[rp], device_native_quantised_contract::singleScaleBlock(dqm, wsf, lds_rs[rm * 10 + bk]));
-                        }
-                    };
-                    uint4 wA{}, wB{};
-                    std::uint16_t sA = 0u, sB = 0u;
-                    ld(0, wA, sA);
-#pragma unroll 1
-                    for (int b = 0; b < 8; b += 2)
-                    {
-                        ld(b + 1, wB, sB);
-                        cs(b, wA, sA);
-                        ld(b + 2, wA, sA);
-                        cs(b + 1, wB, sB);
-                    }
-                    ld(9, wB, sB);
-                    cs(8, wA, sA);
-                    cs(9, wB, sB);
-#pragma unroll
-                    for (int rp = 0; rp < 2; ++rp)
-                    {
-                        const int rr = r_base + (rp << 1) + hp;
-                        if (rr < live)
-                            lds_logits[(rr * 4 + br) * 65 + c] = device_fp32_contract::add(sp[rp], sr[rp]);
-                    }
-                }
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                const int sg = tid >> 5; // 0..31 (32 half-waves of 32 lanes)
-                const int wl = tid & 31; // 0..31
-                const int row = (n_q == 2) ? (sg >> 1) : sg;
-                const int qb = (n_q == 2) ? (sg & 1) : 0;
-                if (row < live)
-                {
-                    const int c = (qb << 5) | wl;
-                    const int ch = ch0 + c;
-                    const float *norm_row =
-                        hc.normalized_out + static_cast<std::size_t>(row) * 10240u + static_cast<std::size_t>(ch);
-                    float n0 = __uint_as_float(fast_cb::loadG32<false>(norm_row));
-                    float n1 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 2560u));
-                    float n2 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 5120u));
-                    float n3 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 7680u));
-                    asm volatile("" : "+v"(n0), "+v"(n1), "+v"(n2), "+v"(n3));
-                    float mixed = 0.0f;
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 0) * 65 + c], n0);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 1) * 65 + c], n1);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 2) * 65 + c], n2);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 3) * 65 + c], n3);
-                    mixed *= 0.25f;
-                    const std::size_t out_off = static_cast<std::size_t>(row) * 2560u + static_cast<std::size_t>(ch);
-                    hc.mixed_out[out_off] = mixed;
-                    quantizeBlock32Exact<MoEMixedReciprocal>(
-                        mixed, sc.mixed_q8, sc.mixed_meta, out_off,
-                        static_cast<std::size_t>(row) * 80u + static_cast<std::size_t>(q0 + qb));
-                }
-            }
         }
         gridBarrier1024<false>(sc.bar, kGrid, barrier_phase, true);
+        if constexpr (WriteGlobalMixedQ8)
+        {
+            // Balanced 60-CTA `P3c_MixedQ8` (10..11 Q8 blocks/CTA from L2-hot `mixed_out` -> ZERO 2.0x CTA skew!).
+            const int total_blks = live * 80; // <= 640
+            const int b0 = __builtin_amdgcn_readfirstlane((bid * total_blks) / kGrid);
+            const int b1 = __builtin_amdgcn_readfirstlane(((bid + 1) * total_blks) / kGrid);
+            const int sg = tid >> 5;
+            const int wl = tid & 31;
+            const int b = b0 + sg;
+            if (b < b1)
+            {
+                const std::size_t elem = static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(wl);
+                const float v = __uint_as_float(fast_cb::loadG32<false>(hc.mixed_out + elem));
+                quantizeBlock32Exact<MoEMixedReciprocal>(
+                    v, sc.mixed_q8, sc.mixed_meta, elem, static_cast<std::size_t>(b));
+            }
+            gridBarrier1024<false>(sc.bar, kGrid, barrier_phase, b0 < b1);
+        }
         barrier_phase = __builtin_amdgcn_readfirstlane(barrier_phase);
 #else
         (void)hc; (void)sc; (void)live; (void)lds_buf; (void)barrier_phase;
