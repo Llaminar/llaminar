@@ -582,7 +582,8 @@ OrdinaryForwardRetentionKind DeviceGraphOrchestrator::ordinaryForwardRetentionKi
 
 std::optional<DeviceGraphOrchestrator::OrdinaryGenerationForward>
 DeviceGraphOrchestrator::materializeOrdinaryGenerationForward(
-    const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error, OrdinaryForwardPurpose purpose)
+    const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error,
+    OrdinaryForwardPurpose purpose, bool compact_shard_argmax)
 {
     const auto fail = [&](const std::string &reason) -> std::optional<OrdinaryGenerationForward> {
         if (error) *error = reason;
@@ -630,6 +631,20 @@ DeviceGraphOrchestrator::materializeOrdinaryGenerationForward(
     input.kv_cache = state_.kv_cache.get();
     if (!bindShiftedMTPPrefillTransaction(input, 1) || !bindMTPMainTerminalHiddenTransaction(input, 1))
         return fail("Ordinary forward cannot bind the retained model-state producers");
+    if (compact_shard_argmax && purpose == OrdinaryForwardPurpose::OutputGeneratingDecode &&
+        argmax_partial_vals_dev_ && argmax_partial_idxs_dev_ &&
+        argmax_partial_capacity_ >= 1)
+    {
+        // Compact ordinary greedy TP decode reduces logits_local -> 8B (val, id) pairs into
+        // state_.logits without gathering full-vocabulary logits; clear the optional canonical
+        // full-logits marker so terminal observers match non-MTP ordinary decode semantics.
+        input.mtp_main_terminal_logits.reset();
+        input.ordinary_compact_shard_argmax = ForwardInput::OrdinaryCompactShardArgmaxBinding{
+            .argmax_partial_values_device = static_cast<float *>(argmax_partial_vals_dev_),
+            .argmax_partial_indices_device = static_cast<int32_t *>(argmax_partial_idxs_dev_),
+            .argmax_partial_capacity = argmax_partial_capacity_,
+        };
+    }
     setBuffers(state_.toModelBuffers());
     ensureForwardEngine();
     ForwardOutput output;
@@ -806,9 +821,20 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
         return fail("Recurring remote lookup requires its original same-PMA hosted ExpertOverlay parent");
     if (!bindRetainedStorageSubmissionStream(loop.stream, error)) return false;
 
+    const bool use_compact_shard_argmax =
+        greedy && !law.has_penalties() && !pipeline_tail && !pipeline_domain_tail &&
+        state_.device_id.is_gpu() && graph_builder_ &&
+        graph_builder_->config().lm_head_column_parallel &&
+        graph_builder_->config().hasNativeLocalVocabularyGather() &&
+        !graph_builder_->config().mtpUsesMirroredTerminalHeadBinding() &&
+        argmax_partial_vals_dev_ != nullptr &&
+        argmax_partial_idxs_dev_ != nullptr &&
+        argmax_partial_capacity_ >= 1;
     const auto retention = (pipeline_tail || !expert_overlay)
         ? OrdinaryForwardRetentionKind::NativeComposable : ordinaryForwardRetentionKind();
-    const auto prepared = materializeOrdinaryGenerationForward(logical.next_condition_tokens_device, retention, error);
+    const auto prepared = materializeOrdinaryGenerationForward(
+        logical.next_condition_tokens_device, retention, error,
+        OrdinaryForwardPurpose::OutputGeneratingDecode, use_compact_shard_argmax);
     if (!prepared) return false;
     const auto &signature = prepared->signature;
     const auto *native_forward = prepared->native();
@@ -898,6 +924,9 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
             state_.vocab_size, 1}};
     params.penalties = law.has_penalties()
         ? static_cast<const MTPGreedyPenaltyPolicy *>(mtp_greedy_penalty_policy_dev_) : nullptr;
+    params.compact_shard_argmax_tp_size =
+        (use_compact_shard_argmax && graph_builder_->config().tp_ctx)
+            ? graph_builder_->config().tp_ctx->degree() : 0;
 
     sampling_math::DeviceGenerationDispatchTicket *const
         mapped_ticket_device_ptr =
@@ -942,6 +971,8 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
         auto binding = params;
         binding.publication.source = index == Plan::prefill_sampler
             ? OrdinaryGenerationSampleSource::PrefillLogits : OrdinaryGenerationSampleSource::DecodeLogits;
+        if (index == Plan::prefill_sampler)
+            binding.compact_shard_argmax_tp_size = 0;
         SamplerStage stage(binding);
         stage.setGPUStream(stream);
         bool recorded = false;

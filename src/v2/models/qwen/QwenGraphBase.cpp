@@ -2803,9 +2803,23 @@ namespace llaminar2
             lm_layout.seq_len == config_.row_indexed_logits_row_count &&
             !input.mtp_main_terminal_logits &&
             input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
-        if (use_verifier_shard_argmax)
+        const bool use_ordinary_shard_argmax =
+            device.is_gpu() &&
+            lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+            input.ordinary_compact_shard_argmax &&
+            input.ordinary_compact_shard_argmax->valid() &&
+            lm_layout.seq_len == 1 &&
+            !input.mtp_main_terminal_logits &&
+            input.execution_role == ForwardExecutionRole::MainInference;
+        if (input.ordinary_compact_shard_argmax && input.ordinary_compact_shard_argmax->valid() &&
+            !use_ordinary_shard_argmax)
         {
-            const auto &binding = config_.mtp_verifier_outcome_graph_binding;
+            throw std::logic_error(
+                "Ordinary compact shard-argmax requested but graph terminal layout is ineligible");
+        }
+        const bool use_shard_argmax = use_verifier_shard_argmax || use_ordinary_shard_argmax;
+        if (use_shard_argmax)
+        {
             const std::string shard_stage_name = "lm_head_shard_argmax";
             ShardLocalArgmaxStage::Params shard_params;
             shard_params.device_id = device;
@@ -2814,13 +2828,24 @@ namespace llaminar2
             shard_params.rows = lm_gather_rows;
             shard_params.local_vocabulary = config_.vocab_local;
             shard_params.vocab_offset = config_.tp_device_idx * config_.vocab_local;
-            shard_params.verifier_input_tokens_device = binding.verifier_input_tokens_device;
-            shard_params.generated_token_counts_device = binding.generated_token_counts_device;
-            shard_params.penalty_policy_device = binding.penalty_policy_device;
-            shard_params.active_rows_device = binding.active_verifier_row_count_device;
-            shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
-            shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
-            shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+            if (use_verifier_shard_argmax)
+            {
+                const auto &binding = config_.mtp_verifier_outcome_graph_binding;
+                shard_params.verifier_input_tokens_device = binding.verifier_input_tokens_device;
+                shard_params.generated_token_counts_device = binding.generated_token_counts_device;
+                shard_params.penalty_policy_device = binding.penalty_policy_device;
+                shard_params.active_rows_device = binding.active_verifier_row_count_device;
+                shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+            }
+            else
+            {
+                const auto &binding = *input.ordinary_compact_shard_argmax;
+                shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+            }
             shard_params.input_id = logitsBufferId(true, lm_layout.compute_all_positions);
             shard_params.output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions);
             shard_params.stage_name = shard_stage_name;
@@ -2839,7 +2864,7 @@ namespace llaminar2
             .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
             .device = device,
             .stage_name = "lm_head_allgather",
-            .compact_shard_argmax = use_verifier_shard_argmax,
+            .compact_shard_argmax = use_shard_argmax,
         });
 
         prev_node = addMTPVerifierOutcomeToGraph(
@@ -3193,9 +3218,23 @@ namespace llaminar2
                 lm_layout.seq_len == config_.row_indexed_logits_row_count &&
                 !input.mtp_main_terminal_logits &&
                 input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
-            if (use_verifier_shard_argmax)
+            const bool use_ordinary_shard_argmax =
+                device.is_gpu() &&
+                lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+                input.ordinary_compact_shard_argmax &&
+                input.ordinary_compact_shard_argmax->valid() &&
+                lm_layout.seq_len == 1 &&
+                !input.mtp_main_terminal_logits &&
+                input.execution_role == ForwardExecutionRole::MainInference;
+            if (input.ordinary_compact_shard_argmax && input.ordinary_compact_shard_argmax->valid() &&
+                !use_ordinary_shard_argmax)
             {
-                const auto &binding = config_.mtp_verifier_outcome_graph_binding;
+                throw std::logic_error(
+                    "Ordinary compact shard-argmax requested but partial graph terminal layout is ineligible");
+            }
+            const bool use_shard_argmax = use_verifier_shard_argmax || use_ordinary_shard_argmax;
+            if (use_shard_argmax)
+            {
                 const std::string shard_stage_name = "lm_head_shard_argmax";
                 ShardLocalArgmaxStage::Params shard_params;
                 shard_params.device_id = device;
@@ -3204,13 +3243,24 @@ namespace llaminar2
                 shard_params.rows = lm_gather_rows;
                 shard_params.local_vocabulary = config_.vocab_local;
                 shard_params.vocab_offset = config_.tp_device_idx * config_.vocab_local;
-                shard_params.verifier_input_tokens_device = binding.verifier_input_tokens_device;
-                shard_params.generated_token_counts_device = binding.generated_token_counts_device;
-                shard_params.penalty_policy_device = binding.penalty_policy_device;
-                shard_params.active_rows_device = binding.active_verifier_row_count_device;
-                shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
-                shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
-                shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+                if (use_verifier_shard_argmax)
+                {
+                    const auto &binding = config_.mtp_verifier_outcome_graph_binding;
+                    shard_params.verifier_input_tokens_device = binding.verifier_input_tokens_device;
+                    shard_params.generated_token_counts_device = binding.generated_token_counts_device;
+                    shard_params.penalty_policy_device = binding.penalty_policy_device;
+                    shard_params.active_rows_device = binding.active_verifier_row_count_device;
+                    shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                    shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                    shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+                }
+                else
+                {
+                    const auto &binding = *input.ordinary_compact_shard_argmax;
+                    shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                    shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                    shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+                }
                 shard_params.input_id = logitsBufferId(true, lm_layout.compute_all_positions);
                 shard_params.output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions);
                 shard_params.stage_name = shard_stage_name;
@@ -3229,7 +3279,7 @@ namespace llaminar2
                 .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
                 .device = device,
                 .stage_name = "lm_head_allgather",
-                .compact_shard_argmax = use_verifier_shard_argmax,
+                .compact_shard_argmax = use_shard_argmax,
             });
 
             prev_node = addMTPVerifierOutcomeToGraph(

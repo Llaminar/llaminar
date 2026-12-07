@@ -284,6 +284,7 @@ namespace llaminar2
         uint64_t shifted_mtp_prefill_capture_identity = 0; ///< Non-zero only when this capture embeds shifted MTP KV prefill.
         uint64_t mtp_main_terminal_logits_capture_identity = 0; ///< Exact canonical raw-logit publication bindings.
         uint64_t mtp_main_terminal_hidden_capture_identity = 0; ///< Non-zero when main decode publishes its MTP terminal row in-graph.
+        uint64_t ordinary_compact_shard_argmax_capture_identity = 0; ///< Non-zero when ordinary greedy TP decode reduces logits to 8B shard pairs.
         bool standard_path = true;
         bool pp_stage_enabled = false;
         int pp_first_layer = -1;
@@ -349,6 +350,8 @@ namespace llaminar2
                    mtp_main_terminal_logits_capture_identity == other.mtp_main_terminal_logits_capture_identity &&
                    mtp_main_terminal_hidden_capture_identity ==
                        other.mtp_main_terminal_hidden_capture_identity &&
+                   ordinary_compact_shard_argmax_capture_identity ==
+                       other.ordinary_compact_shard_argmax_capture_identity &&
                    standard_path == other.standard_path &&
                    pp_stage_enabled == other.pp_stage_enabled &&
                    pp_first_layer == other.pp_first_layer &&
@@ -671,6 +674,8 @@ namespace llaminar2
                       sig.mtp_main_terminal_hidden_capture_identity) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(sig.mtp_main_terminal_logits_capture_identity) +
+                  0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<uint64_t>{}(sig.ordinary_compact_shard_argmax_capture_identity) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.standard_path) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.pp_stage_enabled) + 0x9e3779b9 + (h << 6) + (h >> 2));

@@ -8,6 +8,7 @@
  * before the next request overwrites it on the same exact stream.
  */
 #include "OrdinaryGenerationSamplingStage.h"
+#include "NativeVocabularyAllGatherStage.h"
 #include "../../../backends/IBackend.h"
 #include "../../../memory/BufferId.h"
 
@@ -40,6 +41,13 @@ void OrdinaryGenerationSamplingStage::validate() const
         publication.sampled_tokens == publication.frontier.stopped_flags ||
         publication.sampled_tokens == publication.frontier.publication_ok_flags)
         throw std::invalid_argument("OrdinaryGenerationSamplingStage: incomplete or aliased resident binding");
+    if (p.compact_shard_argmax_tp_size < 0 ||
+        p.compact_shard_argmax_tp_size == 1 ||
+        (p.compact_shard_argmax_tp_size >= 2 &&
+         (!std::holds_alternative<Greedy>(p.policy) || p.penalties != nullptr ||
+          publication.request_count != 1 ||
+          publication.source != sampling_math::OrdinaryGenerationSampleSource::DecodeLogits)))
+        throw std::invalid_argument("OrdinaryGenerationSamplingStage: invalid compact shard-argmax binding");
     if (const auto *policy = std::get_if<Stochastic>(&p.policy))
     {
         if (policy->top_k <= 0 || policy->top_k > sampling_math::kMaxTopK ||
@@ -103,6 +111,15 @@ bool OrdinaryGenerationSamplingStage::execute(IDeviceContext *ctx)
                     logits, 1, p.vocab_size, GenerationPenaltyHistory::committed(history, p.penalties),
                     p.device_id.gpu_ordinal(), stream, w.values, samples + request,
                     w.partial_values, w.partial_indices, w.partial_capacity))
+                return false;
+        }
+        else if (p.compact_shard_argmax_tp_size >= 2)
+        {
+            const float *gathered_pairs =
+                logits + NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(1);
+            if (!p.backend->enqueueFinalizeShardArgmaxRowsDevice(
+                    gathered_pairs, 1, p.compact_shard_argmax_tp_size, nullptr,
+                    w.values, samples + request, p.device_id.gpu_ordinal(), stream))
                 return false;
         }
         else if (!p.backend->enqueueArgmaxF32BatchedRowsDevice(

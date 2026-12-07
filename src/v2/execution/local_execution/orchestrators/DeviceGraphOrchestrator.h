@@ -12334,7 +12334,8 @@ namespace llaminar2
          * @throws std::logic_error For missing or divergent admitted overlay ownership. */
         std::optional<OrdinaryGenerationForward> materializeOrdinaryGenerationForward(
             const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error,
-            OrdinaryForwardPurpose purpose = OrdinaryForwardPurpose::OutputGeneratingDecode);
+            OrdinaryForwardPurpose purpose = OrdinaryForwardPurpose::OutputGeneratingDecode,
+            bool compact_shard_argmax = false);
 
         /** @brief Authenticate the immutable serving-domain export contract.
          * @return Hosted only for a declared host-serviced ExpertOverlay body.

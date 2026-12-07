@@ -201,24 +201,27 @@ namespace
     }
 
     /**
-     * @brief Multi-row (2 <= M <= 16) weight-reuse latency schedule preserving the exact 256-part tree.
+     * @brief Multi-row (2 <= M <= 16) 4-col weight+activation-reuse schedule preserving the exact 256-part tree.
      *
-     * Reads each persistent weight `B[n, k]` ONCE across all active rows `r < M` in the CTA,
-     * eliminating redundant M× weight-bandwidth amplification on wide floating projections
-     * (e.g., PLE BF16 N=10240/2560, K=2560) while keeping every FP32 multiply-add and
-     * 128/64/32/16/8/4/2/1 reduction edge bitwise identical (0-ULP) to serial M=1.
+     * Computes `ColsPerCta = 4` output columns per CTA simultaneously, reading each persistent weight
+     * `B[n+c, k]` ONCE across all active rows `r < M` AND reading each activation `A[r, k]` ONCE
+     * across 4 output columns (4x lower L2 traffic on wide BF16 projections like PLE N=10240/2560,
+     * K=2560!) while keeping every FP32 multiply-add and 128/64/32/16/8/4/2/1 reduction edge bitwise
+     * identical (0-ULP) to serial M=1.
      */
-    template <int WeightDtype, bool HalfActivation, int MaxRows, class Rows = llaminar2::FloatingProjectionPrefixRows>
-    __global__ __launch_bounds__(TINY_FP32_BLOCK)
+    template <int WeightDtype, bool HalfActivation, int MaxRows, class Rows = llaminar2::FloatingProjectionPrefixRows,
+              int ColsPerCta = 4>
+    __global__ __launch_bounds__(TINY_FP32_BLOCK, 2)
     void floating_tiny_block_multirow_projection_kernel(
         const float *const *d_A_array, const float *const *d_B_array,
         float *const *d_C_array, int M, int N, int K,
         const __grid_constant__ Rows row_range)
     {
         static_assert(MaxRows == 8 || MaxRows == 16);
-        const int n = static_cast<int>(blockIdx.x);
+        static_assert(ColsPerCta >= 1 && ColsPerCta <= 4);
+        const int n_base = static_cast<int>(blockIdx.x) * ColsPerCta;
         const int batch = static_cast<int>(blockIdx.z);
-        if (n >= N) return;
+        if (n_base >= N) return;
 
         uint32_t active_mask = 0u;
         const int clamped_m = M < MaxRows ? M : MaxRows;
@@ -235,55 +238,80 @@ namespace
         float *c = d_C_array[batch];
         if (!a || !b || !c) return;
 
-        float sums[MaxRows];
-        #pragma unroll
-        for (int r = 0; r < MaxRows; ++r)
-            sums[r] = 0.0f;
-
-        const size_t b_base = static_cast<size_t>(n) * static_cast<size_t>(K);
-        for (int k = static_cast<int>(threadIdx.x); k < K; k += TINY_FP32_BLOCK)
-        {
-            const float w = projection_weight<WeightDtype>(b, b_base + static_cast<size_t>(k));
-            #pragma unroll
-            for (int r = 0; r < MaxRows; ++r)
-            {
-                if ((active_mask >> r) & 1u)
-                    sums[r] += projection_activation<HalfActivation>(
-                        a, static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(k)) * w;
-            }
-        }
-
-        __shared__ float parts[4][TINY_FP32_BLOCK];
+        __shared__ float parts[8][TINY_FP32_BLOCK];
         const int tid = static_cast<int>(threadIdx.x);
         const int warp = tid >> 5;
         const int lane = tid & 31;
-        #pragma unroll
-        for (int r0 = 0; r0 < MaxRows; r0 += 4)
+
+        // Tile 8 rows x 4 cols (32 accumulators <= 128 regs = 2 CTAs/SM, 0B spills!).
+        // For MaxRows == 16, Pass 2 hits the 20 KB B[4 x 2560] slice 100% in L1 cache while cutting A L2 reads 4x!
+#pragma unroll 1
+        for (int rb = 0; rb < MaxRows; rb += 8)
         {
-            const uint32_t grp_mask = (active_mask >> r0) & 0xFu;
-            if (grp_mask == 0u) continue;
+            const uint32_t block_mask = (active_mask >> rb) & 0xFFu;
+            if (block_mask == 0u) continue;
+
+            float sums[ColsPerCta][8];
             #pragma unroll
-            for (int j = 0; j < 4; ++j)
-            {
-                if ((grp_mask >> j) & 1u)
-                    parts[j][tid] = sums[r0 + j];
-            }
-            __syncthreads();
-            if (warp < 4 && ((grp_mask >> warp) & 1u))
-            {
-                const float *p = parts[warp];
-                const float low = (p[lane] + p[lane + 128]) +
-                                  (p[lane + 64] + p[lane + 192]);
-                const float high = (p[lane + 32] + p[lane + 160]) +
-                                   (p[lane + 96] + p[lane + 224]);
-                float result = low + high;
+            for (int ci = 0; ci < ColsPerCta; ++ci)
                 #pragma unroll
-                for (int stride = 16; stride > 0; stride >>= 1)
-                    result += __shfl_down_sync(0xffffffffu, result, stride);
-                if (lane == 0)
-                    c[static_cast<size_t>(r0 + warp) * static_cast<size_t>(N) + n] = result;
+                for (int r = 0; r < 8; ++r)
+                    sums[ci][r] = 0.0f;
+
+#pragma unroll 1
+            for (int k = tid; k < K; k += TINY_FP32_BLOCK)
+            {
+                float w[ColsPerCta];
+                #pragma unroll
+                for (int ci = 0; ci < ColsPerCta; ++ci)
+                {
+                    const int col = n_base + ci;
+                    w[ci] = (col < N)
+                        ? projection_weight<WeightDtype>(b, static_cast<size_t>(col) * static_cast<size_t>(K) + static_cast<size_t>(k))
+                        : 0.0f;
+                }
+                #pragma unroll
+                for (int r = 0; r < 8; ++r)
+                {
+                    if ((block_mask >> r) & 1u)
+                    {
+                        const float av = projection_activation<HalfActivation>(
+                            a, static_cast<size_t>(rb + r) * static_cast<size_t>(K) + static_cast<size_t>(k));
+                        #pragma unroll
+                        for (int ci = 0; ci < ColsPerCta; ++ci)
+                            sums[ci][r] += av * w[ci];
+                    }
+                }
             }
-            __syncthreads();
+
+            #pragma unroll
+            for (int ci = 0; ci < ColsPerCta; ++ci)
+            {
+                const int col = n_base + ci;
+                if (col >= N) break;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r)
+                {
+                    if ((block_mask >> r) & 1u)
+                        parts[r][tid] = sums[ci][r];
+                }
+                __syncthreads();
+                if ((block_mask >> warp) & 1u)
+                {
+                    const float *p = parts[warp];
+                    const float low = (p[lane] + p[lane + 128]) +
+                                      (p[lane + 64] + p[lane + 192]);
+                    const float high = (p[lane + 32] + p[lane + 160]) +
+                                       (p[lane + 96] + p[lane + 224]);
+                    float result = low + high;
+                    #pragma unroll
+                    for (int stride = 16; stride > 0; stride >>= 1)
+                        result += __shfl_down_sync(0xffffffffu, result, stride);
+                    if (lane == 0)
+                        c[static_cast<size_t>(rb + warp) * static_cast<size_t>(N) + col] = result;
+                }
+                __syncthreads();
+            }
         }
     }
 
@@ -657,12 +685,13 @@ namespace
         {
             if (m > 1 && m <= 16 && n >= 64)
             {
+                const int grid_cols = (n + 3) / 4;
                 if (m <= 8)
-                    floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 8, Rows>
-                        <<<dim3(n, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+                    floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 8, Rows, 4>
+                        <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
                 else
-                    floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 16, Rows>
-                        <<<dim3(n, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+                    floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 16, Rows, 4>
+                        <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
             }
             else
             {
@@ -775,6 +804,7 @@ namespace
         float sum = 0.0f;
         const size_t row_base = static_cast<size_t>(m) * static_cast<size_t>(K);
         const size_t weight_base = static_cast<size_t>(n) * static_cast<size_t>(K);
+#pragma unroll 1
         for (int k = static_cast<int>(threadIdx.x); k < K; k += TINY_FP32_BLOCK)
         {
             const float gate_value = gate[row_base + static_cast<size_t>(k)];

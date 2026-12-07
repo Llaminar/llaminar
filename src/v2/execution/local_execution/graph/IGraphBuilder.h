@@ -810,8 +810,44 @@ namespace llaminar2
         std::optional<MTPMainTerminalHiddenGraphBinding>
             mtp_main_terminal_hidden;
 
+        /**
+         * @brief Optional captured shard-local argmax binding for greedy penalty-free ordinary TP decode.
+         *
+         * Reduces each participant's local vocabulary shard to one 8-byte `(value, global_id)` pair
+         * before `lm_head_allgather`, replacing the full-vocabulary collective with a compact pair gather.
+         */
+        struct OrdinaryCompactShardArgmaxBinding
+        {
+            float *argmax_partial_values_device = nullptr;
+            int32_t *argmax_partial_indices_device = nullptr;
+            int argmax_partial_capacity = 0;
+
+            [[nodiscard]] bool valid() const noexcept
+            {
+                return argmax_partial_values_device != nullptr &&
+                       argmax_partial_indices_device != nullptr &&
+                       argmax_partial_capacity >= 1;
+            }
+
+            [[nodiscard]] uint64_t captureIdentity() const noexcept
+            {
+                if (!valid())
+                    return 0;
+                uint64_t h = 0x9e3779b97f4a7c15ULL;
+                h ^= reinterpret_cast<uintptr_t>(argmax_partial_values_device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= reinterpret_cast<uintptr_t>(argmax_partial_indices_device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= static_cast<uint64_t>(argmax_partial_capacity) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return h == 0 ? 1ULL : h;
+            }
+
+            bool operator==(const OrdinaryCompactShardArgmaxBinding &) const = default;
+        };
+
         /** Canonical raw logits publication, including shifted condition bridges. */
         std::optional<MTPMainTerminalLogitsGraphBinding> mtp_main_terminal_logits;
+
+        /** Optional shard-local argmax reduction for greedy penalty-free ordinary GPU TP decode. */
+        std::optional<OrdinaryCompactShardArgmaxBinding> ordinary_compact_shard_argmax;
 
         /**
          * @brief Optional captured materialization of one admitted prefill chunk.
