@@ -1586,6 +1586,47 @@ namespace
         return false;
     }
 
+    /** @brief Return the tags of one matching record for a focused diagnostic. */
+    std::map<std::string, std::string> observedCudaMoETagDiagnostic(
+        int rows,
+        const CudaMoEProductionCandidate &candidate)
+    {
+        const char *expected_schedule =
+            candidate.schedule == llaminar2::cuda::moe::
+                                      GroupedImmaGateUpSchedule::
+                                          PairedProjections
+                ? "paired_projections"
+                : "parallel_projections";
+        const auto records = llaminar2::PerfStatsCollector::snapshot(
+            {"kernel.cuda_moe_grouped_prefill_swiglu_path_calls"});
+        std::map<std::string, std::string> best;
+        for (const auto &record : records)
+        {
+            if (record.name != "cuda_moe_grouped_prefill_swiglu_path_calls")
+                continue;
+            const auto tag = [&record](const char *name) -> std::string
+            {
+                const auto found = record.tags.find(name);
+                return found == record.tags.end()
+                           ? std::string{}
+                           : found->second;
+            };
+            if (record.count > 0 && tag("seq_len") == std::to_string(rows) &&
+                tag("gateup_geometry_contract") == "tensor_core_imma" &&
+                tag("imma_gateup_columns") ==
+                    std::to_string(candidate.gateup_columns) &&
+                tag("imma_down_columns") ==
+                    std::to_string(candidate.down_columns) &&
+                tag("imma_gateup_schedule") == expected_schedule &&
+                tag("down_publication") == "ordered_direct")
+            {
+                best = record.tags;
+                break;
+            }
+        }
+        return best;
+    }
+
     /** Emit one authenticated aggregate row for a CUDA production candidate. */
     void writeCudaMoEProductionEvidence(
         std::FILE *csv,
@@ -2044,7 +2085,13 @@ namespace
                 rows,
                 reference_candidate))
         {
-            throw std::runtime_error("PerfStats missed CUDA reference policy");
+            auto observed_tags =
+                observedCudaMoETagDiagnostic(rows, reference_candidate);
+            std::ostringstream detail;
+            detail << "PerfStats missed CUDA reference policy; seen tags:";
+            for (const auto &[key, value] : observed_tags)
+                detail << " " << key << "=" << value;
+            throw std::runtime_error(detail.str());
         }
 
         std::vector<float> reference_host(reference_output->numel());
