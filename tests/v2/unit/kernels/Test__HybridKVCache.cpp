@@ -246,6 +246,29 @@ namespace llaminar2::test
         const size_t one_layer = geometry.deviceArenaBytes(1, 2);
         EXPECT_EQ(geometry.deviceArenaBytes(3, 2), 3u * one_layer);
         EXPECT_GT(one_layer, geometry.localPayloadBytes(1));
+
+        // Standard TP (without phase-split replicated dense decode) omits the dead full bank.
+        const HybridGDNStateGeometry local_only =
+            HybridGDNStateGeometry::resolve(
+                /*attention_heads=*/64,
+                /*local_head_start=*/16,
+                /*local_attention_heads=*/16,
+                /*group_count=*/16,
+                /*time_step_rank=*/32,
+                /*state_size=*/128,
+                /*inner_size=*/4096,
+                /*conv_kernel_size=*/4,
+                GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+                /*retain_distinct_full_bank=*/false);
+        EXPECT_TRUE(local_only.hasSingleBankGeometry());
+        EXPECT_EQ(local_only.full_qkv_dim, 8192);
+        EXPECT_EQ(local_only.full_conv_state_floats, local_only.local_conv_state_floats);
+        EXPECT_EQ(local_only.full_recurrence_state_floats, local_only.local_recurrence_state_floats);
+        EXPECT_LT(local_only.deviceArenaBytes(1, 2), one_layer);
+        EXPECT_EQ(local_only.deviceSerializedPayloadBytes(1),
+                  static_cast<size_t>(local_only.local_conv_state_floats +
+                                      local_only.local_recurrence_state_floats) *
+                      sizeof(float));
     }
 
     /** @brief Non-integral TP boundaries fail before planning or allocation. */

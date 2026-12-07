@@ -212,6 +212,10 @@ namespace llaminar2
         GDNRecurrenceStateLayout recurrence_layout =
             GDNRecurrenceStateLayout::KeyMajorValueContiguous; ///< Internal immutable cache format,
                                                                ///< not a CLI mode.
+        /// Retain a distinct full-width GDN bank alongside the TP-local bank.
+        /// True only for phase-split replicated dense decode; standard TP>1 keeps
+        /// both prefill and decode strictly TP-local (single-bank geometry).
+        bool retain_distinct_full_bank = true;
 
         /// Returns true if this config represents a hybrid model
         bool isHybrid() const { return !layer_types.empty(); }
@@ -235,7 +239,8 @@ namespace llaminar2
                                                    gdn_state_size,
                                                    gdn_inner_size,
                                                    gdn_conv_kernel_size,
-                                                   recurrence_layout);
+                                                   recurrence_layout,
+                                                   retain_distinct_full_bank);
         }
 
         /// Count the number of full-attention layers

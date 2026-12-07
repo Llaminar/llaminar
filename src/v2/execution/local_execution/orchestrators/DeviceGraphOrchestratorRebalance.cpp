@@ -2717,6 +2717,7 @@ namespace llaminar2
                  * directly for both regimes.
                  */
                 hybrid_config_storage->local_head_start = config.head_start;
+                hybrid_config_storage->retain_distinct_full_bank = use_replicated_attention_state_cache;
                 kv_config.hybrid_config = hybrid_config_storage.get();
 
                 LOG_DEBUG("[DeviceGraphOrchestrator] Hybrid KV cache config: "

@@ -731,7 +731,9 @@ TEST(Test__MemoryPlanner,
             profile.gdn_time_step_rank,
             profile.gdn_state_size,
             profile.gdn_inner_size,
-            profile.gdn_conv_kernel_size);
+            profile.gdn_conv_kernel_size,
+            GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+            /*retain_distinct_full_bank=*/false);
     EXPECT_EQ(
         replicated->prefix_cache_staging_bytes(),
         main_prefix.totalBytes() + shifted_prefix.totalBytes() +
@@ -784,7 +786,8 @@ TEST(Test__MemoryPlanner,
     const auto plan = MemoryPlanner::plan(profile, {cfg});
     ASSERT_EQ(plan.devices.size(), 1u);
 
-    const HybridGDNStateGeometry geometry =
+    // Standard TP (both prefill and decode stay TP-local): single-bank local geometry, zero dead full banks.
+    const HybridGDNStateGeometry local_only_geometry =
         HybridGDNStateGeometry::resolve(
             profile.n_heads,
             /*local_head_start=*/10,
@@ -793,28 +796,28 @@ TEST(Test__MemoryPlanner,
             profile.gdn_time_step_rank,
             profile.gdn_state_size,
             profile.gdn_inner_size,
-            profile.gdn_conv_kernel_size);
-    EXPECT_EQ(geometry.local_key_heads, 4);
-    EXPECT_EQ(geometry.local_value_heads, 12);
+            profile.gdn_conv_kernel_size,
+            GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+            /*retain_distinct_full_bank=*/false);
+    EXPECT_EQ(local_only_geometry.local_key_heads, 4);
+    EXPECT_EQ(local_only_geometry.local_value_heads, 12);
+    EXPECT_TRUE(local_only_geometry.hasSingleBankGeometry());
     EXPECT_EQ(
         plan.devices.front().live_recurrent_state_bytes(),
-        geometry.deviceArenaBytes(
+        local_only_geometry.deviceArenaBytes(
             /*gdn_layers=*/48,
             cfg.batch_size));
 
-    const size_t device_checkpoint_payload =
-        geometry.deviceSerializedPayloadBytes(/*gdn_layers=*/48);
+    const size_t local_device_checkpoint_payload =
+        local_only_geometry.deviceSerializedPayloadBytes(/*gdn_layers=*/48);
     const size_t host_checkpoint_payload =
-        geometry.localPayloadBytes(/*gdn_layers=*/48);
+        local_only_geometry.localPayloadBytes(/*gdn_layers=*/48);
     const size_t terminal_hidden =
         static_cast<size_t>(profile.d_model) * sizeof(float);
-    ASSERT_GT(device_checkpoint_payload, host_checkpoint_payload)
-        << "TP-local and full banks must differ or this regression cannot "
-           "detect under-admission.";
     EXPECT_EQ(
         plan.devices.front().checkpoint_state_bytes(),
-        4ULL * (device_checkpoint_payload + terminal_hidden))
-        << "ROCm rollback admission must include every distinct device bank.";
+        4ULL * (local_device_checkpoint_payload + terminal_hidden))
+        << "Standard TP rollback admission owns only participant-local device banks.";
 
     DevicePlanConfig cuda_cfg = cfg;
     cuda_cfg.device = DeviceId::cuda(0);
@@ -824,6 +827,38 @@ TEST(Test__MemoryPlanner,
         cuda_plan.devices.front().checkpoint_state_bytes(),
         plan.devices.front().checkpoint_state_bytes())
         << "CUDA and ROCm serialize the same packed recurrent-state shape.";
+
+    // Phase-split replicated dense decode: retains distinct local + full device banks.
+    DevicePlanConfig replicated_cfg = cfg;
+    replicated_cfg.additional_weight_sets = {AdditionalPersistentWeightSet::ReplicatedDenseDecode};
+    const auto replicated_plan = MemoryPlanner::plan(profile, {replicated_cfg});
+    ASSERT_EQ(replicated_plan.devices.size(), 1u);
+    const HybridGDNStateGeometry dual_bank_geometry =
+        HybridGDNStateGeometry::resolve(
+            profile.n_heads,
+            /*local_head_start=*/10,
+            /*local_attention_heads=*/10,
+            profile.gdn_group_count,
+            profile.gdn_time_step_rank,
+            profile.gdn_state_size,
+            profile.gdn_inner_size,
+            profile.gdn_conv_kernel_size,
+            GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+            /*retain_distinct_full_bank=*/true);
+    EXPECT_FALSE(dual_bank_geometry.hasSingleBankGeometry());
+    EXPECT_EQ(
+        replicated_plan.devices.front().live_recurrent_state_bytes(),
+        dual_bank_geometry.deviceArenaBytes(
+            /*gdn_layers=*/48,
+            replicated_cfg.batch_size));
+    const size_t dual_device_checkpoint_payload =
+        dual_bank_geometry.deviceSerializedPayloadBytes(/*gdn_layers=*/48);
+    ASSERT_GT(dual_device_checkpoint_payload, host_checkpoint_payload)
+        << "Phase-split replicated dense decode must retain distinct local and full banks.";
+    EXPECT_EQ(
+        replicated_plan.devices.front().checkpoint_state_bytes(),
+        4ULL * (dual_device_checkpoint_payload + terminal_hidden))
+        << "Replicated dense decode rollback admission must include both local and full device banks.";
 
     DevicePlanConfig cpu_cfg = cfg;
     cpu_cfg.device = DeviceId::cpu();
@@ -3784,7 +3819,9 @@ TEST(Test__MemoryPlanner, NativeVocabularyPrefixAdmissionUsesPublishedRows)
         const auto recurrent = HybridGDNStateGeometry::resolve(profile.n_heads,
             0, 12, profile.gdn_group_count, profile.gdn_time_step_rank,
             profile.gdn_state_size, profile.gdn_inner_size,
-            profile.gdn_conv_kernel_size).deviceSerializedPayloadBytes(48);
+            profile.gdn_conv_kernel_size,
+            GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+            /*retain_distinct_full_bank=*/false).deviceSerializedPayloadBytes(48);
         const size_t non_logit_payload = 16 * main_block.totalBytes() +
             shifted_block.totalBytes() + recurrent + profile.d_model * sizeof(float);
         for (const auto publication : {
