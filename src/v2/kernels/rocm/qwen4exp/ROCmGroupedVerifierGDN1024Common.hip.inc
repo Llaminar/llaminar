@@ -1388,35 +1388,28 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
                 float *compact_head = inv.compact_transaction.storage +
                                       static_cast<std::size_t>(h) * static_cast<std::size_t>(head_stride_f);
-                const int total_f4 = vi_cnt * 32;
+                const std::size_t vi_key_off =
+                    static_cast<std::size_t>(vi) * 128u + static_cast<std::size_t>(key_begin);
 
-                {
-                    const float *init_head = inv.compact_transaction.initial_state +
-                                             static_cast<std::size_t>(h) * (128u * 128u) +
-                                             static_cast<std::size_t>(vi_begin) * 128u;
-                    auto *cp0_4 = reinterpret_cast<float4 *>(
-                        compact_head + cp_offset_f + static_cast<std::size_t>(vi_begin) * 128u);
-                    auto *slab_4 = reinterpret_cast<float4 *>(shared.rec.cp_slab);
-                    const auto r_init = fast_cb::makeSlcBufferRsrc(init_head);
-                    for (int i = tid; i < total_f4; i += kThreads1024)
-                    {
-                        const uint4 vu = fast_cb::loadBufNt4(r_init, static_cast<std::uint32_t>(i) << 4u);
-                        const float4 vf = make_float4(
-                            __uint_as_float(vu.x), __uint_as_float(vu.y),
-                            __uint_as_float(vu.z), __uint_as_float(vu.w));
-                        fast_cb::storeG4NT(cp0_4 + i, vf);
-                        slab_4[i] = vf;
-                    }
-                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                }
-
+                // Direct thread-local `loadBufNt4` -> `state[0..7]` + `storeG4NT` to `cp0`
+                // (eliminates `cp_slab` LDS round-trip & 1st CTA barrier; overlapped with q/k/v staging!).
                 float state[8];
                 if (rec_active)
                 {
-                    const float4 s0 = *reinterpret_cast<const float4 *>(shared.rec.cp_slab[local_vi] + key_begin);
-                    const float4 s1 = *reinterpret_cast<const float4 *>(shared.rec.cp_slab[local_vi] + key_begin + 4);
-                    state[0] = s0.x; state[1] = s0.y; state[2] = s0.z; state[3] = s0.w;
-                    state[4] = s1.x; state[5] = s1.y; state[6] = s1.z; state[7] = s1.w;
+                    const auto r_init = fast_cb::makeSlcBufferRsrc(
+                        inv.compact_transaction.initial_state + static_cast<std::size_t>(h) * (128u * 128u));
+                    const std::uint32_t boff = static_cast<std::uint32_t>(vi_key_off) << 2u;
+                    const uint4 v0 = fast_cb::loadBufNt4(r_init, boff);
+                    const uint4 v1 = fast_cb::loadBufNt4(r_init, boff + 16u);
+                    state[0] = __uint_as_float(v0.x); state[1] = __uint_as_float(v0.y);
+                    state[2] = __uint_as_float(v0.z); state[3] = __uint_as_float(v0.w);
+                    state[4] = __uint_as_float(v1.x); state[5] = __uint_as_float(v1.y);
+                    state[6] = __uint_as_float(v1.z); state[7] = __uint_as_float(v1.w);
+                    float *cp0_dst = compact_head + cp_offset_f + vi_key_off;
+                    fast_cb::storeG4NT(reinterpret_cast<float4 *>(cp0_dst),
+                                       make_float4(state[0], state[1], state[2], state[3]));
+                    fast_cb::storeG4NT(reinterpret_cast<float4 *>(cp0_dst + 4),
+                                       make_float4(state[4], state[5], state[6], state[7]));
                 }
 
                 const int r_slot = tid >> 7;
@@ -1550,26 +1543,16 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                             inv.attn_output[static_cast<std::size_t>(row) * static_cast<std::size_t>(n_z) + out_base_off] = out_val;
                         if (write_cp)
                         {
-                            *reinterpret_cast<float4 *>(shared.rec.cp_slab[local_vi] + key_begin) =
-                                make_float4(state[0], state[1], state[2], state[3]);
-                            *reinterpret_cast<float4 *>(shared.rec.cp_slab[local_vi] + key_begin + 4) =
-                                make_float4(state[4], state[5], state[6], state[7]);
+                            const std::size_t cp_slot = full_snapshots
+                                ? static_cast<std::size_t>(completed)
+                                : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
+                            float *cp_dst = compact_head + cp_offset_f +
+                                            cp_slot * static_cast<std::size_t>(cp_stride_f) + vi_key_off;
+                            fast_cb::storeG4NT(reinterpret_cast<float4 *>(cp_dst),
+                                               make_float4(state[0], state[1], state[2], state[3]));
+                            fast_cb::storeG4NT(reinterpret_cast<float4 *>(cp_dst + 4),
+                                               make_float4(state[4], state[5], state[6], state[7]));
                         }
-                    }
-                    if (write_cp)
-                    {
-                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                        const std::size_t cp_slot = full_snapshots
-                            ? static_cast<std::size_t>(completed)
-                            : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
-                        auto *cp_dst4 = reinterpret_cast<float4 *>(
-                            compact_head + cp_offset_f + cp_slot * static_cast<std::size_t>(cp_stride_f) +
-                            static_cast<std::size_t>(vi_begin) * 128u);
-                        const auto *slab_4 = reinterpret_cast<const float4 *>(shared.rec.cp_slab);
-                        for (int i = tid; i < total_f4; i += kThreads1024)
-                            fast_cb::storeG4NT(cp_dst4 + i, slab_4[i]);
-                        if (row + 1 < live)
-                            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                     }
                 }
 

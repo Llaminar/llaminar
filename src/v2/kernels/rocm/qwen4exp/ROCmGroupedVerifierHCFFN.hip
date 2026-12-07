@@ -81,7 +81,8 @@ namespace
             inv.hc.hc_down.k_partitions == 16 && inv.hc.hc_up.k_partitions == 1 &&
             inj_m1q8_ok &&
             inv.num_experts == 512 && inv.top_k == 10 &&
-            inv.router_weights.encoding == WeightEncoding::FP32 &&
+            (inv.router_weights.encoding == WeightEncoding::FP16 ||
+             inv.router_weights.encoding == WeightEncoding::FP32) &&
             inv.router_weights.n == 512 && inv.router_weights.k == 2560 &&
             inv.shared_gate_inp != nullptr &&
             sh_g == 19 && sh_u == 19 && sh_d == 19 && r_gu == 19 && r_dn == 19 &&
@@ -106,7 +107,7 @@ namespace
             (inv.hc.optional_read_logits_omittable || inv.hc.read_logits_out == nullptr) &&
             inj_compact8_ok &&
             (inv.num_experts == 512 && inv.top_k == 10) &&
-            (inv.router_weights.encoding == WeightEncoding::FP32 &&
+            (inv.router_weights.encoding == WeightEncoding::FP16 &&
              inv.router_weights.n == 512 && inv.router_weights.k == 2560) &&
             (inv.shared_gate_inp != nullptr) &&
             (inv.routed_intermediate > 0 && inv.routed_intermediate <= 256 &&

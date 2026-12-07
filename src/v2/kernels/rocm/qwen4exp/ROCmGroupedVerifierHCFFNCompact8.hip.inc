@@ -745,162 +745,103 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         unsigned barrier_phase = 0u;
 
         // =====================================================================
-        // Phases 1..3: Compact8 HC Prefix (produces mixed_out + mixed_q8 in 1 pass;
-        //              FP32 Injection deferred to Phase 7 idle waves 4..7!)
+        // Phases 1..3: Compact8 HC Prefix (mixed_q8 overlapped onto Phase 4a free
+        //              waves 12..15; FP32 Injection deferred to Phase 7 idle waves 4..7!)
         // =====================================================================
-        executeVerifierHCPrefix1024Compact8<true, true, true>(inv.hc, sc.hc, live, shared.u.prefix, barrier_phase);
+        executeVerifierHCPrefix1024Compact8<false, true, true>(inv.hc, sc.hc, live, shared.u.prefix, barrier_phase);
 
         // =====================================================================
-        // Phase 4a: Zero-Spill Pre-Prefetched 1W FP32 Router + Overlapped Aux (`waves 12..15`)
+        // Phase 4a: Exact 0-ULP 1-Pass FP16 Router (`kROCmFP16RouterKParts = 8`)
+        //           + Concurrent `mixed_q8` & `SharedGateDot` on Free Waves `12..15`
         // =====================================================================
         {
+            constexpr int kPartStride = 41;
             const int e_begin = __builtin_amdgcn_readfirstlane((bid * E) / kGrid);
             const int e_end = __builtin_amdgcn_readfirstlane(((bid + 1) * E) / kGrid);
-            const int nl = e_end - e_begin; // 8 or 9 <= 12
-            const bool w_act = (wave < nl);
-            const int e = e_begin + wave;
+            const int nl = __builtin_amdgcn_readfirstlane(e_end - e_begin); // 8 or 9 <= 12
             const float *mixed_base = fast_cb::uniformPtr(inv.hc.mixed_out);
-            const float *gate_base = fast_cb::uniformPtr(static_cast<const float *>(inv.router_weights.floating_weights));
-            const float *w_row = gate_base + static_cast<std::size_t>(w_act ? e : 0) * 2560u;
-            const auto r_w = fast_cb::makeSlcBufferRsrc(w_row);
-            const std::uint32_t voff_w = static_cast<std::uint32_t>(wlane) * 16u;
-            auto *lds_x4 = reinterpret_cast<float4 *>(shared.u.raw);
-            const auto *x_src4 = reinterpret_cast<const uint4 *>(mixed_base);
-            float sum0[8]{};
-            float sum1[8]{};
-
-            // Stage 0: prefetch w0_0, w1_0 (`glc|slc` aux=3 contiguous 1024B/wave!) BEFORE LDS staging!
+            const auto *gate_base = fast_cb::uniformPtr(
+                static_cast<const std::uint32_t *>(inv.router_weights.floating_weights));
+            auto *lds_h2 = reinterpret_cast<uint4 *>(shared.u.raw);
+            float *lds_red = reinterpret_cast<float *>(shared.u.raw);
+            const int total_h_u4 = live * 320;
+#pragma unroll 1
+            for (int u = tid; u < total_h_u4; u += kThreads1024)
             {
-                uint4 w0_0{}, w1_0{};
-                if (w_act)
-                {
-                    w0_0 = fast_cb::loadBufNt4(r_w, voff_w, 0u);
-                    w1_0 = fast_cb::loadBufNt4(r_w, voff_w, 1024u);
-                }
-                const int total0 = live * 384;
-                for (int idx = tid; idx < total0; idx += kThreads1024)
-                {
-                    const unsigned b128 = static_cast<unsigned>(idx) >> 7u;
-                    const int r = static_cast<int>((b128 * 21846u) >> 16u);
-                    const int ii = idx - r * 384;
-                    const uint4 xv = fast_cb::loadG4<false>(x_src4 + r * 640 + ii);
-                    lds_x4[idx] = make_float4(
-                        __uint_as_float(xv.x), __uint_as_float(xv.y),
-                        __uint_as_float(xv.z), __uint_as_float(xv.w));
-                }
-                if (tid == 0)
-                    reinterpret_cast<std::uint32_t *>(reinterpret_cast<float *>(shared.u.raw) + 12292)[0] = 0u;
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                if (w_act)
-                {
-                    auto accHalf0 = [&](float (&dst)[8], int off, const uint4 &w) __attribute__((always_inline)) {
-                        const float wx = __uint_as_float(w.x), wy = __uint_as_float(w.y);
-                        const float wz = __uint_as_float(w.z), ww = __uint_as_float(w.w);
-#pragma unroll
-                        for (int rp = 0; rp < 8; rp += 2)
-                        {
-                            if (rp < live)
-                            {
-                                const float4 x0 = lds_x4[rp * 384 + off];
-                                float d0 = dst[rp] + (x0.x * wx + x0.y * wy + x0.z * wz + x0.w * ww);
-                                float d1 = dst[rp + 1];
-                                if (rp + 1 < live)
-                                {
-                                    const float4 x1 = lds_x4[(rp + 1) * 384 + off];
-                                    d1 += (x1.x * wx + x1.y * wy + x1.z * wz + x1.w * ww);
-                                }
-                                asm volatile("" : "+v"(d0), "+v"(d1));
-                                dst[rp] = d0;
-                                dst[rp + 1] = d1;
-                            }
-                        }
-                    };
-                    accHalf0(sum0, wlane, w0_0);
-                    const uint4 w0_1 = fast_cb::loadBufNt4(r_w, voff_w, 2048u);
-                    accHalf0(sum1, 64 + wlane, w1_0);
-                    const uint4 w1_1 = fast_cb::loadBufNt4(r_w, voff_w, 3072u);
-                    accHalf0(sum0, 128 + wlane, w0_1);
-                    const uint4 w0_2 = fast_cb::loadBufNt4(r_w, voff_w, 4096u);
-                    accHalf0(sum1, 192 + wlane, w1_1);
-                    const uint4 w1_2 = fast_cb::loadBufNt4(r_w, voff_w, 5120u);
-                    accHalf0(sum0, 256 + wlane, w0_2);
-                    accHalf0(sum1, 320 + wlane, w1_2);
-                }
-                else if (wave >= 12 && bid < live)
-                {
-                    runRouterOverlapAux1024(
-                        bid, kGrid, live, mixed_base, inv.shared_gate_inp,
-                        sc.sharedGateVals(), sc.hc.mixed_q8, sc.hc.mixed_meta,
-                        reinterpret_cast<float *>(shared.u.raw) + 12288);
-                }
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                // Exact `u / 40` for all `u < 2560`: `(u * 3277) >> 17`.
+                const unsigned rp = (static_cast<unsigned>(u) * 3277u) >> 17u;
+                const unsigned jh = static_cast<unsigned>(u) - rp * 40u;
+                const std::size_t foff = static_cast<std::size_t>(u) * 8u;
+                const uint4 a = fast_cb::loadG4<false>(mixed_base + foff);
+                const uint4 b = fast_cb::loadG4<false>(mixed_base + foff + 4u);
+                lds_h2[rp * kPartStride + jh] = make_uint4(
+                    packHalf2BitsExact(__uint_as_float(a.x), __uint_as_float(a.y)),
+                    packHalf2BitsExact(__uint_as_float(a.z), __uint_as_float(a.w)),
+                    packHalf2BitsExact(__uint_as_float(b.x), __uint_as_float(b.y)),
+                    packHalf2BitsExact(__uint_as_float(b.z), __uint_as_float(b.w)));
             }
+            if (tid == 0)
+                reinterpret_cast<std::uint32_t *>(lds_red + 10504)[0] = 0u;
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            // Stage 1: prefetch w0_3, w1_3 BEFORE Stage 1 LDS staging!
+            if (wave < nl)
             {
-                uint4 w0_3{}, w1_3{};
-                if (w_act)
+                const int r_loc = wlane >> 3; // 0..7
+                const int p_loc = wlane & 7;  // 0..7
+                const auto r_w = fast_cb::makeSlcBufferRsrc(
+                    gate_base + static_cast<std::size_t>(e_begin + wave) * 1280u);
+                const std::uint32_t w_part_b = static_cast<std::uint32_t>(p_loc * 40) * 16u;
+                const unsigned hb_i = static_cast<unsigned>(wlane) * kPartStride;
+                float acc = 0.0f;
+                if (r_loc < live)
                 {
-                    w0_3 = fast_cb::loadBufNt4(r_w, voff_w, 6144u);
-                    w1_3 = fast_cb::loadBufNt4(r_w, voff_w, 7168u);
-                }
-                const int total1 = live * 256;
-                for (int idx = tid; idx < total1; idx += kThreads1024)
-                {
-                    const int r = idx >> 8;
-                    const int ii = idx & 255;
-                    const uint4 xv = fast_cb::loadG4<false>(x_src4 + r * 640 + 384 + ii);
-                    lds_x4[idx] = make_float4(
-                        __uint_as_float(xv.x), __uint_as_float(xv.y),
-                        __uint_as_float(xv.z), __uint_as_float(xv.w));
-                }
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                if (w_act)
-                {
-                    auto accHalf1 = [&](float (&dst)[8], int off, const uint4 &w) __attribute__((always_inline)) {
-                        const float wx = __uint_as_float(w.x), wy = __uint_as_float(w.y);
-                        const float wz = __uint_as_float(w.z), ww = __uint_as_float(w.w);
-#pragma unroll
-                        for (int rp = 0; rp < 8; rp += 2)
-                        {
-                            if (rp < live)
-                            {
-                                const float4 x0 = lds_x4[rp * 256 + off];
-                                float d0 = dst[rp] + (x0.x * wx + x0.y * wy + x0.z * wz + x0.w * ww);
-                                float d1 = dst[rp + 1];
-                                if (rp + 1 < live)
-                                {
-                                    const float4 x1 = lds_x4[(rp + 1) * 256 + off];
-                                    d1 += (x1.x * wx + x1.y * wy + x1.z * wz + x1.w * ww);
-                                }
-                                asm volatile("" : "+v"(d0), "+v"(d1));
-                                dst[rp] = d0;
-                                dst[rp + 1] = d1;
-                            }
-                        }
-                    };
-                    accHalf1(sum0, wlane, w0_3);
-                    const uint4 w0_4 = fast_cb::loadBufNt4(r_w, voff_w, 8192u);
-                    accHalf1(sum1, 64 + wlane, w1_3);
-                    const uint4 w1_4 = fast_cb::loadBufNt4(r_w, voff_w, 9216u);
-                    accHalf1(sum0, 128 + wlane, w0_4);
-                    accHalf1(sum1, 192 + wlane, w1_4);
-                    float *logits_out = sc.routerLogits();
-#pragma unroll
-                    for (int r = 0; r < 8; ++r)
+                    uint4 wA = fast_cb::loadBufSlc4(r_w, w_part_b + 0u);
+                    uint4 wB = fast_cb::loadBufSlc4(r_w, w_part_b + 16u);
+#pragma unroll 1
+                    for (unsigned j = 0u; j < 38u; j += 2u)
                     {
-                        if (r < live)
-                        {
-                            const float sr0 = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum0[r]);
-                            const float sr1 = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum1[r]);
-                            if (wlane == 0)
-                                logits_out[static_cast<std::size_t>(r) * 512u + static_cast<std::size_t>(e)] = sr0 + sr1;
-                        }
+                        const uint4 xA = lds_h2[hb_i + j + 0u];
+                        acc = router_native::router_fp16_fdot2_pair(xA.x, wA.x, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xA.y, wA.y, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xA.z, wA.z, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xA.w, wA.w, acc);
+                        wA = fast_cb::loadBufSlc4(r_w, w_part_b + (j + 2u) * 16u);
+
+                        const uint4 xB = lds_h2[hb_i + j + 1u];
+                        acc = router_native::router_fp16_fdot2_pair(xB.x, wB.x, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xB.y, wB.y, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xB.z, wB.z, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xB.w, wB.w, acc);
+                        wB = fast_cb::loadBufSlc4(r_w, w_part_b + (j + 3u) * 16u);
+                    }
+                    {
+                        const uint4 xA = lds_h2[hb_i + 38u];
+                        acc = router_native::router_fp16_fdot2_pair(xA.x, wA.x, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xA.y, wA.y, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xA.z, wA.z, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xA.w, wA.w, acc);
+                        const uint4 xB = lds_h2[hb_i + 39u];
+                        acc = router_native::router_fp16_fdot2_pair(xB.x, wB.x, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xB.y, wB.y, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xB.z, wB.z, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xB.w, wB.w, acc);
                     }
                 }
+                const float val = router_native::router_fp16_reduce_kparts8(acc);
+                if (p_loc == 0 && r_loc < live)
+                {
+                    sc.routerLogits()[static_cast<std::size_t>(r_loc) * 512u +
+                                      static_cast<std::size_t>(e_begin + wave)] = val;
+                }
+            }
+            else if (wave >= 12)
+            {
+                runRouterOverlapAux1024(
+                    bid, kGrid, live, mixed_base, inv.shared_gate_inp,
+                    sc.sharedGateVals(), sc.hc.mixed_q8, sc.hc.mixed_meta, lds_red + 10500);
             }
         }
-        gridBarrier1024<false>(sc.hc.bar, kGrid, barrier_phase, true);
+        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
         // Persistent 64 KB AS3 LDS Layout for Phase 5 (`live <= 8`, `H = 2560`)
@@ -1114,7 +1055,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
         }
-        gridBarrier1024<false>(sc.hc.bar, kGrid, barrier_phase, (bid == 0) || ((bid - 1) < fs_quarters));
+        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, (bid == 0) || ((bid - 1) < fs_quarters));
 
         const auto *scratch_origin = fast_cb::uniformPtr(static_cast<const std::uint8_t *>(inv.scratch));
         const auto r_scratch = fast_cb::makeSlcBufferRsrc(scratch_origin);
@@ -1229,7 +1170,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 }
             }
         }
-        gridBarrier1024<false>(sc.hc.bar, kGrid, barrier_phase, true);
+        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
         // Phase 6: Wave64 Batch=1 Zero-Barrier Always-LDS `RMax = 8` Direct Down!
@@ -1348,7 +1289,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             if (tid == 0)
                 reinterpret_cast<std::uint32_t *>(shared.u.prefix + 256)[0] = 0u;
         }
-        gridBarrier1024<false>(sc.hc.bar, kGrid, barrier_phase, true);
+        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
         // Phase 7: Single-Pass `waves 8..15` 4-Wide RouteFold + SharedGateAdd
