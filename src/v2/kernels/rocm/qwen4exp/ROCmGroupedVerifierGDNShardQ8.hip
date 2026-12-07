@@ -20,4 +20,11 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         if (qkv == 19 && out == 8)  return reinterpret_cast<const void *>(groupedVerifierGDNCompact8Kernel<19, 19, 8>);
         return nullptr;
     }
+
+    const void *getGDNVerifierCompact8Q8FastKernel(bool ab_is_fp16) noexcept
+    {
+        return ab_is_fp16
+            ? reinterpret_cast<const void *>(groupedVerifierGDNCompact8Q8FastKernel<true>)
+            : reinterpret_cast<const void *>(groupedVerifierGDNCompact8Q8FastKernel<false>);
+    }
 } // namespace llaminar2::rocm::grouped_verifier_gdn::detail

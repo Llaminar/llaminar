@@ -19,6 +19,7 @@ namespace detail
     const void *getGDNVerifierKernelShardQ5(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardQ4(int qkv, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ8(int qkv, int out) noexcept;
+    const void *getGDNVerifierCompact8Q8FastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ5(int qkv, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ4(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardGen() noexcept;
@@ -138,14 +139,29 @@ hipError_t prepareROCmGroupedVerifierGDN(
         const int n_tot = n_qkv + n_z;
         if (n_z > 0 && n_z <= 2560 && n_qkv > 0 && n_tot <= 5120)
         {
-            const int g_qkv = (120 * n_qkv + (n_tot >> 1)) / n_tot;
-            const int g_z = 120 - g_qkv;
-            if (g_qkv > 0 && g_z > 0 && ((n_qkv + g_qkv - 1) / g_qkv) <= 44 && ((n_z + g_z - 1) / g_z) <= 44)
+            if (bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
+                bound.w_qkv.quantised.codebook_id == 19 &&
+                bound.w_z.quantised.codebook_id == 19 &&
+                bound.w_out.quantised.codebook_id == 19 &&
+                bound.w_qkv.k_partitions == 16 &&
+                bound.w_z.k_partitions == 16 &&
+                bound.w_out.k_partitions == 16 &&
+                bound.w_a.encoding == bound.w_b.encoding &&
+                (bound.w_a.encoding == WeightEncoding::FP16 || bound.w_a.encoding == WeightEncoding::FP32))
             {
-                if (const void *compact_fn = selectGroupedVerifierGDNCompact8Kernel(
-                        bound.w_qkv.quantised.codebook_id, bound.w_out.quantised.codebook_id))
+                fn = detail::getGDNVerifierCompact8Q8FastKernel(bound.w_a.encoding == WeightEncoding::FP16);
+            }
+            else
+            {
+                const int g_qkv = (120 * n_qkv + (n_tot >> 1)) / n_tot;
+                const int g_z = 120 - g_qkv;
+                if (g_qkv > 0 && g_z > 0 && ((n_qkv + g_qkv - 1) / g_qkv) <= 44 && ((n_z + g_z - 1) / g_z) <= 44)
                 {
-                    fn = compact_fn;
+                    if (const void *compact_fn = selectGroupedVerifierGDNCompact8Kernel(
+                            bound.w_qkv.quantised.codebook_id, bound.w_out.quantised.codebook_id))
+                    {
+                        fn = compact_fn;
+                    }
                 }
             }
         }
