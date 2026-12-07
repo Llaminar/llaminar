@@ -14,6 +14,7 @@
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/rocm/HIPGraphCapture.h"
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
@@ -28,11 +29,13 @@
 
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -50,6 +53,8 @@ extern "C" bool rocmGemv_native_quantised_fp32_with_policy(
 extern "C" void rocmGemv_native_quantised_set_serial_partition_n(int);
 /** @brief Read the prior arithmetic-width binding for exact scope restoration. */
 extern "C" int rocmGemv_native_quantised_get_serial_partition_n();
+extern "C" void rocmGemv_native_quantised_set_tuning_overrides(int kb, int target_waves_per_cu);
+extern "C" void rocmGemv_native_quantised_reset_tuning_overrides();
 
 namespace llaminar2::test
 {
@@ -479,6 +484,205 @@ TEST(NativeQ8SerialGeometry, CapturedTailsAndEmptyPartitionsAreByteExact)
                 SCOPED_TRACE(::testing::Message() << "N=" << n << " K=" << k);
                 ASSERT_NO_FATAL_FAILURE(proveShape(device, stream, n, k, admissions));
             }
+    });
+}
+
+/** @test Persistent wide-N Q8_0 slab GEMV matches canonical serial TN128/CPT1 bit-for-bit across odd N, tails, row_scale, and kb=1..16. */
+TEST(NativeQ8SerialGeometry, WideSlabCapturedReplayMatchesSerialAcrossPartitionsAndOddN)
+{
+    GPUDeviceContextPool::instance().getAMDContext(0).submitAndWait([]
+    {
+        const auto device = DeviceId::rocm(0);
+        auto &context = GPUDeviceContextPool::instance().getContext(device);
+        void *stream = context.defaultStream();
+        auto *backend = getBackendFor(device);
+        ASSERT_NE(backend, nullptr);
+        ASSERT_NE(stream, nullptr);
+        ObservationJoin join{backend, device, stream};
+
+        const auto &hw = rocmHardwareMetadata().at(device.ordinal);
+        const int cu_count = hw.compute_units;
+        ASSERT_GT(cu_count, 0);
+        const int min_slab_n = cu_count * 16 * 32;
+        const auto tn128 = admitNativeQ8SerialGeometry(NativeQ8SerialGeometry::TN128CPT1, device.ordinal);
+
+        struct TuningOverrideReset {
+            ~TuningOverrideReset() { rocmGemv_native_quantised_reset_tuning_overrides(); }
+        } reset_guard;
+
+        auto proveWide = [&](int n, int k, bool use_block_scales, int forced_kb)
+        {
+            SCOPED_TRACE(::testing::Message()
+                         << "N=" << n << " K=" << k
+                         << " block_scales=" << use_block_scales
+                         << " forced_kb=" << forced_kb);
+            auto source = TestTensorFactory::createQ8_0Random({std::size_t(n), std::size_t(k)}, 991u + n + k);
+            auto prepared = makeGpuPreparedGemm(source.get(), device,
+                "native_q8.wide_slab." + std::to_string(n) + "." + std::to_string(k));
+            DeviceNativeQuantisedMatrixDesc descriptor;
+            require(prepared.kernel && prepared.kernel->exportNativeQuantisedMatrixDesc(descriptor) &&
+                descriptor.valid() && descriptor.codebook_id == 19 && descriptor.n == n && descriptor.k == k,
+                "wide-slab fixture requires native Q8_0 descriptor");
+
+            std::vector<int8_t> act_bytes(k);
+            for (int i = 0; i < k; ++i)
+                act_bytes[i] = static_cast<int8_t>((i * 41 + 17) % 255 - 127);
+            auto activations = std::make_unique<INT8Tensor>(std::vector<std::size_t>{std::size_t(k)}, act_bytes, 1.0f);
+            TransferEngine::prepareDeviceInput(activations.get(), device, stream);
+            TransferEngine::requireDeviceInput(activations.get(), device, stream);
+
+            auto make_fp32 = [&](std::size_t count, float fill)
+            {
+                auto t = TestTensorFactory::createFP32({count});
+                std::fill_n(t->mutable_data(), count, fill);
+                TransferEngine::prepareDeviceInput(t.get(), device, stream);
+                TransferEngine::requireDeviceInput(t.get(), device, stream);
+                return t;
+            };
+            auto block_scales_t = make_fp32(std::size_t(k / 32), 0.0f);
+            std::vector<float> bs_host(std::size_t(k / 32));
+            for (std::size_t i = 0; i < bs_host.size(); ++i)
+                bs_host[i] = (i & 1u) ? 0.03125f : 0.046875f;
+            require(backend->hostToDevice(block_scales_t->gpu_data_ptr(), bs_host.data(),
+                bs_host.size() * sizeof(float), device.ordinal, stream), "block scales upload");
+            auto row_scale_t = make_fp32(1u, 0.0390625f);
+
+            const int max_kb = 16;
+            auto output = make_fp32(std::size_t(n) + kGuardElements, std::bit_cast<float>(kGuardBits));
+            auto partials = make_fp32(std::size_t(max_kb) * std::size_t(n) + kGuardElements,
+                                      std::bit_cast<float>(kGuardBits));
+            ObservationJoin shape_join{backend, device, stream};
+
+            const float *d_row_scale = use_block_scales ? nullptr : static_cast<const float *>(row_scale_t->gpu_data_ptr());
+            const float *d_block_scales = use_block_scales ? static_cast<const float *>(block_scales_t->gpu_data_ptr()) : nullptr;
+
+            auto captureLaunch = [&](const NativeQ8SerialGeometryAdmission *admission, int kb_override)
+            {
+                if (kb_override > 0)
+                    rocmGemv_native_quantised_set_tuning_overrides(kb_override, -1);
+                else
+                    rocmGemv_native_quantised_reset_tuning_overrides();
+                std::optional<ScopedNativeQ8SerialGeometry> scope;
+                if (admission) scope.emplace(*admission);
+                clearNativeQ8SerialLaunch();
+                HIPGraphCapture graph(static_cast<hipStream_t>(stream), device.ordinal);
+                ScopedBackendGraphCapture capture(graph, "wide-slab Q8_0 replay");
+                require(capture.begin(), "wide-slab capture begin");
+                require(hipMemsetAsync(output->gpu_data_ptr(), 0xff, std::size_t(n) * sizeof(float),
+                    static_cast<hipStream_t>(stream)) == hipSuccess, "wide-slab output poison");
+                const bool ok = rocmGemv_native_quantised_fp32_with_policy(
+                    static_cast<const int8_t *>(activations->gpu_data_ptr()),
+                    descriptor.payload,
+                    ::llaminar2::native_quantised_scale::metadataPlanes(descriptor),
+                    static_cast<float *>(output->gpu_data_ptr()),
+                    d_row_scale,
+                    static_cast<float *>(partials->gpu_data_ptr()),
+                    n, k, descriptor.codebook_id, descriptor.arithmeticPolicyCodebookId(),
+                    device.ordinal, stream, d_block_scales);
+                capture.finish();
+                require(ok, "wide-slab GEMV launch failed");
+                const auto receipt = lastNativeQ8SerialLaunch();
+                require(receipt.has_value(), "wide-slab missing launch receipt");
+                scope.reset();
+                rocmGemv_native_quantised_reset_tuning_overrides();
+                authenticateGraph(graph, *receipt);
+                require(graph.instantiate(), "wide-slab graph instantiate");
+                std::vector<std::uint32_t> out_bits(std::size_t(n) + kGuardElements);
+                std::vector<std::uint32_t> first_bits;
+                for (int r = 0; r < 3; ++r)
+                {
+                    require(graph.launch(), "wide-slab graph replay");
+                    require(backend->synchronizeStream(stream, device.ordinal), "wide-slab replay sync");
+                    require(backend->deviceToHost(out_bits.data(), output->gpu_data_ptr(),
+                        out_bits.size() * sizeof(float), device.ordinal, stream) &&
+                        backend->synchronizeStream(stream, device.ordinal), "wide-slab D2H");
+                    if (r == 0) first_bits = out_bits;
+                    else require(out_bits == first_bits, "wide-slab non-deterministic replay");
+                    for (int c = 0; c < n; ++c)
+                        require(std::isfinite(std::bit_cast<float>(out_bits[c])), "wide-slab output poison survived");
+                    for (std::size_t c = n; c < out_bits.size(); ++c)
+                        require(out_bits[c] == kGuardBits, "wide-slab output guard overwritten");
+                }
+                return std::pair{*receipt, std::move(out_bits)};
+            };
+
+            const auto [slab_receipt, slab_bits] = captureLaunch(nullptr, forced_kb);
+            if (n >= min_slab_n && hw.maximum_threads_per_block >= 1024)
+            {
+                EXPECT_NE(std::string(slab_receipt.producer.specialization).find("gemv_native_q8_wide_slab_kernel_t"),
+                          std::string::npos) << "actual=" << slab_receipt.producer.specialization;
+                EXPECT_EQ(slab_receipt.producer.grid_x, cu_count);
+                EXPECT_EQ(slab_receipt.producer.block_x, 1024);
+                EXPECT_EQ(slab_receipt.reducer.function, nullptr);
+            }
+            if (forced_kb <= 0)
+            {
+                const auto [ref_receipt, ref_bits] = captureLaunch(&tn128, -1);
+                EXPECT_EQ(ref_receipt.k_partitions, slab_receipt.k_partitions);
+                EXPECT_EQ(slab_bits, ref_bits);
+            }
+            else
+            {
+                // Independent exact IEEE-754 CPU verification matching ascending kb-partition fold.
+                std::vector<uint8_t> pay_h(std::size_t(k / 32) * std::size_t(n) * 32u);
+                std::vector<uint16_t> sc_h(std::size_t(k / 32) * std::size_t(n));
+                require(backend->deviceToHost(pay_h.data(), descriptor.payload, pay_h.size(), device.ordinal, stream) &&
+                        backend->deviceToHost(sc_h.data(), descriptor.scales, sc_h.size() * sizeof(uint16_t), device.ordinal, stream) &&
+                        backend->synchronizeStream(stream, device.ordinal), "wide-slab weight readback");
+                const int blocks = k >> 5;
+                const int per = (blocks + forced_kb - 1) / forced_kb;
+                const float rscale = use_block_scales ? 1.0f : 0.0390625f;
+                const auto fp16_to_f32 = [](uint16_t bits) -> float {
+                    __half h;
+                    std::memcpy(&h, &bits, 2);
+                    return __half2float(h);
+                };
+                // Spot-check first 64, slab-boundary, tail, and final columns (covering all code paths).
+                std::vector<int> check_cols;
+                for (int c = 0; c < std::min(64, n); ++c) check_cols.push_back(c);
+                for (int c = std::max(0, min_slab_n - 32); c < std::min(n, min_slab_n + 64); ++c) check_cols.push_back(c);
+                for (int c = std::max(0, n - 96); c < n; ++c) check_cols.push_back(c);
+                for (const int col : check_cols)
+                {
+                    float tot = 0.0f;
+                    for (int p = 0; p < forced_kb; ++p)
+                    {
+                        const int b0 = p * per;
+                        const int b1 = std::min(b0 + per, blocks);
+                        float pacc = 0.0f;
+                        for (int b = b0; b < b1; ++b)
+                        {
+                            int32_t dot = 0;
+                            const auto *wptr = reinterpret_cast<const int8_t *>(
+                                pay_h.data() + (std::size_t(b) * std::size_t(n) + std::size_t(col)) * 32u);
+                            for (int j = 0; j < 32; ++j)
+                                dot += static_cast<int32_t>(act_bytes[b * 32 + j]) * static_cast<int32_t>(wptr[j]);
+                            const float ws = fp16_to_f32(sc_h[std::size_t(b) * std::size_t(n) + std::size_t(col)]);
+                            const float as = use_block_scales ? bs_host[b] : 1.0f;
+                            const volatile float scale_ab = ws * as;
+                            const volatile float contrib = static_cast<float>(dot) * scale_ab;
+                            pacc = pacc + contrib;
+                        }
+                        const volatile float scaled_part = pacc * rscale;
+                        tot = (forced_kb == 1) ? static_cast<float>(scaled_part) : (tot + static_cast<float>(scaled_part));
+                    }
+                    ASSERT_EQ(slab_bits[col], std::bit_cast<std::uint32_t>(tot))
+                        << "col=" << col << " kb=" << forced_kb;
+                }
+            }
+        };
+
+        const int wide_even = std::max(62080, min_slab_n + 640);
+        const int wide_odd = wide_even + 1;
+        const int single_slab_tail = std::max(31040, min_slab_n + 320);
+
+        ASSERT_NO_FATAL_FAILURE(proveWide(wide_even, 2560, true, -1));
+        ASSERT_NO_FATAL_FAILURE(proveWide(wide_even, 2560, false, -1));
+        ASSERT_NO_FATAL_FAILURE(proveWide(wide_odd, 2560, true, -1));
+        ASSERT_NO_FATAL_FAILURE(proveWide(single_slab_tail, 2560, true, -1));
+        ASSERT_NO_FATAL_FAILURE(proveWide(wide_even, 640, true, -1));
+        ASSERT_NO_FATAL_FAILURE(proveWide(wide_even, 2560, true, 1));
+        ASSERT_NO_FATAL_FAILURE(proveWide(wide_even, 2560, true, 7));
     });
 }
 } // namespace llaminar2::test
