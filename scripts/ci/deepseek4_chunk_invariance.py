@@ -63,6 +63,13 @@ def descriptor(path) -> dict:
     segment = value.get('overlay_segment_rows')
     if segment is not None and (type(segment) is not int or segment <= 0):
         raise ValueError('invalid overlay segment rows')
+    boundary = value.get('boundary_snapshots')
+    if boundary is not None:
+        if (type(boundary) is not dict or 'keys' not in boundary or 'logical_row' not in boundary or
+                type(boundary['logical_row']) is not int or boundary['logical_row'] < 0 or
+                type(boundary['keys']) is not list or not boundary['keys'] or
+                any(type(key) is not str or not key for key in boundary['keys'])):
+            raise ValueError('invalid boundary_snapshots declaration')
     return value
 
 
@@ -130,6 +137,48 @@ def bank_rows(receipt_value: dict, output: Path):
         yield row, data[offset:offset + stride]
 
 
+def boundary_row_index(boundary_record: dict, geometry: dict) -> tuple:
+    """Map the declared logical row into one captured boundary bank.
+
+    Returns ``(row_index, mapping)`` where ``mapping`` is one of
+    ``authored``, ``logical``, ``physical``, ``terminal``, ``prompt_wide`` or
+    ``unresolved``. ``unresolved`` means no frozen provenance was available
+    and the captured shape matched neither the prompt-wide row count nor the
+    final chunk's logical/physical rows, so no row may be selected without
+    guessing.
+    """
+    rows = int(boundary_record['rows'])
+    requested = boundary_record['requested_logical_row']
+    final_chunk = geometry['chunks'][-1]
+    logical = int(final_chunk['logical_rows'])
+    physical = int(final_chunk['physical_rows'])
+    prompt_wide = sum(int(chunk['logical_rows']) for chunk in geometry['chunks'])
+    authored = boundary_record.get('authored_token_rows')
+    if authored:
+        requests = authored.get('requests', [])
+        if len(requests) == 1:
+            record = requests[0]
+            prefix_rows = int(record.get('prefix_rows', 0))
+            if 0 <= requested - prefix_rows < rows:
+                return requested - prefix_rows, 'authored'
+    # A prompt-wide publication is the whole-request bank: the boundary row is
+    # its declared logical coordinate directly.
+    if rows == prompt_wide:
+        if 0 <= requested < rows:
+            return requested, 'prompt_wide'
+    if rows == logical:
+        index = logical - 1
+        if int(final_chunk['token_offset']) + index == requested:
+            return index, 'logical'
+    if rows == physical:
+        index = logical - 1
+        if int(final_chunk['token_offset']) + index == requested:
+            return index, 'physical'
+    if rows == 1:
+        return 0, 'terminal'
+    return -1, 'unresolved'
+
+
 def first_byte_difference(a: bytes, b: bytes) -> int:
     """Return the byte offset of the first differing byte, or -1 when identical."""
     if len(a) != len(b):
@@ -160,7 +209,8 @@ def scheduler_receipt(output: Path) -> dict:
     return found
 
 
-def verify(arms: list[tuple[int, Path]]) -> dict:
+def verify(arms: list[tuple[int, Path]], boundary_keys: list | None = None,
+           chunk_sizes=CHUNK_SIZES, r8_banks=None) -> dict:
     """Compare complete arms and record any arm without a receipt as rejected.
 
     Every requested arm is reported. An arm whose observer exited before
@@ -169,8 +219,8 @@ def verify(arms: list[tuple[int, Path]]) -> dict:
     submitted a geometry. Only complete arms participate in byte comparison
     over genuinely distinct submitted geometries.
     """
-    if sorted(bucket for bucket, _ in arms) != sorted(CHUNK_SIZES):
-        raise ValueError('chunk invariance requires exactly the 512/1024/4096 arms')
+    if sorted(bucket for bucket, _ in arms) != sorted(chunk_sizes):
+        raise ValueError(f'chunk invariance requires exactly the {sorted(chunk_sizes)} arms')
     observed = {}
     rows_by_arm = {}
     banks_by_arm = {}
@@ -240,6 +290,20 @@ def verify(arms: list[tuple[int, Path]]) -> dict:
     verdict = {'schema': 'llaminar.deepseek4-chunk-invariance-result.v1', 'identical': True,
                'prompt_ids_sha256': next(iter(prompt_hashes.values())),
                'banks_sha256': byte_hashes, 'arms': {}}
+    # Non-perturbation control: an instrumented arm that declares boundary
+    # snapshots must still reproduce the original r8 full-vocabulary bank bytes.
+    if r8_banks:
+        for bucket in sorted(r8_banks):
+            if bucket not in byte_hashes:
+                verdict.setdefault('r8_checksum_control', {})[str(bucket)] = {
+                    'status': 'missing_arm', 'expected': r8_banks[bucket]}
+            elif byte_hashes[bucket] != r8_banks[bucket]:
+                verdict.setdefault('r8_checksum_control', {})[str(bucket)] = {
+                    'status': 'mismatch', 'expected': r8_banks[bucket],
+                    'observed': byte_hashes[bucket]}
+            else:
+                verdict.setdefault('r8_checksum_control', {})[str(bucket)] = {
+                    'status': 'match', 'sha256': byte_hashes[bucket]}
     # Group arms by their actual submitted chunk geometry; only arms whose
     # submitted geometry is genuinely distinct may be compared. An arm that
     # collapsed onto the reference geometry is recorded separately, never
@@ -265,7 +329,7 @@ def verify(arms: list[tuple[int, Path]]) -> dict:
     if len(verdict['compared_arms']) < 2:
         # No pair of arms submitted genuinely distinct geometries: nothing may
         # be compared and the gate reports the collapse instead of comparing.
-        verdict['requested_chunk_sizes'] = list(CHUNK_SIZES)
+        verdict['requested_chunk_sizes'] = list(chunk_sizes)
         verdict['fully_admitted_chunk_sizes'] = [bucket for bucket, geometry in observed.items()
                                                  if geometry['fully_admitted']]
         verdict['actual_admitted_max'] = max(geometry['actual_max_bucket']
@@ -292,7 +356,9 @@ def verify(arms: list[tuple[int, Path]]) -> dict:
                                                    banks_by_arm[bucket], reference_banks):
             if payload == reference_payload:
                 continue
-            differing_words += sum(a != b for a, b in zip(payload, reference_payload)) // 4
+            differing_words += sum(
+                payload[i:i + 4] != reference_payload[i:i + 4]
+                for i in range(0, len(payload), 4))
             if first is None:
                 first = (row, payload, reference_payload)
         if first is None:
@@ -315,7 +381,7 @@ def verify(arms: list[tuple[int, Path]]) -> dict:
         verdict.setdefault('differing_words', {})[str(bucket)] = differing_words
     for bucket, geometry in observed.items():
         verdict['arms'][str(bucket)] = geometry
-    verdict['requested_chunk_sizes'] = list(CHUNK_SIZES)
+    verdict['requested_chunk_sizes'] = list(chunk_sizes)
     verdict['fully_admitted_chunk_sizes'] = [bucket for bucket, geometry in observed.items()
                                              if geometry['fully_admitted']]
     verdict['actual_admitted_max'] = max(geometry['actual_max_bucket']
@@ -332,12 +398,170 @@ def verify(arms: list[tuple[int, Path]]) -> dict:
             'chunks': geometry_value['chunks'],
             'scheduler': geometry_value.get('scheduler'),
         }
+    # A boundary request is verified across exactly the arms that submitted
+    # genuinely distinct geometries (the compared pair). Arms that were
+    # rejected or collapsed onto another geometry are listed but must not block
+    # or silently join the matched boundary pair. When the CLI did not name
+    # explicit keys, the resolved keys declared in the arms' receipts are
+    # canonical (the observer resolves {first}/{mid}/{last} against the actual
+    # GGUF block count).
+    if boundary_keys is None:
+        boundary_keys = next((receipt['boundary_request']['keys']
+                              for _, receipt in
+                              ((bucket, receipt(output))
+                               for bucket, output in complete_arms)
+                              if receipt.get('boundary_request')),
+                             None)
+    if boundary_keys:
+        compared = [bucket for bucket in verdict.get('compared_arms', [])]
+        complete = {bucket: receipt(output) for bucket, output in complete_arms}
+        if len(compared) < 2:
+            verdict['boundary'] = {'status': 'not_comparable',
+                                   'reason': 'fewer than two compared arms'}
+        else:
+            captured = {bucket: [record.get('key') for record in
+                                 complete[bucket]['case'].get('boundary_snapshots', [])
+                                 if record.get('present')]
+                        for bucket in compared}
+            absent = {str(bucket): [record for record in
+                                    complete[bucket]['case'].get('boundary_snapshots', [])
+                                    if not record.get('present')]
+                      for bucket in compared}
+            excluded = sorted([bucket for bucket, _ in arms if bucket not in compared])
+            # The retained serving family may not publish every declared key
+            # (e.g. a fused stage never became an independent snapshot node).
+            # Absent keys are recorded as absence evidence; the intersection is
+            # still compared. Only zero comparable keys is not comparable.
+            comparable = [key for key in boundary_keys
+                          if all(key in captured_for_arm for captured_for_arm in captured.values())]
+            if not comparable:
+                verdict['boundary'] = {
+                    'status': 'not_comparable',
+                    'reason': 'no declared boundary key was captured by every compared arm',
+                    'captured': {str(bucket): keys for bucket, keys in captured.items()},
+                    'absent': absent,
+                    'declared': boundary_keys,
+                    'excluded_arms': excluded}
+            else:
+                geometry_by_arm = {bucket: complete[bucket]['chunk_geometry']
+                                   for bucket in compared}
+                arm_dirs = {bucket: output for bucket, output in complete_arms
+                            if bucket in compared}
+                boundary_result = boundary_comparison(
+                    {bucket: complete[bucket] for bucket in compared},
+                    arm_dirs, geometry_by_arm, comparable)
+                boundary_result['excluded_arms'] = excluded
+                boundary_result['declared_keys'] = boundary_keys
+                boundary_result['not_captured_keys'] = [key for key in boundary_keys
+                                                        if key not in comparable]
+                boundary_result['absent_evidence'] = absent
+                verdict['boundary'] = boundary_result
+    else:
+        verdict['boundary'] = {'status': 'not_requested'}
     return verdict
+
+
+def boundary_comparison(receipts: dict, arm_dirs: dict, geometry_by_arm: dict,
+                         expected_keys) -> dict:
+    """Compare the declared boundary rows across the compared arms.
+
+    Each key is compared as its captured-bank row that maps to the declared
+    logical row. Keys whose mapping is unresolved in any arm are recorded as
+    ``unresolved`` and are never compared as if they were observed. The report
+    orders keys by declaration order and marks the first sampled difference;
+    keys before it form the last sampled equal depth.
+    """
+    result = {'keys': {}, 'first_boundary_difference': None,
+              'last_sampled_equal': [], 'all_sampled_equal': True}
+    by_arm = {}
+    for bucket, receipt in receipts.items():
+        boundary = {}
+        for record in receipt['case'].get('boundary_snapshots', []):
+            key = record['key']
+            artifact = arm_dirs[bucket] / (record.get('artifact') or '')
+            if not record.get('present') or not artifact.exists():
+                boundary[key] = {'present': False,
+                                 'reason': 'missing artifact' if record.get('present') else 'not captured'}
+                continue
+            boundary[key] = record
+        by_arm[bucket] = boundary
+    for key in expected_keys:
+        records = {}
+        for bucket, boundary in by_arm.items():
+            records[bucket] = boundary.get(key)
+        missing = [bucket for bucket, record in records.items()
+                   if not record or not record.get('present')]
+        if missing:
+            result['keys'][key] = {'status': 'missing',
+                                   'arms': {str(bucket): records[bucket] for bucket in records}}
+            continue
+        resolved = {}
+        for bucket, record in records.items():
+            row_index, mapping = boundary_row_index(
+                {'rows': record['rows'], 'requested_logical_row': record['requested_logical_row'],
+                 'authored_token_rows': record.get('authored_token_rows')},
+                geometry_by_arm[bucket])
+            resolved[bucket] = (row_index, mapping, record)
+        if any(mapping == 'unresolved' for _, mapping, _ in resolved.values()):
+            result['keys'][key] = {
+                'status': 'unresolved',
+                'arms': {str(bucket): {'mapping': mapping, 'rows': record['rows'],
+                                       'requested_logical_row': record['requested_logical_row']}
+                         for bucket, (_, mapping, record) in resolved.items()}}
+            continue
+        payloads = {}
+        for bucket, (row_index, mapping, record) in resolved.items():
+            artifact = arm_dirs[bucket] / (record['artifact'] or '')
+            data = artifact.read_bytes()
+            cols = int(record['cols'])
+            row_bytes = data[row_index * cols * 4:(row_index + 1) * cols * 4]
+            if len(row_bytes) != cols * 4:
+                raise ValueError(f'boundary {key} arm {bucket} row slice is truncated')
+            payloads[bucket] = row_bytes
+        reference_bucket = min(payloads)
+        entry = {'status': 'equal', 'rows': {str(bucket): int(record['rows'])
+                                             for bucket, (_, _, record) in resolved.items()},
+                 'mapping': resolved[reference_bucket][1],
+                 'equal': True}
+        differing = {bucket: payloads[bucket] for bucket in payloads
+                     if payloads[bucket] != payloads[reference_bucket]}
+        if differing:
+            entry['equal'] = False
+            result['all_sampled_equal'] = False
+            bucket = min(differing)
+            byte_offset = first_byte_difference(payloads[reference_bucket], differing[bucket])
+            # Align to the actual float word boundary so the reported value is
+            # the first differing word, never a misaligned byte-span.
+            word_offset = (byte_offset // 4) * 4
+            word_index = word_offset // 4
+            entry['first_word_difference'] = {
+                'arm_a': reference_bucket, 'arm_b': bucket,
+                'word_index': word_index,
+                'value_a': struct.unpack('<f', payloads[reference_bucket][word_offset:word_offset + 4])[0],
+                'value_b': struct.unpack('<f', differing[bucket][word_offset:word_offset + 4])[0],
+                'bits_a': payloads[reference_bucket][word_offset:word_offset + 4].hex(),
+                'bits_b': differing[bucket][word_offset:word_offset + 4].hex()}
+            entry['differing_words'] = sum(
+                payloads[reference_bucket][i:i + 4] != differing[bucket][i:i + 4]
+                for i in range(0, len(payloads[reference_bucket]), 4))
+            if result['first_boundary_difference'] is None:
+                result['first_boundary_difference'] = {'key': key, **entry['first_word_difference']}
+        else:
+            result['last_sampled_equal'].append(key)
+        result['keys'][key] = entry
+    return result
 
 
 def gate(receipt_path: Path, verdict: dict) -> int:
     """Write the verdict and return the process exit status."""
     receipt_path.write_text(json.dumps(verdict, indent=2) + '\n')
+    if verdict.get('boundary') and verdict['boundary'].get('status') == 'not_comparable':
+        print('BOUNDARY NOT COMPARABLE:', json.dumps(verdict['boundary'], indent=2))
+        return 3
+    if any(entry.get('status') == 'mismatch'
+           for entry in verdict.get('r8_checksum_control', {}).values()):
+        print('R8 NON-PERTURBATION CONTROL FAILED:', json.dumps(verdict['r8_checksum_control']))
+        return 4
     if not verdict['identical']:
         print('CHUNK INVARIANCE FAILED:', json.dumps(verdict['first_difference'], indent=2))
         return 1
@@ -347,7 +571,8 @@ def gate(receipt_path: Path, verdict: dict) -> int:
         return 2
     print('CHUNK INVARIANCE IDENTICAL: full-vocabulary banks match byte for byte across '
           f'{verdict["compared_arms"]}')
-    if verdict['fully_admitted_chunk_sizes'] != list(CHUNK_SIZES):
+    requested = verdict.get('requested_chunk_sizes', list(CHUNK_SIZES))
+    if verdict['fully_admitted_chunk_sizes'] != list(requested):
         print(f"REQUESTED CHUNK SIZE NOT FULLY ADMITTED: "
               f"admitted={verdict['fully_admitted_chunk_sizes']} "
               f"actual_max={verdict['actual_admitted_max']}")
@@ -364,18 +589,29 @@ def main(argv=None) -> int:
     run_parser.add_argument('--launcher', default='', help='space-separated launcher prefix (e.g. docker run ...)')
     run_parser.add_argument('--engine-args', default='',
                             help='engine arguments after the tool separator, as one quoted string')
+    run_parser.add_argument('--chunk-sizes', default='512,1024,4096',
+                            help='comma-separated requested chunk caps (default 512,1024,4096)')
     verify_parser = sub.add_parser('verify', help='compare three completed arms')
     verify_parser.add_argument('--arm', action='append', nargs=2, metavar=('BUCKET', 'DIR'),
                                required=True)
+    verify_parser.add_argument('--boundary-key', action='append', dest='boundary_keys',
+                               help='declared boundary snapshot key (repeatable, ordered)')
+    verify_parser.add_argument('--chunk-sizes', default='512,1024,4096',
+                               help='comma-separated requested chunk caps (default 512,1024,4096)')
+    verify_parser.add_argument('--r8-bank', action='append', nargs=2, metavar=('BUCKET', 'SHA256'),
+                               help='sealed r8 bank checksum for the non-perturbation control')
     verify_parser.add_argument('--verdict', required=True, type=Path)
     args = parser.parse_args(argv)
     if args.command == 'run':
         authored = descriptor(args.workload)
         engine_args = shlex.split(args.engine_args) if args.engine_args else []
+        chunk_sizes = tuple(int(part) for part in args.chunk_sizes.split(',') if part)
+        if not chunk_sizes or any(bucket not in (512, 1024, 4096) for bucket in chunk_sizes):
+            raise ValueError('chunk sizes must be a non-empty subset of 512/1024/4096')
         args.output.mkdir(parents=True, exist_ok=False)
         failed = False
         launcher = args.launcher
-        for bucket in CHUNK_SIZES:
+        for bucket in chunk_sizes:
             arm = args.output / f'bucket-{bucket}'
             if run_one(args.binary, authored, arm, bucket, engine_args, launcher) != 0:
                 failed = True
@@ -383,7 +619,12 @@ def main(argv=None) -> int:
         return 1 if failed else 0
     if args.command == 'verify':
         arms = [(int(bucket), Path(directory)) for bucket, directory in args.arm]
-        return gate(args.verdict, verify(arms))
+        boundary_keys = list(args.boundary_keys) if args.boundary_keys else None
+        chunk_sizes = tuple(int(part) for part in args.chunk_sizes.split(',') if part)
+        if not chunk_sizes or any(bucket not in (512, 1024, 4096) for bucket in chunk_sizes):
+            raise ValueError('chunk sizes must be a non-empty subset of 512/1024/4096')
+        r8_banks = {int(bucket): sha256 for bucket, sha256 in (args.r8_bank or [])}
+        return gate(args.verdict, verify(arms, boundary_keys, chunk_sizes, r8_banks))
     return 2
 
 

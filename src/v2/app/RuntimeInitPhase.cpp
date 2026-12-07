@@ -307,20 +307,22 @@ namespace llaminar2
     }
 
     RuntimeInitResult RuntimeInitPhase::execute(OrchestrationConfig &config,
-                                                int &argc, char **&argv)
+                                                int &argc, char **&argv,
+                                                RunnerPreInitialize pre_initialize)
     {
-        return executeWithLifetime(config,argc,argv,MPIProcessSession::initialize(argc,argv));
+        return executeWithLifetime(config,argc,argv,MPIProcessSession::initialize(argc,argv),
+            std::move(pre_initialize));
     }
 
     RuntimeInitResult RuntimeInitPhase::executeInSession(OrchestrationConfig& config,int& argc,char**& argv,
-        const MPIProcessSession& original)
+        const MPIProcessSession& original, RunnerPreInitialize pre_initialize)
     {
         if (!original.ownsMPI()) throw std::invalid_argument("Runtime initialization requires its original owned MPI process session");
-        return executeWithLifetime(config,argc,argv,MPIProcessSession{});
+        return executeWithLifetime(config,argc,argv,MPIProcessSession{},std::move(pre_initialize));
     }
 
     RuntimeInitResult RuntimeInitPhase::executeWithLifetime(OrchestrationConfig& config,int& argc,char**& argv,
-        MPIProcessSession session)
+        MPIProcessSession session, RunnerPreInitialize pre_initialize)
     {
         // The parameter owns finalization for ordinary entry. Borrowed entry
         // leaves it empty while its caller retains the sole canonical owner.
@@ -428,7 +430,14 @@ namespace llaminar2
             {
                 auto factory = createOrchestrationRunnerFactory(mpi_ctx);
                 runner = factory->createFromOrchestrationConfig(config);
-                return runner != nullptr;
+                if (!runner)
+                    return false;
+                // Diagnostic boundary: declare snapshot topology before the
+                // runner admits graphics families. Ordinary frontends leave
+                // the callback empty and never enter this branch.
+                if (pre_initialize)
+                    pre_initialize(*runner);
+                return true;
             });
             if (config.dry_run)
                 return runDryRunPreflight(*runner, mpi_ctx->rank(), std::cout)

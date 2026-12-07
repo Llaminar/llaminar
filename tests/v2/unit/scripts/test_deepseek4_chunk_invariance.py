@@ -350,5 +350,217 @@ class GateTests(unittest.TestCase):
             self.assertEqual(code, 1)
 
 
+class BoundaryTests(unittest.TestCase):
+    """Device-free boundary-row mapping and cross-arm comparison."""
+
+    def boundary_arm(self, bucket, geom, records):
+        """Write one arm whose receipt carries authored boundary records."""
+        digest = prompt_digest()
+        directory = arm(bucket, digest, BANK_A, geom=geom)
+        case_path = directory / 'logits.json'
+        value = json.loads(case_path.read_text())
+        value['case']['boundary_snapshots'] = records
+        case_path.write_text(json.dumps(value))
+        return directory
+
+    def test_boundary_row_index_uses_final_chunk_logical_rows(self):
+        geom = geometry(bucket=512,
+                        chunk={'chunk_index': 0, 'token_offset': 0,
+                               'logical_rows': 10, 'physical_rows': 512})
+        record = {'rows': 10, 'cols': 4, 'requested_logical_row': 9,
+                  'authored_token_rows': None}
+        # A single-chunk fixture is both prompt-wide and chunk-logical; the
+        # prompt-wide mapping is preferred and indexes the same boundary row.
+        self.assertEqual(ci.boundary_row_index(record, geom), (9, 'prompt_wide'))
+
+    def test_boundary_row_index_uses_authored_prefix_rows(self):
+        geom = geometry(bucket=1024,
+                        chunk={'chunk_index': 0, 'token_offset': 0,
+                               'logical_rows': 10, 'physical_rows': 1024})
+        record = {'rows': 10, 'cols': 4, 'requested_logical_row': 12977,
+                  'authored_token_rows': {'requests': [
+                      {'prefix_rows': 12968, 'live_rows': 10,
+                       'row_offset': 0, 'row_capacity': 10,
+                       'payload_row_offset': 0}]}}
+        self.assertEqual(ci.boundary_row_index(record, geom), (9, 'authored'))
+
+    def test_boundary_row_index_unresolved_when_shape_matches_neither(self):
+        geom = geometry(bucket=512,
+                        chunk={'chunk_index': 0, 'token_offset': 0,
+                               'logical_rows': 10, 'physical_rows': 512})
+        record = {'rows': 33, 'cols': 4, 'requested_logical_row': 9,
+                  'authored_token_rows': None}
+        self.assertEqual(ci.boundary_row_index(record, geom), (-1, 'unresolved'))
+
+    def test_boundary_comparison_reports_first_differing_key(self):
+        digest = prompt_digest()
+        geom_512 = geometry(bucket=512,
+                            chunk={'chunk_index': 0, 'token_offset': 0,
+                                   'logical_rows': 10, 'physical_rows': 512})
+        geom_1024 = geometry(bucket=1024,
+                             chunk={'chunk_index': 0, 'token_offset': 0,
+                                    'logical_rows': 10, 'physical_rows': 1024})
+        # 10 rows x 4 cols; row 9 differs by one word between arms.
+        words_equal = bank(0.0, 0.0, 0.0, 0.0)
+        words_diff = bank(0.0, 0.0, 0.0, 1.5)
+        # Captured banks are 10 rows x 4 cols = 160 bytes; row 9 is the
+        # declared boundary row (requested logical row 9).
+        payload_a = bank(*([0.25] * 36 + [0.5] * 4))
+        payload_b = bank(*([0.25] * 36 + [-3.0] * 4))
+        records = [
+            {'key': 'layer{first}_ATTENTION_NORM', 'present': True, 'rows': 10,
+             'cols': 4, 'requested_logical_row': 9, 'authored_token_rows': None,
+             'artifact': 'boundary/boundary-layer0_ATTENTION_NORM.f32'},
+            {'key': 'layer{last}_ATTENTION_NORM', 'present': True, 'rows': 10,
+             'cols': 4, 'requested_logical_row': 9, 'authored_token_rows': None,
+             'artifact': 'boundary/boundary-layer9_ATTENTION_NORM.f32'},
+        ]
+        dir_a = self.boundary_arm(512, geom_512, records)
+        dir_b = self.boundary_arm(1024, geom_1024, records)
+        for directory, payload in ((dir_a, payload_a), (dir_b, payload_b)):
+            (directory / 'boundary').mkdir(parents=True, exist_ok=True)
+            (directory / 'boundary' / 'boundary-layer0_ATTENTION_NORM.f32').write_bytes(payload)
+            (directory / 'boundary' / 'boundary-layer9_ATTENTION_NORM.f32').write_bytes(payload)
+        rejected = Path(tempfile.mkdtemp(prefix='ci-boundary-rejected-4096-'))
+        (rejected.parent / 'bucket-4096.tail.txt').write_text('exit 1')
+        arms = [(512, dir_a), (1024, dir_b), (4096, rejected)]
+        verdict = ci.verify(arms, boundary_keys=['layer{first}_ATTENTION_NORM',
+                                                 'layer{last}_ATTENTION_NORM'])
+        self.assertEqual(verdict['boundary']['excluded_arms'], [4096])
+        self.assertEqual(verdict['boundary']['first_boundary_difference']['key'],
+                         'layer{first}_ATTENTION_NORM')
+        self.assertEqual(verdict['boundary']['first_boundary_difference']['word_index'], 0)
+        self.assertEqual(verdict['boundary']['first_boundary_difference']['value_a'], 0.5)
+        self.assertEqual(verdict['boundary']['first_boundary_difference']['value_b'], -3.0)
+        self.assertEqual(verdict['boundary']['last_sampled_equal'], [])
+
+    def test_boundary_comparison_all_equal_records_last_sampled_equal(self):
+        digest = prompt_digest()
+        geom_512 = geometry(bucket=512,
+                            chunk={'chunk_index': 0, 'token_offset': 0,
+                                   'logical_rows': 10, 'physical_rows': 512})
+        geom_1024 = geometry(bucket=1024,
+                             chunk={'chunk_index': 0, 'token_offset': 0,
+                                    'logical_rows': 10, 'physical_rows': 1024})
+        payload = bank(*([0.25] * 36 + [0.5] * 4))
+        records = [
+            {'key': 'layer{first}_ATTENTION_NORM', 'present': True, 'rows': 10,
+             'cols': 4, 'requested_logical_row': 9, 'authored_token_rows': None,
+             'artifact': 'boundary/boundary-layer0_ATTENTION_NORM.f32'},
+            {'key': 'layer{last}_ATTENTION_NORM', 'present': True, 'rows': 10,
+             'cols': 4, 'requested_logical_row': 9, 'authored_token_rows': None,
+             'artifact': 'boundary/boundary-layer9_ATTENTION_NORM.f32'},
+        ]
+        dir_a = self.boundary_arm(512, geom_512, records)
+        dir_b = self.boundary_arm(1024, geom_1024, records)
+        for directory in (dir_a, dir_b):
+            (directory / 'boundary').mkdir(parents=True, exist_ok=True)
+            (directory / 'boundary' / 'boundary-layer0_ATTENTION_NORM.f32').write_bytes(payload)
+            (directory / 'boundary' / 'boundary-layer9_ATTENTION_NORM.f32').write_bytes(payload)
+        rejected = Path(tempfile.mkdtemp(prefix='ci-boundary-rejected-4096-'))
+        (rejected.parent / 'bucket-4096.tail.txt').write_text('exit 1')
+        arms = [(512, dir_a), (1024, dir_b), (4096, rejected)]
+        verdict = ci.verify(arms, boundary_keys=['layer{first}_ATTENTION_NORM',
+                                                 'layer{last}_ATTENTION_NORM'])
+        self.assertEqual(verdict['boundary']['excluded_arms'], [4096])
+        self.assertIsNone(verdict['boundary']['first_boundary_difference'])
+        self.assertEqual(verdict['boundary']['last_sampled_equal'],
+                         ['layer{first}_ATTENTION_NORM', 'layer{last}_ATTENTION_NORM'])
+        self.assertTrue(verdict['boundary']['all_sampled_equal'])
+
+
+class R8ChecksumControlTests(unittest.TestCase):
+    def test_r8_mismatch_fails_gate_with_code_4(self):
+        digest = prompt_digest()
+        arms = [(512, arm(512, digest, BANK_A)),
+                (1024, arm(1024, digest, BANK_A,
+                           geom=geometry(bucket=1024,
+                                         chunk={'chunk_index': 0, 'token_offset': 0,
+                                                'logical_rows': 10, 'physical_rows': 1024}))),
+                (4096, arm(4096, digest, BANK_A,
+                           geom=geometry(bucket=4096,
+                                         chunk={'chunk_index': 0, 'token_offset': 0,
+                                                'logical_rows': 10, 'physical_rows': 4096})))]
+        verdict = ci.verify(arms, r8_banks={512: '0' * 64, 1024: ci.sha256(BANK_A)})
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(ci.gate(Path(tmp) / 'v.json', verdict), 4)
+        self.assertEqual(verdict['r8_checksum_control']['512']['status'], 'mismatch')
+        self.assertEqual(verdict['r8_checksum_control']['1024']['status'], 'match')
+
+    def test_r8_match_is_non_perturbation_proof(self):
+        digest = prompt_digest()
+        arms = [(512, arm(512, digest, BANK_A)),
+                (1024, arm(1024, digest, BANK_A,
+                           geom=geometry(bucket=1024,
+                                         chunk={'chunk_index': 0, 'token_offset': 0,
+                                                'logical_rows': 10, 'physical_rows': 1024}))),
+                (4096, arm(4096, digest, BANK_A,
+                           geom=geometry(bucket=4096,
+                                         chunk={'chunk_index': 0, 'token_offset': 0,
+                                                'logical_rows': 10, 'physical_rows': 4096})))]
+        verdict = ci.verify(arms, r8_banks={512: ci.sha256(BANK_A), 1024: ci.sha256(BANK_A)})
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(ci.gate(Path(tmp) / 'v.json', verdict), 0)
+        self.assertEqual(verdict['r8_checksum_control']['512']['status'], 'match')
+
+
+class PromptWideBoundaryTests(unittest.TestCase):
+    def boundary_arm(self, bucket, geom, records):
+        """Write one arm whose receipt carries authored boundary records."""
+        digest = prompt_digest()
+        directory = arm(bucket, digest, BANK_A, geom=geom)
+        case_path = directory / 'logits.json'
+        value = json.loads(case_path.read_text())
+        value['case']['boundary_snapshots'] = records
+        case_path.write_text(json.dumps(value))
+        return directory
+
+    def test_prompt_wide_mapping_matches_r8_12978_row_bank(self):
+        """A prompt-wide 12978-row publication indexes the boundary row directly."""
+        chunks_512 = [
+            {'chunk_index': i, 'token_offset': i * 512, 'logical_rows': 512,
+             'physical_rows': 512} for i in range(25)
+        ] + [{'chunk_index': 25, 'token_offset': 12800, 'logical_rows': 178,
+              'physical_rows': 256}]
+        geom = {'schema': ci.GEOMETRY_SCHEMA, 'history_id': 'a1', 'geometry_verified': True,
+                'requested_max_bucket': 512, 'actual_max_bucket': 512, 'fully_admitted': True,
+                'ladder': [256, 512], 'logical_rows': 12978, 'chunks': chunks_512,
+                'native_devices': ['CUDA:0'], 'native_replay_required': True,
+                'native_replay_observed': True}
+        record = {'rows': 12978, 'cols': 16384, 'requested_logical_row': 12977,
+                  'authored_token_rows': None}
+        self.assertEqual(ci.boundary_row_index(record, geom), (12977, 'prompt_wide'))
+
+    def test_absent_boundary_keys_still_compare_intersection(self):
+        digest = prompt_digest()
+        geom_512 = geometry(bucket=512,
+                            chunk={'chunk_index': 0, 'token_offset': 0,
+                                   'logical_rows': 10, 'physical_rows': 512})
+        geom_1024 = geometry(bucket=1024,
+                             chunk={'chunk_index': 0, 'token_offset': 0,
+                                    'logical_rows': 10, 'physical_rows': 1024})
+        payload = bank(*([0.25] * 36 + [0.5] * 4))
+        records = [
+            {'key': 'layer{first}_ATTENTION_NORM', 'present': False, 'reason': 'not_captured',
+             'requested_logical_row': 9},
+            {'key': 'LM_HEAD', 'present': True, 'rows': 1, 'cols': 8,
+             'requested_logical_row': 9, 'authored_token_rows': None,
+             'artifact': 'boundary/boundary-LM_HEAD.f32'},
+        ]
+        dir_a = self.boundary_arm(512, geom_512, records)
+        dir_b = self.boundary_arm(1024, geom_1024, records)
+        for directory in (dir_a, dir_b):
+            (directory / 'boundary').mkdir(parents=True, exist_ok=True)
+            (directory / 'boundary' / 'boundary-LM_HEAD.f32').write_bytes(payload)
+        rejected = Path(tempfile.mkdtemp(prefix='ci-boundary-rejected-4096-'))
+        (rejected.parent / 'bucket-4096.tail.txt').write_text('exit 1')
+        verdict = ci.verify([(512, dir_a), (1024, dir_b), (4096, rejected)],
+                            boundary_keys=['layer{first}_ATTENTION_NORM', 'LM_HEAD'])
+        self.assertEqual(verdict['boundary']['not_captured_keys'],
+                         ['layer{first}_ATTENTION_NORM'])
+        self.assertEqual(verdict['boundary']['keys']['LM_HEAD']['status'], 'equal')
+        self.assertTrue(verdict['boundary']['all_sampled_equal'])
+
+
 if __name__ == '__main__':
     unittest.main()

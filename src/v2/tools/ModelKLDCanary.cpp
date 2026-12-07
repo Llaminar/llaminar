@@ -36,6 +36,8 @@
 #include "ModelKLDQFNOwner.h"
 #include "execution/runner/RankInitializationLifecycle.h"
 #include "loaders/ModelContext.h"
+#include "loaders/ModelLoader.h"
+#include "planning/GraphSnapshotMemoryCapacity.h"
 #include "loaders/PreparedWeightStore.h"
 #include "loaders/ExpertGemmRegistry.h"
 #include "execution/moe/ExpertShardSourceSelection.h"
@@ -49,6 +51,8 @@
 #include "utils/Sha256.h"
 #include <array>
 #include <charconv>
+#include <cctype>
+#include <functional>
 #include <map>
 #include <set>
 #include <span>
@@ -458,7 +462,8 @@ json verifyChunkGeometry(const std::vector<PerfStatRecord> &records, int prompt_
  * @throws std::runtime_error For failed publication, changed commit semantics or incomplete output.
  */
 json observeFrozenHistory(IOrchestrationRunner &runner, const json &history, const std::filesystem::path &output,
-    bool observeQFN = false)
+    bool observeQFN = false,
+    std::function<void(IOrchestrationRunner &, json &)> after_prefill = {})
 {
     const auto prompt = history.at("prompt_ids").get<std::vector<int32_t>>();
     const auto continuation = history.at("continuation_ids").get<std::vector<int32_t>>();
@@ -478,6 +483,14 @@ json observeFrozenHistory(IOrchestrationRunner &runner, const json &history, con
     json phase_timings=json::array({{{"row_id",rows.back().at("row_id")},{"phase","prefill"},
         {"original_input_tokens",prompt.size()},
         {"host_wall_ns",prefill_observation.at("diagnostic_host_phase_ns")}}});
+    json boundary_rows = json::array();
+    if (after_prefill)
+    {
+        // The snapshot map holds the last prefill publication. Capture the
+        // declared boundary values here, before a forced decode forward can
+        // replace the final-bucket values with one-row decode publications.
+        after_prefill(runner, boundary_rows);
+    }
     for (std::size_t i=0;i<continuation.size();++i)
     {
         const auto decode_begin = std::chrono::steady_clock::now();
@@ -504,13 +517,16 @@ json observeFrozenHistory(IOrchestrationRunner &runner, const json &history, con
     // The first Pending teacher only stages a token; it is deliberately not
     // labeled as a completed decode. Every timed row uses the existing host
     // logits join, including its diagnostic D2H, without another native probe.
-    return {{"history_id",name},{"logits_file",path.string()},{"rows",rows},
+    json result_value = {{"history_id",name},{"logits_file",path.string()},{"rows",rows},
         {"diagnostic_phase_timings",{{"clock","steady_clock"},{"unit","nanoseconds"},
             {"scope","original_runner_call_through_existing_host_logits_join"},
             {"includes_diagnostic_full_vocabulary_d2h",true},
             {"includes_reset_validation_or_file_io",false},
             {"lookup_stall_timing",false},{"release_throughput_qualified",false},
             {"phases",std::move(phase_timings)}}}};
+    if (after_prefill)
+        result_value["boundary_snapshots"] = std::move(boundary_rows);
+    return result_value;
 }
 
 /**
@@ -691,7 +707,8 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
             requireQFN(prepared.succeeded(),"QFN original discovery artifact initialization failed");
         }
         auto startup=original_process_session
-            ? RuntimeInitPhase().executeInSession(config,engine_argc,engine_argv,*original_process_session)
+            ? RuntimeInitPhase().executeInSession(config,engine_argc,engine_argv,
+                *original_process_session, RuntimeInitPhase::RunnerPreInitialize{})
             : RuntimeInitPhase().execute(config,engine_argc,engine_argv);
         if(observed_pipeline && !std::holds_alternative<AppContext>(startup)) {
             // Selection admitted no model on this original rank. Retain its
@@ -954,6 +971,175 @@ int runDeepSeekV4Observer(const json &workload, const std::filesystem::path &out
 
 
 /**
+ * @brief Read one requested graph-stable snapshot and publish its raw words.
+ *
+ * The snapshot callback has already published a host-visible FP32 view for the
+ * requested semantic key (logical-row projected). This helper copies the full
+ * value, records exact layout, and writes the raw words to the output boundary
+ * namespace for later cross-arm byte comparison. It never re-enters the graph
+ * or re-executes anything.
+ *
+ * @param key Requested semantic snapshot key.
+ * @param info Captured publication view; empty means the key was not captured.
+ * @param output Arm artifact root; raw words are written under boundary/.
+ * @return JSON description with rows/cols and raw-word artifact path, or a
+ *         precise absence record.
+ * @throws std::runtime_error For malformed captured data.
+ */
+json captureBoundarySnapshot(const std::string &key, const SnapshotInfo &info,
+                             const std::filesystem::path &output,
+                             int boundary_logical_row)
+{
+    const auto layout = [&]() -> json
+    {
+        return {{"rows", info.rows}, {"cols", info.cols}, {"size", info.size},
+            {"integer", info.isInteger()}, {"publication", static_cast<int>(info.publication)},
+            {"semantic_axis", static_cast<int>(info.semantic_axis)},
+            {"data", info.data != nullptr}};
+    };
+    if (!info)
+        return {{"key", key}, {"present", false}, {"reason", "not_captured"},
+            {"requested_logical_row", boundary_logical_row}};
+    /*
+     * An unexpected captured layout is recorded as precise absence evidence,
+     * never as an observed row and never as a fabricated run. The verifier
+     * will report this key as unresolved/missing instead of comparing bytes
+     * whose coordinates are unknown.
+     */
+    if (info.isInteger() || !info.data || info.size == 0 ||
+        info.rows == 0 || info.cols == 0)
+        return {{"key", key}, {"present", false}, {"reason", "unsupported_layout"},
+            {"requested_logical_row", boundary_logical_row},
+            {"layout", layout()}};
+    const std::size_t words = info.rows * info.cols;
+    if (words != info.size)
+        return {{"key", key}, {"present", false}, {"reason", "changed_size"},
+            {"requested_logical_row", boundary_logical_row},
+            {"expected_words", words}, {"layout", layout()}};
+    const auto safe = [](std::string_view value) {
+        std::string result;
+        for (const char c : value)
+            result += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+        return result;
+    };
+    const std::string leaf = "boundary-" + safe(key) + ".f32";
+    const auto directory = output / "boundary";
+    // create_directories returns false when the directory already exists;
+    // only genuine creation failures or a non-directory occupant are fatal.
+    std::error_code boundary_ec;
+    std::filesystem::create_directories(directory, boundary_ec);
+    if (boundary_ec || !std::filesystem::is_directory(directory))
+        throw std::runtime_error("Chunk-invariance boundary artifact directory cannot be created");
+    const auto path = directory / leaf;
+    const auto bytes = std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(info.data), words * sizeof(float));
+    {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char *>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+        if (!stream) throw std::runtime_error("Cannot write boundary snapshot artifact: " + key);
+    }
+    json intervals = json::array();
+    for (const auto &range : info.row_ownership.intervals)
+        intervals.push_back({{"begin", range.begin}, {"count", range.count}});
+    /*
+     * The captured view carries the logical (real) row count in its 2D shape;
+     * the requested boundary row is the terminal live row, i.e. the final
+     * entry of the per-sequence contiguous prefix. Record the frozen authored
+     * provenance too, when present, so the verifier can prove which physical
+     * rows produced the words without re-querying any live stage.
+     */
+    json authored = nullptr;
+    if (info.authored_token_rows)
+        authored = {{"physical_rows", info.authored_token_rows->physicalRows},
+            {"repeats_per_row", info.authored_token_rows->repeatsPerRow},
+            {"slice_first_row", info.authored_token_rows->sliceFirstRow},
+            {"requests", [&]() {
+                json values = json::array();
+                for (const auto &request : info.authored_token_rows->requests)
+                    values.push_back({{"prefix_rows", request.prefixRows},
+                        {"live_rows", request.liveRows},
+                        {"row_offset", request.rowOffset},
+                        {"row_capacity", request.rowCapacity},
+                        {"payload_row_offset", request.payloadRowOffset},
+                        {"first_required_logical_row", request.firstRequiredLogicalRow}});
+                return values;
+            }()}};
+    return {{"key", key}, {"present", true},
+        {"requested_logical_row", boundary_logical_row},
+        {"rows", info.rows}, {"cols", info.cols}, {"words", words},
+        {"bytes", bytes.size()},
+        {"byte_sha256", *sha256BytesHex(std::string_view(
+            reinterpret_cast<const char *>(bytes.data()), bytes.size()))},
+        {"artifact", std::filesystem::path("boundary") / leaf},
+        {"owned_intervals", intervals},
+        {"authored_token_rows", authored}};
+}
+
+/**
+ * @brief Resolve an exact per-accelerator snapshot capacity from model metadata.
+ * @param model Parsed DeepSeek-V4 GGUF metadata.
+ * @param max_bucket_rows Largest physical bucket that may be captured.
+ * @param keys Requested semantic snapshot keys.
+ * @return Bounded capacity envelope for the parity graph-stable arena.
+ *
+ * The envelope charges each requested key by its worst-case per-row words
+ * (hidden or vocabulary for terminal rows) times the largest retained bucket
+ * width, with a low-overhead safety multiplier and a fixed arena slot margin.
+ * It is deliberately conservative but not open-ended: a request that wants a
+ * huge per-row surface must declare it explicitly instead of growing silently.
+ */
+GraphSnapshotMemoryCapacity boundarySnapshotCapacity(const GGUFModel &model, int max_bucket_rows,
+                                                     const std::vector<std::string> &keys)
+{
+    /*
+     * DSV4's block-activation width is the hyper-connection expansion: the
+     * GGUF embedding_length is the narrow pre-attention width, while every
+     * layer read/write and the head read operate on hc * embedding_length
+     * columns (hyper_connection.count from the model metadata).
+     */
+    const std::size_t hidden = model.embedding_length ? model.embedding_length : 1;
+    std::size_t hc = 1;
+    if (const auto found = model.metadata.find("deepseek4.hyper_connection.count");
+        found != model.metadata.end())
+        hc = std::max<std::size_t>(1, found->second.asUInt32());
+    const std::size_t block_width = hc * hidden;
+    const std::size_t head_dim = model.key_length ? model.key_length
+        : (model.head_count ? model.embedding_length / model.head_count : hidden);
+    const std::size_t attention_words = model.head_count * head_dim;
+    const std::size_t vocabulary = model.vocab_size ? model.vocab_size : 1;
+    const std::size_t rows = static_cast<std::size_t>(std::max(1, max_bucket_rows));
+    std::size_t total = 0;
+    for (const auto &key : keys)
+    {
+        // LM_HEAD is a terminal single-row value; charging it at the full
+        // bucket width would over-reserve arena bytes for a one-row bank.
+        if (key == "LM_HEAD" || key.find("_LM_HEAD") != std::string::npos)
+        {
+            total += vocabulary * sizeof(float);
+            continue;
+        }
+        // Block writes (GR_WRITE/ATTENTION_RESIDUAL/FFN_RESIDUAL) are hc-wide;
+        // attention context is heads x head_dim; everything else is one hidden
+        // row of the terminal/branch read.
+        const std::size_t per_row =
+            key.find("RESIDUAL") != std::string::npos ||
+            key.find("GR_WRITE") != std::string::npos ||
+            key.find("MIXES") != std::string::npos
+                ? std::max(block_width, attention_words)
+                : key.find("ATTENTION_CONTEXT") != std::string::npos
+                    ? std::max(attention_words, block_width)
+                    : block_width;
+        total += rows * per_row * sizeof(float);
+    }
+    // Per-accelerator capacity includes the decode graph's one-row banks and a
+    // modest slot/metadata margin; shared-reuse arenas take the largest family
+    // member, so charging the full ladder once is a safe upper bound.
+    total = total + rows * block_width * sizeof(float) + 4 * 1024 * 1024;
+    return GraphSnapshotMemoryCapacity{.per_accelerator_bytes = total};
+}
+
+/**
  * @brief Observe one >4096-token frozen prompt through the production runner.
  * @param workload Chunk-invariance descriptor with an explicit chunk cap.
  * @param output Exclusive fresh output directory.
@@ -978,6 +1164,83 @@ json runChunkInvarianceObserver(const json &workload, const std::filesystem::pat
         throw std::invalid_argument("Chunk invariance segment rows may not exceed the requested bucket cap");
     if (config.moe_routed_prefill.overlay_segment_rows != requested_segment)
         throw std::invalid_argument("Chunk invariance requires an explicit matching --moe-overlay-prefill-segment-rows");
+    /*
+     * Optional declared boundary snapshot set (diagnostic-only, default off).
+     * Keys are semantic snapshot keys produced by the retained participant
+     * replay; each one is captured through the production graph-stable
+     * snapshot machinery, so no new graph/path is introduced.
+     */
+    const bool boundary_requested = workload.contains("boundary_snapshots");
+    std::vector<std::string> boundary_keys;
+    int boundary_logical_row = -1;
+    if (boundary_requested)
+    {
+        const auto &boundary = workload.at("boundary_snapshots");
+        if (!boundary.is_object() || !boundary.contains("keys") || !boundary.contains("logical_row"))
+            throw std::invalid_argument("Chunk-invariance boundary_snapshots requires keys and logical_row");
+        for (const auto &key : boundary.at("keys"))
+        {
+            if (!key.is_string() || key.get<std::string>().empty())
+                throw std::invalid_argument("Chunk-invariance boundary key must be a non-empty semantic name");
+            boundary_keys.push_back(key.get<std::string>());
+        }
+        if (boundary_keys.empty() || boundary_keys.size() > 32)
+            throw std::invalid_argument("Chunk-invariance boundary set must be bounded to 1..32 keys");
+        boundary_logical_row = boundary.at("logical_row").get<int>();
+        if (boundary_logical_row < 0)
+            throw std::invalid_argument("Chunk-invariance boundary logical row must be non-negative");
+    }
+    /*
+     * The requested boundary keys may name layer-relative checkpoints with
+     * {first}/{mid}/{last} placeholders. They are resolved against the model's
+     * own GGUF block_count, never a hard-coded layer count, so the declared
+     * checkpoints track the admitted model geometry.
+     */
+    std::shared_ptr<ModelLoader> boundary_loader;
+    if (boundary_requested)
+    {
+        boundary_loader = std::make_shared<ModelLoader>();
+        if (!boundary_loader->loadModel(model.string()))
+            throw std::runtime_error("Chunk-invariance boundary request cannot read the model GGUF header");
+        const GGUFModel *native = boundary_loader->ggufDirectory();
+        const int layers = native && native->block_count > 0
+            ? static_cast<int>(native->block_count) : 0;
+        if (layers <= 0)
+            throw std::runtime_error("Chunk-invariance boundary request cannot resolve model layer count");
+        auto resolve_layer = [&](std::string_view token) -> std::string
+        {
+            if (token == "{first}") return "0";
+            if (token == "{mid}") return std::to_string(layers / 2);
+            if (token == "{last}") return std::to_string(layers - 1);
+            return std::string(token);
+        };
+        std::vector<std::string> resolved;
+        for (const auto &key : boundary_keys)
+        {
+            std::string result;
+            std::size_t cursor = 0;
+            while (cursor < key.size())
+            {
+                const auto open = key.find('{', cursor);
+                if (open == std::string::npos)
+                {
+                    result.append(key, cursor, std::string::npos);
+                    break;
+                }
+                result.append(key, cursor, open - cursor);
+                const auto close = key.find('}', open);
+                if (close == std::string::npos)
+                    throw std::invalid_argument("Chunk-invariance boundary key has an unclosed placeholder: " + key);
+                result += resolve_layer(std::string_view(key).substr(open, close - open + 1));
+                cursor = close + 1;
+            }
+            resolved.push_back(std::move(result));
+        }
+        boundary_keys = std::move(resolved);
+        for (const auto &key : boundary_keys)
+            if (key.find('{') != std::string::npos && key.find('}') != std::string::npos)
+                throw std::invalid_argument("Chunk-invariance boundary key used an unknown placeholder: " + key);
+    }
     const auto &case_value = workload.at("case");
     const auto id = case_value.at("id").get<std::string>();
     const auto depth = case_value.at("decode_rows").get<std::size_t>();
@@ -990,7 +1253,32 @@ json runChunkInvarianceObserver(const json &workload, const std::filesystem::pat
     const auto bootstrap = MPIBootstrapPhase{}.execute(config, argc, argv, MPIBootstrapArgumentPolicy::PreserveOriginalArguments);
     if (bootstrap.action == BootstrapResult::Action::EXIT) return bootstrap.exit_code;
     if (!std::filesystem::create_directories(output)) throw std::invalid_argument("Chunk invariance requires fresh output");
-    auto startup = RuntimeInitPhase().execute(config, engineArgc, engineArgv);
+    /*
+     * When boundary snapshots are requested, declare the graph-stable snapshot
+     * topology before runner initialization, exactly like the existing parity
+     * path. The capacity envelope is derived from the model's own GGUF header
+     * metadata (no tensor payload is read) and the admitted ladder bound, so
+     * the requested boundary keys never silently grow the arena.
+     */
+    GraphSnapshotMemoryCapacity boundary_capacity;
+    if (boundary_requested)
+    {
+        const int ladder_rows = std::min(config.max_seq_len,
+            config.moe_routed_prefill.overlay_segment_rows);
+        boundary_capacity = boundarySnapshotCapacity(*boundary_loader->ggufDirectory(),
+            ladder_rows, boundary_keys);
+    }
+    auto startup = RuntimeInitPhase().execute(config, engineArgc, engineArgv,
+        boundary_requested
+            ? RuntimeInitPhase::RunnerPreInitialize([&](IOrchestrationRunner &runner)
+              {
+                  if (!runner.setSnapshotMemoryCapacity(boundary_capacity))
+                      throw std::runtime_error("Chunk invariance could not declare boundary snapshot capacity: " +
+                          runner.lastError());
+                  runner.setSnapshotCaptureFilter(boundary_keys);
+                  runner.enableSnapshotCapture();
+              })
+            : RuntimeInitPhase::RunnerPreInitialize{});
     if (!std::holds_alternative<AppContext>(startup)) throw std::runtime_error("Chunk invariance runtime did not admit its model");
     auto context = std::move(std::get<AppContext>(startup));
     if (!context.runner || !context.mpi_ctx || context.mpi_ctx->world_size() != 1 ||
@@ -1034,13 +1322,33 @@ json runChunkInvarianceObserver(const json &workload, const std::filesystem::pat
         result["actual_rank_plan"] = runner.executionPlan().toString();
         result["prepared_rank_plan"] = owner.prepared_weight_plan.toString();
         primary_device = runner.executionPlan().primary_device.toLocalDeviceId().toString();
-        observation = observeFrozenHistory(runner, history, output);
+        observation = observeFrozenHistory(runner, history, output, false,
+            boundary_requested
+                ? std::function<void(IOrchestrationRunner &, json &)>(
+                      [&](IOrchestrationRunner &active, json &boundary_rows)
+                      {
+                          for (const auto &key : boundary_keys)
+                          {
+                              const auto info = active.getSnapshotWithShape(key);
+                              boundary_rows.push_back(captureBoundarySnapshot(
+                                  key, info, output, boundary_logical_row));
+                          }
+                      })
+                : std::function<void(IOrchestrationRunner &, json &)>{});
         records = PerfStatsCollector::snapshot({"forward_graph"});
     });
     const auto geometry = verifyChunkGeometry(records, static_cast<int>(prompt.size()), requested_max,
         primary_device, id);
     result["case"] = observation;
     result["chunk_geometry"] = geometry;
+    if (boundary_requested)
+    {
+        result["boundary_request"] = {{"schema", "llaminar.deepseek4-chunk-boundary-request.v1"},
+            {"logical_row", boundary_logical_row},
+            {"keys", boundary_keys},
+            {"declared_keys", workload.at("boundary_snapshots").at("keys")},
+            {"capacity_bytes", boundary_capacity.per_accelerator_bytes}};
+    }
     if (!PerfStatsCollector::flushFromEnv()) throw std::runtime_error("Cannot publish chunk-invariance path counters");
     result["complete"] = true;
     result["native_retired"] = true;
