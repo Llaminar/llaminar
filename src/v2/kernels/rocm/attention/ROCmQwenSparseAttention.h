@@ -63,6 +63,13 @@ void rocmQwenSparseFP16Attention(const QwenSparseAttention &params, hipStream_t 
  * @param stream Exact non-default HIP producer/consumer stream.
  */
 void rocmQwenSparseFP16TilesOnly(const QwenSparseAttention &params, hipStream_t stream);
+/**
+ * @brief Production virtual-33 post-rotary FP16 attention sharing KV across full 12-head groups.
+ * @details Preserves 0-diff-bit parity on `gpu_partials`, `observations`, and `output` against
+ * `rocmQwenSparseAttention` and serial M=1 replay while halving CTA count and HBM2 KV traffic
+ * for TP1/TP2 grouped verification (`row_capacity >= 2` and any KV owner with `> 6` owned Q heads).
+ */
+void rocmQwenSparseFP16AttentionG12(const QwenSparseAttention &params, hipStream_t stream);
 /** @brief Enqueue accepted raw-tail publication without changing the canonical frontier.
  * @param params Device-owned acceptance decision and persistent partial-key publication.
  * @param stream Exact non-default HIP producer/consumer stream.

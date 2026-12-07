@@ -852,6 +852,342 @@ __device__ __forceinline__ void accumulateSparseHalfValues(
  * scale. Inactive rows and unowned heads never publish storage. Empty streams
  * publish only zero-denominator metadata, leaving their payload unauthored.
  */
+/**
+ * @brief Shared post-rotary virtual-33 body parameterized by head-group width (6 or 12).
+ * @tparam GroupHeads Canonical heads sharing one 64-token KV tile per CTA (6 or 12).
+ * @details Preserves 100% bit-exact fdot2/shfl_xor/hfma2/online-rescale AND canonical G6
+ * `firstConsumer` read-owner counters so `gpu_partials`, `observations`, and `output` are
+ * byte-identical across G6 and G12 schedules as well as serial M=1 replay.
+ */
+template<int GroupHeads>
+__device__ __forceinline__ void selectedAttentionFP16Tiles33PostRotaryBody(const QwenSparseAttention& p)
+{
+    static_assert(GroupHeads == 6 || GroupHeads == 12, "Virtual-33 post-rotary supports G6 or G12");
+    constexpr int Parts = 33;
+    // 1024-thread (16-wave, full 4 waves/SIMD on GFX9) 3-barrier 32 KB staged
+    // schedule for post-rotary virtual-33 attention:
+    // - Keeps all 16 waves/CU (2x HBM2 MSHRs, only 2 uint4 loads/thread for K and V)
+    // - Stages ALL 32 KB of K (K0+K1) and ALL 32 KB of V (V0+V1) in tile4[2048],
+    //   cutting barriers from 7 -> 3 on allVisible (8 -> 4 on sparse !allVisible)
+    // - Issues V0+V1 immediately after Barrier #1 so 100% of V HBM2 latency hides
+    //   behind BOTH QK0 AND QK1 AND Softmax (2x longer overlap window)
+    // - GroupHeads=12 activates 12 of the 16 resident waves (40,704 B LDS <= 64 KiB),
+    //   halving CTA count and HBM2 KV traffic on TP1/TP2 with 0 differing output bits.
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    const int row = int(blockIdx.x);
+    if (row >= r.live_rows) return;
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 6;
+    const unsigned lane = tid & 63u;
+    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
+    const int head = group + int(wave) - p.query_head_start;
+    const bool owned = (wave < static_cast<unsigned>(GroupHeads)) && (head >= 0) && (head < p.query_heads);
+    const int kvHead = group / 12 - p.kv_head_start;
+    const int total = p.selected_count[row];
+    require(total > 0 && total <= QwenSparseSelected);
+    const int visible = r.prefix_tokens + row + 1;
+    const bool allVisible = (total == visible);
+    const int first = int(blockIdx.z) * 64;
+    if (first >= total)
+    {
+        if (owned && lane == 0u)
+        {
+            auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+            partial.maximum = -INFINITY;
+            partial.denominator = 0.0f;
+            partial.key_elements = partial.value_elements = 0;
+        }
+        return;
+    }
+    int origin = 0, capacity = 0;
+    require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+    const int count = min(64, total - first);
+    const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
+
+    using NativePair = _Float16 __attribute__((ext_vector_type(2)));
+    auto ldsJoin = [] __device__ () __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+        __syncthreads();
+#endif
+    };
+    auto zeroVec = [] __device__ () __attribute__((always_inline)) -> SparseHalfVector {
+        SparseHalfVector v;
+        const half2 z = __float2half2_rn(0.0f);
+        v.pairs[0] = z; v.pairs[1] = z; v.pairs[2] = z; v.pairs[3] = z;
+        return v;
+    };
+    auto readG4 = [] __device__ (const void* ptr) __attribute__((always_inline)) -> SparseHalfVector {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using RawG4 = unsigned int __attribute__((ext_vector_type(4)));
+        const auto* src = reinterpret_cast<const RawG4 __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        return __builtin_bit_cast(SparseHalfVector, *src);
+#else
+        return *reinterpret_cast<const SparseHalfVector*>(ptr);
+#endif
+    };
+    auto writeF2 = [] __device__ (float* ptr, float x, float y) __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using RawF2 = float __attribute__((ext_vector_type(2)));
+        auto* dst = reinterpret_cast<RawF2 __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        *dst = RawF2{x, y};
+#else
+        ptr[0] = x;
+        ptr[1] = y;
+#endif
+    };
+
+    // 36,864 B (G6) or 40,704 B (G12) total LDS (both fit in 64 KiB CU LDS at 1 CTA/CU).
+    __shared__ __align__(16) half2 queries[GroupHeads][128];
+    __shared__ __align__(16) SparseHalfVector tile4[2048];
+    __shared__ __align__(16) half probabilities[GroupHeads][64];
+    __shared__ __align__(16) int phys_rows[64];
+
+    // Start L2-hot query loads FIRST on active head waves so K0/K1 overlap Q conversion.
+    float q0x = 0.0f, q0y = 0.0f, q1x = 0.0f, q1y = 0.0f;
+    if (owned)
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto* q_head = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(
+                p.query + (std::size_t(row) * p.query_heads + head) * 256u));
+#else
+        const float* q_head = p.query + (std::size_t(row) * p.query_heads + head) * 256u;
+#endif
+        q0x = q_head[lane * 2u + 0u];
+        q0y = q_head[lane * 2u + 1u];
+        q1x = q_head[(lane + 64u) * 2u + 0u];
+        q1y = q_head[(lane + 64u) * 2u + 1u];
+    }
+
+    if (tid < static_cast<unsigned>(count))
+    {
+        if (allVisible)
+        {
+            if (blockIdx.y == 0u)
+                require(indices[first + int(tid)] == first + int(tid));
+        }
+        else
+        {
+            const int logical = indices[first + int(tid)];
+            require(logical >= 0 && logical < visible &&
+                (first + int(tid) == 0 || logical > indices[first + int(tid) - 1]));
+            phys_rows[tid] = detail::physicalRow(logical, origin, capacity);
+        }
+    }
+
+    const unsigned k_tok = tid >> 4;
+    const unsigned k_cv = tid & 15u;
+    const unsigned k_lds_idx = (k_tok << 4) | (k_cv ^ (k_tok & 7u));
+    const unsigned char* k_base = static_cast<const unsigned char*>(p.kv.keys.data) +
+        std::size_t(kvHead) * p.kv.keys.head_stride_bytes + std::size_t(k_cv) * 16u;
+    const std::size_t k_stride = p.kv.keys.token_stride_bytes;
+    SparseHalfVector k0_raw = zeroVec(), k1_raw = zeroVec();
+
+    if (allVisible)
+    {
+        if (count == 64 || int(k_tok) < count)
+        {
+            const int phys = detail::physicalRow(first + int(k_tok), origin, capacity);
+            const unsigned char* ptr = k_base + std::size_t(phys) * k_stride;
+            k0_raw = readG4(ptr);
+            k1_raw = readG4(ptr + 256u);
+        }
+    }
+    else
+    {
+        ldsJoin();
+        if (count == 64 || int(k_tok) < count)
+        {
+            const int phys = phys_rows[k_tok];
+            const unsigned char* ptr = k_base + std::size_t(phys) * k_stride;
+            k0_raw = readG4(ptr);
+            k1_raw = readG4(ptr + 256u);
+        }
+    }
+
+    if (wave < static_cast<unsigned>(GroupHeads))
+    {
+        const half2 q0 = owned ? __floats2half2_rn(q0x * 0.0625f, q0y * 0.0625f) : __float2half2_rn(0.0f);
+        const half2 q1 = owned ? __floats2half2_rn(q1x * 0.0625f, q1y * 0.0625f) : __float2half2_rn(0.0f);
+        queries[wave][lane] = q0;
+        queries[wave][lane + 64u] = q1;
+    }
+    tile4[k_lds_idx] = k0_raw;
+    tile4[1024u + k_lds_idx] = k1_raw;
+    ldsJoin();
+
+    const unsigned v_tok = tid >> 5;
+    const unsigned v_cv = tid & 31u;
+    const unsigned char* v_base = static_cast<const unsigned char*>(p.kv.values.data) +
+        std::size_t(kvHead) * p.kv.values.head_stride_bytes + std::size_t(v_cv) * 16u;
+    const std::size_t v_stride = p.kv.values.token_stride_bytes;
+    SparseHalfVector v0_raw = zeroVec(), v1_raw = zeroVec();
+    if (count == 64)
+    {
+        const int p0 = allVisible ? detail::physicalRow(first + int(v_tok), origin, capacity) : phys_rows[v_tok];
+        const int p1 = allVisible ? detail::physicalRow(first + 32 + int(v_tok), origin, capacity) : phys_rows[32u + v_tok];
+        v0_raw = readG4(v_base + std::size_t(p0) * v_stride);
+        v1_raw = readG4(v_base + std::size_t(p1) * v_stride);
+    }
+    else
+    {
+        if (int(v_tok) < count)
+        {
+            const int p0 = allVisible ? detail::physicalRow(first + int(v_tok), origin, capacity) : phys_rows[v_tok];
+            v0_raw = readG4(v_base + std::size_t(p0) * v_stride);
+        }
+        if (32 + int(v_tok) < count)
+        {
+            const int p1 = allVisible ? detail::physicalRow(first + 32 + int(v_tok), origin, capacity) : phys_rows[32u + v_tok];
+            v1_raw = readG4(v_base + std::size_t(p1) * v_stride);
+        }
+    }
+
+    float tileMaximum = 0.0f, tileDenominator = 0.0f;
+    if (owned)
+    {
+        float score = 0.0f;
+        const unsigned k_xor = lane & 7u;
+        const unsigned k_row_base = lane << 4;
+        const half2* q_row = queries[wave];
+#pragma unroll
+        for (unsigned cv = 0u; cv < 16u; ++cv)
+        {
+            const SparseHalfVector kv = tile4[k_row_base | (cv ^ k_xor)];
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 0u]),
+                __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 1u]),
+                __builtin_bit_cast(NativePair, kv.pairs[1]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 2u]),
+                __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 3u]),
+                __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
+        }
+        const half2* q_row1 = q_row + 64u;
+#pragma unroll
+        for (unsigned cv = 0u; cv < 16u; ++cv)
+        {
+            const SparseHalfVector kv = tile4[1024u + (k_row_base | (cv ^ k_xor))];
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 0u]),
+                __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 1u]),
+                __builtin_bit_cast(NativePair, kv.pairs[1]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 2u]),
+                __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 3u]),
+                __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
+        }
+        if (int(lane) >= count) score = -INFINITY;
+        tileMaximum = score;
+#pragma unroll
+        for (int distance = 32; distance; distance /= 2)
+            tileMaximum = fmaxf(tileMaximum, __shfl_xor(tileMaximum, distance, 64));
+        const float exponential = int(lane) < count ? expf(score - tileMaximum) : 0.0f;
+        probabilities[wave][lane] = __float2half_rn(exponential * 0x1p-7f);
+        tileDenominator = exponential;
+#pragma unroll
+        for (int distance = 32; distance; distance /= 2)
+            tileDenominator += __shfl_xor(tileDenominator, distance, 64);
+        tileDenominator *= 0x1p-7f;
+    }
+    ldsJoin();
+
+    tile4[tid] = v0_raw;
+    tile4[1024u + tid] = v1_raw;
+    ldsJoin();
+
+    if (owned)
+    {
+        half2 weighted[4];
+#pragma unroll
+        for (auto& value : weighted) value = __float2half2_rn(0.0f);
+        const unsigned lane32 = lane & 31u;
+        const unsigned parity = lane >> 5;
+        if (count == 64)
+        {
+#pragma unroll 4
+            for (unsigned t = 0u; t < 32u; ++t)
+            {
+                const unsigned sel = (t << 1) | parity;
+                const half2 prob = __half2half2(probabilities[wave][sel]);
+                const SparseHalfVector vv = tile4[(sel << 5) | lane32];
+                weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
+                weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
+                weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
+                weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
+            }
+        }
+        else
+        {
+#pragma unroll 2
+            for (unsigned t = 0u; t < 32u; ++t)
+            {
+                const unsigned sel = (t << 1) | parity;
+                if (int(sel) >= count) continue;
+                const half2 prob = __half2half2(probabilities[wave][sel]);
+                const SparseHalfVector vv = tile4[(sel << 5) | lane32];
+                weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
+                weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
+                weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
+                weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
+            }
+        }
+
+        float maximum = -INFINITY, denominator = 0.0f;
+        float2 totals[4]{};
+        const float nextMaximum = fmaxf(maximum, tileMaximum);
+        const auto scales = sparseHalfOnlineScales(maximum, tileMaximum, denominator, nextMaximum);
+        const float previousScale = scales.previous;
+        const float tileScale = scales.tile;
+#pragma unroll
+        for (int coordinate = 0; coordinate < 4; ++coordinate)
+        {
+            const float2 value = __half22float2(weighted[coordinate]);
+            totals[coordinate].x = fmaf(totals[coordinate].x, previousScale, value.x * tileScale);
+            totals[coordinate].y = fmaf(totals[coordinate].y, previousScale, value.y * tileScale);
+        }
+        denominator = fmaf(denominator, previousScale, tileDenominator * tileScale);
+        maximum = nextMaximum;
+
+        static_assert(offsetof(QwenSparseAttentionPartial, weighted) % 8u == 0u &&
+                      sizeof(QwenSparseAttentionPartial) % 8u == 0u,
+                      "QwenSparseAttentionPartial::weighted must be 8-byte aligned");
+        auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+#pragma unroll
+        for (int coordinate = 0; coordinate < 4; ++coordinate)
+        {
+            const float otherX = __shfl_xor(totals[coordinate].x, 32, 64);
+            const float otherY = __shfl_xor(totals[coordinate].y, 32, 64);
+            if (lane < 32u)
+            {
+                writeF2(&partial.weighted[(lane * 4u + static_cast<unsigned>(coordinate)) * 2u],
+                        totals[coordinate].x + otherX,
+                        totals[coordinate].y + otherY);
+            }
+        }
+        if (lane == 0u)
+        {
+            writeF2(&partial.maximum, maximum, denominator);
+            const int globalHead = group + int(wave);
+            const int g6Start = (globalHead / 6) * 6;
+            const bool firstConsumer = (globalHead == max(g6Start, p.query_head_start));
+            partial.key_elements = firstConsumer ? count * 256 : 0;
+            partial.value_elements = firstConsumer ? count * 256 : 0;
+        }
+    }
+}
+
+/** @brief Full 12-head shared-KV virtual-33 producer for TP1/TP2 grouped verification. */
+__global__ __launch_bounds__(1024, 1)
+void selectedAttentionFP16Tiles33G12(QwenSparseAttention p)
+{
+    selectedAttentionFP16Tiles33PostRotaryBody<12>(p);
+}
+
 template<bool Transform,int Parts=QwenSparsePartitions>
 __global__ __launch_bounds__((Parts == 33 && !Transform) ? 1024 : (64 * (Parts == 33 ? 6 : 4)), (Parts == 33 && !Transform) ? 1 : 2)
 void selectedAttentionFP16Tiles(QwenSparseAttention p)
@@ -859,331 +1195,7 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
     static_assert(Parts==8 || Parts==33,"Closed FP16 partition program");
     if constexpr (Parts == 33 && !Transform)
     {
-        // 1024-thread (16-wave, full 4 waves/SIMD on GFX9) 3-barrier 32 KB staged
-        // schedule for post-rotary virtual-33 attention:
-        // - Keeps all 16 waves/CU (2x HBM2 MSHRs, only 2 uint4 loads/thread for K and V)
-        // - Stages ALL 32 KB of K (K0+K1) and ALL 32 KB of V (V0+V1) in tile4[2048],
-        //   cutting barriers from 7 -> 3 on allVisible (8 -> 4 on sparse !allVisible)
-        // - Issues V0+V1 immediately after Barrier #1 so 100% of V HBM2 latency hides
-        //   behind BOTH QK0 AND QK1 AND Softmax (2x longer overlap window)
-        // - Uses AS1 float2 stores on partial.weighted & metadata, fixes dead-branch LDS
-        // - Preserves 100% bit-exact 0-ULP fdot2/softmax/hfma2/online-rescale/xor32!
-        constexpr int GroupHeads = 6;
-        const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
-        const int row = int(blockIdx.x);
-        if (row >= r.live_rows) return;
-        const unsigned tid = threadIdx.x;
-        const unsigned wave = tid >> 6;
-        const unsigned lane = tid & 63u;
-        const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
-        const int head = group + int(wave) - p.query_head_start;
-        const bool owned = (wave < 6u) && (head >= 0) && (head < p.query_heads);
-        const int kvHead = group / 12 - p.kv_head_start;
-        const int total = p.selected_count[row];
-        require(total > 0 && total <= QwenSparseSelected);
-        const int visible = r.prefix_tokens + row + 1;
-        const bool allVisible = (total == visible);
-        const int first = int(blockIdx.z) * 64;
-        if (first >= total)
-        {
-            if (owned && lane == 0u)
-            {
-                auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
-                partial.maximum = -INFINITY;
-                partial.denominator = 0.0f;
-                partial.key_elements = partial.value_elements = 0;
-            }
-            return;
-        }
-        int origin = 0, capacity = 0;
-        require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
-        const int count = min(64, total - first);
-        const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
-
-        using NativePair = _Float16 __attribute__((ext_vector_type(2)));
-        auto ldsJoin = [] __device__ () __attribute__((always_inline)) {
-#if defined(__HIP_DEVICE_COMPILE__)
-            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-#else
-            __syncthreads();
-#endif
-        };
-        auto zeroVec = [] __device__ () __attribute__((always_inline)) -> SparseHalfVector {
-            SparseHalfVector v;
-            const half2 z = __float2half2_rn(0.0f);
-            v.pairs[0] = z; v.pairs[1] = z; v.pairs[2] = z; v.pairs[3] = z;
-            return v;
-        };
-        auto readG4 = [] __device__ (const void* ptr) __attribute__((always_inline)) -> SparseHalfVector {
-#if defined(__HIP_DEVICE_COMPILE__)
-            using RawG4 = unsigned int __attribute__((ext_vector_type(4)));
-            const auto* src = reinterpret_cast<const RawG4 __attribute__((address_space(1)))*>(
-                reinterpret_cast<std::uintptr_t>(ptr));
-            return __builtin_bit_cast(SparseHalfVector, *src);
-#else
-            return *reinterpret_cast<const SparseHalfVector*>(ptr);
-#endif
-        };
-        auto writeF2 = [] __device__ (float* ptr, float x, float y) __attribute__((always_inline)) {
-#if defined(__HIP_DEVICE_COMPILE__)
-            using RawF2 = float __attribute__((ext_vector_type(2)));
-            auto* dst = reinterpret_cast<RawF2 __attribute__((address_space(1)))*>(
-                reinterpret_cast<std::uintptr_t>(ptr));
-            *dst = RawF2{x, y};
-#else
-            ptr[0] = x;
-            ptr[1] = y;
-#endif
-        };
-
-        // 36,864 B total LDS (fits comfortably in 64 KB CU LDS for 1024-thread 1 CTA/CU).
-        __shared__ __align__(16) half2 queries[GroupHeads][128];
-        __shared__ __align__(16) SparseHalfVector tile4[2048];
-        __shared__ __align__(16) half probabilities[GroupHeads][64];
-        __shared__ __align__(16) int phys_rows[64];
-
-        // Start L2-hot query loads FIRST on waves 0..5 so K0/K1 overlap Q conversion.
-        float q0x = 0.0f, q0y = 0.0f, q1x = 0.0f, q1y = 0.0f;
-        if (owned)
-        {
-#if defined(__HIP_DEVICE_COMPILE__)
-            const auto* q_head = reinterpret_cast<const float __attribute__((address_space(1)))*>(
-                reinterpret_cast<std::uintptr_t>(
-                    p.query + (std::size_t(row) * p.query_heads + head) * 256u));
-#else
-            const float* q_head = p.query + (std::size_t(row) * p.query_heads + head) * 256u;
-#endif
-            q0x = q_head[lane * 2u + 0u];
-            q0y = q_head[lane * 2u + 1u];
-            q1x = q_head[(lane + 64u) * 2u + 0u];
-            q1y = q_head[(lane + 64u) * 2u + 1u];
-        }
-
-        // Validate membership & resolve physical ring rows once per token (tid < 64).
-        // On allVisible identity rows, every head group shares the identical immutable list;
-        // validating once on local group 0 preserves trap-on-corruption while removing redundant reads.
-        if (tid < static_cast<unsigned>(count))
-        {
-            if (allVisible)
-            {
-                if (blockIdx.y == 0u)
-                    require(indices[first + int(tid)] == first + int(tid));
-            }
-            else
-            {
-                const int logical = indices[first + int(tid)];
-                require(logical >= 0 && logical < visible &&
-                    (first + int(tid) == 0 || logical > indices[first + int(tid) - 1]));
-                phys_rows[tid] = detail::physicalRow(logical, origin, capacity);
-            }
-        }
-
-        const unsigned k_tok = tid >> 4;
-        const unsigned k_cv = tid & 15u;
-        const unsigned k_lds_idx = (k_tok << 4) | (k_cv ^ (k_tok & 7u));
-        const unsigned char* k_base = static_cast<const unsigned char*>(p.kv.keys.data) +
-            std::size_t(kvHead) * p.kv.keys.head_stride_bytes + std::size_t(k_cv) * 16u;
-        const std::size_t k_stride = p.kv.keys.token_stride_bytes;
-        SparseHalfVector k0_raw = zeroVec(), k1_raw = zeroVec();
-
-        if (allVisible)
-        {
-            // Identity addressing: zero wait for phys_rows[]! Issue K0 + K1 in one 1024-thread burst!
-            if (count == 64 || int(k_tok) < count)
-            {
-                const int phys = detail::physicalRow(first + int(k_tok), origin, capacity);
-                const unsigned char* ptr = k_base + std::size_t(phys) * k_stride;
-                k0_raw = readG4(ptr);
-                k1_raw = readG4(ptr + 256u);
-            }
-        }
-        else
-        {
-            ldsJoin(); // Wait for sparse phys_rows[0..count-1] publication.
-            if (count == 64 || int(k_tok) < count)
-            {
-                const int phys = phys_rows[k_tok];
-                const unsigned char* ptr = k_base + std::size_t(phys) * k_stride;
-                k0_raw = readG4(ptr);
-                k1_raw = readG4(ptr + 256u);
-            }
-        }
-
-        // Publish L2-hot Q while K0/K1 return, then publish ALL 32 KB of K before Barrier #1!
-        if (wave < 6u)
-        {
-            const half2 q0 = owned ? __floats2half2_rn(q0x * 0.0625f, q0y * 0.0625f) : __float2half2_rn(0.0f);
-            const half2 q1 = owned ? __floats2half2_rn(q1x * 0.0625f, q1y * 0.0625f) : __float2half2_rn(0.0f);
-            queries[wave][lane] = q0;
-            queries[wave][lane + 64u] = q1;
-        }
-        tile4[k_lds_idx] = k0_raw;
-        tile4[1024u + k_lds_idx] = k1_raw;
-        ldsJoin();
-
-        // Immediately issue BOTH V0 (tokens 0..31) and V1 (tokens 32..63) across all 1024 threads
-        // so 100% of V HBM2 latency overlaps BOTH QK0 AND QK1 AND Softmax!
-        const unsigned v_tok = tid >> 5;
-        const unsigned v_cv = tid & 31u;
-        const unsigned char* v_base = static_cast<const unsigned char*>(p.kv.values.data) +
-            std::size_t(kvHead) * p.kv.values.head_stride_bytes + std::size_t(v_cv) * 16u;
-        const std::size_t v_stride = p.kv.values.token_stride_bytes;
-        SparseHalfVector v0_raw = zeroVec(), v1_raw = zeroVec();
-        if (count == 64)
-        {
-            const int p0 = allVisible ? detail::physicalRow(first + int(v_tok), origin, capacity) : phys_rows[v_tok];
-            const int p1 = allVisible ? detail::physicalRow(first + 32 + int(v_tok), origin, capacity) : phys_rows[32u + v_tok];
-            v0_raw = readG4(v_base + std::size_t(p0) * v_stride);
-            v1_raw = readG4(v_base + std::size_t(p1) * v_stride);
-        }
-        else
-        {
-            if (int(v_tok) < count)
-            {
-                const int p0 = allVisible ? detail::physicalRow(first + int(v_tok), origin, capacity) : phys_rows[v_tok];
-                v0_raw = readG4(v_base + std::size_t(p0) * v_stride);
-            }
-            if (32 + int(v_tok) < count)
-            {
-                const int p1 = allVisible ? detail::physicalRow(first + 32 + int(v_tok), origin, capacity) : phys_rows[32u + v_tok];
-                v1_raw = readG4(v_base + std::size_t(p1) * v_stride);
-            }
-        }
-
-        // Complete QK0 + QK1 + Softmax in ONE continuous barrier-free pass!
-        float tileMaximum = 0.0f, tileDenominator = 0.0f;
-        if (owned)
-        {
-            float score = 0.0f;
-            const unsigned k_xor = lane & 7u;
-            const unsigned k_row_base = lane << 4;
-            const half2* q_row = queries[wave];
-#pragma unroll
-            for (unsigned cv = 0u; cv < 16u; ++cv)
-            {
-                const SparseHalfVector kv = tile4[k_row_base | (cv ^ k_xor)];
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 0u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 1u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[1]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 2u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 3u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
-            }
-            const half2* q_row1 = q_row + 64u;
-#pragma unroll
-            for (unsigned cv = 0u; cv < 16u; ++cv)
-            {
-                const SparseHalfVector kv = tile4[1024u + (k_row_base | (cv ^ k_xor))];
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 0u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 1u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[1]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 2u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 3u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
-            }
-            if (int(lane) >= count) score = -INFINITY;
-            tileMaximum = score;
-#pragma unroll
-            for (int distance = 32; distance; distance /= 2)
-                tileMaximum = fmaxf(tileMaximum, __shfl_xor(tileMaximum, distance, 64));
-            const float exponential = int(lane) < count ? expf(score - tileMaximum) : 0.0f;
-            probabilities[wave][lane] = __float2half_rn(exponential * 0x1p-7f);
-            tileDenominator = exponential;
-#pragma unroll
-            for (int distance = 32; distance; distance /= 2)
-                tileDenominator += __shfl_xor(tileDenominator, distance, 64);
-            tileDenominator *= 0x1p-7f;
-        }
-        // Barrier #2: retire K readers and publish probabilities before overwriting tile4.
-        ldsJoin();
-
-        // Publish ALL 32 KB of V (V0 in [0..1023], V1 in [1024..2047]) before final Barrier #3!
-        tile4[tid] = v0_raw;
-        tile4[1024u + tid] = v1_raw;
-        ldsJoin();
-
-        // Complete PV0 + PV1 + Online Rescale + Parity Merge + Vectorized Stores (ZERO further barriers!).
-        if (owned)
-        {
-            half2 weighted[4];
-#pragma unroll
-            for (auto& value : weighted) value = __float2half2_rn(0.0f);
-            const unsigned lane32 = lane & 31u;
-            const unsigned parity = lane >> 5;
-            if (count == 64)
-            {
-#pragma unroll 4
-                for (unsigned t = 0u; t < 32u; ++t)
-                {
-                    const unsigned sel = (t << 1) | parity;
-                    const half2 prob = __half2half2(probabilities[wave][sel]);
-                    const SparseHalfVector vv = tile4[(sel << 5) | lane32];
-                    weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
-                    weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
-                    weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
-                    weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
-                }
-            }
-            else
-            {
-#pragma unroll 2
-                for (unsigned t = 0u; t < 32u; ++t)
-                {
-                    const unsigned sel = (t << 1) | parity;
-                    if (int(sel) >= count) continue;
-                    const half2 prob = __half2half2(probabilities[wave][sel]);
-                    const SparseHalfVector vv = tile4[(sel << 5) | lane32];
-                    weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
-                    weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
-                    weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
-                    weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
-                }
-            }
-
-            float maximum = -INFINITY, denominator = 0.0f;
-            float2 totals[4]{};
-            const float nextMaximum = fmaxf(maximum, tileMaximum);
-            const auto scales = sparseHalfOnlineScales(maximum, tileMaximum, denominator, nextMaximum);
-            const float previousScale = scales.previous;
-            const float tileScale = scales.tile;
-#pragma unroll
-            for (int coordinate = 0; coordinate < 4; ++coordinate)
-            {
-                const float2 value = __half22float2(weighted[coordinate]);
-                totals[coordinate].x = fmaf(totals[coordinate].x, previousScale, value.x * tileScale);
-                totals[coordinate].y = fmaf(totals[coordinate].y, previousScale, value.y * tileScale);
-            }
-            denominator = fmaf(denominator, previousScale, tileDenominator * tileScale);
-            maximum = nextMaximum;
-
-            static_assert(offsetof(QwenSparseAttentionPartial, weighted) % 8u == 0u &&
-                          sizeof(QwenSparseAttentionPartial) % 8u == 0u,
-                          "QwenSparseAttentionPartial::weighted must be 8-byte aligned");
-            auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
-#pragma unroll
-            for (int coordinate = 0; coordinate < 4; ++coordinate)
-            {
-                const float otherX = __shfl_xor(totals[coordinate].x, 32, 64);
-                const float otherY = __shfl_xor(totals[coordinate].y, 32, 64);
-                if (lane < 32u)
-                {
-                    writeF2(&partial.weighted[(lane * 4u + static_cast<unsigned>(coordinate)) * 2u],
-                            totals[coordinate].x + otherX,
-                            totals[coordinate].y + otherY);
-                }
-            }
-            if (lane == 0u)
-            {
-                writeF2(&partial.maximum, maximum, denominator);
-                const bool firstConsumer = group + int(wave) == max(group, p.query_head_start);
-                partial.key_elements = firstConsumer ? count * 256 : 0;
-                partial.value_elements = firstConsumer ? count * 256 : 0;
-            }
-        }
+        selectedAttentionFP16Tiles33PostRotaryBody<6>(p);
     }
     else
     {

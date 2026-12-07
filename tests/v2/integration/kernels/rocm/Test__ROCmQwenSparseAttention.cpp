@@ -1592,5 +1592,118 @@ TEST(ROCmQwenSparseAttention, ProvenNoRankingFusedBitExactReplay)
         }
     }
 }
+
+/**
+ * @test Full 12-head shared-KV virtual-33 producer (`rocmQwenSparseFP16AttentionG12`) preserves
+ * 0 differing bits on `gpu_partials`, `observations`, and `output` across TP1/TP2, arbitrary
+ * unaligned head slices, ring wrap, dirty poison, and dynamic shrinking/empty replays.
+ */
+TEST(ROCmQwenSparseAttention, FP16Virtual33G12BitExactReplay)
+{
+    using namespace fp16_attention;
+    struct SliceSpec { int first; int heads; int rows; int cap; };
+    const SliceSpec specs[] = {
+        {0, 24, 8, 4096},
+        {0, 24, 16, 4096},
+        {0, 12, 8, 4096},
+        {5,  7, 4, 4096},
+        {1, 15, 6, 4096},
+        {11, 13, 5, 4096},
+    };
+    for (const auto &sp : specs)
+    {
+        SCOPED_TRACE(::testing::Message() << "first=" << sp.first << " heads=" << sp.heads
+                                          << " rows=" << sp.rows);
+        const int firstKV = sp.first / 12;
+        const int kvCount = (sp.first + sp.heads - 1) / 12 - firstKV + 1;
+        Fixture f(sp.rows, 2050, sp.cap, QwenSparseScalar::FP16);
+        Inputs input(f, sp.first, sp.heads, firstKV, kvCount);
+        auto base = input.base();
+        base.kv.addressing = QwenSparseKVAddressing::FixedLogicalView;
+        base.kv.logical_view = {.logical_row_origin = 4095, .physical_row_capacity = f.capacity};
+        base.kv.row_parameters = nullptr;
+        base.arithmetic = QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33;
+
+        Buffer<QwenSparseAttentionPartial> refParts(std::size_t(sp.rows) * sp.heads * 33);
+        Buffer<QwenSparseAttentionPartial> g12Parts(std::size_t(sp.rows) * sp.heads * 33);
+        Buffer<QwenSparseAttentionObservation> refObs(std::size_t(sp.rows) * sp.heads);
+        Buffer<QwenSparseAttentionObservation> g12Obs(std::size_t(sp.rows) * sp.heads);
+        Buffer<float> refOut(std::size_t(sp.rows) * sp.heads * 256);
+        Buffer<float> g12Out(std::size_t(sp.rows) * sp.heads * 256);
+
+        auto refArgs = base;
+        refArgs.gpu_partials = refParts.data;
+        refArgs.observations = refObs.data;
+        refArgs.output = refOut.data;
+        auto g12Args = base;
+        g12Args.gpu_partials = g12Parts.data;
+        g12Args.observations = g12Obs.data;
+        g12Args.output = g12Out.data;
+
+        struct LocalCapGraph
+        {
+            hipStream_t stream = nullptr;
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            explicit LocalCapGraph(hipStream_t s) : stream(s) {}
+            ~LocalCapGraph()
+            {
+                if (stream) (void)hipStreamSynchronize(stream);
+                if (exec) (void)hipGraphExecDestroy(exec);
+                if (graph) (void)hipGraphDestroy(graph);
+            }
+            void launch() const
+            {
+                check(hipGraphLaunch(exec, stream));
+                check(hipStreamSynchronize(stream));
+            }
+        };
+        LocalCapGraph capRef(f.stream), capG12(f.stream);
+        check(hipStreamBeginCapture(f.stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseAttention(refArgs, f.stream);
+        check(hipStreamEndCapture(f.stream, &capRef.graph));
+        check(hipGraphInstantiate(&capRef.exec, capRef.graph, nullptr, nullptr, 0));
+
+        check(hipStreamBeginCapture(f.stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseFP16AttentionG12(g12Args, f.stream);
+        check(hipStreamEndCapture(f.stream, &capG12.graph));
+        check(hipGraphInstantiate(&capG12.exec, capG12.graph, nullptr, nullptr, 0));
+
+        std::vector<QwenSparseAttentionPartial> partPoison(refParts.size);
+        std::memset(partPoison.data(), 0x5A, partPoison.size() * sizeof(QwenSparseAttentionPartial));
+        std::vector<QwenSparseAttentionObservation> obsZero(refObs.size);
+        std::memset(obsZero.data(), 0, obsZero.size() * sizeof(QwenSparseAttentionObservation));
+        const std::vector<float> outPoison(refOut.size, -37.25f);
+        for (const auto [prefix, live] : {
+                 std::pair{2050, sp.rows}, std::pair{595, sp.rows}, std::pair{2048, sp.rows},
+                 std::pair{3000, sp.rows}, std::pair{3000, std::min(sp.rows, 3)},
+                 std::pair{0, 0}, std::pair{2051, sp.rows}})
+        {
+            SCOPED_TRACE(::testing::Message() << "prefix=" << prefix << " live=" << live);
+            refParts.upload(partPoison.data(), f.stream);
+            g12Parts.upload(partPoison.data(), f.stream);
+            refObs.upload(obsZero.data(), f.stream);
+            g12Obs.upload(obsZero.data(), f.stream);
+            refOut.upload(outPoison.data(), f.stream);
+            g12Out.upload(outPoison.data(), f.stream);
+            (void)publishReplayPosition(f, prefix, live, 65536);
+
+            capRef.launch();
+            capG12.launch();
+
+            const auto hpRef = refParts.download(f.stream), hpG12 = g12Parts.download(f.stream);
+            const auto hoRef = refObs.download(f.stream), hoG12 = g12Obs.download(f.stream);
+            const auto hyRef = refOut.download(f.stream), hyG12 = g12Out.download(f.stream);
+            ASSERT_EQ(std::memcmp(hpRef.data(), hpG12.data(), hpRef.size() * sizeof(QwenSparseAttentionPartial)), 0);
+            for (std::size_t i = 0; i < hoRef.size(); ++i)
+            {
+                ASSERT_EQ(hoRef[i].key_elements, hoG12[i].key_elements) << "obs " << i;
+                ASSERT_EQ(hoRef[i].value_elements, hoG12[i].value_elements) << "obs " << i;
+                ASSERT_EQ(hoRef[i].selected_tokens, hoG12[i].selected_tokens) << "obs " << i;
+            }
+            ASSERT_EQ(std::memcmp(hyRef.data(), hyG12.data(), hyRef.size() * sizeof(float)), 0);
+        }
+    }
+}
 } // namespace llaminar2::qwen4exp::ROCmQwenSparseAttention
 #endif

@@ -637,6 +637,26 @@ void rocmQwenSparseFP16TilesOnly(const QwenSparseAttention& p, hipStream_t strea
     else
         launch.template operator()<8>();
 }
+void rocmQwenSparseFP16AttentionG12(const QwenSparseAttention &p, hipStream_t stream)
+{
+    requireStream(stream);
+    if (p.arithmetic != QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
+        throw std::invalid_argument("rocmQwenSparseFP16AttentionG12 requires TileFP16WithFP32Totals33");
+    validateQwenSparseAttention(p);
+    if (!p.gpu_partials || p.kv.keys.codec != TensorType::FP16 || p.kv.values.codec != TensorType::FP16 ||
+        p.kv.key_policy.transformsOnRead() || detail::isRotated(p.kv.values))
+        throw std::invalid_argument("rocmQwenSparseFP16AttentionG12 requires post-RoPE native FP16 KV and admitted scratch");
+    for (const auto *bank : {&p.kv.keys, &p.kv.values})
+        if (reinterpret_cast<std::uintptr_t>(bank->data) % 16 ||
+            bank->token_stride_bytes % 16 || bank->head_stride_bytes % 16)
+            throw std::invalid_argument("rocmQwenSparseFP16AttentionG12 requires 16-byte aligned native bank rows");
+    const int kvGroups = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+    rocm_sparse_detail::selectedAttentionFP16Tiles33G12<<<dim3(p.row_capacity, kvGroups, 33), 1024, 0, stream>>>(p);
+    checkLaunch();
+    rocm_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 33>
+        <<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+    checkLaunch();
+}
 void rocmQwenSparseFP16Attention(const QwenSparseAttention& p, hipStream_t stream)
 {
     requireStream(stream);
@@ -805,7 +825,35 @@ public:
             rocmQwenSparseIndexer(p, hipStream);
     }
     /** @copydoc IQwenSparseAttentionKernels::attention */
-    void attention(const QwenSparseAttention &p, void *stream) const override { rocmQwenSparseAttention(p, static_cast<hipStream_t>(stream)); }
+    void attention(const QwenSparseAttention &p, void *stream) const override
+    {
+        auto hipStream = static_cast<hipStream_t>(stream);
+        if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 &&
+            p.row_capacity >= 2 &&
+            p.query_heads > 6 &&
+            p.gpu_partials != nullptr &&
+            p.kv.keys.codec == TensorType::FP16 &&
+            p.kv.values.codec == TensorType::FP16 &&
+            !p.kv.key_policy.transformsOnRead() &&
+            !detail::isRotated(p.kv.values))
+        {
+            const int firstKv = p.query_head_start / 12;
+            const int lastKv = (p.query_head_start + p.query_heads - 1) / 12;
+            int maxKvGroupSize = 0;
+            for (int g = firstKv; g <= lastKv; ++g)
+            {
+                const int lo = std::max(0, g * 12 - p.query_head_start);
+                const int hi = std::min(p.query_heads, (g + 1) * 12 - p.query_head_start);
+                maxKvGroupSize = std::max(maxKvGroupSize, hi - lo);
+            }
+            if (maxKvGroupSize > 6)
+            {
+                rocmQwenSparseFP16AttentionG12(p, hipStream);
+                return;
+            }
+        }
+        rocmQwenSparseAttention(p, hipStream);
+    }
     /** @copydoc IQwenSparseAttentionKernels::prepareReplay */
     void prepareReplay(const QwenSparsePrepareReplay &p,void *stream) const override { rocmQwenSparsePrepareReplay(p,stream); }
     /** @copydoc IQwenSparseAttentionKernels::snapshotPrior */
