@@ -1,17 +1,20 @@
 /**
  * @file CUDARetainedPrefillHmma.cuh
- * @brief 1-barrier register-prefetched sm_86 FP16-HMMA (`mma.sync.m16n8k16`) GEMM engine
+ * @brief 1-barrier double-buffered `cp.async` sm_86 FP16-HMMA (`mma.sync.m16n8k16`) GEMM engine
  *        for persistent cooperative CUDA Prefill megakernels (`GDN`, `QSA Pre/Post`).
  *
- * Design invariants:
- * - `BM=128, BN=128, BK=16` (`2` K=16 stages per 32-value NativeQuantised block) with ONLY
- *   `16,640 B` SMEM (`s_a[2][128][16]` + `s_b[2][128][16]` + SMEM-staged `args`), fitting
- *   cleanly inside `PrefillGDNShared` / `PrefillQSAPreShared` / `PrefillImmaShared` at 2 CTAs/SM.
- * - Exact `0.5-ULP` FP16 magic unpack (`__hsub2` FIRST before `__hfma2`/`__hmul2`, preserving
- *   Llaminar's canonical additive `weight_min` convention for `Q4_K`/`Q5_K` and source-resolved
- *   `Q6_K` scales via `loadBlockMetadata<CB>` across both `PerBlock` and `SuperblockCoded` layouts).
- * - SMEM-staged argument block + inline `tid` index recompute keeps live registers `<= 108` ->
- *   guaranteed `0B` spills (`SPILL=0B`, `STK=0B`, `STL+LDL=0`) on `sm_86` at 2 CTAs/SM!
+ * Wave D2-C4 Architecture:
+ * - `BM={128,64}, BN=128, BK=16` (`2` K=16 stages per 32-value NativeQuantised block) in `23,168 B`
+ *   SMEM (`s_a[2][128][16]` + `s_b[2][128][16]` + double-buffered raw payload `s_bp[2][3072]` +
+ *   raw scale-code plane `s_code[2][256]` + SMEM-staged `args`), preserving `2 CTAs/SM` in 48 KB SMEM!
+ * - For `SuperblockCoded` `Q4_K (5)`, `Q5_K (7)`, `Q6_K (8)` (`code_bit_shift == 0`, 16B aligned):
+ *     * 100% coalesced 16B `cp.async.cg.16` weight payload + scale-code staging overlapped with HMMA
+ *       (eliminates uncoalesced 20B/24B global loads, duplicate `qh` reads, and `loadCode` 3-byte loads!).
+ *     * Register-cached per-superblock `d`/`dmin` loaded ONCE per 8 K-blocks (`8x` fewer superblock reads)
+ *       with exact `preparedHalfBits()` reconstruction (bit-identical to `decodeSuperblockMetadata<CB>`).
+ * - For `Q8_0 (19)`: 128-bit `uint4` `__ldg` payload load (1 instruction vs 4) + `__ldg` FP16 scale.
+ * - Exact fallback to `loadBlockMetadata<CB>` for `PerBlock` / unaligned edge shapes -> 100% coverage,
+ *   `0B` spills (`SPILL=0B`, `STK=0B`, `STL+LDL=0`) on `sm_86` at `2 CTAs/SM`!
  */
 #pragma once
 
@@ -45,6 +48,7 @@ namespace llaminar2::cuda::retained_prefill
         int tiles_n;
         int total_tiles;
         uint8_t metadata_layout;
+        uint8_t fast_coded_b;
         int cur_rb;
         int cur_cb;
         int cur_ks;
@@ -53,14 +57,16 @@ namespace llaminar2::cuda::retained_prefill
         int cur_tile;
     };
 
-    /** @brief Overlaid ~16.5 KB shared memory for `BM=128, BN=128, BK=16` FP16-HMMA. */
+    /** @brief Overlaid 23,168 B shared memory for `BM={128,64}, BN=128, BK=16` double-buffered `cp.async` HMMA. */
     struct alignas(16) PrefillHmmaShared
     {
-        alignas(16) __half s_a[2][128][16]; // 8,192 B (XOR swizzled by 8-half = 16 B)
-        alignas(16) __half s_b[2][128][16]; // 8,192 B (XOR swizzled by 8-half = 16 B)
-        PrefillHmmaArgs args;               //   128 B
+        alignas(16) __half s_a[2][128][16];  //  8,192 B (XOR swizzled by 8-half = 16 B)
+        alignas(16) __half s_b[2][128][16];  //  8,192 B (XOR swizzled by 8-half = 16 B)
+        alignas(16) uint8_t s_bp[2][3072];   //  6,144 B (double-buffered raw Q4_K/Q5_K/Q6_K payload)
+        alignas(16) uint8_t s_code[2][256];  //    512 B (double-buffered raw 12-bit/16-bit code plane)
+        PrefillHmmaArgs args;                //    128 B
     };
-    static_assert(sizeof(PrefillHmmaShared) <= 16640u);
+    static_assert(sizeof(PrefillHmmaShared) <= 23200u);
 
     namespace hmma_detail
     {
@@ -74,6 +80,155 @@ namespace llaminar2::cuda::retained_prefill
             uint16_t m1;
         };
 
+        /** @brief Coalesced 16B `cp.async.cg.16` staging of one K32 block of Q4_K/Q5_K/Q6_K payload + scale codes. */
+        template <uint8_t CB>
+        __device__ __forceinline__ void issueBCodedAsync(PrefillHmmaShared &sh, int stg, int blk)
+        {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if constexpr (CB == 5u || CB == 7u || CB == 8u)
+            {
+                unsigned l_tid;
+                asm volatile("mov.u32 %0, %%tid.x;" : "=r"(l_tid));
+                const PrefillHmmaArgs &a = sh.args;
+                const int N = a.N;
+                const std::size_t lin_base = static_cast<std::size_t>(blk) * N + a.cur_cb;
+                constexpr unsigned kPB = (CB == 5u) ? 16u : ((CB == 7u) ? 20u : 24u);
+                constexpr unsigned kBpChunks = (128u * kPB) / 16u;       // 128, 160, or 192
+                constexpr unsigned kCodeChunks = (CB == 8u) ? 16u : 12u; // 256 B or 192 B
+                if (l_tid < kBpChunks)
+                {
+                    ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
+                        &sh.s_bp[stg][l_tid * 16u],
+                        a.w_payload + lin_base * kPB + l_tid * 16u,
+                        16);
+                }
+                else if (l_tid < kBpChunks + kCodeChunks)
+                {
+                    const unsigned ci = l_tid - kBpChunks;
+                    const std::size_t c_off = (CB == 8u) ? (lin_base * 2u) : ((lin_base * 3u) >> 1);
+                    ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
+                        &sh.s_code[stg][ci * 16u],
+                        static_cast<const uint8_t *>(a.w_scales) + c_off + ci * 16u,
+                        16);
+                }
+            }
+#endif
+        }
+
+        /** @brief Load one thread's superblock word (`d` + `dmin` for Q4_K/Q5_K, `d` for Q6_K) once per 8 K-blocks. */
+        template <uint8_t CB>
+        __device__ __forceinline__ void loadSuperblockCache(
+            const PrefillHmmaArgs &a, int blk, float &sb_d, float &sb_neg_dmin, uint16_t &sb_d16)
+        {
+            if constexpr (CB == 5u || CB == 7u || CB == 8u)
+            {
+                unsigned l_tid;
+                asm volatile("mov.u32 %0, %%tid.x;" : "=r"(l_tid));
+                const int gc = a.cur_cb + static_cast<int>(l_tid >> 1);
+                const uint32_t phase = ::llaminar2::nativeQuantisedLayoutPhase(a.metadata_layout);
+                const std::size_t sb_idx =
+                    static_cast<std::size_t>((static_cast<uint32_t>(blk) + phase) >> 3) * a.N + gc;
+                if constexpr (CB == 5u || CB == 7u)
+                {
+                    const uint32_t sw = __ldg(static_cast<const uint32_t *>(a.w_mins) + sb_idx);
+                    sb_d = __half2float(__ushort_as_half(static_cast<uint16_t>(sw & 0xffffu)));
+                    sb_neg_dmin = -__half2float(__ushort_as_half(static_cast<uint16_t>(sw >> 16)));
+                }
+                else
+                {
+                    sb_d16 = __ldg(static_cast<const uint16_t *>(a.w_mins) + sb_idx);
+                }
+            }
+        }
+
+        /** @brief Zero-global-stall unpack of half `kh` (`0` or `1`) from SMEM `s_bp[bstg]` + `s_code[bstg]` -> `s_b[dstg]`. */
+        template <uint8_t CB>
+        __device__ __forceinline__ void unpackBCodedFromSmem(
+            PrefillHmmaShared &sh, int dstg, int bstg, float sb_d, float sb_neg_dmin, uint16_t sb_d16, int kh)
+        {
+            unsigned l_tid;
+            asm volatile("mov.u32 %0, %%tid.x;" : "=r"(l_tid));
+            const int bc_ld = static_cast<int>(l_tid >> 1);
+            const int bg_ld = static_cast<int>(l_tid & 1u);
+            const int b_swz = (bg_ld ^ (bc_ld & 1)) * 8;
+            uint4 out4;
+            if constexpr (CB == 5u || CB == 7u)
+            {
+                const int bo = (bc_ld * 3) >> 1;
+                const uint32_t raw16 = static_cast<uint32_t>(sh.s_code[bstg][bo]) |
+                                       (static_cast<uint32_t>(sh.s_code[bstg][bo + 1]) << 8);
+                const uint32_t code12 = (bc_ld & 1) ? (raw16 >> 4) : (raw16 & 0xfffu);
+                const uint16_t m0 = ::llaminar2::native_quantised_superblock::preparedHalfBits(
+                    sb_d * static_cast<float>(code12 & 63u));
+                const uint16_t m1 = ::llaminar2::native_quantised_superblock::preparedHalfBits(
+                    sb_neg_dmin * static_cast<float>(code12 >> 6));
+                const __half2 ws2 = __half2half2(__ushort_as_half(m0));
+                const __half2 wm2 = __half2half2(__ushort_as_half(m1));
+                const uint32_t magic_u = 0x64006400u;
+                const __half2 magic2 = *reinterpret_cast<const __half2 *>(&magic_u);
+                constexpr int kPB = (CB == 5u) ? 16 : 20;
+                const auto *bp = reinterpret_cast<const uint32_t *>(sh.s_bp[bstg] + bc_ld * kPB);
+                const int sh_q = kh * 4;
+                uint32_t q0 = (bp[bg_ld * 2]     >> sh_q) & 0x0F0F0F0Fu;
+                uint32_t q1 = (bp[bg_ld * 2 + 1] >> sh_q) & 0x0F0F0F0Fu;
+                if constexpr (CB == 7u)
+                {
+                    const uint32_t qh = bp[4];
+                    const int sh_h = kh * 16 + bg_ld * 8;
+                    const uint32_t hm0 = (qh >> (sh_h + 0)) & 0xFu;
+                    const uint32_t hm1 = (qh >> (sh_h + 4)) & 0xFu;
+                    q0 |= (hm0 * 0x02040810u) & 0x10101010u;
+                    q1 |= (hm1 * 0x02040810u) & 0x10101010u;
+                }
+                const uint32_t r0 = __byte_perm(q0, 0x00006464u, 0x5140u);
+                const uint32_t r1 = __byte_perm(q0, 0x00006464u, 0x5342u);
+                const uint32_t r2 = __byte_perm(q1, 0x00006464u, 0x5140u);
+                const uint32_t r3 = __byte_perm(q1, 0x00006464u, 0x5342u);
+                const __half2 h0 = __hfma2(__hsub2(*reinterpret_cast<const __half2 *>(&r0), magic2), ws2, wm2);
+                const __half2 h1 = __hfma2(__hsub2(*reinterpret_cast<const __half2 *>(&r1), magic2), ws2, wm2);
+                const __half2 h2 = __hfma2(__hsub2(*reinterpret_cast<const __half2 *>(&r2), magic2), ws2, wm2);
+                const __half2 h3 = __hfma2(__hsub2(*reinterpret_cast<const __half2 *>(&r3), magic2), ws2, wm2);
+                out4 = make_uint4(
+                    *reinterpret_cast<const uint32_t *>(&h0),
+                    *reinterpret_cast<const uint32_t *>(&h1),
+                    *reinterpret_cast<const uint32_t *>(&h2),
+                    *reinterpret_cast<const uint32_t *>(&h3));
+            }
+            else if constexpr (CB == 8u)
+            {
+                const uint16_t m1 = reinterpret_cast<const uint16_t *>(sh.s_code[bstg])[bc_ld];
+                const int sc = kh ? static_cast<int>(::llaminar2::native_quantised_q6_scale::high(m1))
+                                  : static_cast<int>(::llaminar2::native_quantised_q6_scale::low(m1));
+                const __half2 ws2 = __hmul2(__half2half2(__ushort_as_half(sb_d16)), __half2half2(__int2half_rn(sc)));
+                const uint32_t magic_u = 0x64206420u;
+                const __half2 magic2 = *reinterpret_cast<const __half2 *>(&magic_u);
+                const uint8_t *bp = sh.s_bp[bstg] + bc_ld * 24;
+                const auto *bp32 = reinterpret_cast<const uint32_t *>(bp);
+                const int sh_q = kh * 4;
+                const uint32_t qh16 = *reinterpret_cast<const uint16_t *>(bp + 16 + kh * 4 + bg_ld * 2);
+                const uint32_t qh0 = qh16 & 0xffu;
+                const uint32_t qh1 = qh16 >> 8;
+                const uint32_t hb0 = (((qh0 & 0x33u) * 0x00010010u) | ((qh0 & 0xCCu) * 0x00400400u)) & 0x30303030u;
+                const uint32_t hb1 = (((qh1 & 0x33u) * 0x00010010u) | ((qh1 & 0xCCu) * 0x00400400u)) & 0x30303030u;
+                const uint32_t q0 = ((bp32[bg_ld * 2]     >> sh_q) & 0x0F0F0F0Fu) | hb0;
+                const uint32_t q1 = ((bp32[bg_ld * 2 + 1] >> sh_q) & 0x0F0F0F0Fu) | hb1;
+                const uint32_t r0 = __byte_perm(q0, 0x00006464u, 0x5140u);
+                const uint32_t r1 = __byte_perm(q0, 0x00006464u, 0x5342u);
+                const uint32_t r2 = __byte_perm(q1, 0x00006464u, 0x5140u);
+                const uint32_t r3 = __byte_perm(q1, 0x00006464u, 0x5342u);
+                const __half2 h0 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&r0), magic2), ws2);
+                const __half2 h1 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&r1), magic2), ws2);
+                const __half2 h2 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&r2), magic2), ws2);
+                const __half2 h3 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&r3), magic2), ws2);
+                out4 = make_uint4(
+                    *reinterpret_cast<const uint32_t *>(&h0),
+                    *reinterpret_cast<const uint32_t *>(&h1),
+                    *reinterpret_cast<const uint32_t *>(&h2),
+                    *reinterpret_cast<const uint32_t *>(&h3));
+            }
+            *reinterpret_cast<uint4 *>(&sh.s_b[dstg][bc_ld][b_swz]) = out4;
+        }
+
         template <uint8_t CB>
         __device__ __forceinline__ BPrefetch prefetchB(const PrefillHmmaArgs &a, int blk)
         {
@@ -86,6 +241,16 @@ namespace llaminar2::cuda::retained_prefill
             const int gc = a.cur_cb + bc_ld;
             if (gc < N)
             {
+                if constexpr (CB == 19u)
+                {
+                    p.m0 = __ldg(static_cast<const uint16_t *>(a.w_scales) + static_cast<std::size_t>(blk) * N + gc);
+                    const uint8_t *bp = a.w_payload + (static_cast<std::size_t>(blk) * N + gc) * 32u;
+                    const uint2 v0 = __ldg(reinterpret_cast<const uint2 *>(bp) + bg_ld);
+                    const uint2 v1 = __ldg(reinterpret_cast<const uint2 *>(bp + 16u) + bg_ld);
+                    p.raw0 = v0.x; p.raw1 = v0.y;
+                    p.qh   = v1.x; p.qhh  = v1.y;
+                    return p;
+                }
                 ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes mp{};
                 mp.primary = static_cast<const std::uint16_t *>(a.w_scales);
                 mp.secondary = a.w_mins;
@@ -97,14 +262,14 @@ namespace llaminar2::cuda::retained_prefill
                     mp, ::llaminar2::native_quantised_scale::blockMajorAddress(mp, blk, gc, N));
                 p.m0 = meta.primary;
                 p.m1 = meta.secondary;
-                if constexpr (CB == 5)
+                if constexpr (CB == 5u)
                 {
                     const auto *bp = reinterpret_cast<const uint32_t *>(
                         a.w_payload + (static_cast<std::size_t>(blk) * N + gc) * 16u);
                     p.raw0 = __ldg(bp + bg_ld * 2);
                     p.raw1 = __ldg(bp + bg_ld * 2 + 1);
                 }
-                else if constexpr (CB == 7)
+                else if constexpr (CB == 7u)
                 {
                     const auto *bp = reinterpret_cast<const uint32_t *>(
                         a.w_payload + (static_cast<std::size_t>(blk) * N + gc) * 20u);
@@ -112,22 +277,13 @@ namespace llaminar2::cuda::retained_prefill
                     p.raw1 = __ldg(bp + bg_ld * 2 + 1);
                     p.qh = __ldg(bp + 4);
                 }
-                else if constexpr (CB == 8)
+                else if constexpr (CB == 8u)
                 {
                     const uint8_t *bp = a.w_payload + (static_cast<std::size_t>(blk) * N + gc) * 24u;
                     p.raw0 = __ldg(reinterpret_cast<const uint32_t *>(bp) + bg_ld * 2);
                     p.raw1 = __ldg(reinterpret_cast<const uint32_t *>(bp) + bg_ld * 2 + 1);
                     p.qh = __ldg(reinterpret_cast<const uint16_t *>(bp + 16 + bg_ld * 2));
                     p.qhh = __ldg(reinterpret_cast<const uint16_t *>(bp + 20 + bg_ld * 2));
-                }
-                else if constexpr (CB == 19)
-                {
-                    const auto *bp = reinterpret_cast<const uint32_t *>(
-                        a.w_payload + (static_cast<std::size_t>(blk) * N + gc) * 32u);
-                    p.raw0 = __ldg(bp + bg_ld * 2);
-                    p.raw1 = __ldg(bp + bg_ld * 2 + 1);
-                    p.qh = __ldg(bp + 4 + bg_ld * 2);
-                    p.qhh = __ldg(bp + 4 + bg_ld * 2 + 1);
                 }
             }
             return p;
@@ -146,16 +302,16 @@ namespace llaminar2::cuda::retained_prefill
             const int bg_ld = static_cast<int>(l_tid & 1u);
             const int b_swz = (bg_ld ^ (bc_ld & 1)) * 8;
             uint4 out4;
-            if constexpr (CB == 5 || CB == 7)
+            if constexpr (CB == 5u || CB == 7u)
             {
                 const __half2 ws2 = __half2half2(__ushort_as_half(p.m0));
-                const __half2 wm2 = __half2half2(__ushort_as_half(p.m1)); // Llaminar additive min
-                const uint32_t magic_u = 0x64006400u;                    // {1024.0h, 1024.0h}
+                const __half2 wm2 = __half2half2(__ushort_as_half(p.m1));
+                const uint32_t magic_u = 0x64006400u;
                 const __half2 magic2 = *reinterpret_cast<const __half2 *>(&magic_u);
                 const int sh_q = kh * 4;
                 uint32_t q0 = (p.raw0 >> sh_q) & 0x0F0F0F0Fu;
                 uint32_t q1 = (p.raw1 >> sh_q) & 0x0F0F0F0Fu;
-                if constexpr (CB == 7)
+                if constexpr (CB == 7u)
                 {
                     const int sh_h = kh * 16 + bg_ld * 8;
                     const uint32_t hm0 = (p.qh >> (sh_h + 0)) & 0xFu;
@@ -177,13 +333,12 @@ namespace llaminar2::cuda::retained_prefill
                     *reinterpret_cast<const uint32_t *>(&h2),
                     *reinterpret_cast<const uint32_t *>(&h3));
             }
-            else if constexpr (CB == 8)
+            else if constexpr (CB == 8u)
             {
-                const float d = __half2float(__ushort_as_half(p.m0));
                 const int sc = kh ? static_cast<int>(::llaminar2::native_quantised_q6_scale::high(p.m1))
                                   : static_cast<int>(::llaminar2::native_quantised_q6_scale::low(p.m1));
-                const __half2 ws2 = __float2half2_rn(d * static_cast<float>(sc));
-                const uint32_t magic_u = 0x64206420u; // {1056.0h, 1056.0h} = 1024 + 32
+                const __half2 ws2 = __hmul2(__half2half2(__ushort_as_half(p.m0)), __half2half2(__int2half_rn(sc)));
+                const uint32_t magic_u = 0x64206420u;
                 const __half2 magic2 = *reinterpret_cast<const __half2 *>(&magic_u);
                 const int sh_q = kh * 4;
                 const uint32_t qh16 = kh ? p.qhh : p.qh;
@@ -207,10 +362,10 @@ namespace llaminar2::cuda::retained_prefill
                     *reinterpret_cast<const uint32_t *>(&h2),
                     *reinterpret_cast<const uint32_t *>(&h3));
             }
-            else if constexpr (CB == 19)
+            else if constexpr (CB == 19u)
             {
                 const __half2 ws2 = __half2half2(__ushort_as_half(p.m0));
-                const uint32_t magic_u = 0x64806480u; // {1152.0h, 1152.0h} = 1024 + 128
+                const uint32_t magic_u = 0x64806480u;
                 const __half2 magic2 = *reinterpret_cast<const __half2 *>(&magic_u);
                 const uint32_t q0 = (kh ? p.qh : p.raw0) ^ 0x80808080u;
                 const uint32_t q1 = (kh ? p.qhh : p.raw1) ^ 0x80808080u;
@@ -233,20 +388,30 @@ namespace llaminar2::cuda::retained_prefill
     } // namespace hmma_detail
 
     /**
-     * @brief Out-of-line single-argument body for `persistentHmma128x128` (isolates HMMA registers
-     *        from surrounding IMMA/WY megakernel phases and keeps per-kernel `.text` compact for L1I).
+     * @brief Single-argument body for `persistentHmma128x128` (`BM = 128` or `BM = 64`).
      */
-    template <uint8_t CB, PrefillEpilogueKind EpKind, bool kAIsFP32 = false>
+    template <uint8_t CB, PrefillEpilogueKind EpKind, bool kAIsFP32 = false, int BM = 128>
     static __device__ __forceinline__ void persistentHmma128x128Body(PrefillHmmaShared &sh)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         static_assert(CB == 5u || CB == 7u || CB == 8u || CB == 19u);
+        static_assert(BM == 128 || BM == 64);
+        constexpr int kMF = (BM == 128) ? 2 : 1;
         if (sh.args.total_tiles <= 0)
             return;
 
-        auto issue_a = [&](int stg, int k0) __attribute__((always_inline)) {
+        auto issue_a = [&](int stg, int k0, bool do_commit) __attribute__((always_inline)) {
             unsigned l_tid;
             asm volatile("mov.u32 %0, %%tid.x;" : "=r"(l_tid));
+            if constexpr (BM == 64)
+            {
+                if (l_tid >= 128u)
+                {
+                    if constexpr (!kAIsFP32)
+                        if (do_commit) ::llaminar2::cuda::prefill::cp_async_commit();
+                    return;
+                }
+            }
             const int ar_ld = static_cast<int>(l_tid >> 1);
             const int ah_ld = static_cast<int>(l_tid & 1u);
             const int a_swz = (ah_ld ^ (ar_ld & 1)) * 8;
@@ -280,13 +445,13 @@ namespace llaminar2::cuda::retained_prefill
                     &sh.s_a[stg][ar_ld][a_swz],
                     vr ? (src + static_cast<std::size_t>(gr) * K + k0 + ah_ld * 8) : src,
                     vr ? 16 : 0);
-                ::llaminar2::cuda::prefill::cp_async_commit();
+                if (do_commit)
+                    ::llaminar2::cuda::prefill::cp_async_commit();
             }
         };
 
-        auto mma_k16 = [&](int stg, float (&acc)[2][8][4]) __attribute__((always_inline)) {
-            unsigned l_tid;
-            asm volatile("mov.u32 %0, %%tid.x;" : "=r"(l_tid));
+        auto mma_k16 = [&](int stg, float (&acc)[kMF][8][4]) __attribute__((always_inline)) {
+            const unsigned l_tid = static_cast<unsigned>(localTid());
             const int warp = static_cast<int>(l_tid >> 5);
             const int lane = static_cast<int>(l_tid & 31u);
             const int wm = warp >> 1;
@@ -294,20 +459,23 @@ namespace llaminar2::cuda::retained_prefill
             const int ld_ak = lane >> 4;
             const int ld_bc_off = lane & 7;
             const int ld_bk = (lane >> 3) & 1;
-            const int ar0 = wm * 32 + (lane & 15);
-            const int ar1 = ar0 + 16;
+            const int ar0 = wm * (BM / 4) + (lane & 15);
 
             uint32_t af0[4], af1[4];
             const uint32_t pa0 = static_cast<uint32_t>(
                 __cvta_generic_to_shared(&sh.s_a[stg][ar0][(ld_ak ^ (ar0 & 1)) * 8]));
-            const uint32_t pa1 = static_cast<uint32_t>(
-                __cvta_generic_to_shared(&sh.s_a[stg][ar1][(ld_ak ^ (ar1 & 1)) * 8]));
             asm volatile(
                 "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                 : "=r"(af0[0]), "=r"(af0[1]), "=r"(af0[2]), "=r"(af0[3]) : "r"(pa0));
-            asm volatile(
-                "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
-                : "=r"(af1[0]), "=r"(af1[1]), "=r"(af1[2]), "=r"(af1[3]) : "r"(pa1));
+            if constexpr (kMF == 2)
+            {
+                const int ar1 = ar0 + 16;
+                const uint32_t pa1 = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(&sh.s_a[stg][ar1][(ld_ak ^ (ar1 & 1)) * 8]));
+                asm volatile(
+                    "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(af1[0]), "=r"(af1[1]), "=r"(af1[2]), "=r"(af1[3]) : "r"(pa1));
+            }
 #pragma unroll
             for (int nf = 0; nf < 8; ++nf)
             {
@@ -323,11 +491,14 @@ namespace llaminar2::cuda::retained_prefill
                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                     : "+f"(acc[0][nf][0]), "+f"(acc[0][nf][1]), "+f"(acc[0][nf][2]), "+f"(acc[0][nf][3])
                     : "r"(af0[0]), "r"(af0[1]), "r"(af0[2]), "r"(af0[3]), "r"(bf[0]), "r"(bf[1]));
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                    : "+f"(acc[1][nf][0]), "+f"(acc[1][nf][1]), "+f"(acc[1][nf][2]), "+f"(acc[1][nf][3])
-                    : "r"(af1[0]), "r"(af1[1]), "r"(af1[2]), "r"(af1[3]), "r"(bf[0]), "r"(bf[1]));
+                if constexpr (kMF == 2)
+                {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                        : "+f"(acc[1][nf][0]), "+f"(acc[1][nf][1]), "+f"(acc[1][nf][2]), "+f"(acc[1][nf][3])
+                        : "r"(af1[0]), "r"(af1[1]), "r"(af1[2]), "r"(af1[3]), "r"(bf[0]), "r"(bf[1]));
+                }
             }
         };
 
@@ -337,7 +508,7 @@ namespace llaminar2::cuda::retained_prefill
             const int cur_tile = sh.args.cur_tile;
             if (cur_tile >= sh.args.total_tiles)
                 break;
-            if (threadIdx.x == 0u)
+            if (localTid() == 0)
             {
                 const int tiles_m = sh.args.tiles_m;
                 const int tiles_mn = tiles_m * sh.args.tiles_n;
@@ -346,7 +517,7 @@ namespace llaminar2::cuda::retained_prefill
                 const int rem_tile = (EpKind == PrefillEpilogueKind::SplitKStore && sk > 1) ? (cur_tile - ks * tiles_mn) : cur_tile;
                 const int tn = rem_tile / tiles_m;
                 const int tm = rem_tile - tn * tiles_m;
-                sh.args.cur_rb = tm * 128;
+                sh.args.cur_rb = tm * BM;
                 sh.args.cur_cb = tn * 128;
                 sh.args.cur_ks = ks;
                 sh.args.cur_blk_begin = (EpKind == PrefillEpilogueKind::SplitKStore && sk > 1)
@@ -357,39 +528,125 @@ namespace llaminar2::cuda::retained_prefill
             __syncthreads();
             if (sh.args.cur_blk_begin < sh.args.cur_blk_end)
             {
-                float acc[2][8][4] = {};
+                float acc[kMF][8][4] = {};
 
-                hmma_detail::BPrefetch bp_cur = hmma_detail::prefetchB<CB>(sh.args, sh.args.cur_blk_begin);
-                issue_a(0, sh.args.cur_blk_begin * 32);
-                hmma_detail::unpackBHalf<CB>(sh, 0, bp_cur, 0);
-                if constexpr (!kAIsFP32)
-                    ::llaminar2::cuda::prefill::cp_async_wait<0>();
-                __syncthreads();
+                if constexpr (CB == 5u || CB == 7u || CB == 8u)
+                {
+                    if (sh.args.fast_coded_b != 0u)
+                    {
+                        const int blk_beg = sh.args.cur_blk_begin;
+                        const int blk_end = sh.args.cur_blk_end;
+                        const uint32_t sb_phase = ::llaminar2::nativeQuantisedLayoutPhase(sh.args.metadata_layout);
+                        float sb_d = 0.0f, sb_neg_dmin = 0.0f;
+                        uint16_t sb_d16 = 0u;
+                        hmma_detail::loadSuperblockCache<CB>(sh.args, blk_beg, sb_d, sb_neg_dmin, sb_d16);
+                        issue_a(0, blk_beg * 32, false);
+                        hmma_detail::issueBCodedAsync<CB>(sh, 0, blk_beg);
+                        ::llaminar2::cuda::prefill::cp_async_commit();
+                        ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                        __syncthreads();
+                        hmma_detail::unpackBCodedFromSmem<CB>(sh, 0, 0, sb_d, sb_neg_dmin, sb_d16, 0);
+                        __syncthreads();
 
 #pragma unroll 1
-                for (int blk = sh.args.cur_blk_begin; blk < sh.args.cur_blk_end; ++blk)
+                        for (int blk = blk_beg; blk < blk_end; ++blk)
+                        {
+                            const int cur_b = (blk - blk_beg) & 1;
+                            const int nxt_b = cur_b ^ 1;
+                            issue_a(1, blk * 32 + 16, false);
+                            if (blk + 1 < blk_end)
+                                hmma_detail::issueBCodedAsync<CB>(sh, nxt_b, blk + 1);
+                            ::llaminar2::cuda::prefill::cp_async_commit();
+                            hmma_detail::unpackBCodedFromSmem<CB>(sh, 1, cur_b, sb_d, sb_neg_dmin, sb_d16, 1);
+                            mma_k16(0, acc);
+                            ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                            __syncthreads();
+
+                            if (blk + 1 < blk_end)
+                            {
+                                issue_a(0, (blk + 1) * 32, true);
+                                if (((static_cast<uint32_t>(blk + 1) + sb_phase) & 7u) == 0u)
+                                    hmma_detail::loadSuperblockCache<CB>(sh.args, blk + 1, sb_d, sb_neg_dmin, sb_d16);
+                                hmma_detail::unpackBCodedFromSmem<CB>(sh, 0, nxt_b, sb_d, sb_neg_dmin, sb_d16, 0);
+                            }
+                            mma_k16(1, acc);
+                            if (blk + 1 < blk_end)
+                            {
+                                if constexpr (!kAIsFP32)
+                                    ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                                __syncthreads();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        hmma_detail::BPrefetch bp_cur = hmma_detail::prefetchB<CB>(sh.args, sh.args.cur_blk_begin);
+                        issue_a(0, sh.args.cur_blk_begin * 32, true);
+                        hmma_detail::unpackBHalf<CB>(sh, 0, bp_cur, 0);
+                        if constexpr (!kAIsFP32)
+                            ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                        __syncthreads();
+
+#pragma unroll 1
+                        for (int blk = sh.args.cur_blk_begin; blk < sh.args.cur_blk_end; ++blk)
+                        {
+                            issue_a(1, blk * 32 + 16, true);
+                            hmma_detail::unpackBHalf<CB>(sh, 1, bp_cur, 1);
+                            if (blk + 1 < sh.args.cur_blk_end)
+                                bp_cur = hmma_detail::prefetchB<CB>(sh.args, blk + 1);
+                            mma_k16(0, acc);
+                            if constexpr (!kAIsFP32)
+                                ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                            __syncthreads();
+
+                            if (blk + 1 < sh.args.cur_blk_end)
+                            {
+                                issue_a(0, (blk + 1) * 32, true);
+                                hmma_detail::unpackBHalf<CB>(sh, 0, bp_cur, 0);
+                            }
+                            mma_k16(1, acc);
+                            if (blk + 1 < sh.args.cur_blk_end)
+                            {
+                                if constexpr (!kAIsFP32)
+                                    ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                                __syncthreads();
+                            }
+                        }
+                    }
+                }
+                else
                 {
-                    // Unpack half-1 into free s_b[1] BEFORE prefetching blk+1 -> bp_cur reused (saves 6 regs!)
-                    issue_a(1, blk * 32 + 16);
-                    hmma_detail::unpackBHalf<CB>(sh, 1, bp_cur, 1);
-                    if (blk + 1 < sh.args.cur_blk_end)
-                        bp_cur = hmma_detail::prefetchB<CB>(sh.args, blk + 1);
-                    mma_k16(0, acc);
+                    hmma_detail::BPrefetch bp_cur = hmma_detail::prefetchB<CB>(sh.args, sh.args.cur_blk_begin);
+                    issue_a(0, sh.args.cur_blk_begin * 32, true);
+                    hmma_detail::unpackBHalf<CB>(sh, 0, bp_cur, 0);
                     if constexpr (!kAIsFP32)
                         ::llaminar2::cuda::prefill::cp_async_wait<0>();
                     __syncthreads();
 
-                    if (blk + 1 < sh.args.cur_blk_end)
+#pragma unroll 1
+                    for (int blk = sh.args.cur_blk_begin; blk < sh.args.cur_blk_end; ++blk)
                     {
-                        issue_a(0, (blk + 1) * 32);
-                        hmma_detail::unpackBHalf<CB>(sh, 0, bp_cur, 0);
-                    }
-                    mma_k16(1, acc);
-                    if (blk + 1 < sh.args.cur_blk_end)
-                    {
+                        issue_a(1, blk * 32 + 16, true);
+                        hmma_detail::unpackBHalf<CB>(sh, 1, bp_cur, 1);
+                        if (blk + 1 < sh.args.cur_blk_end)
+                            bp_cur = hmma_detail::prefetchB<CB>(sh.args, blk + 1);
+                        mma_k16(0, acc);
                         if constexpr (!kAIsFP32)
                             ::llaminar2::cuda::prefill::cp_async_wait<0>();
                         __syncthreads();
+
+                        if (blk + 1 < sh.args.cur_blk_end)
+                        {
+                            issue_a(0, (blk + 1) * 32, true);
+                            hmma_detail::unpackBHalf<CB>(sh, 0, bp_cur, 0);
+                        }
+                        mma_k16(1, acc);
+                        if (blk + 1 < sh.args.cur_blk_end)
+                        {
+                            if constexpr (!kAIsFP32)
+                                ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                            __syncthreads();
+                        }
                     }
                 }
 
@@ -413,9 +670,9 @@ namespace llaminar2::cuda::retained_prefill
                             out_base = sh.args.dst1 + static_cast<std::size_t>(sh.args.cur_ks) * l_M * ep_ld;
                     }
 #pragma unroll
-                    for (int mf = 0; mf < 2; ++mf)
+                    for (int mf = 0; mf < kMF; ++mf)
                     {
-                        const int gr0 = rb + wm * 32 + mf * 16 + (lane >> 2);
+                        const int gr0 = rb + wm * (BM / 4) + mf * 16 + (lane >> 2);
                         const int gr1 = gr0 + 8;
 #pragma unroll
                         for (int nf = 0; nf < 8; ++nf)
@@ -465,7 +722,7 @@ namespace llaminar2::cuda::retained_prefill
                 }
             }
             __syncthreads();
-            if (threadIdx.x == 0u)
+            if (localTid() == 0)
                 sh.args.cur_tile += sh.args.num_ctas;
             __syncthreads();
         }
@@ -473,9 +730,9 @@ namespace llaminar2::cuda::retained_prefill
     }
 
     /**
-     * @brief Persistent cooperative `BM=128, BN=128, BK=16` FP16-HMMA GEMM (`164 TFLOPS` sm_86).
+     * @brief Persistent cooperative `BM={128,64}, BN=128, BK=16` FP16-HMMA GEMM (`164 TFLOPS` sm_86).
      */
-    template <uint8_t CB, PrefillEpilogueKind EpKind, bool kAIsFP32 = false>
+    template <uint8_t CB, PrefillEpilogueKind EpKind, bool kAIsFP32 = false, int BM = 128>
     __device__ __forceinline__ void persistentHmma128x128(
         PrefillHmmaShared &sh,
         const void *__restrict__ A_ptr,
@@ -489,13 +746,20 @@ namespace llaminar2::cuda::retained_prefill
         int split_k = 1)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        if (threadIdx.x == 0u)
+        if (localTid() == 0)
         {
             const int N = w.n;
             const int blocks = static_cast<int>(w.blocks_per_row);
             const int tiles_n = (N + 127) / 128;
-            const int tiles_m = (M + 127) / 128;
+            const int tiles_m = (M + BM - 1) / BM;
             const int sk = (EpKind == PrefillEpilogueKind::SplitKStore && split_k > 1) ? split_k : 1;
+            const bool fast_b = (CB == 5u || CB == 7u || CB == 8u) &&
+                (::llaminar2::nativeQuantisedLayoutRepresentation(w.metadata_layout) ==
+                 ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded) &&
+                (::llaminar2::nativeQuantisedLayoutCodeBitShift(w.metadata_layout) == 0u) &&
+                ((N & 127) == 0) &&
+                ((reinterpret_cast<std::uintptr_t>(w.payload) & 15u) == 0u) &&
+                ((reinterpret_cast<std::uintptr_t>(w.scales) & 15u) == 0u);
             sh.args.A_ptr = A_ptr;
             sh.args.w_payload = w.payload;
             sh.args.w_scales = w.scales;
@@ -513,10 +777,11 @@ namespace llaminar2::cuda::retained_prefill
             sh.args.tiles_n = tiles_n;
             sh.args.total_tiles = (M > 0 && N > 0 && blocks > 0) ? (tiles_m * tiles_n * sk) : 0;
             sh.args.metadata_layout = w.metadata_layout;
+            sh.args.fast_coded_b = fast_b ? 1u : 0u;
             sh.args.cur_tile = cta_id;
         }
         __syncthreads();
-        persistentHmma128x128Body<CB, EpKind, kAIsFP32>(sh);
+        persistentHmma128x128Body<CB, EpKind, kAIsFP32, BM>(sh);
 #endif
     }
 } // namespace llaminar2::cuda::retained_prefill
