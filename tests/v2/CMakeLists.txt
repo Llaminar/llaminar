@@ -1166,6 +1166,8 @@ if(HAVE_CUDA)
         integration/kernels/deepseek4/DeepSeekV4PrefillTileReplay.cu
         integration/kernels/deepseek4/DeepSeekV4PrefillFloatingTileReplay.cu)
     target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
+    target_compile_definitions(v2_test_deepseek4_cuda_kernels PRIVATE
+        LLAMINAR_HEADMIX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/integration/kernels/deepseek4/data")
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CompactKV
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=-DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillFloatingTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.CountedImageHCExpansionReplay:DeepSeekV4CUDAKernels.DSparkHCTapeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay
@@ -1408,6 +1410,7 @@ add_executable(v2_test_qwen4exp_primitives
     unit/execution/qwen4exp/Test__ImmutableLookupStage.cpp
     unit/execution/qwen4exp/Test__RetainedStorageTerminalCapture.cpp
     unit/execution/Test__PipelineResidualWidth.cpp
+    unit/execution/stages/Test__PrefillMInvariantProjectionPolicy.cpp
     unit/kernels/Test__QwenSparseAttention.cpp
     unit/kernels/Test__Q8ResidualCorrection.cpp
     unit/kernels/Test__QwenSparseReplay.cpp

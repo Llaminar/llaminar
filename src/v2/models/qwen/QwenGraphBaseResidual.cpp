@@ -595,7 +595,8 @@ Qwen4ExpImmutableWeightBinding dsv4Gain(const WeightBinding *binding, const char
 
 std::string QwenGraphBase::addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::string &node,
     const WeightBinding *fn, TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device,
-    std::optional<DeviceRowRange> liveRows)
+    std::optional<DeviceRowRange> liveRows,
+    PrefillProjectionArithmetic prefill_arithmetic)
 {
     if (!fn || !fn->tensor || !trunk)
         throw std::invalid_argument("DeepSeek-V4 hyper-connection requires its frozen fn projection and trunk");
@@ -619,6 +620,7 @@ std::string QwenGraphBase::addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::
         .c_buffer_id = buffers.idFor(BufferId::DSV4_HC_MIXES),
         .force_decode_equivalent_verifier_prefill = device.is_cuda() && config_.deepseek_v4_verifier &&
             fn == weight_bindings_.deepseek_v4_head.fn && rows > 1,
+        .prefill_projection_arithmetic = prefill_arithmetic,
         .prefill_live_rows = std::move(liveRows),
         .prepared_ref = preparedRefForGraphWeight(fn, device),
         .prepared_store = prepared_weight_store_,
@@ -702,7 +704,14 @@ std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase
     const auto work = deepSeekV4HCWork(config_, device, stageRows);
     using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
     const auto live = work == Work::NativeCounted ? prefillCollectiveRows(device, rows) : std::nullopt;
-    const std::string mixes = addDeepSeekV4MixGEMM(graph, "hc_head_mixes", head.fn, hidden, input_buffer_id, rows, device, live);
+    // The M-invariant fixed-order policy applies to ordinary prefill only:
+    // the graph builder also constructs this operator at M=1 (single-row/cold
+    // graph), whose serial arithmetic already uses the fixed-order body via
+    // the existing M==1 branch and must not be re-declared here.
+    const std::string mixes = addDeepSeekV4MixGEMM(graph, "hc_head_mixes", head.fn, hidden, input_buffer_id,
+        rows, device, live,
+        (device.is_cuda() && rows > 1) ? PrefillProjectionArithmetic::MInvariantFixedOrder
+                                       : PrefillProjectionArithmetic::Ordinary);
     if (!dependency.empty()) graph.addDependency(mixes, dependency);
     using Stage = DeepSeekV4PrimitiveStage;
     Stage::HCRead read{

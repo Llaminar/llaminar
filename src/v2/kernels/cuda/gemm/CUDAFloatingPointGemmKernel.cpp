@@ -27,6 +27,7 @@
  */
 
 #include "kernels/common/ProjectionWorkLaunch.h"
+#include "kernels/common/PrefillMInvariantScope.h"
 #include "CUDAFloatingPointGemmKernel.h"
 #include "CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/common/FloatingPointVerifierLaunch.h"
@@ -573,12 +574,21 @@ namespace llaminar2
              * cuBLAS path; production stage execution always binds workspace.
              */
             DeviceWorkspaceManager *effective_workspace = workspace ? workspace : bound_workspace_;
+            /*
+             * ``PrefillMInvariantScope`` is the typed operator policy for
+             * chunk-size-invariant FP32 prefill: the stage operator opted in
+             * explicitly through GEMMStage::Params::prefill_projection_arithmetic
+             * (never a stage-name or shape heuristic), so the same fixed-order
+             * stride-256 projection body used by serial decode also serves the
+             * grouped prefill invocation. Each output row is then accumulated in
+             * exactly the same FP32 order at every physical bucket width M.
+             */
             const bool can_use_fixed_order_fp32_decode =
                 transpose_B &&
                 alpha == 1.0f &&
                 beta == 0.0f &&
                 !d_bias &&
-                (m == 1 || fixed_columns) &&
+                (m == 1 || fixed_columns || PrefillMInvariantScope::active()) &&
                 n > 0 &&
                 k > 0 &&
                 d_weights_ &&

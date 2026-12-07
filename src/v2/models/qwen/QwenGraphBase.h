@@ -34,6 +34,7 @@
 #include "../GraphTypes.h"
 #include "../../execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "../../execution/compute_stages/ComputeStages.h"
+#include "../../execution/compute_stages/stages/PrefillProjectionArithmetic.h"
 #include "../../execution/compute_stages/stages/TPAllreduceStage.h"
 #include "../../execution/compute_stages/stages/AttentionConsumerBinding.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorResidualBinding.h"
@@ -1361,7 +1362,8 @@ namespace llaminar2
             const std::string &dependency, int rows, DeviceId device, BufferId input_buffer_id);
         /** @brief Hyper-connection mix projection of the flattened trunk into DSV4_HC_MIXES. */
         std::string addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::string &node, const WeightBinding *fn,
-            TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device, std::optional<DeviceRowRange> liveRows);
+            TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device, std::optional<DeviceRowRange> liveRows,
+            PrefillProjectionArithmetic prefill_arithmetic = PrefillProjectionArithmetic::Ordinary);
 
         std::string addBranchBlockWrite(ComputeGraph &graph,
             ResidualBlockRead &&read,

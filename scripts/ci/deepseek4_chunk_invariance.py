@@ -210,7 +210,7 @@ def scheduler_receipt(output: Path) -> dict:
 
 
 def verify(arms: list[tuple[int, Path]], boundary_keys: list | None = None,
-           chunk_sizes=CHUNK_SIZES, r8_banks=None) -> dict:
+           chunk_sizes=CHUNK_SIZES, r8_banks=None, r8_change_expected=False) -> dict:
     """Compare complete arms and record any arm without a receipt as rejected.
 
     Every requested arm is reported. An arm whose observer exited before
@@ -298,9 +298,18 @@ def verify(arms: list[tuple[int, Path]], boundary_keys: list | None = None,
                 verdict.setdefault('r8_checksum_control', {})[str(bucket)] = {
                     'status': 'missing_arm', 'expected': r8_banks[bucket]}
             elif byte_hashes[bucket] != r8_banks[bucket]:
-                verdict.setdefault('r8_checksum_control', {})[str(bucket)] = {
-                    'status': 'mismatch', 'expected': r8_banks[bucket],
-                    'observed': byte_hashes[bucket]}
+                if r8_change_expected:
+                    # The sealed r8 hash is the pre-fix reference. A declared
+                    # arithmetic repair intentionally changes the produced
+                    # bytes; record the delta honestly instead of treating it
+                    # as instrumentation noise, and never hide either hash.
+                    verdict.setdefault('r8_checksum_control', {})[str(bucket)] = {
+                        'status': 'expected_change', 'reference': r8_banks[bucket],
+                        'observed': byte_hashes[bucket]}
+                else:
+                    verdict.setdefault('r8_checksum_control', {})[str(bucket)] = {
+                        'status': 'mismatch', 'expected': r8_banks[bucket],
+                        'observed': byte_hashes[bucket]}
             else:
                 verdict.setdefault('r8_checksum_control', {})[str(bucket)] = {
                     'status': 'match', 'sha256': byte_hashes[bucket]}
@@ -562,6 +571,10 @@ def gate(receipt_path: Path, verdict: dict) -> int:
            for entry in verdict.get('r8_checksum_control', {}).values()):
         print('R8 NON-PERTURBATION CONTROL FAILED:', json.dumps(verdict['r8_checksum_control']))
         return 4
+    if any(entry.get('status') == 'expected_change'
+           for entry in verdict.get('r8_checksum_control', {}).values()):
+        print('R8 ARITHMETIC REPAIR DELTA RECORDED (expected change vs sealed reference):',
+              json.dumps(verdict['r8_checksum_control']))
     if not verdict['identical']:
         print('CHUNK INVARIANCE FAILED:', json.dumps(verdict['first_difference'], indent=2))
         return 1
@@ -600,6 +613,9 @@ def main(argv=None) -> int:
                                help='comma-separated requested chunk caps (default 512,1024,4096)')
     verify_parser.add_argument('--r8-bank', action='append', nargs=2, metavar=('BUCKET', 'SHA256'),
                                help='sealed r8 bank checksum for the non-perturbation control')
+    verify_parser.add_argument('--r8-change-expected', action='store_true',
+                               help='record a sealed-reference bank delta as an intended arithmetic repair '
+                                    'instead of failing the non-perturbation control')
     verify_parser.add_argument('--verdict', required=True, type=Path)
     args = parser.parse_args(argv)
     if args.command == 'run':
@@ -624,7 +640,8 @@ def main(argv=None) -> int:
         if not chunk_sizes or any(bucket not in (512, 1024, 4096) for bucket in chunk_sizes):
             raise ValueError('chunk sizes must be a non-empty subset of 512/1024/4096')
         r8_banks = {int(bucket): sha256 for bucket, sha256 in (args.r8_bank or [])}
-        return gate(args.verdict, verify(arms, boundary_keys, chunk_sizes, r8_banks))
+        return gate(args.verdict, verify(arms, boundary_keys, chunk_sizes, r8_banks,
+                                         r8_change_expected=args.r8_change_expected))
     return 2
 
 
