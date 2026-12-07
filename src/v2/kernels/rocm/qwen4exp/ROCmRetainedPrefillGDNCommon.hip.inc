@@ -2138,29 +2138,27 @@ namespace
                     const int t = freshTid();
                     if (t < 64)
                     {
-                        if (t < 32)
+                        const int mi = t & 31;
+                        const bool isR = (t >= 32);
+                        const unsigned gm = rowBase + static_cast<unsigned>(mi);
+                        if (mFull || gm < uLive)
                         {
-                            const unsigned gm = rowBase + static_cast<unsigned>(t);
-                            if (mFull)
-                            {
-                                const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                                const std::uint32_t aoff = ab * 32u;
-                                d0 = loadSAddrU4(readfirstlanePtr(pBase), aoff);
-                                d1 = loadSAddrU4(readfirstlanePtr(pBase), aoff + 16u);
-                                sc_raw = loadSAddrU32(readfirstlanePtr(pScBase), ab * 4u);
-                            }
-                            else if (gm < uLive)
-                            {
-                                const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                                const std::uint32_t aoff = ab * 32u;
-                                d0 = loadSAddrU4(readfirstlanePtr(pBase), aoff);
-                                d1 = loadSAddrU4(readfirstlanePtr(pBase), aoff + 16u);
-                                sc_raw = loadSAddrU32(readfirstlanePtr(pScBase), ab * 4u);
-                            }
-                            else
-                            {
-                                d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
-                            }
+                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
+                            const std::uint32_t pr_delta = static_cast<std::uint32_t>(
+                                __builtin_amdgcn_readfirstlane(static_cast<int>(inv.scratch_off[kOffDownR] - inv.scratch_off[kOffDownP])));
+                            const std::uint32_t prs_delta = static_cast<std::uint32_t>(
+                                __builtin_amdgcn_readfirstlane(static_cast<int>(inv.scratch_off[kOffDownRs] - inv.scratch_off[kOffDownPs])));
+                            const std::uint32_t aoff = ab * 32u + (isR ? pr_delta : 0u);
+                            const std::uint32_t soff = ab * 4u + (isR ? prs_delta : 0u);
+                            const auto *pb = readfirstlanePtr(pBase);
+                            const auto *psb = readfirstlanePtr(pScBase);
+                            d0 = loadSAddrU4(pb, aoff);
+                            d1 = loadSAddrU4(pb, aoff + 16u);
+                            sc_raw = loadSAddrU32(psb, soff);
+                        }
+                        else
+                        {
+                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
                         }
                     }
                     else if (t < 192)
@@ -2174,51 +2172,25 @@ namespace
                         d1 = loadSAddrU4(wp, woff + 16u);
                         sc_raw = loadSAddrU16(readfirstlanePtr(inv.hc_up.quantised.scales), wb * 2u);
                     }
-                    else if (t < 224)
-                    {
-                        const int mi = t - 192;
-                        const unsigned gm = rowBase + static_cast<unsigned>(mi);
-                        if (mFull)
-                        {
-                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                            const std::uint32_t aoff = ab * 32u;
-                            d0 = loadSAddrU4(readfirstlanePtr(rBase), aoff);
-                            d1 = loadSAddrU4(readfirstlanePtr(rBase), aoff + 16u);
-                            sc_raw = loadSAddrU32(readfirstlanePtr(rScBase), ab * 4u);
-                        }
-                        else if (gm < uLive)
-                        {
-                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                            const std::uint32_t aoff = ab * 32u;
-                            d0 = loadSAddrU4(readfirstlanePtr(rBase), aoff);
-                            d1 = loadSAddrU4(readfirstlanePtr(rBase), aoff + 16u);
-                            sc_raw = loadSAddrU32(readfirstlanePtr(rScBase), ab * 4u);
-                        }
-                        else
-                        {
-                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
-                        }
-                    }
                 };
                 auto stage = [&](int buf) __attribute__((always_inline)) {
                     const int t = freshTid();
                     if (t < 64)
                     {
-                        if (t < 32)
-                        {
-                            const int dw_idx = ((t >> 1) << 2) + (t & 1);
-                            auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
-                            auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
-                            dst[0][dw_idx] = static_cast<int32_t>(d0.x);
-                            dst[1][dw_idx] = static_cast<int32_t>(d0.y);
-                            dst[2][dw_idx] = static_cast<int32_t>(d0.z);
-                            dst[3][dw_idx] = static_cast<int32_t>(d0.w);
-                            dst[4][dw_idx] = static_cast<int32_t>(d1.x);
-                            dst[5][dw_idx] = static_cast<int32_t>(d1.y);
-                            dst[6][dw_idx] = static_cast<int32_t>(d1.z);
-                            dst[7][dw_idx] = static_cast<int32_t>(d1.w);
-                            dstS[dw_idx] = __uint_as_float(sc_raw);
-                        }
+                        const int mi = t & 31;
+                        const int isR = (t >= 32) ? 2 : 0;
+                        const int dw_idx = ((mi >> 1) << 2) + isR + (mi & 1);
+                        auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
+                        auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
+                        dst[0][dw_idx] = static_cast<int32_t>(d0.x);
+                        dst[1][dw_idx] = static_cast<int32_t>(d0.y);
+                        dst[2][dw_idx] = static_cast<int32_t>(d0.z);
+                        dst[3][dw_idx] = static_cast<int32_t>(d0.w);
+                        dst[4][dw_idx] = static_cast<int32_t>(d1.x);
+                        dst[5][dw_idx] = static_cast<int32_t>(d1.y);
+                        dst[6][dw_idx] = static_cast<int32_t>(d1.z);
+                        dst[7][dw_idx] = static_cast<int32_t>(d1.w);
+                        dstS[dw_idx] = __uint_as_float(sc_raw);
                     }
                     else if (t < 192)
                     {
@@ -2234,22 +2206,6 @@ namespace
                         dst[6][ni] = static_cast<int32_t>(d1.z);
                         dst[7][ni] = static_cast<int32_t>(d1.w);
                         dstS[ni] = static_cast<uint16_t>(sc_raw);
-                    }
-                    else if (t < 224)
-                    {
-                        const int mi = t - 192;
-                        const int dw_idx = ((mi >> 1) << 2) + 2 + (mi & 1);
-                        auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
-                        auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
-                        dst[0][dw_idx] = static_cast<int32_t>(d0.x);
-                        dst[1][dw_idx] = static_cast<int32_t>(d0.y);
-                        dst[2][dw_idx] = static_cast<int32_t>(d0.z);
-                        dst[3][dw_idx] = static_cast<int32_t>(d0.w);
-                        dst[4][dw_idx] = static_cast<int32_t>(d1.x);
-                        dst[5][dw_idx] = static_cast<int32_t>(d1.y);
-                        dst[6][dw_idx] = static_cast<int32_t>(d1.z);
-                        dst[7][dw_idx] = static_cast<int32_t>(d1.w);
-                        dstS[dw_idx] = __uint_as_float(sc_raw);
                     }
                 };
 
@@ -3644,7 +3600,8 @@ namespace
         PrefillGDNShared &smem,
         int live_rows,
         const float *__restrict__ Q_compact,
-        const float *__restrict__ K_compact)
+        const float *__restrict__ K_compact,
+        const float *__restrict__ serial_dec_bet)
     {
         constexpr int DK = 128, DV = 128, CPB = 16;
         const int tid = freshTid();
@@ -3655,6 +3612,7 @@ namespace
         const int v_in_off = 2 * qk_stride;
         const int v_out_stride = nv * DV;
         const int total_tasks = nv * (DV / CPB);
+        const std::size_t bet_base = static_cast<std::size_t>(nv) * static_cast<std::size_t>(live_rows);
 
 #if defined(__GFX9__)
         constexpr int TILE_T = 8;
@@ -3668,18 +3626,15 @@ namespace
             const int v_blk = (task / nv) * CPB;
             const int vi = v_blk + v_loc;
             const int kh = (h + inv.global_v_offset) % nk;
-            const float a_log = inv.A_log[h];
-            const float dt_b = inv.dt_bias[h];
             float *S_r = inv.recurrence_state + (static_cast<std::size_t>(h) * DV + vi) * DK + kp * 8;
             float4 s0 = *reinterpret_cast<const float4 *>(S_r);
             float4 s1 = *reinterpret_cast<const float4 *>(S_r + 4);
 
             if (tid < live_rows)
             {
-                const float x = inv.a_out[static_cast<std::size_t>(tid) * nv + h] + dt_b;
-                const float sp = (x > 20.0f) ? x : log1pf(expf(x));
-                smem.serial.g_dec[tid] = expf(a_log * sp);
-                smem.serial.g_bet[tid] = 1.0f / (1.0f + expf(-inv.b_out[static_cast<std::size_t>(tid) * nv + h]));
+                const std::size_t h_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(live_rows) + static_cast<std::size_t>(tid);
+                smem.serial.g_dec[tid] = serial_dec_bet[h_off];
+                smem.serial.g_bet[tid] = serial_dec_bet[bet_base + h_off];
             }
             auto loadT = [&](int t0, int tc, float4 &pq, float4 &pk, float &pv) __attribute__((always_inline)) {
                 const int tr = tid >> 5, k4 = tid & 31;
@@ -3780,8 +3735,6 @@ namespace
             const int vi0 = v_blk + v_loc;
             const int vi1 = vi0 + 8;
             const int kh = (h + inv.global_v_offset) % nk;
-            const float a_log = inv.A_log[h];
-            const float dt_b = inv.dt_bias[h];
             float *S_r0 = inv.recurrence_state + (static_cast<std::size_t>(h) * DV + vi0) * DK + kp * 4;
             float *S_r1 = inv.recurrence_state + (static_cast<std::size_t>(h) * DV + vi1) * DK + kp * 4;
             float4 s0 = *reinterpret_cast<const float4 *>(S_r0);
@@ -3789,10 +3742,9 @@ namespace
 
             if (tid < live_rows)
             {
-                const float x = inv.a_out[static_cast<std::size_t>(tid) * nv + h] + dt_b;
-                const float sp = (x > 20.0f) ? x : log1pf(expf(x));
-                smem.serial.g_dec[tid] = expf(a_log * sp);
-                smem.serial.g_bet[tid] = 1.0f / (1.0f + expf(-inv.b_out[static_cast<std::size_t>(tid) * nv + h]));
+                const std::size_t h_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(live_rows) + static_cast<std::size_t>(tid);
+                smem.serial.g_dec[tid] = serial_dec_bet[h_off];
+                smem.serial.g_bet[tid] = serial_dec_bet[bet_base + h_off];
             }
             __syncthreads();
 
@@ -3996,16 +3948,16 @@ namespace
         }
 #endif
 
-        // --- Phase 2: HC Down + Split-K Reduce + /4-SiLU + Two-Term Q8 ---
+        // --- Phase 2: HC Down ---
+        const int sk_down = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
         {
-            const int sk_down = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
             auto *norm_q8 = reinterpret_cast<int8_t *>(sp(kOffNormQ8));
             auto *norm_scales = reinterpret_cast<float *>(sp(kOffNormScales));
             auto *down_partials = reinterpret_cast<float *>(sp(kOffDownPartials));
             if constexpr (!GeneralCodebooks)
             {
                 const int tiles = q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.low_rank) * sk_down;
-                phaseQ8GemmDispatch<ShortChunk>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                phaseFastDenseGemmDispatch<Mode, ShortChunk>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
                     down_partials, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, live_rows);
             }
             else
@@ -4028,15 +3980,15 @@ namespace
             }
         }
         prefillGridSync<2u>(inv.scratch);
-        {
-            const int sk_down = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
-            phase2bDownReducePublish(inv,
-                reinterpret_cast<float *>(sp(kOffDownPartials)), live_rows, sk_down,
-                reinterpret_cast<int8_t *>(sp(kOffDownP)),
-                reinterpret_cast<float *>(sp(kOffDownPs)),
-                reinterpret_cast<int8_t *>(sp(kOffDownR)),
-                reinterpret_cast<float *>(sp(kOffDownRs)));
-        }
+
+        // --- Phase 2b: HC Down Split-K Reduce + /4-SiLU + Two-Term Q8 Publication ---
+        phase2bDownReducePublish(inv,
+            reinterpret_cast<const float *>(sp(kOffDownPartials)),
+            live_rows, sk_down,
+            reinterpret_cast<int8_t *>(sp(kOffDownP)),
+            reinterpret_cast<float *>(sp(kOffDownPs)),
+            reinterpret_cast<int8_t *>(sp(kOffDownR)),
+            reinterpret_cast<float *>(sp(kOffDownRs)));
         prefillGridSync<3u>(inv.scratch);
 
         // --- Phase 3: Fused HC Up (Two-Term Q8) + ResidualRead + SingleQ8(mixed) ---
@@ -4183,6 +4135,27 @@ namespace
         phase5FusedShortConvCompactQK<!ShortChunk>(inv, live_rows,
             reinterpret_cast<float *>(sp(kOffQNorm)),
             reinterpret_cast<float *>(sp(kOffKNorm)));
+        if (ShortChunk || live_rows < kSerialThreshold)
+        {
+            // Hoist serial recurrence decay/beta ONCE per (head, row) into unused wy_w
+            // before prefillGridSync<8u>, eliminating 7x redundant expf/log1pf across BV=16 tasks.
+            auto *serial_dec = reinterpret_cast<float *>(sp(kOffWyW));
+            const int nv = inv.n_v_heads;
+            const std::size_t bet_base = static_cast<std::size_t>(nv) * static_cast<std::size_t>(live_rows);
+            const int total_ht = live_rows * nv;
+            const int gtid = static_cast<int>(blockIdx.x) * kThreads + freshTid();
+            const int gstride = static_cast<int>(gridDim.x) * kThreads;
+            for (int idx = gtid; idx < total_ht; idx += gstride)
+            {
+                const int t = idx / nv;
+                const int h = idx - t * nv;
+                const float x = inv.a_out[idx] + inv.dt_bias[h];
+                const float sp_val = (x > 20.0f) ? x : log1pf(expf(x));
+                const std::size_t dst_idx = static_cast<std::size_t>(h) * static_cast<std::size_t>(live_rows) + static_cast<std::size_t>(t);
+                serial_dec[dst_idx] = expf(inv.A_log[h] * sp_val);
+                serial_dec[bet_base + dst_idx] = 1.0f / (1.0f + expf(-inv.b_out[idx]));
+            }
+        }
         prefillGridSync<8u>(inv.scratch);
         {
             // All Phase 5 conv_state reads are globally complete; update conv_state tail race-free,
@@ -4196,7 +4169,8 @@ namespace
         {
             phase6SerialRecurrence(inv, smem, live_rows,
                 reinterpret_cast<float *>(sp(kOffQNorm)),
-                reinterpret_cast<float *>(sp(kOffKNorm)));
+                reinterpret_cast<float *>(sp(kOffKNorm)),
+                reinterpret_cast<const float *>(sp(kOffWyW)));
             prefillGridSync<11u>(inv.scratch);
             phase6dGatedNormSingleQ8(inv, smem, live_rows,
                 reinterpret_cast<int8_t *>(sp(kOffGdnOutQ8)),
@@ -4247,7 +4221,8 @@ namespace
         {
             phase6SerialRecurrence(inv, smem, live_rows,
                 reinterpret_cast<float *>(sp(kOffQNorm)),
-                reinterpret_cast<float *>(sp(kOffKNorm)));
+                reinterpret_cast<float *>(sp(kOffKNorm)),
+                reinterpret_cast<const float *>(sp(kOffWyW)));
             prefillGridSync<11u>(inv.scratch);
             phase6dGatedNormSingleQ8(inv, smem, live_rows,
                 reinterpret_cast<int8_t *>(sp(kOffGdnOutQ8)),

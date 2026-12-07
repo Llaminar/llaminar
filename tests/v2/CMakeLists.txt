@@ -33310,8 +33310,11 @@ add_v2_test(V2_Integration_CUDA_GDNTensorCaptureOwnership REQUIRES_BACKEND CUDA
     LABELS "V2;Integration;ProductionTestPreflight;CUDA;GEMM;GDN;GraphCapture;TransferEngine;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_CUDA_GDNTensorCaptureOwnership
-    V2_Integration_GroupedVerifierRows_CUDA_ShortConv)
+    V2_Integration_CUDA_GDNTensorCaptureOwnership)
+if(HAVE_CUDA)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+        V2_Integration_GroupedVerifierRows_CUDA_ShortConv)
+endif()
 if(TEST V2_Integration_ROCmNativeQuantisedTrainerOpenMPRuntimeBinding)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
         V2_Integration_ROCmNativeQuantisedTrainerOpenMPRuntimeBinding)

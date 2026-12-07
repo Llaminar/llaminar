@@ -23,5 +23,20 @@ namespace llaminar2
     bool lowerRetainedROCmPrefillQSA(
         ComputeGraph &graph,
         const std::string &layerPrefix,
-        const std::string &previousInputBoundary);
+        const std::string &previousInputBoundary,
+        bool terminalRowOnly = false,
+        bool *terminalRowOnlyApplied = nullptr);
+
+    /**
+     * @brief Lower a participant-local ROCm prefill Layer-1 PLE block (key, value,
+     *        key_norm, query_norm, gate, conv_norm, convolution) into ONE persistent
+     *        cooperative megakernel with live-row trim and exact 16-tuple n-gram dedup.
+     *
+     * @param graph Participant-local compute graph being finalized.
+     * @param plePrefix PLE stage prefix (e.g. "layer1_ple_").
+     * @return True if the 7-stage PLE compute region was lowered into the megakernel.
+     */
+    bool lowerRetainedROCmPrefillPLE(
+        ComputeGraph &graph,
+        const std::string &plePrefix);
 } // namespace llaminar2

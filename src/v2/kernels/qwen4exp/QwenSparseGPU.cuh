@@ -145,13 +145,15 @@ __device__ __forceinline__ void prepareQueryHead(const QwenSparseIndexer &p,
 {
     const auto r = indexerReplay(p);
     require(!p.transaction_prior || p.transaction_prior->row_capacity==p.row_capacity);
-    if (row_head >= r.live_rows * 4) return;
+    if (r.live_rows <= 0) return;
+    const int logical_row_head = p.terminal_row_only ? ((r.live_rows - 1) * 4 + row_head) : row_head;
+    if (logical_row_head >= r.live_rows * 4) return;
     if constexpr (RankingOnly)
-        if (!queryWork.rowIsActive(row_head)) return;
-    const int position = r.position_origin + r.prefix_tokens + row_head / 4;
+        if (!queryWork.rowIsActive(logical_row_head)) return;
+    const int position = r.position_origin + r.prefix_tokens + logical_row_head / 4;
     require(position >= 0 && (p.rotary_source!=QwenSparseRotarySource::TablePlanes || position<p.position_capacity));
-    prepareHead(p.query[std::size_t(row_head) * 128 + threadIdx.x], p.query_norm, position,
-                p, p.prepared_query + std::size_t(row_head) * 128, shared);
+    prepareHead(p.query[std::size_t(logical_row_head) * 128 + threadIdx.x], p.query_norm, position,
+                p, p.prepared_query + std::size_t(logical_row_head) * 128, shared);
 }
 /**
  * @brief Prepare only pools completed by this transaction, reading the prior raw tail.
@@ -169,6 +171,19 @@ __device__ __forceinline__ void preparePoolBlock(const QwenSparseIndexer &p,
     const int position = r.position_origin + block * 4;
     require(position >= 0 && (p.rotary_source!=QwenSparseRotarySource::TablePlanes || position<p.position_capacity) && block < p.block_capacity);
     const int d = int(threadIdx.x);
+    if (p.prepooled_raw_keys)
+    {
+        const int p_rem = r.prefix_tokens & 3;
+        const int lead = min(r.live_rows, (4 - p_rem) & 3);
+        const int first_full_block = (r.prefix_tokens + lead) >> 2;
+        if (block >= first_full_block)
+        {
+            const float raw = p.raw_keys[std::size_t(lead + (block - first_full_block)) * 128 + d];
+            prepareHead(detail::roundRepresentation(raw, p.representation), p.key_norm,
+                        position, p, p.pooled_keys + std::size_t(block) * 128, shared);
+            return;
+        }
+    }
     float pooled = 0.0f;
     for (int member = 0; member < 4; ++member)
     {
@@ -230,8 +245,8 @@ __global__ __launch_bounds__(256, 2) void scorePools(QwenSparseIndexer p)
 {
     const auto r = indexerReplay(p);
     require(!p.transaction_prior || p.transaction_prior->row_capacity==p.row_capacity);
-    const int row = int(blockIdx.y);
-    if (row >= r.live_rows) return;
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.y);
+    if (row < 0 || row >= r.live_rows) return;
     const int blocks = (r.prefix_tokens + row + 1) / 4;
     if (blocks <= QwenSparseBlocks) return;
     const int subgroup = int(threadIdx.x) / 32;
@@ -437,8 +452,10 @@ __global__ __launch_bounds__(256, 2) void selectPoolsWide(QwenSparseIndexer p)
 {
     const auto r = indexerReplay(p);
     require(!p.transaction_prior || p.transaction_prior->row_capacity==p.row_capacity);
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    if (row < 0) return;
     __shared__ WideSelectionStorage storage;
-    selectPoolsWideRow(p, r, int(blockIdx.x), storage);
+    selectPoolsWideRow(p, r, row, storage);
 }
 /** @brief Fixed32-lane unsigned key reduction, independent of wave32/wave64 scheduling. */
 __device__ __forceinline__ std::uint64_t reduceKey(std::uint64_t value, bool minimum)
@@ -759,8 +776,10 @@ __global__ __launch_bounds__(256, 1) void selectPoolsBounded(QwenSparseIndexer p
 {
     const auto r = indexerReplay(p);
     require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    if (row < 0) return;
     __shared__ bounded_selection::Storage<Block, Slack> storage;
-    selectPoolsBoundedRow(p, r, int(blockIdx.x), storage);
+    selectPoolsBoundedRow(p, r, row, storage);
 }
 /**
  * @brief Rotate TQ queries once into the caller's not-yet-published output row.

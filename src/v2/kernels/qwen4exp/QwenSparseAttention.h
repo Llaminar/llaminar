@@ -143,6 +143,23 @@ struct QwenSparseIndexer
     QwenSparsePoolSelection pool_selection = QwenSparsePoolSelection::Installed; ///< Explicit selector candidate; scores/arithmetic are unchanged.
     QwenSparseSelectionObservation *selection_observations = nullptr; ///< Optional original [row_capacity] diagnostics; no host mirror.
     QwenSparseQueryDemand query_demand = QwenSparseQueryDemand::AllLive; ///< Explicit admitted query work; unproved prefill retains complete query authorship.
+    /**
+     * @brief Exact 4-token linear commutation contract for pre-pooled raw indexer keys.
+     *
+     * When true, `raw_keys` stores:
+     *   - `[0 .. lead-1]` unpooled lead rows completing the prior partial block (`lead = min(live_rows, (4 - prefix%4) % 4)`),
+     *   - `[lead .. lead + full_blocks - 1]` already 4-token averaged keys for complete blocks starting at `(prefix + lead) / 4`,
+     *   - `[live_rows - tail .. live_rows - 1]` unpooled tail rows (`tail = (live_rows - lead) % 4`) for `CommitPartial`.
+     */
+    bool prepooled_raw_keys = false;
+    /**
+     * @brief Track 31B terminal-layer continuation lightcone (`594/595`).
+     *
+     * When true, `preparePools` still commits every complete 4-token pool across all
+     * `live_rows`, while `prepareQueries`, `scorePools`, and `selectPools` execute
+     * ONLY on `row = live_rows - 1` (0 differing bits on the terminal row).
+     */
+    bool terminal_row_only = false;
 };
 
 /**
@@ -247,6 +264,13 @@ struct QwenSparseAttention
     int kv_head_start = 0; ///< First global KV head stored in the native banks.
     QwenSparseAttentionArithmetic arithmetic = kDefaultQwenSparseAttentionArithmetic; ///< Sealed arithmetic, independent of row/context geometry.
     const ActivationRotation *kv_rotation = nullptr; ///< Optional CPU Q16_1 randomized Hadamard rotation matching KVCacheAppendStage.
+    /**
+     * @brief Track 31B terminal-layer continuation lightcone (`594/595`).
+     *
+     * When true, computes selected attention ONLY for `row = live_rows - 1` into
+     * `output[last_r, :, :]` (0 differing FP32 bits on the terminal row).
+     */
+    bool terminal_row_only = false;
 };
 
 /** @brief Immutable captured preparation programs, selected only by admitted row capacity. */

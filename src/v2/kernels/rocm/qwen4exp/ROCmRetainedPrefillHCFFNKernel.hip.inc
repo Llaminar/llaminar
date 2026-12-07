@@ -394,14 +394,14 @@
             inj_partials, inv_rms_buf, !need_norm_fp32);
         prefillGridSync<0u>(inv.scratch);
 
-        // Phase 1b (zero extra barrier) + Phase 2a: HC Down Split-K GEMM
+        // Phase 1b (zero extra barrier) + Phase 2: HC Down Split-K GEMM
+        const int down_sk = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
         {
             PrefillDecoder decoder(inv.iq_tables);
             auto *norm_q8 = reinterpret_cast<int8_t *>(sp(kOffNormQ8));
             auto *norm_scales = reinterpret_cast<float *>(sp(kOffNormScales));
             phase1bInjectExport<GeneralCodebooks>(
                 inv, decoder, inj_partials, norm_q8, norm_scales, live_rows);
-            const int down_sk = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
             phaseDenseGemm<GeneralCodebooks, ShortChunk>(
                 smem, decoder, norm_q8, norm_scales, inv.hc_down.quantised,
                 reinterpret_cast<float *>(sp(kOffDownPartials)),
@@ -409,18 +409,15 @@
         }
         prefillGridSync<1u>(inv.scratch);
 
-        // Phase 2b: HC Down Reduce + /4-SiLU + Two-Term Q8 Publication
-        {
-            const int down_sk = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
-            phase2bDownReducePublish(
-                inv,
-                reinterpret_cast<const float *>(sp(kOffDownPartials)),
-                live_rows, down_sk,
-                reinterpret_cast<int8_t *>(sp(kOffDownP)),
-                reinterpret_cast<float *>(sp(kOffDownPs)),
-                reinterpret_cast<int8_t *>(sp(kOffDownR)),
-                reinterpret_cast<float *>(sp(kOffDownRs)));
-        }
+        // Phase 2b: HC Down Split-K Reduce + /4-SiLU + Two-Term Q8 Publication
+        phase2bDownReducePublish(
+            inv,
+            reinterpret_cast<const float *>(sp(kOffDownPartials)),
+            live_rows, down_sk,
+            reinterpret_cast<int8_t *>(sp(kOffDownP)),
+            reinterpret_cast<float *>(sp(kOffDownPs)),
+            reinterpret_cast<int8_t *>(sp(kOffDownR)),
+            reinterpret_cast<float *>(sp(kOffDownRs)));
         prefillGridSync<2u>(inv.scratch);
 
         // Phase 3: Fused HC Up (Two-Term Q8) + ResidualRead + SingleQ8 + A_sum + SharedGateDot partials
@@ -841,7 +838,7 @@
         {
             const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
             const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * inv.top_k;
-            const std::size_t gu_bytes = align64(max_slots * inv.routed_intermediate * sizeof(float));
+            const std::size_t gu_bytes = routedGateUpScratchBytes(max_slots, inv.routed_intermediate);
             const std::size_t q8_bytes = align64(max_slots * inv.routed_intermediate);
             const std::size_t sc_bytes = align64(max_slots * (inv.routed_intermediate >> 5) * sizeof(float));
             auto *b2 = sp(kOffRoutedGateOut);

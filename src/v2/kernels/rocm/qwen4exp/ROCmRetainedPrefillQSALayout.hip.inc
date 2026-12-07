@@ -58,6 +58,8 @@ namespace detail
     const void *getQSAPostKernelFnQ5(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnQ4(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnGen(bool short_chunk) noexcept;
+    const void *getPLEKernelFnQ8(bool short_chunk) noexcept;
+    const void *getPLEKernelFnGen(bool short_chunk) noexcept;
 } // namespace detail
 
 namespace
@@ -249,6 +251,42 @@ namespace
         return L;
     }
 
+    constexpr int kPLEOffCtrl         = 0;
+    constexpr int kPLEOffRowToUniq    = 1;
+    constexpr int kPLEOffUniqToRow    = 2;
+    constexpr int kPLEOffEmbQ8        = 3;
+    constexpr int kPLEOffEmbScales    = 4;
+    constexpr int kPLEOffUniqEmbFP32  = 5;
+
+    struct PLEScratchLayout
+    {
+        std::size_t ctrl_off = 0;
+        std::size_t row_to_uniq_off = 0;
+        std::size_t uniq_to_row_off = 0;
+        std::size_t emb_q8_off = 0;
+        std::size_t emb_scales_off = 0;
+        std::size_t uniq_emb_fp32_off = 0;
+        std::size_t total_bytes = 0;
+    };
+
+    __host__ __device__ __forceinline__ PLEScratchLayout computePLEScratchLayout(
+        int row_cap, int hidden) noexcept
+    {
+        PLEScratchLayout L{};
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        const std::size_t H = static_cast<std::size_t>(hidden > 0 ? hidden : 1);
+
+        std::size_t off = kBarrierBytes;
+        L.ctrl_off          = off; off += 64u;
+        L.row_to_uniq_off   = off; off += align64(M * sizeof(std::int32_t));
+        L.uniq_to_row_off   = off; off += align64(M * sizeof(std::int32_t));
+        L.emb_q8_off        = off; off += align64(M * H);
+        L.emb_scales_off    = off; off += align64(M * (H / 32u) * sizeof(float));
+        L.uniq_emb_fp32_off = off; off += align64(M * H * sizeof(float));
+        L.total_bytes       = align64(off);
+        return L;
+    }
+
     template <unsigned Phase>
     __device__ __forceinline__ void prefillGridSync(void *scratch_base)
     {
@@ -376,6 +414,12 @@ namespace
             alignas(16) std::uint32_t sWf[256];     //  1,024 B
         } direct_kv_gen; // 14,144 B <= 21,504 B (all-19-codebook direct-to-FP16 K/V head tile!)
 #endif
+        struct
+        {
+            alignas(16) std::int32_t htab[2048];    //  8,192 B: open-addressed 16-tuple dedup hash table
+            alignas(16) std::uint32_t h0[1024];     //  4,096 B: low 32-bit SplitMix64 fingerprint per row
+            alignas(16) std::uint32_t h1[1024];     //  4,096 B: high 32-bit SplitMix64 fingerprint per row
+        } ple_dedup; // 16,384 B <= 21,504 B (exact collision-verified 16-tuple dedup for live_rows <= 1024!)
     };
     static_assert(sizeof(PrefillQSAShared) <= 21504u, "PrefillQSAShared must stay <= 21,504 B for 3 CTAs/CU on gfx906");
 

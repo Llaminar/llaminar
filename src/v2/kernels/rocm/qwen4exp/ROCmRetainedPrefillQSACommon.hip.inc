@@ -1923,29 +1923,27 @@ namespace
                     const int t = freshTid();
                     if (t < 64)
                     {
-                        if (t < 32)
+                        const int mi = t & 31;
+                        const bool isR = (t >= 32);
+                        const unsigned gm = rowBase + static_cast<unsigned>(mi);
+                        if (mFull || gm < uLive)
                         {
-                            const unsigned gm = rowBase + static_cast<unsigned>(t);
-                            if (mFull)
-                            {
-                                const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                                const std::uint32_t aoff = ab * 32u;
-                                d0 = loadSAddrU4(readfirstlanePtr(pBase), aoff);
-                                d1 = loadSAddrU4(readfirstlanePtr(pBase), aoff + 16u);
-                                sc_raw = loadSAddrU32(readfirstlanePtr(pScBase), ab * 4u);
-                            }
-                            else if (gm < uLive)
-                            {
-                                const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                                const std::uint32_t aoff = ab * 32u;
-                                d0 = loadSAddrU4(readfirstlanePtr(pBase), aoff);
-                                d1 = loadSAddrU4(readfirstlanePtr(pBase), aoff + 16u);
-                                sc_raw = loadSAddrU32(readfirstlanePtr(pScBase), ab * 4u);
-                            }
-                            else
-                            {
-                                d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
-                            }
+                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
+                            const std::uint32_t pr_delta = static_cast<std::uint32_t>(
+                                __builtin_amdgcn_readfirstlane(static_cast<int>(inv.scratch_off[kPreOffDownR] - inv.scratch_off[kPreOffDownP])));
+                            const std::uint32_t prs_delta = static_cast<std::uint32_t>(
+                                __builtin_amdgcn_readfirstlane(static_cast<int>(inv.scratch_off[kPreOffDownRs] - inv.scratch_off[kPreOffDownPs])));
+                            const std::uint32_t aoff = ab * 32u + (isR ? pr_delta : 0u);
+                            const std::uint32_t soff = ab * 4u + (isR ? prs_delta : 0u);
+                            const auto *pb = readfirstlanePtr(pBase);
+                            const auto *psb = readfirstlanePtr(pScBase);
+                            d0 = loadSAddrU4(pb, aoff);
+                            d1 = loadSAddrU4(pb, aoff + 16u);
+                            sc_raw = loadSAddrU32(psb, soff);
+                        }
+                        else
+                        {
+                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
                         }
                     }
                     else if (t < 192)
@@ -1959,51 +1957,25 @@ namespace
                         d1 = loadSAddrU4(wp, woff + 16u);
                         sc_raw = loadSAddrU16(readfirstlanePtr(inv.hc_up.quantised.scales), wb * 2u);
                     }
-                    else if (t < 224)
-                    {
-                        const int mi = t - 192;
-                        const unsigned gm = rowBase + static_cast<unsigned>(mi);
-                        if (mFull)
-                        {
-                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                            const std::uint32_t aoff = ab * 32u;
-                            d0 = loadSAddrU4(readfirstlanePtr(rBase), aoff);
-                            d1 = loadSAddrU4(readfirstlanePtr(rBase), aoff + 16u);
-                            sc_raw = loadSAddrU32(readfirstlanePtr(rScBase), ab * 4u);
-                        }
-                        else if (gm < uLive)
-                        {
-                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                            const std::uint32_t aoff = ab * 32u;
-                            d0 = loadSAddrU4(readfirstlanePtr(rBase), aoff);
-                            d1 = loadSAddrU4(readfirstlanePtr(rBase), aoff + 16u);
-                            sc_raw = loadSAddrU32(readfirstlanePtr(rScBase), ab * 4u);
-                        }
-                        else
-                        {
-                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
-                        }
-                    }
                 };
                 auto stage = [&](int buf) __attribute__((always_inline)) {
                     const int t = freshTid();
                     if (t < 64)
                     {
-                        if (t < 32)
-                        {
-                            const int dw_idx = ((t >> 1) << 2) + (t & 1);
-                            auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
-                            auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
-                            dst[0][dw_idx] = static_cast<int32_t>(d0.x);
-                            dst[1][dw_idx] = static_cast<int32_t>(d0.y);
-                            dst[2][dw_idx] = static_cast<int32_t>(d0.z);
-                            dst[3][dw_idx] = static_cast<int32_t>(d0.w);
-                            dst[4][dw_idx] = static_cast<int32_t>(d1.x);
-                            dst[5][dw_idx] = static_cast<int32_t>(d1.y);
-                            dst[6][dw_idx] = static_cast<int32_t>(d1.z);
-                            dst[7][dw_idx] = static_cast<int32_t>(d1.w);
-                            dstS[dw_idx] = __uint_as_float(sc_raw);
-                        }
+                        const int mi = t & 31;
+                        const int isR = (t >= 32) ? 2 : 0;
+                        const int dw_idx = ((mi >> 1) << 2) + isR + (mi & 1);
+                        auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
+                        auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
+                        dst[0][dw_idx] = static_cast<int32_t>(d0.x);
+                        dst[1][dw_idx] = static_cast<int32_t>(d0.y);
+                        dst[2][dw_idx] = static_cast<int32_t>(d0.z);
+                        dst[3][dw_idx] = static_cast<int32_t>(d0.w);
+                        dst[4][dw_idx] = static_cast<int32_t>(d1.x);
+                        dst[5][dw_idx] = static_cast<int32_t>(d1.y);
+                        dst[6][dw_idx] = static_cast<int32_t>(d1.z);
+                        dst[7][dw_idx] = static_cast<int32_t>(d1.w);
+                        dstS[dw_idx] = __uint_as_float(sc_raw);
                     }
                     else if (t < 192)
                     {
@@ -2019,22 +1991,6 @@ namespace
                         dst[6][ni] = static_cast<int32_t>(d1.z);
                         dst[7][ni] = static_cast<int32_t>(d1.w);
                         dstS[ni] = static_cast<uint16_t>(sc_raw);
-                    }
-                    else if (t < 224)
-                    {
-                        const int mi = t - 192;
-                        const int dw_idx = ((mi >> 1) << 2) + 2 + (mi & 1);
-                        auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
-                        auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
-                        dst[0][dw_idx] = static_cast<int32_t>(d0.x);
-                        dst[1][dw_idx] = static_cast<int32_t>(d0.y);
-                        dst[2][dw_idx] = static_cast<int32_t>(d0.z);
-                        dst[3][dw_idx] = static_cast<int32_t>(d0.w);
-                        dst[4][dw_idx] = static_cast<int32_t>(d1.x);
-                        dst[5][dw_idx] = static_cast<int32_t>(d1.y);
-                        dst[6][dw_idx] = static_cast<int32_t>(d1.z);
-                        dst[7][dw_idx] = static_cast<int32_t>(d1.w);
-                        dstS[dw_idx] = __uint_as_float(sc_raw);
                     }
                 };
 
@@ -2273,6 +2229,99 @@ namespace
         return *reinterpret_cast<const float4 *>(static_cast<const float *>(ptr) + elem_off);
     }
 
+    /** @brief Exact 4-token linear commutation row map for pre-pooled `qsa_key` projections. */
+    struct PrepoolRowMap
+    {
+        int lead = 0;
+        int full_blocks = 0;
+        int tail = 0;
+        int live_rows = 0;
+        bool active = false;
+    };
+
+    __device__ __forceinline__ int prepoolDstRow(int compact_row, const PrepoolRowMap &pm) noexcept
+    {
+        if (pm.active && pm.full_blocks > 0 && compact_row >= pm.lead + pm.full_blocks)
+            return pm.live_rows - pm.tail + (compact_row - pm.lead - pm.full_blocks);
+        return compact_row;
+    }
+
+    __device__ __forceinline__ void loadFloatingRowPair(
+        const float *__restrict__ A,
+        int gm,
+        int K,
+        int k_elem,
+        const PrepoolRowMap &pm,
+        float4 &a0,
+        float4 &a1)
+    {
+        if (!__builtin_amdgcn_readfirstlane(pm.active ? 1 : 0))
+        {
+            const float4 *ap = reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(gm) * K + k_elem);
+            a0 = ap[0]; a1 = ap[1];
+            return;
+        }
+        const int lead = __builtin_amdgcn_readfirstlane(pm.lead);
+        const int full_blocks = __builtin_amdgcn_readfirstlane(pm.full_blocks);
+        if (gm < lead)
+        {
+            const float4 *ap = reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(gm) * K + k_elem);
+            a0 = ap[0]; a1 = ap[1];
+        }
+        else if (gm < lead + full_blocks)
+        {
+            const int r0 = lead + (gm - lead) * 4;
+            float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll 1
+            for (int m = 0; m < 4; ++m)
+            {
+                const float4 *ap = reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(r0 + m) * K + k_elem);
+                const float4 t0 = ap[0];
+                const float4 t1 = ap[1];
+                s0.x += t0.x; s0.y += t0.y; s0.z += t0.z; s0.w += t0.w;
+                s1.x += t1.x; s1.y += t1.y; s1.z += t1.z; s1.w += t1.w;
+            }
+            a0 = make_float4(s0.x * 0.25f, s0.y * 0.25f, s0.z * 0.25f, s0.w * 0.25f);
+            a1 = make_float4(s1.x * 0.25f, s1.y * 0.25f, s1.z * 0.25f, s1.w * 0.25f);
+        }
+        else
+        {
+            const int src_r = lead + full_blocks * 4 + (gm - lead - full_blocks);
+            const float4 *ap = reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(src_r) * K + k_elem);
+            a0 = ap[0]; a1 = ap[1];
+        }
+    }
+
+    __device__ __forceinline__ float4 loadFloatingRowSingle(
+        const float *__restrict__ A,
+        int gm,
+        int K,
+        int k_elem,
+        const PrepoolRowMap &pm)
+    {
+        if (!__builtin_amdgcn_readfirstlane(pm.active ? 1 : 0))
+            return *reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(gm) * K + k_elem);
+        const int lead = __builtin_amdgcn_readfirstlane(pm.lead);
+        const int full_blocks = __builtin_amdgcn_readfirstlane(pm.full_blocks);
+        if (gm < lead)
+            return *reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(gm) * K + k_elem);
+        if (gm < lead + full_blocks)
+        {
+            const int r0 = lead + (gm - lead) * 4;
+            float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll 1
+            for (int m = 0; m < 4; ++m)
+            {
+                const float4 t0 = *reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(r0 + m) * K + k_elem);
+                s0.x += t0.x; s0.y += t0.y; s0.z += t0.z; s0.w += t0.w;
+            }
+            return make_float4(s0.x * 0.25f, s0.y * 0.25f, s0.z * 0.25f, s0.w * 0.25f);
+        }
+        const int src_r = lead + full_blocks * 4 + (gm - lead - full_blocks);
+        return *reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(src_r) * K + k_elem);
+    }
+
     __device__ __forceinline__ void phaseFloatingGemm64x64(
         PrefillQSAShared &smem,
         const float *__restrict__ A,
@@ -2280,7 +2329,8 @@ namespace
         float *__restrict__ dst,
         int M, int N, int K,
         int split_k, int row_cap,
-        int tile_begin = 0)
+        int tile_begin = 0,
+        PrepoolRowMap prepool = {})
     {
         constexpr int BM = 64, BN = 64;
         const WeightEncoding enc = W.encoding;
@@ -2324,8 +2374,7 @@ namespace
                     const int gn = n0 + row64;
                     if (mFull || gm < M)
                     {
-                        const float4 *ap = reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(gm) * K + k_elem);
-                        a0 = ap[0]; a1 = ap[1];
+                        loadFloatingRowPair(A, gm, K, k_elem, prepool, a0, a1);
                     }
                     else
                     {
@@ -2414,7 +2463,8 @@ namespace
                         if (mFull || gm < M)
                         {
                             const int gn = n0 + nc;
-                            float *row_dst = plane + static_cast<std::size_t>(gm) * N;
+                            const int out_row = (sk == 1) ? prepoolDstRow(gm, prepool) : gm;
+                            float *row_dst = plane + static_cast<std::size_t>(out_row) * N;
                             if (nFull || gn + 3 < N)
                                 *reinterpret_cast<float4 *>(row_dst + gn) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
                             else
@@ -2458,7 +2508,7 @@ namespace
                 const int gm = m0 + row64;
                 const int gn = n0 + row64;
                 ar = (mFull || gm < M)
-                    ? *reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(gm) * K + k_elem)
+                    ? loadFloatingRowSingle(A, gm, K, k_elem, prepool)
                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 br = (nFull || gn < N)
                     ? loadWeightFloat4(W.floating_weights, enc, static_cast<std::size_t>(gn) * K + k_elem)
@@ -2524,7 +2574,8 @@ namespace
                     if (mFull || gm < M)
                     {
                         const int gn = n0 + nc;
-                        float *row_dst = plane + static_cast<std::size_t>(gm) * N;
+                        const int out_row = (sk == 1) ? prepoolDstRow(gm, prepool) : gm;
+                        float *row_dst = plane + static_cast<std::size_t>(out_row) * N;
                         if (nFull || gn + 3 < N)
                             *reinterpret_cast<float4 *>(row_dst + gn) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
                         else
@@ -2543,7 +2594,8 @@ namespace
     __device__ __forceinline__ void phaseReduceSplitK(
         const float *__restrict__ partials,
         float *__restrict__ out,
-        int M, int N, int sk, int row_cap)
+        int M, int N, int sk, int row_cap,
+        PrepoolRowMap prepool = {})
     {
         if (sk <= 1) return;
         const int tid = freshTid();
@@ -2563,7 +2615,8 @@ namespace
                     partials + (static_cast<std::size_t>(s) * row_cap + row) * N + col4);
                 acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
             }
-            *reinterpret_cast<float4 *>(out + static_cast<std::size_t>(row) * N + col4) = acc;
+            const int dst_row = prepoolDstRow(row, prepool);
+            *reinterpret_cast<float4 *>(out + static_cast<std::size_t>(dst_row) * N + col4) = acc;
         }
     }
 
@@ -3384,8 +3437,10 @@ namespace
         const int n_q = __builtin_amdgcn_readfirstlane(inv.local_q_heads);
         const int n_kv = __builtin_amdgcn_readfirstlane(inv.local_kv_heads);
         const bool direct_kv = (__builtin_amdgcn_readfirstlane(inv.direct_fp16_kv_only ? 1 : 0) != 0);
+        const bool term_only = (__builtin_amdgcn_readfirstlane(inv.terminal_row_only ? 1 : 0) != 0);
         const int heads_per_row = __builtin_amdgcn_readfirstlane(direct_kv ? n_q : (n_q + n_kv));
-        const int total_head_tasks = __builtin_amdgcn_readfirstlane(live_rows * heads_per_row);
+        const int total_head_tasks = __builtin_amdgcn_readfirstlane(
+            (term_only && direct_kv) ? n_q : (live_rows * heads_per_row));
 
         if (blockIdx.x == 0u && tid == 0)
         {
@@ -3417,8 +3472,9 @@ namespace
         #pragma unroll 1
         for (int ht = global_wave; ht < total_head_tasks; ht += wave_stride)
         {
-            const int row = ht / heads_per_row;
-            const int h = ht - row * heads_per_row;
+            const int row = (term_only && direct_kv) ? (live_rows - 1) : (ht / heads_per_row);
+            const int h = (term_only && direct_kv) ? ht : (ht - row * heads_per_row);
+            if (term_only && !direct_kv && h < n_q && row != (live_rows - 1)) continue;
             const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
             if (h < n_q)
             {
@@ -3462,8 +3518,9 @@ namespace
         __shared__ float sBuf[256];
         for (int ht = static_cast<int>(blockIdx.x); ht < total_head_tasks; ht += static_cast<int>(gridDim.x))
         {
-            const int row = ht / heads_per_row;
-            const int h = ht - row * heads_per_row;
+            const int row = (term_only && direct_kv) ? (live_rows - 1) : (ht / heads_per_row);
+            const int h = (term_only && direct_kv) ? ht : (ht - row * heads_per_row);
+            if (term_only && !direct_kv && h < n_q && row != (live_rows - 1)) continue;
             const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
             const bool is_q = (h < n_q);
             const int kv_h = h - n_q;
@@ -3576,16 +3633,16 @@ namespace
         }
 #endif
 
-        // Phase 2: HC Down + Split-K Reduce + /4-SiLU + Two-Term Q8
+        // Phase 2: HC Down
+        const int sk_down = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
         {
-            const int sk_down = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
             auto *norm_q8 = reinterpret_cast<const int8_t *>(sp(kPreOffNormQ8));
             auto *norm_scales = reinterpret_cast<const float *>(sp(kPreOffNormScales));
             auto *down_partials = reinterpret_cast<float *>(sp(kPreOffDownPartials));
             if constexpr (!GeneralCodebooks)
             {
                 const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.low_rank + 63) >> 6) * sk_down;
-                phaseQ8GemmDispatch<false, ShortChunk>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                phaseFastDenseGemmDispatch<false, Mode, ShortChunk>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
                     down_partials, nullptr, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, live_rows);
             }
             else
@@ -3606,11 +3663,13 @@ namespace
                 }
 #endif
             }
-            prefillGridSync<2u>(inv.scratch);
-            phase2bDownReducePublish(inv, down_partials, live_rows, sk_down,
-                reinterpret_cast<int8_t *>(sp(kPreOffDownP)), reinterpret_cast<float *>(sp(kPreOffDownPs)),
-                reinterpret_cast<int8_t *>(sp(kPreOffDownR)), reinterpret_cast<float *>(sp(kPreOffDownRs)));
         }
+        prefillGridSync<2u>(inv.scratch);
+
+        // Phase 2b: HC Down Split-K Reduce + /4-SiLU + Two-Term Q8 Publication
+        phase2bDownReducePublish(inv, reinterpret_cast<const float *>(sp(kPreOffDownPartials)), live_rows, sk_down,
+            reinterpret_cast<int8_t *>(sp(kPreOffDownP)), reinterpret_cast<float *>(sp(kPreOffDownPs)),
+            reinterpret_cast<int8_t *>(sp(kPreOffDownR)), reinterpret_cast<float *>(sp(kPreOffDownRs)));
         prefillGridSync<3u>(inv.scratch);
 
         // Phase 3: Fused HC Up Two-Term + ResidualRead + SingleQ8(mixed)
@@ -3637,6 +3696,15 @@ namespace
             auto *mixed_q8 = reinterpret_cast<const int8_t *>(sp(kPreOffMixedQ8));
             auto *mixed_scales = reinterpret_cast<const float *>(sp(kPreOffMixedScales));
             const int mTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows));
+            const bool term_only = (__builtin_amdgcn_readfirstlane(inv.terminal_row_only ? 1 : 0) != 0);
+            const int last_r = __builtin_amdgcn_readfirstlane(live_rows - 1);
+            const int q_rows = term_only ? 1 : live_rows;
+            const int q_mTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(q_rows));
+            const int q_row_cap = term_only ? 1 : inv.row_capacity;
+            const int8_t *q_mixed_q8 = mixed_q8 + (term_only ? static_cast<std::size_t>(last_r) * inv.hidden : 0u);
+            const float *q_mixed_scales = mixed_scales + (term_only ? static_cast<std::size_t>(last_r) * (inv.hidden >> 5) : 0u);
+            float *q_dst = inv.Q + (term_only ? static_cast<std::size_t>(last_r) * (inv.wq.n >> 1) : 0u);
+            float *gate_dst = inv.fa_gate + (term_only ? static_cast<std::size_t>(last_r) * (inv.wq.n >> 1) : 0u);
             auto computeDirectKvOldHead = [&]() __attribute__((always_inline)) -> int {
                 const int kv_prefix = __builtin_amdgcn_readfirstlane(inv.replay_out->prefix_tokens);
                 const int kv_cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
@@ -3647,11 +3715,11 @@ namespace
 
             if constexpr (Mode == detail::QSAKernelMode::Q8Only)
             {
-                const int q_tiles = mTiles * ((inv.wq.n + 63) >> 6);
+                const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
                 const int k_tiles = mTiles * ((inv.wk.n + 63) >> 6);
                 const int v_tiles = mTiles * ((inv.wv.n + 63) >> 6);
-                phaseQ8GemmDispatch<true, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wq.quantised,
-                    inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, inv.row_capacity);
+                phaseQ8GemmDispatch<true, ShortChunk>(smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
+                    q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, q_row_cap);
                 if (inv.direct_fp16_kv_only)
                 {
                     const int kv_old_head = computeDirectKvOldHead();
@@ -3681,24 +3749,28 @@ namespace
                 for (int pi = 0; pi < 3; ++pi)
                 {
                     if (inv.direct_fp16_kv_only && pi > 0) break;
-                    const int qt = mTiles * ((inv.wq.n + 63) >> 6);
+                    const int qt = q_mTiles * ((inv.wq.n + 63) >> 6);
                     const int kt = mTiles * ((inv.wk.n + 63) >> 6);
                     const int vt = mTiles * ((inv.wv.n + 63) >> 6);
                     const auto &op = (pi == 0) ? inv.wq : ((pi == 1) ? inv.wk : inv.wv);
-                    float *dst = (pi == 0) ? inv.Q : ((pi == 1) ? inv.K : inv.V);
-                    float *gate = (pi == 0) ? inv.fa_gate : nullptr;
+                    const int8_t *a_p = (pi == 0) ? q_mixed_q8 : mixed_q8;
+                    const float *a_s = (pi == 0) ? q_mixed_scales : mixed_scales;
+                    float *dst = (pi == 0) ? q_dst : ((pi == 1) ? inv.K : inv.V);
+                    float *gate = (pi == 0) ? gate_dst : nullptr;
+                    const int mr = (pi == 0) ? q_rows : live_rows;
+                    const int rcap = (pi == 0) ? q_row_cap : inv.row_capacity;
                     const int tb = (pi == 0) ? 0 : ((pi == 1) ? qt : (qt + kt));
                     const int te = (pi == 0) ? qt : ((pi == 1) ? (qt + kt) : (qt + kt + vt));
                     if constexpr (ShortChunk)
                         prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
-                            &smem, mixed_q8, mixed_scales, op.quantised,
-                            dst, gate, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
+                            &smem, a_p, a_s, op.quantised,
+                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
                     else
                         prefill_fast_q6k::phaseQ6KGemm64x64<false>(
-                            &smem, mixed_q8, mixed_scales, op.quantised,
-                            dst, gate, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
+                            &smem, a_p, a_s, op.quantised,
+                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
                 }
-                const int q_tiles = mTiles * ((inv.wq.n + 63) >> 6);
+                const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
                 if (inv.direct_fp16_kv_only)
                 {
                     const int kv_old_head = computeDirectKvOldHead();
@@ -3727,24 +3799,28 @@ namespace
                 for (int pi = 0; pi < 3; ++pi)
                 {
                     if (inv.direct_fp16_kv_only && pi > 0) break;
-                    const int qt = mTiles * ((inv.wq.n + 63) >> 6);
+                    const int qt = q_mTiles * ((inv.wq.n + 63) >> 6);
                     const int kt = mTiles * ((inv.wk.n + 63) >> 6);
                     const int vt = mTiles * ((inv.wv.n + 63) >> 6);
                     const auto &op = (pi == 0) ? inv.wq : ((pi == 1) ? inv.wk : inv.wv);
-                    float *dst = (pi == 0) ? inv.Q : ((pi == 1) ? inv.K : inv.V);
-                    float *gate = (pi == 0) ? inv.fa_gate : nullptr;
+                    const int8_t *a_p = (pi == 0) ? q_mixed_q8 : mixed_q8;
+                    const float *a_s = (pi == 0) ? q_mixed_scales : mixed_scales;
+                    float *dst = (pi == 0) ? q_dst : ((pi == 1) ? inv.K : inv.V);
+                    float *gate = (pi == 0) ? gate_dst : nullptr;
+                    const int mr = (pi == 0) ? q_rows : live_rows;
+                    const int rcap = (pi == 0) ? q_row_cap : inv.row_capacity;
                     const int tb = (pi == 0) ? 0 : ((pi == 1) ? qt : (qt + kt));
                     const int te = (pi == 0) ? qt : ((pi == 1) ? (qt + kt) : (qt + kt + vt));
                     if constexpr (ShortChunk)
                         prefill_fast_dense::phaseFastDenseGemm32x64K2<kCB, false>(
-                            &smem, mixed_q8, mixed_scales, op.quantised,
-                            dst, gate, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
+                            &smem, a_p, a_s, op.quantised,
+                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
                     else
                         prefill_fast_dense::phaseFastDenseGemm64x64<kCB, false>(
-                            &smem, mixed_q8, mixed_scales, op.quantised,
-                            dst, gate, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
+                            &smem, a_p, a_s, op.quantised,
+                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
                 }
-                const int q_tiles = mTiles * ((inv.wq.n + 63) >> 6);
+                const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
                 if (inv.direct_fp16_kv_only)
                 {
                     const int kv_old_head = computeDirectKvOldHead();
@@ -3768,7 +3844,7 @@ namespace
             else
             {
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
-                const int q_tiles = mTiles * ((inv.wq.n + 63) >> 6);
+                const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
                 const int k_tiles = mTiles * ((inv.wk.n + 63) >> 6);
                 const int v_tiles = mTiles * ((inv.wv.n + 63) >> 6);
                 QSADecoder decoder = makeQSADecoder(inv.iq_tables);
@@ -3776,15 +3852,15 @@ namespace
                 const int cb_q = inv.wq.quantised.codebook_id;
                 if (cb_q == 19)
                 {
-                    phaseFastDenseGemmDispatch<true, Mode, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wq.quantised,
-                        inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, inv.row_capacity);
+                    phaseFastDenseGemmDispatch<true, Mode, ShortChunk>(smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
+                        q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, q_row_cap);
                     qkv_cur += q_tiles;
                 }
                 else
                 {
-                    const int gt = prefill_universal::universalDenseTileCount(live_rows, inv.wq.n, 1);
-                    phaseGeneralQuantisedGemm<true>(smem, decoder, mixed_q8, mixed_scales, inv.wq.quantised,
-                        inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, inv.row_capacity, qkv_cur);
+                    const int gt = prefill_universal::universalDenseTileCount(q_rows, inv.wq.n, 1);
+                    phaseGeneralQuantisedGemm<true>(smem, decoder, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
+                        q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, q_row_cap, qkv_cur);
                     qkv_cur += gt;
                 }
 
@@ -3845,19 +3921,37 @@ namespace
                 qkv_packed = (!inv.direct_fp16_kv_only) && ((cb_q == 19) && (cb_k == 19) && (cb_v == 19));
             }
             const int key_tb = qkv_packed ? qkv_tiles : 0;
+            const int prefix_tokens = __builtin_amdgcn_readfirstlane(inv.replay_out->prefix_tokens);
+            PrepoolRowMap key_prepool{};
+            int key_rows = live_rows;
+            if (inv.prepool_qsa_keys &&
+                inv.qsa_key.encoding != WeightEncoding::NativeQuantised &&
+                inv.qsa_key.encoding != WeightEncoding::Absent)
+            {
+                const int p_rem = prefix_tokens & 3;
+                const int lead = min(live_rows, (4 - p_rem) & 3);
+                const int rem_after_lead = live_rows - lead;
+                const int full_blocks = rem_after_lead >> 2;
+                const int tail = rem_after_lead & 3;
+                key_prepool = {lead, full_blocks, tail, live_rows, true};
+                key_rows = __builtin_amdgcn_readfirstlane(lead + full_blocks + tail);
+            }
             int key_sk = 1;
             if (inv.qsa_key.encoding != WeightEncoding::NativeQuantised &&
                 inv.qsa_key.encoding != WeightEncoding::Absent)
             {
                 const bool key_fdot2_fast = ((inv.qsa_key.encoding == WeightEncoding::FP16 || inv.qsa_key.encoding == WeightEncoding::BF16) && (inv.hidden & 31) == 0);
                 const int k_tiles_key = key_fdot2_fast ? (inv.hidden / 32) : (inv.hidden / 16);
-                key_sk = selectIndexerSplitK(live_rows, inv.qsa_key.n, k_tiles_key);
+                key_sk = selectIndexerSplitK(key_rows, inv.qsa_key.n, k_tiles_key);
                 if (qkv_packed && key_fdot2_fast)
                 {
                     const int gdim = __builtin_amdgcn_readfirstlane(static_cast<int>(gridDim.x));
-                    const int rem = qkv_tiles % gdim;
+                    // Preserve exact full-row key_sk partition count under terminal_row_only so
+                    // qsa_key_out stays 100% bit-identical to full-row prefill!
+                    const int full_qkv_tiles = qkv_tiles + (mTiles - q_mTiles) * ((inv.wq.n + 63) >> 6);
+                    const int rem = full_qkv_tiles % gdim;
                     const int idle_ctas = (rem > 0) ? (gdim - rem) : 0;
-                    const int base_tiles = ((live_rows + 63) >> 6) * ((inv.qsa_key.n + 63) >> 6);
+                    const int base_tiles = ((key_rows + 63) >> 6) * ((inv.qsa_key.n + 63) >> 6);
                     if (base_tiles > 0 && idle_ctas >= base_tiles * 4)
                     {
                         const int fit_sk = idle_ctas / base_tiles;
@@ -3891,51 +3985,55 @@ namespace
             }
             else if (inv.qsa_key.encoding != WeightEncoding::Absent)
             {
-                const int idx_plane_stride = splitKCompactPlaneStrideRows(live_rows);
+                const int key_plane_stride = splitKCompactPlaneStrideRows(key_rows);
                 float *dst = (key_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_key_out;
                 phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_key, dst,
-                    live_rows, inv.qsa_key.n, inv.hidden, key_sk, idx_plane_stride, key_tb);
+                    key_rows, inv.qsa_key.n, inv.hidden, key_sk, key_plane_stride, key_tb, key_prepool);
             }
 
             // Optional qsa_query_proj [512, H]
-            const int prefix_tokens = __builtin_amdgcn_readfirstlane(inv.replay_out->prefix_tokens);
+            // Preserve exact `qry_sk = selectIndexerSplitK(live_rows, ...)` even under `term_only`
+            // so the K-reduction tree on `row = last_r` is 100% bit-identical to full-row execution!
             const bool run_query = (inv.qsa_query.encoding != WeightEncoding::Absent && inv.qsa_query_out != nullptr) &&
                 (!inv.qsa_query_ranking_only ||
                  (prefix_tokens + live_rows) > llaminar2::qwen4exp::QwenSparseFirstRankingLogicalRow);
             const bool qry_fdot2_fast = ((inv.qsa_query.encoding == WeightEncoding::FP16 || inv.qsa_query.encoding == WeightEncoding::BF16) && (inv.hidden & 31) == 0);
             const int qry_sk = (run_query && inv.qsa_query.encoding != WeightEncoding::NativeQuantised)
                 ? selectIndexerSplitK(live_rows, inv.qsa_query.n, qry_fdot2_fast ? (inv.hidden / 32) : (inv.hidden / 16)) : 1;
+            const float *q_mixed_fp32 = inv.mixed_out + (term_only ? static_cast<std::size_t>(last_r) * inv.hidden : 0u);
+            float *q_idx_out = inv.qsa_query_out + (term_only ? static_cast<std::size_t>(last_r) * inv.qsa_query.n : 0u);
 
             auto runQueryQuant = [&]() __attribute__((always_inline)) {
-                const int qt = mTiles * ((inv.qsa_query.n + 63) >> 6);
+                const int qt = q_mTiles * ((inv.qsa_query.n + 63) >> 6);
                 if constexpr (!GeneralCodebooks)
                 {
-                    phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.qsa_query.quantised,
-                        inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, inv.row_capacity);
+                    phaseQ8GemmDispatch<false, ShortChunk>(smem, q_mixed_q8, q_mixed_scales, inv.qsa_query.quantised,
+                        q_idx_out, nullptr, q_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, q_row_cap);
                 }
                 else
                 {
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
                     const int cb = inv.qsa_query.quantised.codebook_id;
                     if (cb == 19)
-                        phaseFastDenseGemmDispatch<false, Mode, ShortChunk>(smem, mixed_q8, mixed_scales, inv.qsa_query.quantised,
-                            inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, inv.row_capacity);
+                        phaseFastDenseGemmDispatch<false, Mode, ShortChunk>(smem, q_mixed_q8, q_mixed_scales, inv.qsa_query.quantised,
+                            q_idx_out, nullptr, q_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, q_row_cap);
                     else
                     {
                         QSADecoder decoder = makeQSADecoder(inv.iq_tables);
-                        phaseGeneralQuantisedGemm<false>(smem, decoder, mixed_q8, mixed_scales, inv.qsa_query.quantised,
-                            inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, inv.row_capacity);
+                        phaseGeneralQuantisedGemm<false>(smem, decoder, q_mixed_q8, q_mixed_scales, inv.qsa_query.quantised,
+                            q_idx_out, nullptr, q_rows, inv.qsa_query.n, inv.hidden, 1, q_row_cap);
                     }
 #endif
                 }
             };
 
-            const int idx_plane_stride = splitKCompactPlaneStrideRows(live_rows);
+            const int idx_plane_stride = splitKCompactPlaneStrideRows(q_rows);
+            const int key_plane_stride = splitKCompactPlaneStrideRows(key_rows);
             if (key_sk > 1)
             {
                 prefillGridSync<6u>(inv.scratch);
                 phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
-                    inv.qsa_key_out, live_rows, inv.qsa_key.n, key_sk, idx_plane_stride);
+                    inv.qsa_key_out, key_rows, inv.qsa_key.n, key_sk, key_plane_stride, key_prepool);
                 if (run_query)
                 {
                     if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
@@ -3945,14 +4043,14 @@ namespace
                     else
                     {
                         prefillGridSync<7u>(inv.scratch);
-                        float *qdst = (qry_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_query_out;
-                        phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_query, qdst,
-                            live_rows, inv.qsa_query.n, inv.hidden, qry_sk, idx_plane_stride);
+                        float *qdst = (qry_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : q_idx_out;
+                        phaseFloatingGemm64x64(smem, q_mixed_fp32, inv.qsa_query, qdst,
+                            q_rows, inv.qsa_query.n, inv.hidden, qry_sk, idx_plane_stride);
                         if (qry_sk > 1)
                         {
                             prefillGridSync<0u>(inv.scratch);
                             phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
-                                inv.qsa_query_out, live_rows, inv.qsa_query.n, qry_sk, idx_plane_stride);
+                                q_idx_out, q_rows, inv.qsa_query.n, qry_sk, idx_plane_stride);
                         }
                     }
                 }
@@ -3967,16 +4065,16 @@ namespace
                     }
                     else
                     {
-                        float *qdst = (qry_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_query_out;
-                        phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_query, qdst,
-                            live_rows, inv.qsa_query.n, inv.hidden, qry_sk, idx_plane_stride);
+                        float *qdst = (qry_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : q_idx_out;
+                        phaseFloatingGemm64x64(smem, q_mixed_fp32, inv.qsa_query, qdst,
+                            q_rows, inv.qsa_query.n, inv.hidden, qry_sk, idx_plane_stride);
                     }
                 }
                 prefillGridSync<6u>(inv.scratch);
                 if (run_query && qry_sk > 1)
                 {
                     phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
-                        inv.qsa_query_out, live_rows, inv.qsa_query.n, qry_sk, idx_plane_stride);
+                        q_idx_out, q_rows, inv.qsa_query.n, qry_sk, idx_plane_stride);
                 }
             }
         }
@@ -4028,6 +4126,9 @@ namespace
 
         auto *attn_q8 = reinterpret_cast<int8_t *>(sp(kPostOffAttnQ8));
         auto *attn_scales = reinterpret_cast<float *>(sp(kPostOffAttnScales));
+        const bool term_only = (__builtin_amdgcn_readfirstlane(inv.terminal_row_only ? 1 : 0) != 0);
+        const int last_r = __builtin_amdgcn_readfirstlane(live_rows - 1);
+        const int post_rows = term_only ? 1 : live_rows;
 
         // Phase 1: Fused sigmoid(fa_gate) * attn_in_out + SingleQ8
         {
@@ -4035,10 +4136,11 @@ namespace
             const int F = __builtin_amdgcn_readfirstlane(inv.feature_dim);
             const int vf = F >> 2;
             const int bpr = F >> 5;
-            const int total_vec = live_rows * vf;
+            const int total_vec = post_rows * vf;
             const int total_ctas = (total_vec + kThreads - 1) / kThreads;
-            auto *a4 = reinterpret_cast<float4 *>(inv.attn_in_out);
-            const auto *g4 = reinterpret_cast<const float4 *>(inv.fa_gate);
+            const std::size_t row_off = term_only ? static_cast<std::size_t>(last_r) * static_cast<std::size_t>(F) : 0u;
+            auto *a4 = reinterpret_cast<float4 *>(inv.attn_in_out + row_off);
+            const auto *g4 = reinterpret_cast<const float4 *>(inv.fa_gate + row_off);
             for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
             {
                 const int vi = c * kThreads + tid;
@@ -4061,44 +4163,44 @@ namespace
         prefillGridSync<0u>(inv.scratch);
 
         // Phase 2: Wo projection [H, F]
-        // Compact split-K plane stride (live_rows) guarantees sk * live_rows <= woSplitKReservedRows(row_capacity)
-        // for all row_capacity >= 1 and 1 <= live_rows <= row_capacity (fixes M=1024, m=1 overrun).
+        // Keep exact `sk = selectWoSplitK(live_rows, ...)` under `term_only` so the K-reduction
+        // order for the terminal row is 100% bit-identical to full-row execution; write row 0 directly!
         const int sk = selectWoSplitK(live_rows, inv.feature_dim >> 5);
-        const int wo_plane_stride = splitKCompactPlaneStrideRows(live_rows);
+        const int wo_plane_stride = splitKCompactPlaneStrideRows(post_rows);
         float *dst = (sk > 1) ? reinterpret_cast<float *>(sp(kPostOffWoPartials)) : inv.wo_out;
         if constexpr (Mode == detail::QSAKernelMode::Q8Only)
         {
-            const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.hidden + 63) >> 6) * sk;
+            const int tiles = q8MTiles<ShortChunk>(post_rows) * ((inv.hidden + 63) >> 6) * sk;
             phaseQ8GemmDispatch<false, ShortChunk>(smem, attn_q8, attn_scales, inv.wo.quantised,
-                dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
         }
         else if constexpr (Mode == detail::QSAKernelMode::Q6Fast)
         {
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q6K) && LLAMINAR_PREFILL_QSA_ENABLE_Q6K
-            const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.hidden + 63) >> 6) * sk;
+            const int tiles = q8MTiles<ShortChunk>(post_rows) * ((inv.hidden + 63) >> 6) * sk;
             if constexpr (ShortChunk)
                 prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
             else
                 prefill_fast_q6k::phaseQ6KGemm64x64<false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
 #endif
         }
         else if constexpr (Mode == detail::QSAKernelMode::Q5Fast || Mode == detail::QSAKernelMode::Q4Fast)
         {
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q45K) && LLAMINAR_PREFILL_QSA_ENABLE_Q45K
             constexpr int kCB = (Mode == detail::QSAKernelMode::Q5Fast) ? 7 : 5;
-            const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.hidden + 63) >> 6) * sk;
+            const int tiles = q8MTiles<ShortChunk>(post_rows) * ((inv.hidden + 63) >> 6) * sk;
             if constexpr (ShortChunk)
                 prefill_fast_dense::phaseFastDenseGemm32x64K2<kCB, false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
             else
                 prefill_fast_dense::phaseFastDenseGemm64x64<kCB, false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
 #endif
         }
         else
@@ -4107,22 +4209,22 @@ namespace
             const int cb = inv.wo.quantised.codebook_id;
             if (cb == 19)
             {
-                const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.hidden + 63) >> 6) * sk;
+                const int tiles = q8MTiles<ShortChunk>(post_rows) * ((inv.hidden + 63) >> 6) * sk;
                 phaseFastDenseGemmDispatch<false, Mode, ShortChunk>(smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
             }
             else
             {
                 QSADecoder decoder = makeQSADecoder(inv.iq_tables);
                 phaseGeneralQuantisedGemm<false>(smem, decoder, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, wo_plane_stride);
+                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, wo_plane_stride);
             }
 #endif
         }
         if (sk > 1)
         {
             prefillGridSync<1u>(inv.scratch);
-            phaseReduceSplitK(dst, inv.wo_out, live_rows, inv.hidden, sk, wo_plane_stride);
+            phaseReduceSplitK(dst, inv.wo_out, post_rows, inv.hidden, sk, wo_plane_stride);
         }
     }
 

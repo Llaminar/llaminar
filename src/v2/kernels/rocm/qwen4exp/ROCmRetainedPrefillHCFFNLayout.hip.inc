@@ -413,9 +413,29 @@ namespace
         std::size_t total_bytes = 0;
     };
 
+    /**
+     * @brief Per-matrix FP32 routed gate/up staging extent inside Sub-overlay B2.
+     *
+     * GFX9 fuses routed SwiGLU + SingleQ8 directly in Phase 6 (`p6_fused_act == true`),
+     * so FP32 `routed_gate_out` / `routed_up_out` (`2 * max_slots * Fr * 4 B` = 26.21 MB
+     * at TP=1 C=512) are never written or read on GFX9 and occupy zero bytes. Non-GFX9
+     * targets retain the full FP32 staging pair for unfused Phase 7a.
+     */
+    __device__ __forceinline__ std::size_t routedGateUpScratchBytes(std::size_t max_slots, int fr) noexcept
+    {
+#if defined(__GFX9__)
+        (void)max_slots;
+        (void)fr;
+        return 0u;
+#else
+        return align64(max_slots * static_cast<std::size_t>(fr) * sizeof(float));
+#endif
+    }
+
     __host__ __device__ __forceinline__ ScratchLayout computeScratchLayout(
         int row_cap, int hidden, int low_rank, int num_experts, int top_k,
-        int routed_inter, int shared_inter) noexcept
+        int routed_inter, int shared_inter,
+        bool include_routed_fp32_gate_up = true) noexcept
     {
         ScratchLayout L{};
         const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
@@ -468,9 +488,12 @@ namespace
         L.router_partials_off = b1; b1 += align64(max_rt_sk_rows * E * sizeof(float));
 
         // Sub-overlay B2: Routed Gate/Up + SwiGLU-Q8
+        // GFX9 fuses SwiGLU+Q8 in Phase 6 and never writes FP32 gate/up scratch (-26.21 MB @ TP1 C=512).
         std::size_t b2 = sub_b_base;
-        L.routed_gate_out_off = b2; b2 += align64(max_slots * Fr * sizeof(float));
-        L.routed_up_out_off = b2; b2 += align64(max_slots * Fr * sizeof(float));
+        L.routed_gate_out_off = b2;
+        if (include_routed_fp32_gate_up) b2 += align64(max_slots * Fr * sizeof(float));
+        L.routed_up_out_off = b2;
+        if (include_routed_fp32_gate_up) b2 += align64(max_slots * Fr * sizeof(float));
         L.routed_act_q8_off = b2; b2 += align64(max_slots * Fr);
         L.routed_act_scales_off = b2; b2 += align64(max_slots * (Fr / 32u) * sizeof(float));
         L.routed_act_sums_off = b2; b2 += align64(max_slots * (Fr / 32u) * sizeof(std::int32_t));

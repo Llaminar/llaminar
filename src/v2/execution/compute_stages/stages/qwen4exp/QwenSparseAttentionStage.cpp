@@ -408,7 +408,7 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.block_capacity=a.blockCapacity,
                 .position_capacity=a.positionCapacity,.rotary_dim=a.rotaryDim,.norm_epsilon=a.epsilon,.representation=a.representation,.rotary_source=a.rotarySource,.rope_theta=a.ropeTheta,.inverse_frequencies=indexerFrequencies_,
                 .transaction_prior=a.transactionPrior ? transactionPrior(*a.transactionPrior) : nullptr,
-                .pool_selection=a.poolSelection,.query_demand=a.queryDemand},stream);
+                .pool_selection=a.poolSelection,.query_demand=a.queryDemand,.prepooled_raw_keys=a.prepooledRawKeys,.terminal_row_only=a.terminalRowOnly},stream);
         },
         [&](const SelectedAttention &a) {
             auto kv = a.native.cache.acquireSparseAttentionNativeView(a.native.layer,a.native.sequence,
@@ -424,7 +424,8 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .gpu_partials=a.gpuPartials ? pointer<qwen4exp::QwenSparseAttentionPartial>(*a.gpuPartials,Access::Output) : nullptr,
                 .observations=a.observations ? pointer<qwen4exp::QwenSparseAttentionObservation>(*a.observations,Access::Output) : nullptr,
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.query_heads=a.queryHeads,.kv_heads=a.kvHeads,
-                .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation},stream);
+                .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation,
+                .terminal_row_only=a.terminalRowOnly},stream);
             if (device().is_cpu())
                 publishAttentionProgram("qsa", "attention_program_executions", "execute");
         },
@@ -442,6 +443,32 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
         }
     },params_.operation);
     return true;
+}
+
+void QwenSparseAttentionStage::enablePrepooledRawKeys()
+{
+    auto *indexer = std::get_if<Indexer>(&params_.operation);
+    require(indexer != nullptr && !indexer->transactionPrior.has_value() &&
+                indexer->representation == qwen4exp::QwenSparseScalar::FP32,
+            "QSA prepooled raw keys require an ordinary FP32 Indexer stage without verifier prior");
+    indexer->prepooledRawKeys = true;
+}
+
+void QwenSparseAttentionStage::enableTerminalRowOnly()
+{
+    if (auto *indexer = std::get_if<Indexer>(&params_.operation))
+    {
+        require(!indexer->transactionPrior.has_value(),
+                "QSA terminal-row-only indexer requires an ordinary prefill stage without verifier prior");
+        indexer->terminalRowOnly = true;
+        return;
+    }
+    if (auto *attention = std::get_if<SelectedAttention>(&params_.operation))
+    {
+        attention->terminalRowOnly = true;
+        return;
+    }
+    require(false, "QSA terminal-row-only mode requires an Indexer or SelectedAttention stage");
 }
 
 bool QwenSparseAttentionStage::hasVerifierStateCapture() const
@@ -582,6 +609,8 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
     if(indexer) {
         mix(static_cast<uint64_t>(device().type));mix(device().ordinal);
         mix(static_cast<uint64_t>(indexer->poolSelection));mix(static_cast<uint64_t>(indexer->queryDemand));mix(indexer->transactionPrior.has_value());
+        mix(static_cast<uint64_t>(indexer->prepooledRawKeys));
+        mix(static_cast<uint64_t>(indexer->terminalRowOnly));
         mix(indexer->blockCapacity);mix(indexer->positionCapacity);mix(indexer->rotaryDim);
         mix(std::bit_cast<uint32_t>(indexer->epsilon));mix(std::bit_cast<uint32_t>(indexer->ropeTheta));
         mix(static_cast<uint64_t>(indexer->representation));mix(static_cast<uint64_t>(indexer->rotarySource));
@@ -607,6 +636,7 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
         mix(attention->keyPositionCapacity);mix(attention->keyRotaryDim);
         mix(static_cast<uint64_t>(attention->keyRotarySource));
         mix(reinterpret_cast<std::uintptr_t>(attention->kvRotation));
+        mix(static_cast<uint64_t>(attention->terminalRowOnly));
         for(const auto& weight:weights_){mix(reinterpret_cast<std::uintptr_t>(weight.tensor));mix(weight.elements);}
     }
     if(retained) {

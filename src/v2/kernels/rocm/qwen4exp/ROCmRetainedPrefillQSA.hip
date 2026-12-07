@@ -108,7 +108,10 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
         !isSupportedQuantised(invocation.wv, n_kv, H) ||
         !isSupportedFlex(invocation.injection, 4, 4 * H, true) ||
         !isSupportedFlex(invocation.qsa_key, 128, H, false) ||
-        !isSupportedFlex(invocation.qsa_query, 512, H, true))
+        !isSupportedFlex(invocation.qsa_query, 512, H, true) ||
+        (invocation.prepool_qsa_keys &&
+         (invocation.qsa_key.encoding == WeightEncoding::NativeQuantised ||
+          invocation.qsa_key.encoding == WeightEncoding::Absent)))
         return hipErrorInvalidValue;
 
     const PreScratchLayout L = computePreScratchLayout(invocation.row_capacity, H, R);
@@ -312,6 +315,89 @@ hipError_t launchROCmRetainedPrefillQSAPost(
     if (!admission.function || admission.grid == 0u || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
         return hipErrorInvalidValue;
     PrefillQSAPostInvocation arg = admission.invocation;
+    void *args[1] = {&arg};
+    return hipLaunchKernel(admission.function, dim3(admission.grid), dim3(kThreads), args, 0, stream);
+}
+
+std::size_t retainedROCmPrefillPLEScratchBytes(int row_capacity, int hidden) noexcept
+{
+    return computePLEScratchLayout(row_capacity, hidden).total_bytes;
+}
+
+hipError_t prepareROCmRetainedPrefillPLE(
+    const PrefillPLEInvocation &invocation,
+    int device,
+    PrefillPLEAdmission &admission)
+{
+    admission = {};
+    const int H = invocation.hidden;
+    if (device < 0 || invocation.row_capacity <= 1 || H <= 0 || (H % 64) != 0 ||
+        !invocation.embedding || !invocation.key_norm_gain || !invocation.query_norm_gain ||
+        !invocation.conv_norm_gain || !invocation.conv_weights || !invocation.prior_conv_history ||
+        !invocation.key_buf || !invocation.value_buf || !invocation.gated_buf ||
+        !invocation.normalized_out || !invocation.trunk_in_out || !invocation.scratch ||
+        !isSupportedFlex(invocation.w_key, 4 * H, H, false) ||
+        !isSupportedFlex(invocation.w_value, H, H, false))
+        return hipErrorInvalidValue;
+
+    const PLEScratchLayout L = computePLEScratchLayout(invocation.row_capacity, H);
+    if (invocation.scratch_bytes < L.total_bytes || L.total_bytes > 0xFFFFFFFFu)
+        return hipErrorInvalidValue;
+
+    PrefillPLEInvocation bound = invocation;
+    bound.scratch_off[kPLEOffCtrl]        = static_cast<std::uint32_t>(L.ctrl_off);
+    bound.scratch_off[kPLEOffRowToUniq]   = static_cast<std::uint32_t>(L.row_to_uniq_off);
+    bound.scratch_off[kPLEOffUniqToRow]   = static_cast<std::uint32_t>(L.uniq_to_row_off);
+    bound.scratch_off[kPLEOffEmbQ8]       = static_cast<std::uint32_t>(L.emb_q8_off);
+    bound.scratch_off[kPLEOffEmbScales]   = static_cast<std::uint32_t>(L.emb_scales_off);
+    bound.scratch_off[kPLEOffUniqEmbFP32] = static_cast<std::uint32_t>(L.uniq_emb_fp32_off);
+
+    const bool q8_fast = isQ8Fast(bound.w_key) && isQ8Fast(bound.w_value);
+    const bool need_iq = (!q8_fast) &&
+                         ((bound.w_key.encoding == WeightEncoding::NativeQuantised && bound.w_key.quantised.codebook_id != 19) ||
+                          (bound.w_value.encoding == WeightEncoding::NativeQuantised && bound.w_value.quantised.codebook_id != 19));
+    if (need_iq && !rocmNativeEmbeddingIQTableView(device, &bound.iq_tables))
+        return hipErrorInvalidValue;
+
+    const bool short_chunk = (bound.row_capacity <= 128);
+    const void *fn = q8_fast
+        ? detail::getPLEKernelFnQ8(short_chunk)
+        : detail::getPLEKernelFnGen(short_chunk);
+    if (!fn) return hipErrorInvalidValue;
+
+    int prev_dev = -1;
+    (void)hipGetDevice(&prev_dev);
+    if (prev_dev != device)
+    {
+        const hipError_t st = hipSetDevice(device);
+        if (st != hipSuccess) return st;
+    }
+    int active = 0;
+    hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, kThreads, 0);
+    if (st == hipSuccess)
+    {
+        const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+        if (active > 0 && cus > 0)
+        {
+            admission.invocation = bound;
+            admission.function = fn;
+            admission.device = device;
+            admission.grid = static_cast<unsigned>(active * cus);
+            admission.general_codebooks = !q8_fast;
+        }
+        else st = hipErrorInvalidConfiguration;
+    }
+    if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
+    return st;
+}
+
+hipError_t launchROCmRetainedPrefillPLE(
+    const PrefillPLEAdmission &admission,
+    hipStream_t stream) noexcept
+{
+    if (!admission.function || admission.grid == 0u || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+        return hipErrorInvalidValue;
+    PrefillPLEInvocation arg = admission.invocation;
     void *args[1] = {&arg};
     return hipLaunchKernel(admission.function, dim3(admission.grid), dim3(kThreads), args, 0, stream);
 }

@@ -5,6 +5,7 @@
 #define LLAMINAR_PREFILL_QSA_ENABLE_Q6K 0
 #define LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL 1
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSACommon.hip.inc"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillPLE.hip.inc"
 
 namespace llaminar2::rocm::retained_prefill_qsa::detail
 {
@@ -19,5 +20,11 @@ const void *getQSAPostKernelFnGen(bool short_chunk) noexcept
     return short_chunk
         ? reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPostKernel<QSAKernelMode::General, true>)
         : reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPostKernel<QSAKernelMode::General, false>);
+}
+const void *getPLEKernelFnGen(bool short_chunk) noexcept
+{
+    return short_chunk
+        ? reinterpret_cast<const void *>(&rocmRetainedPrefillPLEKernel<QSAKernelMode::General, true>)
+        : reinterpret_cast<const void *>(&rocmRetainedPrefillPLEKernel<QSAKernelMode::General, false>);
 }
 } // namespace llaminar2::rocm::retained_prefill_qsa::detail

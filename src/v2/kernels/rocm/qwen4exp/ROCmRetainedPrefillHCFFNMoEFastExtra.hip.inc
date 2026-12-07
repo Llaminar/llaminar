@@ -230,7 +230,7 @@
                 auto *b2 = static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[23];
                 __asm__ volatile("" : "+s"(max_slots), "+s"(b2));
                 const int bpr_n = N >> 5;
-                const std::size_t gu_bytes = align64(max_slots * N * sizeof(float));
+                const std::size_t gu_bytes = routedGateUpScratchBytes(max_slots, N);
                 const std::size_t q8_bytes = align64(max_slots * N);
                 const std::size_t sc_bytes = align64(max_slots * bpr_n * sizeof(float));
                 auto *act_q8 = reinterpret_cast<int8_t *>(b2 + 2u * gu_bytes);
@@ -621,7 +621,7 @@
                 std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * top_k;
                 auto *b2 = static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[23];
                 __asm__ volatile("" : "+s"(max_slots), "+s"(b2));
-                const std::size_t gu_bytes = align64(max_slots * N * sizeof(float));
+                const std::size_t gu_bytes = routedGateUpScratchBytes(max_slots, N);
                 const std::size_t q8_bytes = align64(max_slots * N);
                 const std::size_t sc_bytes = align64(max_slots * bpr_n * sizeof(float));
                 auto *act_q8 = reinterpret_cast<int8_t *>(b2 + 2u * gu_bytes);
@@ -741,7 +741,7 @@
             if (desc.codebook_id != DownCB) __builtin_trap();
 
             const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * inv.top_k;
-            const std::size_t gu_bytes = align64(max_slots * K * sizeof(float));
+            const std::size_t gu_bytes = routedGateUpScratchBytes(max_slots, K);
             const std::size_t q8_bytes = align64(max_slots * K);
             const auto *b2 = sb + inv.scratch_off[23];
             const auto *act_q8 = reinterpret_cast<const int8_t *>(b2 + 2u * gu_bytes);

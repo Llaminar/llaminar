@@ -2094,7 +2094,8 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
     const int head = __builtin_amdgcn_readfirstlane(int(blockIdx.x));
     const int qBlk = __builtin_amdgcn_readfirstlane(int(gridDim.y) - 1 - int(blockIdx.y));
-    const int r0 = __builtin_amdgcn_readfirstlane(qBlk * BM);
+    const int r0 = __builtin_amdgcn_readfirstlane(
+        p.terminal_row_only ? (r.live_rows - 1) : (qBlk * BM));
     const int part = (Parts == 1) ? 0 : __builtin_amdgcn_readfirstlane(int(blockIdx.z));
     if (head >= p.query_heads) return;
 
@@ -2103,22 +2104,26 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
     const int kvHead = kvGroup - p.kv_head_start;
     const bool firstConsumer = (globalHead == max(kvGroup * 12, p.query_head_start));
 
-    if (r0 >= r.live_rows)
+    if (r0 < 0 || r0 >= r.live_rows)
     {
         if constexpr (Parts == 1)
         {
-            const int t = fa2FreshTid();
-            if (p.observations && t < BM)
+            if (!p.terminal_row_only)
             {
-                const int row = r0 + t;
-                if (row < p.row_capacity)
-                    p.observations[row * p.query_heads + head] = {};
+                const int t = fa2FreshTid();
+                if (p.observations && t < BM)
+                {
+                    const int row = r0 + t;
+                    if (row < p.row_capacity)
+                        p.observations[row * p.query_heads + head] = {};
+                }
             }
         }
         return;
     }
 
-    const int liveR = __builtin_amdgcn_readfirstlane(min(BM, r.live_rows - r0));
+    const int liveR = __builtin_amdgcn_readfirstlane(
+        p.terminal_row_only ? 1 : min(BM, r.live_rows - r0));
     int origin0 = 0, capacity0 = 0;
     bool allVisibleAll = true;
     int maxTotal = 0;
@@ -3004,10 +3009,11 @@ void reduceAttentionPartitionsFA2(QwenSparseAttention p)
 {
     static_assert(Parts == 4, "Closed FA2 reducer partition count");
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
-    const int row = int(blockIdx.x), head = int(blockIdx.y), d = int(threadIdx.x);
-    if (row >= r.live_rows)
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    const int head = int(blockIdx.y), d = int(threadIdx.x);
+    if (row < 0 || row >= r.live_rows)
     {
-        if (d == 0 && p.observations) p.observations[row * p.query_heads + head] = {};
+        if (d == 0 && p.observations && !p.terminal_row_only) p.observations[row * p.query_heads + head] = {};
         return;
     }
     const auto *parts = p.gpu_partials + (std::size_t(row) * p.query_heads + head) * Parts;

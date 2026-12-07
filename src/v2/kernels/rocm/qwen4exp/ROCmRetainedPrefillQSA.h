@@ -165,6 +165,25 @@ namespace llaminar2::rocm::retained_prefill_qsa
         MatrixOperand qsa_key{};                    ///< [128, H] NativeQuantised or BF16/FP16/FP32.
         MatrixOperand qsa_query{};                  ///< [512, H] optional NativeQuantised or BF16/FP16/FP32.
         bool qsa_query_ranking_only = false;        ///< Skip qsa_query when prefix + live_rows <= FirstRankingRow.
+        /**
+         * @brief Exact 4-token linear commutation pre-pooling for floating `qsa_key`.
+         *
+         * When true, Phase 4 averages complete 4-token blocks of `mixed_out` on the fly
+         * before projecting `W_{k,idx}` (4x reduction in `W_{k,idx}` FLOPs and weight traffic),
+         * placing unpooled lead rows at `[0..lead-1]`, pre-pooled complete blocks at
+         * `[lead..lead+full_blocks-1]`, and unpooled tail rows at `[live_rows-tail..live_rows-1]`.
+         */
+        bool prepool_qsa_keys = false;
+        /**
+         * @brief Track 31B terminal-layer continuation lightcone (`594/595` = `99.83%`).
+         *
+         * When true (Layer-last ordinary prefill without `compute_all_positions` or MTP
+         * prefill hidden consumers), Phases 0-3, `Wk`, `Wv`, `K` norm/RoPE/KV-append, and
+         * `qsa_key_proj` still run on ALL `live_rows` to populate KV and indexer caches,
+         * while `Wq`, `qsa_query_proj` (retaining exact `qry_sk(live_rows)`), and `Q`
+         * norm/RoPE run ONLY on `row = live_rows - 1` (0 differing FP32 bits!).
+         */
+        bool terminal_row_only = false;
 
         float *Q = nullptr;                         ///< [M, local_q_heads * 256] FP32 prepared Q.
         float *fa_gate = nullptr;                   ///< [M, local_q_heads * 256] FP32 attention gate.
@@ -209,7 +228,7 @@ namespace llaminar2::rocm::retained_prefill_qsa
         // Serial-graph-family overlaid scratch bank
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
-        std::uint32_t scratch_off[12] = {};                ///< Pre-baked 64B-aligned byte offsets (filled by prepare).
+        std::uint32_t scratch_off[11] = {};                ///< Pre-baked 64B-aligned byte offsets (filled by prepare).
         NativeEmbeddingIQTables iq_tables{};
     };
 
@@ -225,6 +244,14 @@ namespace llaminar2::rocm::retained_prefill_qsa
         const float *fa_gate = nullptr;             ///< [M, feature_dim] FP32 sigmoid gate logits.
         MatrixOperand wo{};                         ///< [H, feature_dim] NativeQuantised (all 18 codebooks).
         float *wo_out = nullptr;                    ///< [M, H] FP32 Wo projection output.
+        /**
+         * @brief Track 31B terminal-layer continuation lightcone (`594/595`).
+         *
+         * When true, gates/quantizes ONLY `row = live_rows - 1`, runs `Wo` with `M=1`
+         * preserving the exact `selectWoSplitK(live_rows, ...)` K-reduction schedule,
+         * and writes the terminal row directly into `wo_out[0 .. H-1]` (row 0).
+         */
+        bool terminal_row_only = false;
 
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
@@ -284,5 +311,74 @@ namespace llaminar2::rocm::retained_prefill_qsa
     /** @brief Enqueue the admitted persistent Post-Attention prefill megakernel on an exact non-null stream. */
     hipError_t launchROCmRetainedPrefillQSAPost(
         const PrefillQSAPostAdmission &admission,
+        hipStream_t stream) noexcept;
+
+    /**
+     * @brief Complete Layer-1 PLE prefill invocation sealed before HIP graph capture.
+     *
+     * Collapses 7 per-layer embedding stages (key proj, value proj, key_norm, query_norm,
+     * gate, conv_norm, convolution) into ONE persistent cooperative megakernel with:
+     *   - Exact live-row trimming (`0..live_rows-1` only, eliminating padded bucket rows),
+     *   - Exact 16-tuple n-gram deduplication (`U <= live_rows` unique key/value projections
+     *     and key normalizations with 0 differing FP32 bits),
+     *   - Single-Q8 embedding quantization shared across `W_key` and `W_value`, and
+     *   - Complete codebook coverage (fast `Q8_0` shard + universal all-19 & floating shard).
+     */
+    struct PrefillPLEInvocation
+    {
+        int row_capacity = 0;                       ///< Captured bucket capacity M (> 1).
+        const std::int32_t *live_rows = nullptr;    ///< Device scalar live row count (nullptr => row_capacity).
+        int hidden = 2560;                          ///< Model hidden width H (multiple of 64).
+        float eps = 1e-6f;                          ///< BranchRMSNorm epsilon.
+
+        const std::int64_t *ngram_ids = nullptr;    ///< [M, 16] optional n-gram IDs for exact 16-tuple dedup.
+        const float *embedding = nullptr;           ///< [M, H] FP32 lexical lookup embedding.
+        MatrixOperand w_key{};                      ///< [4H, H] NativeQuantised or FP16/BF16/FP32.
+        MatrixOperand w_value{};                    ///< [H, H] NativeQuantised or FP16/BF16/FP32.
+        int key_bpp = 0;                            ///< Exact serial-M1 K32 blocks/partition for w_key (0 => single partition).
+        int value_bpp = 0;                          ///< Exact serial-M1 K32 blocks/partition for w_value (0 => single partition).
+
+        const float *key_norm_gain = nullptr;       ///< [4H] FP32 key BranchRMSNorm gain.
+        const float *query_norm_gain = nullptr;     ///< [4H] FP32 query BranchRMSNorm gain.
+        const float *conv_norm_gain = nullptr;      ///< [4H] FP32 conv BranchRMSNorm gain.
+        const float *conv_weights = nullptr;        ///< [4H, 4] FP32 dilated conv1d weights.
+        const float *prior_conv_history = nullptr;  ///< [9, 4H] FP32 accepted prior conv history.
+
+        float *key_buf = nullptr;                   ///< [M, 4H] FP32 scratch/out (stores U unique normalized keys).
+        float *value_buf = nullptr;                 ///< [M, H] FP32 scratch/out (stores U unique values).
+        float *gated_buf = nullptr;                 ///< [M, 4H] FP32 scratch/out (stores live gated values).
+        float *normalized_out = nullptr;            ///< [M, 4H] FP32 normalized output consumed by conv commit.
+        float *trunk_in_out = nullptr;              ///< [M, 4H] FP32 residual trunk updated in place.
+
+        void *scratch = nullptr;
+        std::size_t scratch_bytes = 0;
+        std::uint32_t scratch_off[6] = {};          ///< Pre-baked 64B-aligned byte offsets (filled by prepare).
+        NativeEmbeddingIQTables iq_tables{};
+    };
+
+    /** @brief Admitted ROCm persistent Layer-1 PLE prefill megakernel ready for HIP graph capture. */
+    struct PrefillPLEAdmission
+    {
+        PrefillPLEInvocation invocation{};
+        const void *function = nullptr;
+        int device = -1;
+        unsigned grid = 0;
+        bool general_codebooks = false;
+    };
+
+    /** @brief Compute exact overlaid scratch byte requirement for persistent Layer-1 PLE prefill. */
+    [[nodiscard]] std::size_t retainedROCmPrefillPLEScratchBytes(
+        int row_capacity,
+        int hidden) noexcept;
+
+    /** @brief Validate geometry/codebooks, query resident occupancy, and seal PLE admission. */
+    hipError_t prepareROCmRetainedPrefillPLE(
+        const PrefillPLEInvocation &invocation,
+        int device,
+        PrefillPLEAdmission &admission);
+
+    /** @brief Enqueue the admitted persistent Layer-1 PLE prefill megakernel on an exact non-null stream. */
+    hipError_t launchROCmRetainedPrefillPLE(
+        const PrefillPLEAdmission &admission,
         hipStream_t stream) noexcept;
 } // namespace llaminar2::rocm::retained_prefill_qsa

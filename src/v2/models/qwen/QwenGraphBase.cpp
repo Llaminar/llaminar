@@ -39,6 +39,10 @@
 #include "../../execution/compute_stages/stages/FusedResidualNormStage.h"
 #include "../../execution/compute_stages/stages/QKNormStage.h"
 #include "../../execution/moe/MoERebalanceController.h"
+#include "../../execution/moe/MoERoutedExpertPlacementPlan.h"
+#include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "../qwen4exp/Qwen4ExpConfig.h"
+#include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "../../execution/mtp/MTPSpecDecodeMetadata.h"
 #include "../../execution/mtp/MTPTerminalGatherGeometry.h"
 #include "../../kernels/IHybridKVCache.h"
@@ -2388,6 +2392,49 @@ namespace llaminar2
             throw std::runtime_error("QwenStandardGraph layer weight accessor not initialized");
         }
 
+        // Track 9: When ordinary single-request QFN prefill discards all non-terminal
+        // token logits AND blk.48 MTP shifted prefill does not consume Layer-last rows
+        // 0..seq_len-2, trim the terminal layer's HC attention write, FFN/MoE, HC FFN
+        // write, Terminal HC read, and FinalRMSNorm to ONLY the final live token row.
+        // CRITICAL GUARD: never trim when compute_all_position_logits, row-indexed
+        // logits, MTP, or any terminal-hidden consumer is active.
+        const int terminal_layer_idx = config_.n_layers - 1;
+        const bool terminal_layer_m1_rocm_qualified =
+            device.is_rocm() &&
+            input.sequence_lengths_device != nullptr &&
+            config_.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+            config_.moe.routed_expert_plan &&
+            config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+            config_.flash_next &&
+            config_.flash_next->hasRetainedM1HCFFNSources(terminal_layer_idx) &&
+            qfnRetainedM1HCFFNEnabled(true) &&
+            !config_.qfn_hc_norm_q8_candidate &&
+            !config_.qfn_hc_short_k_read_candidate &&
+            !config_.qfn_hc_down_publish_candidate &&
+            !config_.qfn_hidden_q8_reuse_candidate;
+        const bool can_trim_terminal_layer_prefill =
+            terminal_layer_idx >= 0 &&
+            static_cast<bool>(config_.flash_next) &&
+            input.execution_phase == ForwardExecutionPhase::Prefill &&
+            (input.execution_role == ForwardExecutionRole::MainInference ||
+             input.execution_role == ForwardExecutionRole::MTPCondition) &&
+            input.seq_len > 1 &&
+            input.batch_size == 1 &&
+            !config_.compute_all_position_logits &&
+            !config_.compute_row_indexed_logits &&
+            !config_.live_mtp_request_batch_condition &&
+            !config_.mtp.enabled &&
+            !input.shifted_mtp_prefill.has_value() &&
+            !input.mtp_main_terminal_hidden.has_value() &&
+            !input.mtp_main_terminal_logits.has_value() &&
+            !config_.isHybridQ16() &&
+            buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED) != nullptr &&
+            buffers_.layer_buffers.normalized != nullptr &&
+            buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS) != nullptr &&
+            terminal_layer_m1_rocm_qualified;
+        bool terminal_layer_trimmed = false;
+
         // Build complete graphs for each layer
         for (int layer = 0; layer < config_.n_layers; ++layer)
         {
@@ -2420,13 +2467,160 @@ namespace llaminar2
             setup_timing.end(3, category_started);
             category_started = setup_timing.begin();
 
+            std::string ffn_boundary = attn_last;
+            bool trimmed_this_layer = false;
+            if (can_trim_terminal_layer_prefill && layer == terminal_layer_idx)
+            {
+                const auto *write_node = graph.getNode(attn_last);
+                const auto *write_stage =
+                    write_node ? dynamic_cast<const Qwen4ExpPrimitiveStage *>(write_node->stage.get()) : nullptr;
+                const auto *write_op =
+                    write_stage ? std::get_if<Qwen4ExpPrimitiveStage::ResidualWrite>(&write_stage->getParams().operation)
+                                : nullptr;
+                if (write_op &&
+                    write_op->residual.tensor && write_op->block.tensor &&
+                    write_op->gateLogits.tensor && write_op->output.tensor &&
+                    write_op->residual.byteOffset == 0 && write_op->block.byteOffset == 0 &&
+                    write_op->gateLogits.byteOffset == 0 && write_op->output.byteOffset == 0)
+                {
+                    const auto saved_write_op = *write_op;
+                    const std::string layer_prefix = "layer" + std::to_string(layer) + "_";
+                    auto *scratch_trunk = buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED);
+                    auto *scratch_attn = buffers_.layer_buffers.normalized;
+                    auto *scratch_gates = buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS);
+                    const int initial_row =
+                        std::max(0, std::min(total_tokens, input.real_seq_len > 0 ? input.real_seq_len : total_tokens) - 1);
+
+                    auto makeLiveRowSelect = [&](TensorBase *src, BufferId src_id,
+                                                 TensorBase *dst, BufferId dst_id,
+                                                 int cols) {
+                        HiddenStateRowSelectStage::Params p;
+                        p.device_id = device;
+                        p.input = src;
+                        p.output = dst;
+                        p.seq_len = total_tokens;
+                        p.d_model = cols;
+                        p.selected_row_idx = initial_row;
+                        p.input_buffer_id = src_id;
+                        p.output_buffer_id = dst_id;
+                        p.selection_policy =
+                            HiddenStateRowSelectStage::SelectionPolicy::DeviceResidentRequestLength;
+                        p.request_sequence_length_device = input.sequence_lengths_device;
+                        return ComputeStageFactory::createHiddenStateRowSelect(std::move(p));
+                    };
+                    auto makeRow0Commit = [&](TensorBase *src, BufferId src_id,
+                                              TensorBase *dst, BufferId dst_id,
+                                              int cols) {
+                        HiddenStateRowSelectStage::Params p;
+                        p.device_id = device;
+                        p.input = src;
+                        p.output = dst;
+                        p.seq_len = 1;
+                        p.d_model = cols;
+                        p.selected_row_idx = 0;
+                        p.input_buffer_id = src_id;
+                        p.output_buffer_id = dst_id;
+                        p.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::FixedDeviceRow;
+                        return ComputeStageFactory::createHiddenStateRowSelect(std::move(p));
+                    };
+
+                    // Replace the 512-row terminal hc_attn_write stage in place (preserving its
+                    // exact node name and upstream edges from attn_allreduce & hc_attn_inject
+                    // so RetainedROCmPrefillQSA still exports hc_attn_inject cleanly).
+                    auto *mutable_write_node = graph.getNode(attn_last);
+                    mutable_write_node->stage =
+                        makeLiveRowSelect(saved_write_op.residual.tensor, saved_write_op.residual.buffer,
+                                          scratch_trunk, BufferId::QFN_HC_NORMALIZED, config_.residualWidth());
+
+                    const std::string hidden_commit = layer_prefix + "trim_hidden_commit";
+                    const std::string attn_stage = layer_prefix + "trim_attn_stage";
+                    const std::string attn_commit = layer_prefix + "trim_attn_commit";
+                    const std::string gates_stage = layer_prefix + "trim_gates_stage";
+                    const std::string gates_commit = layer_prefix + "trim_gates_commit";
+                    const std::string trimmed_write = layer_prefix + "hc_attn_write_trimmed";
+
+                    graph.addNode(hidden_commit,
+                                  makeRow0Commit(scratch_trunk, BufferId::QFN_HC_NORMALIZED,
+                                                 saved_write_op.residual.tensor, saved_write_op.residual.buffer,
+                                                 config_.residualWidth()),
+                                  device);
+                    graph.addDependency(hidden_commit, attn_last);
+
+                    graph.addNode(attn_stage,
+                                  makeLiveRowSelect(saved_write_op.block.tensor, saved_write_op.block.buffer,
+                                                    scratch_attn, BufferId::NORMALIZED, config_.d_model),
+                                  device);
+                    graph.addDependency(attn_stage, hidden_commit);
+
+                    graph.addNode(attn_commit,
+                                  makeRow0Commit(scratch_attn, BufferId::NORMALIZED,
+                                                 saved_write_op.block.tensor, saved_write_op.block.buffer,
+                                                 config_.d_model),
+                                  device);
+                    graph.addDependency(attn_commit, attn_stage);
+
+                    graph.addNode(gates_stage,
+                                  makeLiveRowSelect(saved_write_op.gateLogits.tensor, saved_write_op.gateLogits.buffer,
+                                                    scratch_gates, BufferId::QFN_HC_READ_LOGITS, 4),
+                                  device);
+                    graph.addDependency(gates_stage, attn_commit);
+
+                    graph.addNode(gates_commit,
+                                  makeRow0Commit(scratch_gates, BufferId::QFN_HC_READ_LOGITS,
+                                                 saved_write_op.gateLogits.tensor, saved_write_op.gateLogits.buffer, 4),
+                                  device);
+                    graph.addDependency(gates_commit, gates_stage);
+
+                    graph.addNode(trimmed_write,
+                                  std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
+                                      .device_id = device,
+                                      .mpi_ctx = mpi_ctx_.get(),
+                                      .rows = Qwen4ExpStageRows{1, std::nullopt},
+                                      .operation = saved_write_op}),
+                                  device);
+                    graph.addDependency(trimmed_write, gates_commit);
+
+                    ffn_boundary = trimmed_write;
+                    trimmed_this_layer = true;
+                    terminal_layer_trimmed = true;
+                }
+            }
+
             // Build FFN graph for this layer
-            ComputeGraph ffn_graph = buildFFNGraph(
-                layer_weights, buffers_.layer_buffers, layer, input.seq_len,
-                input.batch_size, device,
-                input.device_state_publication_stream,
-                input.sequence_lengths_device,
-                static_cast<const int32_t *>(input.position_ids_device));
+            ComputeGraph ffn_graph;
+            if (trimmed_this_layer)
+            {
+                ForwardInput trimmed_input = input;
+                trimmed_input.seq_len = 1;
+                trimmed_input.real_seq_len = 1;
+                trimmed_input.bucket_seq_len = 0;
+                trimmed_input.sequence_lengths = nullptr;
+                trimmed_input.sequence_lengths_device = nullptr;
+                trimmed_input.position_ids = nullptr;
+                trimmed_input.position_ids_device = nullptr;
+                trimmed_input.device_prefill_chunk.reset();
+                trimmed_input.device_request_query.reset();
+                trimmed_input.execution_phase = ForwardExecutionPhase::Decode;
+
+                ForwardInputConstructionScope trimmed_input_scope(*this, trimmed_input);
+                PrefillCollectiveRowsScope trimmed_collective_scope(*this, trimmed_input);
+                ForwardExecutionPhaseScope trimmed_phase_scope(*this, ForwardExecutionPhase::Decode);
+                ffn_graph = buildFFNGraph(
+                    layer_weights, buffers_.layer_buffers, layer, /*seq_len=*/1,
+                    /*batch_size=*/1, device,
+                    input.device_state_publication_stream,
+                    /*sequence_lengths_device=*/nullptr,
+                    /*position_ids_device=*/nullptr);
+            }
+            else
+            {
+                ffn_graph = buildFFNGraph(
+                    layer_weights, buffers_.layer_buffers, layer, input.seq_len,
+                    input.batch_size, device,
+                    input.device_state_publication_stream,
+                    input.sequence_lengths_device,
+                    static_cast<const int32_t *>(input.position_ids_device));
+            }
 
             setup_timing.end(2, category_started);
             category_started = setup_timing.begin();
@@ -2434,11 +2628,11 @@ namespace llaminar2
             // Get the terminal node of FFN sub-graph
             std::string ffn_last = ffn_graph.terminalNode();
             if (ffn_last.empty())
-                ffn_last = attn_last;
+                ffn_last = ffn_boundary;
 
-            // Merge FFN graph, connecting to attention terminal
-            graph.merge(std::move(ffn_graph), attn_last);
-            postLayerComposition(graph, {layer, device, prev_node, attn_last});
+            // Merge FFN graph, connecting to attention terminal (or trimmed 1-row write)
+            graph.merge(std::move(ffn_graph), ffn_boundary);
+            postLayerComposition(graph, {layer, device, prev_node, ffn_boundary});
 
             // Use the determined FFN terminal as the prev node for next layer
             prev_node = ffn_last;
@@ -2462,28 +2656,60 @@ namespace llaminar2
                 ? BufferId::RESIDUAL
                 : BufferId::HIDDEN_STATE;
 
-        prev_node = addFinalNormToGraph(
-            graph,
-            final_norm_input,
-            buffers_.layer_buffers.normalized,
-            prev_node,
-            total_tokens,
-            device,
-            final_norm_input_id,
-            input.sequence_lengths_device);
+        if (terminal_layer_trimmed)
+        {
+            ForwardInput trimmed_input = input;
+            trimmed_input.seq_len = 1;
+            trimmed_input.real_seq_len = 1;
+            trimmed_input.bucket_seq_len = 0;
+            trimmed_input.sequence_lengths = nullptr;
+            trimmed_input.sequence_lengths_device = nullptr;
+            trimmed_input.position_ids = nullptr;
+            trimmed_input.position_ids_device = nullptr;
+            trimmed_input.device_prefill_chunk.reset();
+            trimmed_input.device_request_query.reset();
+            trimmed_input.execution_phase = ForwardExecutionPhase::Decode;
+
+            ForwardInputConstructionScope trimmed_input_scope(*this, trimmed_input);
+            PrefillCollectiveRowsScope trimmed_collective_scope(*this, trimmed_input);
+            ForwardExecutionPhaseScope trimmed_phase_scope(*this, ForwardExecutionPhase::Decode);
+            prev_node = addFinalNormToGraph(
+                graph,
+                final_norm_input,
+                buffers_.layer_buffers.normalized,
+                prev_node,
+                /*total_tokens=*/1,
+                device,
+                final_norm_input_id,
+                /*sequence_lengths_device=*/nullptr);
+        }
+        else
+        {
+            prev_node = addFinalNormToGraph(
+                graph,
+                final_norm_input,
+                buffers_.layer_buffers.normalized,
+                prev_node,
+                total_tokens,
+                device,
+                final_norm_input_id,
+                input.sequence_lengths_device);
+        }
 
         std::string lm_head_dependency = prev_node;
-        TensorBase *lm_head_input = maybeAddLMHeadRowSelect(
-            graph,
-            prev_node,
-            buffers_.layer_buffers.normalized,
-            total_tokens,
-            input.real_seq_len,
-            input.bucket_seq_len,
-            device,
-            lm_head_dependency,
-            input.sequence_lengths_device,
-            input.seq_len);
+        TensorBase *lm_head_input = terminal_layer_trimmed
+                                        ? buffers_.layer_buffers.normalized
+                                        : maybeAddLMHeadRowSelect(
+                                              graph,
+                                              prev_node,
+                                              buffers_.layer_buffers.normalized,
+                                              total_tokens,
+                                              input.real_seq_len,
+                                              input.bucket_seq_len,
+                                              device,
+                                              lm_head_dependency,
+                                              input.sequence_lengths_device,
+                                              input.seq_len);
 
         // -------------------------------------------------------------------------
         // Stage 4: LM Head (with optional Column-Parallel + AllGather)
@@ -2503,8 +2729,15 @@ namespace llaminar2
         LOG_DEBUG("[QwenGraphBase] LM head in buildFullForwardGraph: use_column_parallel="
                   << use_column_parallel << " lm_head_vocab_size=" << lm_head_vocab_size);
 
-        const LMHeadInputLayout lm_layout =
-            describeLMHeadInputLayout(config_, buffers_.layer_buffers, lm_head_input, total_tokens,
+        const LMHeadInputLayout lm_layout = terminal_layer_trimmed
+            ? LMHeadInputLayout{
+                .seq_len = 1,
+                .input_buffer_id = BufferId::NORMALIZED,
+                .compute_all_positions = false,
+                .use_prefill_replay_row_offset = false,
+                .verifier_rows = std::nullopt,
+              }
+            : describeLMHeadInputLayout(config_, buffers_.layer_buffers, lm_head_input, total_tokens,
                 projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device));
 
         LMHeadStage::Params lm_params;

@@ -219,7 +219,7 @@
                     __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
                     const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * top_k;
-                    const std::size_t gu_bytes = align64(max_slots * N * sizeof(float));
+                    const std::size_t gu_bytes = routedGateUpScratchBytes(max_slots, N);
                     const std::size_t q8_bytes = align64(max_slots * N);
                     const std::size_t sc_bytes = align64(max_slots * (N >> 5) * sizeof(float));
                     auto *b2 = sb + inv.scratch_off[23];
@@ -353,7 +353,7 @@
                 // hoisted kind, NT cross-col0/kb software-pipelined UniversalRawBlock fetch,
                 // 2-row interleaved branchless v_dot4, single-pass LDS staging across all 1,280 cols!).
                 const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * inv.top_k;
-                const std::size_t gu_bytes = align64(max_slots * K * sizeof(float));
+                const std::size_t gu_bytes = routedGateUpScratchBytes(max_slots, K);
                 const std::size_t q8_bytes = align64(max_slots * K);
                 const std::size_t sc_bytes = align64(max_slots * (K >> 5) * sizeof(float));
                 const auto *b2 = static_cast<const std::uint8_t *>(inv.scratch) + inv.scratch_off[23];

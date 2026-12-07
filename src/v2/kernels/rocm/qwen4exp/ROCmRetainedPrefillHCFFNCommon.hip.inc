@@ -632,8 +632,6 @@
     }
 
     /**
-     * @brief Persistent 32x64 K-parallel (BPT=2) Q8_0 GEMM for short chunks (M <= 128).
-     *
      * @brief Persistent 32x32 K-parallel (BPT=4) Q8_0 GEMM for short chunks (M <= 128).
      *
      * Four quarter-CTAs accumulate 4 consecutive K-blocks in parallel with full 4x4
@@ -2161,29 +2159,27 @@
                     const int t = freshTid();
                     if (t < 64)
                     {
-                        if (t < 32)
+                        const int mi = t & 31;
+                        const bool isR = (t >= 32);
+                        const unsigned gm = rowBase + static_cast<unsigned>(mi);
+                        if (mFull || gm < uLive)
                         {
-                            const unsigned gm = rowBase + static_cast<unsigned>(t);
-                            if (mFull)
-                            {
-                                const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                                const std::uint32_t aoff = ab * 32u;
-                                d0 = loadSAddrU4(readfirstlanePtr(pBase), aoff);
-                                d1 = loadSAddrU4(readfirstlanePtr(pBase), aoff + 16u);
-                                sc_raw = loadSAddrU32(readfirstlanePtr(pScBase), ab * 4u);
-                            }
-                            else if (gm < uLive)
-                            {
-                                const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                                const std::uint32_t aoff = ab * 32u;
-                                d0 = loadSAddrU4(readfirstlanePtr(pBase), aoff);
-                                d1 = loadSAddrU4(readfirstlanePtr(pBase), aoff + 16u);
-                                sc_raw = loadSAddrU32(readfirstlanePtr(pScBase), ab * 4u);
-                            }
-                            else
-                            {
-                                d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
-                            }
+                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
+                            const std::uint32_t pr_delta = static_cast<std::uint32_t>(
+                                __builtin_amdgcn_readfirstlane(static_cast<int>(inv.scratch_off[kOffDownR] - inv.scratch_off[kOffDownP])));
+                            const std::uint32_t prs_delta = static_cast<std::uint32_t>(
+                                __builtin_amdgcn_readfirstlane(static_cast<int>(inv.scratch_off[kOffDownRs] - inv.scratch_off[kOffDownPs])));
+                            const std::uint32_t aoff = ab * 32u + (isR ? pr_delta : 0u);
+                            const std::uint32_t soff = ab * 4u + (isR ? prs_delta : 0u);
+                            const auto *pb = readfirstlanePtr(pBase);
+                            const auto *psb = readfirstlanePtr(pScBase);
+                            d0 = loadSAddrU4(pb, aoff);
+                            d1 = loadSAddrU4(pb, aoff + 16u);
+                            sc_raw = loadSAddrU32(psb, soff);
+                        }
+                        else
+                        {
+                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
                         }
                     }
                     else if (t < 192)
@@ -2197,51 +2193,25 @@
                         d1 = loadSAddrU4(wp, woff + 16u);
                         sc_raw = loadSAddrU16(readfirstlanePtr(inv.hc_up.quantised.scales), wb * 2u);
                     }
-                    else if (t < 224)
-                    {
-                        const int mi = t - 192;
-                        const unsigned gm = rowBase + static_cast<unsigned>(mi);
-                        if (mFull)
-                        {
-                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                            const std::uint32_t aoff = ab * 32u;
-                            d0 = loadSAddrU4(readfirstlanePtr(rBase), aoff);
-                            d1 = loadSAddrU4(readfirstlanePtr(rBase), aoff + 16u);
-                            sc_raw = loadSAddrU32(readfirstlanePtr(rScBase), ab * 4u);
-                        }
-                        else if (gm < uLive)
-                        {
-                            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(uBpr) + static_cast<std::uint32_t>(blk);
-                            const std::uint32_t aoff = ab * 32u;
-                            d0 = loadSAddrU4(readfirstlanePtr(rBase), aoff);
-                            d1 = loadSAddrU4(readfirstlanePtr(rBase), aoff + 16u);
-                            sc_raw = loadSAddrU32(readfirstlanePtr(rScBase), ab * 4u);
-                        }
-                        else
-                        {
-                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
-                        }
-                    }
                 };
                 auto stage = [&](int buf) __attribute__((always_inline)) {
                     const int t = freshTid();
                     if (t < 64)
                     {
-                        if (t < 32)
-                        {
-                            const int dw_idx = ((t >> 1) << 2) + (t & 1);
-                            auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
-                            auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
-                            dst[0][dw_idx] = static_cast<int32_t>(d0.x);
-                            dst[1][dw_idx] = static_cast<int32_t>(d0.y);
-                            dst[2][dw_idx] = static_cast<int32_t>(d0.z);
-                            dst[3][dw_idx] = static_cast<int32_t>(d0.w);
-                            dst[4][dw_idx] = static_cast<int32_t>(d1.x);
-                            dst[5][dw_idx] = static_cast<int32_t>(d1.y);
-                            dst[6][dw_idx] = static_cast<int32_t>(d1.z);
-                            dst[7][dw_idx] = static_cast<int32_t>(d1.w);
-                            dstS[dw_idx] = __uint_as_float(sc_raw);
-                        }
+                        const int mi = t & 31;
+                        const int isR = (t >= 32) ? 2 : 0;
+                        const int dw_idx = ((mi >> 1) << 2) + isR + (mi & 1);
+                        auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
+                        auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
+                        dst[0][dw_idx] = static_cast<int32_t>(d0.x);
+                        dst[1][dw_idx] = static_cast<int32_t>(d0.y);
+                        dst[2][dw_idx] = static_cast<int32_t>(d0.z);
+                        dst[3][dw_idx] = static_cast<int32_t>(d0.w);
+                        dst[4][dw_idx] = static_cast<int32_t>(d1.x);
+                        dst[5][dw_idx] = static_cast<int32_t>(d1.y);
+                        dst[6][dw_idx] = static_cast<int32_t>(d1.z);
+                        dst[7][dw_idx] = static_cast<int32_t>(d1.w);
+                        dstS[dw_idx] = __uint_as_float(sc_raw);
                     }
                     else if (t < 192)
                     {
@@ -2257,22 +2227,6 @@
                         dst[6][ni] = static_cast<int32_t>(d1.z);
                         dst[7][ni] = static_cast<int32_t>(d1.w);
                         dstS[ni] = static_cast<uint16_t>(sc_raw);
-                    }
-                    else if (t < 224)
-                    {
-                        const int mi = t - 192;
-                        const int dw_idx = ((mi >> 1) << 2) + 2 + (mi & 1);
-                        auto *dst = reinterpret_cast<int32_t (*)[64]>(smem.hc_up.sPR[buf]);
-                        auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf]);
-                        dst[0][dw_idx] = static_cast<int32_t>(d0.x);
-                        dst[1][dw_idx] = static_cast<int32_t>(d0.y);
-                        dst[2][dw_idx] = static_cast<int32_t>(d0.z);
-                        dst[3][dw_idx] = static_cast<int32_t>(d0.w);
-                        dst[4][dw_idx] = static_cast<int32_t>(d1.x);
-                        dst[5][dw_idx] = static_cast<int32_t>(d1.y);
-                        dst[6][dw_idx] = static_cast<int32_t>(d1.z);
-                        dst[7][dw_idx] = static_cast<int32_t>(d1.w);
-                        dstS[dw_idx] = __uint_as_float(sc_raw);
                     }
                 };
 

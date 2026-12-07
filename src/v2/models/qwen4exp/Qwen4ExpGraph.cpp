@@ -25,6 +25,8 @@
 #include "Qwen4ExpTrunkBinding.h"
 #include "Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "execution/compute_stages/ComputeStageFactory.h"
+#include "execution/compute_stages/stages/HiddenStateRowSelectStage.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPLEBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpSparseAttentionBuilder.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
@@ -88,12 +90,45 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
 #ifdef HAVE_ROCM
         if (composition.device.is_rocm())
         {
+            const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+            const bool trimmed_terminal_m1 =
+                composition.layer == config_.n_layers - 1 &&
+                composition.attention_terminal == (layer_prefix + "hc_attn_write_trimmed");
+            bool terminal_qsa_applied = false;
             const bool lowered_pre = isGDNLayer(composition.layer)
-                ? lowerRetainedROCmPrefillGDN(graph, "layer" + std::to_string(composition.layer) + "_gdn_proj",
+                ? lowerRetainedROCmPrefillGDN(graph, layer_prefix + "gdn_proj",
                                               composition.input_boundary)
-                : lowerRetainedROCmPrefillQSA(graph, "layer" + std::to_string(composition.layer) + "_",
-                                              composition.input_boundary);
-            const bool lowered_post = lowerROCmRetainedPrefillHCFFN(graph, composition.attention_terminal);
+                : lowerRetainedROCmPrefillQSA(graph, layer_prefix,
+                                              composition.input_boundary,
+                                              trimmed_terminal_m1,
+                                              &terminal_qsa_applied);
+            if (terminal_qsa_applied)
+            {
+                if (auto *trim_attn_node = graph.getNode(layer_prefix + "trim_attn_stage"))
+                {
+                    HiddenStateRowSelectStage::Params p;
+                    p.device_id = composition.device;
+                    p.input = buffers_.layer_buffers.attn_proj;
+                    p.output = buffers_.layer_buffers.normalized;
+                    p.seq_len = 1;
+                    p.d_model = config_.d_model;
+                    p.selected_row_idx = 0;
+                    p.input_buffer_id = BufferId::ATTN_PROJ;
+                    p.output_buffer_id = BufferId::NORMALIZED;
+                    p.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::FixedDeviceRow;
+                    trim_attn_node->stage = ComputeStageFactory::createHiddenStateRowSelect(std::move(p));
+                }
+            }
+            bool lowered_post = false;
+            if (trimmed_terminal_m1)
+            {
+                lowerRetainedM1HCFFNMainInference(graph, composition.attention_terminal);
+                lowered_post = true;
+            }
+            else
+            {
+                lowered_post = lowerROCmRetainedPrefillHCFFN(graph, composition.attention_terminal);
+            }
             if (!lowered_pre)
                 (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
             if (!lowered_post)
@@ -967,6 +1002,12 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
             prior?prior->convolution():history.acceptedConvolution,qwen4ExpTrunkBinding(buffers_.layer_buffers)},storage,
         dependencies,early?early->frame.get():nullptr,residentEarly?residentEarly->frame.get():nullptr,
         pooledEarly?pooledEarly->frame.get():nullptr);
+    if (!prior && !residentEarly && device.is_rocm() &&
+        input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.seq_len > 1 && input.batch_size == 1)
+    {
+        (void)lowerRetainedROCmPrefillPLE(graph, prefix);
+    }
     if(prior)
         return owner.appendVerifierPLERetain(graph,prefix,std::move(*prior),tokenRows,normalized,{terminal,prefix+"conv_norm"});
     return owner.appendAcceptedPLECommit(graph,prefix,0,rows,{rows.liveRows,rows.capacity},tokenRows,

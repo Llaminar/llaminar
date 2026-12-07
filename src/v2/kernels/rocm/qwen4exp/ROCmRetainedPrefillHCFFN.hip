@@ -70,6 +70,36 @@ namespace
                 op.encoding == WeightEncoding::BF16 ||
                 op.encoding == WeightEncoding::FP32);
     }
+    bool isGFX9IsaTarget(const std::string &isa) noexcept
+    {
+        return isa.size() >= 4u && isa.compare(0u, 4u, "gfx9") == 0;
+    }
+
+    bool deviceNeedsRoutedFP32GateUpScratch(int device) noexcept
+    {
+        try
+        {
+            const auto &meta = llaminar2::rocmHardwareMetadata();
+            if (device >= 0)
+            {
+                if (static_cast<std::size_t>(device) >= meta.size())
+                    return true;
+                return !isGFX9IsaTarget(meta.at(device).isa_target);
+            }
+            if (meta.size() == 0u)
+                return true;
+            for (std::size_t i = 0u; i < meta.size(); ++i)
+            {
+                if (!isGFX9IsaTarget(meta.at(static_cast<int>(i)).isa_target))
+                    return true;
+            }
+            return false;
+        }
+        catch (...)
+        {
+            return true;
+        }
+    }
 } // namespace
 
 std::size_t retainedROCmPrefillHCFFNScratchBytes(
@@ -83,7 +113,8 @@ std::size_t retainedROCmPrefillHCFFNScratchBytes(
 {
     return computeScratchLayout(
         row_capacity, hidden, low_rank, num_experts,
-        top_k, routed_intermediate, shared_intermediate).total_bytes;
+        top_k, routed_intermediate, shared_intermediate,
+        deviceNeedsRoutedFP32GateUpScratch(-1)).total_bytes;
 }
 
 hipError_t prepareROCmRetainedPrefillHCFFN(
@@ -166,7 +197,8 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
 
     const ScratchLayout L = computeScratchLayout(
         invocation.row_capacity, H, R, invocation.num_experts,
-        invocation.top_k, invocation.routed_intermediate, invocation.shared_intermediate);
+        invocation.top_k, invocation.routed_intermediate, invocation.shared_intermediate,
+        deviceNeedsRoutedFP32GateUpScratch(device));
     if (invocation.scratch_bytes < L.total_bytes || L.total_bytes > 0xFFFFFFFFu)
         return hipErrorInvalidValue;
 
