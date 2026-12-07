@@ -2321,6 +2321,18 @@ namespace llaminar2
                    {
                        return source.hasSameExecutionIdentity(candidate);
                    }));
+        IBackend *const hosted_backend =
+            hosted_execution ? getBackendFor(state_.device_id) : nullptr;
+        sampling_math::DeviceGenerationDispatchTicket *const
+            mapped_ticket_device_ptr =
+                (hosted_execution && hosted_backend &&
+                 hosted_backend->supportsMappedHostDispatchTicketPublication() &&
+                 device_generation_dispatch_ticket_host_scratch_ &&
+                 device_generation_dispatch_ticket_host_scratch_->canServe(
+                     request_count))
+                    ? device_generation_dispatch_ticket_host_scratch_
+                          ->device_alias
+                    : nullptr;
         bool unified_identity_matches = true;
         if (hosted_execution)
         {
@@ -2329,6 +2341,8 @@ namespace llaminar2
                 loop.hosted_ticket_maintenance_due == maintenance_due_device &&
                 loop.hosted_ticket_device_ptr ==
                     device_generation_storage_.dispatch_tickets_device &&
+                loop.hosted_mapped_ticket_device_ptr ==
+                    mapped_ticket_device_ptr &&
                 loop.hosted_ticket_storage_boundary ==
                     retained_storage_boundary_.get();
             if (unified_identity_matches && can_unify_hosted_branches)
@@ -2510,7 +2524,8 @@ namespace llaminar2
             built = DeviceGenerationGraphProgram::ticketPublisher(
                 *loop.capture, context, *backend, state_.device_id, graph_control,
                 maintenance_due_device, device_generation_storage_.dispatch_tickets_device,
-                construction_error,retained_storage_boundary_.get());
+                construction_error, retained_storage_boundary_.get(),
+                mapped_ticket_device_ptr);
         }
         if (!built)
         {
@@ -2597,6 +2612,7 @@ namespace llaminar2
             loop.hosted_ticket_maintenance_due = maintenance_due_device;
             loop.hosted_ticket_device_ptr =
                 device_generation_storage_.dispatch_tickets_device;
+            loop.hosted_mapped_ticket_device_ptr = mapped_ticket_device_ptr;
             loop.hosted_ticket_storage_boundary =
                 retained_storage_boundary_.get();
         }

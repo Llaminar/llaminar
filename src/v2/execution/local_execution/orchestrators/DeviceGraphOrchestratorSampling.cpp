@@ -2035,17 +2035,29 @@ namespace llaminar2
         // maintenance predicate and manufacture a predecessor boundary.
         // A unified hosted MTP branch also embeds `loop.capture` as its final
         // node on `scheduler_stream`, so no second graph launch is needed.
+        // When `loop.hosted_mapped_ticket_device_ptr` matches the active mapped
+        // host ticket alias, the publisher kernel already wrote the 64B ticket
+        // directly to host memory with `__threadfence_system()`, eliminating
+        // the per-step D2H copyBuffer submission on steady-state transactions.
+        const bool admission_ticket =
+            hosted_device_generation_cursor_.admissionTicketPending();
         const bool need_ticket_publisher_launch =
-            !hosted_device_generation_cursor_.admissionTicketPending() &&
-            !hosted_ticket_published_by_unified_branch_;
+            !admission_ticket && !hosted_ticket_published_by_unified_branch_;
+        const bool mapped_host_ticket_published =
+            !admission_ticket &&
+            loop.hosted_mapped_ticket_device_ptr != nullptr &&
+            loop.hosted_mapped_ticket_device_ptr ==
+                device_generation_dispatch_ticket_host_scratch_->device_alias;
+        const bool need_ticket_d2h_copy = !mapped_host_ticket_published;
         if ((need_ticket_publisher_launch &&
              !loop.capture->launchOnStream(scheduler_stream)) ||
-            !backend->deviceToHostOnStream(
-                device_generation_dispatch_ticket_host_scratch_->tickets,
-                device_generation_storage_.dispatch_tickets_device,
-                ticket_bytes,
-                state_.device_id.gpu_ordinal(),
-                scheduler_stream) ||
+            (need_ticket_d2h_copy &&
+             !backend->deviceToHostOnStream(
+                 device_generation_dispatch_ticket_host_scratch_->tickets,
+                 device_generation_storage_.dispatch_tickets_device,
+                 ticket_bytes,
+                 state_.device_id.gpu_ordinal(),
+                 scheduler_stream)) ||
             !backend->recordEvent(
                 device_generation_dispatch_ticket_ready_event_.get(),
                 state_.device_id.gpu_ordinal(),
@@ -2080,7 +2092,10 @@ namespace llaminar2
               std::to_string(
                   sampling_math::DeviceGenerationDispatchTicket::kWordCount)},
              {"authority", "immutable_scheduler_snapshot"},
-             {"state_payload", "false"}});
+             {"state_payload", "false"},
+             {"transport",
+              mapped_host_ticket_published ? "mapped_host_write"
+                                           : "d2h_copy"}});
         return true;
     }
 

@@ -96,6 +96,7 @@ public:
         const uint32_t *maintenance_due,
         sampling_math::DeviceGenerationDispatchTicket *tickets,
         std::string &error,
-        IRetainedGraphStorageBoundary *storage_boundary=nullptr);
+        IRetainedGraphStorageBoundary *storage_boundary=nullptr,
+        sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets=nullptr);
 };
 } // namespace llaminar2

@@ -3344,6 +3344,40 @@ namespace llaminar2
          * by a HIP host scheduler.  No response token, compact verifier outcome,
          * cache position, or sampler state crosses this interface.
          */
+        /**
+         * @brief Return whether this backend supports direct GPU-to-mapped-host
+         *        publication of immutable 64B scheduling tickets with system fence.
+         */
+        [[nodiscard]] virtual bool supportsMappedHostDispatchTicketPublication() const noexcept
+        {
+            return false;
+        }
+
+        /**
+         * @brief Publish one immutable scheduling snapshot per request row and
+         *        mirror directly into host-mapped pinned memory when non-null.
+         */
+        virtual bool enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)mapped_host_tickets_device;
+            return enqueuePublishDeviceGenerationDispatchTickets(
+                control_device,
+                control_stride,
+                request_count,
+                maintenance_due_device,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
         virtual bool enqueuePublishDeviceGenerationDispatchTickets(
             void *control_device,
             int control_stride,

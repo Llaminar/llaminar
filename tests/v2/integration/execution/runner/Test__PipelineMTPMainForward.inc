@@ -594,6 +594,7 @@ TEST_P(PipelineMTPStateOwnership, SingleDeviceHostedUnifiedMTPTransactionReplay)
         double frag_submissions = 0.0;
         double loop_reuses = 0.0;
         double ticket_d2h = 0.0;
+        double ticket_mapped = 0.0;
         double ticket_observed = 0.0;
         for (const auto &record : PerfStatsCollector::snapshot())
         {
@@ -621,6 +622,11 @@ TEST_P(PipelineMTPStateOwnership, SingleDeviceHostedUnifiedMTPTransactionReplay)
             else if (record.name == "device_generation_dispatch_ticket_d2h_submissions")
             {
                 ticket_d2h += record.value;
+                if (const auto it = record.tags.find("transport");
+                    it != record.tags.end() && it->second == "mapped_host_write")
+                {
+                    ticket_mapped += record.value;
+                }
             }
             else if (record.name == "device_generation_dispatch_tickets_observed")
             {
@@ -634,11 +640,14 @@ TEST_P(PipelineMTPStateOwnership, SingleDeviceHostedUnifiedMTPTransactionReplay)
                   << " frag_submissions=" << frag_submissions
                   << " loop_reuses=" << loop_reuses
                   << " ticket_d2h=" << ticket_d2h
+                  << " ticket_mapped=" << ticket_mapped
                   << " ticket_observed=" << ticket_observed << std::endl;
         EXPECT_GT(unified_launches, 40.0);
         EXPECT_EQ(unified_launches, tx_submissions);
         EXPECT_EQ(frag_submissions, tx_submissions);
         EXPECT_GT(loop_reuses, 10.0);
         EXPECT_EQ(ticket_d2h, ticket_observed);
+        EXPECT_GE(ticket_mapped, unified_launches)
+            << "Every steady-state hosted transaction must publish its 64B ticket directly via mapped host memory without copyBuffer D2H";
     }
 }

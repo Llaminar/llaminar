@@ -587,6 +587,15 @@ namespace {
         sampling_math::DeviceGenerationDispatchTicket *tickets,
         int device_idx,
         void *stream);
+    extern "C" bool rocmOps_publish_device_generation_dispatch_tickets_mapped(
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *maintenance_due,
+        sampling_math::DeviceGenerationDispatchTicket *tickets,
+        sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
+        int device_idx,
+        void *stream);
     extern "C" bool
     hipMoE_publish_current_batch_llep_evidence_to_generation_control(
         const void *runtime_layers,

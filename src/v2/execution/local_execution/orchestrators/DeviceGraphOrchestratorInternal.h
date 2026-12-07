@@ -3323,6 +3323,8 @@ namespace llaminar2
         int device_id = -1;
         int request_capacity = 0;
         sampling_math::DeviceGenerationDispatchTicket *tickets = nullptr;
+        sampling_math::DeviceGenerationDispatchTicket *device_alias = nullptr;
+        bool mapped_allocation = false;
 
         PinnedDispatchTicketScratch() = default;
         PinnedDispatchTicketScratch(const PinnedDispatchTicketScratch &) =
@@ -3348,12 +3350,31 @@ namespace llaminar2
             backend = owner_backend;
             device_id = owner_device_id;
             request_capacity = requests;
+            const size_t bytes =
+                sizeof(sampling_math::DeviceGenerationDispatchTicket) *
+                static_cast<size_t>(requests);
+            if (backend->supportsMappedHostDispatchTicketPublication())
+            {
+                void *raw_alias = nullptr;
+                void *raw_host = backend->allocateMapped(
+                    bytes, device_id, &raw_alias);
+                if (!raw_host || !raw_alias)
+                {
+                    if (raw_host)
+                        backend->freeMapped(raw_host, device_id);
+                    release();
+                    return false;
+                }
+                tickets = static_cast<
+                    sampling_math::DeviceGenerationDispatchTicket *>(raw_host);
+                device_alias = static_cast<
+                    sampling_math::DeviceGenerationDispatchTicket *>(raw_alias);
+                mapped_allocation = true;
+                return true;
+            }
             tickets = static_cast<
                 sampling_math::DeviceGenerationDispatchTicket *>(
-                backend->allocatePinned(
-                    sizeof(sampling_math::DeviceGenerationDispatchTicket) *
-                        static_cast<size_t>(requests),
-                    device_id));
+                backend->allocatePinned(bytes, device_id));
             if (!tickets)
             {
                 release();
@@ -3372,11 +3393,18 @@ namespace llaminar2
         void release()
         {
             if (backend && tickets)
-                backend->freePinned(tickets, device_id);
+            {
+                if (mapped_allocation)
+                    backend->freeMapped(tickets, device_id);
+                else
+                    backend->freePinned(tickets, device_id);
+            }
             backend = nullptr;
             device_id = -1;
             request_capacity = 0;
             tickets = nullptr;
+            device_alias = nullptr;
+            mapped_allocation = false;
         }
     };
 

@@ -146,7 +146,8 @@ bool DeviceGenerationGraphProgram::ticketPublisher(IGPUGraphCapture &destination
     IWorkerGPUContext &context, IBackend &backend, DeviceId device,
     const DeviceGenerationGraphControl &control, const uint32_t *maintenance_due,
     sampling_math::DeviceGenerationDispatchTicket *tickets, std::string &error,
-    IRetainedGraphStorageBoundary *storage_boundary)
+    IRetainedGraphStorageBoundary *storage_boundary,
+    sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets)
 {
     if (!validateDestination(destination, control, error))
         return false;
@@ -177,7 +178,7 @@ bool DeviceGenerationGraphProgram::ticketPublisher(IGPUGraphCapture &destination
                     if(!context.ownsCurrentThread())
                         throw std::logic_error("Generation ticket publisher dispatch did not enter its original worker");
                     compiled=ticketPublisher(destination,context,backend,device,
-                        control,maintenance_due,tickets,error,storage_boundary);
+                        control,maintenance_due,tickets,error,storage_boundary,mapped_host_tickets);
                 });
                 return compiled;
             }
@@ -189,9 +190,13 @@ bool DeviceGenerationGraphProgram::ticketPublisher(IGPUGraphCapture &destination
         error = "Generation ticket publisher could not begin isolated capture";
         return false;
     }
-    const bool enqueued = backend.enqueuePublishDeviceGenerationDispatchTickets(
-        control.rows, control.stride, control.requests, maintenance_due,
-        tickets, device.gpu_ordinal(), destination.executionStream());
+    const bool enqueued = (mapped_host_tickets && backend.supportsMappedHostDispatchTicketPublication())
+        ? backend.enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+              control.rows, control.stride, control.requests, maintenance_due,
+              tickets, mapped_host_tickets, device.gpu_ordinal(), destination.executionStream())
+        : backend.enqueuePublishDeviceGenerationDispatchTickets(
+              control.rows, control.stride, control.requests, maintenance_due,
+              tickets, device.gpu_ordinal(), destination.executionStream());
     if(enqueued&&storage_boundary)
     {
         if(storage_boundary->device()!=device)

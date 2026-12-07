@@ -16,7 +16,7 @@
 #include "models/qwen4exp/Qwen4ExpReplicatedPLECohort.h"
 #include "interfaces/IModelContext.h"
 #include "execution/local_execution/graph/IRetainedGraphParticipants.h"
-#include "DeviceGraphOrchestrator.h"
+#include "DeviceGraphOrchestratorInternal.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
 #include "PipelineForwardGraphEdges.h"
 #include "backends/BackendManager.h"
@@ -899,6 +899,15 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     params.penalties = law.has_penalties()
         ? static_cast<const MTPGreedyPenaltyPolicy *>(mtp_greedy_penalty_policy_dev_) : nullptr;
 
+    sampling_math::DeviceGenerationDispatchTicket *const
+        mapped_ticket_device_ptr =
+            (hosted && !pipeline_tail && backend &&
+             backend->supportsMappedHostDispatchTicketPublication() &&
+             device_generation_dispatch_ticket_host_scratch_ &&
+             device_generation_dispatch_ticket_host_scratch_->canServe(1))
+                ? device_generation_dispatch_ticket_host_scratch_->device_alias
+                : nullptr;
+
     if (loop.valid && loop.workspace_generation == generation &&
         loop.ordinary_sampling_identity == params && loop.ordinary_forward_identity == signature &&
         loop.read_ahead_resources == read_ahead &&
@@ -906,6 +915,7 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
         loop.ordinary_native_cadence == native_cadence &&
         loop.ordinary_maintenance_capture == maintenance_capture &&
         loop.ordinary_maintenance_due == maintenance_due &&
+        loop.hosted_mapped_ticket_device_ptr == mapped_ticket_device_ptr &&
         (hosted_overlay
             ? (loop.source_fragments.empty() && loop.ordinary_hosted_forward == *hosted_forward)
             : (!loop.ordinary_hosted_forward && loop.source_fragments.size() == 1 &&
@@ -986,7 +996,8 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
             !loop.ordinary_children[Plan::prefill_sampler]->instantiate() ||
             !loop.ordinary_children[Plan::decode_sampler]->instantiate() ||
             !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context, *backend, state_.device_id,
-                control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,retained_storage_boundary_.get()))
+                control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,
+                retained_storage_boundary_.get(), mapped_ticket_device_ptr))
         {
             return fail("Ordinary ExpertOverlay hosted graph compilation failed: " +
                         (retained_error.empty() ? detail : retained_error));
@@ -1008,7 +1019,8 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
         if (!transaction || !transaction->buildOrderedTimelineTransaction(steps) || !transaction->instantiate() ||
             !loop.ordinary_children[Plan::prefill_sampler]->instantiate() ||
             !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context, *backend, state_.device_id,
-                control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,retained_storage_boundary_.get()))
+                control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,
+                retained_storage_boundary_.get(), mapped_ticket_device_ptr))
             return fail("Ordinary hosted graph compilation failed: " + detail);
         loop.hosted_fragments.push_back({.name = "ordinary_complete_transaction",
             .kind = HostedDeviceGenerationFragment::Kind::CapturedLocal, .capture = transaction.get()});
@@ -1044,6 +1056,7 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     loop.ordinary_native_cadence = native_cadence;
     loop.ordinary_maintenance_capture = maintenance_capture;
     loop.ordinary_maintenance_due = maintenance_due;
+    loop.hosted_mapped_ticket_device_ptr = mapped_ticket_device_ptr;
     loop.ordinary_leading = admission.initial_leading_row_disposition;
     loop.workspace_generation = generation;
     loop.request_count = 1;
