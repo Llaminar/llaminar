@@ -1536,6 +1536,12 @@ namespace
 #pragma unroll
         for (int group = 0; group < 4; ++group)
         {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const uint32_t first_weights = llaminar2::cuda_native_quantised::iq4nl_decode_4_nibbles(payload[group]);
+            first = __dp4a(codes.first[group], static_cast<int32_t>(first_weights), first);
+            const uint32_t last_weights = llaminar2::cuda_native_quantised::iq4nl_decode_4_nibbles(payload[group] >> 16);
+            last = __dp4a(codes.last[group], static_cast<int32_t>(last_weights), last);
+#else
             uint32_t first_weights;
             uint32_t last_weights;
             llaminar2::cuda_native_quantised::iq4nl_decode_adjacent_nibbles(
@@ -1544,6 +1550,7 @@ namespace
             // chains recombine exactly before the canonical scale.
             first = __dp4a(codes.first[group], static_cast<int32_t>(first_weights), first);
             last = __dp4a(codes.last[group], static_cast<int32_t>(last_weights), last);
+#endif
         }
 
         const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<Codebook>(

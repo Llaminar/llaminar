@@ -281,15 +281,16 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
 
                 const uint32_t qhl = qh01.x;
                 const uint32_t qhh = qh01.y;
-                int d_lo = __dp4a(static_cast<int32_t>(__vsub4((ql01.x & 0x0F0F0F0Fu) | expandQ6HighByte(qhl & 0xFFu), 0x20202020u)), a_lo.x, 0);
-                d_lo = __dp4a(static_cast<int32_t>(__vsub4((ql01.y & 0x0F0F0F0Fu) | expandQ6HighByte((qhl >> 8) & 0xFFu), 0x20202020u)), a_lo.y, d_lo);
-                d_lo = __dp4a(static_cast<int32_t>(__vsub4((ql23.x & 0x0F0F0F0Fu) | expandQ6HighByte((qhl >> 16) & 0xFFu), 0x20202020u)), a_lo.z, d_lo);
-                d_lo = __dp4a(static_cast<int32_t>(__vsub4((ql23.y & 0x0F0F0F0Fu) | expandQ6HighByte(qhl >> 24), 0x20202020u)), a_lo.w, d_lo);
+                using ::llaminar2::cuda_native_quantised::q6k_decode_4_signed;
+                int d_lo = __dp4a(static_cast<int32_t>(q6k_decode_4_signed(ql01.x & 0x0F0F0F0Fu, qhl & 0xFFu)), a_lo.x, 0);
+                d_lo = __dp4a(static_cast<int32_t>(q6k_decode_4_signed(ql01.y & 0x0F0F0F0Fu, (qhl >> 8) & 0xFFu)), a_lo.y, d_lo);
+                d_lo = __dp4a(static_cast<int32_t>(q6k_decode_4_signed(ql23.x & 0x0F0F0F0Fu, (qhl >> 16) & 0xFFu)), a_lo.z, d_lo);
+                d_lo = __dp4a(static_cast<int32_t>(q6k_decode_4_signed(ql23.y & 0x0F0F0F0Fu, qhl >> 24)), a_lo.w, d_lo);
 
-                int d_hi = __dp4a(static_cast<int32_t>(__vsub4(((ql01.x >> 4) & 0x0F0F0F0Fu) | expandQ6HighByte(qhh & 0xFFu), 0x20202020u)), a_hi.x, 0);
-                d_hi = __dp4a(static_cast<int32_t>(__vsub4(((ql01.y >> 4) & 0x0F0F0F0Fu) | expandQ6HighByte((qhh >> 8) & 0xFFu), 0x20202020u)), a_hi.y, d_hi);
-                d_hi = __dp4a(static_cast<int32_t>(__vsub4(((ql23.x >> 4) & 0x0F0F0F0Fu) | expandQ6HighByte((qhh >> 16) & 0xFFu), 0x20202020u)), a_hi.z, d_hi);
-                d_hi = __dp4a(static_cast<int32_t>(__vsub4(((ql23.y >> 4) & 0x0F0F0F0Fu) | expandQ6HighByte(qhh >> 24), 0x20202020u)), a_hi.w, d_hi);
+                int d_hi = __dp4a(static_cast<int32_t>(q6k_decode_4_signed((ql01.x >> 4) & 0x0F0F0F0Fu, qhh & 0xFFu)), a_hi.x, 0);
+                d_hi = __dp4a(static_cast<int32_t>(q6k_decode_4_signed((ql01.y >> 4) & 0x0F0F0F0Fu, (qhh >> 8) & 0xFFu)), a_hi.y, d_hi);
+                d_hi = __dp4a(static_cast<int32_t>(q6k_decode_4_signed((ql23.x >> 4) & 0x0F0F0F0Fu, (qhh >> 16) & 0xFFu)), a_hi.z, d_hi);
+                d_hi = __dp4a(static_cast<int32_t>(q6k_decode_4_signed((ql23.y >> 4) & 0x0F0F0F0Fu, qhh >> 24)), a_hi.w, d_hi);
 
                 const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(meta, b, col, n);
                 const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadataAs<kQ6K, kForm>(meta, addr);

@@ -960,15 +960,11 @@ namespace llaminar2::cuda::grouped_verifier
                 const unsigned sh8 = static_cast<unsigned>(group) * 8u;
                 {
                     const uint32_t qh = (p32[4] >> sh8) & 0xFFu;
-                    const uint32_t hb = ((qh & 0x03u) << 4) | ((qh & 0x0Cu) << 10) |
-                                        ((qh & 0x30u) << 16) | ((qh & 0xC0u) << 22);
-                    col_w[group] = __vsub4((raw & 0x0F0F0F0Fu) | hb, 0x20202020u);
+                    col_w[group] = q6k_decode_4_signed(raw & 0x0F0F0F0Fu, qh);
                 }
                 {
                     const uint32_t qh = (p32[5] >> sh8) & 0xFFu;
-                    const uint32_t hb = ((qh & 0x03u) << 4) | ((qh & 0x0Cu) << 10) |
-                                        ((qh & 0x30u) << 16) | ((qh & 0xC0u) << 22);
-                    col_w[group + 4] = __vsub4(((raw >> 4) & 0x0F0F0F0Fu) | hb, 0x20202020u);
+                    col_w[group + 4] = q6k_decode_4_signed((raw >> 4) & 0x0F0F0F0Fu, qh);
                 }
             }
             else
@@ -994,8 +990,8 @@ namespace llaminar2::cuda::grouped_verifier
                     ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> (sh4 + 16u)) & 0xFu);
                 if constexpr (CodebookId == 6)
                 {
-                    lo = __vsub4(lo, 0x10101010u);
-                    hi = __vsub4(hi, 0x10101010u);
+                    lo = centered_sub_16(lo);
+                    hi = centered_sub_16(hi);
                 }
                 col_w[group] = lo;
                 col_w[group + 4] = hi;
@@ -1018,8 +1014,8 @@ namespace llaminar2::cuda::grouped_verifier
                 uint32_t lo = 0u, hi = 0u;
                 if constexpr (CodebookId == 0)
                 {
-                    lo = __vsub4(raw & 0x0F0F0F0Fu, 0x08080808u);
-                    hi = __vsub4((raw >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                    lo = ((raw & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                    hi = (((raw >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
                 }
                 else if constexpr (CodebookId == 5)
                 {
@@ -2190,16 +2186,13 @@ namespace llaminar2::cuda::grouped_verifier
             const uint2 *p2 = reinterpret_cast<const uint2 *>(payload);
             const uint2 q0 = p2[0], q1 = p2[1], qh = p2[2];
             const uint32_t raw[4] = {q0.x, q0.y, q1.x, q1.y};
-            const auto center32 = [](uint32_t packed) __attribute__((always_inline)) {
-                return static_cast<int32_t>(((packed ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-            };
 #pragma unroll
             for (int g = 0; g < 4; ++g)
             {
                 const uint32_t qhl = (qh.x >> (g * 8)) & 0xFFu;
                 const uint32_t qhh = (qh.y >> (g * 8)) & 0xFFu;
-                w_words[g]     = center32((raw[g] & 0x0F0F0F0Fu) | expandQ6KHighBitsByte(qhl));
-                w_words[g + 4] = center32(((raw[g] >> 4) & 0x0F0F0F0Fu) | expandQ6KHighBitsByte(qhh));
+                w_words[g]     = static_cast<int32_t>(q6k_decode_4_signed(raw[g] & 0x0F0F0F0Fu, qhl));
+                w_words[g + 4] = static_cast<int32_t>(q6k_decode_4_signed((raw[g] >> 4) & 0x0F0F0F0Fu, qhh));
             }
         }
         else if constexpr (CodebookId == 7 || CodebookId == 6)

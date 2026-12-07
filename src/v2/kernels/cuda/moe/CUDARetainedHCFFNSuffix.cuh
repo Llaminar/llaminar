@@ -54,7 +54,8 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
     template<uint8_t GateCodebook>
     __global__ __launch_bounds__(
         llaminar2::cuda::moe::retained_suffix_gate_up_threads,
-        (GateCodebook == kRetainedSuffixDynamicCodebook || GateCodebook == 12u) ? 2 : 3)
+        (GateCodebook == kRetainedSuffixDynamicCodebook || GateCodebook == 12u ||
+         GateCodebook == 4u || GateCodebook == 24u) ? 2 : 3)
     void retainedQFNM1SuffixGateUp(const __grid_constant__ RetainedM1HCFFN args)
     {
         using namespace llaminar2::cuda::moe;

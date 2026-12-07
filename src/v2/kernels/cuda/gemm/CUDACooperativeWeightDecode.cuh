@@ -67,8 +67,8 @@ namespace llaminar2::cuda_native_quantised
                 const uint32_t raw = reinterpret_cast<const uint32_t *>(payload)[group];
                 if constexpr (CodebookId == 0)
                 {
-                    low = __vsub4(raw & 0x0F0F0F0Fu, 0x08080808u);
-                    high = __vsub4((raw >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                    low = ((raw & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+                    high = (((raw >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
                 }
                 else if constexpr (CodebookId == 5)
                 {
@@ -116,12 +116,8 @@ namespace llaminar2::cuda_native_quantised
                 const uint32_t raw = reinterpret_cast<const uint32_t *>(payload)[group];
                 const uint32_t qhl = payload[16 + group];
                 const uint32_t qhh = payload[20 + group];
-                const uint32_t hb_lo = ((qhl & 0x03u) << 4) | ((qhl & 0x0Cu) << 10) |
-                                       ((qhl & 0x30u) << 16) | ((qhl & 0xC0u) << 22);
-                const uint32_t hb_hi = ((qhh & 0x03u) << 4) | ((qhh & 0x0Cu) << 10) |
-                                       ((qhh & 0x30u) << 16) | ((qhh & 0xC0u) << 22);
-                low = __vsub4((raw & 0x0F0F0F0Fu) | hb_lo, 0x20202020u);
-                high = __vsub4(((raw >> 4) & 0x0F0F0F0Fu) | hb_hi, 0x20202020u);
+                low = q6k_decode_4_signed(raw & 0x0F0F0F0Fu, qhl);
+                high = q6k_decode_4_signed((raw >> 4) & 0x0F0F0F0Fu, qhh);
             }
             uint32_t *column_groups = reinterpret_cast<uint32_t *>(
                 shared_warp_weights + local_column * kQuantBlock);

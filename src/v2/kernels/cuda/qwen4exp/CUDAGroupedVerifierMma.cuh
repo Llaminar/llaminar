@@ -362,8 +362,8 @@ namespace llaminar2::cuda::grouped_verifier
             {
                 const uint32_t qhl = (qh.x >> (g * 8)) & 0xFFu;
                 const uint32_t qhh = (qh.y >> (g * 8)) & 0xFFu;
-                w_words[g]     = static_cast<int32_t>(__vsub4((raw[g] & 0x0F0F0F0Fu) | expandQ6KHighBitsByte(qhl), 0x20202020u));
-                w_words[g + 4] = static_cast<int32_t>(__vsub4(((raw[g] >> 4) & 0x0F0F0F0Fu) | expandQ6KHighBitsByte(qhh), 0x20202020u));
+                w_words[g]     = static_cast<int32_t>(q6k_decode_4_signed(raw[g] & 0x0F0F0F0Fu, qhl));
+                w_words[g + 4] = static_cast<int32_t>(q6k_decode_4_signed((raw[g] >> 4) & 0x0F0F0F0Fu, qhh));
             }
         }
         else if constexpr (CodebookId == 7 || CodebookId == 6)
