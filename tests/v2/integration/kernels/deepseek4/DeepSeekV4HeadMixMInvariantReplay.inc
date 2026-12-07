@@ -5,9 +5,12 @@
  * The A1 boundary evidence (logical row 12977, prompt 12978 IDs) shows the
  * terminal head-mix GEMM ("hc_head_mixes") selecting shape-dependent cuBLAS
  * kernels: identical verified operands produced 58 ULP different bytes at
- * physical M=256 vs M=768 (TF32 reduction signature). The fixture files'
- * provenance (MIT-licensed model, exact extraction paths) is documented in
- * data/PROVENANCE.md. The production contract
+ * physical M=256 vs M=768 (TF32 reduction signature). The weight fixture is
+ * an MIT-licensed model slice (documented in data/PROVENANCE.md with the
+ * accompanying MIT notice); the activation row is a clean reproducible
+ * SplitMix64 fixture (seed 0x5EEDA1) with the same geometry, because the
+ * original saved activation derives from a private serving tape whose prompt
+ * clearance is uncertain. The production contract
  * fix routes that operator through the typed
  * PrefillProjectionArithmetic::MInvariantFixedOrder policy, which selects the
  * fixed stride-256 FP32 batched body for every M. This replay runs exactly
@@ -51,7 +54,7 @@ TEST_F(DeepSeekV4CUDAKernels, HeadMixM256M768FixedOrderByteIdentity)
 #define LLAMINAR_HEADMIX_FIXTURE_DIR "tests/v2/integration/kernels/deepseek4/data"
 #endif
     const std::string data = std::string(LLAMINAR_HEADMIX_FIXTURE_DIR) + "/";
-    std::vector<float> aRow = load((data + "hc_headmix_row12977.f32").c_str());
+    std::vector<float> aRow = load((data + "hc_headmix_synthetic_row.f32").c_str());
     std::vector<float> bHost = load((data + "output_hc_fn_weight.f32").c_str());
     ASSERT_EQ(aRow.size(), static_cast<std::size_t>(k));
     ASSERT_EQ(bHost.size(), static_cast<std::size_t>(n) * static_cast<std::size_t>(k));

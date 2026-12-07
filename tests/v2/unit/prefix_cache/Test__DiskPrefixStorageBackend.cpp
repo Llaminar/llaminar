@@ -13,6 +13,7 @@
 
 #include "execution/prefix_cache/DiskPrefixStorageBackend.h"
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
+#include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "execution/prefix_cache/RamPrefixStorageBackend.h"
 #include "utils/Sha256.h"
 #include "execution/prefix_cache/BlockHash.h"
@@ -2711,4 +2712,125 @@ TEST(Test__DiskPrefixStorageBackend, CommittedMetadataCorruptionPreservesArchive
         }
         std::filesystem::remove_all(directory);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Durable terminal-payload identity: legacy-absent fingerprint vs contract
+// ---------------------------------------------------------------------------
+
+/** @test A terminal-payload archive written under the LEGACY fingerprint
+ * (head-mix contract field ABSENT) is a miss in RAM and in a reopened disk
+ * archive under the contract-bearing fingerprint, so no stale terminal
+ * logits/hidden can be consumed; the new-key archive hits with byte-exact
+ * terminal bytes, stable across a backend restart.
+ */
+TEST(Test__DiskPrefixStorageBackend,
+     HeadMixContractLegacyAbsentRejectedAndNewKeyHitIsStable)
+{
+    const auto directory = tempDir();
+    const auto archive = archivePath(directory);
+    {
+        const auto layout = makeLayout();
+        // Real fingerprint values: legacy key is the PRE-CONTRACT material
+        // (no head-mix field); new key is the contract-bearing material.
+        std::vector<PrefixFingerprintField> legacy_fields{
+            {"activation_precision", "fp32"},
+            {"kv_cache_precision", "fp16"},
+            {"k_precision", "fp16"},
+            {"v_precision", "fp16"},
+            {"kv_layout", "0"},
+            {"block_size", "64"},
+            {"terminal_state", "mtp"},
+        };
+        appendProjectionArithmeticFingerprintFields(legacy_fields,
+            GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+        legacy_fields.push_back({"deepseek4_prefill_output_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
+        legacy_fields.push_back({"deepseek4_prefill_shared_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        legacy_fields.push_back({"deepseek4_prefill_query_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        auto contract_fields = legacy_fields;
+        appendDeepSeekV4HeadMixArithmeticFingerprintField(contract_fields,
+            PrefillProjectionArithmetic::MInvariantFixedOrder);
+        const uint64_t legacy_fingerprint =
+            hashPrefixFingerprintFields("runtime", legacy_fields);
+        const uint64_t contract_fingerprint =
+            hashPrefixFingerprintFields("runtime", contract_fields);
+        ASSERT_NE(legacy_fingerprint, contract_fingerprint);
+
+        // Legacy-arithmetic terminal bytes: the pre-fix TF32 head-mix produced
+        // 0x40cda8a9-class logits; the fixed-order contract produces
+        // 0x40cd9c4e-class. Both are stored as opaque float bytes here.
+        const uint32_t legacy_word = 0x40cda8a9u;
+        const uint32_t contract_word = 0x40cd9c4eu;
+
+        auto authority = makeArchiveAuthority();
+        std::string error;
+        RamPrefixStorageBackend ram(256u);
+        auto source = ram.allocate(
+            makePrefixCacheKey(legacy_fingerprint, 0, 0, 0, {1, 2}), layout);
+        ASSERT_TRUE(source.valid());
+        ASSERT_TRUE(source.terminal_logits);
+        std::fill_n(static_cast<uint8_t *>(source.terminal_logits),
+            source.terminalLogitsBytes(), 0xaa);
+        std::memcpy(source.terminal_logits, &legacy_word, 4);
+
+        auto disk = DiskPrefixStorageBackend::openShared(
+            archive, 256u, kModelArtifactIdentity, authority, &error);
+        ASSERT_NE(disk, nullptr) << error;
+        PrefixArchiveWriteDisposition disposition;
+        ASSERT_TRUE(disk->writeBlock(source, nullptr, nullptr, &error, &disposition)) << error;
+        ASSERT_TRUE(ram.release(source));
+
+        // Contract-bearing lookup must MISS the legacy archive (RAM and disk).
+        const auto contract_key =
+            makePrefixCacheKey(contract_fingerprint, 0, 0, 0, {1, 2});
+        EXPECT_FALSE(disk->captureLookupSource(contract_key, layout, &error).has_value());
+        EXPECT_FALSE(disk->beginHydration(contract_key, layout, &error).has_value());
+
+        // Exact-contract archive: same fingerprint → hit with byte-exact
+        // terminal logits, surviving a fresh reopen of the same archive.
+        RamPrefixStorageBackend ram2(256u);
+        auto fresh = ram2.allocate(contract_key, layout);
+        ASSERT_TRUE(fresh.valid());
+        ASSERT_TRUE(fresh.terminal_logits);
+        std::fill_n(static_cast<uint8_t *>(fresh.terminal_logits),
+            fresh.terminalLogitsBytes(), 0xbb);
+        std::memcpy(fresh.terminal_logits, &contract_word, 4);
+        ASSERT_TRUE(disk->writeBlock(fresh, nullptr, nullptr, &error, &disposition)) << error;
+        ASSERT_TRUE(ram2.release(fresh));
+
+        {
+            auto reopened = DiskPrefixStorageBackend::openShared(
+                archive, 256u, kModelArtifactIdentity, authority, &error);
+            ASSERT_NE(reopened, nullptr) << error;
+            auto ticket = reopened->captureLookupSource(contract_key, layout, &error);
+            ASSERT_TRUE(ticket.has_value()) << error;
+            ASSERT_TRUE(reopened->selectHydrationSections(*ticket,
+                PrefixPayloadReadSet::WholeArchive, &error)) << error;
+            RamPrefixStorageBackend ram3(256u);
+            PrefixBlockHandle restored;
+            ASSERT_TRUE(reopened->hydrateSelected(*ticket, ram3, &restored, &error)) << error;
+            ASSERT_TRUE(restored.valid());
+            ASSERT_TRUE(restored.terminal_logits);
+            ASSERT_TRUE(restored.terminal_logits_storage);
+            EXPECT_EQ(restored.key, contract_key);
+            // Byte-exact terminal row: the contract word survives the disk
+            // round trip; the remaining bytes keep the authored fill.
+            uint32_t word = 0;
+            std::memcpy(&word, restored.terminal_logits_storage->data(), 4);
+            EXPECT_EQ(word, contract_word) << "terminal logits byte-exact";
+            EXPECT_TRUE(std::all_of(restored.terminal_logits_storage->begin() + 4,
+                restored.terminal_logits_storage->end(),
+                [](uint8_t byte) { return byte == 0xbb; }));
+            // Restart-stability: a second reopen admits the same key once more.
+            auto reopened_again = DiskPrefixStorageBackend::openShared(
+                archive, 256u, kModelArtifactIdentity, authority, &error);
+            ASSERT_NE(reopened_again, nullptr) << error;
+            auto again = reopened_again->captureLookupSource(contract_key, layout, &error);
+            ASSERT_TRUE(again.has_value()) << error;
+        }
+    }
+    std::filesystem::remove_all(directory);
 }

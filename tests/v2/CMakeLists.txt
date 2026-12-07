@@ -17637,6 +17637,19 @@ add_v2_test(V2_Integration_PrefixCacheCUDAGroupedPhysicalRowsGeneration
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_PrefixCacheCUDAGroupedPhysicalRowsGeneration)
 
+# Durable terminal-payload identity: the DeepSeek-V4 head-mix arithmetic
+# contract field separates the actual legacy fingerprint (field ABSENT) from
+# the contract-bearing fingerprint, stays restart-stable and never keys on a
+# bucket M; unaffected families keep their exact identity.
+add_v2_test(V2_Integration_PrefixCacheDeepSeekV4HeadMixArithmeticIdentity
+    COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint>
+        --gtest_filter=Test__PrefixCacheFingerprint.DeepSeekV4HeadMix*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;PrefixCache;Arithmetic;Identity;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_PrefixCacheDeepSeekV4HeadMixArithmeticIdentity)
+
 # Fence persisted state from chunk-dependent vendor-BLAS half-operand prefill.
 add_v2_test(V2_Integration_PrefixCacheFixedKHalfPrefillGeneration
     COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint>
@@ -18073,6 +18086,19 @@ add_v2_test(V2_Integration_DeepSeekV4DSparkDiskPrefixLifecycle
     MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkDiskPrefixLifecycle)
+
+# RAM + reopened-disk admission: a terminal-payload archive under the legacy
+# (contract-ABSENT) fingerprint must be a miss and never supply stale terminal
+# logits/hidden; the contract-bearing key hits with byte-exact terminal bytes
+# and is stable across a backend restart.
+add_v2_test(V2_Integration_PrefixCacheHeadMixContractTerminalAdmission
+    COMMAND $<TARGET_FILE:v2_test_disk_prefix_storage_backend>
+        --gtest_filter=Test__DiskPrefixStorageBackend.HeadMixContractLegacyAbsentRejectedAndNewKeyHitIsStable
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;PrefixCache;RAM;Disk;Admission;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_PrefixCacheHeadMixContractTerminalAdmission)
 
 add_v2_test(V2_Integration_DeepSeekV4DSparkPrefixHarvestContract
     COMMAND $<TARGET_FILE:v2_test_prefix_state_cache_lru>

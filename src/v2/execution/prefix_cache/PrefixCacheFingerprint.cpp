@@ -94,6 +94,25 @@ namespace llaminar2
         fields.push_back({"cpu_gdn_readout_arithmetic", std::string(kCPUGDNReadoutArithmetic)});
     }
 
+    void appendDeepSeekV4HeadMixArithmeticFingerprintField(
+        std::vector<PrefixFingerprintField> &fields,
+        PrefillProjectionArithmetic policy)
+    {
+        if (policy != PrefillProjectionArithmetic::Ordinary &&
+            policy != PrefillProjectionArithmetic::MInvariantFixedOrder)
+            throw std::invalid_argument("Unknown DeepSeek-V4 head-mix arithmetic policy");
+        if (std::any_of(fields.begin(), fields.end(), [](const auto &field) {
+                return field.name == "deepseek4_head_mix_arithmetic";
+            }))
+            throw std::invalid_argument("Duplicate DeepSeek-V4 head-mix fingerprint authority");
+        // The typed family contract is recorded by its stable name. A legacy
+        // (pre-contract) runtime material simply has no such field, so its
+        // hash differs from any contract-bearing material and legacy payloads
+        // are not restored into a contract-bearing run.
+        fields.push_back({"deepseek4_head_mix_arithmetic",
+            std::string(prefillProjectionArithmeticName(policy))});
+    }
+
     void appendQwen4ExpArithmeticFingerprintFields(
         std::vector<PrefixFingerprintField> &fields,
         QuantizedActivationOperandPrecision hc_up,

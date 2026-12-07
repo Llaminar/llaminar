@@ -4471,6 +4471,15 @@ namespace llaminar2
             material.runtime.push_back({"deepseek4_prefill_shared_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
             // Device-only counted prefill also runs the FP64 ingress query (Q_B) wave.
             material.runtime.push_back({"deepseek4_prefill_query_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+            // Durable terminal payload identity: the terminal head mix is the
+            // op whose arithmetic produces the archived FINAL_NORM/LM_HEAD row
+            // (via hc_head_mixes). The graph owner froze the family contract
+            // in config (never keyed on any single bucket M); hash it here so
+            // RAM/SSD terminal hidden/logits archived under a different
+            // contract are never restored. The value is the typed policy's
+            // stable name, not a re-derived heuristic.
+            appendDeepSeekV4HeadMixArithmeticFingerprintField(
+                material.runtime, config.deepseek4_head_mix_arithmetic);
         }
         material.topology = {
             {"first_layer_index", std::to_string(prefix_layout_.first_layer_index)},

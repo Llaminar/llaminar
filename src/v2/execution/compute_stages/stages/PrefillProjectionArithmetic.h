@@ -13,13 +13,28 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 namespace llaminar2
 {
-    /** @brief Typed ordinary prefill projection arithmetic selection. */
+    /** @brief Typed ordinary prefill arithmetic selection. */
     enum class PrefillProjectionArithmetic : std::uint8_t
     {
         Ordinary, ///< Shape-selected backend arithmetic (cuBLAS policy).
         MInvariantFixedOrder, ///< Fixed-order stride-256 batched FP32 body, M-independent per row.
     };
+
+    /** @return Stable immutable name of one arithmetic policy for durable identity fields. */
+    [[nodiscard]] constexpr std::string_view prefillProjectionArithmeticName(
+        PrefillProjectionArithmetic policy) noexcept
+    {
+        switch (policy)
+        {
+        case PrefillProjectionArithmetic::Ordinary:
+            return "shape-selected-cublas-v1";
+        case PrefillProjectionArithmetic::MInvariantFixedOrder:
+            return "m-invariant-fixed-order-stride256-v1";
+        }
+        return "invalid";
+    }
 } // namespace llaminar2

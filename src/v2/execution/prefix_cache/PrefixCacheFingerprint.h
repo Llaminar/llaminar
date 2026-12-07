@@ -14,6 +14,7 @@
 #include "config/MoERouterArithmeticPolicy.h"
 #include "kernels/common/QuantizedActivationOperandPrecision.h"
 #include "kernels/common/GDNRecurrenceStateLayout.h"
+#include "execution/compute_stages/stages/PrefillProjectionArithmetic.h"
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -93,6 +94,26 @@ namespace llaminar2
         GDNProjectionArithmetic gdn,
         MoERouterArithmetic router,
         CUDARouterPrefillArithmetic cuda_prefill = CUDARouterPrefillArithmetic::FP32);
+
+    /**
+     * @brief Record the DeepSeek-V4 terminal head-mix arithmetic family.
+     * @param fields Runtime compatibility fields owned by the prefix builder.
+     * @param policy Frozen family-level arithmetic contract resolved by the
+     * graph owner (never keyed on the last executed bucket M).
+     * @throws std::invalid_argument If the authority field is already present
+     * or the policy enum is invalid.
+     *
+     * The terminal hidden and terminal logits RAM/SSD payload sections are
+     * produced by the head read that consumes ``hc_head_mixes``; a changed
+     * head-mix arithmetic contract therefore invalidates their durable
+     * identity. The typed policy is recorded by its stable name. The legacy
+     * (pre-contract) fingerprint simply lacks this field, so payloads
+     * archived before the contract existed hash differently and are never
+     * restored by a contract-bearing run.
+     */
+    void appendDeepSeekV4HeadMixArithmeticFingerprintField(
+        std::vector<PrefixFingerprintField> &fields,
+        PrefillProjectionArithmetic policy);
 
     /**
      * @brief Distinguish Flash Next activation policies before prefix payload I/O.

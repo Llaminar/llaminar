@@ -29,6 +29,7 @@
 
 #include "../execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "../execution/config/ExecutionPolicy.h"
+#include "../execution/compute_stages/stages/PrefillProjectionArithmetic.h"
 #include "../execution/config/RuntimeConfig.h"
 #include "../execution/mtp/MTPRequestTerminalPublicationGraph.h"
 #include "../execution/mtp/MTPVerifierOutcomeGraph.h"
@@ -139,6 +140,18 @@ namespace llaminar2
         std::shared_ptr<const DeepSeekV4Config> deepseek_v4;
         /// Exact participant-local DSpark tentative bank contract; null for ordinary target execution.
         std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> deepseek_v4_verifier;
+
+        /// Frozen family-level ordinary prefill arithmetic contract of the
+        /// DeepSeek-V4 terminal head-mix projection ("hc_head_mixes"). The
+        /// graph builder that owns the operator resolves this once per family
+        /// (CUDA prefill uses the M-invariant fixed-order body; every other
+        /// family keeps shape-selected ordinary arithmetic). Prefix-cache
+        /// identity hashes it so RAM/SSD payloads (terminal hidden and
+        /// terminal logits) can never be restored across a changed head-mix
+        /// arithmetic contract. Never keyed on whichever chunk ran last: the
+        /// family contract is independent of the M of any individual bucket.
+        PrefillProjectionArithmetic deepseek4_head_mix_arithmetic =
+            PrefillProjectionArithmetic::Ordinary;
 
         /** @return Whether the residual stream is a widened multi-branch trunk. */
         [[nodiscard]] bool usesResidualTrunk() const noexcept { return flash_next || deepseek_v4; }

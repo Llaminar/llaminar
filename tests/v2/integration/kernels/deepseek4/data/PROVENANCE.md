@@ -1,9 +1,8 @@
 # Fixture provenance
 
-Both binary fixtures were extracted from the qualification run of the model
-`DeepSeek-V4-Flash-Vision-Exp-UD-IQ3_XXS-00001-of-00004.gguf` on Spark .80
-(GB10/SM121) and are used only as frozen numeric inputs for the focused
-M=256/768 arithmetic replay.
+Two numeric fixtures live in this directory as frozen inputs for the focused
+M=256/768 arithmetic replay. Neither is a corpus payload; both are small
+focused regression fixtures (320 KB total).
 
 ## Source model
 
@@ -13,23 +12,35 @@ M=256/768 arithmetic replay.
 - Quantization: unsloth (`UD-IQ3_XXS`), repo metadata `general.repo_url=https://huggingface.co/unsloth`
 - License (GGUF `general.license`): **mit**
 
-MIT licensed; small extracted numeric slices are redistributable under the
-same license terms. No proprietary or otherwise restricted content is
-included.
-
 ## Files
 
-- `hc_headmix_row12977.f32` — 16,384 little-endian FP32 values = the saved
-  logical row 12977 (final live prompt row) of the layer-42 FFN residual
-  trunk, captured from
-  `arms/bucket-512/boundary/boundary-layer42_FFN_RESIDUAL.f32` (row 12977)
-  in the A1 boundary-run evidence
-  (`raw/qfn-a1-boundary-rows-628e0887/`). Activation data computed from the
-  model, not an original weight.
 - `output_hc_fn_weight.f32` — 4×16,384 little-endian FP32 values = the
   `output_hc_fn.weight` tensor of that model (DSV4 terminal head-mix matrix
-  `[4, 16384]`), read from shard 2 of the GGUF. Original model weight slice.
+  `[4, 16384]`), read from shard 2 of the GGUF. Original model weight slice,
+  redistributed under the MIT notice in
+  `LICENSES/DeepSeek-V4-Flash-Vision-Exp-MIT.txt` (required by the MIT
+  copyright/permission notice condition). sha256
+  `95041712a501c5321d67139289c05fd783a20e8294d95a82ae3f03f422df4e8a`.
 
-SHA256SUMS in this directory record the exact committed bytes. Neither file
-is a corpus payload; they are focused numeric regression fixtures (320 KB
-total) replayed through the production fixed-order projection body.
+- `hc_headmix_synthetic_row.f32` — 16,384 little-endian FP32 values generated
+  by a documented deterministic SplitMix64 tape (seed `0x5EEDA1`, 24-bit
+  mantissa extended to the same `[-2,2]` range as the qualified head-mix
+  activations). **Not** derived from model weights or from any private
+  serving tape. The original A1 saved activation row (logical row 12977 of
+  the frozen 12,978-ID prompt) was intentionally NOT committed: it derives
+  from a private serving tape whose prompt-content clearance is uncertain,
+  and prompt IDs must not be published. The M-invariance property under test
+  (byte-identical rows across M, fp64-oracle envelope) is independent of the
+  activation values; the qualified real-operand replay evidence from .80
+  remains in the evidence tree
+  (`raw/qfn-a1-fix-minvariant-195e70c7/`), outside this repository. sha256
+  `9c34113c4106d07804661172340b97231399acd51224c41ce4853b40aa0853ad`.
+
+## Redistribution clearance
+
+The committed prompt-tape-derived activation was removed and replaced by the
+clean reproducible fixture; no prompt text or prompt IDs are published in
+this repository. Model-derived numeric slices are limited to the MIT-licensed
+weight tensor with its MIT notice. If broader redistribution is ever needed,
+the model license and the local serving-tape policy must be re-checked
+separately.

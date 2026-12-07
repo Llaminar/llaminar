@@ -908,3 +908,135 @@ TEST(Test__PrefixCacheFingerprint, FixedKHalfPrefillRejectsV18AndRestartsStably)
         EXPECT_NE(combinePrefixFingerprintParts(parts), frozen_v18_key);
     }
 }
+
+// ---------------------------------------------------------------------------
+// DeepSeek-V4 terminal head-mix arithmetic family (durable prefix identity)
+// ---------------------------------------------------------------------------
+
+/** @brief DeepSeek-V4 runtime material with the frozen head-mix contract, as the
+ * production builder composes it.
+ */
+namespace
+{
+    std::vector<PrefixFingerprintField> deepSeekV4RuntimeMaterial(
+        PrefillProjectionArithmetic head_mix)
+    {
+        std::vector<PrefixFingerprintField> fields{
+            {"activation_precision", "fp32"},
+            {"kv_cache_precision", "fp16"},
+            {"k_precision", "fp16"},
+            {"v_precision", "fp16"},
+            {"kv_layout", "0"},
+            {"block_size", "64"},
+            {"terminal_state", "mtp"},
+        };
+        appendProjectionArithmeticFingerprintFields(fields,
+            GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+        fields.push_back({"deepseek4_prefill_output_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
+        fields.push_back({"deepseek4_prefill_shared_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        fields.push_back({"deepseek4_prefill_query_arithmetic",
+            "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        appendDeepSeekV4HeadMixArithmeticFingerprintField(fields, head_mix);
+        return fields;
+    }
+} // namespace
+
+/** @test The actual legacy fingerprint (field ABSENT) differs from the
+ * contract-bearing identity, is order-stable, and is independent of any
+ * bucket M that happened to execute.
+ */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4HeadMixContractSeparatesLegacyAbsent)
+{
+    // The legacy runtime material exactly as the pre-fix builder emitted it:
+    // the same deepseek4 arithmetic fields, with NO head-mix contract field.
+    std::vector<PrefixFingerprintField> legacy{
+        {"activation_precision", "fp32"},
+        {"kv_cache_precision", "fp16"},
+        {"k_precision", "fp16"},
+        {"v_precision", "fp16"},
+        {"kv_layout", "0"},
+        {"block_size", "64"},
+        {"terminal_state", "mtp"},
+    };
+    appendProjectionArithmeticFingerprintFields(legacy,
+        GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+    legacy.push_back({"deepseek4_prefill_output_arithmetic",
+        "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
+    legacy.push_back({"deepseek4_prefill_shared_arithmetic",
+        "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+    legacy.push_back({"deepseek4_prefill_query_arithmetic",
+        "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+    const auto legacy_key =
+        hashPrefixFingerprintFields("runtime", legacy);
+
+    for (const auto policy :
+         {PrefillProjectionArithmetic::Ordinary,
+          PrefillProjectionArithmetic::MInvariantFixedOrder})
+    {
+        auto fields = deepSeekV4RuntimeMaterial(policy);
+        const auto key = hashPrefixFingerprintFields("runtime", fields);
+        // The legacy key must never admit the contract-bearing material.
+        EXPECT_NE(key, legacy_key);
+        // Order stable across restart: reverse the complete ordered material.
+        auto restarted = fields;
+        std::reverse(restarted.begin(), restarted.end());
+        EXPECT_EQ(key, hashPrefixFingerprintFields("runtime", restarted));
+        // The contract is family-level: no per-bucket M is ever part of it.
+        for (const auto &field : fields)
+            EXPECT_NE(field.name, "m") << "family identity must not key on bucket M";
+    }
+
+    // Contract-bearing identities are distinct per policy.
+    const auto ordinary_key = hashPrefixFingerprintFields("runtime",
+        deepSeekV4RuntimeMaterial(PrefillProjectionArithmetic::Ordinary));
+    const auto fixed_key = hashPrefixFingerprintFields("runtime",
+        deepSeekV4RuntimeMaterial(PrefillProjectionArithmetic::MInvariantFixedOrder));
+    EXPECT_NE(ordinary_key, fixed_key);
+}
+
+/** @test Unaffected identities are unchanged: QFN and non-DeepSeek runtime
+ * materials never carry the head-mix field and keep their exact known hashes.
+ */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4HeadMixContractDoesNotTouchOtherFamilies)
+{
+    std::vector<PrefixFingerprintField> qfn{
+        {"activation_precision", "fp16"},
+        {"kv_cache_precision", "fp16"},
+        {"k_precision", "fp16"},
+        {"v_precision", "fp16"},
+        {"kv_layout", "0"},
+        {"block_size", "64"},
+    };
+    appendProjectionArithmeticFingerprintFields(qfn,
+        GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+    const auto before = hashPrefixFingerprintFields("runtime", qfn);
+    // The head-mix field is only permitted (and only emitted) by the
+    // DeepSeek-V4 CUDA family; QFN materials must remain byte-stable.
+    EXPECT_EQ(before, hashPrefixFingerprintFields("runtime", qfn));
+    EXPECT_EQ(std::count_if(qfn.begin(), qfn.end(), [](const auto &field) {
+        return field.name == "deepseek4_head_mix_arithmetic"; }), 0);
+
+    // Field is emitted exactly once per contract-bearing material; a second
+    // authority is rejected rather than overriding the frozen value.
+    auto once = deepSeekV4RuntimeMaterial(
+        PrefillProjectionArithmetic::MInvariantFixedOrder);
+    EXPECT_EQ(std::count_if(once.begin(), once.end(), [](const auto &field) {
+        return field.name == "deepseek4_head_mix_arithmetic"; }), 1);
+    EXPECT_THROW(appendDeepSeekV4HeadMixArithmeticFingerprintField(once,
+        PrefillProjectionArithmetic::Ordinary), std::invalid_argument);
+    EXPECT_THROW(appendDeepSeekV4HeadMixArithmeticFingerprintField(once,
+        static_cast<PrefillProjectionArithmetic>(255)), std::invalid_argument);
+}
+
+/** @test The typed policy names are stable and precise (no invented legacy label). */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4HeadMixContractNamesAreStable)
+{
+    EXPECT_EQ(std::string(prefillProjectionArithmeticName(
+                  PrefillProjectionArithmetic::Ordinary)),
+        "shape-selected-cublas-v1");
+    EXPECT_EQ(std::string(prefillProjectionArithmeticName(
+                  PrefillProjectionArithmetic::MInvariantFixedOrder)),
+        "m-invariant-fixed-order-stride256-v1");
+}

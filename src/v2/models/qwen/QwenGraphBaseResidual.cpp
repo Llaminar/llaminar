@@ -704,6 +704,20 @@ std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase
     const auto work = deepSeekV4HCWork(config_, device, stageRows);
     using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
     const auto live = work == Work::NativeCounted ? prefillCollectiveRows(device, rows) : std::nullopt;
+    // Freeze the family-level arithmetic contract of this operator once. The
+    // CUDA DeepSeek-V4 family runs the terminal head mix through the existing
+    // fixed-order stride-256 FP32 body at every M: M>1 through the typed
+    // MInvariantFixedOrder scope, and M=1 through the kernel's own M==1 branch
+    // on the same body. The frozen value is independent of any individual
+    // bucket width (never "whichever chunk ran last") and is the authority
+    // hashed into durable prefix identity so RAM/SSD terminal payloads cannot
+    // cross an arithmetic contract change.
+    const auto head_mix_family =
+        device.is_cuda() ? PrefillProjectionArithmetic::MInvariantFixedOrder
+                         : PrefillProjectionArithmetic::Ordinary;
+    if (config_.deepseek4_head_mix_arithmetic != head_mix_family &&
+        config_.deepseek4_head_mix_arithmetic == PrefillProjectionArithmetic::Ordinary)
+        config_.deepseek4_head_mix_arithmetic = head_mix_family;
     // The M-invariant fixed-order policy applies to ordinary prefill only:
     // the graph builder also constructs this operator at M=1 (single-row/cold
     // graph), whose serial arithmetic already uses the fixed-order body via
