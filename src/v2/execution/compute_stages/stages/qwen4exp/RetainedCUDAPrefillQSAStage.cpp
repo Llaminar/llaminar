@@ -13,6 +13,7 @@
 #include "execution/compute_stages/stages/QGateSplitStage.h"
 #include "execution/compute_stages/stages/QKNormStage.h"
 #include "execution/compute_stages/stages/RoPEStage.h"
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.h"
@@ -199,6 +200,7 @@ namespace
         KVCacheAppendStage::Params kv_append;
         GEMMStage::Params key_proj;
         std::optional<GEMMStage::Params> query_proj;
+        bool terminal_row_only = false;
     };
 
     class RetainedCUDAPrefillQSAPreStage final : public IComputeStage, public IWorkspaceConsumer
@@ -513,6 +515,7 @@ namespace
             inv.kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
             inv.replay_out = static_cast<llaminar2::qwen4exp::QwenSparseReplay *>(outPtr(idx_replay_));
             inv.row_params_out = static_cast<llaminar2::attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
+            inv.terminal_row_only = decl_.terminal_row_only;
             inv.scratch = scratch_->data();
             inv.scratch_bytes = scratch_bytes;
 
@@ -550,6 +553,7 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.low_rank));
             mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
             mix(static_cast<std::uint64_t>(decl_.query_proj.has_value()));
+            mix(static_cast<std::uint64_t>(decl_.terminal_row_only));
             mix(reinterpret_cast<std::uintptr_t>(decl_.rope.position_ids_device));
             if (admission_)
             {
@@ -617,6 +621,7 @@ namespace
         const std::int32_t *live_rows_fallback = nullptr;
         AttentionOutputGateStage::Params gate;
         GEMMStage::Params wo;
+        bool terminal_row_only = false;
     };
 
     class RetainedCUDAPrefillQSAPostStage final : public IComputeStage, public IWorkspaceConsumer
@@ -729,6 +734,7 @@ namespace
                                   decl_.hidden, decl_.feature_dim, false, inv.wo),
                 "RetainedCUDAPrefillQSAPost failed to export Wo operand");
             inv.wo_out = static_cast<float *>(outputs_[1].tensor->gpu_data_ptr());
+            inv.terminal_row_only = decl_.terminal_row_only;
             inv.scratch = scratch_->data();
             inv.scratch_bytes = scratch_bytes;
 
@@ -763,6 +769,7 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.row_capacity));
             mix(static_cast<std::uint64_t>(decl_.hidden));
             mix(static_cast<std::uint64_t>(decl_.feature_dim));
+            mix(static_cast<std::uint64_t>(decl_.terminal_row_only));
             if (admission_)
             {
                 mix(static_cast<std::uint64_t>(admission_->mode));
@@ -818,8 +825,11 @@ namespace
 bool lowerRetainedCUDAPrefillQSA(
     ComputeGraph &graph,
     const std::string &layerPrefix,
-    const std::string &previousInputBoundary)
+    const std::string &previousInputBoundary,
+    bool terminalRowOnly,
+    bool *terminalRowOnlyApplied)
 {
+    if (terminalRowOnlyApplied) *terminalRowOnlyApplied = false;
     using Primitive = Qwen4ExpPrimitiveStage;
     const std::string qkv_name = layerPrefix + "qkv_proj";
     const std::string split_name = layerPrefix + "q_gate_split";
@@ -1002,6 +1012,72 @@ bool lowerRetainedCUDAPrefillQSA(
         }
     }
 
+    // Pre-check Post-Attention eligibility + Track 31B terminal-row-only lightcone qualification
+    // BEFORE lowering Pre-Attention so Pre, Indexer, Attention, Post, and wo_allreduce commit atomically.
+    const auto *gate_node = graph.getNode(gate_name);
+    const auto *wo_node = graph.getNode(wo_name);
+    const auto *gate_stage = gate_node ? dynamic_cast<const AttentionOutputGateStage *>(gate_node->stage.get()) : nullptr;
+    const auto *wo_stage = wo_node ? dynamic_cast<const GEMMStage *>(wo_node->stage.get()) : nullptr;
+    bool post_eligible = false;
+    if (gate_stage && wo_stage)
+    {
+        const auto &gp = gate_stage->getParams();
+        const auto &wp = wo_stage->getParams();
+        post_eligible = (gp.seq_len == M && gp.feature_dim > 0 && (gp.feature_dim % 64) == 0 &&
+            gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
+            *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
+            wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
+            !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
+            wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
+            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false));
+    }
+
+    const std::string indexer_name = layerPrefix + "qsa_indexer";
+    const std::string retain_name = layerPrefix + "qsa_retain_candidates";
+    const std::string attention_name = layerPrefix + "attention";
+    const std::string wo_allreduce_name = layerPrefix + "wo_allreduce";
+    const std::string trim_attn_name = layerPrefix + "trim_attn_stage";
+    auto *indexer_node_mut = graph.getNode(indexer_name);
+    auto *indexer_stage_mut = indexer_node_mut
+        ? dynamic_cast<QwenSparseAttentionStage *>(indexer_node_mut->stage.get())
+        : nullptr;
+    auto *attention_node_mut = graph.getNode(attention_name);
+    auto *attention_stage_mut = attention_node_mut
+        ? dynamic_cast<QwenSparseAttentionStage *>(attention_node_mut->stage.get())
+        : nullptr;
+    auto *wo_allreduce_node_mut = graph.getNode(wo_allreduce_name);
+    auto *wo_allreduce_stage_mut = wo_allreduce_node_mut
+        ? dynamic_cast<TPAllreduceStage *>(wo_allreduce_node_mut->stage.get())
+        : nullptr;
+
+    bool use_terminal_row_only = false;
+    if (terminalRowOnly && post_eligible && indexer_stage_mut != nullptr &&
+        attention_stage_mut != nullptr && !graph.getNode(retain_name) &&
+        graph.getNode(trim_attn_name) != nullptr && M > 16)
+    {
+        const auto *idx_op = std::get_if<QwenSparseAttentionStage::Indexer>(
+            &indexer_stage_mut->getParams().operation);
+        const auto *attn_op = std::get_if<QwenSparseAttentionStage::SelectedAttention>(
+            &attention_stage_mut->getParams().operation);
+        const bool ar_ok = (!wo_allreduce_node_mut) ||
+            (wo_allreduce_stage_mut != nullptr &&
+             wo_allreduce_stage_mut->params().sidebands.empty() &&
+             wo_allreduce_stage_mut->params().sideband_workspace_bindings.empty() &&
+             !wo_allreduce_stage_mut->params().request_rows &&
+             wo_allreduce_stage_mut->params().count == static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
+        if (idx_op && !idx_op->transactionPrior.has_value() &&
+            attn_op &&
+            (attn_op->arithmetic == qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals ||
+             attn_op->arithmetic == qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33) &&
+            !attn_op->native.keyPolicy.transformsOnRead() &&
+            attn_op->native.cache.k_precision() == ActivationPrecision::FP16 &&
+            attn_op->native.cache.v_precision() == ActivationPrecision::FP16 &&
+            attn_op->queryHeads > 0 && ar_ok)
+        {
+            use_terminal_row_only = true;
+        }
+    }
+
     PrefillQSAPreDecl pre_decl{
         .device = dev,
         .terminal_name = kv_append_name,
@@ -1025,6 +1101,7 @@ bool lowerRetainedCUDAPrefillQSA(
         .kv_append = kva,
         .key_proj = kp,
         .query_proj = query_stage ? std::optional{query_stage->getParams()} : std::nullopt,
+        .terminal_row_only = use_terminal_row_only,
     };
 
     const auto post_live_rows_input = pre_decl.hc_rows.liveRows;
@@ -1066,49 +1143,55 @@ bool lowerRetainedCUDAPrefillQSA(
         }
     }
 
-    const auto *gate_node = graph.getNode(gate_name);
-    const auto *wo_node = graph.getNode(wo_name);
-    const auto *gate_stage = gate_node ? dynamic_cast<const AttentionOutputGateStage *>(gate_node->stage.get()) : nullptr;
-    const auto *wo_stage = wo_node ? dynamic_cast<const GEMMStage *>(wo_node->stage.get()) : nullptr;
-    if (gate_stage && wo_stage)
+    bool post_lowered = false;
+    if (post_eligible)
     {
         const auto &gp = gate_stage->getParams();
         const auto &wp = wo_stage->getParams();
-        if (gp.seq_len == M && gp.feature_dim > 0 && (gp.feature_dim % 64) == 0 &&
-            gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
-            *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
-            wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
-            !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
-            wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+        PrefillQSAPostDecl post_decl{
+            .device = dev,
+            .terminal_name = wo_name,
+            .row_capacity = M,
+            .hidden = H,
+            .feature_dim = gp.feature_dim,
+            .live_rows_input = post_live_rows_input,
+            .live_rows_fallback = post_live_rows_fallback,
+            .gate = gp,
+            .wo = wp,
+            .terminal_row_only = use_terminal_row_only,
+        };
+        GraphComposer composer(graph);
+        GraphNodeRef post_terminal = composer.ref(wo_name);
+        std::vector<GraphNodeRef> post_members{composer.ref(gate_name), post_terminal};
+        try
         {
-            PrefillQSAPostDecl post_decl{
-                .device = dev,
-                .terminal_name = wo_name,
-                .row_capacity = M,
-                .hidden = H,
-                .feature_dim = gp.feature_dim,
-                .live_rows_input = post_live_rows_input,
-                .live_rows_fallback = post_live_rows_fallback,
-                .gate = gp,
-                .wo = wp,
-            };
-            GraphComposer composer(graph);
-            GraphNodeRef post_terminal = composer.ref(wo_name);
-            std::vector<GraphNodeRef> post_members{composer.ref(gate_name), post_terminal};
-            try
-            {
-                (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
-                    .members = std::move(post_members),
-                    .terminal = post_terminal,
-                    .replacement = std::make_unique<RetainedCUDAPrefillQSAPostStage>(std::move(post_decl)),
-                });
-            }
-            catch (const std::exception &e)
-            {
-                LOG_WARN("[RetainedCUDAPrefillQSA] " << layerPrefix << " post lowering exception: " << e.what());
-            }
+            (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                .members = std::move(post_members),
+                .terminal = post_terminal,
+                .replacement = std::make_unique<RetainedCUDAPrefillQSAPostStage>(std::move(post_decl)),
+            });
+            post_lowered = true;
         }
+        catch (const std::exception &e)
+        {
+            if (use_terminal_row_only)
+                throw std::logic_error("[RetainedCUDAPrefillQSA] Track 31B terminal-row-only post lowering failed after pre commit");
+            LOG_WARN("[RetainedCUDAPrefillQSA] " << layerPrefix << " post lowering exception: " << e.what());
+        }
+    }
+
+    if (use_terminal_row_only && post_lowered)
+    {
+        indexer_stage_mut->enableTerminalRowOnly();
+        attention_stage_mut->enableTerminalRowOnly();
+        if (wo_allreduce_node_mut && wo_allreduce_stage_mut)
+        {
+            TPAllreduceStage::Params ar_params = wo_allreduce_stage_mut->params();
+            ar_params.count = static_cast<std::size_t>(H);
+            ar_params.live_rows.reset();
+            wo_allreduce_node_mut->stage = std::make_unique<TPAllreduceStage>(std::move(ar_params));
+        }
+        if (terminalRowOnlyApplied) *terminalRowOnlyApplied = true;
     }
 
     return pre_lowered;
@@ -1117,8 +1200,9 @@ bool lowerRetainedCUDAPrefillQSA(
 #else
 namespace llaminar2
 {
-bool lowerRetainedCUDAPrefillQSA(ComputeGraph &, const std::string &, const std::string &)
+bool lowerRetainedCUDAPrefillQSA(ComputeGraph &, const std::string &, const std::string &, bool, bool *terminalRowOnlyApplied)
 {
+    if (terminalRowOnlyApplied) *terminalRowOnlyApplied = false;
     return false;
 }
 } // namespace llaminar2

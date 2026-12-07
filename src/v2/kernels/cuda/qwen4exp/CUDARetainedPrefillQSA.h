@@ -145,6 +145,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
 
         llaminar2::qwen4exp::QwenSparseReplay *replay_out = nullptr;
         llaminar2::attention::AttentionDeviceParams *row_params_out = nullptr;
+        bool terminal_row_only = false;
 
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
@@ -164,6 +165,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
         const float *fa_gate = nullptr;
         PrefillMatrixOperand wo{};
         float *wo_out = nullptr;
+        bool terminal_row_only = false;
 
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;

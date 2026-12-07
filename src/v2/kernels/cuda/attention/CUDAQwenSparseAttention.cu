@@ -46,7 +46,7 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
     const auto queryWork=qwenSparseIndexerQueryWork(p).repeatEachRow(4);
     // Geometry is immutable before capture: grouped decode retains one fused
     // dispatch; prefill retains its independently scheduled original programs.
-    if (preparation.program == QwenSparsePreparationProgram::FusedGrouped)
+    if (!p.terminal_row_only && preparation.program == QwenSparsePreparationProgram::FusedGrouped)
     {
         if(p.query_demand==QwenSparseQueryDemand::RankingOnly)
             cuda_sparse_detail::preparePoolsAndQueries<true><<<preparation.total_blocks, 128, 0, stream>>>(p,queryWork);
@@ -58,13 +58,15 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
     {
         cuda_sparse_detail::preparePools<<<preparation.pool_blocks, 128, 0, stream>>>(p);
         checkLaunch();
+        const int query_blocks = p.terminal_row_only ? QwenSparseIndexHeads : preparation.query_blocks;
         if (p.query_demand == QwenSparseQueryDemand::RankingOnly)
-            cuda_sparse_detail::prepareQueries<true><<<preparation.query_blocks, 128, 0, stream>>>(p,queryWork);
+            cuda_sparse_detail::prepareQueries<true><<<query_blocks, 128, 0, stream>>>(p,queryWork);
         else
-            cuda_sparse_detail::prepareQueries<false><<<preparation.query_blocks, 128, 0, stream>>>(p,queryWork);
+            cuda_sparse_detail::prepareQueries<false><<<query_blocks, 128, 0, stream>>>(p,queryWork);
         checkLaunch();
     }
-    cuda_sparse_detail::scorePools<<<dim3((p.block_capacity + 7) / 8, p.row_capacity), 256, 0, stream>>>(p);
+    const int score_rows = p.terminal_row_only ? 1 : p.row_capacity;
+    cuda_sparse_detail::scorePools<<<dim3((p.block_capacity + 7) / 8, score_rows), 256, 0, stream>>>(p);
     checkLaunch();
     cudaQwenSparseSelectPools(p, stream);
 }
@@ -72,19 +74,20 @@ void cudaQwenSparseSelectPools(const QwenSparseIndexer &p, cudaStream_t stream)
 {
     requireStream(stream);
     validateQwenSparseSelection(p);
+    const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
     switch (p.pool_selection)
     {
     case QwenSparsePoolSelection::Installed:
-        if (p.row_capacity <= attention::kMaxGroupedVerifierAttentionRows)
-            cuda_sparse_detail::selectPoolsWide<<<p.row_capacity, 256, 0, stream>>>(p);
+        if (p.terminal_row_only || p.row_capacity <= attention::kMaxGroupedVerifierAttentionRows)
+            cuda_sparse_detail::selectPoolsWide<<<select_rows, 256, 0, stream>>>(p);
         else cuda_sparse_detail::selectPools<<<(p.row_capacity + 7) / 8, 256, 0, stream>>>(p);
         break;
     case QwenSparsePoolSelection::Bounded256_512:
-        cuda_sparse_detail::selectPoolsBounded<256, 512><<<p.row_capacity, 256, 0, stream>>>(p); break;
+        cuda_sparse_detail::selectPoolsBounded<256, 512><<<select_rows, 256, 0, stream>>>(p); break;
     case QwenSparsePoolSelection::Bounded512_512:
-        cuda_sparse_detail::selectPoolsBounded<512, 512><<<p.row_capacity, 256, 0, stream>>>(p); break;
+        cuda_sparse_detail::selectPoolsBounded<512, 512><<<select_rows, 256, 0, stream>>>(p); break;
     case QwenSparsePoolSelection::Bounded1024_1024:
-        cuda_sparse_detail::selectPoolsBounded<1024, 1024><<<p.row_capacity, 256, 0, stream>>>(p); break;
+        cuda_sparse_detail::selectPoolsBounded<1024, 1024><<<select_rows, 256, 0, stream>>>(p); break;
     default: throw std::invalid_argument("QSA selection policy is unknown");
     }
     checkLaunch();
@@ -100,6 +103,8 @@ void cudaQwenSparseAttention(const QwenSparseAttention &p, cudaStream_t stream)
         cudaQwenSparseFP16Attention(p, stream);
         return;
     }
+    if (p.terminal_row_only)
+        throw std::invalid_argument("CUDA Qwen sparse terminal_row_only requires native FP16 tiled attention");
     validateQwenSparseAttention(p);
     if (!p.gpu_partials) throw std::invalid_argument("CUDA Qwen sparse attention requires admitted fixed-partition scratch");
     if (detail::isRotated(p.kv.keys))
@@ -132,10 +137,13 @@ void cudaQwenSparseFP16TilesOnly(const QwenSparseAttention &p, cudaStream_t stre
             throw std::invalid_argument("CUDA FP16 tiled attention requires 16-byte aligned native bank rows");
     if (p.kv.key_policy.transformsOnRead() && p.kv.key_rotary_dim != 64)
         throw std::invalid_argument("CUDA FP16 tiled attention requires the explicit 64-coordinate pre-RoPE policy");
+    if (p.terminal_row_only && p.kv.key_policy.transformsOnRead())
+        throw std::invalid_argument("CUDA FP16 terminal_row_only requires post-RoPE FP16 KV");
+    const int tile_rows = p.terminal_row_only ? 1 : p.row_capacity;
     const auto launch = [&]<int Parts>() {
         constexpr int GroupHeads = (Parts == 33) ? 6 : 4;
         constexpr int Threads = GroupHeads * 32;
-        const dim3 grid(p.row_capacity,
+        const dim3 grid(tile_rows,
             (p.query_head_start % GroupHeads + p.query_heads + GroupHeads - 1) / GroupHeads, Parts);
         if (p.kv.key_policy.transformsOnRead())
             cuda_sparse_detail::selectedAttentionFP16Tiles<true, Parts><<<grid, Threads, 0, stream>>>(p);
@@ -203,12 +211,13 @@ void cudaQwenSparseFP16AttentionTree(
 void cudaQwenSparseFP16Attention(const QwenSparseAttention &p, cudaStream_t stream)
 {
     cudaQwenSparseFP16TilesOnly(p, stream);
+    const int reduce_rows = p.terminal_row_only ? 1 : p.row_capacity;
     if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
         cuda_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 33>
-            <<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+            <<<dim3(reduce_rows, p.query_heads), 256, 0, stream>>>(p);
     else
         cuda_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 8>
-            <<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+            <<<dim3(reduce_rows, p.query_heads), 256, 0, stream>>>(p);
     checkLaunch();
 }
 void cudaQwenSparseSnapshotPrior(const QwenSparsePriorSnapshot& p,void* rawStream)

@@ -436,10 +436,10 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p, const std::uint16_t* spec
                   "The single-pass 33 schedule requires at most 33 selected tiles");
 
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
-    const int row = int(blockIdx.x);
+    const int row = (!Transform && p.terminal_row_only) ? (r.live_rows - 1) : int(blockIdx.x);
     const int wave = int(threadIdx.x) / 32;
     const int lane = int(threadIdx.x) % 32;
-    if (row >= r.live_rows) return;
+    if (row < 0 || row >= r.live_rows) return;
 
     const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
     const int head = group + wave - p.query_head_start;

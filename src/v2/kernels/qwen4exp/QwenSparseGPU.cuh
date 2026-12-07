@@ -1875,15 +1875,16 @@ __global__ __launch_bounds__(256, 2) void reduceAttentionPartitions(QwenSparseAt
 {
     static_assert(Parts==8 || (Parts==33 && ValueCodec==TensorType::FP16),"Closed attention partial program");
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
-    const int row = int(blockIdx.x), head = int(blockIdx.y), d = int(threadIdx.x);
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    const int head = int(blockIdx.y), d = int(threadIdx.x);
+    if (row < 0 || row >= r.live_rows)
+    {
+        if (d == 0 && p.observations && !p.terminal_row_only) p.observations[row * p.query_heads + head] = {};
+        return;
+    }
     const int kv_head = (p.query_head_start + head) / 12 - p.kv_head_start;
     const auto *parts = p.gpu_partials + (std::size_t(row) * p.query_heads + head) * Parts;
     float *output = p.output + (std::size_t(row) * p.query_heads + head) * 256;
-    if (row >= r.live_rows)
-    {
-        if (d == 0 && p.observations) p.observations[row * p.query_heads + head] = {};
-        return;
-    }
     __shared__ float scales[Parts];
     __shared__ float denominator;
     __shared__ float rotated_values[256];

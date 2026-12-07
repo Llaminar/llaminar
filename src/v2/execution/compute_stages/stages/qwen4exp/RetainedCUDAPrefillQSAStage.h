@@ -21,5 +21,7 @@ namespace llaminar2
     bool lowerRetainedCUDAPrefillQSA(
         ComputeGraph &graph,
         const std::string &layerPrefix,
-        const std::string &previousInputBoundary);
+        const std::string &previousInputBoundary,
+        bool terminalRowOnly = false,
+        bool *terminalRowOnlyApplied = nullptr);
 } // namespace llaminar2

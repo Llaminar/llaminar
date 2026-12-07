@@ -2413,6 +2413,18 @@ namespace llaminar2
             !config_.qfn_hc_short_k_read_candidate &&
             !config_.qfn_hc_down_publish_candidate &&
             !config_.qfn_hidden_q8_reuse_candidate;
+        const bool terminal_layer_m1_cuda_qualified =
+            device.is_cuda() &&
+            input.sequence_lengths_device != nullptr &&
+            config_.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+            config_.moe.routed_expert_plan &&
+            hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
+            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+            config_.flash_next &&
+            !config_.qfn_hc_norm_q8_candidate &&
+            !config_.qfn_hc_short_k_read_candidate &&
+            !config_.qfn_hc_down_publish_candidate &&
+            !config_.qfn_hidden_q8_reuse_candidate;
         const bool can_trim_terminal_layer_prefill =
             terminal_layer_idx >= 0 &&
             static_cast<bool>(config_.flash_next) &&
@@ -2432,7 +2444,7 @@ namespace llaminar2
             buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED) != nullptr &&
             buffers_.layer_buffers.normalized != nullptr &&
             buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS) != nullptr &&
-            terminal_layer_m1_rocm_qualified;
+            (terminal_layer_m1_rocm_qualified || terminal_layer_m1_cuda_qualified);
         bool terminal_layer_trimmed = false;
 
         // Build complete graphs for each layer
