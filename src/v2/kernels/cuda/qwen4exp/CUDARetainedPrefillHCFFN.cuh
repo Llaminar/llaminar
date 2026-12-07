@@ -18,6 +18,8 @@
 
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCUp.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillRouter.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_runtime.h>
@@ -36,21 +38,306 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         union PrefillHCFFNShared
         {
             float norm_256[256];
+            struct
+            {
+                float red[256];
+                float row[2560];
+            } norm_work;
             PrefillImmaShared imma;
             PrefillTwoTermImmaShared two_term;
+            retained_prefill::PrefillMoeShared moe;
             struct
             {
                 float top_val[16];
                 int32_t top_idx[16];
                 float warp_max[8];
                 int32_t warp_idx[8];
+                float w_top_val[8][16];
+                int32_t w_top_idx[8][16];
             } router;
         };
         static_assert(sizeof(PrefillHCFFNShared) <= 25600u);
 
-        /** @brief Shard-specialized IMMA GEMM dispatch staging args ONCE in SMEM (1-reg ABI, 0B spills). */
+        /** @brief Narrow Shared-Expert BM=16 dispatcher (only codebooks admitted for shared_gate/up/down!). */
+        template <PrefillHCFFNCodebookShard Shard, int NT, retained_prefill::PrefillEpilogueKind kEp>
+        __device__ __forceinline__ void invokeSharedBM16(PrefillImmaShared &sh, uint8_t cb)
+        {
+            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
+                          Shard == PrefillHCFFNCodebookShard::ShardQ45b)
+            {
+                retained_prefill::persistentImmaRegBM16Body<19, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+            {
+                if (cb == 4u)      retained_prefill::persistentImmaRegBM16Body<4,  NT, kEp>(sh);
+                else if (cb == 8u) retained_prefill::persistentImmaRegBM16Body<8,  NT, kEp>(sh);
+                else               retained_prefill::persistentImmaRegBM16Body<19, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA1)
+            {
+                if (cb == 5u)      retained_prefill::persistentImmaRegBM16Body<5,  NT, kEp>(sh);
+                else if (cb == 7u) retained_prefill::persistentImmaRegBM16Body<7,  NT, kEp>(sh);
+                else if (cb == 8u) retained_prefill::persistentImmaRegBM16Body<8,  NT, kEp>(sh);
+                else               retained_prefill::persistentImmaRegBM16Body<19, NT, kEp>(sh);
+            }
+            else
+            {
+                if (cb == 8u) retained_prefill::persistentImmaRegBM16Body<8,  NT, kEp>(sh);
+                else          retained_prefill::persistentImmaRegBM16Body<19, NT, kEp>(sh);
+            }
+        }
+
+        /** @brief Narrow Routed Gate+Up BM=16 dispatcher (only exact routed gate/up codebooks per shard!). */
+        template <PrefillHCFFNCodebookShard Shard, int NT, retained_prefill::PrefillEpilogueKind kEp>
+        __device__ __forceinline__ void invokeRoutedGateUpBM16(PrefillImmaShared &sh, uint8_t cb)
+        {
+            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a)
+            {
+                retained_prefill::persistentImmaRegBM16Body<5, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45b)
+            {
+                if (cb == 7u) retained_prefill::persistentImmaRegBM16Body<7,  NT, kEp>(sh);
+                else          retained_prefill::persistentImmaRegBM16Body<19, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa)
+            {
+                retained_prefill::persistentImmaRegBM16Body<12, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQb)
+            {
+                retained_prefill::persistentImmaRegBM16Body<24, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
+            {
+                retained_prefill::persistentImmaRegBM16Body<13, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ6)
+            {
+                if (cb == 8u)      retained_prefill::persistentImmaRegBM16Body<8, NT, kEp>(sh);
+                else if (cb == 5u) retained_prefill::persistentImmaRegBM16Body<5, NT, kEp>(sh);
+                else               retained_prefill::persistentImmaRegBM16Body<7, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+            {
+                if (cb == 13u)      retained_prefill::persistentImmaRegBM16Body<13, NT, kEp>(sh);
+                else if (cb == 12u) retained_prefill::persistentImmaRegBM16Body<12, NT, kEp>(sh);
+                else                retained_prefill::persistentImmaRegBM16Body<4,  NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
+            {
+                if (cb == 15u)      retained_prefill::persistentImmaRegBM16Body<15, NT, kEp>(sh);
+                else if (cb == 14u) retained_prefill::persistentImmaRegBM16Body<14, NT, kEp>(sh);
+                else                retained_prefill::persistentImmaRegBM16Body<13, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA1)
+            {
+                if (cb == 0u)      retained_prefill::persistentImmaRegBM16Body<0, NT, kEp>(sh);
+                else if (cb == 5u) retained_prefill::persistentImmaRegBM16Body<5, NT, kEp>(sh);
+                else               retained_prefill::persistentImmaRegBM16Body<6, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA2)
+            {
+                if (cb == 24u)      retained_prefill::persistentImmaRegBM16Body<24, NT, kEp>(sh);
+                else if (cb == 25u) retained_prefill::persistentImmaRegBM16Body<25, NT, kEp>(sh);
+                else                retained_prefill::persistentImmaRegBM16Body<26, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomB1)
+            {
+                if (cb == 9u)       retained_prefill::persistentImmaRegBM16Body<9,  NT, kEp>(sh);
+                else if (cb == 11u) retained_prefill::persistentImmaRegBM16Body<11, NT, kEp>(sh);
+                else                retained_prefill::persistentImmaRegBM16Body<12, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomB2)
+            {
+                if (cb == 13u)      retained_prefill::persistentImmaRegBM16Body<13, NT, kEp>(sh);
+                else if (cb == 14u) retained_prefill::persistentImmaRegBM16Body<14, NT, kEp>(sh);
+                else                retained_prefill::persistentImmaRegBM16Body<15, NT, kEp>(sh);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ1)
+            {
+                if (cb == 10u)      retained_prefill::persistentImmaRegBM16Body<10, NT, kEp>(sh);
+                else if (cb == 16u) retained_prefill::persistentImmaRegBM16Body<16, NT, kEp>(sh);
+                else                retained_prefill::persistentImmaRegBM16Body<17, NT, kEp>(sh);
+            }
+        }
+
+        /** @brief Narrow Routed Down dispatcher (BM=32 Q2_0 fast path + BM=16 exact codebooks per shard!). */
+        template <PrefillHCFFNCodebookShard Shard, int NT, retained_prefill::PrefillEpilogueKind kEp>
+        __device__ __forceinline__ void invokeRoutedDownBM16(PrefillHCFFNShared &sh_all, uint8_t cb, bool bm32_dn)
+        {
+            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
+                          Shard == PrefillHCFFNCodebookShard::ShardQ45b)
+            {
+                if (cb == 7u) retained_prefill::persistentImmaRegBM16Body<7,  NT, kEp>(sh_all.imma);
+                else          retained_prefill::persistentImmaRegBM16Body<19, NT, kEp>(sh_all.imma);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa ||
+                               Shard == PrefillHCFFNCodebookShard::ShardIQb)
+            {
+                if (cb == 6u) retained_prefill::persistentImmaRegBM16Body<6, NT, kEp>(sh_all.imma);
+                else          retained_prefill::persistentImmaRegBM16Body<4, NT, kEp>(sh_all.imma);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                               Shard == PrefillHCFFNCodebookShard::ShardIQ2)
+            {
+                if (cb == 26u) retained_prefill::persistentRoutedDownQ20FastBM32<kEp>(sh_all.moe, bm32_dn);
+                else           retained_prefill::persistentImmaRegBM16Body<4, NT, kEp>(sh_all.imma);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ6)
+            {
+                if (cb == 8u) retained_prefill::persistentImmaRegBM16Body<8,  NT, kEp>(sh_all.imma);
+                else          retained_prefill::persistentImmaRegBM16Body<19, NT, kEp>(sh_all.imma);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+            {
+                if (cb == 6u)       retained_prefill::persistentImmaRegBM16Body<6, NT, kEp>(sh_all.imma);
+                else if (cb == 26u) retained_prefill::persistentRoutedDownQ20FastBM32<kEp>(sh_all.moe, bm32_dn);
+                else                retained_prefill::persistentImmaRegBM16Body<4, NT, kEp>(sh_all.imma);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA1)
+            {
+                if (cb == 0u)      retained_prefill::persistentImmaRegBM16Body<0, NT, kEp>(sh_all.imma);
+                else if (cb == 5u) retained_prefill::persistentImmaRegBM16Body<5, NT, kEp>(sh_all.imma);
+                else               retained_prefill::persistentImmaRegBM16Body<6, NT, kEp>(sh_all.imma);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA2)
+            {
+                if (cb == 24u)      retained_prefill::persistentImmaRegBM16Body<24, NT, kEp>(sh_all.imma);
+                else if (cb == 25u) retained_prefill::persistentImmaRegBM16Body<25, NT, kEp>(sh_all.imma);
+                else                retained_prefill::persistentRoutedDownQ20FastBM32<kEp>(sh_all.moe, bm32_dn);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomB1)
+            {
+                if (cb == 9u)       retained_prefill::persistentImmaRegBM16Body<9,  NT, kEp>(sh_all.imma);
+                else if (cb == 11u) retained_prefill::persistentImmaRegBM16Body<11, NT, kEp>(sh_all.imma);
+                else                retained_prefill::persistentImmaRegBM16Body<12, NT, kEp>(sh_all.imma);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomB2)
+            {
+                if (cb == 13u)      retained_prefill::persistentImmaRegBM16Body<13, NT, kEp>(sh_all.imma);
+                else if (cb == 14u) retained_prefill::persistentImmaRegBM16Body<14, NT, kEp>(sh_all.imma);
+                else                retained_prefill::persistentImmaRegBM16Body<15, NT, kEp>(sh_all.imma);
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ1)
+            {
+                if (cb == 10u)      retained_prefill::persistentImmaRegBM16Body<10, NT, kEp>(sh_all.imma);
+                else if (cb == 16u) retained_prefill::persistentImmaRegBM16Body<16, NT, kEp>(sh_all.imma);
+                else                retained_prefill::persistentImmaRegBM16Body<17, NT, kEp>(sh_all.imma);
+            }
+        }
+
+        /** @brief Shared-Expert Fused Gate+Up+SwiGLU-Q8 dispatcher (same-codebook guaranteed by shard selector). */
+        template <PrefillHCFFNCodebookShard Shard>
+        __device__ __forceinline__ void dispatchSharedFusedGateUpSwiGLUQ8(
+            PrefillImmaShared &sh,
+            const int8_t *__restrict__ A_codes,
+            const float *__restrict__ A_scales,
+            const int16_t *__restrict__ A_sums,
+            const DeviceNativeQuantisedMatrixDesc &w_gate,
+            const DeviceNativeQuantisedMatrixDesc &w_up,
+            int M,
+            int tile_start,
+            int tile_stride,
+            int8_t *__restrict__ sw_codes,
+            float *__restrict__ sw_scales,
+            int16_t *__restrict__ sw_sums)
+        {
+            if (M <= 0 || w_gate.n <= 0)
+                return;
+            if (threadIdx.x == 0u)
+            {
+                sh.args.A_codes = A_codes;
+                sh.args.A_scales = A_scales;
+                sh.args.A_sub_sums = A_sums;
+                sh.args.setWeight(w_gate);
+                sh.args.setWeight2(w_up);
+                sh.args.M = M;
+                sh.args.tile_start = tile_start;
+                sh.args.tile_stride = tile_stride;
+                sh.args.tile_end = 0x3fffffff;
+                sh.args.ep_q8_codes = sw_codes;
+                sh.args.ep_ptr0 = sw_scales;
+                sh.args.ep_q8_sums = sw_sums;
+            }
+            __syncthreads();
+            if (M >= 32 && w_gate.codebook_id == 19u && w_up.codebook_id == 19u)
+                retained_prefill::persistentSharedGateUpSwiGLUQ8BM32<
+                    Shard == PrefillHCFFNCodebookShard::ShardIQc || Shard == PrefillHCFFNCodebookShard::ShardIQ2>(sh);
+            else
+                invokeSharedBM16<Shard, 2, retained_prefill::PrefillEpilogueKind::FusedGateUpSwiGLUQ8>(
+                    sh, sh.args.w_codebook_id);
+        }
+
+        /**
+         * @brief Routed-Expert Fused Gate + Up + SMEM SwiGLU-Q8 dispatcher (0 global gate/up traffic!).
+         *
+         * Same-codebook (`gate_cb == up_cb`): single NT=2 register-direct pass.
+         * Mixed-codebook (`ShardIQ2`, e.g. UD-IQ1_S L18 `{IQ2_S, IQ2_XXS}`): per-tile `StageGateSmem` +
+         * `UpWithSmemGateSwiGLUQ8` (zero global gate_buf/up_buf!).
+         */
+        template <PrefillHCFFNCodebookShard Shard>
+        __device__ __forceinline__ void dispatchRoutedFusedGateUpSwiGLUQ8(
+            PrefillHCFFNShared &sh_all,
+            const int8_t *__restrict__ A_codes,
+            const float *__restrict__ A_scales,
+            const int16_t *__restrict__ A_sums,
+            const DeviceNativeQuantisedMatrixDesc &w_gate,
+            const DeviceNativeQuantisedMatrixDesc &w_up,
+            int M,
+            int tile_start,
+            int tile_stride,
+            int8_t *__restrict__ sw_codes,
+            float *__restrict__ sw_scales,
+            int16_t *__restrict__ sw_sums,
+            int tile_end = 0x3fffffff,
+            bool lut_ready = false)
+        {
+            if (M <= 0 || w_gate.n <= 0)
+                return;
+            constexpr bool kUsesMoeShared =
+                (Shard == PrefillHCFFNCodebookShard::ShardIQ2) ||
+                (Shard == PrefillHCFFNCodebookShard::ShardIQc);
+            auto &dst_args = kUsesMoeShared ? sh_all.moe.args : sh_all.imma.args;
+            if (threadIdx.x == 0u)
+            {
+                dst_args.A_codes = A_codes;
+                dst_args.A_scales = A_scales;
+                dst_args.A_sub_sums = A_sums;
+                dst_args.setWeight(w_gate);
+                dst_args.setWeight2(w_up);
+                dst_args.M = M;
+                dst_args.tile_start = tile_start;
+                dst_args.tile_stride = tile_stride;
+                dst_args.tile_end = tile_end;
+                dst_args.ep_q8_codes = sw_codes;
+                dst_args.ep_ptr0 = sw_scales;
+                dst_args.ep_q8_sums = sw_sums;
+            }
+            __syncthreads();
+            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
+            {
+                if (sh_all.moe.args.w_codebook_id == 15u && sh_all.moe.args.w2_codebook_id == 15u)
+                    retained_prefill::persistentRoutedGateUpBM32BN160<0>(sh_all.moe, lut_ready);
+                else
+                    retained_prefill::persistentRoutedGateUpBM32BN160<2>(sh_all.moe, false);
+                return;
+            }
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
+            {
+                retained_prefill::persistentRoutedGateUpBM32BN160<1>(sh_all.moe, lut_ready);
+                return;
+            }
+            else
+            {
+                invokeRoutedGateUpBM16<Shard, 2, retained_prefill::PrefillEpilogueKind::FusedGateUpSwiGLUQ8>(
+                    sh_all.imma, sh_all.imma.args.w_codebook_id);
+            }
+        }
+
+        /** @brief Shared Down BM=16 NT=1 dispatcher. */
         template <PrefillHCFFNCodebookShard Shard, class Epilogue>
-        __device__ __forceinline__ void dispatchShardImmaGemm(
+        __device__ __forceinline__ void dispatchSharedDownGemm(
             PrefillImmaShared &sh,
             const int8_t *__restrict__ A_codes,
             const float *__restrict__ A_scales,
@@ -61,13 +348,6 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             int tile_stride,
             const Epilogue &epilogue)
         {
-            using retained_prefill::persistentImmaGemmBody;
-            constexpr retained_prefill::PrefillEpilogueKind kEp = Epilogue::kKind;
-            if constexpr (Shard == PrefillHCFFNCodebookShard::GeneralCompat)
-            {
-                retained_prefill::dispatchImmaGemmAll19(sh, A_codes, A_scales, A_sums, w, M, tile_start, tile_stride, epilogue);
-                return;
-            }
             if (threadIdx.x == 0u)
             {
                 sh.args.A_codes = A_codes;
@@ -77,113 +357,48 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 sh.args.M = M;
                 sh.args.tile_start = tile_start;
                 sh.args.tile_stride = tile_stride;
+                sh.args.tile_end = 0x3fffffff;
                 epilogue.fillArgs(sh.args);
             }
             __syncthreads();
-            const uint8_t cb = sh.args.w_codebook_id;
-            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a)
+            invokeSharedBM16<Shard, 1, Epilogue::kKind>(sh, sh.args.w_codebook_id);
+        }
+
+        /** @brief Routed Down dispatcher (BM=32 Q2_0 + BM=16 NT=4 BN=256). */
+        template <PrefillHCFFNCodebookShard Shard, class Epilogue>
+        __device__ __forceinline__ void dispatchRoutedDownGemm(
+            PrefillHCFFNShared &sh_all,
+            const int8_t *__restrict__ A_codes,
+            const float *__restrict__ A_scales,
+            const int16_t *__restrict__ A_sums,
+            const DeviceNativeQuantisedMatrixDesc &w,
+            int M,
+            int tile_start,
+            int tile_stride,
+            const Epilogue &epilogue,
+            int tile_end,
+            bool bm32_dn)
+        {
+            const bool use_moe_sh = (w.codebook_id == 26u) &&
+                (Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                 Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
+                 Shard == PrefillHCFFNCodebookShard::ShardIQd ||
+                 Shard == PrefillHCFFNCodebookShard::ShardHomA2);
+            auto &dst_args = use_moe_sh ? sh_all.moe.args : sh_all.imma.args;
+            if (threadIdx.x == 0u)
             {
-                if (cb == 5u)      persistentImmaGemmBody<5,  kEp>(sh);
-                else if (cb == 7u) persistentImmaGemmBody<7,  kEp>(sh);
-                else               persistentImmaGemmBody<19, kEp>(sh);
+                dst_args.A_codes = A_codes;
+                dst_args.A_scales = A_scales;
+                dst_args.A_sub_sums = A_sums;
+                dst_args.setWeight(w);
+                dst_args.M = M;
+                dst_args.tile_start = tile_start;
+                dst_args.tile_stride = tile_stride;
+                dst_args.tile_end = tile_end;
+                epilogue.fillArgs(dst_args);
             }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45b)
-            {
-                if (cb == 7u)      persistentImmaGemmBody<7,  kEp>(sh);
-                else               persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa)
-            {
-                if (cb == 12u)     persistentImmaGemmBody<12, kEp>(sh);
-                else if (cb == 6u) persistentImmaGemmBody<6,  kEp>(sh);
-                else if (cb == 4u) persistentImmaGemmBody<4,  kEp>(sh);
-                else if (cb == 8u) persistentImmaGemmBody<8,  kEp>(sh);
-                else               persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQb)
-            {
-                if (cb == 24u)     persistentImmaGemmBody<24, kEp>(sh);
-                else if (cb == 6u) persistentImmaGemmBody<6,  kEp>(sh);
-                else if (cb == 4u) persistentImmaGemmBody<4,  kEp>(sh);
-                else if (cb == 8u) persistentImmaGemmBody<8,  kEp>(sh);
-                else               persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
-            {
-                if (cb == 13u)      persistentImmaGemmBody<13, kEp>(sh);
-                else if (cb == 26u) persistentImmaGemmBody<26, kEp>(sh);
-                else if (cb == 4u)  persistentImmaGemmBody<4,  kEp>(sh);
-                else if (cb == 8u)  persistentImmaGemmBody<8,  kEp>(sh);
-                else                persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ6)
-            {
-                if (cb == 8u)      persistentImmaGemmBody<8,  kEp>(sh);
-                else if (cb == 5u) persistentImmaGemmBody<5,  kEp>(sh);
-                else if (cb == 7u) persistentImmaGemmBody<7,  kEp>(sh);
-                else               persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
-            {
-                if (cb == 13u)      persistentImmaGemmBody<13, kEp>(sh);
-                else if (cb == 12u) persistentImmaGemmBody<12, kEp>(sh);
-                else if (cb == 6u)  persistentImmaGemmBody<6,  kEp>(sh);
-                else if (cb == 26u) persistentImmaGemmBody<26, kEp>(sh);
-                else if (cb == 4u)  persistentImmaGemmBody<4,  kEp>(sh);
-                else if (cb == 8u)  persistentImmaGemmBody<8,  kEp>(sh);
-                else                persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
-            {
-                if (cb == 15u)      persistentImmaGemmBody<15, kEp>(sh);
-                else if (cb == 14u) persistentImmaGemmBody<14, kEp>(sh);
-                else if (cb == 13u) persistentImmaGemmBody<13, kEp>(sh);
-                else if (cb == 26u) persistentImmaGemmBody<26, kEp>(sh);
-                else if (cb == 4u)  persistentImmaGemmBody<4,  kEp>(sh);
-                else if (cb == 8u)  persistentImmaGemmBody<8,  kEp>(sh);
-                else                persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA1)
-            {
-                if (cb == 0u)      persistentImmaGemmBody<0,  kEp>(sh);
-                else if (cb == 5u) persistentImmaGemmBody<5,  kEp>(sh);
-                else if (cb == 6u) persistentImmaGemmBody<6,  kEp>(sh);
-                else if (cb == 7u) persistentImmaGemmBody<7,  kEp>(sh);
-                else if (cb == 8u) persistentImmaGemmBody<8,  kEp>(sh);
-                else               persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA2)
-            {
-                if (cb == 24u)      persistentImmaGemmBody<24, kEp>(sh);
-                else if (cb == 25u) persistentImmaGemmBody<25, kEp>(sh);
-                else if (cb == 26u) persistentImmaGemmBody<26, kEp>(sh);
-                else if (cb == 8u)  persistentImmaGemmBody<8,  kEp>(sh);
-                else                persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomB1)
-            {
-                if (cb == 9u)       persistentImmaGemmBody<9,  kEp>(sh);
-                else if (cb == 11u) persistentImmaGemmBody<11, kEp>(sh);
-                else if (cb == 12u) persistentImmaGemmBody<12, kEp>(sh);
-                else if (cb == 8u)  persistentImmaGemmBody<8,  kEp>(sh);
-                else                persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomB2)
-            {
-                if (cb == 13u)      persistentImmaGemmBody<13, kEp>(sh);
-                else if (cb == 14u) persistentImmaGemmBody<14, kEp>(sh);
-                else if (cb == 15u) persistentImmaGemmBody<15, kEp>(sh);
-                else if (cb == 8u)  persistentImmaGemmBody<8,  kEp>(sh);
-                else                persistentImmaGemmBody<19, kEp>(sh);
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ1)
-            {
-                if (cb == 10u)      persistentImmaGemmBody<10, kEp>(sh);
-                else if (cb == 16u) persistentImmaGemmBody<16, kEp>(sh);
-                else if (cb == 17u) persistentImmaGemmBody<17, kEp>(sh);
-                else if (cb == 8u)  persistentImmaGemmBody<8,  kEp>(sh);
-                else                persistentImmaGemmBody<19, kEp>(sh);
-            }
+            __syncthreads();
+            invokeRoutedDownBM16<Shard, 4, Epilogue::kKind>(sh_all, dst_args.w_codebook_id, bm32_dn);
         }
 
         /** @brief Epilogue storing routed expert Down output directly into route_partials[row, slot, col]. */
@@ -245,42 +460,64 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
     void cudaRetainedPrefillHCFFNKernel(const __grid_constant__ PrefillHCFFNInvocation inv)
     {
         constexpr bool kCompat = (Shard == PrefillHCFFNCodebookShard::GeneralCompat);
-        const int live_rows = inv.live_rows ? *inv.live_rows : inv.row_capacity;
-        if (live_rows <= 0)
+        const int live_rows_init = inv.live_rows ? *inv.live_rows : inv.row_capacity;
+        if (live_rows_init <= 0)
             return;
 
         __shared__ detail::PrefillHCFFNShared sh;
-        auto grid = cooperative_groups::this_grid();
-        const int cta_id = static_cast<int>(blockIdx.x);
-        const int num_ctas = static_cast<int>(gridDim.x);
+        __shared__ unsigned char *s_scratch_base;
+        __shared__ volatile int s_ctx[3];
+        if (threadIdx.x == 0u)
+        {
+            s_scratch_base = static_cast<unsigned char *>(inv.scratch);
+            s_ctx[0] = live_rows_init;
+            s_ctx[1] = static_cast<int>(blockIdx.x);
+            s_ctx[2] = static_cast<int>(gridDim.x);
+        }
+        __syncthreads();
+        const volatile int &live_rows = s_ctx[0];
+        const volatile int &cta_id    = s_ctx[1];
+        const volatile int &num_ctas  = s_ctx[2];
+        auto grid_sync = []() __attribute__((always_inline)) { cooperative_groups::this_grid().sync(); };
 
+        // Read base from SMEM so ptxas cannot global-CSE sptr(15) across grid.sync() barriers into a spill!
         auto sptr = [&](int idx) -> unsigned char * {
-            return static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[idx];
+            return s_scratch_base + inv.scratch_off[idx];
         };
 
         // Zero expert_counts & counters before Phase 1 sync
         {
-            const int tid = static_cast<int>(threadIdx.x);
+            const int tid0 = static_cast<int>(threadIdx.x);
             auto *expert_counts = reinterpret_cast<std::uint32_t *>(sptr(12));
             auto *counters      = reinterpret_cast<std::uint32_t *>(sptr(15));
-            for (int e = cta_id * 256 + tid; e < inv.num_experts; e += num_ctas * 256)
+#pragma unroll 1
+            for (int e = static_cast<int>(blockIdx.x) * 256 + tid0; e < inv.num_experts; e += num_ctas * 256)
                 expert_counts[e] = 0u;
-            if (cta_id == 0 && tid < 8)
-                counters[tid] = 0u;
+            if (cta_id == 0 && tid0 < 8)
+                counters[tid0] = 0u;
         }
 
         // Phase 1 + 2a: Optional HC attention write + HC FFN BranchRMSNorm + SingleQ8 + Injection + HC Down
+        const bool use_fused_hc_up =
+            !kCompat && (inv.hc_up.quantised.codebook_id == 19u) && (inv.ffn_norm_gain == nullptr) && ((inv.hidden & 31) == 0);
         {
             auto *norm_codes  = reinterpret_cast<int8_t *>(sptr(0));
             auto *norm_scales = reinterpret_cast<float *>(sptr(1));
-            auto *norm_sums   = reinterpret_cast<int16_t *>(sptr(2));
+            auto *norm_sums   = kCompat ? reinterpret_cast<int16_t *>(sptr(2)) : nullptr;
+            auto *inj_parts   = (inv.low_rank >= 64) ? reinterpret_cast<float *>(sptr(3)) : nullptr;
             retained_prefill::phasePrefillHCWriteNormQ8(
-                sh.norm_256, live_rows, inv.hidden, inv.hc_eps,
+                sh.norm_work.red, live_rows, inv.hidden, inv.hc_eps,
                 inv.has_previous_write, inv.prev_write_residual, inv.prev_write_block, inv.prev_write_gates,
-                inv.trunk_out, inv.hc_norm_gain, inv.hc_normalized_out,
-                norm_codes, norm_scales, norm_sums, inv.hc_injection, inv.hc_injection_out, cta_id, num_ctas);
-            grid.sync();
+                inv.trunk_out, inv.hc_norm_gain,
+                use_fused_hc_up ? nullptr : inv.hc_normalized_out,
+                norm_codes, norm_scales, norm_sums, inv.hc_injection, inv.hc_injection_out, cta_id, num_ctas,
+                sh.norm_work.row, inj_parts,
+                use_fused_hc_up ? reinterpret_cast<float *>(sptr(2)) : nullptr);
+            grid_sync();
+            retained_prefill::phasePrefillHCFoldInjection(
+                inv.hc_injection, inj_parts, inv.hc_injection_out, live_rows, cta_id, num_ctas);
 
+            int hc_dn_sk = 1;
             if constexpr (kCompat)
             {
                 if (inv.hc_injection.encoding == WeightEncoding::NativeQuantised && inv.hc_injection_out != nullptr)
@@ -302,65 +539,116 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     else
                         __trap();
                 }
-                if (inv.hc_down.quantised.codebook_id == 4u)
-                    retained_prefill::persistentImmaGemmTileLoop<4>(
-                        sh.imma, norm_codes, norm_scales, nullptr, inv.hc_down.quantised, live_rows,
-                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_raw_down_out, inv.low_rank});
+                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                {
+                    if (inv.hc_down.quantised.codebook_id == 4u)
+                        hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<4>(
+                            sh.imma, norm_codes, norm_scales, inv.hc_down.quantised, live_rows,
+                            inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas);
+                    else
+                        hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19>(
+                            sh.imma, norm_codes, norm_scales, inv.hc_down.quantised, live_rows,
+                            inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas);
+                }
                 else
-                    retained_prefill::persistentImmaGemmTileLoop<19>(
-                        sh.imma, norm_codes, norm_scales, nullptr, inv.hc_down.quantised, live_rows,
-                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_raw_down_out, inv.low_rank});
+                {
+                    hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19>(
+                        sh.imma, norm_codes, norm_scales, inv.hc_down.quantised, live_rows,
+                        inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas);
+                }
             }
-            grid.sync();
+            grid_sync();
+            if constexpr (!kCompat)
+            {
+                if (hc_dn_sk > 1)
+                {
+                    retained_prefill::foldHCDownSplitK(
+                        inv.hc_read_logits_out, inv.hc_raw_down_out, live_rows, inv.low_rank, hc_dn_sk, cta_id, num_ctas);
+                    grid_sync();
+                }
+            }
         }
 
-        // Phase 2b + 3a: /4-SiLU + Two-Term Q8 -> HC Up Two-Term Q8
+        // Shards whose admitted Gate/Up/Shared/Router/Down codebooks are strictly symmetric (no Q4_K/Q5_K/Q2_K/IQ1_M)
+        // never read ffn_sums/scat_sums/sw_sums -> skip computing/scattering subgroup sums cleanly!
+        constexpr bool kShardNeedsFfnSums =
+            kCompat ||
+            (Shard == PrefillHCFFNCodebookShard::ShardQ45a) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardQ45b) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardQ6) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardIQ1) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardHomA1);
+        constexpr bool kShardNeedsSwSums =
+            kCompat ||
+            (Shard == PrefillHCFFNCodebookShard::ShardQ45a) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardQ45b) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardIQ1) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardHomA1);
+
+        // Phase 2b + 3a + 3b + 4a: /4-SiLU + Two-Term Q8 -> Fused HC Up + ResidualRead + Q8 -> SharedGateDot + Router
         {
-            auto *down_p_codes = reinterpret_cast<int8_t *>(sptr(3));
-            auto *down_p_sc    = reinterpret_cast<float *>(sptr(4));
-            auto *down_r_codes = reinterpret_cast<int8_t *>(sptr(5));
-            auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
+            auto *down_p_codes  = reinterpret_cast<int8_t *>(sptr(3));
+            auto *down_p_sc     = reinterpret_cast<float *>(sptr(4));
+            auto *down_r_codes  = reinterpret_cast<int8_t *>(sptr(5));
+            auto *down_r_sc     = reinterpret_cast<float *>(sptr(6));
+            auto *ffn_codes     = reinterpret_cast<int8_t *>(sptr(7));
+            auto *ffn_scales    = reinterpret_cast<float *>(sptr(8));
+            auto *ffn_sums      = kShardNeedsFfnSums ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr;
+            auto *sh_gate_fac   = reinterpret_cast<float *>(sptr(10));
+            auto *router_logits = reinterpret_cast<float *>(sptr(11));
+
             retained_prefill::phasePrefillHCDownSiluTwoTerm(
                 live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
                 down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas);
-            grid.sync();
-
-            if constexpr (kCompat)
-            {
-                retained_prefill::dispatchTwoTermImmaGemmAll19(
-                    sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                    inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
-            }
-            else
-            {
-                if (inv.hc_up.quantised.codebook_id == 4u)
-                    retained_prefill::persistentTwoTermImmaGemm<4>(
-                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
-                else
-                    retained_prefill::persistentTwoTermImmaGemm<19>(
-                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
-            }
-            grid.sync();
-        }
-
-        // Phase 3b + 4a: ResidualRead + FFN RMSNorm + SingleQ8 + SharedGateDot -> Router
-        {
-            auto *ffn_codes     = reinterpret_cast<int8_t *>(sptr(7));
-            auto *ffn_scales    = reinterpret_cast<float *>(sptr(8));
-            auto *ffn_sums      = reinterpret_cast<int16_t *>(sptr(9));
-            auto *sh_gate_fac   = reinterpret_cast<float *>(sptr(10));
-            auto *router_logits = reinterpret_cast<float *>(sptr(11));
+            grid_sync();
 
             const bool apply_ffn_norm = (inv.ffn_norm_gain != nullptr);
             const float *ffn_in = apply_ffn_norm ? inv.ffn_normalized_out : inv.hc_mixed_out;
 
-            retained_prefill::phasePrefillHCReadNormQ8(
-                sh.norm_256, live_rows, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
-                apply_ffn_norm, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
-                ffn_codes, ffn_scales, ffn_sums, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas);
-            grid.sync();
+            if (use_fused_hc_up)
+            {
+                retained_prefill::persistentFusedHCUpReadQ8(
+                    sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                    inv.hc_up.quantised, live_rows, inv.hidden,
+                    inv.trunk_out, inv.hc_norm_gain, reinterpret_cast<const float *>(sptr(2)),
+                    inv.hc_mixed_out, nullptr, ffn_codes, ffn_scales, ffn_sums, cta_id, num_ctas);
+                grid_sync();
+                retained_prefill::phasePrefillSharedGateDotOnly(
+                    live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas);
+            }
+            else
+            {
+                if constexpr (kCompat)
+                {
+                    retained_prefill::dispatchTwoTermImmaGemmAll19(
+                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                        inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                }
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                {
+                    if (inv.hc_up.quantised.codebook_id == 4u)
+                        retained_prefill::persistentTwoTermImmaGemm<4>(
+                            sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                            inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                    else
+                        retained_prefill::persistentTwoTermImmaGemm<19>(
+                            sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                            inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                }
+                else
+                {
+                    retained_prefill::persistentTwoTermImmaGemm<19>(
+                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                        inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                }
+                grid_sync();
+                retained_prefill::phasePrefillHCReadNormQ8(
+                    sh.norm_work.red, live_rows, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
+                    apply_ffn_norm, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
+                    ffn_codes, ffn_scales, ffn_sums, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas,
+                    nullptr, sh.norm_work.row);
+                grid_sync();
+            }
 
             if (inv.router_weights.encoding == WeightEncoding::NativeQuantised)
             {
@@ -375,105 +663,217 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 else
                     __trap();
             }
+            else if (!kCompat &&
+                     (inv.router_weights.encoding == WeightEncoding::FP16 ||
+                      inv.router_weights.encoding == WeightEncoding::BF16) &&
+                     live_rows >= 16 && inv.num_experts >= 32 && ((inv.hidden & 31) == 0) &&
+                     ((reinterpret_cast<std::uintptr_t>(ffn_in) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(inv.router_weights.floating_weights) & 15u) == 0u))
+            {
+                const int r_max_sk = (inv.top_k * inv.hidden) / max(1, inv.num_experts);
+                const int r_sk = retained_prefill::persistentF32x16TC(
+                    sh.moe.raw, ffn_in, static_cast<const uint16_t *>(inv.router_weights.floating_weights),
+                    router_logits, inv.route_partials, r_max_sk,
+                    live_rows, inv.num_experts, inv.hidden, cta_id, num_ctas,
+                    inv.router_weights.encoding == WeightEncoding::BF16);
+                if (r_sk > 1)
+                {
+                    grid_sync();
+                    retained_prefill::foldHCDownSplitK(
+                        inv.route_partials, router_logits, live_rows, inv.num_experts, r_sk, cta_id, num_ctas);
+                }
+            }
             else
             {
                 retained_prefill::persistentFloatingProjection(
-                    ffn_in, inv.router_weights, router_logits, live_rows, cta_id, num_ctas);
+                    ffn_in, inv.router_weights, router_logits, live_rows, cta_id, num_ctas, &sh.imma);
             }
-            grid.sync();
+            grid_sync();
         }
 
-        // Phase 4b-5a: Exact Softmax + Top-K + Prefix-sum directory + Scatter local Q8 rows
+        // Phase 4b: Exact Softmax + Top-K + local expert histogram
         {
             const int tid = static_cast<int>(threadIdx.x);
             const int warp = tid >> 5;
             const unsigned lane = static_cast<unsigned>(tid & 31);
-            auto *ffn_codes      = reinterpret_cast<int8_t *>(sptr(7));
-            auto *ffn_scales     = reinterpret_cast<float *>(sptr(8));
-            auto *ffn_sums       = reinterpret_cast<int16_t *>(sptr(9));
             auto *router_logits  = reinterpret_cast<float *>(sptr(11));
             auto *expert_counts  = reinterpret_cast<std::uint32_t *>(sptr(12));
-            auto *expert_offsets = reinterpret_cast<std::uint32_t *>(sptr(13));
-            auto *active_experts = reinterpret_cast<std::int32_t *>(sptr(14));
-            auto *counters       = reinterpret_cast<std::uint32_t *>(sptr(15));
-            auto *gu_tile_off    = counters + 8u;
-            auto *dn_tile_off    = gu_tile_off + (inv.num_experts + 1);
-            auto *packed_src     = reinterpret_cast<std::int32_t *>(sptr(16));
-            auto *scat_codes     = reinterpret_cast<int8_t *>(sptr(17));
-            auto *scat_scales    = reinterpret_cast<float *>(sptr(18));
-            auto *scat_sums      = reinterpret_cast<int16_t *>(sptr(19));
-
             const std::uint8_t *local_mask = inv.runtime_layer
                 ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
                 : inv.direct_local_mask;
 
-            for (int row = cta_id; row < live_rows; row += num_ctas)
+            if (inv.num_experts <= 512 && inv.top_k <= 16)
             {
-                float *logits = router_logits + static_cast<std::size_t>(row) * inv.num_experts;
-                float rmax = -INFINITY;
-                for (int e = tid; e < inv.num_experts; e += 256)
-                    rmax = fmaxf(rmax, logits[e]);
-#pragma unroll
-                for (int m = 16; m > 0; m >>= 1)
-                    rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
-                if (lane == 0u) sh.router.warp_max[warp] = rmax;
-                __syncthreads();
-                float max_val = sh.router.warp_max[0];
-#pragma unroll
-                for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
-                __syncthreads();
-
-                float rsum = 0.0f;
-                for (int e = tid; e < inv.num_experts; e += 256)
+                // 1-warp-per-row register TopK (0 __syncthreads(), 16 coalesced experts/lane, 0.4 waves on 160 CTAs!)
+                const int n_exp = inv.num_experts;
+                const int top_k = inv.top_k;
+#pragma unroll 1
+                for (int row = cta_id * 8 + warp; row < live_rows; row += num_ctas * 8)
                 {
-                    const float p = expf(logits[e] - max_val);
-                    logits[e] = p;
-                    rsum += p;
-                }
+                    const float *logits = router_logits + static_cast<std::size_t>(row) * n_exp;
+                    float v[16];
+                    float rmax = -INFINITY;
 #pragma unroll
-                for (int m = 16; m > 0; m >>= 1)
-                    rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
-                if (lane == 0u) sh.router.warp_max[warp] = rsum;
-                __syncthreads();
-                float gs = 0.0f;
-#pragma unroll
-                for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
-                const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
-                for (int e = tid; e < inv.num_experts; e += 256)
-                    logits[e] *= inv_sum;
-                __syncthreads();
-
-                for (int k = 0; k < inv.top_k; ++k)
-                {
-                    float bv = -1.0f;
-                    int32_t bi = inv.num_experts;
-                    for (int e = tid; e < inv.num_experts; e += 256)
+                    for (int i = 0; i < 16; ++i)
                     {
-                        const float v = logits[e];
-                        if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+                        const int e = i * 32 + static_cast<int>(lane);
+                        v[i] = (e < n_exp) ? logits[e] : -INFINITY;
+                        rmax = fmaxf(rmax, v[i]);
                     }
 #pragma unroll
                     for (int m = 16; m > 0; m >>= 1)
+                        rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
+                    float rsum = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 16; ++i)
                     {
-                        const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
-                        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
-                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                        const int e = i * 32 + static_cast<int>(lane);
+                        v[i] = (e < n_exp) ? expf(v[i] - rmax) : 0.0f;
+                        rsum += v[i];
                     }
-                    if (lane == 0u) { sh.router.warp_max[warp] = bv; sh.router.warp_idx[warp] = bi; }
-                    __syncthreads();
-                    if (tid == 0)
+#pragma unroll
+                    for (int m = 16; m > 0; m >>= 1)
+                        rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
+                    const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 16; ++i)
                     {
-                        float gv = -1.0f; int32_t gi = inv.num_experts;
-                        for (int w = 0; w < 8; ++w)
+                        const int e = i * 32 + static_cast<int>(lane);
+                        v[i] = (e < n_exp) ? (v[i] * inv_sum) : -2.0f;
+                    }
+                    float top_sum = 0.0f;
+#pragma unroll 1
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        float bv = -1.0f;
+                        int32_t bi = n_exp;
+#pragma unroll
+                        for (int i = 0; i < 16; ++i)
                         {
-                            if (sh.router.warp_max[w] > gv || (sh.router.warp_max[w] == gv && sh.router.warp_idx[w] < gi))
-                            { gv = sh.router.warp_max[w]; gi = sh.router.warp_idx[w]; }
+                            const int e = i * 32 + static_cast<int>(lane);
+                            if (v[i] > bv || (v[i] == bv && e < bi))
+                            {
+                                bv = v[i];
+                                bi = e;
+                            }
                         }
-                        sh.router.top_val[k] = gv;
-                        sh.router.top_idx[k] = gi;
-                        logits[gi] = -2.0f;
+#pragma unroll
+                        for (int m = 16; m > 0; m >>= 1)
+                        {
+                            const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
+                            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
+                            if (ov > bv || (ov == bv && oi < bi))
+                            {
+                                bv = ov;
+                                bi = oi;
+                            }
+                        }
+                        if (lane == 0u)
+                        {
+                            sh.router.w_top_val[warp][k] = bv;
+                            sh.router.w_top_idx[warp][k] = bi;
+                        }
+                        top_sum += bv;
+                        if ((bi & 31) == static_cast<int>(lane))
+                        {
+                            const int idx_i = bi >> 5;
+#pragma unroll
+                            for (int i = 0; i < 16; ++i)
+                                if (i == idx_i) v[i] = -2.0f;
+                        }
                     }
+                    __syncwarp();
+                    if (static_cast<int>(lane) < top_k)
+                    {
+                        const int32_t eid = sh.router.w_top_idx[warp][lane];
+                        float w = sh.router.w_top_val[warp][lane];
+                        if (inv.norm_topk_prob && top_sum > 0.0f)
+                            w /= top_sum;
+                        inv.routing_indices_out[static_cast<std::size_t>(row) * top_k + lane] = static_cast<float>(eid);
+                        inv.routing_weights_out[static_cast<std::size_t>(row) * top_k + lane] = w;
+                        const bool is_local = (local_mask == nullptr) || (local_mask[eid] != 0u);
+                        if (is_local)
+                            atomicAdd(&expert_counts[eid], 1u);
+                        if (inv.record_prefill_demand && inv.runtime_layer != nullptr)
+                        {
+                            atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[eid]), 1ULL);
+                            if (is_local)
+                                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[eid]), 1ULL);
+                        }
+                    }
+                    __syncwarp();
+                }
+            }
+            else
+            for (int row = cta_id; row < live_rows; row += num_ctas)
+            {
+                float *logits = router_logits + static_cast<std::size_t>(row) * inv.num_experts;
+                {
+                    float rmax = -INFINITY;
+                    for (int e = tid; e < inv.num_experts; e += 256)
+                        rmax = fmaxf(rmax, logits[e]);
+#pragma unroll
+                    for (int m = 16; m > 0; m >>= 1)
+                        rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
+                    if (lane == 0u) sh.router.warp_max[warp] = rmax;
                     __syncthreads();
+                    float max_val = sh.router.warp_max[0];
+#pragma unroll
+                    for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
+                    __syncthreads();
+
+                    float rsum = 0.0f;
+                    for (int e = tid; e < inv.num_experts; e += 256)
+                    {
+                        const float p = expf(logits[e] - max_val);
+                        logits[e] = p;
+                        rsum += p;
+                    }
+#pragma unroll
+                    for (int m = 16; m > 0; m >>= 1)
+                        rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
+                    if (lane == 0u) sh.router.warp_max[warp] = rsum;
+                    __syncthreads();
+                    float gs = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
+                    const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+                    for (int e = tid; e < inv.num_experts; e += 256)
+                        logits[e] *= inv_sum;
+                    __syncthreads();
+
+                    for (int k = 0; k < inv.top_k; ++k)
+                    {
+                        float bv = -1.0f;
+                        int32_t bi = inv.num_experts;
+                        for (int e = tid; e < inv.num_experts; e += 256)
+                        {
+                            const float v = logits[e];
+                            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+                        }
+#pragma unroll
+                        for (int m = 16; m > 0; m >>= 1)
+                        {
+                            const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
+                            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
+                            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                        }
+                        if (lane == 0u) { sh.router.warp_max[warp] = bv; sh.router.warp_idx[warp] = bi; }
+                        __syncthreads();
+                        if (tid == 0)
+                        {
+                            float gv = -1.0f; int32_t gi = inv.num_experts;
+                            for (int w = 0; w < 8; ++w)
+                            {
+                                if (sh.router.warp_max[w] > gv || (sh.router.warp_max[w] == gv && sh.router.warp_idx[w] < gi))
+                                { gv = sh.router.warp_max[w]; gi = sh.router.warp_idx[w]; }
+                            }
+                            sh.router.top_val[k] = gv;
+                            sh.router.top_idx[k] = gi;
+                            logits[gi] = -2.0f;
+                        }
+                        __syncthreads();
+                    }
                 }
                 if (tid < inv.top_k)
                 {
@@ -499,128 +899,271 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 }
                 __syncthreads();
             }
-            grid.sync();
+        }
+        grid_sync();
 
-            if (cta_id == 0 && tid == 0)
-            {
-                const std::uint32_t gu_tn = static_cast<std::uint32_t>((inv.routed_intermediate + 63) / 64);
-                const std::uint32_t dn_tn = static_cast<std::uint32_t>((inv.hidden + 63) / 64);
-                std::uint32_t running = 0u;
-                std::uint32_t n_active = 0u;
-                std::uint32_t gu_tiles_acc = 0u;
-                std::uint32_t dn_tiles_acc = 0u;
-                for (int e = 0; e < inv.num_experts; ++e)
+        // Wave C shard dispatch geometry (shared identically by Phase 5a-prefix and Phase 8!)
+        constexpr bool kShardUseBN160 =
+            (Shard == PrefillHCFFNCodebookShard::ShardIQ2) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardIQc);
+        constexpr bool kShardHasQ20Down =
+            (Shard == PrefillHCFFNCodebookShard::ShardIQ2) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardIQc) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardIQd) ||
+            (Shard == PrefillHCFFNCodebookShard::ShardHomA2);
+
+        // Phase 5a-prefix: 256-thread CTA-0 parallel active-expert directory & tile prefix sum (< 2 us vs 93.5 us!)
+        if (cta_id == 0)
+        {
+            const int tid = static_cast<int>(threadIdx.x);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            auto *expert_counts  = reinterpret_cast<std::uint32_t *>(sptr(12));
+            auto *expert_offsets = reinterpret_cast<std::uint32_t *>(sptr(13));
+            auto *active_experts = reinterpret_cast<std::int32_t *>(sptr(14));
+            auto *counters       = reinterpret_cast<std::uint32_t *>(sptr(15));
+            auto *gu_tile_off    = counters + 8u;
+            auto *dn_tile_off    = gu_tile_off + (inv.num_experts + 1);
+            const std::uint32_t gu_grp = kCompat ? ((live_rows >= 32) ? 4u : 1u) : 1u;
+            const std::uint32_t dn_grp = kCompat
+                ? ((live_rows >= 32) ? 8u : 1u)
+                : (kShardHasQ20Down
+                    ? ((live_rows >= 32) ? 5u : ((live_rows >= 16) ? 2u : 1u))
+                    : ((live_rows >= 32) ? 2u : 1u));
+            const std::uint32_t gu_tn = kShardUseBN160
+                ? static_cast<std::uint32_t>((inv.routed_intermediate + 159) / 160)
+                : static_cast<std::uint32_t>((inv.routed_intermediate + 63) / 64);
+            const std::uint32_t dn_tn = kCompat
+                ? static_cast<std::uint32_t>((inv.hidden + 63) / 64)
+                : static_cast<std::uint32_t>((inv.hidden + 255) / 256);
+
+            auto *warp_tot = reinterpret_cast<std::uint32_t *>(sh.imma.smem_a);
+            auto scan_u32 = [&](std::uint32_t val, int ch, std::uint32_t &chunk_total) -> std::uint32_t {
+                std::uint32_t inc = val;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1)
                 {
-                    expert_offsets[e] = running;
-                    const std::uint32_t cnt = expert_counts[e];
+                    const std::uint32_t up = __shfl_up_sync(0xffffffffu, inc, off);
+                    if (lane >= off) inc += up;
+                }
+                if (lane == 31) warp_tot[ch * 8 + warp] = inc;
+                __syncthreads();
+                std::uint32_t w_base = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w)
+                    if (w < warp) w_base += warp_tot[ch * 8 + w];
+                std::uint32_t tot = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) tot += warp_tot[ch * 8 + w];
+                chunk_total = tot;
+                __syncthreads();
+                return w_base + inc - val;
+            };
+
+            std::uint32_t run_rows = 0u, run_act = 0u, run_gu = 0u, run_dn = 0u;
+            const bool use_bm32_dn = kShardHasQ20Down && (inv.routed_down_codebook_mask == (std::uint64_t{1} << 26));
+            for (int e_base = 0; e_base < inv.num_experts; e_base += 256)
+            {
+                const int e = e_base + tid;
+                const bool valid = (e < inv.num_experts);
+                const std::uint32_t cnt = valid ? expert_counts[e] : 0u;
+                const std::uint32_t is_act = (cnt > 0u) ? 1u : 0u;
+                std::uint32_t gu_w = 0u, dn_w = 0u;
+                if (cnt > 0u)
+                {
+                    const std::uint32_t tm_gu = kCompat ? ((cnt + 63u) / 64u) : (kShardUseBN160 ? ((cnt + 31u) / 32u) : ((cnt + 15u) / 16u));
+                    const std::uint32_t tm_dn = kCompat ? ((cnt + 63u) / 64u) : (use_bm32_dn ? ((cnt + 31u) / 32u) : ((cnt + 15u) / 16u));
+                    gu_w = (tm_gu * gu_tn + gu_grp - 1u) / gu_grp;
+                    dn_w = (tm_dn * dn_tn + dn_grp - 1u) / dn_grp;
+                }
+                std::uint32_t t_rows, t_act, t_gu, t_dn;
+                const std::uint32_t p_rows = run_rows + scan_u32(cnt,    0, t_rows);
+                const std::uint32_t p_act  = run_act  + scan_u32(is_act, 1, t_act);
+                const std::uint32_t p_gu   = run_gu   + scan_u32(gu_w,   2, t_gu);
+                const std::uint32_t p_dn   = run_dn   + scan_u32(dn_w,   3, t_dn);
+                if (valid)
+                {
+                    expert_offsets[e] = p_rows;
+                    expert_counts[e] = 0u;
                     if (cnt > 0u)
                     {
-                        const std::uint32_t tm = (cnt + 63u) / 64u;
-                        gu_tile_off[n_active] = gu_tiles_acc;
-                        dn_tile_off[n_active] = dn_tiles_acc;
-                        gu_tiles_acc += tm * gu_tn;
-                        dn_tiles_acc += tm * dn_tn;
-                        active_experts[n_active++] = e;
-                        running += cnt;
+                        active_experts[p_act] = e;
+                        gu_tile_off[p_act] = p_gu;
+                        dn_tile_off[p_act] = p_dn;
                     }
-                    expert_counts[e] = 0u;
                 }
-                expert_offsets[inv.num_experts] = running;
-                gu_tile_off[n_active] = gu_tiles_acc;
-                dn_tile_off[n_active] = dn_tiles_acc;
-                counters[0] = n_active;
+                run_rows += t_rows;
+                run_act  += t_act;
+                run_gu   += t_gu;
+                run_dn   += t_dn;
+            }
+            if (tid == 0)
+            {
+                expert_offsets[inv.num_experts] = run_rows;
+                gu_tile_off[run_act] = run_gu;
+                dn_tile_off[run_act] = run_dn;
+                counters[0] = run_act;
                 counters[1] = 0u;
                 counters[2] = 0u;
             }
-            grid.sync();
+        }
+        grid_sync();
 
-            const int blocks_h = inv.hidden / 32;
+        // Phase 5a-scatter: Zero-copy packed_src only for kShardUseBN160 (skips 14.7MB copy + 26.2MB remote zeroing!)
+        {
+            const int tid = static_cast<int>(threadIdx.x);
+            auto *expert_counts  = reinterpret_cast<std::uint32_t *>(sptr(12));
+            auto *expert_offsets = reinterpret_cast<std::uint32_t *>(sptr(13));
+            auto *packed_src     = reinterpret_cast<std::int32_t *>(sptr(16));
+            const std::uint8_t *local_mask = inv.runtime_layer
+                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
+                : inv.direct_local_mask;
             const int total_pairs = live_rows * inv.top_k;
-            for (int p = cta_id; p < total_pairs; p += num_ctas)
+            if constexpr (!kCompat && kShardUseBN160)
             {
-                const int row = p / inv.top_k;
-                const int slot = p - row * inv.top_k;
-                const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[p]);
-                const bool is_local = (local_mask == nullptr) || (local_mask[eid] != 0u);
-                if (!is_local)
+                const int total_threads = num_ctas * 256;
+                for (int p = cta_id * 256 + tid; p < total_pairs; p += total_threads)
                 {
-                    float *dst = inv.route_partials + static_cast<std::size_t>(p) * inv.hidden;
-                    for (int c = tid; c < inv.hidden; c += 256)
-                        dst[c] = 0.0f;
-                }
-                else
-                {
-                    if (tid == 0)
+                    const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[p]);
+                    if (local_mask == nullptr || local_mask[eid] != 0u)
                     {
+                        const int row = p / inv.top_k;
+                        const int slot = p - row * inv.top_k;
                         const std::uint32_t pos = expert_offsets[eid] + atomicAdd(&expert_counts[eid], 1u);
                         packed_src[pos] = (row << 8) | slot;
-                        sh.norm_256[0] = __uint_as_float(pos);
-                    }
-                    __syncthreads();
-                    const std::uint32_t dst_row = __float_as_uint(sh.norm_256[0]);
-                    const int4 *src_c = reinterpret_cast<const int4 *>(ffn_codes + static_cast<std::size_t>(row) * inv.hidden);
-                    int4 *dst_c = reinterpret_cast<int4 *>(scat_codes + static_cast<std::size_t>(dst_row) * inv.hidden);
-                    for (int v = tid; v < inv.hidden / 16; v += 256)
-                        dst_c[v] = src_c[v];
-                    for (int b = tid; b < blocks_h; b += 256)
-                    {
-                        scat_scales[static_cast<std::size_t>(dst_row) * blocks_h + b] =
-                            ffn_scales[static_cast<std::size_t>(row) * blocks_h + b];
-                        const std::size_t s_src = (static_cast<std::size_t>(row) * blocks_h + b) * 4u;
-                        const std::size_t s_dst = (static_cast<std::size_t>(dst_row) * blocks_h + b) * 4u;
-                        scat_sums[s_dst + 0] = ffn_sums[s_src + 0];
-                        scat_sums[s_dst + 1] = ffn_sums[s_src + 1];
-                        scat_sums[s_dst + 2] = ffn_sums[s_src + 2];
-                        scat_sums[s_dst + 3] = ffn_sums[s_src + 3];
                     }
                 }
-                __syncthreads();
+            }
+            else
+            {
+                auto *ffn_codes   = reinterpret_cast<int8_t *>(sptr(7));
+                auto *ffn_scales  = reinterpret_cast<float *>(sptr(8));
+                auto *ffn_sums    = reinterpret_cast<int16_t *>(sptr(9));
+                auto *scat_codes  = reinterpret_cast<int8_t *>(sptr(17));
+                auto *scat_scales = reinterpret_cast<float *>(sptr(18));
+                auto *scat_sums   = reinterpret_cast<int16_t *>(sptr(19));
+                const int blocks_h = inv.hidden / 32;
+                for (int p = cta_id; p < total_pairs; p += num_ctas)
+                {
+                    const int row = p / inv.top_k;
+                    const int slot = p - row * inv.top_k;
+                    const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[p]);
+                    const bool is_local = (local_mask == nullptr) || (local_mask[eid] != 0u);
+                    if (!is_local)
+                    {
+                        if constexpr (kCompat)
+                        {
+                            float *dst = inv.route_partials + static_cast<std::size_t>(p) * inv.hidden;
+                            for (int c = tid; c < inv.hidden; c += 256)
+                                dst[c] = 0.0f;
+                        }
+                    }
+                    else
+                    {
+                        if (tid == 0)
+                        {
+                            const std::uint32_t pos = expert_offsets[eid] + atomicAdd(&expert_counts[eid], 1u);
+                            packed_src[pos] = (row << 8) | slot;
+                            sh.norm_256[0] = __uint_as_float(pos);
+                        }
+                        __syncthreads();
+                        const std::uint32_t dst_row = __float_as_uint(sh.norm_256[0]);
+                        const int4 *src_c = reinterpret_cast<const int4 *>(ffn_codes + static_cast<std::size_t>(row) * inv.hidden);
+                        int4 *dst_c = reinterpret_cast<int4 *>(scat_codes + static_cast<std::size_t>(dst_row) * inv.hidden);
+                        for (int v = tid; v < inv.hidden / 16; v += 256)
+                            dst_c[v] = src_c[v];
+                        for (int b = tid; b < blocks_h; b += 256)
+                        {
+                            scat_scales[static_cast<std::size_t>(dst_row) * blocks_h + b] =
+                                ffn_scales[static_cast<std::size_t>(row) * blocks_h + b];
+                            if constexpr (kShardNeedsFfnSums)
+                            {
+                                const std::size_t s_src = (static_cast<std::size_t>(row) * blocks_h + b);
+                                const std::size_t s_dst = (static_cast<std::size_t>(dst_row) * blocks_h + b);
+                                reinterpret_cast<uint2 *>(scat_sums)[s_dst] = reinterpret_cast<const uint2 *>(ffn_sums)[s_src];
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
             }
         }
 
-        // Phase 5b: Shared Expert FFN (Gate + Up -> SwiGLU + Q8 -> Down -> shared_output)
+        // Phase 5b: Shared Expert FFN (Fused Gate+Up+SwiGLU-Q8 -> Down -> shared_output)
         if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
         {
-            const std::size_t max_sw_blocks = max(
-                static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
-                static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
+            if constexpr (kCompat)
             {
+                const std::size_t max_sw_blocks = max(
+                    static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                    static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
+                auto *swiglu_codes  = reinterpret_cast<int8_t *>(sptr(22));
+                auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
+                auto *swiglu_sums   = reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks);
                 auto *ffn_codes  = reinterpret_cast<int8_t *>(sptr(7));
                 auto *ffn_scales = reinterpret_cast<float *>(sptr(8));
                 auto *ffn_sums   = reinterpret_cast<int16_t *>(sptr(9));
                 auto *gate_buf   = reinterpret_cast<float *>(sptr(20));
                 auto *up_buf     = reinterpret_cast<float *>(sptr(21));
-                detail::dispatchShardImmaGemm<Shard>(
+                retained_prefill::dispatchImmaGemmAll19(
                     sh.imma, ffn_codes, ffn_scales, ffn_sums, inv.shared_gate.quantised, live_rows,
                     cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{gate_buf, inv.shared_intermediate});
-                detail::dispatchShardImmaGemm<Shard>(
+                retained_prefill::dispatchImmaGemmAll19(
                     sh.imma, ffn_codes, ffn_scales, ffn_sums, inv.shared_up.quantised, live_rows,
                     cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{up_buf, inv.shared_intermediate});
-            }
-            grid.sync();
-
-            {
-                auto *gate_buf      = reinterpret_cast<float *>(sptr(20));
-                auto *up_buf        = reinterpret_cast<float *>(sptr(21));
-                auto *swiglu_codes  = reinterpret_cast<int8_t *>(sptr(22));
-                auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
-                auto *swiglu_sums   = reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks);
+                grid_sync();
                 detail::phaseSwiGLUQ8(
                     gate_buf, up_buf, swiglu_codes, swiglu_scales, swiglu_sums,
                     live_rows, inv.shared_intermediate, cta_id, num_ctas);
-            }
-            grid.sync();
-
-            {
-                auto *swiglu_codes  = reinterpret_cast<int8_t *>(sptr(22));
-                auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
-                auto *swiglu_sums   = reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks);
-                detail::dispatchShardImmaGemm<Shard>(
+                grid_sync();
+                retained_prefill::dispatchImmaGemmAll19(
                     sh.imma, swiglu_codes, swiglu_scales, swiglu_sums, inv.shared_down.quantised, live_rows,
                     cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.shared_output, inv.hidden});
             }
+            else
+            {
+                {
+                    const std::size_t max_sw_blocks = max(
+                        static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                        static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
+                    auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
+                    detail::dispatchSharedFusedGateUpSwiGLUQ8<Shard>(
+                        sh.imma,
+                        reinterpret_cast<int8_t *>(sptr(7)),
+                        reinterpret_cast<float *>(sptr(8)),
+                        kShardNeedsFfnSums ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
+                        inv.shared_gate.quantised, inv.shared_up.quantised, live_rows,
+                        cta_id, num_ctas,
+                        reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
+                        kShardNeedsSwSums ? reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks) : nullptr);
+                }
+                grid_sync();
+                {
+                    const std::size_t max_sw_blocks = max(
+                        static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                        static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
+                    auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
+                    if (live_rows >= 32 && inv.shared_down.quantised.codebook_id == 19u)
+                    {
+                        retained_prefill::persistentImmaGemmTileLoop<19>(
+                            sh.imma,
+                            reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales, nullptr,
+                            inv.shared_down.quantised, live_rows,
+                            cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.shared_output, inv.hidden});
+                    }
+                    else
+                    {
+                        detail::dispatchSharedDownGemm<Shard>(
+                            sh.imma,
+                            reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
+                            reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks),
+                            inv.shared_down.quantised, live_rows,
+                            cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.shared_output, inv.hidden});
+                    }
+                }
+            }
         }
-        grid.sync();
+        grid_sync();
 
         auto find_active_expert = [](const std::uint32_t *offs, int n_act, std::uint32_t tile_idx) -> int {
             int lo = 0, hi = n_act - 1;
@@ -633,51 +1176,161 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             return lo;
         };
 
-        // Phase 6: Dynamic work-stealing over 2 * total_gu_tiles (even = Gate, odd = Up)
-        // Re-reads counters from scratch per 64x64 tile -> 0 extra live regs across IMMA -> 0B spills!
+        // Preload resident IQ2 SMEM LUT ONCE per CTA before Phase 6 work-stealing loop (0 per-tile re-init!)
+        if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
+        {
+            retained_prefill::initRoutedGateUpLut<1>(sh.moe);
+        }
+        else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
+        {
+            if (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 15))
+                retained_prefill::initRoutedGateUpLut<0>(sh.moe);
+        }
+
+        // Phase 6: Dynamic work-stealing Routed MoE Fused Gate+Up+SwiGLU-Q8 (thread-0 setup -> 0 LICM regs!)
         for (;;)
         {
-            auto *counters = reinterpret_cast<std::uint32_t *>(sptr(15));
-            const int num_active = static_cast<int>(counters[0]);
-            auto *gu_tile_off = counters + 8u;
-            const std::uint32_t total_gu_work = ((num_active > 0) ? gu_tile_off[num_active] : 0u) * 2u;
-            if (total_gu_work == 0u)
-                break;
-            if (threadIdx.x == 0u)
-                sh.norm_256[0] = __uint_as_float(atomicAdd(&counters[1], 1u));
-            __syncthreads();
-            const std::uint32_t work = __float_as_uint(sh.norm_256[0]);
-            __syncthreads();
-            if (work >= total_gu_work)
-                break;
-
-            const bool is_up = (work & 1u) != 0u;
-            const std::uint32_t flat_tile = work >> 1;
-            const int ae = find_active_expert(gu_tile_off, num_active, flat_tile);
-            const int local_tile = static_cast<int>(flat_tile - gu_tile_off[ae]);
-            const int32_t eid = reinterpret_cast<std::int32_t *>(sptr(14))[ae];
-            const auto *e_off = reinterpret_cast<std::uint32_t *>(sptr(13));
-            const std::uint32_t start_row = e_off[eid];
-            const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
-            const auto *rt_experts = inv.runtime_layer
-                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-            const DeviceNativeQuantisedMatrixDesc desc = is_up
-                ? (rt_experts ? rt_experts[eid].up   : inv.direct_up_descs[eid])
-                : (rt_experts ? rt_experts[eid].gate : inv.direct_gate_descs[eid]);
-            const int blocks_h = inv.hidden / 32;
-            const int Fr = inv.routed_intermediate;
-            detail::dispatchShardImmaGemm<Shard>(
-                sh.imma,
-                reinterpret_cast<int8_t *>(sptr(17))  + static_cast<std::size_t>(start_row) * inv.hidden,
-                reinterpret_cast<float *>(sptr(18))   + static_cast<std::size_t>(start_row) * blocks_h,
-                reinterpret_cast<int16_t *>(sptr(19)) + static_cast<std::size_t>(start_row) * blocks_h * 4u,
-                desc, cnt, local_tile, 0x3fffffff,
-                retained_prefill::DirectStoreEpilogue{
-                    reinterpret_cast<float *>(sptr(is_up ? 21 : 20)) + static_cast<std::size_t>(start_row) * Fr, Fr});
+            if constexpr (kCompat)
+            {
+                auto *counters = reinterpret_cast<std::uint32_t *>(sptr(15));
+                const int num_active = static_cast<int>(counters[0]);
+                auto *gu_tile_off = counters + 8u;
+                const std::uint32_t total_gu_work = ((num_active > 0) ? gu_tile_off[num_active] : 0u) * 2u;
+                if (total_gu_work == 0u)
+                    break;
+                if (threadIdx.x == 0u)
+                    sh.moe.loop_state[7] = static_cast<int>(atomicAdd(&counters[1], 1u));
+                __syncthreads();
+                const std::uint32_t work = static_cast<std::uint32_t>(sh.moe.loop_state[7]);
+                __syncthreads();
+                if (work >= total_gu_work)
+                    break;
+                const int blocks_h = inv.hidden / 32;
+                const int Fr = inv.routed_intermediate;
+                const bool is_up = (work & 1u) != 0u;
+                const std::uint32_t flat_chunk = work >> 1;
+                const int ae = find_active_expert(gu_tile_off, num_active, flat_chunk);
+                const int gu_grp = (live_rows >= 32) ? 4 : 1;
+                const int local_tile_start = static_cast<int>(flat_chunk - gu_tile_off[ae]) * gu_grp;
+                const int32_t eid = reinterpret_cast<std::int32_t *>(sptr(14))[ae];
+                const auto *e_off = reinterpret_cast<std::uint32_t *>(sptr(13));
+                const std::uint32_t start_row = e_off[eid];
+                const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
+                const auto *rt_experts = inv.runtime_layer
+                    ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                const DeviceNativeQuantisedMatrixDesc desc = is_up
+                    ? (rt_experts ? rt_experts[eid].up   : inv.direct_up_descs[eid])
+                    : (rt_experts ? rt_experts[eid].gate : inv.direct_gate_descs[eid]);
+                retained_prefill::dispatchImmaGemmAll19(
+                    sh.imma,
+                    reinterpret_cast<int8_t *>(sptr(17))  + static_cast<std::size_t>(start_row) * inv.hidden,
+                    reinterpret_cast<float *>(sptr(18))   + static_cast<std::size_t>(start_row) * blocks_h,
+                    reinterpret_cast<int16_t *>(sptr(19)) + static_cast<std::size_t>(start_row) * blocks_h * 4u,
+                    desc, cnt, local_tile_start, 1,
+                    retained_prefill::DirectStoreEpilogue{
+                        reinterpret_cast<float *>(sptr(is_up ? 21 : 20)) + static_cast<std::size_t>(start_row) * Fr, Fr},
+                    local_tile_start + gu_grp);
+            }
+            else
+            {
+                if (threadIdx.x == 0u)
+                {
+                    auto *counters = reinterpret_cast<std::uint32_t *>(sptr(15));
+                    const int num_active = static_cast<int>(counters[0]);
+                    auto *gu_tile_off = counters + 8u;
+                    const std::uint32_t total_gu_work = (num_active > 0) ? gu_tile_off[num_active] : 0u;
+                    int status = 0;
+                    if (total_gu_work > 0u)
+                    {
+                        const std::uint32_t work = atomicAdd(&counters[1], 1u);
+                        if (work < total_gu_work)
+                        {
+                            const int ae = find_active_expert(gu_tile_off, num_active, work);
+                            const int local_tile_start = static_cast<int>(work - gu_tile_off[ae]);
+                            const int32_t eid = reinterpret_cast<std::int32_t *>(sptr(14))[ae];
+                            const auto *e_off = reinterpret_cast<std::uint32_t *>(sptr(13));
+                            const std::uint32_t start_row = e_off[eid];
+                            const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
+                            const auto *rt_experts = inv.runtime_layer
+                                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                            const DeviceNativeQuantisedMatrixDesc g_desc = rt_experts ? rt_experts[eid].gate : inv.direct_gate_descs[eid];
+                            const DeviceNativeQuantisedMatrixDesc u_desc = rt_experts ? rt_experts[eid].up   : inv.direct_up_descs[eid];
+                            const int blocks_h = inv.hidden / 32;
+                            const int Fr = inv.routed_intermediate;
+                            const int blocks_fr = Fr / 32;
+                            const std::size_t max_sw_blocks = max(
+                                static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                                static_cast<std::size_t>(live_rows) * inv.top_k * blocks_fr);
+                            auto *sw_scales = reinterpret_cast<float *>(sptr(23));
+                            auto *sw_sums   = reinterpret_cast<int16_t *>(sw_scales + max_sw_blocks);
+                            auto &dst_args = kShardUseBN160 ? sh.moe.args : sh.imma.args;
+                            if constexpr (kShardUseBN160)
+                            {
+                                // Zero-copy L2-hot gather directly from ffn_codes/ffn_scales via packed_src!
+                                dst_args.A_codes    = reinterpret_cast<int8_t *>(sptr(7));
+                                dst_args.A_scales   = reinterpret_cast<float *>(sptr(8));
+                                dst_args.A_sub_sums = nullptr;
+                                dst_args.ep_idx     = reinterpret_cast<std::int32_t *>(sptr(16)) + start_row;
+                            }
+                            else
+                            {
+                                dst_args.A_codes    = reinterpret_cast<int8_t *>(sptr(17))  + static_cast<std::size_t>(start_row) * inv.hidden;
+                                dst_args.A_scales   = reinterpret_cast<float *>(sptr(18))   + static_cast<std::size_t>(start_row) * blocks_h;
+                                dst_args.A_sub_sums = kShardNeedsFfnSums
+                                    ? (reinterpret_cast<int16_t *>(sptr(19)) + static_cast<std::size_t>(start_row) * blocks_h * 4u) : nullptr;
+                                dst_args.ep_idx     = nullptr;
+                            }
+                            dst_args.setWeight(g_desc);
+                            dst_args.setWeight2(u_desc);
+                            dst_args.M = cnt;
+                            dst_args.tile_start  = local_tile_start;
+                            dst_args.tile_stride = 1;
+                            dst_args.tile_end    = local_tile_start + 1;
+                            dst_args.ep_q8_codes = reinterpret_cast<int8_t *>(sptr(22)) + static_cast<std::size_t>(start_row) * Fr;
+                            dst_args.ep_ptr0     = sw_scales + static_cast<std::size_t>(start_row) * blocks_fr;
+                            dst_args.ep_q8_sums  = kShardNeedsSwSums ? (sw_sums + static_cast<std::size_t>(start_row) * blocks_fr * 4u) : nullptr;
+                            status = (cnt > 0 && g_desc.n > 0) ? 1 : 2;
+                        }
+                    }
+                    sh.moe.loop_state[7] = status;
+                }
+                __syncthreads();
+                const int st = static_cast<volatile int *>(sh.moe.loop_state)[7];
+                if (st == 0)
+                    break;
+                if (st == 1)
+                {
+                    if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
+                    {
+                        const bool pure15_coded =
+                            (sh.moe.args.w_codebook_id == 15u) && (sh.moe.args.w2_codebook_id == 15u) &&
+                            ((sh.moe.args.w_metadata_layout & sh.moe.args.w2_metadata_layout & 0x80u) != 0u);
+                        if (pure15_coded)
+                            retained_prefill::persistentRoutedGateUpBM32BN160<0>(
+                                sh.moe, inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 15));
+                        else
+                            retained_prefill::persistentRoutedGateUpBM32BN160<2>(sh.moe, false);
+                    }
+                    else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
+                    {
+                        const bool both_coded = ((sh.moe.args.w_metadata_layout & sh.moe.args.w2_metadata_layout & 0x80u) != 0u);
+                        if (both_coded)
+                            retained_prefill::persistentRoutedGateUpBM32BN160<1>(sh.moe, true);
+                        else
+                            retained_prefill::persistentRoutedGateUpBM32BN160<2>(sh.moe, false);
+                    }
+                    else
+                    {
+                        detail::invokeRoutedGateUpBM16<Shard, 2, retained_prefill::PrefillEpilogueKind::FusedGateUpSwiGLUQ8>(
+                            sh.imma, sh.imma.args.w_codebook_id);
+                    }
+                }
+            }
         }
-        grid.sync();
+        grid_sync();
 
-        // Phase 7: SwiGLU + SingleQ8 across ALL scattered local routed rows in one parallel pass
+        // Phase 7: GeneralCompat-only SwiGLU + SingleQ8 (specialized shards fuse SwiGLU-Q8 directly inside Phase 6!)
+        if constexpr (kCompat)
         {
             const int total_scattered = static_cast<int>(reinterpret_cast<std::uint32_t *>(sptr(13))[inv.num_experts]);
             if (total_scattered > 0)
@@ -692,77 +1345,178 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks),
                     total_scattered, inv.routed_intermediate, cta_id, num_ctas);
             }
+            grid_sync();
         }
-        grid.sync();
 
-        // Phase 8: Dynamic work-stealing Routed Down IMMA directly into route_partials[row, slot, col]
-        for (;;)
+        // Phase 8: Dynamic work-stealing Routed Down IMMA (thread-0 setup -> 0 LICM regs!)
         {
-            auto *counters = reinterpret_cast<std::uint32_t *>(sptr(15));
-            const int num_active = static_cast<int>(counters[0]);
-            auto *dn_tile_off = counters + 8u + (inv.num_experts + 1);
-            const std::uint32_t total_dn_tiles = (num_active > 0) ? dn_tile_off[num_active] : 0u;
-            if (total_dn_tiles == 0u)
-                break;
-            if (threadIdx.x == 0u)
-                sh.norm_256[0] = __uint_as_float(atomicAdd(&counters[2], 1u));
-            __syncthreads();
-            const std::uint32_t flat_tile = __float_as_uint(sh.norm_256[0]);
-            __syncthreads();
-            if (flat_tile >= total_dn_tiles)
-                break;
-
-            const int ae = find_active_expert(dn_tile_off, num_active, flat_tile);
-            const int local_tile = static_cast<int>(flat_tile - dn_tile_off[ae]);
-            const int32_t eid = reinterpret_cast<std::int32_t *>(sptr(14))[ae];
-            const auto *e_off = reinterpret_cast<std::uint32_t *>(sptr(13));
-            const std::uint32_t start_row = e_off[eid];
-            const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
-            const auto *rt_experts = inv.runtime_layer
-                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-            const DeviceNativeQuantisedMatrixDesc d_desc = rt_experts ? rt_experts[eid].down : inv.direct_down_descs[eid];
-            const int Fr = inv.routed_intermediate;
-            const int blocks_fr = Fr / 32;
-            const std::size_t max_sw_blocks = max(
-                static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
-                static_cast<std::size_t>(live_rows) * inv.top_k * blocks_fr);
-            auto *sw_scales = reinterpret_cast<float *>(sptr(23));
-            auto *sw_sums   = reinterpret_cast<int16_t *>(sw_scales + max_sw_blocks);
-            detail::dispatchShardImmaGemm<Shard>(
-                sh.imma,
-                reinterpret_cast<int8_t *>(sptr(22)) + static_cast<std::size_t>(start_row) * Fr,
-                sw_scales + static_cast<std::size_t>(start_row) * blocks_fr,
-                sw_sums   + static_cast<std::size_t>(start_row) * blocks_fr * 4u,
-                d_desc, cnt, local_tile, 0x3fffffff,
-                detail::RoutedDownScatterEpilogue{
-                    inv.route_partials,
-                    reinterpret_cast<std::int32_t *>(sptr(16)) + start_row,
-                    inv.top_k, inv.hidden});
+            for (;;)
+            {
+                if constexpr (kCompat)
+                {
+                    auto *counters = reinterpret_cast<std::uint32_t *>(sptr(15));
+                    const int num_active = static_cast<int>(counters[0]);
+                    auto *dn_tile_off = counters + 8u + (inv.num_experts + 1);
+                    const std::uint32_t total_dn_tiles = (num_active > 0) ? dn_tile_off[num_active] : 0u;
+                    if (total_dn_tiles == 0u)
+                        break;
+                    if (threadIdx.x == 0u)
+                        sh.moe.loop_state[7] = static_cast<int>(atomicAdd(&counters[2], 1u));
+                    __syncthreads();
+                    const std::uint32_t flat_tile = static_cast<std::uint32_t>(sh.moe.loop_state[7]);
+                    __syncthreads();
+                    if (flat_tile >= total_dn_tiles)
+                        break;
+                    const int ae = find_active_expert(dn_tile_off, num_active, flat_tile);
+                    const int dn_grp = (live_rows >= 32) ? 8 : 1;
+                    const int local_tile_start = static_cast<int>(flat_tile - dn_tile_off[ae]) * dn_grp;
+                    const int32_t eid = reinterpret_cast<std::int32_t *>(sptr(14))[ae];
+                    const auto *e_off = reinterpret_cast<std::uint32_t *>(sptr(13));
+                    const std::uint32_t start_row = e_off[eid];
+                    const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
+                    const auto *rt_experts = inv.runtime_layer
+                        ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                    const DeviceNativeQuantisedMatrixDesc d_desc = rt_experts ? rt_experts[eid].down : inv.direct_down_descs[eid];
+                    const int Fr = inv.routed_intermediate;
+                    const int blocks_fr = Fr / 32;
+                    const std::size_t max_sw_blocks = max(
+                        static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                        static_cast<std::size_t>(live_rows) * inv.top_k * blocks_fr);
+                    auto *sw_scales = reinterpret_cast<float *>(sptr(23));
+                    auto *sw_sums   = reinterpret_cast<int16_t *>(sw_scales + max_sw_blocks);
+                    const detail::RoutedDownScatterEpilogue ep{
+                        inv.route_partials,
+                        reinterpret_cast<std::int32_t *>(sptr(16)) + start_row,
+                        inv.top_k, inv.hidden};
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma,
+                        reinterpret_cast<int8_t *>(sptr(22)) + static_cast<std::size_t>(start_row) * Fr,
+                        sw_scales + static_cast<std::size_t>(start_row) * blocks_fr,
+                        sw_sums   + static_cast<std::size_t>(start_row) * blocks_fr * 4u,
+                        d_desc, cnt, local_tile_start, 1, ep, local_tile_start + dn_grp);
+                }
+                else
+                {
+                    if (threadIdx.x == 0u)
+                    {
+                        auto *counters = reinterpret_cast<std::uint32_t *>(sptr(15));
+                        const int num_active = static_cast<int>(counters[0]);
+                        auto *dn_tile_off = counters + 8u + (inv.num_experts + 1);
+                        const std::uint32_t total_dn_tiles = (num_active > 0) ? dn_tile_off[num_active] : 0u;
+                        int status = 0;
+                        if (total_dn_tiles > 0u)
+                        {
+                            const std::uint32_t flat_tile = atomicAdd(&counters[2], 1u);
+                            if (flat_tile < total_dn_tiles)
+                            {
+                                const int ae = find_active_expert(dn_tile_off, num_active, flat_tile);
+                                const int dn_grp = kShardHasQ20Down
+                                    ? ((live_rows >= 32) ? 5 : ((live_rows >= 16) ? 2 : 1))
+                                    : ((live_rows >= 32) ? 2 : 1);
+                                const int local_tile_start = static_cast<int>(flat_tile - dn_tile_off[ae]) * dn_grp;
+                                const int32_t eid = reinterpret_cast<std::int32_t *>(sptr(14))[ae];
+                                const auto *e_off = reinterpret_cast<std::uint32_t *>(sptr(13));
+                                const std::uint32_t start_row = e_off[eid];
+                                const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
+                                const auto *rt_experts = inv.runtime_layer
+                                    ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                                const DeviceNativeQuantisedMatrixDesc d_desc = rt_experts ? rt_experts[eid].down : inv.direct_down_descs[eid];
+                                const int Fr = inv.routed_intermediate;
+                                const int blocks_fr = Fr / 32;
+                                const std::size_t max_sw_blocks = max(
+                                    static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                                    static_cast<std::size_t>(live_rows) * inv.top_k * blocks_fr);
+                                auto *sw_scales = reinterpret_cast<float *>(sptr(23));
+                                auto *sw_sums   = reinterpret_cast<int16_t *>(sw_scales + max_sw_blocks);
+                                const bool use_moe_sh = kShardHasQ20Down && (d_desc.codebook_id == 26u);
+                                auto &dst_args = use_moe_sh ? sh.moe.args : sh.imma.args;
+                                dst_args.A_codes    = reinterpret_cast<int8_t *>(sptr(22)) + static_cast<std::size_t>(start_row) * Fr;
+                                dst_args.A_scales   = sw_scales + static_cast<std::size_t>(start_row) * blocks_fr;
+                                dst_args.A_sub_sums = sw_sums   + static_cast<std::size_t>(start_row) * blocks_fr * 4u;
+                                dst_args.setWeight(d_desc);
+                                dst_args.M = cnt;
+                                dst_args.tile_start  = local_tile_start;
+                                dst_args.tile_stride = 1;
+                                dst_args.tile_end    = local_tile_start + dn_grp;
+                                dst_args.ep_ptr0 = inv.route_partials;
+                                dst_args.ep_idx  = reinterpret_cast<std::int32_t *>(sptr(16)) + start_row;
+                                dst_args.ep_i0   = inv.top_k;
+                                dst_args.ep_i1   = inv.hidden;
+                                status = static_cast<int>(d_desc.codebook_id) + 1;
+                            }
+                        }
+                        sh.moe.loop_state[7] = status;
+                    }
+                    __syncthreads();
+                    const int st = static_cast<volatile int *>(sh.moe.loop_state)[7];
+                    if (st == 0)
+                        break;
+                    const bool use_bm32_dn = kShardHasQ20Down && (inv.routed_down_codebook_mask == (std::uint64_t{1} << 26));
+                    detail::invokeRoutedDownBM16<Shard, 4, retained_prefill::PrefillEpilogueKind::RoutedDownScatter>(
+                        sh, static_cast<uint8_t>(st - 1), use_bm32_dn);
+                }
+            }
         }
-        grid.sync();
+        grid_sync();
 
-        // Phase 9: Deterministic fixed-order RouteFold (slot 0..top_k-1) + SharedGateAdd
+        // Phase 9: Deterministic fixed-order RouteFold (slot 0..top_k-1, skipping remote slots!) + SharedGateAdd
         {
             const int tid = static_cast<int>(threadIdx.x);
             auto *sh_gate_fac = reinterpret_cast<float *>(sptr(10));
-            const int total_elems = live_rows * inv.hidden;
-            const int total_threads = num_ctas * 256;
-            for (int idx = cta_id * 256 + tid; idx < total_elems; idx += total_threads)
+            const std::uint8_t *local_mask = inv.runtime_layer
+                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
+                : inv.direct_local_mask;
+            const int hidden4 = inv.hidden >> 2;
+            const int total_v4 = live_rows * hidden4;
+            const int total_threads = static_cast<int>(gridDim.x) * 256;
+            const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
+#pragma unroll 1
+            for (int vidx = static_cast<int>(blockIdx.x) * 256 + tid; vidx < total_v4; vidx += total_threads)
             {
-                const int row = idx / inv.hidden;
-                const int col = idx - row * inv.hidden;
-                float sum = 0.0f;
+                const int row = vidx / hidden4;
+                const int col4 = vidx - row * hidden4;
+                const int col = col4 << 2;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                const std::size_t r_slot_base = static_cast<std::size_t>(row) * inv.top_k;
+#pragma unroll 1
                 for (int slot = 0; slot < inv.top_k; ++slot)
                 {
-                    const float w = inv.routing_weights_out[static_cast<std::size_t>(row) * inv.top_k + slot];
-                    const float p = inv.route_partials[(static_cast<std::size_t>(row) * inv.top_k + slot) * inv.hidden + col];
-                    sum = __fadd_rn(sum, __fmul_rn(w, p));
+                    if constexpr (!kCompat)
+                    {
+                        if (local_mask != nullptr)
+                        {
+                            const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[r_slot_base + slot]);
+                            if (local_mask[eid] == 0u)
+                                continue;
+                        }
+                    }
+                    const float w = inv.routing_weights_out[r_slot_base + slot];
+                    const float *pp = inv.route_partials + (r_slot_base + slot) * inv.hidden + col;
+                    float p0, p1, p2, p3;
+                    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                        : "=f"(p0), "=f"(p1), "=f"(p2), "=f"(p3) : "l"(pp));
+                    s0 = __fadd_rn(s0, __fmul_rn(w, p0));
+                    s1 = __fadd_rn(s1, __fmul_rn(w, p1));
+                    s2 = __fadd_rn(s2, __fmul_rn(w, p2));
+                    s3 = __fadd_rn(s3, __fmul_rn(w, p3));
                 }
+                const std::size_t out_off = static_cast<std::size_t>(row) * inv.hidden + col;
                 if (inv.routed_out != nullptr)
-                    inv.routed_out[idx] = sum;
-                if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
-                    sum = __fadd_rn(sum, __fmul_rn(sh_gate_fac[row], inv.shared_output[idx]));
-                inv.combined_out[idx] = sum;
+                {
+                    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                        :: "l"(inv.routed_out + out_off), "f"(s0), "f"(s1), "f"(s2), "f"(s3));
+                }
+                if (has_shared)
+                {
+                    const float sg = sh_gate_fac[row];
+                    const float4 shv = *reinterpret_cast<const float4 *>(inv.shared_output + out_off);
+                    s0 = __fadd_rn(s0, __fmul_rn(sg, shv.x));
+                    s1 = __fadd_rn(s1, __fmul_rn(sg, shv.y));
+                    s2 = __fadd_rn(s2, __fmul_rn(sg, shv.z));
+                    s3 = __fadd_rn(s3, __fmul_rn(sg, shv.w));
+                }
+                asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                    :: "l"(inv.combined_out + out_off), "f"(s0), "f"(s1), "f"(s2), "f"(s3));
             }
         }
     }

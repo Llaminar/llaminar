@@ -125,7 +125,7 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
     }
 
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
-        hardware.sm_count > 16 ? 8u : (hardware.sm_count > 4 ? 4u : (hardware.sm_count > 2 ? 2u : 0u)));
+        hardware.sm_count > 16 ? 2u : 0u);
     const auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);
@@ -191,7 +191,7 @@ PrefillQSAPostAdmission prepareCUDARetainedPrefillQSAPost(
     }
 
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
-        hardware.sm_count > 16 ? 8u : (hardware.sm_count > 4 ? 4u : (hardware.sm_count > 2 ? 2u : 0u)));
+        hardware.sm_count > 16 ? 2u : 0u);
     const auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);

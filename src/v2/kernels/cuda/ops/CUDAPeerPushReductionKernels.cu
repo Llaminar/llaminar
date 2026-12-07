@@ -60,6 +60,13 @@ namespace llaminar2
                          :: "l"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
         }
 
+        /** @brief Local GPU-scope relaxed 128-bit store for clearing local own.inbox slots in L2 without PCIe flush. */
+        __device__ __forceinline__ void storeRelaxedGpuU128(uint4 *addr, uint4 v) noexcept
+        {
+            asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
+
         /** @brief System-scope relaxed 128-bit vector load bypassing SM L1. */
         __device__ __forceinline__ uint4 loadRelaxedSysU128(const uint4 *addr) noexcept
         {
@@ -77,13 +84,15 @@ namespace llaminar2
             unsigned spins = 0u;
             while (loadAcquireSysU64(addr) < target_epoch)
             {
-                if ((++spins & 63u) == 0u)
+                ++spins;
+                if ((spins & 63u) == 0u)
                 {
-                    if (*abort_flag != 0u)
-                        return true;
 #if __CUDA_ARCH__ >= 700
-                    __nanosleep(32u);
+                    __nanosleep(256u);
 #endif
+                    // Throttle host-pinned PCIe abort reads to ~1/ms so 256 waiting CTAs never clog PXB!
+                    if ((spins & 4095u) == 0u && *abort_flag != 0u)
+                        return true;
                 }
             }
             return false;
@@ -103,13 +112,14 @@ namespace llaminar2
                     payload_out = static_cast<std::uint32_t>(pkt & 0xffffffffu);
                     return false;
                 }
-                if ((++spins & 63u) == 0u)
+                ++spins;
+                if ((spins & 63u) == 0u)
                 {
-                    if (*abort_flag != 0u)
-                        return true;
 #if __CUDA_ARCH__ >= 700
                     __nanosleep(32u);
 #endif
+                    if ((spins & 4095u) == 0u && *abort_flag != 0u)
+                        return true;
                 }
             }
         }
@@ -122,13 +132,14 @@ namespace llaminar2
             unsigned spins = 0u;
             while (loadRelaxedSysU64(addr) < target_epoch)
             {
-                if ((++spins & 63u) == 0u)
+                ++spins;
+                if ((spins & 63u) == 0u)
                 {
-                    if (*abort_flag != 0u)
-                        return true;
 #if __CUDA_ARCH__ >= 700
-                    __nanosleep(32u);
+                    __nanosleep(256u);
 #endif
+                    if ((spins & 4095u) == 0u && *abort_flag != 0u)
+                        return true;
                 }
             }
             return false;
@@ -243,7 +254,7 @@ namespace llaminar2
                             v1 = __uint_as_float(rv.y);
                             v2 = __uint_as_float(rv.z);
                             v3 = __uint_as_float(rv.w);
-                            storeRelaxedSysU128(src + threadIdx.x, zero4);
+                            storeRelaxedGpuU128(src + threadIdx.x, zero4);
                         }
                         s0 = (peer == 0) ? v0 : __fadd_rn(s0, v0);
                         s1 = (peer == 0) ? v1 : __fadd_rn(s1, v1);
@@ -626,7 +637,7 @@ namespace llaminar2
                                 reinterpret_cast<std::uint64_t *>(own.inbox) +
                                 slot_base + std::size_t(peer) * ll_stride + block_base);
                             rv = loadRelaxedSysU128(src + threadIdx.x);
-                            storeRelaxedSysU128(src + threadIdx.x, zero4);
+                            storeRelaxedGpuU128(src + threadIdx.x, zero4);
                         }
                         const __half2 v0 = *reinterpret_cast<const __half2 *>(&rv.x);
                         const __half2 v1 = *reinterpret_cast<const __half2 *>(&rv.y);
@@ -793,14 +804,21 @@ namespace llaminar2
             bool aborted = false;
             if (live_elements >= kBulk128MinFP16Elements)
             {
+                // Bulk256: all 256 threads stream 16B each = 4,096 B/chunk = 1,024 FP16 pairs (100% of each block's 4KB inbox slice).
+                constexpr std::size_t kBulk256PairsPerChunk = 2u * kLLPacketsPerBlock;
+                const std::size_t total_bulk_chunks =
+                    (live_pairs + kBulk256PairsPerChunk - 1u) / kBulk256PairsPerChunk;
+                if (std::size_t(blockIdx.x) >= total_bulk_chunks)
+                    return;
+
                 const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-                for (std::size_t chunk = blockIdx.x; chunk < total_chunks; chunk += gridDim.x)
+                for (std::size_t chunk = blockIdx.x; chunk < total_bulk_chunks; chunk += gridDim.x)
                 {
                     epoch = nextEpoch(epoch);
                     const std::size_t slot_base = (epoch & 1u) * std::size_t(layout.participants) * ll_stride;
-                    const std::size_t pair_base = chunk * kLLPacketsPerBlock + std::size_t(threadIdx.x) * 4u;
+                    const std::size_t pair_base = chunk * kBulk256PairsPerChunk + std::size_t(threadIdx.x) * 4u;
                     const std::size_t elem_base = pair_base * 2u;
-                    const bool active = (threadIdx.x < 128u) && (pair_base < live_pairs);
+                    const bool active = (pair_base < live_pairs);
                     const bool full8 = active && (elem_base + 8u <= live_elements);
                     uint4 own_u4 = make_uint4(0u, 0u, 0u, 0u);
                     if (active)
@@ -879,7 +897,7 @@ namespace llaminar2
                                     reinterpret_cast<std::uint64_t *>(own.inbox) +
                                     slot_base + std::size_t(peer) * ll_stride + inbox_block_base);
                                 rv = loadRelaxedSysU128(src + threadIdx.x);
-                                storeRelaxedSysU128(src + threadIdx.x, zero4);
+                                storeRelaxedGpuU128(src + threadIdx.x, zero4);
                             }
                             const __half2 v0 = *reinterpret_cast<const __half2 *>(&rv.x);
                             const __half2 v1 = *reinterpret_cast<const __half2 *>(&rv.y);
@@ -920,7 +938,7 @@ namespace llaminar2
                     if (payload_bytes)
                         atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(__half) * (layout.participants - 1)));
                     if (metadata_bytes)
-                        atomicAdd(metadata_bytes, static_cast<unsigned long long>(total_chunks * sizeof(std::uint64_t) * (layout.participants - 1)));
+                        atomicAdd(metadata_bytes, static_cast<unsigned long long>(total_bulk_chunks * sizeof(std::uint64_t) * (layout.participants - 1)));
                 }
                 return;
             }
