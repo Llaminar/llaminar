@@ -20,13 +20,38 @@
       {
         "pattern": "ROCmPeerPushReductionKernels.hip",
         "max_text_bytes": 32768,
-        "reason": "Hot decode cross-rank PeerPush kernels must fit inside a single 32 KB gfx906/gfx1100 L1I cache."
+        "forbid_private_memory": true,
+        "reason": "Hot decode cross-rank PeerPush kernels must fit inside a single 32 KB gfx906/gfx1100 L1I cache with zero private memory (measured max 27.05 KB, 0 B private)."
       },
       {
         "pattern": "ROCmGroupedVerifierMTPInputMix.hip",
         "max_text_bytes": 98304,
         "forbid_private_memory": true,
         "reason": "Hot decode MTP input-mix kernels must stay compact with zero private memory."
+      },
+      {
+        "pattern": "ROCmGroupedVerifierQSAShardFast.hip",
+        "max_text_bytes": 98304,
+        "forbid_private_memory": true,
+        "reason": "Hot grouped-verifier QSA/DenseFA fast shards must stay L1I-compact with zero private memory (measured max 60.12 KB, Compact8/DenseFA <= 32.32 KB)."
+      },
+      {
+        "pattern": "ROCmGroupedVerifierGDNShardQ*.hip",
+        "max_text_bytes": 98304,
+        "forbid_private_memory": true,
+        "reason": "Hot grouped-verifier GDN specialized shards must stay compact with zero private memory (measured max 75.50 KB, Compact8 <= 45.15 KB)."
+      },
+      {
+        "pattern": "ROCmGroupedVerifierHCFFNShardQ*.hip",
+        "max_text_bytes": 163840,
+        "forbid_private_memory": true,
+        "reason": "Hot grouped-verifier HC/FFN Q-codebook shards must stay compact with zero private memory (measured max 130.05 KB, Compact8/M1Q8 <= 61.80 KB)."
+      },
+      {
+        "pattern": "ROCmGroupedVerifierHCFFNShardIQ*.hip",
+        "max_text_bytes": 163840,
+        "forbid_private_memory": true,
+        "reason": "Hot grouped-verifier HC/FFN IQ-codebook shards must stay compact with zero private memory (measured max 127.43 KB)."
       }
     ]
   },
