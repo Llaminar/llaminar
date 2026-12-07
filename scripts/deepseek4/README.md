@@ -8,6 +8,7 @@ explicit checkpoint and original fixture.
 | File | Purpose |
 |---|---|
 | `make_tiny_checkpoint.py` | Writes a tiny random checkpoint in DeepSeek's original layout (FP8 e4m3 128x128 blocks + UE8M0 scales, MXFP4 routed experts, BF16/F32 small tensors, vision tower + aligner) with the real tokenizer, from the production `config.json`. |
+| `slice_gguf_layers.py` | Writes a single-file GGUF holding the first N main layers of a (split) DeepSeek-V4 GGUF, keeping every kept tensor byte for byte; used to produce small runnable test models on hosts that cannot admit the full checkpoint. |
 | `llamacpp_dump.cpp` | llama.cpp oracle: prefill + greedy decode, writing selected graph tensors (regex on ggml node names) and last-row logits as `.npy`. |
 | `compare_reference_llamacpp.py` | Compares `python/reference/deepseek4.py` against a llama.cpp dump (per-step logits, per-layer prefill stages). |
 | `gguf_remote_types.py` | Lists tensor types of remote GGUF shards with HTTP range reads only (no download). |
@@ -37,6 +38,26 @@ observed tenth-token divergence. The warm lifetime also checks a repeated
 same-image hit and a mirrored-image miss. Both servers must retire physical
 CUDA allocations to zero. This explicit real-model test is not a model-free
 preflight check, logits comparison, or RAM/disk qualification.
+
+## Layer slice tool
+
+`slice_gguf_layers.py` writes one single-file GGUF holding the first N main
+layers of a (split) DeepSeek-V4 GGUF:
+
+```bash
+python scripts/deepseek4/slice_gguf_layers.py \
+  /models/...-00001-of-00005.gguf dsv4-first6.gguf 6
+```
+
+Kept tensors are copied byte for byte with their original name, shape and
+type; `<arch>.block_count` and the per-layer arrays are cut to N and every
+`split.*` key is dropped, so the result no longer declares shard siblings. A
+receipt JSON next to the output records the source, N and the SHA-256.
+
+**The result is a TEST model, not the released model.** It holds real layer
+shapes and real layer weights, but the output head follows layer N-1 instead
+of the final layer, so its logits are not the released model's and results on
+it must never be presented as real-model accuracy.
 
 ## Tiny model recipe
 

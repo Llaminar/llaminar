@@ -39982,6 +39982,24 @@ if(Python3_FOUND)
     if(TEST V2_Integration_DeepSeek4FrozenPanelReplay)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeek4FrozenPanelReplay)
     endif()
+    # DeepSeek-V4 layer-slice tool: the device-free test writes a small synthetic
+    # split GGUF and proves a slice keeps tensors byte for byte, cuts block_count
+    # and the per-layer arrays to N, drops split.* and rejects invalid plans.
+    add_v2_test(V2_Unit_DeepSeek4SliceGgufLayers
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_slice_gguf_layers.py
+        LABELS "V2;Unit;DeviceFree;Numerics;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;NUMEXPR_NUM_THREADS=1;BLIS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
+    add_v2_test(V2_Integration_DeepSeek4SliceGgufLayers
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_slice_gguf_layers.py
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Numerics;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1;NUMEXPR_NUM_THREADS=1;BLIS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
+    if(TEST V2_Integration_DeepSeek4SliceGgufLayers)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeek4SliceGgufLayers)
+    endif()
     # DeepSeek-V4 chunk-invariance: the published verifier and byte comparator
     # replay safe and failing authored banks device-free. The full-vocabulary
     # arms themselves require a real model and accelerator; nothing runs them by
