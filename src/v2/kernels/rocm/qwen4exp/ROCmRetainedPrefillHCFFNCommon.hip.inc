@@ -191,7 +191,7 @@
                     alignas(16) int4 pad;
                 };
                 MoEDn16SABlock sA[kMoEKB];        // 2,640 B
-                float2 sMeta[kMoEKB][kMoETM];     //   640 B
+                alignas(16) float2 sMeta[kMoEKB][kMoETM]; // 640 B (16B-aligned pairs for ds_read_b128)
             } comp;
             alignas(16) std::uint16_t sOutDual[2][4][kMoETM][64]; // 16,384 B (disjoint from sA -> multi-pass 0-barrier DualOut!)
             int sSlot[kMoETM];
@@ -417,19 +417,26 @@
         float *__restrict__ C,
         int M, int N, int K, int SK,
         int tile_begin, int tile_end,
-        int total_m_stride)
+        int total_m_stride,
+        int a_bpr_stride = 0,
+        int custom_bid = -1,
+        int custom_gdim = -1)
     {
         constexpr int BM = 64, BN = 64, BPT = 2;
         const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
         const int mTiles = __builtin_amdgcn_readfirstlane((M + BM - 1) >> 6);
+        const int nTiles = __builtin_amdgcn_readfirstlane((N + BN - 1) >> 6);
+        const int mnTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles);
+        const int eff_bid = (custom_bid >= 0) ? custom_bid : static_cast<int>(blockIdx.x);
+        const int eff_gdim = (custom_gdim > 0) ? custom_gdim : static_cast<int>(gridDim.x);
 
         #pragma unroll 1
-        for (int tile = static_cast<int>(blockIdx.x); tile < tile_end; tile += static_cast<int>(gridDim.x))
+        for (int tile = eff_bid; tile < tile_end; tile += eff_gdim)
         {
             if (tile < tile_begin) continue;
             const int local = __builtin_amdgcn_readfirstlane(tile - tile_begin);
-            const int sk_id = __builtin_amdgcn_readfirstlane(local % SK);
-            const int mn = __builtin_amdgcn_readfirstlane(local / SK);
+            const int sk_id = __builtin_amdgcn_readfirstlane((SK > 1 && mnTiles > 0) ? (local / mnTiles) : 0);
+            const int mn = __builtin_amdgcn_readfirstlane((SK > 1 && mnTiles > 0) ? (local - sk_id * mnTiles) : local);
             const int mt = __builtin_amdgcn_readfirstlane(mn % mTiles);
             const int nt = __builtin_amdgcn_readfirstlane(mn / mTiles);
             const int m0 = __builtin_amdgcn_readfirstlane(mt * BM);
@@ -446,7 +453,7 @@
             const auto *as_s = readfirstlanePtr(As);
             const auto *wb_s = readfirstlanePtr(W.payload);
             const auto *ws_s = readfirstlanePtr(W.scales);
-            const std::uint32_t uBpr_q8 = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(bpr));
+            const std::uint32_t uBpr_q8 = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>((a_bpr_stride > 0) ? a_bpr_stride : bpr));
             const std::uint32_t uN_q8 = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
             auto issue = [&](int blk) __attribute__((always_inline)) {
                 const int t = freshTid();
@@ -865,12 +872,16 @@
         float *__restrict__ C,
         int M, int N, int K, int SK,
         int tile_begin, int tile_end,
-        int total_m_stride)
+        int total_m_stride,
+        int a_bpr_stride = 0,
+        int custom_bid = -1,
+        int custom_gdim = -1)
     {
         if constexpr (ShortChunk)
             phaseQ8Gemm32x32K4(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride);
         else
-            phaseQ8Gemm64x64(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride);
+            phaseQ8Gemm64x64(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride,
+                             a_bpr_stride, custom_bid, custom_gdim);
     }
 
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
@@ -899,7 +910,8 @@
         const DeviceNativeQuantisedMatrixDesc &W,
         float *__restrict__ C,
         int M, int N, int K, int SK, int total_m_stride,
-        int tile_begin = 0)
+        int tile_begin = 0,
+        int a_bpr_stride = 0)
     {
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
         if constexpr (GeneralCodebooks)
@@ -933,7 +945,7 @@
 #endif
         const int totalTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(M) * q8NTiles<ShortChunk>(N) * SK);
         phaseQ8GemmDispatch<ShortChunk>(
-            smem, A, As, W, C, M, N, K, SK, tile_begin, tile_begin + totalTiles, total_m_stride);
+            smem, A, As, W, C, M, N, K, SK, tile_begin, tile_begin + totalTiles, total_m_stride, a_bpr_stride);
     }
 
     // =========================================================================
@@ -948,7 +960,8 @@
         float *__restrict__ norm_scales,
         float *__restrict__ inj_partials,
         float *__restrict__ inv_rms_out,
-        bool skip_norm_fp32_store)
+        bool skip_norm_fp32_store,
+        unsigned norm_pad_bytes = 0u)
     {
         using f32x4 = float __attribute__((ext_vector_type(4)));
         const unsigned lane = static_cast<unsigned>(freshTid());
@@ -957,6 +970,7 @@
         const unsigned vh = uH >> 2;
         const std::size_t k4 = static_cast<std::size_t>(4u) * uH;
         const std::size_t vh4 = k4 >> 2;
+        const std::size_t q8_row_stride = ShortChunk ? k4 : (k4 + static_cast<std::size_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(norm_pad_bytes))));
         const bool do_inj_fp32 = (inv.hc_injection.encoding == WeightEncoding::FP32 && inv.hc_injection_out != nullptr);
         const float *w_inj = do_inj_fp32 ? static_cast<const float *>(inv.hc_injection.floating_weights) : nullptr;
         const int total_tasks = live_rows * 4;
@@ -1126,8 +1140,9 @@
                     if (valid)
                     {
                         const float4 *__restrict__ gain4 = reinterpret_cast<const float4 *>(inv.hc_norm_gain + static_cast<std::size_t>(branch) * uH);
-                        std::uint32_t *__restrict__ code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + b0);
-                        float *__restrict__ sc0 = norm_scales + (b0 >> 5);
+                        const std::size_t q8_b0 = ShortChunk ? b0 : (static_cast<std::size_t>(row) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
+                        std::uint32_t *__restrict__ code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + q8_b0);
+                        float *__restrict__ sc0 = norm_scales + (q8_b0 >> 5);
                         const float4 *__restrict__ w_b = w_inj4 + static_cast<std::size_t>(branch) * vh;
                         #pragma unroll
                         for (unsigned k = 0u; k < 5u; ++k)
@@ -1346,10 +1361,11 @@
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                 {
                     const auto *gain4 = reinterpret_cast<const float4 *>(inv.hc_norm_gain + static_cast<std::size_t>(branch) * uH);
-                    auto *code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + b0);
-                    auto *code1 = code0 + vh4;
-                    float *sc0 = norm_scales + (b0 >> 5);
-                    float *sc1 = sc0 + (vh4 >> 3);
+                    const std::size_t q8_b0 = ShortChunk ? b0 : (static_cast<std::size_t>(r0) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
+                    auto *code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + q8_b0);
+                    auto *code1 = ShortChunk ? (code0 + vh4) : (code0 + (q8_row_stride >> 2));
+                    float *sc0 = norm_scales + (q8_b0 >> 5);
+                    float *sc1 = ShortChunk ? (sc0 + (vh4 >> 3)) : (sc0 + (q8_row_stride >> 5));
                     const auto *w_b = w_inj4 + static_cast<std::size_t>(branch) * vh;
 
                     #pragma unroll
@@ -1516,8 +1532,9 @@
 
                 const auto *gain4 = reinterpret_cast<const float4 *>(inv.hc_norm_gain + static_cast<std::size_t>(branch) * uH);
                 auto *norm4 = reinterpret_cast<float4 *>(inv.hc_normalized_out + base);
-                auto *code4 = reinterpret_cast<std::uint32_t *>(norm_q8 + base);
-                float *sc_out = norm_scales + base / 32u;
+                const std::size_t q8_base = ShortChunk ? base : (static_cast<std::size_t>(row) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
+                auto *code4 = reinterpret_cast<std::uint32_t *>(norm_q8 + q8_base);
+                float *sc_out = norm_scales + (q8_base >> 5);
                 const auto *w_inj4 = reinterpret_cast<const float4 *>(w_inj);
                 const std::size_t wv_off = static_cast<std::size_t>(branch) * vh;
                 float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
@@ -1588,11 +1605,12 @@
                 if (lane == 0u) inv_rms_out[task] = inv_rms;
                 const float *gain_b = inv.hc_norm_gain + static_cast<std::size_t>(branch) * uH;
                 float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
+                const std::size_t q8_base = ShortChunk ? base : (static_cast<std::size_t>(row) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
                 for (unsigned c = lane; c < uH; c += kThreads)
                 {
                     const float nv = qwen4exp::branch_norm_native::normalizedElement(inv.trunk_out[base + c], inv_rms, gain_b[c]);
                     if (!skip_norm_fp32_store) inv.hc_normalized_out[base + c] = nv;
-                    quantizeSubgroup32(nv, norm_q8, norm_scales, nullptr, base + c, (base + c) >> 5);
+                    quantizeSubgroup32(nv, norm_q8, norm_scales, nullptr, q8_base + c, (q8_base + c) >> 5);
                     if (do_inj_fp32)
                     {
                         const std::size_t ch4 = static_cast<std::size_t>(branch) * uH + c;
@@ -2095,7 +2113,10 @@
                             {
                                 if (inv.hc_mixed_internal_fp16)
                                 {
-                                    reinterpret_cast<uint32_t *>(inv.hc_mixed_out)[(out_base + gc_h) >> 1] =
+                                    // Pad FP16 row stride by +32 elems (+64 B) inside existing FP32 hc_mixed_out
+                                    // (5,184 B = 81*64 B for H=2560, gcd(81,64)=1 -> 0 GFX9 L1 set conflicts!).
+                                    const std::size_t f16_base = static_cast<std::size_t>(gr) * (static_cast<std::size_t>(uH) + 32u);
+                                    reinterpret_cast<uint32_t *>(inv.hc_mixed_out)[(f16_base + gc_h) >> 1] =
                                         packRouterHalf2(mv.x, mv.y);
                                 }
                                 else
@@ -2396,11 +2417,12 @@
                                 {
                                     if (inv.hc_mixed_internal_fp16)
                                     {
-                                        // L2-cached packed FP16 (2.62 MB fits MI50 8 MB L2, 0-ULP exact to P4a v_dot2_f32_f16!)
+                                        // L2-cached packed FP16 with +32-elem (+64 B) row pad (0 GFX9 L1 set conflicts, 0-ULP exact!).
+                                        const std::size_t f16_base = static_cast<std::size_t>(gr) * (static_cast<std::size_t>(uH) + 32u);
                                         const uint2 pk = make_uint2(
                                             packRouterHalf2(mv.x, mv.y),
                                             packRouterHalf2(mv.z, mv.w));
-                                        *reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(inv.hc_mixed_out) + out_base + gc_h) = pk;
+                                        *reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(inv.hc_mixed_out) + f16_base + gc_h) = pk;
                                     }
                                     else if (uLive <= 128u)
                                     {
@@ -2503,8 +2525,9 @@
                     m = make_float4(m.x * 0.25f, m.y * 0.25f, m.z * 0.25f, m.w * 0.25f);
                     if (inv.hc_mixed_internal_fp16)
                     {
+                        const std::size_t f16_base = static_cast<std::size_t>(row) * (static_cast<std::size_t>(H) + 32u);
                         const uint2 pk = make_uint2(packRouterHalf2(m.x, m.y), packRouterHalf2(m.z, m.w));
-                        reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(inv.hc_mixed_out) + out_base)[i] = pk;
+                        reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(inv.hc_mixed_out) + f16_base)[i] = pk;
                     }
                     else
                     {
@@ -2574,7 +2597,8 @@
         const int kTiles = K / (BK_PAIRS * 2);
         const int mTiles = __builtin_amdgcn_readfirstlane((M + BM - 1) >> 6);
         const int nTiles = __builtin_amdgcn_readfirstlane((N + BN - 1) / BN);
-        const int totalTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * router_sk);
+        const int mnTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles);
+        const int totalTiles = __builtin_amdgcn_readfirstlane(mnTiles * router_sk);
         const int mr = (tid & 15) * 4;
         const int nc = (tid >> 4) * 4;
         const int row64 = tid >> 2;
@@ -2582,14 +2606,20 @@
         const uint16_t *w_f16 = static_cast<const uint16_t *>(inv.router_weights.floating_weights);
         const bool x_f16 = __builtin_amdgcn_readfirstlane(static_cast<int>(inv.hc_mixed_internal_fp16)) != 0;
         const uint16_t *x_f16_ptr = reinterpret_cast<const uint16_t *>(inv.hc_mixed_out);
+        const auto *x_f16_s = readfirstlanePtr(x_f16_ptr);
+        const auto *w_f16_s = readfirstlanePtr(w_f16);
+        const std::uint32_t uK_f16 = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(K));
+        const std::uint32_t uXStride_f16 = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(K + 32));
         auto *sh_x = reinterpret_cast<uint32_t (*)[BK_PAIRS][68]>(smem.router.sA);
         auto *sh_w = reinterpret_cast<uint32_t (*)[BK_PAIRS][68]>(smem.router.sB);
 
         #pragma unroll 1
         for (int tile = static_cast<int>(blockIdx.x); tile < totalTiles; tile += static_cast<int>(gridDim.x))
         {
-            const int sk_id = __builtin_amdgcn_readfirstlane(tile % router_sk);
-            const int mn = __builtin_amdgcn_readfirstlane(tile / router_sk);
+            // Order sk_id slowest so all mTiles*nTiles CTAs sharing a K-slice run concurrently
+            // (1.75 MB working set << 4 MB L2 -> 8x L2 reuse on both x_f16 and w_f16!).
+            const int sk_id = __builtin_amdgcn_readfirstlane((router_sk > 1 && mnTiles > 0) ? (tile / mnTiles) : 0);
+            const int mn = __builtin_amdgcn_readfirstlane((router_sk > 1 && mnTiles > 0) ? (tile - sk_id * mnTiles) : tile);
             const int mt = __builtin_amdgcn_readfirstlane(mn % mTiles);
             const int nt = __builtin_amdgcn_readfirstlane(mn / mTiles);
             const int m0 = __builtin_amdgcn_readfirstlane(mt * BM);
@@ -2603,15 +2633,16 @@
             float4 a0{}, a1{};
             uint4 w4{};
             auto issue = [&](int kt) __attribute__((always_inline)) {
-                const int k_elem = kt * (BK_PAIRS * 2) + kp4 * 2;
+                const std::uint32_t k_elem = static_cast<std::uint32_t>(kt * (BK_PAIRS * 2) + kp4 * 2);
                 const int gm = m0 + row64;
                 const int gn = n0 + row64;
                 if (mFull || gm < M)
                 {
                     if (x_f16)
                     {
-                        // Single L2-cached 16B load (8 FP16 = 4 half2 pairs), 0 pack ops, 0-ULP exact!
-                        const uint4 x4 = *reinterpret_cast<const uint4 *>(x_f16_ptr + static_cast<std::size_t>(gm) * K + k_elem);
+                        // Single L2-cached 16B saddr load (padded +32-elem row stride -> 0 L1 conflicts, 0-ULP exact!)
+                        const std::uint32_t xoff = (static_cast<std::uint32_t>(gm) * uXStride_f16 + k_elem) * 2u;
+                        const uint4 x4 = loadSAddrU4(x_f16_s, xoff);
                         a0 = make_float4(__uint_as_float(x4.x), __uint_as_float(x4.y), __uint_as_float(x4.z), __uint_as_float(x4.w));
                     }
                     else
@@ -2626,7 +2657,10 @@
                     a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
                 if (nFull || gn < N)
-                    w4 = *reinterpret_cast<const uint4 *>(w_f16 + static_cast<std::size_t>(gn) * K + k_elem);
+                {
+                    const std::uint32_t woff = (static_cast<std::uint32_t>(gn) * uK_f16 + k_elem) * 2u;
+                    w4 = loadSAddrU4(w_f16_s, woff);
+                }
                 else
                     w4 = make_uint4(0u, 0u, 0u, 0u);
             };
@@ -2662,18 +2696,25 @@
             {
                 const bool hasNext = (kt + 1 < kt1);
                 if (hasNext) issue(kt + 1);
+                const int mr4 = mr >> 2;
+                const int nc4 = nc >> 2;
+                float4 xfv_cur = smem.router.sA[cur][0][mr4];
+                float4 wfv_cur = smem.router.sB[cur][0][nc4];
                 #pragma unroll 2
                 for (int kk = 0; kk < BK_PAIRS; ++kk)
                 {
-                    const float4 xfv = smem.router.sA[cur][kk][mr >> 2];
-                    const float4 wfv = smem.router.sB[cur][kk][nc >> 2];
-                    const uint32_t xa[4] = {__float_as_uint(xfv.x), __float_as_uint(xfv.y), __float_as_uint(xfv.z), __float_as_uint(xfv.w)};
-                    const uint32_t wb[4] = {__float_as_uint(wfv.x), __float_as_uint(wfv.y), __float_as_uint(wfv.z), __float_as_uint(wfv.w)};
+                    const int kk_n = (kk + 1 < BK_PAIRS) ? (kk + 1) : kk;
+                    const float4 xfv_nxt = smem.router.sA[cur][kk_n][mr4];
+                    const float4 wfv_nxt = smem.router.sB[cur][kk_n][nc4];
+                    const uint32_t xa[4] = {__float_as_uint(xfv_cur.x), __float_as_uint(xfv_cur.y), __float_as_uint(xfv_cur.z), __float_as_uint(xfv_cur.w)};
+                    const uint32_t wb[4] = {__float_as_uint(wfv_cur.x), __float_as_uint(wfv_cur.y), __float_as_uint(wfv_cur.z), __float_as_uint(wfv_cur.w)};
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         #pragma unroll
                         for (int j = 0; j < 4; ++j)
                             acc[i][j] = fdot2RouterPair(xa[i], wb[j], acc[i][j]);
+                    xfv_cur = xfv_nxt;
+                    wfv_cur = wfv_nxt;
                 }
                 if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
             }

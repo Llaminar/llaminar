@@ -456,11 +456,12 @@ namespace
         L.shared_gate_sc_off = off; off += align64(M * (1u + (H / 32u)) * sizeof(float));
         const std::size_t overlay_base = off;
 
-        // Overlay A: HC prefix (inj_partials holds 16 floats/row + 4 inv_rms floats/row = 20 floats/row)
+        // Overlay A: HC prefix (inj_partials holds 16 floats/row + 4 inv_rms floats/row = 20 floats/row;
+        // +64 B/row pad on norm_q8 / +2 floats/row on norm_scales eliminates 16-way GFX9 L1 set conflicts on 4H=10240)
         std::size_t a = overlay_base;
         L.inj_partials_off = a; a += align64(M * 20u * sizeof(float));
-        L.norm_q8_off = a; a += align64(M * 4u * H);
-        L.norm_scales_off = a; a += align64(M * ((4u * H) / 32u) * sizeof(float));
+        L.norm_q8_off = a; a += align64(M * (4u * H + 64u));
+        L.norm_scales_off = a; a += align64(M * (((4u * H) / 32u) + 2u) * sizeof(float));
         const std::size_t max_hc_sk_rows = hcDownSplitKReservedRows(row_cap);
         L.down_partials_off = a; a += align64(max_hc_sk_rows * R * sizeof(float));
         L.down_p_off = a; a += align64(M * R);

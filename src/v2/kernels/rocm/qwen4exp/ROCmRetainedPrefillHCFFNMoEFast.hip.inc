@@ -1414,12 +1414,11 @@
                 ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
             {
                 (void)mins; (void)blk; (void)uN;
-                // 12-bit Q4_K/Q5_K superblock codes are always 4-bit aligned (code_bit_shift in {0, 4}),
-                // so a single 2-byte L1-cached saddr load covers all 12 bits with zero 64-bit math or branches.
+                // Algebraic identity: (3*lin + b) >> 1 == lin + ((lin + b) >> 1) for b in {0,1} (3x 1-cycle VALU, no v_mad_u64_u32!).
                 const std::uint32_t bshift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(layout);
                 const std::uint32_t byte_off = s_delta + ((__builtin_constant_p(bshift) && bshift == 0u)
                     ? (lin + (lin >> 1u))
-                    : ((((lin << 1u) + lin) + (bshift >> 2u)) >> 1u));
+                    : (lin + ((lin + (bshift >> 2u)) >> 1u)));
                 raw.sc_mn = MetaNT
                     ? static_cast<std::uint32_t>(loadSAddrU16UnalignedNT(scales, byte_off))
                     : static_cast<std::uint32_t>(loadSAddrU16Unaligned(scales, byte_off));
@@ -4338,12 +4337,13 @@
                         __syncthreads();
 
                         // Hoist PerBlock vs SuperblockCoded outside the pass/kb hot loop (identical to runColStream)
-                        // so Q5_1/Q4_K/Q5_K each compile to branch-free saddr global_load ISA with zero 64-bit vaddr!
+                        // with UniformLayout=false (w_lay is already wave-uniform via readfirstlane!) so LLVM constant-folds
+                        // Coded==true (bit 7 proven 1) -> ZERO s_bitcmp0 branches, ZERO 64-bit vaddr, ZERO vmcnt(3) kill-switch!
                         auto runDualPasses = [&]<bool Coded>() __attribute__((always_inline)) {
                             const std::uint8_t fixed_lay = Coded ? static_cast<std::uint8_t>(w_lay | 0x80u) : static_cast<std::uint8_t>(0u);
                             FastWeightBlock<DownCB> wcur0{}, wcur1{};
-                            fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT, true>(wp, ws, wm, fixed_lay, col_init, 0u, uN, wcur0);
-                            fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT, true>(wp, ws, wm, fixed_lay, col_init + 256u, 0u, uN, wcur1);
+                            fetchFastWeightBlockPtrsU32<DownCB, true, false, kDnMetaNT, true>(wp, ws, wm, fixed_lay, col_init, 0u, uN, wcur0);
+                            fetchFastWeightBlockPtrsU32<DownCB, true, false, kDnMetaNT, true>(wp, ws, wm, fixed_lay, col_init + 256u, 0u, uN, wcur1);
                             if constexpr (Coded)
                             {
                                 // Reuse dead mn_raw slots for superblock words (-2 VGPRs -> 0B spills on Q5_K DualOut!).
@@ -4368,10 +4368,10 @@
                                     const std::uint32_t kb_base = static_cast<std::uint32_t>(kb) * uN;
                                     const std::uint32_t sb0_cur = Coded ? wcur0.mn_raw : 0u;
                                     const std::uint32_t sb1_cur = Coded ? wcur1.mn_raw : 0u;
-                                    unpackFastWeightBlock<DownCB, true, Coded, false, kDnMetaNT, false, false>(
+                                    unpackFastWeightBlock<DownCB, false, Coded, false, kDnMetaNT, false, false>(
                                         wcur0, wa, sca, mna, wm, fixed_lay, kb_base + colA, static_cast<std::uint32_t>(kb), uN,
                                         Coded, sb0_cur, nullptr, nullptr, nullptr, 0.0f, 0.0f);
-                                    unpackFastWeightBlock<DownCB, true, Coded, false, kDnMetaNT, false, false>(
+                                    unpackFastWeightBlock<DownCB, false, Coded, false, kDnMetaNT, false, false>(
                                         wcur1, wb, scb, mnb, wm, fixed_lay, kb_base + colA + 256u, static_cast<std::uint32_t>(kb), uN,
                                         Coded, sb1_cur, nullptr, nullptr, nullptr, 0.0f, 0.0f);
                                     if constexpr (kFastIsAsym<DownCB>)
@@ -4391,8 +4391,8 @@
                                         const std::uint32_t pf_blk = has_nk ? static_cast<std::uint32_t>(kb + 1) : 0u;
                                         const std::uint32_t pf_col = has_nk ? colA : (colA + static_cast<std::uint32_t>(kChunkCols));
                                         const std::uint32_t pf_lin = pf_blk * uN + pf_col;
-                                        fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT, true>(wp, ws, wm, fixed_lay, pf_lin, pf_blk, uN, wcur0);
-                                        fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT, true>(wp, ws, wm, fixed_lay, pf_lin + 256u, pf_blk, uN, wcur1);
+                                        fetchFastWeightBlockPtrsU32<DownCB, true, false, kDnMetaNT, true>(wp, ws, wm, fixed_lay, pf_lin, pf_blk, uN, wcur0);
+                                        fetchFastWeightBlockPtrsU32<DownCB, true, false, kDnMetaNT, true>(wp, ws, wm, fixed_lay, pf_lin + 256u, pf_blk, uN, wcur1);
                                         if constexpr (Coded)
                                         {
                                             if (!has_nk || static_cast<std::uint32_t>(kb + 1) == dn_sb_split)

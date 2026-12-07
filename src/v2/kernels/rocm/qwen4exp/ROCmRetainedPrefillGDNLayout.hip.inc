@@ -206,15 +206,16 @@ namespace
 
         std::size_t off = 0u;
         L.barrier_off = off; off += kBarrierBytes;
-        L.mixed_q8_off = off; off += align64(M * H);
-        L.mixed_scales_off = off; off += align64(M * (H / 32u) * sizeof(float));
+        L.mixed_q8_off = off; off += align64(M * (H + 64u));
+        L.mixed_scales_off = off; off += align64(M * ((H / 32u) + 2u) * sizeof(float));
         const std::size_t overlay_base = off;
 
-        // Overlay A: HC prefix (inj_partials holds 16 floats/row + 4 inv_rms floats/row = 20 floats/row)
+        // Overlay A: HC prefix (inj_partials holds 16 floats/row + 4 inv_rms floats/row = 20 floats/row;
+        // +64 B/row pad on norm_q8 / +2 floats/row on norm_scales eliminates 16-way GFX9 L1 set conflicts on 4H=10240)
         std::size_t a = overlay_base;
         L.inj_partials_off = a; a += align64(M * 20u * sizeof(float));
-        L.norm_q8_off = a; a += align64(M * 4u * H);
-        L.norm_scales_off = a; a += align64(M * ((4u * H) / 32u) * sizeof(float));
+        L.norm_q8_off = a; a += align64(M * (4u * H + 64u));
+        L.norm_scales_off = a; a += align64(M * (((4u * H) / 32u) + 2u) * sizeof(float));
         const std::size_t max_sk_rows = hcDownSplitKReservedRows(row_cap);
         L.down_partials_off = a; a += align64(max_sk_rows * R * sizeof(float));
         L.down_p_off = a; a += align64(M * R);
@@ -369,24 +370,27 @@ namespace
             alignas(16) float sK[2][16][36]; // 4,608 B
             alignas(16) float sB[2][16][36]; // 4,608 B -> 13,824 B <= 21,504 B!
         } wy_gram32;
-        union
+        struct
         {
-            struct
-            {
-                alignas(16) float4 sS[128][4];         //  8,192 B (incoming S_c[k][v], BV=16 -> 96 CTAs = 1 wave on 4xMI50; W & Q broadcast via quad-DPP!)
-            } a; // 8,192 B <= 21,504 B!
-            struct
-            {
-                alignas(16) float4 sU[64][4];          //  4,096 B (resident U_corr[64][16]; M_c broadcast via quad-DPP!)
-                alignas(16) float4 sK[2][16][32];      // 16,384 B (double-buffered BJ=16 K_dec tile, K[0..15] overlapped with Phase O!)
-            } b; // 4,096 + 16,384 = 20,480 B <= 21,504 B!
-        } wy_state; // 20,480 B (zero-S_hist 0-ULP Quad-DPP BV=16 fused carry + readout, 3 CTAs/CU on gfx906!)
+            alignas(16) float4 sS[128][4];             //  8,192 B (resident S_c[k][v], BV=16 — never overlaid by sU!)
+            alignas(16) float4 sU[64][4];              //  4,096 B (resident U_corr[64][16]; M_c & K_dec broadcast via quad-DPP!)
+            float sDec[64];                            //    256 B (resident exp(g_end - g_j) for zero-LDS Phase B!)
+        } wy_state; // 12,544 B <= 21,504 B (zero-S_hist 0-ULP Quad-DPP BV=16 fused carry + readout, 3 CTAs/CU on gfx906!)
         struct
         {
 #if defined(__GFX9__)
             alignas(16) float4 q_tile[2][8][32]; // 8,192 B
             alignas(16) float4 k_tile[2][8][32]; // 8,192 B
-            float v_tile[2][8][16];              // 1,024 B
+            union
+            {
+                alignas(16) float4 v_tile4[2][8][4]; // 1,024 B (coalesced float4 V loads)
+                alignas(16) float  v_tile[2][8][16]; // 1,024 B
+            };
+            union
+            {
+                alignas(16) float4 o_tile4[2][8][4]; // 1,024 B (double-buffered coalesced float4 O writeback -> 1 barrier/TILE_T!)
+                alignas(16) float  o_tile[2][8][16]; // 1,024 B
+            };
 #else
             alignas(16) float4 q_tile[16][32];
             alignas(16) float4 k_tile[16][32];
@@ -394,7 +398,7 @@ namespace
 #endif
             float g_dec[kSerialThreshold];
             float g_bet[kSerialThreshold];
-        } serial; // 18,944 B (double-buffered 16-lane pure-DPP tiles on GFX9!)
+        } serial; // 19,968 B <= 21,504 B (double-buffered 16-lane pure-DPP tiles + float4 V/O on GFX9!)
         struct
         {
             int32_t sA[16][68];

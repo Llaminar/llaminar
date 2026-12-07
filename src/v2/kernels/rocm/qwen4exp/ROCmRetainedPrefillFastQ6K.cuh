@@ -237,7 +237,8 @@ namespace llaminar2::rocm::prefill_fast_q6k
         float *__restrict__ dst_primary,
         float *__restrict__ dst_gate,
         int M, int N, int K,
-        int split_k, int tile_begin, int tile_end, int total_m_stride)
+        int split_k, int tile_begin, int tile_end, int total_m_stride,
+        int custom_bid = -1, int custom_gdim = -1)
     {
         auto &q6 = *reinterpret_cast<Q6KGemm64x64Shared *>(raw_smem);
         constexpr int BM = 64, BN = 64, BPT = 2;
@@ -245,6 +246,8 @@ namespace llaminar2::rocm::prefill_fast_q6k
         const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(N));
         const unsigned kBlocks = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(K >> 5));
         const unsigned mTiles = __builtin_amdgcn_readfirstlane((uM + BM - 1u) >> 6);
+        const unsigned nTiles = __builtin_amdgcn_readfirstlane((nCols + BN - 1u) >> 6);
+        const unsigned mnTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles);
         const unsigned sk = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(split_k));
         const unsigned qCols = (SplitQGate || dst_gate != nullptr) ? __builtin_amdgcn_readfirstlane(nCols >> 1) : nCols;
 
@@ -271,13 +274,15 @@ namespace llaminar2::rocm::prefill_fast_q6k
         }
 #endif
 
+        const int eff_bid = (custom_bid >= 0) ? custom_bid : static_cast<int>(blockIdx.x);
+        const int eff_gdim = (custom_gdim > 0) ? custom_gdim : static_cast<int>(gridDim.x);
         #pragma unroll 1
-        for (int gtile = static_cast<int>(blockIdx.x); gtile < tile_end; gtile += static_cast<int>(gridDim.x))
+        for (int gtile = eff_bid; gtile < tile_end; gtile += eff_gdim)
         {
             if (gtile < tile_begin) continue;
             const unsigned tile = static_cast<unsigned>(gtile - tile_begin);
-            const unsigned sk_id = __builtin_amdgcn_readfirstlane(sk > 1u ? (tile % sk) : 0u);
-            const unsigned mn = __builtin_amdgcn_readfirstlane(sk > 1u ? (tile / sk) : tile);
+            const unsigned sk_id = __builtin_amdgcn_readfirstlane((sk > 1u && mnTiles > 0u) ? (tile / mnTiles) : 0u);
+            const unsigned mn = __builtin_amdgcn_readfirstlane((sk > 1u && mnTiles > 0u) ? (tile - sk_id * mnTiles) : tile);
             const unsigned rowBase = __builtin_amdgcn_readfirstlane((mn % mTiles) * BM);
             const unsigned colBase = __builtin_amdgcn_readfirstlane((mn / mTiles) * BN);
             const unsigned kBegin = __builtin_amdgcn_readfirstlane((kBlocks * sk_id) / sk);

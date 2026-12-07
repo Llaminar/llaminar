@@ -243,7 +243,8 @@ namespace
         float *__restrict__ norm_scales,
         float *__restrict__ inj_partials,
         float *__restrict__ inv_rms_out,
-        bool skip_norm_fp32_store)
+        bool skip_norm_fp32_store,
+        unsigned norm_pad_bytes = 0u)
     {
         using f32x4 = float __attribute__((ext_vector_type(4)));
         const unsigned lane = static_cast<unsigned>(freshTid());
@@ -252,6 +253,7 @@ namespace
         const unsigned vh = uH >> 2;
         const std::size_t k4 = static_cast<std::size_t>(4u) * uH;
         const std::size_t vh4 = k4 >> 2;
+        const std::size_t q8_row_stride = ShortChunk ? k4 : (k4 + static_cast<std::size_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(norm_pad_bytes))));
         const bool do_inj_fp32 = (inv.injection.encoding == WeightEncoding::FP32 && inv.injection_out != nullptr);
         const float *w_inj = do_inj_fp32 ? static_cast<const float *>(inv.injection.floating_weights) : nullptr;
         const int total_tasks = live_rows * 4;
@@ -418,8 +420,9 @@ namespace
                     if (valid)
                     {
                         const float4 *__restrict__ gain4 = reinterpret_cast<const float4 *>(inv.norm_gain + static_cast<std::size_t>(branch) * uH);
-                        std::uint32_t *__restrict__ code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + b0);
-                        float *__restrict__ sc0 = norm_scales + (b0 >> 5);
+                        const std::size_t q8_b0 = ShortChunk ? b0 : (static_cast<std::size_t>(row) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
+                        std::uint32_t *__restrict__ code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + q8_b0);
+                        float *__restrict__ sc0 = norm_scales + (q8_b0 >> 5);
                         const float4 *__restrict__ w_b = w_inj4 + static_cast<std::size_t>(branch) * vh;
                         #pragma unroll
                         for (unsigned k = 0u; k < 5u; ++k)
@@ -636,10 +639,11 @@ namespace
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                 {
                     const auto *gain4 = reinterpret_cast<const float4 *>(inv.norm_gain + static_cast<std::size_t>(branch) * uH);
-                    auto *code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + b0);
-                    auto *code1 = code0 + vh4;
-                    float *sc0 = norm_scales + (b0 >> 5);
-                    float *sc1 = sc0 + (vh4 >> 3);
+                    const std::size_t q8_b0 = ShortChunk ? b0 : (static_cast<std::size_t>(r0) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
+                    auto *code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + q8_b0);
+                    auto *code1 = ShortChunk ? (code0 + vh4) : (code0 + (q8_row_stride >> 2));
+                    float *sc0 = norm_scales + (q8_b0 >> 5);
+                    float *sc1 = ShortChunk ? (sc0 + (vh4 >> 3)) : (sc0 + (q8_row_stride >> 5));
                     const auto *w_b = w_inj4 + static_cast<std::size_t>(branch) * vh;
 
                     #pragma unroll
@@ -797,8 +801,9 @@ namespace
 
                 const auto *gain4 = reinterpret_cast<const float4 *>(inv.norm_gain + static_cast<std::size_t>(branch) * uH);
                 auto *norm4 = reinterpret_cast<float4 *>(inv.normalized_out + base);
-                auto *code4 = reinterpret_cast<std::uint32_t *>(norm_q8 + base);
-                float *sc_out = norm_scales + (base >> 5);
+                const std::size_t q8_base = ShortChunk ? base : (static_cast<std::size_t>(row) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
+                auto *code4 = reinterpret_cast<std::uint32_t *>(norm_q8 + q8_base);
+                float *sc_out = norm_scales + (q8_base >> 5);
                 const auto *w_inj4 = reinterpret_cast<const float4 *>(w_inj);
                 const std::size_t wv_off = static_cast<std::size_t>(branch) * vh;
                 float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
@@ -869,11 +874,12 @@ namespace
                 if (lane == 0u) inv_rms_out[task] = inv_rms;
                 const float *gain_b = inv.norm_gain + static_cast<std::size_t>(branch) * uH;
                 float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
+                const std::size_t q8_base = ShortChunk ? base : (static_cast<std::size_t>(row) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
                 for (unsigned c = lane; c < uH; c += kThreads)
                 {
                     const float nv = qwen4exp::branch_norm_native::normalizedElement(inv.trunk_out[base + c], inv_rms, gain_b[c]);
                     if (!skip_norm_fp32_store) inv.normalized_out[base + c] = nv;
-                    quantizeSubgroup32(nv, norm_q8, norm_scales, base + c, (base + c) >> 5);
+                    quantizeSubgroup32(nv, norm_q8, norm_scales, q8_base + c, (q8_base + c) >> 5);
                     if (do_inj_fp32)
                     {
                         const std::size_t ch4 = static_cast<std::size_t>(branch) * uH + c;
@@ -989,14 +995,17 @@ namespace
         int M, int N, int K,
         int split_k, int tile_begin, int tile_end, int row_cap,
         const PrefillQSAPreInvocation *kv_inv = nullptr,
-        int kv_old_head = 0)
+        int kv_old_head = 0,
+        int a_bpr_stride = 0)
     {
         constexpr int Rows = 64, Cols = 64, Words = 8, BPT = 2;
         const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(N));
         const unsigned uM = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(M));
         const unsigned kBlocks = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(K >> 5));
+        const unsigned aBpr = __builtin_amdgcn_readfirstlane(static_cast<unsigned>((a_bpr_stride > 0) ? a_bpr_stride : (K >> 5)));
         const unsigned rowTiles = __builtin_amdgcn_readfirstlane((uM + Rows - 1u) >> 6);
         const unsigned colTiles = __builtin_amdgcn_readfirstlane((nCols + Cols - 1u) >> 6);
+        const unsigned mnTiles = __builtin_amdgcn_readfirstlane(rowTiles * colTiles);
         const unsigned sk = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(split_k));
         const unsigned qCols = SplitQGate ? __builtin_amdgcn_readfirstlane(nCols >> 1) : nCols;
 
@@ -1005,8 +1014,8 @@ namespace
         {
             if (gtile < tile_begin) continue;
             const unsigned tile = static_cast<unsigned>(gtile - tile_begin);
-            const unsigned sk_id = __builtin_amdgcn_readfirstlane(sk > 1u ? (tile % sk) : 0u);
-            const unsigned mn = __builtin_amdgcn_readfirstlane(sk > 1u ? (tile / sk) : tile);
+            const unsigned sk_id = __builtin_amdgcn_readfirstlane((sk > 1u && mnTiles > 0u) ? (tile / mnTiles) : 0u);
+            const unsigned mn = __builtin_amdgcn_readfirstlane((sk > 1u && mnTiles > 0u) ? (tile - sk_id * mnTiles) : tile);
             const unsigned rowBase = __builtin_amdgcn_readfirstlane((mn % rowTiles) * Rows);
             const unsigned colBase = __builtin_amdgcn_readfirstlane((mn / rowTiles) * Cols);
             const unsigned kBegin = __builtin_amdgcn_readfirstlane((kBlocks * sk_id) / sk);
@@ -1032,7 +1041,7 @@ namespace
                     const unsigned gm = rowBase + static_cast<unsigned>(idx64);
                     if (kFull && mFull)
                     {
-                        const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(kBlocks) + static_cast<std::uint32_t>(gb);
+                        const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(aBpr) + static_cast<std::uint32_t>(gb);
                         const std::uint32_t aoff = ab * 32u;
                         d0 = loadSAddrU4(ap_s, aoff);
                         d1 = loadSAddrU4(ap_s, aoff + 16u);
@@ -1040,7 +1049,7 @@ namespace
                     }
                     else if (gb < kEnd && gm < uM)
                     {
-                        const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(kBlocks) + static_cast<std::uint32_t>(gb);
+                        const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(aBpr) + static_cast<std::uint32_t>(gb);
                         const std::uint32_t aoff = ab * 32u;
                         d0 = loadSAddrU4(ap_s, aoff);
                         d1 = loadSAddrU4(ap_s, aoff + 16u);
@@ -1540,14 +1549,15 @@ namespace
         int M, int N, int K,
         int split_k, int tile_begin, int tile_end, int row_cap,
         const PrefillQSAPreInvocation *kv_inv = nullptr,
-        int kv_old_head = 0)
+        int kv_old_head = 0,
+        int a_bpr_stride = 0)
     {
         if constexpr (ShortChunk)
             phaseQ8Gemm32x64K2<SplitQGate, DirectFP16V>(smem, a_q8, a_scales, W, dst_primary, dst_gate,
                 M, N, K, split_k, tile_begin, tile_end, row_cap, kv_inv, kv_old_head);
         else
             phaseQ8Gemm64x64<SplitQGate, DirectFP16V>(smem, a_q8, a_scales, W, dst_primary, dst_gate,
-                M, N, K, split_k, tile_begin, tile_end, row_cap, kv_inv, kv_old_head);
+                M, N, K, split_k, tile_begin, tile_end, row_cap, kv_inv, kv_old_head, a_bpr_stride);
     }
 
     template <bool SplitQGate, detail::QSAKernelMode Mode, bool ShortChunk, typename SmemT>
@@ -1559,7 +1569,8 @@ namespace
         float *__restrict__ dst_primary,
         float *__restrict__ dst_gate,
         int M, int N, int K,
-        int split_k, int tile_begin, int tile_end, int row_cap)
+        int split_k, int tile_begin, int tile_end, int row_cap,
+        int a_bpr_stride = 0)
     {
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q6K) && LLAMINAR_PREFILL_QSA_ENABLE_Q6K
         if constexpr (Mode != detail::QSAKernelMode::Q8Only)
@@ -1580,7 +1591,7 @@ namespace
 #endif
         phaseQ8GemmDispatch<SplitQGate, ShortChunk>(
             smem, a_q8, a_scales, W, dst_primary, dst_gate,
-            M, N, K, split_k, tile_begin, tile_end, row_cap);
+            M, N, K, split_k, tile_begin, tile_end, row_cap, nullptr, 0, a_bpr_stride);
     }
 
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
@@ -1681,9 +1692,13 @@ namespace
         const int8_t *__restrict__ rBase, const float *__restrict__ rScBase,
         const float *__restrict__ inv_rms_buf,
         int8_t *__restrict__ mixed_q8,
-        float *__restrict__ mixed_scales)
+        float *__restrict__ mixed_scales,
+        unsigned mixed_pad_bytes = 0u)
     {
         const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
+        const std::size_t q8_mixed_stride = ShortChunk
+            ? static_cast<std::size_t>(H)
+            : (static_cast<std::size_t>(H) + static_cast<std::size_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(mixed_pad_bytes))));
         const int N4 = __builtin_amdgcn_readfirstlane(H * 4);
         const int R = __builtin_amdgcn_readfirstlane(inv.low_rank);
         const int bpr = R >> 5;
@@ -1888,9 +1903,10 @@ namespace
                             addBr(3u, gv3, sum[3][r][0], sum[3][r][1]);
                             const float2 mv = make_float2(acc.x * 0.25f, acc.y * 0.25f);
                             const std::size_t out_base = static_cast<std::size_t>(gr) * uH;
+                            const std::size_t q8_base = static_cast<std::size_t>(gr) * q8_mixed_stride;
                             *reinterpret_cast<float2 *>(inv.mixed_out + out_base + gc_h) = mv;
-                            quantizeFloat2Group16(mv, reinterpret_cast<std::uint16_t *>(mixed_q8 + out_base),
-                                mixed_scales + (out_base >> 5), q_i2, q_blk);
+                            quantizeFloat2Group16(mv, reinterpret_cast<std::uint16_t *>(mixed_q8 + q8_base),
+                                mixed_scales + (q8_base >> 5), q_i2, q_blk);
                         }
                     }
                 }
@@ -2149,8 +2165,9 @@ namespace
                                 {
                                     *reinterpret_cast<float4 *>(inv.mixed_out + out_base + gc_h) = mv;
                                 }
-                                auto *q8_u32 = reinterpret_cast<std::uint32_t *>(mixed_q8 + out_base);
-                                float *sc_out = mixed_scales + (out_base >> 5);
+                                const std::size_t q8_base = static_cast<std::size_t>(gr) * q8_mixed_stride;
+                                auto *q8_u32 = reinterpret_cast<std::uint32_t *>(mixed_q8 + q8_base);
+                                float *sc_out = mixed_scales + (q8_base >> 5);
                                 quantizeFloat4Group8(mv, q8_u32, sc_out, q_i, q_blk);
                             }
                         }
@@ -2169,12 +2186,14 @@ namespace
         const PrefillQSAPreInvocation &inv,
         int live_rows,
         int8_t *__restrict__ mixed_q8,
-        float *__restrict__ mixed_scales)
+        float *__restrict__ mixed_scales,
+        unsigned mixed_pad_bytes = 0u)
     {
         const int tid = freshTid();
         const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
         const int vh = H >> 2;
-        const int bpr = H >> 5;
+        const std::size_t q8_mixed_stride = static_cast<std::size_t>(H) +
+            static_cast<std::size_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(mixed_pad_bytes)));
         const int total_vec = live_rows * vh;
         const int total_ctas = (total_vec + kThreads - 1) / kThreads;
 
@@ -2201,8 +2220,10 @@ namespace
             }
             const float4 mv = make_float4(s.x * 0.25f, s.y * 0.25f, s.z * 0.25f, s.w * 0.25f);
             reinterpret_cast<float4 *>(inv.mixed_out)[vi] = mv;
-            quantizeFloat4Group8(mv, reinterpret_cast<std::uint32_t *>(mixed_q8), mixed_scales,
-                                 vi, static_cast<std::size_t>(row) * bpr + (col4 >> 3));
+            const std::size_t q8_base = static_cast<std::size_t>(row) * q8_mixed_stride;
+            quantizeFloat4Group8(mv, reinterpret_cast<std::uint32_t *>(mixed_q8 + q8_base),
+                                 mixed_scales + (q8_base >> 5),
+                                 static_cast<std::size_t>(col4), static_cast<std::size_t>(col4 >> 3));
         }
     }
 
@@ -2852,7 +2873,8 @@ namespace
         int old_head,
         bool is_k,
         int tile_begin,
-        int tile_end)
+        int tile_end,
+        int a_bpr_stride = 0)
     {
         static_assert(CB == 19 || CB == 8 || CB == 7 || CB == 5);
         constexpr bool kQ8 = (CB == 19);
@@ -2862,6 +2884,7 @@ namespace
         const unsigned uM = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(live_rows));
         const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(W.n));
         const unsigned kBlocks = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(W.k >> 5));
+        const unsigned aBpr = __builtin_amdgcn_readfirstlane(static_cast<unsigned>((a_bpr_stride > 0) ? a_bpr_stride : (W.k >> 5)));
         const unsigned mTiles16 = __builtin_amdgcn_readfirstlane((uM + 15u) >> 4);
         const bool is_k_u = (__builtin_amdgcn_readfirstlane(is_k ? 1 : 0) != 0);
 
@@ -2999,7 +3022,7 @@ namespace
                     std::uint32_t asc = 0u;
                     if (mFull || gm < uM)
                     {
-                        const std::uint32_t ab = gm * kBlocks + gb;
+                        const std::uint32_t ab = gm * aBpr + gb;
                         const std::uint32_t aoff = ab * 32u;
                         a0 = loadSAddrU4(ap_s, aoff);
                         a1 = loadSAddrU4(ap_s, aoff + 16u);
@@ -3604,10 +3627,13 @@ namespace
             (inv.injection.encoding == WeightEncoding::Absent || inv.injection.encoding == WeightEncoding::FP32);
 
         // Phase 1: Previous HC write (optional) + BranchRMSNorm + SingleQ8(norm) + FP32 injection partials
+        const bool pad_norm_q8 = (!GeneralCodebooks && !ShortChunk &&
+            __builtin_amdgcn_readfirstlane(static_cast<int>(inv.hc_down.quantised.codebook_id)) == 19);
+        const unsigned norm_pad_blocks = pad_norm_q8 ? 2u : 0u;
         phase1HCWriteNormQ8Inj<ShortChunk, !GeneralCodebooks>(inv, smem, live_rows,
             reinterpret_cast<int8_t *>(sp(kPreOffNormQ8)),
             reinterpret_cast<float *>(sp(kPreOffNormScales)),
-            inj_partials, inv_rms_buf, skip_norm_fp32_store);
+            inj_partials, inv_rms_buf, skip_norm_fp32_store, norm_pad_blocks * 32u);
         prefillGridSync<0u>(inv.scratch);
 
         // Phase 1b: Injection completion
@@ -3646,8 +3672,9 @@ namespace
             if constexpr (!GeneralCodebooks)
             {
                 const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.low_rank + 63) >> 6) * sk_down;
+                const int norm_bpr_stride = ((inv.hidden * 4) >> 5) + static_cast<int>(norm_pad_blocks);
                 phaseFastDenseGemmDispatch<false, Mode, ShortChunk>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
-                    down_partials, nullptr, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, live_rows);
+                    down_partials, nullptr, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, live_rows, norm_bpr_stride);
             }
             else
             {
@@ -3677,6 +3704,7 @@ namespace
         prefillGridSync<3u>(inv.scratch);
 
         // Phase 3: Fused HC Up Two-Term + ResidualRead + SingleQ8(mixed)
+        constexpr unsigned kMixedPadBlocks = (!ShortChunk && Mode == detail::QSAKernelMode::Q8Only) ? 2u : 0u;
         {
             QSADecoder decoder = makeQSADecoder(inv.iq_tables);
             const bool fused_done = phase3FusedHCUpReadQ8<GeneralCodebooks, ShortChunk>(inv, smem, decoder, live_rows,
@@ -3684,13 +3712,15 @@ namespace
                 reinterpret_cast<const int8_t *>(sp(kPreOffDownR)), reinterpret_cast<const float *>(sp(kPreOffDownRs)),
                 inv_rms_buf,
                 reinterpret_cast<int8_t *>(sp(kPreOffMixedQ8)),
-                reinterpret_cast<float *>(sp(kPreOffMixedScales)));
+                reinterpret_cast<float *>(sp(kPreOffMixedScales)),
+                kMixedPadBlocks * 32u);
             if (!fused_done)
             {
                 prefillGridSync<4u>(inv.scratch);
                 phase3bResidualReadQ8(inv, live_rows,
                     reinterpret_cast<int8_t *>(sp(kPreOffMixedQ8)),
-                    reinterpret_cast<float *>(sp(kPreOffMixedScales)));
+                    reinterpret_cast<float *>(sp(kPreOffMixedScales)),
+                    kMixedPadBlocks * 32u);
             }
         }
         prefillGridSync<5u>(inv.scratch);
@@ -3699,14 +3729,15 @@ namespace
         {
             auto *mixed_q8 = reinterpret_cast<const int8_t *>(sp(kPreOffMixedQ8));
             auto *mixed_scales = reinterpret_cast<const float *>(sp(kPreOffMixedScales));
+            const int mixed_bpr_stride = (inv.hidden >> 5) + static_cast<int>(kMixedPadBlocks);
             const int mTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows));
             const bool term_only = (__builtin_amdgcn_readfirstlane(inv.terminal_row_only ? 1 : 0) != 0);
             const int last_r = __builtin_amdgcn_readfirstlane(live_rows - 1);
             const int q_rows = term_only ? 1 : live_rows;
             const int q_mTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(q_rows));
             const int q_row_cap = term_only ? 1 : inv.row_capacity;
-            const int8_t *q_mixed_q8 = mixed_q8 + (term_only ? static_cast<std::size_t>(last_r) * inv.hidden : 0u);
-            const float *q_mixed_scales = mixed_scales + (term_only ? static_cast<std::size_t>(last_r) * (inv.hidden >> 5) : 0u);
+            const int8_t *q_mixed_q8 = mixed_q8 + (term_only ? static_cast<std::size_t>(last_r) * (static_cast<std::size_t>(mixed_bpr_stride) * 32u) : 0u);
+            const float *q_mixed_scales = mixed_scales + (term_only ? static_cast<std::size_t>(last_r) * static_cast<std::size_t>(mixed_bpr_stride) : 0u);
             float *q_dst = inv.Q + (term_only ? static_cast<std::size_t>(last_r) * (inv.wq.n >> 1) : 0u);
             float *gate_dst = inv.fa_gate + (term_only ? static_cast<std::size_t>(last_r) * (inv.wq.n >> 1) : 0u);
             auto computeDirectKvOldHead = [&]() __attribute__((always_inline)) -> int {
@@ -3723,25 +3754,25 @@ namespace
                 const int k_tiles = mTiles * ((inv.wk.n + 63) >> 6);
                 const int v_tiles = mTiles * ((inv.wv.n + 63) >> 6);
                 phaseQ8GemmDispatch<true, ShortChunk>(smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
-                    q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, q_row_cap);
+                    q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, q_row_cap, nullptr, 0, mixed_bpr_stride);
                 if (inv.direct_fp16_kv_only)
                 {
                     const int kv_old_head = computeDirectKvOldHead();
                     const int kv_direct_tiles = __builtin_amdgcn_readfirstlane(((live_rows + 15) >> 4) * inv.local_kv_heads);
                     phaseDirectKV16x256<19>(inv, smem, mixed_q8, mixed_scales, inv.wk.quantised,
-                        live_rows, kv_old_head, true, q_tiles, q_tiles + kv_direct_tiles);
+                        live_rows, kv_old_head, true, q_tiles, q_tiles + kv_direct_tiles, mixed_bpr_stride);
                     phaseQ8GemmDispatch<false, ShortChunk, true>(smem, mixed_q8, mixed_scales, inv.wv.quantised,
                         nullptr, nullptr, live_rows, inv.wv.n, inv.hidden, 1,
                         q_tiles + kv_direct_tiles, q_tiles + kv_direct_tiles + v_tiles,
-                        inv.row_capacity, &inv, kv_old_head);
+                        inv.row_capacity, &inv, kv_old_head, mixed_bpr_stride);
                     qkv_tiles = q_tiles + kv_direct_tiles + v_tiles;
                 }
                 else
                 {
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wk.quantised,
-                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, q_tiles, q_tiles + k_tiles, inv.row_capacity);
+                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, q_tiles, q_tiles + k_tiles, inv.row_capacity, nullptr, 0, mixed_bpr_stride);
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wv.quantised,
-                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, q_tiles + k_tiles, q_tiles + k_tiles + v_tiles, inv.row_capacity);
+                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, q_tiles + k_tiles, q_tiles + k_tiles + v_tiles, inv.row_capacity, nullptr, 0, mixed_bpr_stride);
                     qkv_tiles = q_tiles + k_tiles + v_tiles;
                 }
             }
@@ -3969,7 +4000,8 @@ namespace
                 if constexpr (!GeneralCodebooks)
                 {
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.qsa_key.quantised,
-                        inv.qsa_key_out, nullptr, live_rows, inv.qsa_key.n, inv.hidden, 1, key_tb, key_tb + kt, inv.row_capacity);
+                        inv.qsa_key_out, nullptr, live_rows, inv.qsa_key.n, inv.hidden, 1, key_tb, key_tb + kt, inv.row_capacity,
+                        nullptr, 0, mixed_bpr_stride);
                 }
                 else
                 {
@@ -4012,7 +4044,8 @@ namespace
                 if constexpr (!GeneralCodebooks)
                 {
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, q_mixed_q8, q_mixed_scales, inv.qsa_query.quantised,
-                        q_idx_out, nullptr, q_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, q_row_cap);
+                        q_idx_out, nullptr, q_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, q_row_cap,
+                        nullptr, 0, mixed_bpr_stride);
                 }
                 else
                 {
@@ -4134,34 +4167,62 @@ namespace
         const int last_r = __builtin_amdgcn_readfirstlane(live_rows - 1);
         const int post_rows = term_only ? 1 : live_rows;
 
-        // Phase 1: Fused sigmoid(fa_gate) * attn_in_out + SingleQ8
+        // Phase 1: Fused sigmoid(fa_gate) * attn_in_out + SingleQ8 (zero integer division!)
         {
             const int tid = freshTid();
             const int F = __builtin_amdgcn_readfirstlane(inv.feature_dim);
             const int vf = F >> 2;
             const int bpr = F >> 5;
-            const int total_vec = post_rows * vf;
-            const int total_ctas = (total_vec + kThreads - 1) / kThreads;
             const std::size_t row_off = term_only ? static_cast<std::size_t>(last_r) * static_cast<std::size_t>(F) : 0u;
             auto *a4 = reinterpret_cast<float4 *>(inv.attn_in_out + row_off);
             const auto *g4 = reinterpret_cast<const float4 *>(inv.fa_gate + row_off);
-            for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+            const int ctas_per_row = (vf + kThreads - 1) / kThreads;
+            const int total_tasks = post_rows * ctas_per_row;
+            if ((vf & (kThreads - 1)) == 0 && (ctas_per_row & (ctas_per_row - 1)) == 0)
             {
-                const int vi = c * kThreads + tid;
-                if (vi >= total_vec) continue;
-                const float4 av = a4[vi];
-                const float4 gv = g4[vi];
-                const float4 out_v = make_float4(
-                    av.x / (1.0f + __expf(-gv.x)),
-                    av.y / (1.0f + __expf(-gv.y)),
-                    av.z / (1.0f + __expf(-gv.z)),
-                    av.w / (1.0f + __expf(-gv.w)));
-                if constexpr (GeneralCodebooks)
-                    a4[vi] = out_v;
-                const int row = vi / vf;
-                const int col4 = vi - row * vf;
-                quantizeFloat4Group8(out_v, reinterpret_cast<std::uint32_t *>(attn_q8), attn_scales,
-                                     vi, static_cast<std::size_t>(row) * bpr + (col4 >> 3));
+                const int cpr_shift = __ffs(ctas_per_row) - 1;
+                const int cpr_mask = ctas_per_row - 1;
+                #pragma unroll 1
+                for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
+                {
+                    const int row = task >> cpr_shift;
+                    const int col4 = ((task & cpr_mask) << 8) + tid;
+                    const int vi = row * vf + col4;
+                    const float4 av = a4[vi];
+                    const float4 gv = g4[vi];
+                    const float4 out_v = make_float4(
+                        av.x / (1.0f + __expf(-gv.x)),
+                        av.y / (1.0f + __expf(-gv.y)),
+                        av.z / (1.0f + __expf(-gv.z)),
+                        av.w / (1.0f + __expf(-gv.w)));
+                    if constexpr (GeneralCodebooks)
+                        a4[vi] = out_v;
+                    quantizeFloat4Group8(out_v, reinterpret_cast<std::uint32_t *>(attn_q8), attn_scales,
+                                         vi, static_cast<std::size_t>(row) * bpr + (col4 >> 3));
+                }
+            }
+            else
+            {
+                const int total_vec = post_rows * vf;
+                const int total_ctas = (total_vec + kThreads - 1) / kThreads;
+                for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+                {
+                    const int vi = c * kThreads + tid;
+                    if (vi >= total_vec) continue;
+                    const float4 av = a4[vi];
+                    const float4 gv = g4[vi];
+                    const float4 out_v = make_float4(
+                        av.x / (1.0f + __expf(-gv.x)),
+                        av.y / (1.0f + __expf(-gv.y)),
+                        av.z / (1.0f + __expf(-gv.z)),
+                        av.w / (1.0f + __expf(-gv.w)));
+                    if constexpr (GeneralCodebooks)
+                        a4[vi] = out_v;
+                    const int row = vi / vf;
+                    const int col4 = vi - row * vf;
+                    quantizeFloat4Group8(out_v, reinterpret_cast<std::uint32_t *>(attn_q8), attn_scales,
+                                         vi, static_cast<std::size_t>(row) * bpr + (col4 >> 3));
+                }
             }
         }
         prefillGridSync<0u>(inv.scratch);
