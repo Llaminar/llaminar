@@ -114,6 +114,28 @@ namespace llaminar2::rocm::prefill_fast_dense
 #endif
     }
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    struct DenseSlcBufferView { __amdgpu_buffer_rsrc_t rsrc; };
+    using DenseSlcRawU4 = std::uint32_t __attribute__((ext_vector_type(4)));
+    __device__ __forceinline__ DenseSlcBufferView makeDenseSlcBufferView(const void *base) noexcept
+    {
+        const auto bits = reinterpret_cast<std::uintptr_t>(base);
+        const std::uint32_t lo = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits)));
+        const std::uint32_t hi = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits >> 32)));
+        void *uniform_base = reinterpret_cast<void *>((static_cast<std::uintptr_t>(hi) << 32) | static_cast<std::uintptr_t>(lo));
+        return {__builtin_amdgcn_make_buffer_rsrc(uniform_base, 0, 0x7FFFFFFFu, 0x00020000u)};
+    }
+    __device__ __forceinline__ uint4 denseSlcLoadU4(DenseSlcBufferView v, std::uint32_t voff) noexcept
+    {
+        const DenseSlcRawU4 r = __builtin_amdgcn_raw_buffer_load_b128(v.rsrc, static_cast<std::int32_t>(voff), 0, 2);
+        return make_uint4(r[0], r[1], r[2], r[3]);
+    }
+    __device__ __forceinline__ std::uint32_t denseSlcLoadU32(DenseSlcBufferView v, std::uint32_t voff) noexcept
+    {
+        return __builtin_amdgcn_raw_buffer_load_b32(v.rsrc, static_cast<std::int32_t>(voff), 0, 2);
+    }
+#endif
+
     __device__ __forceinline__ std::uint8_t loadUniformMetadataLayout(
         const DeviceNativeQuantisedMatrixDesc &W) noexcept
     {
@@ -295,14 +317,22 @@ namespace llaminar2::rocm::prefill_fast_dense
 
             auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
                 const int t = freshTid() ^ aw_flip;
-                const bool kFull = (blkBase + 1u < kEnd);
+                const bool kFull = __builtin_amdgcn_readfirstlane((blkBase + 1u < kEnd) ? 1 : 0) != 0;
                 if (t < 128)
                 {
                     const int bp = t & 1;
                     const int idx64 = t >> 1;
                     const unsigned gb = blkBase + static_cast<unsigned>(bp);
                     const unsigned gm = rowBase + static_cast<unsigned>(idx64);
-                    if ((kFull && mFull) || (gb < kEnd && gm < uM))
+                    if (__builtin_expect(kFull && mFull, 1))
+                    {
+                        const std::uint32_t ab = gm * kBlocks + gb;
+                        const std::uint32_t aoff = ab * 32u;
+                        v0 = loadSAddrU4(ap_s, aoff);
+                        v1 = loadSAddrU4(ap_s, aoff + 16u);
+                        sc_or_sb = loadSAddrU32(as_s, ab * 4u);
+                    }
+                    else if (gb < kEnd && gm < uM)
                     {
                         const std::uint32_t ab = gm * kBlocks + gb;
                         const std::uint32_t aoff = ab * 32u;
@@ -324,8 +354,7 @@ namespace llaminar2::rocm::prefill_fast_dense
                     const int idx64 = lw & 63;
                     const unsigned gb = blkBase + static_cast<unsigned>(bp);
                     const unsigned gn = colBase + static_cast<unsigned>(idx64);
-                    if ((kFull && nFull) || (gb < kEnd && gn < nCols))
-                    {
+                    auto loadW = [&]() __attribute__((always_inline)) {
                         const std::uint32_t wb = gb * nCols + gn;
                         std::uint32_t qh_w = 0u, ws_w = 0u, wm_w = 0u;
                         if constexpr (CB == 7)
@@ -362,7 +391,11 @@ namespace llaminar2::rocm::prefill_fast_dense
                             ws_w = loadSAddrU16(ws_s, wb * 2u);
                         }
                         v1 = make_uint4(qh_w, ws_w, wm_w, 1u);
-                    }
+                    };
+                    if (__builtin_expect(kFull && nFull, 1))
+                        loadW();
+                    else if (gb < kEnd && gn < nCols)
+                        loadW();
                     else
                     {
                         v0 = make_uint4(0u, 0u, 0u, 0u);
@@ -692,7 +725,15 @@ namespace llaminar2::rocm::prefill_fast_dense
                     const int idx32 = t >> 1;
                     const int gb = blkBase + bp_st;
                     const unsigned gm = rowBase + static_cast<unsigned>(idx32);
-                    if ((kFull && mFull) || (gb < b1 && gm < uM))
+                    if (__builtin_expect(kFull && mFull, 1))
+                    {
+                        const std::uint32_t lin = gm * bpr + static_cast<std::uint32_t>(gb);
+                        const std::uint32_t aoff = lin * 32u;
+                        v0 = loadSAddrU4(ap_s, aoff);
+                        v1 = loadSAddrU4(ap_s, aoff + 16u);
+                        sc_or_sb = loadSAddrU32(as_s, lin * 4u);
+                    }
+                    else if (gb < b1 && gm < uM)
                     {
                         const std::uint32_t lin = gm * bpr + static_cast<std::uint32_t>(gb);
                         const std::uint32_t aoff = lin * 32u;
@@ -714,15 +755,20 @@ namespace llaminar2::rocm::prefill_fast_dense
                     const int idx64 = lw & 63;
                     const int gb = blkBase + bp_st;
                     const unsigned gn = colBase + static_cast<unsigned>(idx64);
-                    if ((kFull && nFull) || (gb < b1 && gn < nCols))
-                    {
+                    auto loadW = [&]() __attribute__((always_inline)) {
                         const std::uint32_t wb = static_cast<std::uint32_t>(gb) * nCols + gn;
                         std::uint32_t qh_w = 0u, ws_w = 0u, wm_w = 0u;
                         if constexpr (CB == 7)
                         {
                             const std::uint32_t woff = (wb << 4u) + (wb << 2u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            const auto wpv = makeDenseSlcBufferView(wp_s);
+                            v0 = denseSlcLoadU4(wpv, woff);
+                            qh_w = denseSlcLoadU32(wpv, woff + 16u);
+#else
                             v0 = loadSAddrU4Align4(wp_s, woff);
                             qh_w = loadSAddrU32(wp_s, woff + 16u);
+#endif
                         }
                         else
                         {
@@ -752,7 +798,11 @@ namespace llaminar2::rocm::prefill_fast_dense
                             ws_w = loadSAddrU16(ws_s, wb * 2u);
                         }
                         v1 = make_uint4(qh_w, ws_w, wm_w, 1u);
-                    }
+                    };
+                    if (__builtin_expect(kFull && nFull, 1))
+                        loadW();
+                    else if (gb < b1 && gn < nCols)
+                        loadW();
                     else
                     {
                         v0 = make_uint4(0u, 0u, 0u, 0u);

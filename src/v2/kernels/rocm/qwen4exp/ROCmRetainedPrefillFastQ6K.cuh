@@ -114,6 +114,30 @@ namespace llaminar2::rocm::prefill_fast_q6k
 #endif
     }
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    struct Q6KSlcBufferView { __amdgpu_buffer_rsrc_t rsrc; };
+    using Q6KSlcRawU4 = std::uint32_t __attribute__((ext_vector_type(4)));
+    using Q6KSlcRawU2 = std::uint32_t __attribute__((ext_vector_type(2)));
+    __device__ __forceinline__ Q6KSlcBufferView makeQ6KSlcBufferView(const void *base) noexcept
+    {
+        const auto bits = reinterpret_cast<std::uintptr_t>(base);
+        const std::uint32_t lo = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits)));
+        const std::uint32_t hi = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits >> 32)));
+        void *uniform_base = reinterpret_cast<void *>((static_cast<std::uintptr_t>(hi) << 32) | static_cast<std::uintptr_t>(lo));
+        return {__builtin_amdgcn_make_buffer_rsrc(uniform_base, 0, 0x7FFFFFFFu, 0x00020000u)};
+    }
+    __device__ __forceinline__ uint4 q6kSlcLoadU4(Q6KSlcBufferView v, std::uint32_t voff) noexcept
+    {
+        const Q6KSlcRawU4 r = __builtin_amdgcn_raw_buffer_load_b128(v.rsrc, static_cast<std::int32_t>(voff), 0, 2);
+        return make_uint4(r[0], r[1], r[2], r[3]);
+    }
+    __device__ __forceinline__ uint2 q6kSlcLoadU2(Q6KSlcBufferView v, std::uint32_t voff) noexcept
+    {
+        const Q6KSlcRawU2 r = __builtin_amdgcn_raw_buffer_load_b64(v.rsrc, static_cast<std::int32_t>(voff), 0, 2);
+        return make_uint2(r[0], r[1]);
+    }
+#endif
+
     __device__ __forceinline__ std::uint8_t loadUniformMetadataLayout(
         const DeviceNativeQuantisedMatrixDesc &W) noexcept
     {
@@ -272,14 +296,24 @@ namespace llaminar2::rocm::prefill_fast_q6k
 
             auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
                 const int t = freshTid() ^ aw_flip;
-                const bool kFull = (blkBase + 1u < kEnd);
+                const bool kFull = __builtin_amdgcn_readfirstlane((blkBase + 1u < kEnd) ? 1 : 0) != 0;
                 if (t < 128)
                 {
                     const int bp = t & 1;
                     const int idx64 = t >> 1;
                     const unsigned gb = blkBase + static_cast<unsigned>(bp);
                     const unsigned gm = rowBase + static_cast<unsigned>(idx64);
-                    if ((kFull && mFull) || (gb < kEnd && gm < uM))
+                    // Separate wave-uniform interior arm prevents LLVM from emitting unconditional
+                    // v_mov_b32 0 + s_waitcnt vmcnt(0) before prefetch loads on every K-iteration!
+                    if (__builtin_expect(kFull && mFull, 1))
+                    {
+                        const std::uint32_t ab = gm * kBlocks + gb;
+                        const std::uint32_t aoff = ab * 32u;
+                        v0 = loadSAddrU4(ap_s, aoff);
+                        v1 = loadSAddrU4(ap_s, aoff + 16u);
+                        sc_or_base = loadSAddrU32(as_s, ab * 4u);
+                    }
+                    else if (gb < kEnd && gm < uM)
                     {
                         const std::uint32_t ab = gm * kBlocks + gb;
                         const std::uint32_t aoff = ab * 32u;
@@ -301,7 +335,24 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     const int idx64 = lw & 63;
                     const unsigned gb = blkBase + static_cast<unsigned>(bp);
                     const unsigned gn = colBase + static_cast<unsigned>(idx64);
-                    if ((kFull && nFull) || (gb < kEnd && gn < nCols))
+                    if (__builtin_expect(kFull && nFull, 1))
+                    {
+                        const std::uint32_t wb = gb * nCols + gn;
+                        const std::uint32_t woff = (wb << 4u) + (wb << 3u);
+                        const std::uint32_t cur_sb = (gb + q6_phase) >> 3u;
+                        const bool load_d = (!q6_coded) || (blkBase == kBegin) || (((gb + q6_phase) & 7u) < 2u);
+                        v0 = loadSAddrU4Align4(wp_s, woff);
+                        const uint2 qh01 = loadSAddrU2(wp_s, woff + 16u);
+                        const std::uint32_t ws_val = loadSAddrU16(ws_s, wb * 2u);
+                        std::uint32_t wm_val = 0u;
+                        if (load_d)
+                        {
+                            const std::uint32_t m_idx = q6_coded ? (cur_sb * nCols + gn) : wb;
+                            wm_val = loadSAddrU16(wm_s, m_idx * 2u);
+                        }
+                        v1 = make_uint4(qh01.x, qh01.y, ws_val, wm_val);
+                    }
+                    else if (gb < kEnd && gn < nCols)
                     {
                         const std::uint32_t wb = gb * nCols + gn;
                         const std::uint32_t woff = (wb << 4u) + (wb << 3u);
@@ -803,11 +854,12 @@ namespace llaminar2::rocm::prefill_fast_q6k
                 if (blk + ks < b1)
                 {
 #if defined(__GFX9__)
-                    // Continuous kg=0..7 SW-pipelined 4x4 direct epilogue: 72 VGPRs (0B spills!), 0-ULP exact!
+                    // Continuous kg=0..7 SW-pipelined 4x4 direct epilogue (0B spills, 0-ULP exact).
+                    // Scope as4 locally to each half (1 overlapped ds_read_b128 at kg==7) to save 4 VGPRs!
                     int4 av = q6.sA[cur][ks][0][mr4];
                     int4 bv = q6.sB[cur][ks][0][nc4];
-                    float4 as4{}, bs_lo4{}, bs_hi4{};
                     {
+                        float4 as4{}, bs_lo4{};
                         std::int32_t dot[4][4];
                         #pragma unroll
                         for (int kg = 0; kg < 4; ++kg)
@@ -840,6 +892,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
                                 sum[r][c] = fmaf(af[r] * b_lo[c], static_cast<float>(dot[r][c]), sum[r][c]);
                     }
                     {
+                        float4 as4{}, bs_hi4{};
                         std::int32_t dot[4][4];
                         #pragma unroll
                         for (int kg = 4; kg < 8; ++kg)
@@ -853,6 +906,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
                             else
                             {
                                 bs_hi4 = reinterpret_cast<const float4 *>(q6.sBsHi[cur][ks])[nc4];
+                                as4 = reinterpret_cast<const float4 *>(q6.sAs[cur][ks])[mr4];
                             }
                             const std::int32_t ax[4] = {av.x, av.y, av.z, av.w};
                             const std::int32_t bx[4] = {bv.x, bv.y, bv.z, bv.w};
