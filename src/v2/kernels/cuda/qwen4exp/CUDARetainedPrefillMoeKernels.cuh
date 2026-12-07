@@ -1806,11 +1806,11 @@ namespace llaminar2::cuda::retained_prefill
         }
         __syncthreads();
 
-        // SMEM layout (ALL <= 10,624 B << 17,408 B s_lut8):
+        // SMEM layout (ALL <= 10,624 B << 18,688 B s_lut32):
         //   s_a[2][4][32][8] = 8,192 B (offset     0)
         //   s_sa[2][4][32]   = 1,024 B (offset 8,192)
         //   s_src[32]        =   128 B (offset 9,216)
-        //   s_d32[2][160]    = 1,280 B (offset 9,344 -> end 10,624 B)
+        //   s_d32[2][160]    = 1,280 B (offset 9,344 -> used only by kDualRow=true to keep 0B spills!)
         auto raw_s   = [&]() -> uint8_t *            { return sh.raw; };
         auto get_sa  = [&]() -> int32_t (*)[4][32][8] { return reinterpret_cast<int32_t (*)[4][32][8]>(raw_s()); };
         auto get_ssa = [&]() -> float   (*)[4][32]    { return reinterpret_cast<float   (*)[4][32]>(raw_s() + 8192u); };
@@ -1882,7 +1882,31 @@ namespace llaminar2::cuda::retained_prefill
             float acc0[5][4] = {};
             float acc1[kDualRow ? 5 : 1][kDualRow ? 4 : 1] = {};
             issue_4k_a(0, 0);
-            load_sb_d32(0);
+
+            // kDualRow==false (M<=16): preload my_d[5] + 5-wide cross-K-block rv_p[5] (87 regs -> -97.6 us/L!).
+            // kDualRow==true (17..32): SMEM s_d32 + 1-s-ahead + PRMT (0B spills in ShardIQ2!).
+            float my_d[kDualRow ? 1 : 5];
+            uint64_t rv_p[kDualRow ? 1 : 5];
+            if constexpr (!kDualRow)
+            {
+                const int l_tid = localTid();
+                const int warp = l_tid >> 5, lane = l_tid & 31;
+                const int mat_w = warp >> 2, wcol_base = (warp & 3) * 40, local_col = lane >> 2;
+                const int l_N = sh.args.w_n, col_base = sh.loop_state[4];
+                const uint16_t *wd_base = static_cast<const uint16_t *>(mat_w ? sh.args.w2_mins : sh.args.w_mins);
+                const uint64_t *wp_base = reinterpret_cast<const uint64_t *>(mat_w ? sh.args.w2_payload : sh.args.w_payload);
+#pragma unroll
+                for (int s = 0; s < 5; ++s)
+                {
+                    const int gc = col_base + wcol_base + s * 8 + local_col;
+                    my_d[s] = (gc < l_N) ? (__half2float(__ushort_as_half(__ldg(wd_base + gc))) * 0.125f) : 0.0f;
+                    asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv_p[s]) : "l"(wp_base + min(gc, l_N - 1)));
+                }
+            }
+            else
+            {
+                load_sb_d32(0);
+            }
             cp_async_wait<0>();
             __syncthreads();
 
@@ -1897,8 +1921,26 @@ namespace llaminar2::cuda::retained_prefill
                     issue_4k_a(cur ^ 1, (iter + 1) * 4);
                 if (iter > 0 && (iter & 1) == 0)
                 {
-                    load_sb_d32(iter >> 1);
-                    __syncthreads();
+                    if constexpr (!kDualRow)
+                    {
+                        const int l_tid = localTid();
+                        const int warp = l_tid >> 5, lane = l_tid & 31;
+                        const int mat_w = warp >> 2, wcol_base = (warp & 3) * 40, local_col = lane >> 2;
+                        const int l_N = sh.args.w_n, col_base = sh.loop_state[4];
+                        const uint16_t *wds = static_cast<const uint16_t *>(mat_w ? sh.args.w2_mins : sh.args.w_mins)
+                            + static_cast<std::size_t>(iter >> 1) * l_N;
+#pragma unroll
+                        for (int s = 0; s < 5; ++s)
+                        {
+                            const int gc = col_base + wcol_base + s * 8 + local_col;
+                            my_d[s] = (gc < l_N) ? (__half2float(__ushort_as_half(__ldg(wds + gc))) * 0.125f) : 0.0f;
+                        }
+                    }
+                    else
+                    {
+                        load_sb_d32(iter >> 1);
+                        __syncthreads();
+                    }
                 }
 
                 const int l_tid = localTid();
@@ -1911,18 +1953,15 @@ namespace llaminar2::cuda::retained_prefill
                 const int r0 = local_col, r1 = local_col + 8;
                 const int c0 = group * 2;
                 const int half_b = group & 1;
-                const int my_sh = ((group >> 1) * 8) + (half_b ? 16 : 0);
-                const int row_ld = lane & 15, half_ld = lane >> 4;
-                const int swz_ld = ((row_ld & 1) ^ half_ld) * 4;
+                const int row_ld = lane & 15;
+                const int swz_ld = ((row_ld & 1) ^ (lane >> 4)) * 4;
                 const int l_N = sh.args.w_n;
                 const int col_base = sh.loop_state[4];
-                const uint64_t *__restrict__ wp = reinterpret_cast<const uint64_t *>(mat_w ? sh.args.w2_payload : sh.args.w_payload);
                 const uint32_t *s_lut32 = reinterpret_cast<const uint32_t *>(raw_s() + 18688u);
                 const uint32_t *s_sgn32 = reinterpret_cast<const uint32_t *>(raw_s() + 19712u);
                 const float    *s_oddf  = reinterpret_cast<const float    *>(raw_s() + 20224u);
-                auto *s_a   = get_sa();
-                auto *s_sa  = get_ssa();
-                auto *s_d32 = get_d32();
+                auto *s_a  = get_sa();
+                auto *s_sa = get_ssa();
 
                 const int nk = min(4, l_blocks_k - iter * 4);
 #pragma unroll 1
@@ -1942,35 +1981,65 @@ namespace llaminar2::cuda::retained_prefill
                     const float sa00 = s_sa[cur][kk][r0], sa01 = s_sa[cur][kk][r1];
                     const float sa10 = kDualRow ? s_sa[cur][kk][16 + r0] : 0.0f;
                     const float sa11 = kDualRow ? s_sa[cur][kk][16 + r1] : 0.0f;
-                    const uint64_t *wp_row = wp + static_cast<std::size_t>(blk) * l_N;
 
-                    // 1-s-ahead prefetch (4 regs total vs 20 regs!) -> 0B spills & hidden L1/DRAM latency!
-                    uint64_t rv_cur;
+                    const uint64_t *wp_base = reinterpret_cast<const uint64_t *>(mat_w ? sh.args.w2_payload : sh.args.w_payload);
+                    const uint64_t *wp_cur = wp_base + static_cast<std::size_t>(blk) * l_N;
+                    const uint64_t *wp_n   = wp_cur + l_N;
+                    uint64_t rv_cur = 0u;
+                    if constexpr (kDualRow)
                     {
                         const int gc = min(col_base + wcol_base + local_col, l_N - 1);
-                        asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv_cur) : "l"(wp_row + gc));
+                        asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv_cur) : "l"(wp_cur + gc));
                     }
 #pragma unroll
                     for (int s = 0; s < 5; ++s)
                     {
-                        uint64_t rv_nxt = 0u;
-                        if (s + 1 < 5)
+                        uint32_t rlo, rhi;
+                        uint64_t rv_nxt1 = 0u;
+                        if constexpr (!kDualRow)
                         {
-                            const int gc = min(col_base + wcol_base + (s + 1) * 8 + local_col, l_N - 1);
-                            asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv_nxt) : "l"(wp_row + gc));
+                            rlo = static_cast<uint32_t>(rv_p[s]);
+                            rhi = static_cast<uint32_t>(rv_p[s] >> 32);
+                            // In-place 5-wide cross-K-block prefetch directly into dead rv_p[s] (saves 10 regs!)
+                            if (blk + 1 < l_blocks_k)
+                            {
+                                const int gc = min(col_base + wcol_base + s * 8 + local_col, l_N - 1);
+                                asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv_p[s]) : "l"(wp_n + gc));
+                            }
                         }
-                        const uint32_t rlo = static_cast<uint32_t>(rv_cur);
-                        const uint32_t rhi = static_cast<uint32_t>(rv_cur >> 32);
-                        const uint32_t my_w = s_lut32[(rlo >> my_sh) & 0xffu] | s_sgn32[(rhi >> my_sh) & 0x7fu];
+                        else
+                        {
+                            rlo = static_cast<uint32_t>(rv_cur);
+                            rhi = static_cast<uint32_t>(rv_cur >> 32);
+                            if (s + 1 < 5)
+                            {
+                                const int gc = min(col_base + wcol_base + (s + 1) * 8 + local_col, l_N - 1);
+                                asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv_nxt1) : "l"(wp_cur + gc));
+                            }
+                        }
+                        const uint32_t byte_sel = 0x4440u | static_cast<uint32_t>((group >> 1) + (half_b ? 2 : 0));
+                        const uint32_t b_lo = __byte_perm(rlo, 0u, byte_sel);
+                        const uint32_t b_hi = __byte_perm(rhi, 0u, byte_sel) & 0x7fu;
+                        const uint32_t my_w = s_lut32[b_lo] | s_sgn32[b_hi];
                         const uint32_t ot_w = ptxShflBfly32(my_w, 1);
-                        const uint32_t selA = half_b ? (ot_w >> 16) : (my_w & 0xffffu);
-                        const uint32_t selB = half_b ? (my_w >> 16) : (ot_w & 0xffffu);
-                        const uint32_t bf[2] = { __byte_perm(kPos, kNeg, selA), __byte_perm(kPos, kNeg, selB) };
+                        const uint32_t pA = __byte_perm(my_w, ot_w, half_b ? 0x0076u : 0x0010u);
+                        const uint32_t pB = __byte_perm(my_w, ot_w, half_b ? 0x0032u : 0x0054u);
+                        const uint32_t bf[2] = { __byte_perm(kPos, kNeg, pA), __byte_perm(kPos, kNeg, pB) };
 
                         const uint32_t sc = (((rhi & 0x80808080u) >> 7) * 0x01020408u) >> 24;
-                        const float my_oddf = s_oddf[sc];
-                        const float ws0 = ptxShflIdxF32(my_oddf, c0 * 4) * s_d32[mat_w][wcol_base + s * 8 + c0];
-                        const float ws1 = ptxShflIdxF32(my_oddf, (c0 + 1) * 4) * s_d32[mat_w][wcol_base + s * 8 + c0 + 1];
+                        float ws0, ws1;
+                        if constexpr (!kDualRow)
+                        {
+                            const float my_ws = s_oddf[sc] * my_d[s];
+                            ws0 = ptxShflIdxF32(my_ws, c0 * 4);
+                            ws1 = ptxShflIdxF32(my_ws, (c0 + 1) * 4);
+                        }
+                        else
+                        {
+                            const float my_oddf = s_oddf[sc];
+                            ws0 = ptxShflIdxF32(my_oddf, c0 * 4) * get_d32()[mat_w][wcol_base + s * 8 + c0];
+                            ws1 = ptxShflIdxF32(my_oddf, (c0 + 1) * 4) * get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
+                        }
 
                         int32_t dot0[4] = {0, 0, 0, 0};
                         mma_m16n8k32_s8(dot0, af0, bf);
@@ -1986,8 +2055,8 @@ namespace llaminar2::cuda::retained_prefill
                             acc1[s][1] = fmaf(static_cast<float>(dot1[1]), ws1 * sa10, acc1[s][1]);
                             acc1[s][2] = fmaf(static_cast<float>(dot1[2]), ws0 * sa11, acc1[s][2]);
                             acc1[s][3] = fmaf(static_cast<float>(dot1[3]), ws1 * sa11, acc1[s][3]);
+                            rv_cur = rv_nxt1;
                         }
-                        rv_cur = rv_nxt;
                     }
                 }
                 if (iter + 1 < n_iters)
@@ -2320,8 +2389,8 @@ namespace llaminar2::cuda::retained_prefill
                         const uint32_t my_idx = b_sub | (((b_ex >> (2 * my_sub)) & 3u) << 8);
                         const uint32_t my_w = reinterpret_cast<const uint32_t *>(raw_s() + 18688u)[my_idx];
                         const uint32_t ot_w = ptxShflBfly32(my_w, 1);
-                        const uint32_t mA16 = half_b ? (ot_w >> 16) : (my_w & 0xffffu);
-                        const uint32_t mB16 = half_b ? (my_w >> 16) : (ot_w & 0xffffu);
+                        const uint32_t mA16 = __byte_perm(my_w, ot_w, half_b ? 0x0076u : 0x0010u);
+                        const uint32_t mB16 = __byte_perm(my_w, ot_w, half_b ? 0x0032u : 0x0054u);
                         const uint32_t s4A = half_b ? (b_sgA >> 4) : (b_sgA & 0xfu);
                         const uint32_t s4B = half_b ? (b_sgB >> 4) : (b_sgB & 0xfu);
                         const uint16_t *s_sgn4 = reinterpret_cast<const uint16_t *>(raw_s() + 22784u);

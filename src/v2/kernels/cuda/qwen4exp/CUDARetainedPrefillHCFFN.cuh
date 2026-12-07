@@ -516,13 +516,14 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 
         __shared__ detail::PrefillHCFFNShared sh;
         __shared__ unsigned char *s_scratch_base;
-        __shared__ volatile int s_ctx[3];
+        __shared__ volatile int s_ctx[4];
         if (retained_prefill::localTid() == 0)
         {
             s_scratch_base = static_cast<unsigned char *>(inv.scratch);
             s_ctx[0] = live_rows_init;
             s_ctx[1] = static_cast<int>(blockIdx.x);
             s_ctx[2] = static_cast<int>(gridDim.x);
+            s_ctx[3] = 1;
         }
         __syncthreads();
         const volatile int &live_rows = s_ctx[0];
@@ -695,6 +696,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 grid_sync();
             }
 
+            int r_sk_out = 1;
             if (inv.router_weights.encoding == WeightEncoding::NativeQuantised)
             {
                 if constexpr (kCompat)
@@ -723,9 +725,41 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     inv.router_weights.encoding == WeightEncoding::BF16);
                 if (r_sk > 1)
                 {
-                    grid_sync();
-                    retained_prefill::foldHCDownSplitK(
-                        inv.route_partials, router_logits, live_rows, inv.num_experts, r_sk, cta_id, num_ctas);
+                    if (inv.num_experts <= 512 && inv.top_k <= 16)
+                    {
+                        r_sk_out = r_sk;
+                    }
+                    else
+                    {
+                        grid_sync();
+                        retained_prefill::foldHCDownSplitK(
+                            inv.route_partials, router_logits, live_rows, inv.num_experts, r_sk, cta_id, num_ctas);
+                    }
+                }
+            }
+            else if (!kCompat &&
+                     inv.router_weights.encoding == WeightEncoding::FP32 &&
+                     live_rows >= 16 && inv.num_experts >= 32 && ((inv.hidden & 31) == 0) &&
+                     ((reinterpret_cast<std::uintptr_t>(ffn_in) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(inv.router_weights.floating_weights) & 15u) == 0u))
+            {
+                const int r_max_sk = (inv.top_k * inv.hidden) / max(1, inv.num_experts);
+                const int r_sk = retained_prefill::persistentF32xF32Router64x64TC(
+                    sh.moe.raw, ffn_in, static_cast<const float *>(inv.router_weights.floating_weights),
+                    router_logits, inv.route_partials, r_max_sk,
+                    live_rows, inv.num_experts, inv.hidden, cta_id, num_ctas);
+                if (r_sk > 1)
+                {
+                    if (inv.num_experts <= 512 && inv.top_k <= 16)
+                    {
+                        r_sk_out = r_sk;
+                    }
+                    else
+                    {
+                        grid_sync();
+                        retained_prefill::foldHCDownSplitK(
+                            inv.route_partials, router_logits, live_rows, inv.num_experts, r_sk, cta_id, num_ctas);
+                    }
                 }
             }
             else
@@ -733,10 +767,13 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 retained_prefill::persistentFloatingProjection(
                     ffn_in, inv.router_weights, router_logits, live_rows, cta_id, num_ctas, &sh.imma);
             }
+            if (retained_prefill::localTid() == 0)
+                s_ctx[3] = r_sk_out;
+            __syncthreads();
             grid_sync();
         }
 
-        // Phase 4b: Exact Softmax + Top-K + local expert histogram
+        // Phase 4b: Exact Softmax + Top-K + local expert histogram (fuses Router Split-K fold with 0 extra grid_sync!)
         {
             const int tid = retained_prefill::localTid();
             const int warp = tid >> 5;
@@ -752,18 +789,32 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 // 1-warp-per-row register TopK (0 __syncthreads(), 16 coalesced experts/lane, 0.4 waves on 160 CTAs!)
                 const int n_exp = inv.num_experts;
                 const int top_k = inv.top_k;
+                const int r_sk  = s_ctx[3];
+                const std::size_t split_stride = static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(n_exp);
 #pragma unroll 1
                 for (int row = cta_id * 8 + warp; row < live_rows; row += num_ctas * 8)
                 {
-                    const float *logits = router_logits + static_cast<std::size_t>(row) * n_exp;
+                    const float *logits = (r_sk > 1)
+                        ? (inv.route_partials + static_cast<std::size_t>(row) * n_exp)
+                        : (router_logits + static_cast<std::size_t>(row) * n_exp);
                     float v[16];
                     float rmax = -INFINITY;
 #pragma unroll
                     for (int i = 0; i < 16; ++i)
                     {
                         const int e = i * 32 + static_cast<int>(lane);
-                        v[i] = (e < n_exp) ? logits[e] : -INFINITY;
-                        rmax = fmaxf(rmax, v[i]);
+                        float val = -INFINITY;
+                        if (e < n_exp)
+                        {
+                            val = logits[e];
+                            if (r_sk > 1)
+                            {
+                                for (int ks = 1; ks < r_sk; ++ks)
+                                    val += logits[static_cast<std::size_t>(ks) * split_stride + e];
+                            }
+                        }
+                        v[i] = val;
+                        rmax = fmaxf(rmax, val);
                     }
 #pragma unroll
                     for (int m = 16; m > 0; m >>= 1)

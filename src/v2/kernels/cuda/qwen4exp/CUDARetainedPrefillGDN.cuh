@@ -57,9 +57,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     alignas(16) float mat[64][65]; // 16,640 B (M / L_inv for 64x64 WY chunk)
                     struct
                     {
-                        alignas(16) float sq[64][16]; // 4,096 B (Fused 1-pass TF32 Q*K^T + K*K^T!)
-                        alignas(16) float sk[64][16]; // 4,096 B
-                    } qk;                             // 8,192 B (<= 16,640 B)
+                        alignas(16) float sq[2][64][16]; // 8,192 B (Double-buffered TF32 Q*K^T + K*K^T!)
+                        alignas(16) float sk[2][64][16]; // 8,192 B
+                    } qk;                                // 16,384 B (<= 16,640 B!)
                 } u;                               // 16,640 B
                 alignas(16) float sb[16][68];      //  4,352 B (Step 4 TF32 L_inv*K & L_inv*V, 0 bank conflict!)
                 int ctx[8];                        //     32 B (loop state in SMEM -> 0 live regs across phases!)
@@ -75,32 +75,37 @@ namespace llaminar2::cuda::retained_prefill_gdn
             } rec;
             struct
             {
-                alignas(16) float u_eff[64][36]; //  9,216 B (64 tokens x 32 V-rows, stride 36 bank-conflict-free)
                 union
                 {
                     struct
                     {
-                        alignas(16) float sw[64][16]; // 4,096 B
-                        alignas(16) float sq[64][16]; // 4,096 B
-                        alignas(16) float ss[32][16]; // 2,048 B
-                    } fused;                          // 10,240 B (Fused TF32 W*S^T + Q*S^T in 1 pass!)
+                        alignas(16) float sw[2][64][16]; // 8,192 B (Double-buffered cp.async Step 1+2a!)
+                        alignas(16) float sq[2][64][16]; // 8,192 B (u_eff is DEAD during Step 1+2a!)
+                        alignas(16) float ss[2][32][16]; // 4,096 B
+                    } fused2;                            // 20,480 B
                     struct
                     {
-                        alignas(16) float sa[64][16]; // 4,096 B
-                        alignas(16) float sb[32][16]; // 2,048 B
-                    } ab;                             //  6,144 B
-                    struct
-                    {
-                        alignas(16) float sb[32][16];  // 2,048 B (Fused TF32 Step 3: U_eff*dec_end once for 128 K!)
-                        alignas(16) float sk[128][16]; // 8,192 B (K[0..127] both halves in 1 pass!)
-                    } st3;                             // 10,240 B (== fused size, 0 extra SMEM!)
-                    alignas(16) float ds_tmp[32][68];  //  8,704 B (Step 3 S update transpose buffer)
-                } work;                                // 10,240 B
+                        alignas(16) float u_eff[64][36]; //  9,216 B (64 tokens x 32 V-rows, stride 36 bank-conflict-free)
+                        union
+                        {
+                            struct
+                            {
+                                alignas(16) float sa[2][64][16]; // 8,192 B (Double-buffered cp.async Step 2b!)
+                                alignas(16) float sb[2][32][16]; // 4,096 B
+                            } ab2;                               // 12,288 B -> 9,216 + 12,288 = 21,504 B!
+                            struct
+                            {
+                                alignas(16) float sb[32][16];  // 2,048 B (Fused TF32 Step 3: U_eff*dec_end once for 128 K!)
+                                alignas(16) float sk[128][16]; // 8,192 B (K[0..127] both halves in 1 pass!)
+                            } st3;                             // 10,240 B (direct MMA s_reg kills ds_tmp!)
+                        } work;
+                    } post;                                    // 21,504 B
+                } mem;                                         // 21,504 B
                 alignas(16) float g_cum[64];           //    256 B
                 alignas(16) float dec_end[64];         //    256 B
                 alignas(16) float eg[64];              //    256 B
                 int ctx[8];                            //     32 B (loop state in SMEM -> 0 live regs across phases!)
-            } wy_tc;                                   // 20,256 B (<= 23,552 B!)
+            } wy_tc;                                   // 22,304 B (<= 23,552 B -> 2 CTAs/SM!)
             struct
             {
                 alignas(16) float x[4][128];       // 2,048 B (Fused 1-pass Alpha+Beta input staging)
@@ -111,100 +116,119 @@ namespace llaminar2::cuda::retained_prefill_gdn
         static_assert(sizeof(PrefillGDNShared) <= 23552u,
             "PrefillGDNShared must fit 2 CTAs/SM in 48 KB SMEM on sm_86");
 
-        __device__ __forceinline__ void loadGDNStateSlice32(
+        __device__ __forceinline__ void loadGDNStateSlice32MMA(
             const float *__restrict__ S_head,
             GDNRecurrenceStateLayout layout,
             int sl32,
             int tid,
             int warp,
             int lane,
-            float (&s_stage)[128][17],
-            float4 (&s_reg)[4])
+            float (&s_k64)[64][36],
+            float (&s_reg0)[2][4],
+            float (&s_reg1)[2][4])
         {
             const int v_base = sl32 * 32;
+            const int wm32 = (warp >> 2) * 16;
+            const int wn64 = (warp & 3) * 16;
+            const int group_id = lane >> 2;
+            const int tid_in_group = lane & 3;
+            const int v0 = wm32 + group_id;
+            const int v1 = v0 + 8;
             if (layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
             {
-#pragma unroll 1
-                for (int half = 0; half < 2; ++half)
-                {
+                const int v_sub = (tid & 7) * 4;
+                const int k_sub = tid >> 3; // 0..31
+                auto load_half = [&](int khalf, float (&dst)[2][4]) __attribute__((always_inline)) {
                     __syncthreads();
-#pragma unroll 1
-                    for (int idx = tid; idx < 128 * 16; idx += 256)
-                    {
-                        const int k_idx = idx >> 4;
-                        const int v_sub = idx & 15;
-                        s_stage[k_idx][v_sub] = S_head[static_cast<std::size_t>(k_idx) * 128u + v_base + half * 16 + v_sub];
-                    }
+                    const float4 f0 = *reinterpret_cast<const float4 *>(
+                        S_head + static_cast<std::size_t>(khalf * 64 + k_sub) * 128u + v_base + v_sub);
+                    const float4 f1 = *reinterpret_cast<const float4 *>(
+                        S_head + static_cast<std::size_t>(khalf * 64 + k_sub + 32) * 128u + v_base + v_sub);
+                    *reinterpret_cast<float4 *>(&s_k64[k_sub][v_sub]) = f0;
+                    *reinterpret_cast<float4 *>(&s_k64[k_sub + 32][v_sub]) = f1;
                     __syncthreads();
-                    if ((warp >> 2) == half)
-                    {
-                        const int v0 = (warp & 3) * 4;
-                        const int k0 = lane * 4;
 #pragma unroll
-                        for (int vi = 0; vi < 4; ++vi)
-                            s_reg[vi] = make_float4(
-                                s_stage[k0 + 0][v0 + vi], s_stage[k0 + 1][v0 + vi],
-                                s_stage[k0 + 2][v0 + vi], s_stage[k0 + 3][v0 + vi]);
+                    for (int ni = 0; ni < 2; ++ni)
+                    {
+                        const int kc = wn64 + ni * 8 + tid_in_group * 2;
+                        dst[ni][0] = s_k64[kc + 0][v0]; dst[ni][1] = s_k64[kc + 1][v0];
+                        dst[ni][2] = s_k64[kc + 0][v1]; dst[ni][3] = s_k64[kc + 1][v1];
                     }
-                }
+                };
+                load_half(0, s_reg0);
+                load_half(1, s_reg1);
                 __syncthreads();
             }
             else
             {
 #pragma unroll
-                for (int vi = 0; vi < 4; ++vi)
-                    s_reg[vi] = *reinterpret_cast<const float4 *>(
-                        S_head + static_cast<std::size_t>(v_base + warp * 4 + vi) * 128u + lane * 4);
+                for (int ni = 0; ni < 2; ++ni)
+                {
+                    const int kc = wn64 + ni * 8 + tid_in_group * 2;
+                    const float2 a0 = *reinterpret_cast<const float2 *>(S_head + static_cast<std::size_t>(v_base + v0) * 128u + kc);
+                    const float2 a1 = *reinterpret_cast<const float2 *>(S_head + static_cast<std::size_t>(v_base + v1) * 128u + kc);
+                    s_reg0[ni][0] = a0.x; s_reg0[ni][1] = a0.y; s_reg0[ni][2] = a1.x; s_reg0[ni][3] = a1.y;
+                    const float2 b0 = *reinterpret_cast<const float2 *>(S_head + static_cast<std::size_t>(v_base + v0) * 128u + 64 + kc);
+                    const float2 b1 = *reinterpret_cast<const float2 *>(S_head + static_cast<std::size_t>(v_base + v1) * 128u + 64 + kc);
+                    s_reg1[ni][0] = b0.x; s_reg1[ni][1] = b0.y; s_reg1[ni][2] = b1.x; s_reg1[ni][3] = b1.y;
+                }
             }
         }
 
-        __device__ __forceinline__ void storeGDNStateSlice32(
+        __device__ __forceinline__ void storeGDNStateSlice32MMA(
             float *__restrict__ S_head,
             GDNRecurrenceStateLayout layout,
             int sl32,
             int tid,
             int warp,
             int lane,
-            float (&s_stage)[128][17],
-            const float4 (&s_reg)[4])
+            float (&s_k64)[64][36],
+            const float (&s_reg0)[2][4],
+            const float (&s_reg1)[2][4])
         {
             const int v_base = sl32 * 32;
+            const int wm32 = (warp >> 2) * 16;
+            const int wn64 = (warp & 3) * 16;
+            const int group_id = lane >> 2;
+            const int tid_in_group = lane & 3;
+            const int v0 = wm32 + group_id;
+            const int v1 = v0 + 8;
             if (layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
             {
-#pragma unroll 1
-                for (int half = 0; half < 2; ++half)
-                {
+                const int v_sub = (tid & 7) * 4;
+                const int k_sub = tid >> 3;
+                auto store_half = [&](int khalf, const float (&src)[2][4]) __attribute__((always_inline)) {
                     __syncthreads();
-                    if ((warp >> 2) == half)
-                    {
-                        const int v0 = (warp & 3) * 4;
-                        const int k0 = lane * 4;
 #pragma unroll
-                        for (int vi = 0; vi < 4; ++vi)
-                        {
-                            s_stage[k0 + 0][v0 + vi] = s_reg[vi].x;
-                            s_stage[k0 + 1][v0 + vi] = s_reg[vi].y;
-                            s_stage[k0 + 2][v0 + vi] = s_reg[vi].z;
-                            s_stage[k0 + 3][v0 + vi] = s_reg[vi].w;
-                        }
+                    for (int ni = 0; ni < 2; ++ni)
+                    {
+                        const int kc = wn64 + ni * 8 + tid_in_group * 2;
+                        s_k64[kc + 0][v0] = src[ni][0]; s_k64[kc + 1][v0] = src[ni][1];
+                        s_k64[kc + 0][v1] = src[ni][2]; s_k64[kc + 1][v1] = src[ni][3];
                     }
                     __syncthreads();
-#pragma unroll 1
-                    for (int idx = tid; idx < 128 * 16; idx += 256)
-                    {
-                        const int k_idx = idx >> 4;
-                        const int v_sub = idx & 15;
-                        S_head[static_cast<std::size_t>(k_idx) * 128u + v_base + half * 16 + v_sub] = s_stage[k_idx][v_sub];
-                    }
-                }
+                    *reinterpret_cast<float4 *>(
+                        S_head + static_cast<std::size_t>(khalf * 64 + k_sub) * 128u + v_base + v_sub) =
+                        *reinterpret_cast<const float4 *>(&s_k64[k_sub][v_sub]);
+                    *reinterpret_cast<float4 *>(
+                        S_head + static_cast<std::size_t>(khalf * 64 + k_sub + 32) * 128u + v_base + v_sub) =
+                        *reinterpret_cast<const float4 *>(&s_k64[k_sub + 32][v_sub]);
+                };
+                store_half(0, s_reg0);
+                store_half(1, s_reg1);
                 __syncthreads();
             }
             else
             {
 #pragma unroll
-                for (int vi = 0; vi < 4; ++vi)
-                    *reinterpret_cast<float4 *>(
-                        S_head + static_cast<std::size_t>(v_base + warp * 4 + vi) * 128u + lane * 4) = s_reg[vi];
+                for (int ni = 0; ni < 2; ++ni)
+                {
+                    const int kc = wn64 + ni * 8 + tid_in_group * 2;
+                    *reinterpret_cast<float2 *>(S_head + static_cast<std::size_t>(v_base + v0) * 128u + kc)      = make_float2(s_reg0[ni][0], s_reg0[ni][1]);
+                    *reinterpret_cast<float2 *>(S_head + static_cast<std::size_t>(v_base + v1) * 128u + kc)      = make_float2(s_reg0[ni][2], s_reg0[ni][3]);
+                    *reinterpret_cast<float2 *>(S_head + static_cast<std::size_t>(v_base + v0) * 128u + 64 + kc) = make_float2(s_reg1[ni][0], s_reg1[ni][1]);
+                    *reinterpret_cast<float2 *>(S_head + static_cast<std::size_t>(v_base + v1) * 128u + 64 + kc) = make_float2(s_reg1[ni][2], s_reg1[ni][3]);
+                }
             }
         }
 
@@ -361,7 +385,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         const float x = __ldg(inv.qkv_out + idx);
                         const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(x, w3, bias))));
                         const float silu_y = y / (1.0f + expf(-y));
-                        retained_prefill::stcs_f32(inv.gdn_recurrence_in + idx, silu_y);
+                        // Track 8: skip dead Q/K write to gdn_recurrence_in when fuse_qk=true (recurrence reads q_norm/k_norm + V only!)
                         s0 = s1; s1 = s2; s2 = x;
 
                         float out_v = silu_y;
@@ -775,7 +799,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
 #endif
         }
 
-        /** @brief Phase 6a (Long M >= 32): 5-barrier Exact Hierarchical Block-WY + Native TF32 m16n8k8 (C=64). */
+        /** @brief Phase 6a (Long M >= 32): 3x GQA-dedup + double-buffered TF32 QK + 5-barrier Exact Block-WY (C=64). */
         __device__ __forceinline__ void phase6aWYChunkPrep(
             const PrefillGDNInvocation &inv,
             PrefillGDNShared &sh,
@@ -789,9 +813,124 @@ namespace llaminar2::cuda::retained_prefill_gdn
             auto wy_ptr = [&](int idx) -> float * {
                 return reinterpret_cast<float *>(reinterpret_cast<unsigned char *>(s_scratch_addr) + inv.scratch_off[idx]);
             };
+            const int nchunks = (live_rows + C - 1) / C;
+            const bool dedup_qk =
+                (inv.n_v_heads >= 2 * inv.n_k_heads) &&
+                (inv.attn_output != nullptr) &&
+                (static_cast<std::size_t>(2) * static_cast<std::size_t>(inv.n_k_heads) * static_cast<std::size_t>(nchunks) * (C * C) <=
+                 static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.n_v_heads) * 128u);
+
+            // Sub-phase 6a-0 (when GQA n_v >= 2*n_k): Compute shared Q*K^T & K*K^T ONCE per (kh, cid) into L2-hot attn_output!
+            // Eliminates 3x redundant TF32 Q*K^T + K*K^T GEMMs on Qwen3.8-Flash-Next (n_k=8 vs n_v=24 -> 64 CTAs = 0.4 wave!).
+            if (dedup_qk)
+            {
+                if (retained_prefill::localTid() == 0)
+                {
+                    sh.wy.ctx[0] = cta_id;
+                    sh.wy.ctx[1] = inv.n_k_heads * nchunks;
+                    sh.wy.ctx[2] = nchunks;
+                    sh.wy.ctx[3] = num_ctas;
+                }
+                __syncthreads();
+                float *qk_all = inv.attn_output;
+                float *kk_all = inv.attn_output + static_cast<std::size_t>(inv.n_k_heads) * nchunks * (C * C);
+                const float *q_norm = wy_ptr(10);
+                const float *k_norm = wy_ptr(11);
+                const int n_k = inv.n_k_heads;
+                int tid;
+                asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
+                const int warp = tid >> 5;
+                const int lane = tid & 31;
+                const int group_id = lane >> 2;
+                const int tid_in_group = lane & 3;
+                const int ld_r = tid >> 2;
+                const int ld_c = (tid & 3) * 4;
+                const int swz_ld = ((ld_c >> 2) ^ (ld_r & 3)) << 2;
+                const int w_mr16   = static_cast<int>((0x33322110u >> (warp * 4)) & 3u);
+                const int w_nc_st  = static_cast<int>((0x63030200u >> (warp * 4)) & 7u);
+                const int w_nc_cnt = static_cast<int>((0x23333222u >> (warp * 4)) & 3u);
+#pragma unroll 1
+                for (;;)
+                {
+                    const int task = static_cast<const volatile int *>(sh.wy.ctx)[0];
+                    if (task >= sh.wy.ctx[1])
+                        break;
+                    const int kh = task / nchunks;
+                    const int cid = task - kh * nchunks;
+                    const int t0 = cid * C;
+                    const int clen = min(C, live_rows - t0);
+                    const bool vr = (ld_r < clen);
+                    const std::size_t qk_row_off = (static_cast<std::size_t>(t0 + ld_r) * n_k + kh) * 128u + ld_c;
+
+                    auto issue_qk = [&](int stg, int d0) __attribute__((always_inline)) {
+                        ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
+                            &sh.wy.u.qk.sq[stg][ld_r][swz_ld], vr ? (q_norm + qk_row_off + d0) : q_norm, vr ? 16 : 0);
+                        ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
+                            &sh.wy.u.qk.sk[stg][ld_r][swz_ld], vr ? (k_norm + qk_row_off + d0) : k_norm, vr ? 16 : 0);
+                        ::llaminar2::cuda::prefill::cp_async_commit();
+                    };
+
+                    float acc_qk0[4] = {}, acc_qk1[4] = {}, acc_qk2[4] = {};
+                    float acc_kk0[4] = {}, acc_kk1[4] = {}, acc_kk2[4] = {};
+                    issue_qk(0, 0);
+                    ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                    __syncthreads();
+#pragma unroll 1
+                    for (int di = 0; di < 8; ++di)
+                    {
+                        const int cur = di & 1;
+                        if (di + 1 < 8)
+                            issue_qk(cur ^ 1, (di + 1) * 16);
+#pragma unroll
+                        for (int k8 = 0; k8 < 16; k8 += 8)
+                        {
+                            uint32_t qa[4], ka[4], kb[2];
+                            ldTf32A(qa, sh.wy.u.qk.sq[cur], w_mr16 * 16, k8, lane);
+                            ldTf32A(ka, sh.wy.u.qk.sk[cur], w_mr16 * 16, k8, lane);
+                            ldTf32B(kb, sh.wy.u.qk.sk[cur], (w_nc_st + 0) * 8, k8, lane);
+                            mmaTf32k8(acc_qk0, qa, kb);
+                            mmaTf32k8(acc_kk0, ka, kb);
+                            ldTf32B(kb, sh.wy.u.qk.sk[cur], (w_nc_st + 1) * 8, k8, lane);
+                            mmaTf32k8(acc_qk1, qa, kb);
+                            mmaTf32k8(acc_kk1, ka, kb);
+                            if (w_nc_cnt == 3)
+                            {
+                                ldTf32B(kb, sh.wy.u.qk.sk[cur], (w_nc_st + 2) * 8, k8, lane);
+                                mmaTf32k8(acc_qk2, qa, kb);
+                                mmaTf32k8(acc_kk2, ka, kb);
+                            }
+                        }
+                        if (di + 1 < 8)
+                        {
+                            ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                            __syncthreads();
+                        }
+                    }
+                    float *qk_dst = qk_all + static_cast<std::size_t>(task) * (C * C);
+                    float *kk_dst = kk_all + static_cast<std::size_t>(task) * (C * C);
+                    const int r0 = w_mr16 * 16 + group_id;
+                    const int r1 = r0 + 8;
+                    auto st_raw = [&](int ni, const float (&aqk)[4], const float (&akk)[4]) __attribute__((always_inline)) {
+                        const int c0 = (w_nc_st + ni) * 8 + tid_in_group * 2;
+                        *reinterpret_cast<float2 *>(qk_dst + r0 * C + c0) = make_float2(aqk[0], aqk[1]);
+                        *reinterpret_cast<float2 *>(qk_dst + r1 * C + c0) = make_float2(aqk[2], aqk[3]);
+                        *reinterpret_cast<float2 *>(kk_dst + r0 * C + c0) = make_float2(akk[0], akk[1]);
+                        *reinterpret_cast<float2 *>(kk_dst + r1 * C + c0) = make_float2(akk[2], akk[3]);
+                    };
+                    st_raw(0, acc_qk0, acc_kk0);
+                    st_raw(1, acc_qk1, acc_kk1);
+                    if (w_nc_cnt == 3)
+                        st_raw(2, acc_qk2, acc_kk2);
+                    __syncthreads();
+                    if (tid == 0)
+                        sh.wy.ctx[0] = task + sh.wy.ctx[3];
+                    __syncthreads();
+                }
+                cooperative_groups::this_grid().sync();
+            }
+
             if (retained_prefill::localTid() == 0)
             {
-                const int nchunks = (live_rows + C - 1) / C;
                 sh.wy.ctx[0] = cta_id;             // task
                 sh.wy.ctx[1] = inv.n_v_heads * nchunks; // total_tasks
                 sh.wy.ctx[2] = nchunks;
@@ -807,9 +946,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     break;
                 if (retained_prefill::localTid() == 0)
                 {
-                    const int nchunks = sh.wy.ctx[2];
-                    const int h = task / nchunks;
-                    const int cid = task - h * nchunks;
+                    const int nc = sh.wy.ctx[2];
+                    const int h = task / nc;
+                    const int cid = task - h * nc;
                     const int t0 = cid * C;
                     int kh = (h + inv.global_v_offset) % inv.n_k_heads;
                     if (kh < 0) kh += inv.n_k_heads;
@@ -865,7 +1004,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     __syncthreads();
                 }
 
-                // 2. FUSED 1-pass Native TF32 m16n8k8: Q*K^T (A_intra) AND K*K^T (M) in ONE d0=0..128 pass!
+                // 2. Q*K^T (A_intra) & K*K^T (M): read L2-hot dedup buffers OR run double-buffered TF32 GEMM
                 {
                     int tid;
                     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
@@ -873,59 +1012,96 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     const int lane = tid & 31;
                     const int group_id = lane >> 2;
                     const int tid_in_group = lane & 3;
-                    const int ld_r = tid >> 2;
-                    const int ld_c = (tid & 3) * 4;
-                    const int swz_ld = ((ld_c >> 2) ^ (ld_r & 3)) << 2;
                     const int h = sh.wy.ctx[4];
                     const int cid = sh.wy.ctx[5];
                     const int clen = sh.wy.ctx[6];
                     const int kh = sh.wy.ctx[7];
-                    const int t0 = cid * C;
-                    const int n_k = inv.n_k_heads;
+                    const int nc = sh.wy.ctx[2];
                     const int w_mr16   = static_cast<int>((0x33322110u >> (warp * 4)) & 3u);
                     const int w_nc_st  = static_cast<int>((0x63030200u >> (warp * 4)) & 7u);
                     const int w_nc_cnt = static_cast<int>((0x23333222u >> (warp * 4)) & 3u);
-                    const float *q_norm = wy_ptr(10);
-                    const float *k_norm = wy_ptr(11);
                     float acc_qk0[4] = {}, acc_qk1[4] = {}, acc_qk2[4] = {};
                     float acc_kk0[4] = {}, acc_kk1[4] = {}, acc_kk2[4] = {};
-#pragma unroll 1
-                    for (int d0 = 0; d0 < 128; d0 += 16)
+                    const int r0 = w_mr16 * 16 + group_id;
+                    const int r1 = r0 + 8;
+
+                    if (dedup_qk)
                     {
+                        const std::size_t qk_t = static_cast<std::size_t>(kh) * nc + cid;
+                        const float *qk_src = inv.attn_output + qk_t * (C * C);
+                        const float *kk_src = inv.attn_output + (static_cast<std::size_t>(inv.n_k_heads) * nc + qk_t) * (C * C);
+                        auto ld_raw = [&](int ni, float (&aqk)[4], float (&akk)[4]) __attribute__((always_inline)) {
+                            const int c0 = (w_nc_st + ni) * 8 + tid_in_group * 2;
+                            // Regular coherent loads (NOT __ldg!): attn_output was written in Sub-phase 6a-0 of the same kernel!
+                            const float2 q0 = *reinterpret_cast<const float2 *>(qk_src + r0 * C + c0);
+                            const float2 q1 = *reinterpret_cast<const float2 *>(qk_src + r1 * C + c0);
+                            const float2 k0 = *reinterpret_cast<const float2 *>(kk_src + r0 * C + c0);
+                            const float2 k1 = *reinterpret_cast<const float2 *>(kk_src + r1 * C + c0);
+                            aqk[0] = q0.x; aqk[1] = q0.y; aqk[2] = q1.x; aqk[3] = q1.y;
+                            akk[0] = k0.x; akk[1] = k0.y; akk[2] = k1.x; akk[3] = k1.y;
+                        };
+                        ld_raw(0, acc_qk0, acc_kk0);
+                        ld_raw(1, acc_qk1, acc_kk1);
+                        if (w_nc_cnt == 3)
+                            ld_raw(2, acc_qk2, acc_kk2);
+                    }
+                    else
+                    {
+                        const int ld_r = tid >> 2;
+                        const int ld_c = (tid & 3) * 4;
+                        const int swz_ld = ((ld_c >> 2) ^ (ld_r & 3)) << 2;
+                        const int t0 = cid * C;
+                        const int n_k = inv.n_k_heads;
+                        const float *q_norm = wy_ptr(10);
+                        const float *k_norm = wy_ptr(11);
                         const bool vr = (ld_r < clen);
-                        const std::size_t qk_off = (static_cast<std::size_t>(t0 + ld_r) * n_k + kh) * 128u + d0 + ld_c;
-                        ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(&sh.wy.u.qk.sq[ld_r][swz_ld], vr ? (q_norm + qk_off) : q_norm, vr ? 16 : 0);
-                        ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(&sh.wy.u.qk.sk[ld_r][swz_ld], vr ? (k_norm + qk_off) : k_norm, vr ? 16 : 0);
-                        ::llaminar2::cuda::prefill::cp_async_commit();
+                        const std::size_t qk_row_off = (static_cast<std::size_t>(t0 + ld_r) * n_k + kh) * 128u + ld_c;
+                        auto issue_qk = [&](int stg, int d0) __attribute__((always_inline)) {
+                            ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
+                                &sh.wy.u.qk.sq[stg][ld_r][swz_ld], vr ? (q_norm + qk_row_off + d0) : q_norm, vr ? 16 : 0);
+                            ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
+                                &sh.wy.u.qk.sk[stg][ld_r][swz_ld], vr ? (k_norm + qk_row_off + d0) : k_norm, vr ? 16 : 0);
+                            ::llaminar2::cuda::prefill::cp_async_commit();
+                        };
+                        issue_qk(0, 0);
                         ::llaminar2::cuda::prefill::cp_async_wait<0>();
                         __syncthreads();
-
-#pragma unroll
-                        for (int k8 = 0; k8 < 16; k8 += 8)
+#pragma unroll 1
+                        for (int di = 0; di < 8; ++di)
                         {
-                            uint32_t qa[4], ka[4], kb[2];
-                            ldTf32A(qa, sh.wy.u.qk.sq, w_mr16 * 16, k8, lane);
-                            ldTf32A(ka, sh.wy.u.qk.sk, w_mr16 * 16, k8, lane);
-                            ldTf32B(kb, sh.wy.u.qk.sk, (w_nc_st + 0) * 8, k8, lane);
-                            mmaTf32k8(acc_qk0, qa, kb);
-                            mmaTf32k8(acc_kk0, ka, kb);
-                            ldTf32B(kb, sh.wy.u.qk.sk, (w_nc_st + 1) * 8, k8, lane);
-                            mmaTf32k8(acc_qk1, qa, kb);
-                            mmaTf32k8(acc_kk1, ka, kb);
-                            if (w_nc_cnt == 3)
+                            const int cur = di & 1;
+                            if (di + 1 < 8)
+                                issue_qk(cur ^ 1, (di + 1) * 16);
+#pragma unroll
+                            for (int k8 = 0; k8 < 16; k8 += 8)
                             {
-                                ldTf32B(kb, sh.wy.u.qk.sk, (w_nc_st + 2) * 8, k8, lane);
-                                mmaTf32k8(acc_qk2, qa, kb);
-                                mmaTf32k8(acc_kk2, ka, kb);
+                                uint32_t qa[4], ka[4], kb[2];
+                                ldTf32A(qa, sh.wy.u.qk.sq[cur], w_mr16 * 16, k8, lane);
+                                ldTf32A(ka, sh.wy.u.qk.sk[cur], w_mr16 * 16, k8, lane);
+                                ldTf32B(kb, sh.wy.u.qk.sk[cur], (w_nc_st + 0) * 8, k8, lane);
+                                mmaTf32k8(acc_qk0, qa, kb);
+                                mmaTf32k8(acc_kk0, ka, kb);
+                                ldTf32B(kb, sh.wy.u.qk.sk[cur], (w_nc_st + 1) * 8, k8, lane);
+                                mmaTf32k8(acc_qk1, qa, kb);
+                                mmaTf32k8(acc_kk1, ka, kb);
+                                if (w_nc_cnt == 3)
+                                {
+                                    ldTf32B(kb, sh.wy.u.qk.sk[cur], (w_nc_st + 2) * 8, k8, lane);
+                                    mmaTf32k8(acc_qk2, qa, kb);
+                                    mmaTf32k8(acc_kk2, ka, kb);
+                                }
+                            }
+                            if (di + 1 < 8)
+                            {
+                                ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                                __syncthreads();
                             }
                         }
                         __syncthreads();
                     }
 
                     // Publish A_intra (global) and M (sh.wy.u.mat) after qk union is done!
-                    float *a_dst = wy_ptr(15) + (static_cast<std::size_t>(h) * sh.wy.ctx[2] + cid) * (C * C);
-                    const int r0 = w_mr16 * 16 + group_id;
-                    const int r1 = r0 + 8;
+                    float *a_dst = wy_ptr(15) + (static_cast<std::size_t>(h) * nc + cid) * (C * C);
                     const float g0 = sh.wy.g_cum[r0], g1 = sh.wy.g_cum[r1];
                     const float b0 = sh.wy.beta[r0],  b1 = sh.wy.beta[r1];
                     auto store_ni = [&](int ni, const float (&aqk)[4], const float (&akk)[4]) __attribute__((always_inline)) {
@@ -1045,7 +1221,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     }
                 }
 
-                // 4. Native TF32 m16n8k8 W = L_inv*(b_exp*K) and U0 = L_inv*(beta*V)
+                // 4. Native TF32 m16n8k8 W = L_inv*(b_exp*K) and U0 = L_inv*(beta*V) with 1-iter register prefetch
                 {
                     int tid;
                     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
@@ -1071,37 +1247,29 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     const int j_end = min(clen, wm + 16);
                     const int mr = wm + group_id;
                     const int nc = wn + group_id;
+                    const bool vr = (ld_r < clen);
 #pragma unroll 1
                     for (int pass = 0; pass < 2; ++pass)
                     {
                         float *dst_base = (pass == 0) ? w_dst : u_dst;
+                        const float sc = vr ? ((pass == 0) ? sh.wy.b_exp[ld_r] : sh.wy.beta[ld_r]) : 0.0f;
+                        const float *src_row = vr
+                            ? ((pass == 0)
+                                ? (k_norm + (static_cast<std::size_t>(t0 + ld_r) * n_k + kh) * 128u + ld_c)
+                                : (inv.gdn_recurrence_in + static_cast<std::size_t>(t0 + ld_r) * n_qkv +
+                                   2u * key_span + static_cast<std::size_t>(h) * 128u + ld_c))
+                            : nullptr;
+                        float4 vv = vr ? *reinterpret_cast<const float4 *>(src_row) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll 1
                         for (int d0 = 0; d0 < 128; d0 += 16)
                         {
-                            if (ld_r < clen)
-                            {
-                                const float sc = (pass == 0) ? sh.wy.b_exp[ld_r] : sh.wy.beta[ld_r];
-                                float4 vv;
-                                if (pass == 0)
-                                    vv = __ldg(reinterpret_cast<const float4 *>(
-                                        k_norm + (static_cast<std::size_t>(t0 + ld_r) * n_k + kh) * 128u + d0 + ld_c));
-                                else
-                                    vv = __ldg(reinterpret_cast<const float4 *>(
-                                        inv.gdn_recurrence_in + static_cast<std::size_t>(t0 + ld_r) * n_qkv +
-                                        2u * key_span + static_cast<std::size_t>(h) * 128u + d0 + ld_c));
-                                sh.wy.sb[ld_c + 0][ld_r] = sc * vv.x;
-                                sh.wy.sb[ld_c + 1][ld_r] = sc * vv.y;
-                                sh.wy.sb[ld_c + 2][ld_r] = sc * vv.z;
-                                sh.wy.sb[ld_c + 3][ld_r] = sc * vv.w;
-                            }
-                            else
-                            {
-                                sh.wy.sb[ld_c + 0][ld_r] = 0.0f;
-                                sh.wy.sb[ld_c + 1][ld_r] = 0.0f;
-                                sh.wy.sb[ld_c + 2][ld_r] = 0.0f;
-                                sh.wy.sb[ld_c + 3][ld_r] = 0.0f;
-                            }
+                            sh.wy.sb[ld_c + 0][ld_r] = sc * vv.x;
+                            sh.wy.sb[ld_c + 1][ld_r] = sc * vv.y;
+                            sh.wy.sb[ld_c + 2][ld_r] = sc * vv.z;
+                            sh.wy.sb[ld_c + 3][ld_r] = sc * vv.w;
                             __syncthreads();
+                            if (d0 + 16 < 128 && vr)
+                                vv = *reinterpret_cast<const float4 *>(src_row + d0 + 16);
 
                             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll 1
@@ -1137,11 +1305,12 @@ namespace llaminar2::cuda::retained_prefill_gdn
         }
 
         /**
-         * @brief Phase 6b (Long M >= 32): Fused 1-pass Native TF32 m16n8k8 WY state prop + output.
+         * @brief Phase 6b (Long M >= 32): Double-Buffered 1-Pass Native TF32 WY state prop + output.
          *
-         * Uses 4 V-slices of 32 rows per head (96 CTAs on TP=2 -> 1 wave on 160 CTAs!), keeping
-         * S[32, 128] in 16 FP32 registers/thread and U_eff[64, 32] in SMEM with 0-conflict TF32 ldmatrix.
-         * Verified `2.8e-5` output / `1.56e-4` state max error vs exact serial on `M = 512`, `0B` spills!
+         * Uses 4 V-slices of 32 rows per head (96 CTAs on TP=2 -> 1 wave!), double-buffers Step 1+2a
+         * (overlaying dead `u_eff`) and Step 2b `cp.async`, and keeps `S[32, 128]` directly in Step 3 MMA
+         * C-fragment layout (`s_reg0[2][4]` + `s_reg1[2][4]` = 16 regs) -> eliminates `flush_ds` (-32 barriers
+         * + 0 `ds_tmp` SMEM round-trip!) while remaining 0-ULP bit-identical to single-buffered WY!
          */
         __device__ __forceinline__ void phase6bWYStatePropAndOutput(
             const PrefillGDNInvocation &inv,
@@ -1185,12 +1354,14 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 }
                 __syncthreads();
 
-                float4 s_reg[4];
+                float s_reg0[2][4];
+                float s_reg1[2][4];
                 {
                     int tid;
                     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
                     float *S_head = inv.recurrence_state + static_cast<std::size_t>(sh.wy_tc.ctx[4]) * 128u * 128u;
-                    loadGDNStateSlice32(S_head, inv.state_layout, sh.wy_tc.ctx[5], tid, tid >> 5, tid & 31, sh.s_stage, s_reg);
+                    loadGDNStateSlice32MMA(S_head, inv.state_layout, sh.wy_tc.ctx[5], tid, tid >> 5, tid & 31,
+                                           sh.wy_tc.mem.post.u_eff, s_reg0, s_reg1);
                 }
 
 #pragma unroll 1
@@ -1224,7 +1395,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         __syncthreads();
                     }
 
-                    // 1 + 2a FUSED TF32: U_eff = U0 - W*S^T AND Q*S^T in ONE d0=0..128 pass!
+                    // 1 + 2a DOUBLE-BUFFERED FUSED TF32: U_eff = U0 - W*S^T AND Q*S^T in ONE d0=0..128 pass!
                     float acc_qs[2][4] = {};
                     {
                         int tid;
@@ -1235,48 +1406,85 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         const int tid_in_group = lane & 3;
                         const int wm64 = (warp >> 1) * 16;
                         const int wn32 = (warp & 1) * 16;
+                        const int wm32 = (warp >> 2) * 16;
+                        const int wn64 = (warp & 3) * 16;
+                        const int sv0  = wm32 + group_id;
+                        const int sv1  = sv0 + 8;
                         const int ld_r = tid >> 2;
                         const int ld_c = (tid & 3) * 4;
                         const float *w_chunk = wy_ptr(13) + (static_cast<std::size_t>(h) * live_rows + t0) * 128u;
                         const float *u0_chunk = wy_ptr(14) + (static_cast<std::size_t>(h) * live_rows + t0) * 128u;
                         const float *q_norm = wy_ptr(10);
                         const int swz_ld = ((ld_c >> 2) ^ (ld_r & 3)) << 2;
-                        float acc_ws[2][4] = {};
-#pragma unroll 1
-                        for (int d0 = 0; d0 < 128; d0 += 16)
-                        {
-                            const bool vr = (ld_r < clen);
-                            const float *wi = w_chunk + ld_r * 128 + d0 + ld_c;
-                            const float *qi = q_norm + (static_cast<std::size_t>(t0 + ld_r) * n_k + kh) * 128u + d0 + ld_c;
-                            ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(&sh.wy_tc.work.fused.sw[ld_r][swz_ld], vr ? wi : w_chunk, vr ? 16 : 0);
-                            ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(&sh.wy_tc.work.fused.sq[ld_r][swz_ld], vr ? qi : q_norm, vr ? 16 : 0);
-                            ::llaminar2::cuda::prefill::cp_async_commit();
-                            const int lane_lo = d0 >> 2;
-                            if (lane >= lane_lo && lane < lane_lo + 4)
-                            {
-                                const int ks_off = (lane - lane_lo) * 4;
-#pragma unroll
-                                for (int vi = 0; vi < 4; ++vi)
-                                    stTf32F4(sh.wy_tc.work.fused.ss, warp * 4 + vi, ks_off, s_reg[vi]);
-                            }
-                            ::llaminar2::cuda::prefill::cp_async_wait<0>();
-                            __syncthreads();
+                        const bool vr = (ld_r < clen);
+                        const float *w_row = w_chunk + ld_r * 128 + ld_c;
+                        const float *q_row = q_norm + (static_cast<std::size_t>(t0 + ld_r) * n_k + kh) * 128u + ld_c;
 
+                        auto issue_12a = [&](int stg, int d0) __attribute__((always_inline)) {
+                            ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
+                                &sh.wy_tc.mem.fused2.sw[stg][ld_r][swz_ld], vr ? (w_row + d0) : w_chunk, vr ? 16 : 0);
+                            ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
+                                &sh.wy_tc.mem.fused2.sq[stg][ld_r][swz_ld], vr ? (q_row + d0) : q_norm, vr ? 16 : 0);
+                            ::llaminar2::cuda::prefill::cp_async_commit();
+                            if (wn64 == (d0 & 48))
+                            {
+                                if (d0 < 64)
+                                {
+#pragma unroll
+                                    for (int ni = 0; ni < 2; ++ni)
+                                    {
+                                        const int ck = ni * 8 + tid_in_group * 2;
+                                        const int swz0 = (((ck >> 2) ^ (sv0 & 3)) << 2) | (ck & 2);
+                                        const int swz1 = (((ck >> 2) ^ (sv1 & 3)) << 2) | (ck & 2);
+                                        *reinterpret_cast<float2 *>(&sh.wy_tc.mem.fused2.ss[stg][sv0][swz0]) = make_float2(s_reg0[ni][0], s_reg0[ni][1]);
+                                        *reinterpret_cast<float2 *>(&sh.wy_tc.mem.fused2.ss[stg][sv1][swz1]) = make_float2(s_reg0[ni][2], s_reg0[ni][3]);
+                                    }
+                                }
+                                else
+                                {
+#pragma unroll
+                                    for (int ni = 0; ni < 2; ++ni)
+                                    {
+                                        const int ck = ni * 8 + tid_in_group * 2;
+                                        const int swz0 = (((ck >> 2) ^ (sv0 & 3)) << 2) | (ck & 2);
+                                        const int swz1 = (((ck >> 2) ^ (sv1 & 3)) << 2) | (ck & 2);
+                                        *reinterpret_cast<float2 *>(&sh.wy_tc.mem.fused2.ss[stg][sv0][swz0]) = make_float2(s_reg1[ni][0], s_reg1[ni][1]);
+                                        *reinterpret_cast<float2 *>(&sh.wy_tc.mem.fused2.ss[stg][sv1][swz1]) = make_float2(s_reg1[ni][2], s_reg1[ni][3]);
+                                    }
+                                }
+                            }
+                        };
+
+                        float acc_ws[2][4] = {};
+                        issue_12a(0, 0);
+                        ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                        __syncthreads();
+#pragma unroll 1
+                        for (int di = 0; di < 8; ++di)
+                        {
+                            const int cur = di & 1;
+                            if (di + 1 < 8)
+                                issue_12a(cur ^ 1, (di + 1) * 16);
 #pragma unroll
                             for (int k8 = 0; k8 < 16; k8 += 8)
                             {
                                 uint32_t sb0[2], sb1[2], wa[4], qa[4];
-                                ldTf32B(sb0, sh.wy_tc.work.fused.ss, wn32 + 0, k8, lane);
-                                ldTf32B(sb1, sh.wy_tc.work.fused.ss, wn32 + 8, k8, lane);
-                                ldTf32A(wa, sh.wy_tc.work.fused.sw, wm64, k8, lane);
+                                ldTf32B(sb0, sh.wy_tc.mem.fused2.ss[cur], wn32 + 0, k8, lane);
+                                ldTf32B(sb1, sh.wy_tc.mem.fused2.ss[cur], wn32 + 8, k8, lane);
+                                ldTf32A(wa, sh.wy_tc.mem.fused2.sw[cur], wm64, k8, lane);
                                 mmaTf32k8(acc_ws[0], wa, sb0);
                                 mmaTf32k8(acc_ws[1], wa, sb1);
-                                ldTf32A(qa, sh.wy_tc.work.fused.sq, wm64, k8, lane);
+                                ldTf32A(qa, sh.wy_tc.mem.fused2.sq[cur], wm64, k8, lane);
                                 mmaTf32k8(acc_qs[0], qa, sb0);
                                 mmaTf32k8(acc_qs[1], qa, sb1);
                             }
-                            __syncthreads();
+                            if (di + 1 < 8)
+                            {
+                                ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                                __syncthreads();
+                            }
                         }
+                        __syncthreads();
                         const int r0 = wm64 + group_id;
                         const int r1 = r0 + 8;
                         const float eg0 = sh.wy_tc.eg[r0];
@@ -1286,17 +1494,17 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         {
                             const int c0 = wn32 + ni * 8 + tid_in_group * 2;
                             const int c1 = c0 + 1;
-                            sh.wy_tc.u_eff[r0][c0] = (r0 < clen) ? (u0_chunk[r0 * 128 + v_base + c0] - acc_ws[ni][0]) : 0.0f;
-                            sh.wy_tc.u_eff[r0][c1] = (r0 < clen) ? (u0_chunk[r0 * 128 + v_base + c1] - acc_ws[ni][1]) : 0.0f;
-                            sh.wy_tc.u_eff[r1][c0] = (r1 < clen) ? (u0_chunk[r1 * 128 + v_base + c0] - acc_ws[ni][2]) : 0.0f;
-                            sh.wy_tc.u_eff[r1][c1] = (r1 < clen) ? (u0_chunk[r1 * 128 + v_base + c1] - acc_ws[ni][3]) : 0.0f;
+                            sh.wy_tc.mem.post.u_eff[r0][c0] = (r0 < clen) ? (u0_chunk[r0 * 128 + v_base + c0] - acc_ws[ni][0]) : 0.0f;
+                            sh.wy_tc.mem.post.u_eff[r0][c1] = (r0 < clen) ? (u0_chunk[r0 * 128 + v_base + c1] - acc_ws[ni][1]) : 0.0f;
+                            sh.wy_tc.mem.post.u_eff[r1][c0] = (r1 < clen) ? (u0_chunk[r1 * 128 + v_base + c0] - acc_ws[ni][2]) : 0.0f;
+                            sh.wy_tc.mem.post.u_eff[r1][c1] = (r1 < clen) ? (u0_chunk[r1 * 128 + v_base + c1] - acc_ws[ni][3]) : 0.0f;
                             acc_qs[ni][0] *= eg0; acc_qs[ni][1] *= eg0;
                             acc_qs[ni][2] *= eg1; acc_qs[ni][3] *= eg1;
                         }
                         __syncthreads();
                     }
 
-                    // 2b. O[64, 32] = exp(g_cum)*(Q*S^T) + A_intra[64, 64] * U_eff[64, 32]
+                    // 2b. DOUBLE-BUFFERED O[64, 32] = exp(g_cum)*(Q*S^T) + A_intra[64, 64] * U_eff[64, 32]
                     {
                         int tid;
                         asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
@@ -1313,33 +1521,48 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         const int u_k2 = (tid & 7) * 2;
                         const int swz_u = (((u_k2 >> 2) ^ (u_v & 3)) << 2) | (u_k2 & 3);
                         const int swz_ld = ((ld_c >> 2) ^ (ld_r & 3)) << 2;
-#pragma unroll 1
-                        for (int j0 = 0; j0 < clen; j0 += 16)
-                        {
-                            const bool vr = (ld_r < clen);
+                        const bool vr = (ld_r < clen);
+                        const int n_j = (clen + 15) >> 4;
+
+                        auto issue_2b = [&](int stg, int j0) __attribute__((always_inline)) {
                             ::llaminar2::cuda::prefill::cp_async_cg_16_zfill_128(
-                                &sh.wy_tc.work.ab.sa[ld_r][swz_ld],
+                                &sh.wy_tc.mem.post.work.ab2.sa[stg][ld_r][swz_ld],
                                 vr ? (a_chunk + ld_r * C + j0 + ld_c) : a_chunk, vr ? 16 : 0);
                             ::llaminar2::cuda::prefill::cp_async_commit();
-                            sh.wy_tc.work.ab.sb[u_v][swz_u + 0] = (j0 + u_k2 < clen)     ? sh.wy_tc.u_eff[j0 + u_k2][u_v]     : 0.0f;
-                            sh.wy_tc.work.ab.sb[u_v][swz_u + 1] = (j0 + u_k2 + 1 < clen) ? sh.wy_tc.u_eff[j0 + u_k2 + 1][u_v] : 0.0f;
-                            ::llaminar2::cuda::prefill::cp_async_wait<0>();
-                            __syncthreads();
+                            sh.wy_tc.mem.post.work.ab2.sb[stg][u_v][swz_u + 0] = (j0 + u_k2 < clen)     ? sh.wy_tc.mem.post.u_eff[j0 + u_k2][u_v]     : 0.0f;
+                            sh.wy_tc.mem.post.work.ab2.sb[stg][u_v][swz_u + 1] = (j0 + u_k2 + 1 < clen) ? sh.wy_tc.mem.post.u_eff[j0 + u_k2 + 1][u_v] : 0.0f;
+                        };
+
+                        issue_2b(0, 0);
+                        ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                        __syncthreads();
+#pragma unroll 1
+                        for (int ji = 0; ji < n_j; ++ji)
+                        {
+                            const int cur = ji & 1;
+                            const int j0 = ji * 16;
+                            if (ji + 1 < n_j)
+                                issue_2b(cur ^ 1, (ji + 1) * 16);
                             if (j0 < wm64 + 16)
                             {
 #pragma unroll
                                 for (int k8 = 0; k8 < 16; k8 += 8)
                                 {
                                     uint32_t af[4], bf0[2], bf1[2];
-                                    ldTf32A(af, sh.wy_tc.work.ab.sa, wm64, k8, lane);
-                                    ldTf32B(bf0, sh.wy_tc.work.ab.sb, wn32 + 0, k8, lane);
-                                    ldTf32B(bf1, sh.wy_tc.work.ab.sb, wn32 + 8, k8, lane);
+                                    ldTf32A(af, sh.wy_tc.mem.post.work.ab2.sa[cur], wm64, k8, lane);
+                                    ldTf32B(bf0, sh.wy_tc.mem.post.work.ab2.sb[cur], wn32 + 0, k8, lane);
+                                    ldTf32B(bf1, sh.wy_tc.mem.post.work.ab2.sb[cur], wn32 + 8, k8, lane);
                                     mmaTf32k8(acc_qs[0], af, bf0);
                                     mmaTf32k8(acc_qs[1], af, bf1);
                                 }
                             }
-                            __syncthreads();
+                            if (ji + 1 < n_j)
+                            {
+                                ::llaminar2::cuda::prefill::cp_async_wait<0>();
+                                __syncthreads();
+                            }
                         }
+                        __syncthreads();
                         const int r0 = wm64 + group_id;
                         const int r1 = r0 + 8;
                         if (r0 < clen)
@@ -1364,22 +1587,24 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         }
                     }
 
-                    // 3. Fused 1-pass TF32 State update: S[32, 128] = exp(g_end)*S + (U_eff*dec_end)^T * K[64, 128]
+                    // 3. Fused 1-pass TF32 State update DIRECTLY into register MMA layout s_reg0/s_reg1 (0 flush_ds, 0 ds_tmp!)
                     {
                         int tid;
                         asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
                         const int warp = tid >> 5;
                         const int lane = tid & 31;
-                        const int group_id = lane >> 2;
-                        const int tid_in_group = lane & 3;
                         const int wm32 = (warp >> 2) * 16;
                         const int wn64 = (warp & 3) * 16;
                         const float chunk_dec = expf(sh.wy_tc.g_cum[clen - 1]);
 #pragma unroll
-                        for (int vi = 0; vi < 4; ++vi)
+                        for (int ni = 0; ni < 2; ++ni)
                         {
-                            s_reg[vi].x *= chunk_dec; s_reg[vi].y *= chunk_dec;
-                            s_reg[vi].z *= chunk_dec; s_reg[vi].w *= chunk_dec;
+#pragma unroll
+                            for (int e = 0; e < 4; ++e)
+                            {
+                                s_reg0[ni][e] = __fmul_rn(s_reg0[ni][e], chunk_dec);
+                                s_reg1[ni][e] = __fmul_rn(s_reg1[ni][e], chunk_dec);
+                            }
                         }
                         const int u_v = tid >> 3;
                         const int u_k2 = (tid & 7) * 2;
@@ -1389,73 +1614,71 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         const float *k_norm = wy_ptr(11);
                         float ds0[2][4] = {};
                         float ds1[2][4] = {};
+                        float4 kv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        float4 kv1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (j_ld < clen)
+                        {
+                            const float *ki = k_norm + (static_cast<std::size_t>(t0 + j_ld) * n_k + kh) * 128u + kc_ld;
+                            kv0 = *reinterpret_cast<const float4 *>(ki);
+                            kv1 = *reinterpret_cast<const float4 *>(ki + 64);
+                        }
 #pragma unroll 1
                         for (int j0 = 0; j0 < clen; j0 += 16)
                         {
-                            sh.wy_tc.work.st3.sb[u_v][swz_u + 0] = (j0 + u_k2 < clen)
-                                ? (sh.wy_tc.u_eff[j0 + u_k2][u_v] * sh.wy_tc.dec_end[j0 + u_k2]) : 0.0f;
-                            sh.wy_tc.work.st3.sb[u_v][swz_u + 1] = (j0 + u_k2 + 1 < clen)
-                                ? (sh.wy_tc.u_eff[j0 + u_k2 + 1][u_v] * sh.wy_tc.dec_end[j0 + u_k2 + 1]) : 0.0f;
+                            sh.wy_tc.mem.post.work.st3.sb[u_v][swz_u + 0] = (j0 + u_k2 < clen)
+                                ? (sh.wy_tc.mem.post.u_eff[j0 + u_k2][u_v] * sh.wy_tc.dec_end[j0 + u_k2]) : 0.0f;
+                            sh.wy_tc.mem.post.work.st3.sb[u_v][swz_u + 1] = (j0 + u_k2 + 1 < clen)
+                                ? (sh.wy_tc.mem.post.u_eff[j0 + u_k2 + 1][u_v] * sh.wy_tc.dec_end[j0 + u_k2 + 1]) : 0.0f;
 
-                            float4 kv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                            float4 kv1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                            if (j0 + j_ld < clen)
-                            {
-                                const float *ki = k_norm + (static_cast<std::size_t>(t0 + j0 + j_ld) * n_k + kh) * 128u + kc_ld;
-                                kv0 = *reinterpret_cast<const float4 *>(ki);
-                                kv1 = *reinterpret_cast<const float4 *>(ki + 64);
-                            }
                             auto st_k = [&](int k_off, float val) __attribute__((always_inline)) {
                                 const int swz_j = (((j_ld >> 2) ^ (k_off & 3) ^ ((k_off >> 2) & 3)) << 2) | (j_ld & 3);
-                                sh.wy_tc.work.st3.sk[k_off][swz_j] = val;
+                                sh.wy_tc.mem.post.work.st3.sk[k_off][swz_j] = val;
                             };
                             st_k(kc_ld + 0, kv0.x); st_k(kc_ld + 1, kv0.y); st_k(kc_ld + 2, kv0.z); st_k(kc_ld + 3, kv0.w);
                             st_k(64 + kc_ld + 0, kv1.x); st_k(64 + kc_ld + 1, kv1.y); st_k(64 + kc_ld + 2, kv1.z); st_k(64 + kc_ld + 3, kv1.w);
                             __syncthreads();
+                            if (j0 + 16 < clen)
+                            {
+                                if (j0 + 16 + j_ld < clen)
+                                {
+                                    const float *ki = k_norm + (static_cast<std::size_t>(t0 + j0 + 16 + j_ld) * n_k + kh) * 128u + kc_ld;
+                                    kv0 = *reinterpret_cast<const float4 *>(ki);
+                                    kv1 = *reinterpret_cast<const float4 *>(ki + 64);
+                                }
+                                else
+                                {
+                                    kv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    kv1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                }
+                            }
 #pragma unroll
                             for (int k8 = 0; k8 < 16; k8 += 8)
                             {
                                 uint32_t af[4];
-                                ldTf32A(af, sh.wy_tc.work.st3.sb, wm32, k8, lane);
+                                ldTf32A(af, sh.wy_tc.mem.post.work.st3.sb, wm32, k8, lane);
 #pragma unroll
                                 for (int ni = 0; ni < 2; ++ni)
                                 {
                                     uint32_t bf0[2], bf1[2];
-                                    ldTf32BColSwz(bf0, sh.wy_tc.work.st3.sk, wn64 + ni * 8, k8, lane);
+                                    ldTf32BColSwz(bf0, sh.wy_tc.mem.post.work.st3.sk, wn64 + ni * 8, k8, lane);
                                     mmaTf32k8(ds0[ni], af, bf0);
-                                    ldTf32BColSwz(bf1, sh.wy_tc.work.st3.sk, 64 + wn64 + ni * 8, k8, lane);
+                                    ldTf32BColSwz(bf1, sh.wy_tc.mem.post.work.st3.sk, 64 + wn64 + ni * 8, k8, lane);
                                     mmaTf32k8(ds1[ni], af, bf1);
                                 }
                             }
                             __syncthreads();
                         }
-                        const int v0 = wm32 + group_id;
-                        const int v1 = v0 + 8;
-                        const int k_col = lane * 4;
-                        auto flush_ds = [&](const float (&ds)[2][4], int k_half) __attribute__((always_inline)) {
+                        // Exact 0-ULP register-only fold into MMA-layout s_reg0/s_reg1 (__fadd_rn prevents FMUL+FADD->FFMA fusion!)
 #pragma unroll
-                            for (int ni = 0; ni < 2; ++ni)
-                            {
-                                const int kc0 = wn64 + ni * 8 + tid_in_group * 2;
-                                *reinterpret_cast<float2 *>(&sh.wy_tc.work.ds_tmp[v0][kc0]) = make_float2(ds[ni][0], ds[ni][1]);
-                                *reinterpret_cast<float2 *>(&sh.wy_tc.work.ds_tmp[v1][kc0]) = make_float2(ds[ni][2], ds[ni][3]);
-                            }
-                            __syncthreads();
-                            if (k_col >= k_half && k_col < k_half + 64)
-                            {
-                                const int rel_k = k_col - k_half;
+                        for (int ni = 0; ni < 2; ++ni)
+                        {
 #pragma unroll
-                                for (int vi = 0; vi < 4; ++vi)
-                                {
-                                    const float4 dv = *reinterpret_cast<const float4 *>(&sh.wy_tc.work.ds_tmp[warp * 4 + vi][rel_k]);
-                                    s_reg[vi].x += dv.x; s_reg[vi].y += dv.y;
-                                    s_reg[vi].z += dv.z; s_reg[vi].w += dv.w;
-                                }
+                            for (int e = 0; e < 4; ++e)
+                            {
+                                s_reg0[ni][e] = __fadd_rn(s_reg0[ni][e], ds0[ni][e]);
+                                s_reg1[ni][e] = __fadd_rn(s_reg1[ni][e], ds1[ni][e]);
                             }
-                            __syncthreads();
-                        };
-                        flush_ds(ds0, 0);
-                        flush_ds(ds1, 64);
+                        }
                     }
                     if (retained_prefill::localTid() == 0)
                         sh.wy_tc.ctx[7] = cid + 1;
@@ -1466,7 +1689,8 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     int tid;
                     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
                     float *S_head = inv.recurrence_state + static_cast<std::size_t>(sh.wy_tc.ctx[4]) * 128u * 128u;
-                    storeGDNStateSlice32(S_head, inv.state_layout, sh.wy_tc.ctx[5], tid, tid >> 5, tid & 31, sh.s_stage, s_reg);
+                    storeGDNStateSlice32MMA(S_head, inv.state_layout, sh.wy_tc.ctx[5], tid, tid >> 5, tid & 31,
+                                            sh.wy_tc.mem.post.u_eff, s_reg0, s_reg1);
                 }
                 if (retained_prefill::localTid() == 0)
                     sh.wy_tc.ctx[0] = slice + sh.wy_tc.ctx[3];
@@ -1527,7 +1751,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     else
                         gate = z;
                     const float y = vals[i] * inv_rms * g_eff * gate;
-                    inv.attn_output[base + d] = y;
+                    // Track 8: skip dead FP32 attn_output overwrite when FP16/Q8 ssm_out input is emitted directly!
+                    if (out_fp16 == nullptr && out_q8_codes == nullptr)
+                        inv.attn_output[base + d] = y;
                     if (out_fp16 != nullptr)
                         out_fp16[base + d] = __float2half_rn(y);
                     if (out_q8_codes != nullptr)

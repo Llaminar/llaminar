@@ -2526,25 +2526,25 @@ namespace llaminar2::cuda::retained_prefill
         if (sh.args.M <= 0 || sh.args.w_n <= 0 || sh.args.w_blocks_per_row == 0u)
             return;
 
-        // Double-buffered SMEM layout (12,800 B <= 15,872 B pre-args PrefillImmaShared):
-        //   s_a[2][32][8]  (int32_t)  = 4,096 B (offset      0)
-        //   s_bg[2][32][8] (int32_t)  = 4,096 B (offset  4,096)
-        //   s_bu[2][32][8] (int32_t)  = 4,096 B (offset  8,192)
-        //   s_sa[2][32]    (float)    =   256 B (offset 12,288)
-        //   s_sg[2][32]    (uint16_t) =   128 B (offset 12,544)
-        //   s_su[2][32]    (uint16_t) =   128 B (offset 12,672 -> end 12,800 B)
+        // 4-stage XOR-swizzled SMEM layout (13,056 B <= 15,872 B pre-args PrefillImmaShared):
+        //   s_a[4][32][8]  (int32_t)  = 4,096 B (offset      0)
+        //   s_bg[4][32][8] (int32_t)  = 4,096 B (offset  4,096)
+        //   s_bu[4][32][8] (int32_t)  = 4,096 B (offset  8,192)
+        //   s_sa[4][32]    (float)    =   512 B (offset 12,288)
+        //   s_sg[4][32]    (uint16_t) =   256 B (offset 12,800)
+        //   s_su[4][32]    (uint16_t) =   256 B (offset 13,056 -> end 13,312 B <= 15,872 B!)
         auto raw_s = [&]() -> uint8_t * { return reinterpret_cast<uint8_t *>(sh.smem_a); };
         auto get_s_a  = [&]() -> int32_t  (*)[32][8] { return reinterpret_cast<int32_t  (*)[32][8]>(raw_s()); };
         auto get_s_bg = [&]() -> int32_t  (*)[32][8] { return reinterpret_cast<int32_t  (*)[32][8]>(raw_s() + 4096u); };
         auto get_s_bu = [&]() -> int32_t  (*)[32][8] { return reinterpret_cast<int32_t  (*)[32][8]>(raw_s() + 8192u); };
         auto get_s_sa = [&]() -> float    (*)[32]    { return reinterpret_cast<float    (*)[32]>(raw_s() + 12288u); };
-        auto get_s_sg = [&]() -> uint16_t (*)[32]    { return reinterpret_cast<uint16_t (*)[32]>(raw_s() + 12544u); };
-        auto get_s_su = [&]() -> uint16_t (*)[32]    { return reinterpret_cast<uint16_t (*)[32]>(raw_s() + 12672u); };
+        auto get_s_sg = [&]() -> uint16_t (*)[32]    { return reinterpret_cast<uint16_t (*)[32]>(raw_s() + 12800u); };
+        auto get_s_su = [&]() -> uint16_t (*)[32]    { return reinterpret_cast<uint16_t (*)[32]>(raw_s() + 13056u); };
         auto get_s_gt = [&]() -> float    (*)[32]    { return reinterpret_cast<float    (*)[32]>(raw_s()); }; // 4,096 B
 
         if (localTid() == 0)
         {
-            const int bm = (sh.args.M >= 128) ? 32 : 16;
+            const int bm = (sh.args.M > 256) ? 32 : 16; // M=512 -> 160 exact CTAs, M=256 -> 160 exact CTAs!
             const int tn_c = (sh.args.w_n + 31) >> 5;
             sh.loop_state[0] = sh.args.tile_start;
             sh.loop_state[1] = ((sh.args.M + bm - 1) / bm) * tn_c;
@@ -2624,19 +2624,27 @@ namespace llaminar2::cuda::retained_prefill
             __syncthreads();
             const bool is_bm32 = (sh.loop_state[6] == 32);
             float acc[2][4] = {};
+            {
+                const int nb0 = static_cast<volatile int *>(sh.loop_state)[5];
+                issue_k(0, 0);
+                if (nb0 > 1) issue_k(1, 1);
+                if (nb0 > 2) issue_k(2, 2);
+                if (nb0 > 2) cp_async_wait<2>();
+                else if (nb0 > 1) cp_async_wait<1>();
+                else cp_async_wait<0>();
+                __syncthreads();
+            }
 
 #pragma unroll 1
-            for (int blk = 0; blk <= static_cast<volatile int *>(sh.loop_state)[5]; ++blk)
+            for (int blk = 0; blk < static_cast<volatile int *>(sh.loop_state)[5]; ++blk)
             {
                 const int nb = static_cast<volatile int *>(sh.loop_state)[5];
-                if (blk < nb)
-                    issue_k(blk & 1, blk);
-
-                if (blk > 0)
+                if (blk + 3 < nb)
+                    issue_k((blk + 3) & 3, blk + 3);
                 {
                     const int l_tid = get_tid();
                     const int warp = l_tid >> 5, lane = l_tid & 31;
-                    const int cur = (blk - 1) & 1;
+                    const int cur = blk & 3;
                     const int wm  = is_bm32 ? (warp >> 2) : 0;
                     const int mat = is_bm32 ? ((warp >> 1) & 1) : (warp >> 2);
                     const int wn  = is_bm32 ? (warp & 1) : (warp & 3);
@@ -2676,9 +2684,11 @@ namespace llaminar2::cuda::retained_prefill
                         }
                     }
                 }
-                if (blk < nb)
+                if (blk + 1 < nb)
                 {
-                    cp_async_wait<0>();
+                    if (blk + 3 < nb)      cp_async_wait<2>();
+                    else if (blk + 2 < nb) cp_async_wait<1>();
+                    else                   cp_async_wait<0>();
                     __syncthreads();
                 }
             }
@@ -2815,24 +2825,33 @@ namespace llaminar2::cuda::retained_prefill
             const int co0 = (lane & 3) * 2;
             const uint16_t *wsc = static_cast<const uint16_t *>(w.scales);
             const bool sc_aligned16 = ((N & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(wsc) & 15u) == 0u);
-            auto *s_ws16 = reinterpret_cast<uint16_t (*)[64]>(sh.b_meta.raw.sc);
+            // 3-stage XOR-swizzled SMEM layout (13,440 B <= 15,872 B pre-args -> 2 stages in flight, 0 bank conflicts!):
+            //   s_a[3][64][8]  (int32_t)  = 6,144 B (offset      0)
+            //   s_b[3][64][8]  (int32_t)  = 6,144 B (offset  6,144)
+            //   s_sa[3][64]    (float)    =   768 B (offset 12,288)
+            //   s_ws16[3][64]  (uint16_t) =   384 B (offset 13,056 -> end 13,440 B <= 15,872 B!)
+            auto *raw_s  = reinterpret_cast<uint8_t *>(sh.smem_a);
+            auto *s_a    = reinterpret_cast<int32_t  (*)[64][8]>(raw_s);
+            auto *s_b    = reinterpret_cast<int32_t  (*)[64][8]>(raw_s + 6144u);
+            auto *s_sa   = reinterpret_cast<float    (*)[64]>(raw_s + 12288u);
+            auto *s_ws16 = reinterpret_cast<uint16_t (*)[64]>(raw_s + 13056u);
 
             auto issue = [&](int stg, int rb, int cb, int blk) {
                 if (tid < 128)
                 {
                     const int r = tid >> 1, h = tid & 1, gr = rb + r;
                     const bool vr = gr < M;
-                    cp_async_cg_16_zfill_128(&sh.smem_a[stg][r][h * 4],
+                    cp_async_cg_16_zfill_128(&s_a[stg][r][((r & 1) ^ h) * 4],
                         vr ? (A_codes + (static_cast<std::size_t>(gr) * blocks + blk) * 32u + h * 16) : A_codes, vr ? 16 : 0);
                     if (h == 0)
-                        cp_async_ca_4_zfill(&sh.smem_scale_a[stg][r],
+                        cp_async_ca_4_zfill(&s_sa[stg][r],
                             vr ? (A_scales + static_cast<std::size_t>(gr) * blocks + blk) : A_scales, vr ? 4 : 0);
                 }
                 else
                 {
                     const int c = (tid - 128) >> 1, h = tid & 1, gc = cb + c;
                     const bool vc = gc < N;
-                    cp_async_cg_16_zfill_128(&sh.smem_b[stg][c][h * 4],
+                    cp_async_cg_16_zfill_128(&s_b[stg][c][((c & 1) ^ h) * 4],
                         vc ? (w.payload + (static_cast<std::size_t>(blk) * N + gc) * 32u + h * 16) : w.payload, vc ? 16 : 0);
                     if (tid < 136)
                     {
@@ -2856,6 +2875,11 @@ namespace llaminar2::cuda::retained_prefill
                 cp_async_commit();
             };
 
+            const int row_ld = wm * 16 + (lane & 15);
+            const int swz_a  = ((row_ld & 1) ^ (lane >> 4)) * 4;
+            const int col_ld_off = lane & 7;
+            const int bhalf_ld   = (lane >> 3) & 1;
+
 #pragma unroll 1
             for (int tile = cta_id; tile < total; tile += num_ctas)
             {
@@ -2863,26 +2887,38 @@ namespace llaminar2::cuda::retained_prefill
                 const int tm = rem / tn_cnt, tn = rem - tm * tn_cnt;
                 const int rb = tm * 64, cb = tn * 64;
                 const int b0 = (ks * blocks) / sk, b1 = ((ks + 1) * blocks) / sk;
-                if (b0 >= b1)
+                const int n_blks = b1 - b0;
+                if (n_blks <= 0)
                     continue;
                 float acc[4][4] = {};
                 issue(0, rb, cb, b0);
-                cp_async_wait<0>();
+                if (n_blks > 1)
+                    issue(1, rb, cb, b0 + 1);
+                if (n_blks > 1) cp_async_wait<1>();
+                else            cp_async_wait<0>();
                 __syncthreads();
+                int cur = 0;
 #pragma unroll 1
-                for (int blk = b0; blk < b1; ++blk)
+                for (int bi = 0; bi < n_blks; ++bi)
                 {
-                    const int cur = (blk - b0) & 1, nxt = cur ^ 1;
-                    if (blk + 1 < b1) issue(nxt, rb, cb, blk + 1);
+                    if (bi + 2 < n_blks)
+                    {
+                        const int stg_n = (cur == 0) ? 2 : (cur - 1);
+                        issue(stg_n, rb, cb, b0 + bi + 2);
+                    }
                     uint32_t af[4];
-                    load_ldmatrix_a_m16n8k32(af, &sh.smem_a[cur][wm * 16][0], 12, lane);
-                    const float sa0 = sh.smem_scale_a[cur][r0], sa1 = sh.smem_scale_a[cur][r1];
+                    const uint32_t pa = static_cast<uint32_t>(__cvta_generic_to_shared(&s_a[cur][row_ld][swz_a]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(af[0]), "=r"(af[1]), "=r"(af[2]), "=r"(af[3]) : "r"(pa));
+                    const float sa0 = s_sa[cur][r0], sa1 = s_sa[cur][r1];
 #pragma unroll
                     for (int nf = 0; nf < 4; ++nf)
                     {
                         const int col_off = wn * 32 + nf * 8;
+                        const int bc = col_off + col_ld_off;
                         uint32_t bf[2];
-                        load_ldmatrix_b_m16n8k32(bf, &sh.smem_b[cur][col_off][0], 12, lane);
+                        const uint32_t pb = static_cast<uint32_t>(__cvta_generic_to_shared(&s_b[cur][bc][((bc & 1) ^ bhalf_ld) * 4]));
+                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];" : "=r"(bf[0]), "=r"(bf[1]) : "r"(pb));
                         int32_t dot[4] = {0, 0, 0, 0};
                         mma_m16n8k32_s8(dot, af, bf);
                         const uint32_t spair = *reinterpret_cast<const uint32_t *>(&s_ws16[cur][col_off + co0]);
@@ -2892,7 +2928,13 @@ namespace llaminar2::cuda::retained_prefill
                         acc[nf][2] = __fadd_rn(acc[nf][2], device_native_quantised_contract::singleScaleBlock(dot[2], ws01.x, sa1));
                         acc[nf][3] = __fadd_rn(acc[nf][3], device_native_quantised_contract::singleScaleBlock(dot[3], ws01.y, sa1));
                     }
-                    if (blk + 1 < b1) { cp_async_wait<0>(); __syncthreads(); }
+                    if (bi + 1 < n_blks)
+                    {
+                        if (bi + 2 < n_blks) cp_async_wait<1>();
+                        else                 cp_async_wait<0>();
+                        __syncthreads();
+                    }
+                    cur = (cur == 2) ? 0 : (cur + 1);
                 }
                 float *dst = (sk > 1) ? (partials_buf + static_cast<std::size_t>(ks) * M * N) : out;
                 const int gr0 = rb + r0, gr1 = rb + r1;
