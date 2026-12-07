@@ -59,6 +59,25 @@
     "warn_text_bytes": 131072,
     "default_max_text_bytes": 524288,
     "default_forbid_private_memory": false,
-    "rules": []
+    "rules": [
+      {
+        "pattern": "CUDARetainedPrefillHCFFNShard[1-4].cu",
+        "max_text_bytes": 655360,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 persistent prefill HC+Router+Shared+MoE megakernel shards (128-bit SASS instructions; measured max 626.00 KB, 0 B local memory; Wave 3 target <= 512 KB)."
+      },
+      {
+        "pattern": "CUDARetainedPrefill*ShardCompat.cu",
+        "max_text_bytes": 1376256,
+        "forbid_private_memory": true,
+        "reason": "Universal 23-codebook persistent prefill fallback shards (128-bit SASS; measured max 1310.75 KB, 0 B local memory; Wave 3 target <= 1024 KB)."
+      },
+      {
+        "pattern": "CUDAGroupedVerifier*ShardCompat.cu",
+        "max_text_bytes": 1703936,
+        "forbid_private_memory": true,
+        "reason": "Universal 23-codebook persistent grouped-verifier fallback shards (128-bit SASS; measured max 1595.38 KB, 0 B local memory; Wave 3 target <= 1024 KB)."
+      }
+    ]
   }
 }
