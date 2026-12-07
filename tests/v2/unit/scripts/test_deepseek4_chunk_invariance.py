@@ -117,6 +117,60 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(verdict['fully_admitted_chunk_sizes'], [512, 1024, 4096])
         self.assertEqual(verdict['compared_arms'], [512, 1024, 4096])
 
+    def test_reconstructions_of_r8_12978_row_geometry(self):
+        """Pin the qualified A1 geometries declared on GB10.
+
+        The 12,978-row prompt tail is padded exactly 78 phantom rows in both
+        accepted arms (178->256 and 690->768); the final live row is at
+        in-chunk offset 177 (512 arm) and 689 (1024 arm), i.e. the same
+        logical row 12977 in both. This double-pins the "same position"
+        property and the two genuinely distinct submitted geometries so a
+        later schedule change cannot silently move the compared row.
+        """
+        digest = prompt_digest()
+        chunks_512 = [
+            {'chunk_index': i, 'token_offset': i * 512, 'logical_rows': 512,
+             'physical_rows': 512} for i in range(25)
+        ] + [{'chunk_index': 25, 'token_offset': 12800, 'logical_rows': 178,
+              'physical_rows': 256}]
+        chunks_1024 = [
+            {'chunk_index': i, 'token_offset': i * 1024, 'logical_rows': 1024,
+             'physical_rows': 1024} for i in range(12)
+        ] + [{'chunk_index': 12, 'token_offset': 12288, 'logical_rows': 690,
+              'physical_rows': 768}]
+        long_bank = bank(*([0.5, -2.0, 1.0, 0.0, 0.25, 1e-40, 3.0, -1.25] * 1))
+        long_rows = [{'history_id': 'long-a1', 'context_group': 'a1',
+                      'row_id': 'long-a1:prefill', 'phase': 'prefill',
+                      'decode_offset': None, 'consumed_tokens': 12978,
+                      'vocabulary': VOCAB}]
+        geom_512 = {'schema': ci.GEOMETRY_SCHEMA, 'history_id': 'long-a1',
+                    'geometry_verified': True, 'requested_max_bucket': 512,
+                    'actual_max_bucket': 512, 'fully_admitted': True,
+                    'ladder': [256, 512], 'logical_rows': 12978,
+                    'chunks': chunks_512, 'native_devices': ['CUDA:0'],
+                    'native_replay_required': True, 'native_replay_observed': True}
+        geom_1024 = {'schema': ci.GEOMETRY_SCHEMA, 'history_id': 'long-a1',
+                     'geometry_verified': True, 'requested_max_bucket': 1024,
+                     'actual_max_bucket': 1024, 'fully_admitted': True,
+                     'ladder': [768, 1024], 'logical_rows': 12978,
+                     'chunks': chunks_1024, 'native_devices': ['CUDA:0'],
+                     'native_replay_required': True, 'native_replay_observed': True}
+        arms = [(512, arm(512, digest, long_bank, geom=geom_512, rows=long_rows,
+                          config_segment=512, config_cap=512)),
+                (1024, arm(1024, digest, long_bank, geom=geom_1024, rows=long_rows,
+                           config_segment=1024, config_cap=1024)),
+                (4096, Path(tempfile.mkdtemp(prefix='ci-rejected-4096-')))]
+        verdict = ci.verify(arms)
+        self.assertEqual([r['arm'] for r in verdict['rejected_arms']], [4096])
+        self.assertEqual(verdict['compared_arms'], [512, 1024])
+        for bucket, geom in ((512, chunks_512), (1024, chunks_1024)):
+            tail = geom[-1]
+            self.assertEqual(tail['physical_rows'] - tail['logical_rows'], 78)
+            final_live = tail['token_offset'] + tail['logical_rows'] - 1
+            self.assertEqual(final_live, 12977)
+            self.assertEqual(verdict['arms'][str(bucket)]['actual_max_bucket'],
+                             bucket if bucket == 512 else 1024)
+
     def test_first_difference_is_reported(self):
         digest = prompt_digest()
         changed = BANK_A_ROW0[:4 * 5] + bank(9.5) + BANK_A_ROW0[4 * 6:]
