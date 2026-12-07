@@ -964,5 +964,234 @@ TEST(ROCmQwenSparseAttention, FP16PrefillFA2Sparse12HeadAndFlatScheduleParity)
         }
     }
 }
+
+/**
+ * @test Bit-exact replay of multi-row tiled scorePools (Tiled32, Tiled16, SingleRow) and
+ *       wave-adaptive Bounded selection across partial buckets, empty live=0, v=2051->2052
+ *       straddle, signed zeros, odd block_capacity, and the Layer-47 0x40e74af7 0.9043-ULP
+ *       tie witness (0 differing score bits and 0 differing selected token IDs).
+ */
+TEST(ROCmQwenSparseAttention, TiledScorePoolsAndBoundedSelectionBitExactReplay)
+{
+    auto exactCpuScore = [](const float *q4x128, const float *k128) -> float {
+        float score = 0.0f;
+        for (int head = 0; head < 4; ++head)
+        {
+            const float *qh = q4x128 + head * 128;
+            float lane_val[32];
+            for (int lane = 0; lane < 32; ++lane)
+            {
+                float v = 0.0f;
+                for (int d = lane; d < 128; d += 32)
+                    v = std::fmaf(qh[d], k128[d], v);
+                lane_val[lane] = v;
+            }
+            for (int dist = 16; dist > 0; dist /= 2)
+                for (int lane = 0; lane < dist; ++lane)
+                    lane_val[lane] = lane_val[lane] + lane_val[lane + dist];
+            score += std::fmaxf(0.0f, lane_val[0]);
+        }
+        return score * 0.08838834764831844055f;
+    };
+
+    const std::uint32_t poisonScoreBits = 0xa5a5a5a5u;
+    float poisonScoreF = 0.0f;
+    std::memcpy(&poisonScoreF, &poisonScoreBits, sizeof(float));
+
+    // 1) Captured large-to-small replay (live 64 -> 17 -> 0) and v=2051->2052 straddle on Tiled32,
+    //    plus Tiled16 (M=8,16 at 16K) and SingleRow (M=1, odd cap 16388, terminal_row_only).
+    struct CaseSpec
+    {
+        const char *name;
+        int rowCap;
+        int prefix;
+        int cap;
+        QwenSparsePoolSelection policy;
+        QwenSparseQueryDemand demand;
+        bool terminalOnly;
+        std::vector<int> liveSequence;
+    };
+    const std::vector<CaseSpec> cases = {
+        {"SingleRow_16K_OddCap", 1, 16387, 16388, QwenSparsePoolSelection::Bounded1024_1024, QwenSparseQueryDemand::AllLive, false, {1, 0, 1}},
+        {"Tiled16_M8_16K",       8, 16376, 16384, QwenSparsePoolSelection::Bounded1024_1024, QwenSparseQueryDemand::AllLive, false, {8, 3, 0}},
+        {"Tiled16_M16_Straddle",16,  2044, 16384, QwenSparsePoolSelection::Bounded1024_1024, QwenSparseQueryDemand::RankingOnly, false, {16, 5}},
+        {"Tiled32_M64_Replay",  64,  4032,  4096, QwenSparsePoolSelection::Bounded512_512,   QwenSparseQueryDemand::AllLive, false, {64, 17, 0, 64}},
+        {"Tiled32_M64_Straddle",64,  2020,  4096, QwenSparsePoolSelection::Bounded256_512,   QwenSparseQueryDemand::RankingOnly, false, {64, 33}},
+        {"TermOnly_M64_16K",    64, 16320, 16384, QwenSparsePoolSelection::Bounded512_512,   QwenSparseQueryDemand::AllLive, true,  {64, 19}},
+    };
+
+    struct CapturedGraph final
+    {
+        hipStream_t stream = nullptr;
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        explicit CapturedGraph(hipStream_t s) : stream(s) {}
+        ~CapturedGraph()
+        {
+            if (stream) (void)hipStreamSynchronize(stream);
+            if (exec) (void)hipGraphExecDestroy(exec);
+            if (graph) (void)hipGraphDestroy(graph);
+        }
+        void launch()
+        {
+            check(hipGraphLaunch(exec, stream));
+            check(hipStreamSynchronize(stream));
+        }
+    };
+
+    for (const auto &cs : cases)
+    {
+        Fixture f(cs.rowCap, cs.prefix, cs.cap, QwenSparseScalar::FP32);
+        auto idx = f.indexer;
+        idx.pool_selection = cs.policy;
+        idx.query_demand = cs.demand;
+        idx.terminal_row_only = cs.terminalOnly;
+        const int blocks = idx.block_capacity;
+
+        CapturedGraph capG(f.stream);
+        check(hipStreamBeginCapture(f.stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseIndexer(idx, f.stream);
+        check(hipStreamEndCapture(f.stream, &capG.graph));
+        check(hipGraphInstantiate(&capG.exec, capG.graph, nullptr, nullptr, 0));
+
+        for (const int live : cs.liveSequence)
+        {
+            // Re-poison scores & selected before every captured replay so out-of-range invariance is proven.
+            const std::vector<float> scorePoison(std::size_t(cs.rowCap) * blocks, poisonScoreF);
+            const std::vector<std::int32_t> selPoison(std::size_t(cs.rowCap) * QwenSparseSelected, -77);
+            f.scores.upload(scorePoison.data(), f.stream);
+            f.selected.upload(selPoison.data(), f.stream);
+            f.replay = {cs.prefix, live, 0};
+            f.state.upload(&f.replay, f.stream);
+            check(hipStreamSynchronize(f.stream));
+
+            capG.launch();
+            const auto prepQ = f.prepared.download(f.stream);
+            const auto pools = f.pools.download(f.stream);
+            const auto scores = f.scores.download(f.stream);
+            const auto sel = f.selected.download(f.stream);
+            const auto cnt = f.count.download(f.stream);
+
+            const int rowBegin = (cs.terminalOnly && live > 0) ? (live - 1) : 0;
+            const int rowEnd = (cs.terminalOnly && live > 0) ? live : cs.rowCap;
+            for (int row = rowBegin; row < rowEnd; ++row)
+            {
+                if (row >= live)
+                {
+                    if (!cs.terminalOnly) ASSERT_EQ(cnt[row], 0) << cs.name << " row=" << row;
+                    for (int b = 0; b < blocks; ++b)
+                        ASSERT_EQ(detail::floatBits(scores[std::size_t(row) * blocks + b]), poisonScoreBits)
+                            << cs.name << " inactive row=" << row << " b=" << b;
+                    continue;
+                }
+                const int visible = cs.prefix + row + 1;
+                const int rowBlocks = visible / 4;
+                if (rowBlocks <= QwenSparseBlocks)
+                {
+                    ASSERT_EQ(cnt[row], visible) << cs.name << " row=" << row;
+                    for (int t = 0; t < visible; ++t)
+                        ASSERT_EQ(sel[std::size_t(row) * QwenSparseSelected + t], t);
+                    for (int b = 0; b < blocks; ++b)
+                        ASSERT_EQ(detail::floatBits(scores[std::size_t(row) * blocks + b]), poisonScoreBits);
+                    continue;
+                }
+                std::vector<float> cpuScores(rowBlocks);
+                for (int b = 0; b < rowBlocks; ++b)
+                {
+                    cpuScores[b] = exactCpuScore(prepQ.data() + std::size_t(row) * 512, pools.data() + std::size_t(b) * 128);
+                    ASSERT_EQ(detail::floatBits(scores[std::size_t(row) * blocks + b]), detail::floatBits(cpuScores[b]))
+                        << cs.name << " live=" << live << " row=" << row << " b=" << b;
+                }
+                for (int b = rowBlocks; b < blocks; ++b)
+                    ASSERT_EQ(detail::floatBits(scores[std::size_t(row) * blocks + b]), poisonScoreBits);
+
+                std::vector<std::int32_t> expectedPools(QwenSparseBlocks);
+                const bool scalarOk = bounded_selection::selectScalar<512, 512>(
+                    cpuScores.data(), rowBlocks, expectedPools.data(), nullptr);
+                ASSERT_TRUE(scalarOk);
+                const int expCnt = 2048 + visible % 4;
+                ASSERT_EQ(cnt[row], expCnt) << cs.name << " row=" << row;
+                for (int i = 0; i < QwenSparseBlocks; ++i)
+                    for (int m = 0; m < 4; ++m)
+                        ASSERT_EQ(sel[std::size_t(row) * QwenSparseSelected + i * 4 + m], expectedPools[i] * 4 + m);
+                for (int t = 0; t < visible % 4; ++t)
+                    ASSERT_EQ(sel[std::size_t(row) * QwenSparseSelected + 2048 + t], rowBlocks * 4 + t);
+                for (int t = expCnt; t < QwenSparseSelected; ++t)
+                    ASSERT_EQ(sel[std::size_t(row) * QwenSparseSelected + t], -77);
+            }
+        }
+    }
+
+    // 2) Layer-47 0x40e74af7 0.9043-ULP tie witness across SingleRow (M=1), Tiled16 (M=8), Tiled32 (M=64)!
+    //    FP64 prefers high_id by 0.9043 ULP, but exact 4+5+4+1 rounds BOTH low_id and high_id to
+    //    0x40e74af7 so ascending-ID tie breaking MUST select low_id=600 and reject high_id=3500.
+    for (const int rowCap : {1, 8, 64})
+    {
+        constexpr int cap = 16384;
+        const int prefix = cap - rowCap;
+        const int blocks = cap / 4;
+        Fixture f(rowCap, prefix, cap, QwenSparseScalar::FP32);
+        std::vector<float> hQ(std::size_t(rowCap) * 512, 0.0f);
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.0f);
+        const float x = 81.77436828613281f;
+        const float d = static_cast<float>(4.3120617388e-7 / (2.0 * 0.08838834764831844055));
+        for (int r = 0; r < rowCap; ++r)
+        {
+            hQ[std::size_t(r) * 512 + 0] = 1.0f;
+            hQ[std::size_t(r) * 512 + 32] = 1.0f;
+        }
+        for (int b = 0; b < 511; ++b)
+            hPools[std::size_t(b) * 128 + 0] = 200.0f;
+        constexpr int lowId = 600;
+        constexpr int highId = 3500;
+        hPools[std::size_t(lowId) * 128 + 0] = x;
+        hPools[std::size_t(lowId) * 128 + 32] = -d;
+        hPools[std::size_t(highId) * 128 + 0] = x;
+        hPools[std::size_t(highId) * 128 + 32] = +d;
+
+        // With norm_epsilon=1e-30 and qNorm=0.125, sum_sq=2 -> inv=1/sqrt(2/128)=8 -> 8*0.125=1.0 exact,
+        // and TablePlanes cos=1, sin=0 preserves exact hQ through prepareQueries!
+        std::vector<float> qNormExact(128, 0.125f);
+        constexpr int posCap = cap + 64;
+        std::vector<float> hCos(std::size_t(posCap) * 32, 1.0f);
+        std::vector<float> hSin(std::size_t(posCap) * 32, 0.0f);
+        Buffer<float> dCos(hCos.size()), dSin(hSin.size());
+        dCos.upload(hCos.data(), f.stream);
+        dSin.upload(hSin.data(), f.stream);
+        f.query.upload(hQ.data(), f.stream);
+        f.query_norm.upload(qNormExact.data(), f.stream);
+        f.pools.upload(hPools.data(), f.stream);
+        check(hipStreamSynchronize(f.stream));
+
+        auto idx = f.indexer;
+        idx.norm_epsilon = 1e-30f;
+        idx.rotary_source = QwenSparseRotarySource::TablePlanes;
+        idx.cosine = dCos.data;
+        idx.sine = dSin.data;
+        idx.position_capacity = posCap;
+        idx.pool_selection = rowCap <= 16 ? QwenSparsePoolSelection::Bounded1024_1024
+                                          : QwenSparsePoolSelection::Bounded512_512;
+        idx.query_demand = QwenSparseQueryDemand::AllLive;
+        rocmQwenSparseIndexer(idx, f.stream);
+        check(hipStreamSynchronize(f.stream));
+
+        const auto scores = f.scores.download(f.stream);
+        const auto sel = f.selected.download(f.stream);
+        for (int r = 0; r < rowCap; ++r)
+        {
+            ASSERT_EQ(detail::floatBits(scores[std::size_t(r) * blocks + lowId]), 0x40e74af7u) << "M=" << rowCap << " r=" << r;
+            ASSERT_EQ(detail::floatBits(scores[std::size_t(r) * blocks + highId]), 0x40e74af7u) << "M=" << rowCap << " r=" << r;
+            bool foundLow = false, foundHigh = false;
+            for (int i = 0; i < QwenSparseBlocks; ++i)
+            {
+                const int pid = sel[std::size_t(r) * QwenSparseSelected + i * 4] / 4;
+                if (pid == lowId) foundLow = true;
+                if (pid == highId) foundHigh = true;
+            }
+            ASSERT_TRUE(foundLow) << "Layer-47 0x40e74af7 low_id=600 lost tie! M=" << rowCap << " r=" << r;
+            ASSERT_FALSE(foundHigh) << "Layer-47 0x40e74af7 high_id=3500 wrongly won tie! M=" << rowCap << " r=" << r;
+        }
+    }
+}
 } // namespace llaminar2::qwen4exp::ROCmQwenSparseAttention
 #endif

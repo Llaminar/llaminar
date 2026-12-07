@@ -29,6 +29,389 @@ void checkLaunch()
     if (status != hipSuccess)
         throw std::runtime_error(std::string("ROCm Qwen sparse launch: ") + hipGetErrorString(status));
 }
+
+/**
+ * @brief Multi-row tiled exact FP32 pool scorer (32 rows/CTA, 8-lane exact 4+5+4+1).
+ * @details Reuses every 512B pooled index key across 32 rows via LDS with overlapped
+ * float4 prefetch and coalesced global score flushes. Preserves bit-identical FP32
+ * arithmetic, exact poison outside live ranked causal ranges, and 0B spills on
+ * gfx906 and gfx1100.
+ */
+template <int KChunk>
+__global__ __launch_bounds__(256, 2) void scorePoolsTiled32(QwenSparseIndexer p)
+{
+    const auto r = rocm_sparse_detail::indexerReplay(p);
+    rocm_sparse_detail::require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    if (r.live_rows <= 0)
+        return;
+    const int row_base = int(blockIdx.y) * 32;
+    if (row_base >= r.live_rows)
+        return;
+    const int max_row = (row_base + 31 < r.live_rows - 1) ? (row_base + 31) : (r.live_rows - 1);
+    const int max_blocks = (r.prefix_tokens + max_row + 1) / 4;
+    if (max_blocks <= QwenSparseBlocks)
+        return;
+    const int k_start = int(blockIdx.x) * KChunk;
+    if (k_start >= max_blocks)
+        return;
+    const int k_end = (k_start + KChunk < max_blocks) ? (k_start + KChunk) : max_blocks;
+
+    __shared__ float sK[16][128];
+    __shared__ float sOut[32][17];
+    __shared__ int sRowBlocks[32];
+
+    const int tid = int(threadIdx.x);
+    const int row_local = tid >> 3;
+    const int lane = tid & 7;
+    const int row = row_base + row_local;
+    const int raw_blocks = (row < r.live_rows) ? ((r.prefix_tokens + row + 1) / 4) : 0;
+    const int row_blocks = (raw_blocks > QwenSparseBlocks) ? raw_blocks : 0;
+    if (lane == 0)
+        sRowBlocks[row_local] = row_blocks;
+
+    float q[4][16];
+    if (row_blocks > 0)
+    {
+        const float *q_row = p.prepared_query + std::size_t(row) * 512 + lane;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+        {
+            const float *qh = q_row + h * 128;
+            q[h][0]  = qh[0];   q[h][1]  = qh[32];  q[h][2]  = qh[64];  q[h][3]  = qh[96];
+            q[h][4]  = qh[16];  q[h][5]  = qh[48];  q[h][6]  = qh[80];  q[h][7]  = qh[112];
+            q[h][8]  = qh[8];   q[h][9]  = qh[40];  q[h][10] = qh[72];  q[h][11] = qh[104];
+            q[h][12] = qh[24];  q[h][13] = qh[56];  q[h][14] = qh[88];  q[h][15] = qh[120];
+        }
+    }
+    else
+    {
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+        {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)
+                q[h][j] = 0.0f;
+        }
+    }
+
+    const int kp0 = tid >> 5;
+    const int kp1 = kp0 + 8;
+    const int kc = (tid & 31) * 4;
+    const int r_out0 = tid >> 4;
+    const int r_out1 = r_out0 + 16;
+    const int k_out = tid & 15;
+
+    auto loadTile = [&](int base, float4 &pf0, float4 &pf1) {
+        const int b0 = base + kp0;
+        const int b1 = base + kp1;
+        pf0 = (b0 < k_end) ? *reinterpret_cast<const float4 *>(p.pooled_keys + std::size_t(b0) * 128 + kc)
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        pf1 = (b1 < k_end) ? *reinterpret_cast<const float4 *>(p.pooled_keys + std::size_t(b1) * 128 + kc)
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    };
+    auto storeTile = [&](const float4 &pf0, const float4 &pf1) {
+        *reinterpret_cast<float4 *>(&sK[kp0][kc]) = pf0;
+        *reinterpret_cast<float4 *>(&sK[kp1][kc]) = pf1;
+    };
+    auto evalPool = [&](int k) {
+        const float *kk = &sK[k][lane];
+        float a0[4];
+        {
+            const float k0 = kk[0], k1 = kk[32], k2 = kk[64], k3 = kk[96];
+            #pragma unroll
+            for (int h = 0; h < 4; ++h)
+                a0[h] = fmaf(q[h][3], k3, fmaf(q[h][2], k2, fmaf(q[h][1], k1, fmaf(q[h][0], k0, 0.0f))));
+        }
+        {
+            const float k0 = kk[16], k1 = kk[48], k2 = kk[80], k3 = kk[112];
+            #pragma unroll
+            for (int h = 0; h < 4; ++h)
+            {
+                const float s2 = fmaf(q[h][7], k3, fmaf(q[h][6], k2, fmaf(q[h][5], k1, fmaf(q[h][4], k0, 0.0f))));
+                a0[h] = a0[h] + s2;
+            }
+        }
+        float a1[4];
+        {
+            const float k0 = kk[8], k1 = kk[40], k2 = kk[72], k3 = kk[104];
+            #pragma unroll
+            for (int h = 0; h < 4; ++h)
+                a1[h] = fmaf(q[h][11], k3, fmaf(q[h][10], k2, fmaf(q[h][9], k1, fmaf(q[h][8], k0, 0.0f))));
+        }
+        {
+            const float k0 = kk[24], k1 = kk[56], k2 = kk[88], k3 = kk[120];
+            #pragma unroll
+            for (int h = 0; h < 4; ++h)
+            {
+                const float s3 = fmaf(q[h][15], k3, fmaf(q[h][14], k2, fmaf(q[h][13], k1, fmaf(q[h][12], k0, 0.0f))));
+                a1[h] = a1[h] + s3;
+            }
+        }
+        float b0 = rocm_sparse_detail::reduce8ExactLane0(a0[0] + a1[0]);
+        float b1 = rocm_sparse_detail::reduce8ExactLane0(a0[1] + a1[1]);
+        float b2 = rocm_sparse_detail::reduce8ExactLane0(a0[2] + a1[2]);
+        float b3 = rocm_sparse_detail::reduce8ExactLane0(a0[3] + a1[3]);
+        if (lane == 0)
+        {
+            float score = 0.0f;
+            score += fmaxf(0.0f, b0);
+            score += fmaxf(0.0f, b1);
+            score += fmaxf(0.0f, b2);
+            score += fmaxf(0.0f, b3);
+            sOut[row_local][k] = score * 0.08838834764831844055f;
+        }
+    };
+
+    float4 pf0, pf1;
+    loadTile(k_start, pf0, pf1);
+    storeTile(pf0, pf1);
+    __syncthreads();
+
+    bool all_finite = true;
+    for (int tile_base = k_start; tile_base < k_end; tile_base += 16)
+    {
+        const int next_tile = tile_base + 16;
+        if (next_tile < k_end)
+            loadTile(next_tile, pf0, pf1);
+        const int tile_len = (k_end - tile_base < 16) ? (k_end - tile_base) : 16;
+
+        if (tile_len == 16)
+        {
+            #pragma unroll 2
+            for (int k = 0; k < 16; ++k)
+                evalPool(k);
+        }
+        else
+        {
+            for (int k = 0; k < tile_len; ++k)
+                evalPool(k);
+        }
+        __syncthreads();
+        const int blk = tile_base + k_out;
+        if (k_out < tile_len)
+        {
+            if (blk < sRowBlocks[r_out0])
+            {
+                const float sc = sOut[r_out0][k_out];
+                all_finite = all_finite && isfinite(sc);
+                p.scores[std::size_t(row_base + r_out0) * p.block_capacity + blk] = sc;
+            }
+            if (blk < sRowBlocks[r_out1])
+            {
+                const float sc = sOut[r_out1][k_out];
+                all_finite = all_finite && isfinite(sc);
+                p.scores[std::size_t(row_base + r_out1) * p.block_capacity + blk] = sc;
+            }
+        }
+        if (next_tile < k_end)
+        {
+            storeTile(pf0, pf1);
+            __syncthreads();
+        }
+    }
+    rocm_sparse_detail::require(all_finite);
+}
+
+/**
+ * @brief Multi-row tiled exact FP32 pool scorer (16 rows/CTA, 16-lane exact 4+5+4+1).
+ * @details Uses <=64 VGPRs (4 CTAs/CU on gfx906) and reuses every 512B K_pool load across
+ * up to 16 live rows (ideal for M=2..33 grouped verifier / medium-M prefill).
+ */
+template <int KChunk>
+__global__ __launch_bounds__(256, 4) void scorePoolsTiled16(QwenSparseIndexer p)
+{
+    const auto r = rocm_sparse_detail::indexerReplay(p);
+    rocm_sparse_detail::require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    if (r.live_rows <= 0)
+        return;
+    const int row_base = int(blockIdx.y) * 16;
+    if (row_base >= r.live_rows)
+        return;
+    const int max_row = (row_base + 15 < r.live_rows - 1) ? (row_base + 15) : (r.live_rows - 1);
+    const int max_blocks = (r.prefix_tokens + max_row + 1) / 4;
+    if (max_blocks <= QwenSparseBlocks)
+        return;
+    const int k_start = int(blockIdx.x) * KChunk;
+    if (k_start >= max_blocks)
+        return;
+    const int k_end = (k_start + KChunk < max_blocks) ? (k_start + KChunk) : max_blocks;
+
+    __shared__ float sK[16][128];
+    __shared__ float sOut[16][17];
+    __shared__ int sRowBlocks[16];
+
+    const int tid = int(threadIdx.x);
+    const int row_local = tid >> 4;
+    const int lane = tid & 15;
+    const int row = row_base + row_local;
+    const int raw_blocks = (row < r.live_rows) ? ((r.prefix_tokens + row + 1) / 4) : 0;
+    const int row_blocks = (raw_blocks > QwenSparseBlocks) ? raw_blocks : 0;
+    if (lane == 0)
+        sRowBlocks[row_local] = row_blocks;
+
+    float q[4][8];
+    if (row_blocks > 0)
+    {
+        const float *q_row = p.prepared_query + std::size_t(row) * 512 + lane;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+        {
+            const float *qh = q_row + h * 128;
+            q[h][0] = qh[0];  q[h][1] = qh[32]; q[h][2] = qh[64]; q[h][3] = qh[96];
+            q[h][4] = qh[16]; q[h][5] = qh[48]; q[h][6] = qh[80]; q[h][7] = qh[112];
+        }
+    }
+    else
+    {
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                q[h][j] = 0.0f;
+    }
+
+    const int kp0 = tid >> 5;
+    const int kp1 = kp0 + 8;
+    const int kc = (tid & 31) * 4;
+    const int r_out = tid >> 4;
+    const int k_out = tid & 15;
+
+    auto loadTile = [&](int base, float4 &pf0, float4 &pf1) {
+        const int b0 = base + kp0;
+        const int b1 = base + kp1;
+        pf0 = (b0 < k_end) ? *reinterpret_cast<const float4 *>(p.pooled_keys + std::size_t(b0) * 128 + kc)
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        pf1 = (b1 < k_end) ? *reinterpret_cast<const float4 *>(p.pooled_keys + std::size_t(b1) * 128 + kc)
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    };
+    auto storeTile = [&](const float4 &pf0, const float4 &pf1) {
+        *reinterpret_cast<float4 *>(&sK[kp0][kc]) = pf0;
+        *reinterpret_cast<float4 *>(&sK[kp1][kc]) = pf1;
+    };
+
+    float4 pf0, pf1;
+    loadTile(k_start, pf0, pf1);
+    storeTile(pf0, pf1);
+    __syncthreads();
+
+    bool all_finite = true;
+    for (int tile_base = k_start; tile_base < k_end; tile_base += 16)
+    {
+        const int next_tile = tile_base + 16;
+        if (next_tile < k_end)
+            loadTile(next_tile, pf0, pf1);
+        const int tile_len = (k_end - tile_base < 16) ? (k_end - tile_base) : 16;
+
+        for (int k = 0; k < tile_len; ++k)
+        {
+            const float *kk = &sK[k][lane];
+            const float k0 = kk[0], k1 = kk[32], k2 = kk[64], k3 = kk[96];
+            const float k4 = kk[16], k5 = kk[48], k6 = kk[80], k7 = kk[112];
+            float d0 = fmaf(q[0][3], k3, fmaf(q[0][2], k2, fmaf(q[0][1], k1, fmaf(q[0][0], k0, 0.0f))))
+                     + fmaf(q[0][7], k7, fmaf(q[0][6], k6, fmaf(q[0][5], k5, fmaf(q[0][4], k4, 0.0f))));
+            float d1 = fmaf(q[1][3], k3, fmaf(q[1][2], k2, fmaf(q[1][1], k1, fmaf(q[1][0], k0, 0.0f))))
+                     + fmaf(q[1][7], k7, fmaf(q[1][6], k6, fmaf(q[1][5], k5, fmaf(q[1][4], k4, 0.0f))));
+            float d2 = fmaf(q[2][3], k3, fmaf(q[2][2], k2, fmaf(q[2][1], k1, fmaf(q[2][0], k0, 0.0f))))
+                     + fmaf(q[2][7], k7, fmaf(q[2][6], k6, fmaf(q[2][5], k5, fmaf(q[2][4], k4, 0.0f))));
+            float d3 = fmaf(q[3][3], k3, fmaf(q[3][2], k2, fmaf(q[3][1], k1, fmaf(q[3][0], k0, 0.0f))))
+                     + fmaf(q[3][7], k7, fmaf(q[3][6], k6, fmaf(q[3][5], k5, fmaf(q[3][4], k4, 0.0f))));
+            d0 = rocm_sparse_detail::reduce16ExactLane0(d0);
+            d1 = rocm_sparse_detail::reduce16ExactLane0(d1);
+            d2 = rocm_sparse_detail::reduce16ExactLane0(d2);
+            d3 = rocm_sparse_detail::reduce16ExactLane0(d3);
+            if (lane == 0)
+            {
+                float score = 0.0f;
+                score += fmaxf(0.0f, d0);
+                score += fmaxf(0.0f, d1);
+                score += fmaxf(0.0f, d2);
+                score += fmaxf(0.0f, d3);
+                sOut[row_local][k] = score * 0.08838834764831844055f;
+            }
+        }
+        __syncthreads();
+        const int blk = tile_base + k_out;
+        if (k_out < tile_len && blk < sRowBlocks[r_out])
+        {
+            const float sc = sOut[r_out][k_out];
+            all_finite = all_finite && isfinite(sc);
+            p.scores[std::size_t(row_base + r_out) * p.block_capacity + blk] = sc;
+        }
+        if (next_tile < k_end)
+        {
+            storeTile(pf0, pf1);
+            __syncthreads();
+        }
+    }
+    rocm_sparse_detail::require(all_finite);
+}
+
+/**
+ * @brief Persistent Q-in-register exact FP32 pool scorer for single-row long context.
+ * @details Loads the single row's 4x128 prepared_query ONCE into 16 VGPRs per thread and
+ * streams KChunk pools per CTA (8 pools/step across 256 threads) with coalesced LDS flush.
+ */
+template <int KChunk>
+__global__ __launch_bounds__(256, 4) void scorePoolsSingleRow(QwenSparseIndexer p)
+{
+    const auto r = rocm_sparse_detail::indexerReplay(p);
+    rocm_sparse_detail::require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    if (r.live_rows <= 0)
+        return;
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : 0;
+    const int blocks = (r.prefix_tokens + row + 1) / 4;
+    if (blocks <= QwenSparseBlocks)
+        return;
+    const int k_start = int(blockIdx.x) * KChunk;
+    if (k_start >= blocks)
+        return;
+    const int k_end = (k_start + KChunk < blocks) ? (k_start + KChunk) : blocks;
+
+    const int tid = int(threadIdx.x);
+    const int subgroup = tid >> 5;
+    const int lane = tid & 31;
+    const float *q_base = p.prepared_query + std::size_t(row) * 512 + lane;
+    const float q00 = q_base[0],   q01 = q_base[32],  q02 = q_base[64],  q03 = q_base[96];
+    const float q10 = q_base[128], q11 = q_base[160], q12 = q_base[192], q13 = q_base[224];
+    const float q20 = q_base[256], q21 = q_base[288], q22 = q_base[320], q23 = q_base[352];
+    const float q30 = q_base[384], q31 = q_base[416], q32 = q_base[448], q33 = q_base[480];
+
+    __shared__ float sOut[KChunk];
+    bool all_finite = true;
+    for (int off = 0; off < KChunk; off += 8)
+    {
+        const int blk = k_start + off + subgroup;
+        if (blk < k_end)
+        {
+            const float *k_ptr = p.pooled_keys + std::size_t(blk) * 128 + lane;
+            const float k0 = k_ptr[0], k1 = k_ptr[32], k2 = k_ptr[64], k3 = k_ptr[96];
+            float v0 = fmaf(q03, k3, fmaf(q02, k2, fmaf(q01, k1, fmaf(q00, k0, 0.0f))));
+            float v1 = fmaf(q13, k3, fmaf(q12, k2, fmaf(q11, k1, fmaf(q10, k0, 0.0f))));
+            float v2 = fmaf(q23, k3, fmaf(q22, k2, fmaf(q21, k1, fmaf(q20, k0, 0.0f))));
+            float v3 = fmaf(q33, k3, fmaf(q32, k2, fmaf(q31, k1, fmaf(q30, k0, 0.0f))));
+            v0 = rocm_sparse_detail::reduce32ExactLane0(v0);
+            v1 = rocm_sparse_detail::reduce32ExactLane0(v1);
+            v2 = rocm_sparse_detail::reduce32ExactLane0(v2);
+            v3 = rocm_sparse_detail::reduce32ExactLane0(v3);
+            if (lane == 0)
+            {
+                float score = 0.0f;
+                score += fmaxf(0.0f, v0);
+                score += fmaxf(0.0f, v1);
+                score += fmaxf(0.0f, v2);
+                score += fmaxf(0.0f, v3);
+                score *= 0.08838834764831844055f;
+                all_finite = all_finite && isfinite(score);
+                sOut[off + subgroup] = score;
+            }
+        }
+    }
+    rocm_sparse_detail::require(all_finite);
+    __syncthreads();
+    const int n_out = k_end - k_start;
+    if (tid < n_out)
+        p.scores[std::size_t(row) * p.block_capacity + (k_start + tid)] = sOut[tid];
+}
 }
 void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
 {
@@ -68,7 +451,29 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
         checkLaunch();
     }
     const int score_rows = p.terminal_row_only ? 1 : p.row_capacity;
-    rocm_sparse_detail::scorePools<<<dim3((p.block_capacity + 7) / 8, score_rows), 256, 0, stream>>>(p);
+    const bool aligned_k = (reinterpret_cast<std::uintptr_t>(p.pooled_keys) % 16 == 0);
+    if (!p.terminal_row_only && p.row_capacity > 33 && aligned_k)
+    {
+        constexpr int KChunk = 128;
+        const dim3 grid((p.block_capacity + KChunk - 1) / KChunk, (p.row_capacity + 31) / 32);
+        scorePoolsTiled32<KChunk><<<grid, 256, 0, stream>>>(p);
+    }
+    else if (!p.terminal_row_only && p.row_capacity >= 2 && p.block_capacity >= 4096 && aligned_k)
+    {
+        constexpr int KChunk = 128;
+        const dim3 grid((p.block_capacity + KChunk - 1) / KChunk, (p.row_capacity + 15) / 16);
+        scorePoolsTiled16<KChunk><<<grid, 256, 0, stream>>>(p);
+    }
+    else if ((p.terminal_row_only || p.row_capacity == 1) && p.block_capacity >= 4096)
+    {
+        constexpr int KChunk = 64;
+        const dim3 grid((p.block_capacity + KChunk - 1) / KChunk, 1);
+        scorePoolsSingleRow<KChunk><<<grid, 256, 0, stream>>>(p);
+    }
+    else
+    {
+        rocm_sparse_detail::scorePools<<<dim3((p.block_capacity + 7) / 8, score_rows), 256, 0, stream>>>(p);
+    }
     checkLaunch();
     rocmQwenSparseSelectPools(p, stream);
 }
