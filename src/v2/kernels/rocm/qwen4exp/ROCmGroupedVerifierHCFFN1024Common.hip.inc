@@ -942,6 +942,177 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             (void)lds_slot_loc;
         }
     }
+
+    /**
+     * @brief Exact 0-ULP 4-wave64 (`waves 0..3`, 2 experts/lane) parallel 512-expert softmax + Top-K.
+     *
+     * Must be entered uniformly by all 16 waves of the CTA (`workgroupJoin<LDSOnly>()` inside);
+     * `waves 4..15` execute `aux_waves_fn()` concurrently with Step 1 (e.g. 12-wave `stageMixedAndIQToLds`).
+     * Preserves the EXACT 4-wave64 reduction tree of `selectExact512Wave1PerRow` bit-for-bit:
+     *   - Wave `w` (`0..3`) owns experts `w*64 + lane` and `(w+4)*64 + lane` -> `(0.0f + e0) + e1`
+     *     per lane followed by `rocm_moe_wave_reduce_sum_f32` matches `s0..s3` 0-ULP!
+     *   - Each of the 4 waves selects its exact local top-`top_k` (`2` registers/lane, zero `k[0..7]`
+     *     rescanning!) -> `4 * top_k <= 40` candidates merged in 1 wave (`wave 0`) with exact lowest-ID
+     *     tie-breaking and exact ascending `sel_sum` accumulation.
+     *
+     * Requires `lds_scratch >= 128` uint32s (`512 B`, disjoint from `lds_slot_eid`).
+     */
+    template <typename AuxWavesFn>
+    __device__ __forceinline__ void selectExact512Wave4PerRow(
+        const float *row_logits,
+        int row,
+        int top_k,
+        bool norm_topk_prob,
+        float *routing_indices_out,
+        float *routing_weights_out,
+        std::int32_t *slot_eid,
+        float *slot_wt,
+        std::int32_t *lds_slot_eid,
+        std::uint32_t *lds_scratch,
+        AuxWavesFn &&aux_waves_fn) noexcept
+    {
+        const unsigned tid = static_cast<unsigned>(threadIdx.x);
+        const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6u));
+        const unsigned lane = tid & 63u;
+        float *lds_max = reinterpret_cast<float *>(lds_scratch);         // [0..3]
+        float *lds_sum = reinterpret_cast<float *>(lds_scratch + 4u);    // [4..7]
+        std::uint32_t *lds_cand_k = lds_scratch + 8u;                    // [8..71]   (up to 4 * 16)
+        std::uint32_t *lds_cand_eid = lds_scratch + 72u;                 // [72..135] (up to 4 * 16)
+
+        float v0 = 0.0f, v1 = 0.0f;
+        if (wave < 4)
+        {
+            v0 = __uint_as_float(fast_cb::loadG32<false>(row_logits + (wave * 64 + static_cast<int>(lane))));
+            v1 = __uint_as_float(fast_cb::loadG32<false>(row_logits + ((wave + 4) * 64 + static_cast<int>(lane))));
+            const float mw = __shfl(moe_wave_contract::rocm_moe_wave_reduce_max_f32(fmaxf(v0, v1)), 0);
+            if (lane == 0u)
+                lds_max[wave] = mw;
+        }
+        else
+        {
+            aux_waves_fn();
+        }
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+        float e0 = 0.0f, e1 = 0.0f;
+        if (wave < 4)
+        {
+            const float max_val = fmaxf(fmaxf(lds_max[0], lds_max[1]), fmaxf(lds_max[2], lds_max[3]));
+            e0 = expf(v0 - max_val);
+            e1 = expf(v1 - max_val);
+            const float sw = __shfl(moe_wave_contract::rocm_moe_wave_reduce_sum_f32((0.0f + e0) + e1), 0);
+            if (lane == 0u)
+                lds_sum[wave] = sw;
+        }
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+        if (wave < 4)
+        {
+            const float s_in = (lane < 4u) ? lds_sum[lane] : 0.0f;
+            const float sum = __shfl(moe_wave_contract::rocm_moe_wave_reduce_sum_f32(s_in), 0);
+            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            const float p0 = e0 * inv_sum;
+            const float p1 = e1 * inv_sum;
+            if (__builtin_expect(__ballot((p0 != p0) || (p1 != p1)) != 0ull, 0))
+                __builtin_trap();
+            unsigned k0 = router_native::orderedRouteKey32(p0);
+            unsigned k1 = router_native::orderedRouteKey32(p1);
+            const unsigned id0 = (static_cast<unsigned>(wave) << 6u) | lane;
+            const unsigned id1 = (static_cast<unsigned>(wave + 4) << 6u) | lane;
+            bool pick1 = (k1 > k0);
+            unsigned bk = pick1 ? k1 : k0;
+            unsigned bid_l = pick1 ? id1 : id0;
+            unsigned my_ck = 0u;
+            unsigned my_ceid = 1024u;
+#pragma unroll 1
+            for (int slot = 0; slot < top_k; ++slot)
+            {
+                const unsigned best_k = waveMaxU32Fast(bk);
+                const unsigned long long hit_mask = __ballot(bk == best_k);
+                unsigned win_eid;
+                if (__builtin_expect((hit_mask & (hit_mask - 1ull)) == 0ull, 1))
+                {
+                    const unsigned wl0 = static_cast<unsigned>(__ffsll(static_cast<long long>(hit_mask)) - 1);
+                    win_eid = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(bid_l), static_cast<int>(wl0)));
+                }
+                else
+                {
+                    const unsigned cand_eid = (bk == best_k) ? bid_l : 1024u;
+                    win_eid = ~waveMaxU32Fast(~cand_eid);
+                }
+                if (lane == (win_eid & 63u))
+                {
+                    if (win_eid == id0) k0 = 0u;
+                    else k1 = 0u;
+                    const bool p1_now = (k1 > k0);
+                    bk = p1_now ? k1 : k0;
+                    bid_l = p1_now ? id1 : id0;
+                }
+                if (lane == static_cast<unsigned>(slot))
+                {
+                    my_ck = best_k;
+                    my_ceid = win_eid;
+                }
+            }
+            if (static_cast<int>(lane) < top_k)
+            {
+                const int out_idx = wave * top_k + static_cast<int>(lane);
+                lds_cand_k[out_idx] = my_ck;
+                lds_cand_eid[out_idx] = my_ceid;
+            }
+        }
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+        if (wave == 0)
+        {
+            const unsigned n_cand = static_cast<unsigned>(top_k << 2);
+            unsigned ck = (lane < n_cand) ? lds_cand_k[lane] : 0u;
+            unsigned ceid = (lane < n_cand) ? lds_cand_eid[lane] : 1024u;
+            int my_eid = 0;
+            float my_wt = 0.0f;
+            float sel_sum = 0.0f;
+#pragma unroll 1
+            for (int slot = 0; slot < top_k; ++slot)
+            {
+                const unsigned best_k = waveMaxU32Fast(ck);
+                const unsigned long long hit_mask = __ballot(ck == best_k);
+                unsigned win_eid;
+                if (__builtin_expect((hit_mask & (hit_mask - 1ull)) == 0ull, 1))
+                {
+                    const unsigned wl0 = static_cast<unsigned>(__ffsll(static_cast<long long>(hit_mask)) - 1);
+                    win_eid = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(ceid), static_cast<int>(wl0)));
+                }
+                else
+                {
+                    const unsigned cand_eid = (ck == best_k) ? ceid : 1024u;
+                    win_eid = ~waveMaxU32Fast(~cand_eid);
+                }
+                if (ceid == win_eid)
+                {
+                    ck = 0u;
+                    ceid = 1024u;
+                }
+                const float win_val = router_native::orderedRouteKey32ToFloat(best_k);
+                if (lane == static_cast<unsigned>(slot))
+                {
+                    my_eid = static_cast<int>(win_eid);
+                    my_wt = win_val;
+                }
+                sel_sum += win_val;
+            }
+            if (static_cast<int>(lane) < top_k)
+            {
+                if (norm_topk_prob && sel_sum > 0.0f)
+                    my_wt *= 1.0f / sel_sum;
+                const int slot = row * top_k + static_cast<int>(lane);
+                routing_indices_out[slot] = static_cast<float>(my_eid);
+                routing_weights_out[slot] = my_wt;
+                slot_eid[slot] = my_eid;
+                slot_wt[slot] = my_wt;
+                lds_slot_eid[slot] = my_eid;
+            }
+        }
+    }
 #endif
 
     /** @brief Portable 0-ULP Top-K fallback inside CTA 0 (for wave32 or E != 512). */

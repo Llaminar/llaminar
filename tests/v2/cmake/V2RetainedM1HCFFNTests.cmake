@@ -151,6 +151,16 @@ if(TARGET v2_integration_moe_intermediate_ffn_finalization)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm)
     endif()
 
+    add_v2_test(V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
+            --gtest_filter=FullNativeHCFFN.ROCmGroupedVerifierCompact8IQ3XXSReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906"
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
+    if(TEST V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm)
+    endif()
+
     add_v2_test(V2_Integration_FullNativeHCFFN_GroupedQ8DownReplay_ROCm
         COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
             --gtest_filter=FullNativeHCFFN.ROCmGroupedQ8DownByteReplay

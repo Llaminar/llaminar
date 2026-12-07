@@ -43,6 +43,7 @@
 #include "kernels/rocm/gemm/ROCmNativeLayoutRouterFFN.h"
 #include "kernels/rocm/gemm/ROCmFullNativeHCFFN.h"
 #include "kernels/rocm/gemm/ROCmFastFullNativeHCFFN.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "utils/DebugEnv.h"
@@ -189,7 +190,7 @@ void require(bool valid, const std::string &operation)
 enum class CastagnaPhaseObservation { Disabled, PerCTA };
 
 /** @brief Keep source-only recipe checks independent from native FFN arithmetic. */
-enum class OriginalSourceQualification { FFNFinalization, HostAuthorityRecipes, PreparedService, ResidentFFN, ResidentFFNEconomy, GateUpLastProducer, GateUpPairedK32, DownLastProducer, OriginalM1HiddenQ8, NativeLayoutRouterFFN, NativeLayoutRouterFFNParentReplay, NativeLayoutRouterFFNEconomy,CastagnaFullRegionAB,CastagnaFullRegionABEconomy,CastagnaFullRegionABReal,CastagnaFullRegionABRealEconomy,CastagnaFullRegionABBounded,CastagnaFullRegionABBoundedEconomy, FullNativeHCFFNFinal, FullNativeHCFFNMiddle, GroupedQ8DownReplay, GroupedFFNFrontierReplay, GroupedFFNSourceMatrix };
+enum class OriginalSourceQualification { FFNFinalization, HostAuthorityRecipes, PreparedService, ResidentFFN, ResidentFFNEconomy, GateUpLastProducer, GateUpPairedK32, DownLastProducer, OriginalM1HiddenQ8, NativeLayoutRouterFFN, NativeLayoutRouterFFNParentReplay, NativeLayoutRouterFFNEconomy,CastagnaFullRegionAB,CastagnaFullRegionABEconomy,CastagnaFullRegionABReal,CastagnaFullRegionABRealEconomy,CastagnaFullRegionABBounded,CastagnaFullRegionABBoundedEconomy, FullNativeHCFFNFinal, FullNativeHCFFNMiddle, GroupedQ8DownReplay, GroupedFFNFrontierReplay, GroupedFFNSourceMatrix, GroupedVerifierCompact8Replay };
 /** @brief Explicit test-only full production graph lowering; default preserves every R57 arm. */
 enum class FullProductionHCProbe { Disabled, FinalRead, MiddleRead };
 /** @brief Cold observer/read demand; every mode uses the actual production full entry. */
@@ -1990,6 +1991,13 @@ void replayParticipant(DeviceId device, int member, ILocalTPContext &tp, std::ba
 #include "FullNativeHCFFNReplay.inc"
 #include "FullNativeHCFFNEpochReplay.inc"
 #include "MoERetainedGpuEpochReplay.inc"
+void replayGroupedVerifierHCFFNCompact8(
+    DeviceId device,
+    MoEOverlayParticipantResidencyRegistry &banks,
+    int original_member,
+    const FrozenModelWeightSet &shared_weights,
+    PreparedWeightStore &store,
+    OriginalFFNFixtureGeometry shape);
 #endif
 #if defined(LLAMINAR_CASTAGNA_KERNEL_AB)
 #include "CastagnaFullRegionABReplay.inc"
@@ -2040,7 +2048,8 @@ void proveOriginalFinalization(const std::vector<DeviceId> &devices, bool single
         qualification == OriginalSourceQualification::FullNativeHCFFNMiddle ||
         qualification == OriginalSourceQualification::GroupedQ8DownReplay ||
         qualification == OriginalSourceQualification::GroupedFFNFrontierReplay ||
-        qualification == OriginalSourceQualification::GroupedFFNSourceMatrix) == (selected_source != nullptr),
+        qualification == OriginalSourceQualification::GroupedFFNSourceMatrix ||
+        qualification == OriginalSourceQualification::GroupedVerifierCompact8Replay) == (selected_source != nullptr),
         "prepared calibration requires one original model source per process");
     require(!devices.empty(), "selected original participant family");
     const auto mpi = MPIContextFactory::global();
@@ -2358,7 +2367,10 @@ void proveOriginalFinalization(const std::vector<DeviceId> &devices, bool single
                 try
                 {
 #if defined(HAVE_ROCM)
-                    if(qualification==OriginalSourceQualification::FullNativeHCFFNFinal||
+                    if(qualification==OriginalSourceQualification::GroupedVerifierCompact8Replay)
+                        replayGroupedVerifierHCFFNCompact8(devices[member],banks,original_members[member],
+                            shared[member],*store,shape);
+                    else if(qualification==OriginalSourceQualification::FullNativeHCFFNFinal||
                        qualification==OriginalSourceQualification::FullNativeHCFFNMiddle)
                         replayFullNativeHCFFN(devices[member],member,*tp,rendezvous,banks,original_members[member],
                             shared[member],*manager.tensorParallelConfig(),*store,shape,
@@ -2802,6 +2814,7 @@ TEST(FullNativeHCFFN, DISABLED_ROCmRetainedProductionTP4Epoch)
 
 #if defined(HAVE_ROCM)
 #include "FullNativeHCFFNFamilyReplay.inc"
+#include "GroupedVerifierHCFFNCompact8Replay.inc"
 #include "GroupedFFNM4SourceMatrix.inc"
 #include "GroupedFFNNativeArchitectureReplay.inc"
 #endif
