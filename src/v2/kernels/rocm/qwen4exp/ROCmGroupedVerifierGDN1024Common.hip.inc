@@ -1184,16 +1184,32 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     for (int c = q_c0 + tid; c < q_c1; c += 128)
                     {
                         const uint4 w4 = fast_cb::loadG4<false>(inv.conv_weight + static_cast<std::size_t>(c) * 4u);
+                        const float bias = inv.conv_bias ? __uint_as_float(fast_cb::loadG32<false>(inv.conv_bias + c)) : 0.0f;
+                        const float *init = inv.conv_state + static_cast<std::size_t>(c) * 3u;
+                        float h0 = __uint_as_float(fast_cb::loadG32<false>(init + 0));
+                        float h1 = __uint_as_float(fast_cb::loadG32<false>(init + 1));
+                        float h2 = __uint_as_float(fast_cb::loadG32<false>(init + 2));
+                        float xs[8]{};
+#pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                        {
+                            if (r < live)
+                                xs[r] = __uint_as_float(fast_cb::loadG32<false>(
+                                    inv.qkv_out + static_cast<std::size_t>(r) * static_cast<std::size_t>(n_qkv) +
+                                    static_cast<std::size_t>(c)));
+                        }
+                        asm volatile("" : "+v"(xs[0]), "+v"(xs[1]), "+v"(xs[2]), "+v"(xs[3]),
+                                          "+v"(xs[4]), "+v"(xs[5]), "+v"(xs[6]), "+v"(xs[7]));
                         const float w0 = __uint_as_float(w4.x), w1 = __uint_as_float(w4.y);
                         const float w2 = __uint_as_float(w4.z), w3 = __uint_as_float(w4.w);
-                        const float bias = inv.conv_bias ? inv.conv_bias[c] : 0.0f;
-                        const float *init = inv.conv_state + static_cast<std::size_t>(c) * 3u;
-                        float h0 = init[0], h1 = init[1], h2 = init[2];
-                        for (int row = 0; row < live; ++row)
+#pragma unroll
+                        for (int row = 0; row < 8; ++row)
                         {
+                            if (row >= live)
+                                break;
                             const std::size_t roff = static_cast<std::size_t>(row) * static_cast<std::size_t>(n_qkv) +
                                                      static_cast<std::size_t>(c);
-                            const float x = __uint_as_float(fast_cb::loadG32<false>(inv.qkv_out + roff));
+                            const float x = xs[row];
                             float sum = 0.0f;
                             sum += h0 * w0;
                             sum += h1 * w1;
@@ -1234,50 +1250,88 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         const auto *w_h = fast_cb::uniformPtr(
                             static_cast<const std::uint16_t *>(w_op.floating_weights) +
                             static_cast<std::size_t>(col) * 2560u);
-                        if (w_op.fp16_rne_activation)
-                        {
-#pragma unroll 1
-                            for (int base = 0; base < 2560; base += 256)
+                        const bool rne_act = w_op.fp16_rne_activation;
+                        auto ldAB16 = [&](int base, float &x0, float &x1, float &x2, float &x3,
+                                          std::uint16_t &w0, std::uint16_t &w1, std::uint16_t &w2, std::uint16_t &w3) __attribute__((always_inline)) {
+                            x0 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane));
+                            x1 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 64));
+                            x2 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 128));
+                            x3 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 192));
+                            w0 = fast_cb::loadG16<false>(w_h + base + lane);
+                            w1 = fast_cb::loadG16<false>(w_h + base + lane + 64);
+                            w2 = fast_cb::loadG16<false>(w_h + base + lane + 128);
+                            w3 = fast_cb::loadG16<false>(w_h + base + lane + 192);
+                        };
+                        auto csAB16 = [&](float x0, float x1, float x2, float x3,
+                                          std::uint16_t w0, std::uint16_t w1, std::uint16_t w2, std::uint16_t w3) __attribute__((always_inline)) {
+                            asm volatile("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3),
+                                              "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3));
+                            if (rne_act)
                             {
-                                const float x0 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane));
-                                const float x1 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 64));
-                                const float x2 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 128));
-                                const float x3 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 192));
-                                s0 += exactHalfWiden(__half_as_ushort(__float2half_rn(x0))) * exactHalfWiden(fast_cb::loadG16<false>(w_h + base + lane));
-                                s1 += exactHalfWiden(__half_as_ushort(__float2half_rn(x1))) * exactHalfWiden(fast_cb::loadG16<false>(w_h + base + lane + 64));
-                                s2 += exactHalfWiden(__half_as_ushort(__float2half_rn(x2))) * exactHalfWiden(fast_cb::loadG16<false>(w_h + base + lane + 128));
-                                s3 += exactHalfWiden(__half_as_ushort(__float2half_rn(x3))) * exactHalfWiden(fast_cb::loadG16<false>(w_h + base + lane + 192));
+                                s0 += __half2float(__float2half_rn(x0)) * __half2float(__ushort_as_half(w0));
+                                s1 += __half2float(__float2half_rn(x1)) * __half2float(__ushort_as_half(w1));
+                                s2 += __half2float(__float2half_rn(x2)) * __half2float(__ushort_as_half(w2));
+                                s3 += __half2float(__float2half_rn(x3)) * __half2float(__ushort_as_half(w3));
                             }
-                        }
-                        else
-                        {
-#pragma unroll 1
-                            for (int base = 0; base < 2560; base += 256)
+                            else
                             {
-                                s0 += __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane)) * __half2float(__ushort_as_half(fast_cb::loadG16<false>(w_h + base + lane)));
-                                s1 += __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 64)) * __half2float(__ushort_as_half(fast_cb::loadG16<false>(w_h + base + lane + 64)));
-                                s2 += __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 128)) * __half2float(__ushort_as_half(fast_cb::loadG16<false>(w_h + base + lane + 128)));
-                                s3 += __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 192)) * __half2float(__ushort_as_half(fast_cb::loadG16<false>(w_h + base + lane + 192)));
+                                s0 += x0 * __half2float(__ushort_as_half(w0));
+                                s1 += x1 * __half2float(__ushort_as_half(w1));
+                                s2 += x2 * __half2float(__ushort_as_half(w2));
+                                s3 += x3 * __half2float(__ushort_as_half(w3));
                             }
+                        };
+                        float xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3;
+                        std::uint16_t wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
+                        ldAB16(0, xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+#pragma unroll 1
+                        for (int base = 0; base < 2048; base += 512)
+                        {
+                            ldAB16(base + 256, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                            csAB16(xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                            ldAB16(base + 512, xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                            csAB16(xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
                         }
+                        ldAB16(2304, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                        csAB16(xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                        csAB16(xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
                     }
                     else
                     {
                         const float *w_g = fast_cb::uniformPtr(
                             static_cast<const float *>(w_op.floating_weights) +
                             static_cast<std::size_t>(col) * 2560u);
+                        auto ldAB32 = [&](int base, float &x0, float &x1, float &x2, float &x3,
+                                          float &w0, float &w1, float &w2, float &w3) __attribute__((always_inline)) {
+                            x0 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane));
+                            x1 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 64));
+                            x2 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 128));
+                            x3 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 192));
+                            w0 = __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane));
+                            w1 = __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 64));
+                            w2 = __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 128));
+                            w3 = __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 192));
+                        };
+                        auto csAB32 = [&](float x0, float x1, float x2, float x3,
+                                          float w0, float w1, float w2, float w3) __attribute__((always_inline)) {
+                            asm volatile("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3),
+                                              "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3));
+                            s0 += x0 * w0; s1 += x1 * w1; s2 += x2 * w2; s3 += x3 * w3;
+                        };
+                        float xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3;
+                        float wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
+                        ldAB32(0, xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
 #pragma unroll 1
-                        for (int base = 0; base < 2560; base += 256)
+                        for (int base = 0; base < 2048; base += 512)
                         {
-                            s0 += __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane)) *
-                                  __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane));
-                            s1 += __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 64)) *
-                                  __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 64));
-                            s2 += __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 128)) *
-                                  __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 128));
-                            s3 += __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 192)) *
-                                  __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 192));
+                            ldAB32(base + 256, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                            csAB32(xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                            ldAB32(base + 512, xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                            csAB32(xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
                         }
+                        ldAB32(2304, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                        csAB32(xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                        csAB32(xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
                     }
                     float val = (s0 + s2) + (s1 + s3);
 #pragma unroll

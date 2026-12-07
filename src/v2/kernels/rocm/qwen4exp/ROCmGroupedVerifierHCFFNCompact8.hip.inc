@@ -745,9 +745,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         unsigned barrier_phase = 0u;
 
         // =====================================================================
-        // Phases 1..3: Compact8 HC Prefix (FP32 Injection deferred to Phase 7 idle waves 4..7!)
+        // Phases 1..3: Compact8 HC Prefix (produces mixed_out + mixed_q8 in 1 pass;
+        //              FP32 Injection deferred to Phase 7 idle waves 4..7!)
         // =====================================================================
-        executeVerifierHCPrefix1024Compact8<false, true, true>(inv.hc, sc.hc, live, shared.u.prefix, barrier_phase);
+        executeVerifierHCPrefix1024Compact8<true, true, true>(inv.hc, sc.hc, live, shared.u.prefix, barrier_phase);
 
         // =====================================================================
         // Phase 4a: Zero-Spill Pre-Prefetched 1W FP32 Router + Overlapped Aux (`waves 12..15`)
@@ -825,7 +826,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     accHalf0(sum0, 256 + wlane, w0_2);
                     accHalf0(sum1, 320 + wlane, w1_2);
                 }
-                else if (wave >= 12)
+                else if (wave >= 12 && bid < live)
                 {
                     runRouterOverlapAux1024(
                         bid, kGrid, live, mixed_base, inv.shared_gate_inp,
@@ -1354,14 +1355,15 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         //          || 100%-Overlapped Deferred `FP32 Injection` on `waves 4..7`
         //          || 100%-Overlapped `selectMoEIntermediateShardRow` on `wave 0`!
         // =====================================================================
-        if (wave == 0)
+        if (wave < 4)
         {
             const auto *g_mask_all = fast_cb::uniformPtr(reinterpret_cast<const std::uint32_t *>(sc.routerLogits()));
             const auto &binding = *fast_cb::uniformPtr(&rt->intermediate_shard);
             const int participant_id = __builtin_amdgcn_readfirstlane(
                 static_cast<int>(*fast_cb::uniformPtr(&rt->participant_id)));
             const std::uint8_t *local_mask_ptr = fast_cb::uniformPtr(bank.local_compute_mask);
-            for (int eid = bid + wlane * kGrid; eid < E; eid += 64 * kGrid)
+            const int eid = bid + ((wave << 6) | wlane) * kGrid;
+            if (eid < E)
             {
                 const std::uint32_t mw = scLoad32(g_mask_all, static_cast<std::uint32_t>(eid >> 5));
                 if ((mw >> (eid & 31)) & 1u)

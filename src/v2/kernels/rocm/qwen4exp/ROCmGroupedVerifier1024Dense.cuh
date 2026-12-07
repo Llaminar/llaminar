@@ -1050,18 +1050,53 @@ namespace llaminar2::rocm::grouped_verifier
                         }
                         asm volatile("" : "+v"(aA), "+v"(aB));
                     };
-#pragma unroll 1
-                    for (int bk = b0; bk < b1; ++bk)
-                    {
+                    auto ldQ8 = [&](int bk, uint4 &w0, uint4 &w1, std::uint16_t &sv) __attribute__((always_inline)) {
                         const int bku = __builtin_amdgcn_readfirstlane(bk);
                         const std::uint32_t lin = static_cast<std::uint32_t>(bku) * up.n + static_cast<std::uint32_t>(col);
-                        const uint4 w0 = fast_cb::loadBufSlc4(r_wp, lin << 5u);
-                        const uint4 w1 = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | 16u);
-                        const float wsf = __half2float(__ushort_as_half(fast_cb::loadBufSlc16(r_ws, lin << 1u)));
+                        w0 = fast_cb::loadBufSlc4(r_wp, lin << 5u);
+                        w1 = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | 16u);
+                        sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
+                    };
+                    auto csQ8 = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint16_t sv) __attribute__((always_inline)) {
+                        const int bku = __builtin_amdgcn_readfirstlane(bk);
+                        const float wsf = __half2float(__ushort_as_half(sv));
                         doPair(0, 1, bku, w0, w1, wsf, acc0, acc1);
                         doPair(2, 3, bku, w0, w1, wsf, acc2, acc3);
                         doPair(4, 5, bku, w0, w1, wsf, acc4, acc5);
                         doPair(6, 7, bku, w0, w1, wsf, acc6, acc7);
+                    };
+                    if (__builtin_expect((b1 - b0) == 5, 1))
+                    {
+                        uint4 w0A{}, w1A{}, w0B{}, w1B{};
+                        std::uint16_t sA = 0u, sB = 0u;
+                        ldQ8(b0 + 0, w0A, w1A, sA);
+                        ldQ8(b0 + 1, w0B, w1B, sB);
+                        csQ8(b0 + 0, w0A, w1A, sA);
+                        ldQ8(b0 + 2, w0A, w1A, sA);
+                        csQ8(b0 + 1, w0B, w1B, sB);
+                        ldQ8(b0 + 3, w0B, w1B, sB);
+                        csQ8(b0 + 2, w0A, w1A, sA);
+                        ldQ8(b0 + 4, w0A, w1A, sA);
+                        csQ8(b0 + 3, w0B, w1B, sB);
+                        csQ8(b0 + 4, w0A, w1A, sA);
+                    }
+                    else
+                    {
+                        uint4 w0A{}, w1A{}, w0B{}, w1B{};
+                        std::uint16_t sA = 0u, sB = 0u;
+                        ldQ8(b0, w0A, w1A, sA);
+                        int bk = b0;
+#pragma unroll 1
+                        for (; bk + 1 < b1; bk += 2)
+                        {
+                            ldQ8(bk + 1, w0B, w1B, sB);
+                            csQ8(bk, w0A, w1A, sA);
+                            if (bk + 2 < b1)
+                                ldQ8(bk + 2, w0A, w1A, sA);
+                            csQ8(bk + 1, w0B, w1B, sB);
+                        }
+                        if (bk < b1)
+                            csQ8(bk, w0A, w1A, sA);
                     }
                 }
                 if (col_valid && p < actual_parts)
