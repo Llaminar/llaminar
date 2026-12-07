@@ -158,7 +158,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 unsigned red_keys[512];
             } dir;
         } u;
-        std::uint32_t dyn_tile; ///< 4 B CTA-broadcast dynamic tile index
+        std::uint32_t dyn_tile;        ///< 4 B CTA-broadcast dynamic tile index
+        std::uint32_t dyn_tile_pair[2]; ///< 8 B double-buffered dynamic tile index for 1-barrier Phase 5
     };
     static_assert(sizeof(VerifierHCFFN1024Shared) <= 65536u, "VerifierHCFFN1024Shared must fit in 64 KB LDS");
 
@@ -218,9 +219,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #endif
         const int wave_aux = __builtin_amdgcn_readfirstlane(t_aux >> 6);
         const int wlane_aux = t_aux & 63;
+        const int w4 = wave_aux - 12; // 0..3
         if (bid < live)
         {
-            const int w4 = wave_aux - 12; // 0..3
             const int t256 = (w4 << 6) | wlane_aux;
             const float *hx = fast_cb::uniformPtr(
                 mixed_base + static_cast<std::size_t>(bid) * 2560u);
@@ -252,7 +253,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         {
             const int q_ctas = gdim - live;
             const int q_bid = bid - live;
-            const int sg_loc = ((wave_aux - 12) << 1) | (wlane_aux >> 5); // 0..7 (8 subwarps/CTA)
+            const int sg_loc = (w4 << 1) | (wlane_aux >> 5); // 0..7 (8 subwarps/CTA)
             const int wl32 = wlane_aux & 31;
             const int total_h_blks = live * 80;
             for (int b = q_bid * 8 + sg_loc; b < total_h_blks; b += q_ctas * 8)
@@ -847,13 +848,13 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         const float sum = __shfl(moe_wave_contract::rocm_moe_wave_reduce_sum_f32(s_in), 0);
         const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 
+        (void)lds_row_p;
         unsigned k[8];
         bool any_nan = false;
 #pragma unroll
         for (int i = 0; i < 8; ++i)
         {
             const float pi = e[i] * inv_sum;
-            lds_row_p[i * 64 + static_cast<int>(lane)] = pi;
             any_nan = any_nan || (pi != pi);
             k[i] = router_native::orderedRouteKey32(pi);
         }
@@ -863,21 +864,22 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         int my_eid = 0;
         float my_wt = 0.0f;
         float sel_sum = 0.0f;
+        // Precompute each lane's initial argmax `(bk, bi)` ONCE (strictly `>` keeps lowest chunk index on ties!).
+        // Inside the `top_k` loop, ONLY the single winning lane `lane == wl` modifies `k[win_i]` and rescans!
+        unsigned bk = k[0];
+        unsigned bi = 0u;
+#pragma unroll
+        for (int i = 1; i < 8; ++i)
+        {
+            if (k[i] > bk)
+            {
+                bk = k[i];
+                bi = static_cast<unsigned>(i);
+            }
+        }
 #pragma unroll 1
         for (int slot = 0; slot < top_k; ++slot)
         {
-            // Keep strictly lowest chunk index `bi` on equal key for exact lowest-expert-ID tie-breaking.
-            unsigned bk = k[0];
-            unsigned bi = 0u;
-#pragma unroll
-            for (int i = 1; i < 8; ++i)
-            {
-                if (k[i] > bk)
-                {
-                    bk = k[i];
-                    bi = static_cast<unsigned>(i);
-                }
-            }
             const unsigned best_k = waveMaxU32Fast(bk);
             const unsigned long long hit_mask = __ballot(bk == best_k);
             int win_eid;
@@ -895,12 +897,27 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             const int win_i = win_eid >> 6;
             const unsigned wl = static_cast<unsigned>(win_eid & 63);
-            // Single uniform ds_read_b32 from per-row LDS + branchless v_cndmask key clear (ZERO 7-way branch trees!).
-            const float win_val = lds_row_p[win_eid];
-            const bool is_win_lane = (lane == wl);
+            // Exact bijection for non-negative non-NaN softmax probabilities (ZERO LDS writes/reads!).
+            const float win_val = router_native::orderedRouteKey32ToFloat(best_k);
+            if (lane == wl)
+            {
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                k[i] = (is_win_lane && (win_i == i)) ? 0u : k[i];
+                for (int i = 0; i < 8; ++i)
+                    if (win_i == i) k[i] = 0u;
+                unsigned nbk = k[0];
+                unsigned nbi = 0u;
+#pragma unroll
+                for (int i = 1; i < 8; ++i)
+                {
+                    if (k[i] > nbk)
+                    {
+                        nbk = k[i];
+                        nbi = static_cast<unsigned>(i);
+                    }
+                }
+                bk = nbk;
+                bi = nbi;
+            }
             if (static_cast<int>(lane) == slot)
             {
                 my_eid = win_eid;
