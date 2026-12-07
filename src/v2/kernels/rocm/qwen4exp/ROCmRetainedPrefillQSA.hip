@@ -78,7 +78,7 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
         H <= 0 || (H % 64) != 0 || R <= 0 || (R % 32) != 0 ||
         invocation.local_q_heads <= 0 || invocation.local_kv_heads <= 0 ||
         invocation.kv_token_capacity <= 0 || invocation.rotary_dim <= 0 || (invocation.rotary_dim % 8) != 0 ||
-        !invocation.trunk_out || !invocation.norm_gain || !invocation.normalized_out || !invocation.activated_down_out ||
+        !invocation.trunk_out || !invocation.norm_gain || !invocation.normalized_out ||
         !invocation.read_logits_out || !invocation.mixed_out ||
         !invocation.Q || !invocation.fa_gate ||
         (!invocation.direct_fp16_kv_only && (!invocation.K || !invocation.V)) ||

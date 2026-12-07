@@ -395,9 +395,10 @@ namespace
 
             require(exportOperand(eng_down_, decl_.low_rank, 4 * decl_.hidden, false, inv.hc_down),
                 "RetainedROCmPrefillGDN unsupported HC down weight encoding");
-            inv.raw_down_out = mptr(decl_.hc_down.C);
-            inv.activated_down_out = decl_.hc_up.hc_residual_down
-                ? mptr(decl_.hc_up.hc_residual_down->activated) : inv.raw_down_out;
+            // HC down raw/activated FP32 buffers are internal to the lowered megakernel (consumed via
+            // two-term Q8 scratch in Phase 3); skip unread FP32 HBM stores during Phase 2b.
+            inv.raw_down_out = nullptr;
+            inv.activated_down_out = nullptr;
 
             require(exportOperand(eng_up_, 4 * decl_.hidden, decl_.low_rank, false, inv.hc_up),
                 "RetainedROCmPrefillGDN unsupported HC up weight encoding");

@@ -78,7 +78,7 @@ hipError_t prepareROCmRetainedPrefillGDN(
         (invocation.w_qkv.n != 2 * invocation.n_k_heads * 128 + invocation.n_v_heads * 128) ||
         (invocation.w_z.n != invocation.n_v_heads * 128) ||
         !invocation.trunk_out || !invocation.norm_gain || !invocation.normalized_out ||
-        !invocation.activated_down_out || !invocation.read_logits_out || !invocation.mixed_out ||
+        !invocation.read_logits_out || !invocation.mixed_out ||
         !invocation.qkv_out || !invocation.z_out || !invocation.a_out || !invocation.b_out ||
         !invocation.conv_weight || !invocation.conv_state || !invocation.gdn_recurrence_in ||
         !invocation.A_log || !invocation.dt_bias || !invocation.recurrence_state ||

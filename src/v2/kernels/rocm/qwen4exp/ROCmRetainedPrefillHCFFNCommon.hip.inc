@@ -119,13 +119,12 @@
         } topk; // 832 B
         struct
         {
-            int cnt[kDeviceMoEMaxExperts];
-            int off[kDeviceMoEMaxExperts + 1];
-            int tcnt[kDeviceMoEMaxExperts];
-            int toff[kDeviceMoEMaxExperts + 1];
             int wave_tok[8];
-            int wave_tile[8];
-        } scan; // 8,264 B
+            std::uint32_t w16[8][4];
+            std::uint32_t w24[8][4];
+            int bbase16[9];
+            int bbase24[9];
+        } scan; // 360 B (1-pass 2-barrier packed 8-bucket tile directory scan)
         struct
         {
 #if defined(__GFX9__)
@@ -630,6 +629,7 @@
             __syncthreads();
         }
     }
+
 
     /**
      * @brief Persistent 32x32 K-parallel (BPT=4) Q8_0 GEMM for short chunks (M <= 128).
@@ -1740,7 +1740,9 @@
         {
             const int blk_idx = c * 8 + sg;
             if (blk_idx >= total_blocks) continue;
-            const int row = blk_idx / blocks_per_row;
+            const int row = (__builtin_expect(blocks_per_row == 10, 1))
+                ? static_cast<int>(static_cast<std::uint32_t>(blk_idx) / 10u)
+                : (blk_idx / blocks_per_row);
             const int b = blk_idx - row * blocks_per_row;
             const int col = b * 32 + lane;
             const std::uint64_t off = static_cast<std::uint64_t>(row) * static_cast<std::uint64_t>(R) + static_cast<std::uint64_t>(col);
@@ -3275,9 +3277,12 @@
     }
 
     // =========================================================================
-    // Phase 4c: Single-CTA Prefix Sum + 4-Bucket Heavy-First Active-Expert
-    //           Tile Directories (TM=16 for Gate/Up -> ctrl[2], TM=24 for Down -> ctrl[4])
+    // Phase 4c: Single-CTA 1-Pass 2-Barrier Prefix Sum + 8-Bucket Heavy-First
+    //           Active-Expert Tile Directories (TM=16 -> ctrl[2], TM=24 -> ctrl[4])
+    //   Replaces 9 sequential scans (28 barriers) with ONE packed uint32_t[4] scan (3 barriers)
+    //   producing bit-for-bit identical expert_offsets, write_heads, and compact_tiles order!
     // =========================================================================
+    template <bool ShortChunk>
     __device__ __forceinline__ void phase4cBuildCompactDirectory(
         const PrefillHCFFNInvocation &inv,
         PrefillHCFFNShared &smem,
@@ -3295,39 +3300,125 @@
         const int c0 = (e0 < E) ? expert_counts[e0] : 0;
         const int c1 = (e1 < E) ? expert_counts[e1] : 0;
 
+        auto bucketOf = [](int c) __attribute__((always_inline)) -> int {
+            if (c >= 32) return 0;
+            if (c >= 16) return 1;
+            if (c >= 12) return 2;
+            if (c >= 8)  return 3;
+            if (c >= 5)  return 4;
+            if (c >= 3)  return 5;
+            if (c == 2)  return 6;
+            if (c == 1)  return 7;
+            return -1;
+        };
+        const int b0_id = (e0 < E) ? bucketOf(c0) : -1;
+        const int b1_id = (e1 < E) ? bucketOf(c1) : -1;
+        const int t16_0 = (b0_id >= 0) ? ((c0 + kMoETM - 1) / kMoETM) : 0;
+        const int t16_1 = (b1_id >= 0) ? ((c1 + kMoETM - 1) / kMoETM) : 0;
+        const int t24_0 = (!ShortChunk && b0_id >= 0) ? ((c0 + kMoEDnTM - 1) / kMoEDnTM) : 0;
+        const int t24_1 = (!ShortChunk && b1_id >= 0) ? ((c1 + kMoEDnTM - 1) / kMoEDnTM) : 0;
+
+        int p_tok = c0 + c1;
+        std::uint32_t p16[4] = {0u, 0u, 0u, 0u};
+        std::uint32_t p24[4] = {0u, 0u, 0u, 0u};
+        if (b0_id >= 0)
+        {
+            p16[b0_id >> 1] += static_cast<std::uint32_t>(t16_0) << ((b0_id & 1) * 16);
+            if constexpr (!ShortChunk)
+                p24[b0_id >> 1] += static_cast<std::uint32_t>(t24_0) << ((b0_id & 1) * 16);
+        }
+        if (b1_id >= 0)
+        {
+            p16[b1_id >> 1] += static_cast<std::uint32_t>(t16_1) << ((b1_id & 1) * 16);
+            if constexpr (!ShortChunk)
+                p24[b1_id >> 1] += static_cast<std::uint32_t>(t24_1) << ((b1_id & 1) * 16);
+        }
+
         const int sg = tid >> 5;
         const int ln = tid & 31;
-        auto scanPair = [&](int &a, int &b) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1)
+        {
+            const int nt = __shfl_up(p_tok, off, 32);
+            if (ln >= off) p_tok += nt;
             #pragma unroll
-            for (int off = 1; off < 32; off <<= 1)
+            for (int k = 0; k < 4; ++k)
             {
-                const int na = __shfl_up(a, off, 32);
-                const int nb = __shfl_up(b, off, 32);
-                if (ln >= off) { a += na; b += nb; }
-            }
-            if (ln == 31) { smem.scan.wave_tok[sg] = a; smem.scan.wave_tile[sg] = b; }
-            __syncthreads();
-            if (tid < 8)
-            {
-                int wa = smem.scan.wave_tok[tid];
-                int wb = smem.scan.wave_tile[tid];
-                #pragma unroll
-                for (int off = 1; off < 8; off <<= 1)
+                const std::uint32_t n16 = __shfl_up(p16[k], off, 32);
+                if (ln >= off) p16[k] += n16;
+                if constexpr (!ShortChunk)
                 {
-                    const int na = __shfl_up(wa, off, 8);
-                    const int nb = __shfl_up(wb, off, 8);
-                    if (tid >= off) { wa += na; wb += nb; }
+                    const std::uint32_t n24 = __shfl_up(p24[k], off, 32);
+                    if (ln >= off) p24[k] += n24;
                 }
-                smem.scan.wave_tok[tid] = wa;
-                smem.scan.wave_tile[tid] = wb;
             }
-            __syncthreads();
-        };
+        }
+        if (ln == 31)
+        {
+            smem.scan.wave_tok[sg] = p_tok;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                smem.scan.w16[sg][k] = p16[k];
+                if constexpr (!ShortChunk) smem.scan.w24[sg][k] = p24[k];
+            }
+        }
+        __syncthreads();
 
-        // Pass 0: Exact ascending-eid token prefix sum for expert_offsets, write_heads, and demand telemetry.
-        int p_tok = c0 + c1;
-        int dummy_zero = 0;
-        scanPair(p_tok, dummy_zero);
+        if (tid < 8)
+        {
+            int wt = smem.scan.wave_tok[tid];
+            std::uint32_t w16[4], w24[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                w16[k] = smem.scan.w16[tid][k];
+                if constexpr (!ShortChunk) w24[k] = smem.scan.w24[tid][k];
+            }
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1)
+            {
+                const int nt = __shfl_up(wt, off, 8);
+                if (tid >= off) wt += nt;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k)
+                {
+                    const std::uint32_t n16 = __shfl_up(w16[k], off, 8);
+                    if (tid >= off) w16[k] += n16;
+                    if constexpr (!ShortChunk)
+                    {
+                        const std::uint32_t n24 = __shfl_up(w24[k], off, 8);
+                        if (tid >= off) w24[k] += n24;
+                    }
+                }
+            }
+            smem.scan.wave_tok[tid] = wt;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                smem.scan.w16[tid][k] = w16[k];
+                if constexpr (!ShortChunk) smem.scan.w24[tid][k] = w24[k];
+            }
+            if (tid == 7)
+            {
+                int b16 = 0, b24 = 0;
+                #pragma unroll
+                for (int b = 0; b < 8; ++b)
+                {
+                    smem.scan.bbase16[b] = b16;
+                    b16 += static_cast<int>((w16[b >> 1] >> ((b & 1) * 16)) & 0xFFFFu);
+                    if constexpr (!ShortChunk)
+                    {
+                        smem.scan.bbase24[b] = b24;
+                        b24 += static_cast<int>((w24[b >> 1] >> ((b & 1) * 16)) & 0xFFFFu);
+                    }
+                }
+                smem.scan.bbase16[8] = b16;
+                if constexpr (!ShortChunk) smem.scan.bbase24[8] = b24;
+            }
+        }
+        __syncthreads();
+
         const int base_tok = (sg > 0) ? smem.scan.wave_tok[sg - 1] : 0;
         const int off0 = base_tok + p_tok - (c0 + c1);
         const int off1 = off0 + c0;
@@ -3351,69 +3442,55 @@
                 atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[e1]), static_cast<unsigned long long>(c1));
             }
         }
+
+        const std::size_t tile_stride = static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.top_k) +
+                                        static_cast<std::size_t>(E);
+        std::uint32_t *compact_tiles_dn = compact_tiles + tile_stride;
+        auto extractPacked = [](const std::uint32_t arr[4], int b) __attribute__((always_inline)) -> int {
+            return static_cast<int>((arr[b >> 1] >> ((b & 1) * 16)) & 0xFFFFu);
+        };
+        int s16_0 = 0, s24_0 = 0;
+        if (b0_id >= 0)
+        {
+            const int sg_p16 = (sg > 0) ? extractPacked(smem.scan.w16[sg - 1], b0_id) : 0;
+            const int in16 = extractPacked(p16, b0_id);
+            s16_0 = smem.scan.bbase16[b0_id] + sg_p16 + in16 - (t16_0 + ((b1_id == b0_id) ? t16_1 : 0));
+            for (int t = 0; t < t16_0; ++t)
+                compact_tiles[s16_0 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
+            if constexpr (!ShortChunk)
+            {
+                const int sg_p24 = (sg > 0) ? extractPacked(smem.scan.w24[sg - 1], b0_id) : 0;
+                const int in24 = extractPacked(p24, b0_id);
+                s24_0 = smem.scan.bbase24[b0_id] + sg_p24 + in24 - (t24_0 + ((b1_id == b0_id) ? t24_1 : 0));
+                for (int t = 0; t < t24_0; ++t)
+                    compact_tiles_dn[s24_0 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * kMoEDnTM) << 16u);
+            }
+        }
+        if (b1_id >= 0)
+        {
+            const int s16_1 = (b1_id == b0_id)
+                ? (s16_0 + t16_0)
+                : (smem.scan.bbase16[b1_id] + ((sg > 0) ? extractPacked(smem.scan.w16[sg - 1], b1_id) : 0) +
+                   extractPacked(p16, b1_id) - t16_1);
+            for (int t = 0; t < t16_1; ++t)
+                compact_tiles[s16_1 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
+            if constexpr (!ShortChunk)
+            {
+                const int s24_1 = (b1_id == b0_id)
+                    ? (s24_0 + t24_0)
+                    : (smem.scan.bbase24[b1_id] + ((sg > 0) ? extractPacked(smem.scan.w24[sg - 1], b1_id) : 0) +
+                       extractPacked(p24, b1_id) - t24_1);
+                for (int t = 0; t < t24_1; ++t)
+                    compact_tiles_dn[s24_1 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoEDnTM) << 16u);
+            }
+        }
         if (tid == 255)
         {
             const int tot_tok = smem.scan.wave_tok[7];
             expert_offsets[E] = tot_tok;
             ctrl[3] = tot_tok;
-        }
-        __syncthreads();
-
-        // Passes 1..8: 8-bucket heavy-first expert-grouped tile emission (keeps multi-tile experts adjacent
-        // for L2 reuse while separating 1/2/3-4/5-7/8-11/12-15/16-31/32+ row tiles to eliminate tail stragglers).
-        // Emits both TM=16 (for Gate/Up -> compact_tiles, ctrl[2]) and TM=24 (for Down -> compact_tiles_dn, ctrl[4]).
-        const std::size_t tile_stride = static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.top_k) +
-                                        static_cast<std::size_t>(E);
-        std::uint32_t *compact_tiles_dn = compact_tiles + tile_stride;
-        auto bucketOf = [](int c) __attribute__((always_inline)) -> int {
-            if (c >= 32) return 0;
-            if (c >= 16) return 1;
-            if (c >= 12) return 2;
-            if (c >= 8)  return 3;
-            if (c >= 5)  return 4;
-            if (c >= 3)  return 5;
-            if (c == 2)  return 6;
-            if (c == 1)  return 7;
-            return -1;
-        };
-        const int b0_id = (e0 < E) ? bucketOf(c0) : -1;
-        const int b1_id = (e1 < E) ? bucketOf(c1) : -1;
-        int cur_base16 = 0;
-        int cur_base24 = 0;
-        #pragma unroll 1
-        for (int b = 0; b < 8; ++b)
-        {
-            const int t16_0 = (b0_id == b) ? ((c0 + kMoETM - 1) / kMoETM) : 0;
-            const int t16_1 = (b1_id == b) ? ((c1 + kMoETM - 1) / kMoETM) : 0;
-            const int t24_0 = (b0_id == b) ? ((c0 + kMoEDnTM - 1) / kMoEDnTM) : 0;
-            const int t24_1 = (b1_id == b) ? ((c1 + kMoEDnTM - 1) / kMoEDnTM) : 0;
-            int p16 = t16_0 + t16_1;
-            int p24 = t24_0 + t24_1;
-            scanPair(p16, p24);
-            const int s16 = cur_base16 + ((sg > 0) ? smem.scan.wave_tok[sg - 1] : 0) + p16 - (t16_0 + t16_1);
-            const int s24 = cur_base24 + ((sg > 0) ? smem.scan.wave_tile[sg - 1] : 0) + p24 - (t24_0 + t24_1);
-            if (t16_0 > 0)
-            {
-                for (int t = 0; t < t16_0; ++t)
-                    compact_tiles[s16 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
-                for (int t = 0; t < t24_0; ++t)
-                    compact_tiles_dn[s24 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * kMoEDnTM) << 16u);
-            }
-            if (t16_1 > 0)
-            {
-                for (int t = 0; t < t16_1; ++t)
-                    compact_tiles[s16 + t16_0 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
-                for (int t = 0; t < t24_1; ++t)
-                    compact_tiles_dn[s24 + t24_0 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoEDnTM) << 16u);
-            }
-            cur_base16 += smem.scan.wave_tok[7];
-            cur_base24 += smem.scan.wave_tile[7];
-            __syncthreads();
-        }
-        if (tid == 255)
-        {
-            ctrl[2] = cur_base16;
-            ctrl[4] = cur_base24;
+            ctrl[2] = smem.scan.bbase16[8];
+            ctrl[4] = ShortChunk ? 0 : smem.scan.bbase24[8];
         }
         __syncthreads();
     }

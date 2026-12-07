@@ -419,7 +419,9 @@ namespace
             alignas(16) std::int32_t htab[2048];    //  8,192 B: open-addressed 16-tuple dedup hash table
             alignas(16) std::uint32_t h0[1024];     //  4,096 B: low 32-bit SplitMix64 fingerprint per row
             alignas(16) std::uint32_t h1[1024];     //  4,096 B: high 32-bit SplitMix64 fingerprint per row
-        } ple_dedup; // 16,384 B <= 21,504 B (exact collision-verified 16-tuple dedup for live_rows <= 1024!)
+            alignas(16) std::uint16_t u2r[1024];    //  2,048 B: LDS uniq_to_row (zero global traffic in CTA0 probe!)
+            alignas(16) std::uint16_t r2u[1024];    //  2,048 B: LDS row_to_uniq (coalesced parallel flush!)
+        } ple_dedup; // 20,480 B <= 21,504 B (exact collision-verified 16-tuple dedup for live_rows <= 1024!)
     };
     static_assert(sizeof(PrefillQSAShared) <= 21504u, "PrefillQSAShared must stay <= 21,504 B for 3 CTAs/CU on gfx906");
 

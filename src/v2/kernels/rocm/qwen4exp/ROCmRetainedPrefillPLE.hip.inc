@@ -256,9 +256,231 @@ namespace
         }
     }
 
+    /**
+     * @brief Exact serial-M1 partition-equivalent 32x64 Q8_0 GEMM for ShortChunk Layer-1 PLE.
+     *
+     * Uses identical sequential K32 `singleScaleBlock` + `bpp` fold order as
+     * `phasePLEQ8GemmExact64x64` (0 differing FP32 bits!) while eliminating half-empty
+     * 64-row tiles on short chunks (`U <= 128`) and halving accumulator VGPRs (`2x4`).
+     */
+    __device__ __forceinline__ void phasePLEQ8GemmExact32x64(
+        PrefillQSAShared &smem,
+        const int8_t *__restrict__ a_q8,
+        const float *__restrict__ a_scales,
+        const DeviceNativeQuantisedMatrixDesc &W,
+        float *__restrict__ dst,
+        int M, int N, int K,
+        int bpp_in, int tile_begin, int tile_end)
+    {
+        constexpr int Rows = 32, Cols = 64, Words = 8;
+        const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(N));
+        const unsigned uM = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(M));
+        const unsigned kBlocks = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(K >> 5));
+        const int bpp = __builtin_amdgcn_readfirstlane(
+            (bpp_in > 0 && static_cast<unsigned>(bpp_in) <= kBlocks) ? bpp_in : static_cast<int>(kBlocks));
+        const unsigned rowTiles = __builtin_amdgcn_readfirstlane((uM + Rows - 1u) >> 5);
+        if (kBlocks == 0u || uM == 0u || nCols == 0u) return;
+
+        #pragma unroll 1
+        for (int gtile = static_cast<int>(blockIdx.x); gtile < tile_end; gtile += static_cast<int>(gridDim.x))
+        {
+            if (gtile < tile_begin) continue;
+            const unsigned tile = static_cast<unsigned>(gtile - tile_begin);
+            const unsigned rowBase = __builtin_amdgcn_readfirstlane((tile % rowTiles) * Rows);
+            const unsigned colBase = __builtin_amdgcn_readfirstlane((tile / rowTiles) * Cols);
+            const bool mFull = (rowBase + Rows <= uM);
+            const bool nFull = (colBase + Cols <= nCols);
+
+            uint4 d0{}, d1{};
+            unsigned sc_raw = 0u;
+            const auto *ap_s = readfirstlanePtr(a_q8);
+            const auto *as_s = readfirstlanePtr(a_scales);
+            const auto *wp_s = readfirstlanePtr(W.payload);
+            const auto *ws_s = readfirstlanePtr(W.scales);
+            auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
+                const int t = freshTid();
+                const bool kFull = (blkBase + 1u < kBlocks);
+                if (t < 64)
+                {
+                    const int bp = t & 1;
+                    const int idx32 = t >> 1;
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                    const unsigned gm = rowBase + static_cast<unsigned>(idx32);
+                    if ((kFull && mFull) || (gb < kBlocks && gm < uM))
+                    {
+                        const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(kBlocks) + static_cast<std::uint32_t>(gb);
+                        d0 = loadSAddrU4(ap_s, ab * 32u);
+                        d1 = loadSAddrU4(ap_s, ab * 32u + 16u);
+                        sc_raw = loadSAddrU32(as_s, ab * 4u);
+                    }
+                    else
+                    {
+                        d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
+                    }
+                }
+                else if (t >= 128)
+                {
+                    const int lw = t - 128;
+                    const int bp = lw >> 6;
+                    const int idx64 = lw & 63;
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                    const unsigned gn = colBase + static_cast<unsigned>(idx64);
+                    if ((kFull && nFull) || (gb < kBlocks && gn < nCols))
+                    {
+                        const std::uint32_t wb = static_cast<std::uint32_t>(gb) * static_cast<std::uint32_t>(nCols) + static_cast<std::uint32_t>(gn);
+                        d0 = loadSAddrU4(wp_s, wb * 32u);
+                        d1 = loadSAddrU4(wp_s, wb * 32u + 16u);
+                        sc_raw = loadSAddrU16(ws_s, wb * 2u);
+                    }
+                    else
+                    {
+                        d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
+                    }
+                }
+            };
+            auto stage = [&](int buf) __attribute__((always_inline)) {
+                const int t = freshTid();
+                auto *sB32 = reinterpret_cast<int32_t (*)[16][68]>(smem.q8_gemm.sB);
+                auto *sASF = reinterpret_cast<float (*)[2][80]>(smem.q8_gemm.sAS);
+                auto *sBSF = reinterpret_cast<float (*)[2][64]>(smem.q8_gemm.sBS);
+                if (t < 64)
+                {
+                    const int bp = t & 1;
+                    const int idx32 = t >> 1;
+                    auto *sA32 = reinterpret_cast<int32_t (*)[68]>(bp ? smem.q8_gemm.sA[buf].b1 : smem.q8_gemm.sA[buf].b0);
+                    sA32[0][idx32] = static_cast<int32_t>(d0.x);
+                    sA32[1][idx32] = static_cast<int32_t>(d0.y);
+                    sA32[2][idx32] = static_cast<int32_t>(d0.z);
+                    sA32[3][idx32] = static_cast<int32_t>(d0.w);
+                    sA32[4][idx32] = static_cast<int32_t>(d1.x);
+                    sA32[5][idx32] = static_cast<int32_t>(d1.y);
+                    sA32[6][idx32] = static_cast<int32_t>(d1.z);
+                    sA32[7][idx32] = static_cast<int32_t>(d1.w);
+                    sASF[buf][bp][idx32] = __uint_as_float(sc_raw);
+                }
+                else if (t >= 128)
+                {
+                    const int lw = t - 128;
+                    const int bp = lw >> 6;
+                    const int idx64 = lw & 63;
+                    const int kg = bp * Words;
+                    sB32[buf][kg + 0][idx64] = static_cast<int32_t>(d0.x);
+                    sB32[buf][kg + 1][idx64] = static_cast<int32_t>(d0.y);
+                    sB32[buf][kg + 2][idx64] = static_cast<int32_t>(d0.z);
+                    sB32[buf][kg + 3][idx64] = static_cast<int32_t>(d0.w);
+                    sB32[buf][kg + 4][idx64] = static_cast<int32_t>(d1.x);
+                    sB32[buf][kg + 5][idx64] = static_cast<int32_t>(d1.y);
+                    sB32[buf][kg + 6][idx64] = static_cast<int32_t>(d1.z);
+                    sB32[buf][kg + 7][idx64] = static_cast<int32_t>(d1.w);
+                    sBSF[buf][bp][idx64] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc_raw)));
+                }
+            };
+
+            float reg_tot[2][4]{}, part_acc[2][4]{};
+            issue(0u);
+            stage(0);
+            __syncthreads();
+            int cur = 0, part_cnt = 0;
+
+            #pragma unroll 1
+            for (unsigned gb = 0u; gb < kBlocks; gb += 2u)
+            {
+                const bool hasNext = (gb + 2u < kBlocks);
+                if (hasNext) issue(gb + 2u);
+                const int ctid = freshTid();
+                const int lr2 = ctid & 15;
+                const int lc4 = ctid >> 4;
+                auto doSlot = [&](int slot) __attribute__((always_inline)) {
+                    if (gb + static_cast<unsigned>(slot) >= kBlocks) return;
+                    int dot[2][4];
+                    const int4 (*sAsel)[17] = (slot == 0) ? smem.q8_gemm.sA[cur].b0 : smem.q8_gemm.sA[cur].b1;
+                    int2 av_cur = reinterpret_cast<const int2 *>(sAsel[0])[lr2];
+                    int4 bv_cur = smem.q8_gemm.sB[cur][slot * Words + 0][lc4];
+                    float2 asv{};
+                    float4 bsv{};
+                    #pragma unroll
+                    for (int word = 0; word < Words; ++word)
+                    {
+                        int2 av_nxt{};
+                        int4 bv_nxt{};
+                        if (word < Words - 1)
+                        {
+                            av_nxt = reinterpret_cast<const int2 *>(sAsel[word + 1])[lr2];
+                            bv_nxt = smem.q8_gemm.sB[cur][slot * Words + word + 1][lc4];
+                        }
+                        else
+                        {
+                            asv = reinterpret_cast<const float2 *>(smem.q8_gemm.sAS[cur][slot])[lr2];
+                            bsv = smem.q8_gemm.sBS[cur][slot][lc4];
+                        }
+                        const int a[2] = {av_cur.x, av_cur.y};
+                        const int b[4] = {bv_cur.x, bv_cur.y, bv_cur.z, bv_cur.w};
+                        #pragma unroll
+                        for (int r = 0; r < 2; ++r)
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                                dot[r][c] = (word == 0)
+                                    ? rocm_integer_contract::signedDot4(a[r], b[c], 0)
+                                    : rocm_integer_contract::signedDot4(a[r], b[c], dot[r][c]);
+                        av_cur = av_nxt;
+                        bv_cur = bv_nxt;
+                    }
+                    const float af[2] = {asv.x, asv.y};
+                    const float bf[4] = {bsv.x, bsv.y, bsv.z, bsv.w};
+                    #pragma unroll
+                    for (int r = 0; r < 2; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            part_acc[r][c] = device_native_quantised_contract::accumulate(
+                                part_acc[r][c],
+                                device_native_quantised_contract::singleScaleBlock(dot[r][c], bf[c], af[r]));
+                    if (++part_cnt == bpp || gb + static_cast<unsigned>(slot) + 1u == kBlocks)
+                    {
+                        #pragma unroll
+                        for (int r = 0; r < 2; ++r)
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                reg_tot[r][c] = __fadd_rn(reg_tot[r][c], part_acc[r][c]);
+                                part_acc[r][c] = 0.0f;
+                            }
+                        part_cnt = 0;
+                    }
+                };
+                doSlot(0);
+                doSlot(1);
+                if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
+            }
+
+            const int otid = freshTid();
+            const unsigned rBase2 = static_cast<unsigned>((otid & 15) * 2);
+            const unsigned cBase4 = static_cast<unsigned>((otid >> 4) * 4);
+            #pragma unroll
+            for (unsigned r = 0u; r < 2u; ++r)
+            {
+                const unsigned gm = rowBase + rBase2 + r;
+                if (mFull || gm < uM)
+                {
+                    const unsigned gn = colBase + cBase4;
+                    float *out_ptr = dst + static_cast<std::size_t>(gm) * nCols + gn;
+                    if (nFull || gn + 4u <= nCols)
+                        *reinterpret_cast<float4 *>(out_ptr) = make_float4(
+                            reg_tot[r][0], reg_tot[r][1], reg_tot[r][2], reg_tot[r][3]);
+                    else
+                    {
+                        #pragma unroll
+                        for (unsigned c = 0u; c < 4u; ++c)
+                            if (gn + c < nCols) out_ptr[c] = reg_tot[r][c];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
     template <detail::QSAKernelMode Mode, bool ShortChunk>
 #if defined(__GFX9__)
-    __global__ __launch_bounds__(kThreads, 2)
+    __global__ __launch_bounds__(kThreads, (Mode == detail::QSAKernelMode::Q8Only) ? 3 : 2)
 #else
     __global__ __launch_bounds__(kThreads, 1)
 #endif
@@ -283,7 +505,7 @@ namespace
         const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
         const unsigned uH = static_cast<unsigned>(H);
 
-        // --- Phase 0a: Exact live-row trim + 16-tuple n-gram deduplication (CTA 0) ---
+        // --- Phase 0a: Exact live-row trim + 16-tuple n-gram deduplication (CTA 0, LDS-resident!) ---
         if (blockIdx.x == 0u)
         {
             if (inv.ngram_ids != nullptr && live_rows <= 1024)
@@ -318,10 +540,10 @@ namespace
                             {
                                 found = uniq_cnt++;
                                 smem.ple_dedup.htab[slot] = found;
-                                uniq_to_row[found] = r;
+                                smem.ple_dedup.u2r[found] = static_cast<std::uint16_t>(r);
                                 break;
                             }
-                            const int orig_r = uniq_to_row[cand_u];
+                            const int orig_r = static_cast<int>(smem.ple_dedup.u2r[cand_u]);
                             if (smem.ple_dedup.h0[orig_r] == fh0 && smem.ple_dedup.h1[orig_r] == fh1)
                             {
                                 const std::int64_t *id_o = inv.ngram_ids + static_cast<std::size_t>(orig_r) * 16u;
@@ -339,10 +561,16 @@ namespace
                             }
                             slot = (slot + 1u) & 2047u;
                         }
-                        row_to_uniq[r] = found;
+                        smem.ple_dedup.r2u[r] = static_cast<std::uint16_t>(found);
                     }
                     ctrl[0] = uniq_cnt;
                 }
+                __syncthreads();
+                const int uc = __builtin_amdgcn_readfirstlane(ctrl[0]);
+                for (int r = tid; r < live_rows; r += kThreads)
+                    row_to_uniq[r] = static_cast<std::int32_t>(smem.ple_dedup.r2u[r]);
+                for (int u = tid; u < uc; u += kThreads)
+                    uniq_to_row[u] = static_cast<std::int32_t>(smem.ple_dedup.u2r[u]);
                 __syncthreads();
             }
             else
@@ -419,15 +647,30 @@ namespace
         // Exact serial-M1 partition-equivalent Q8_0 GEMM (`singleScaleBlock` + `bpp` fold -> 0 differing bits!).
         if constexpr (Mode == detail::QSAKernelMode::Q8Only)
         {
-            const int mTiles = (U + 63) >> 6;
-            const int kTiles = mTiles * ((4 * H + 63) >> 6);
-            const int vTiles = mTiles * ((H + 63) >> 6);
-            phasePLEQ8GemmExact64x64(
-                smem, emb_q8, emb_scales, inv.w_key.quantised,
-                inv.key_buf, U, 4 * H, H, inv.key_bpp, 0, kTiles);
-            phasePLEQ8GemmExact64x64(
-                smem, emb_q8, emb_scales, inv.w_value.quantised,
-                inv.value_buf, U, H, H, inv.value_bpp, kTiles, kTiles + vTiles);
+            if constexpr (ShortChunk)
+            {
+                const int mTiles = (U + 31) >> 5;
+                const int kTiles = mTiles * ((4 * H + 63) >> 6);
+                const int vTiles = mTiles * ((H + 63) >> 6);
+                phasePLEQ8GemmExact32x64(
+                    smem, emb_q8, emb_scales, inv.w_key.quantised,
+                    inv.key_buf, U, 4 * H, H, inv.key_bpp, 0, kTiles);
+                phasePLEQ8GemmExact32x64(
+                    smem, emb_q8, emb_scales, inv.w_value.quantised,
+                    inv.value_buf, U, H, H, inv.value_bpp, kTiles, kTiles + vTiles);
+            }
+            else
+            {
+                const int mTiles = (U + 63) >> 6;
+                const int kTiles = mTiles * ((4 * H + 63) >> 6);
+                const int vTiles = mTiles * ((H + 63) >> 6);
+                phasePLEQ8GemmExact64x64(
+                    smem, emb_q8, emb_scales, inv.w_key.quantised,
+                    inv.key_buf, U, 4 * H, H, inv.key_bpp, 0, kTiles);
+                phasePLEQ8GemmExact64x64(
+                    smem, emb_q8, emb_scales, inv.w_value.quantised,
+                    inv.value_buf, U, H, H, inv.value_bpp, kTiles, kTiles + vTiles);
+            }
         }
         else
         {
@@ -471,36 +714,64 @@ namespace
         }
         prefillGridSync<2u>(inv.scratch);
 
-        // --- Phase 2: Exact 256-lane key_norm on U unique rows ONLY (4U tasks) ---
+        // --- Phase 2: Exact 256-lane key_norm on U unique rows ONLY (4U tasks, register-cached!) ---
         {
             const int total_tasks = U * 4;
+            const bool reg_fit = (uH <= 2560u);
             for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
             {
                 const int br = task & 3;
                 float *k_row = inv.key_buf + static_cast<std::size_t>(task) * uH;
                 const float *gain = inv.key_norm_gain + static_cast<std::size_t>(br) * uH;
-                float partial = 0.0f;
-                for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
+                if (reg_fit)
                 {
-                    const float v = k_row[c];
-                    partial = fmaf(v, v, partial);
+                    float kv[10];
+                    float partial = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        const unsigned c = static_cast<unsigned>(tid) + static_cast<unsigned>(k) * kThreads;
+                        const float v = (c < uH) ? k_row[c] : 0.0f;
+                        kv[k] = v;
+                        if (c < uH) partial = fmaf(v, v, partial);
+                    }
+                    const float total = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        partial, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
+                    const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total, H, inv.eps);
+                    #pragma unroll
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        const unsigned c = static_cast<unsigned>(tid) + static_cast<unsigned>(k) * kThreads;
+                        if (c < uH)
+                            k_row[c] = qwen4exp::branch_norm_native::normalizedElement(kv[k], inv_rms, gain[c]);
+                    }
                 }
-                const float total = qwen4exp::branch_norm_native::squareSum<
-                    qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
-                    partial, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
-                const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total, H, inv.eps);
-                for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
-                    k_row[c] = qwen4exp::branch_norm_native::normalizedElement(k_row[c], inv_rms, gain[c]);
+                else
+                {
+                    float partial = 0.0f;
+                    for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
+                    {
+                        const float v = k_row[c];
+                        partial = fmaf(v, v, partial);
+                    }
+                    const float total = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        partial, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
+                    const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total, H, inv.eps);
+                    for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
+                        k_row[c] = qwen4exp::branch_norm_native::normalizedElement(k_row[c], inv_rms, gain[c]);
+                }
                 __syncthreads();
             }
         }
         prefillGridSync<3u>(inv.scratch);
 
-        // --- Phase 3: Fused query_norm + PLEGate + conv_norm on live_rows ONLY (0-ULP exact!) ---
+        // --- Phase 3: Fused query_norm + PLEGate + conv_norm on live_rows ONLY (register-cached, 0-ULP exact!) ---
         {
             const int total_tasks = live_rows * 4;
-            const float inv_sqrt_h = 1.0f / sqrtf(static_cast<float>(H));
-            (void)inv_sqrt_h;
+            const float sqrt_h = sqrtf(static_cast<float>(H));
+            const bool reg_fit = (uH <= 2560u);
             for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
             {
                 const int row = task >> 2;
@@ -514,74 +785,160 @@ namespace
                 float *g_row = inv.gated_buf + static_cast<std::size_t>(task) * uH;
                 float *n_row = inv.normalized_out + static_cast<std::size_t>(task) * uH;
 
-                // 3a. query_norm RMS (exact 256-lane order)
-                float sq_q = 0.0f;
-                for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
+                if (reg_fit)
                 {
-                    const float tv = t_row[c];
-                    sq_q = fmaf(tv, tv, sq_q);
-                }
-                const float total_q = qwen4exp::branch_norm_native::squareSum<
-                    qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
-                    sq_q, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
-                const float inv_rms_q = qwen4exp::branch_norm_native::normalizationInverse(total_q, H, inv.eps);
+                    float reg[10];
+                    // 3a. query_norm RMS (single global read of t_row into registers, exact 256-lane order)
+                    float sq_q = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        const unsigned c = static_cast<unsigned>(tid) + static_cast<unsigned>(k) * kThreads;
+                        const float tv = (c < uH) ? t_row[c] : 0.0f;
+                        reg[k] = tv;
+                        if (c < uH) sq_q = fmaf(tv, tv, sq_q);
+                    }
+                    const float total_q = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        sq_q, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
+                    const float inv_rms_q = qwen4exp::branch_norm_native::normalizationInverse(total_q, H, inv.eps);
 
-                // 3b. PLEGate similarity dot product (exact 256-lane order)
-                float dot = 0.0f;
-                for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
-                {
-                    const float qv = qwen4exp::branch_norm_native::normalizedElement(t_row[c], inv_rms_q, q_gain[c]);
-                    dot = fmaf(k_row[c], qv, dot);
-                }
-                const float total_dot = qwen4exp::branch_norm_native::squareSum<
-                    qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
-                    dot, smem.norm_red.sums1, static_cast<unsigned>(tid), true);
-                const float similarity = total_dot / sqrtf(static_cast<float>(H));
-                const float sign = similarity > 0.0f ? 1.0f : (similarity < 0.0f ? -1.0f : 0.0f);
-                const float gate = pleSigmoid(sign * sqrtf(fmaxf(fabsf(similarity), 1e-6f)));
+                    // 3b. PLEGate similarity dot product (reuses reg[10], ZERO t_row re-read!)
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        const unsigned c = static_cast<unsigned>(tid) + static_cast<unsigned>(k) * kThreads;
+                        if (c < uH)
+                        {
+                            const float qv = qwen4exp::branch_norm_native::normalizedElement(reg[k], inv_rms_q, q_gain[c]);
+                            dot = fmaf(k_row[c], qv, dot);
+                        }
+                    }
+                    const float total_dot = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        dot, smem.norm_red.sums1, static_cast<unsigned>(tid), true);
+                    const float similarity = total_dot / sqrt_h;
+                    const float sign = similarity > 0.0f ? 1.0f : (similarity < 0.0f ? -1.0f : 0.0f);
+                    const float gate = pleSigmoid(sign * sqrtf(fmaxf(fabsf(similarity), 1e-6f)));
 
-                // 3c. gated = gate * value + conv_norm RMS (exact 256-lane order)
-                float sq_g = 0.0f;
-                for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
-                {
-                    const float gv = gate * v_row[c];
-                    g_row[c] = gv;
-                    sq_g = fmaf(gv, gv, sq_g);
+                    // 3c. gated = gate * value + conv_norm RMS (caches gv in reg[10], ZERO g_row re-read!)
+                    float sq_g = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        const unsigned c = static_cast<unsigned>(tid) + static_cast<unsigned>(k) * kThreads;
+                        if (c < uH)
+                        {
+                            const float gv = gate * v_row[c];
+                            reg[k] = gv;
+                            g_row[c] = gv;
+                            sq_g = fmaf(gv, gv, sq_g);
+                        }
+                    }
+                    const float total_g = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        sq_g, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
+                    const float inv_rms_c = qwen4exp::branch_norm_native::normalizationInverse(total_g, H, inv.eps);
+                    #pragma unroll
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        const unsigned c = static_cast<unsigned>(tid) + static_cast<unsigned>(k) * kThreads;
+                        if (c < uH)
+                            n_row[c] = qwen4exp::branch_norm_native::normalizedElement(reg[k], inv_rms_c, c_gain[c]);
+                    }
                 }
-                const float total_g = qwen4exp::branch_norm_native::squareSum<
-                    qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
-                    sq_g, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
-                const float inv_rms_c = qwen4exp::branch_norm_native::normalizationInverse(total_g, H, inv.eps);
-                for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
-                    n_row[c] = qwen4exp::branch_norm_native::normalizedElement(g_row[c], inv_rms_c, c_gain[c]);
+                else
+                {
+                    float sq_q = 0.0f;
+                    for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
+                    {
+                        const float tv = t_row[c];
+                        sq_q = fmaf(tv, tv, sq_q);
+                    }
+                    const float total_q = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        sq_q, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
+                    const float inv_rms_q = qwen4exp::branch_norm_native::normalizationInverse(total_q, H, inv.eps);
+
+                    float dot = 0.0f;
+                    for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
+                    {
+                        const float qv = qwen4exp::branch_norm_native::normalizedElement(t_row[c], inv_rms_q, q_gain[c]);
+                        dot = fmaf(k_row[c], qv, dot);
+                    }
+                    const float total_dot = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        dot, smem.norm_red.sums1, static_cast<unsigned>(tid), true);
+                    const float similarity = total_dot / sqrt_h;
+                    const float sign = similarity > 0.0f ? 1.0f : (similarity < 0.0f ? -1.0f : 0.0f);
+                    const float gate = pleSigmoid(sign * sqrtf(fmaxf(fabsf(similarity), 1e-6f)));
+
+                    float sq_g = 0.0f;
+                    for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
+                    {
+                        const float gv = gate * v_row[c];
+                        g_row[c] = gv;
+                        sq_g = fmaf(gv, gv, sq_g);
+                    }
+                    const float total_g = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        sq_g, smem.norm_red.sums0, static_cast<unsigned>(tid), true);
+                    const float inv_rms_c = qwen4exp::branch_norm_native::normalizationInverse(total_g, H, inv.eps);
+                    for (unsigned c = static_cast<unsigned>(tid); c < uH; c += kThreads)
+                        n_row[c] = qwen4exp::branch_norm_native::normalizedElement(g_row[c], inv_rms_c, c_gain[c]);
+                }
                 __syncthreads();
             }
         }
         prefillGridSync<4u>(inv.scratch);
 
-        // --- Phase 4: Exact 4-tap dilated PLEConv on live_rows ONLY ---
+        // --- Phase 4: Exact 4-tap dilated PLEConv with float4 weights & 3-stride sliding window (0-ULP!) ---
         {
             const std::size_t channels = 4u * static_cast<std::size_t>(uH);
-            const std::size_t total = static_cast<std::size_t>(live_rows) * channels;
-            const std::size_t total_ctas = (total + kThreads - 1u) / kThreads;
-            for (std::size_t c = static_cast<std::size_t>(blockIdx.x); c < total_ctas; c += static_cast<std::size_t>(gridDim.x))
+            const int ch_tiles = __builtin_amdgcn_readfirstlane(static_cast<int>((channels + kThreads - 1u) / kThreads));
+            constexpr int kSteps = ShortChunk ? 2 : 4;
+            constexpr int kRowsPerBlk = 3 * kSteps;
+            const int row_blks = __builtin_amdgcn_readfirstlane((live_rows + kRowsPerBlk - 1) / kRowsPerBlk);
+            const int total_tasks = __builtin_amdgcn_readfirstlane(ch_tiles * row_blks);
+            for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
             {
-                const std::size_t i = c * kThreads + static_cast<std::size_t>(tid);
-                if (i >= total) continue;
-                const std::size_t ch = i % channels;
-                const std::ptrdiff_t row = static_cast<std::ptrdiff_t>(i / channels);
-                float sum = 0.0f;
-                #pragma unroll
-                for (int tap = 0; tap < 4; ++tap)
-                {
-                    const std::ptrdiff_t src = row - 9 + 3 * tap;
-                    const float val = (src < 0)
+                const int ct = __builtin_amdgcn_readfirstlane(task % ch_tiles);
+                const int rb = __builtin_amdgcn_readfirstlane(task / ch_tiles);
+                const std::size_t ch = static_cast<std::size_t>(ct) * kThreads + static_cast<std::size_t>(tid);
+                if (ch >= channels) continue;
+                const float4 w = reinterpret_cast<const float4 *>(inv.conv_weights)[ch];
+                const int r0 = rb * kRowsPerBlk;
+                auto loadTap = [&](std::ptrdiff_t src) __attribute__((always_inline)) -> float {
+                    return (src < 0)
                         ? inv.prior_conv_history[static_cast<std::size_t>(src + 9) * channels + ch]
                         : inv.normalized_out[static_cast<std::size_t>(src) * channels + ch];
-                    sum = fmaf(val, inv.conv_weights[ch * 4u + static_cast<std::size_t>(tap)], sum);
+                };
+                #pragma unroll
+                for (int p = 0; p < 3; ++p)
+                {
+                    const int row_init = r0 + p;
+                    if (row_init >= live_rows) continue;
+                    float h0 = loadTap(static_cast<std::ptrdiff_t>(row_init) - 9);
+                    float h1 = loadTap(static_cast<std::ptrdiff_t>(row_init) - 6);
+                    float h2 = loadTap(static_cast<std::ptrdiff_t>(row_init) - 3);
+                    #pragma unroll
+                    for (int s = 0; s < kSteps; ++s)
+                    {
+                        const int row = row_init + 3 * s;
+                        if (row >= live_rows) break;
+                        const std::size_t idx = static_cast<std::size_t>(row) * channels + ch;
+                        const float h3 = inv.normalized_out[idx];
+                        float sum = 0.0f;
+                        sum = fmaf(h0, w.x, sum);
+                        sum = fmaf(h1, w.y, sum);
+                        sum = fmaf(h2, w.z, sum);
+                        sum = fmaf(h3, w.w, sum);
+                        const float ple = __fadd_rn(inv.gated_buf[idx], sum * pleSigmoid(sum));
+                        inv.trunk_in_out[idx] = __fadd_rn(inv.trunk_in_out[idx], ple);
+                        h0 = h1; h1 = h2; h2 = h3;
+                    }
                 }
-                const float ple = __fadd_rn(inv.gated_buf[i], sum * pleSigmoid(sum));
-                inv.trunk_in_out[i] = __fadd_rn(inv.trunk_in_out[i], ple);
             }
         }
     }

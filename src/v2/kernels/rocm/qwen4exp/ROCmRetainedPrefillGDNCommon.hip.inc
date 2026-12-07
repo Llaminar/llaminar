@@ -436,6 +436,7 @@ namespace
         }
     }
 
+
     /**
      * @brief Persistent 32x32 K-parallel (BPT=4) Q8_0 GEMM for short chunks (M <= 128).
      *
@@ -1768,7 +1769,9 @@ namespace
         {
             const int blk_idx = c * 8 + sg;
             if (blk_idx >= total_blocks) continue;
-            const int row = blk_idx / blocks_per_row;
+            const int row = (__builtin_expect(blocks_per_row == 10, 1))
+                ? static_cast<int>(static_cast<std::uint32_t>(blk_idx) / 10u)
+                : (blk_idx / blocks_per_row);
             const int b = blk_idx - row * blocks_per_row;
             const int col = b * 32 + lane;
             const std::uint64_t off = static_cast<std::uint64_t>(row) * static_cast<std::uint64_t>(R) + static_cast<std::uint64_t>(col);
@@ -1793,7 +1796,8 @@ namespace
 
             const float scaled = sum * 0.25f;
             const float value = scaled * (1.0f / (1.0f + expf(-scaled)));
-            inv.activated_down_out[off] = value;
+            if (inv.activated_down_out)
+                inv.activated_down_out[off] = value;
             if (!isfinite(value)) __builtin_trap();
 
             float maximum = fabsf(value);
@@ -2533,10 +2537,13 @@ namespace
                 float *rec_dst = inv.gdn_recurrence_in + static_cast<std::size_t>(t) * channels + ch0;
                 if (is_q || is_k)
                 {
-                    // Phase 6 reads Q & K exclusively from compact q_norm/k_norm; keep L2 warm for V!
-                    __builtin_nontemporal_store(
-                        f32x4{out_v.x, out_v.y, out_v.z, out_v.w},
-                        reinterpret_cast<f32x4 *>(rec_dst));
+                    // Phase 6 reads Q & K exclusively from compact q_norm/k_norm; skip unread Q/K stores in production!
+                    if (!inv.skip_attn_output_store)
+                    {
+                        __builtin_nontemporal_store(
+                            f32x4{out_v.x, out_v.y, out_v.z, out_v.w},
+                            reinterpret_cast<f32x4 *>(rec_dst));
+                    }
                     float inv_scale = is_q ? rsqrtf(128.0f) : 1.0f;
                     if (inv.use_qk_l2norm)
                     {
@@ -2763,20 +2770,20 @@ namespace
     // Phase 6a1 (Long, live_rows >= 192): Chunkwise WY Inversion + QKT/G_meta
     //   Computes 64x64 triangular inverse L_inv into wy_sh[ch_total*8192..] and
     //   Beta into wy_sh[ch_total*12288..] so Phase 6a2 materializes W & U0 at
-    //   full 180-CTA utilization (384 double-buffered tasks vs 96 sequential!).
+    //   full 180-CTA utilization; elides 47% dead upper-triangle L_inv & QKT HBM traffic!
     // =========================================================================
-    __device__ __forceinline__ void phase6a1WYInv(
+    __device__ __forceinline__ void phase6a1WYInvAndMat(
         const PrefillGDNInvocation &inv,
         PrefillGDNShared &smem,
         int live_rows,
+        const float *__restrict__ K_compact,
         const float *__restrict__ gram_scratch,
-        float *__restrict__ L_inv_out,
-        float *__restrict__ Beta_out,
         float *__restrict__ QKT_out,
-        float *__restrict__ G_meta)
+        float *__restrict__ G_meta,
+        float *__restrict__ W_out,
+        float *__restrict__ U0_out)
     {
-        constexpr int C = kWyChunk;
-        const int tid = freshTid();
+        constexpr int C = kWyChunk, DK = 128, DV = 128, BK = 16;
         const int nc = __builtin_amdgcn_readfirstlane((live_rows + C - 1) / C);
         const int nv = __builtin_amdgcn_readfirstlane(inv.n_v_heads);
         const int nk = __builtin_amdgcn_readfirstlane(inv.n_k_heads);
@@ -2786,6 +2793,7 @@ namespace
         #pragma unroll 1
         for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
         {
+            const int tid = freshTid();
             const int h = __builtin_amdgcn_readfirstlane(task % nv);
             const int cid = __builtin_amdgcn_readfirstlane(task / nv);
             const int kh = __builtin_amdgcn_readfirstlane((h + inv.global_v_offset) % nk);
@@ -2808,7 +2816,6 @@ namespace
                     beta = 1.0f / (1.0f + expf(-inv.b_out[static_cast<std::size_t>(row) * nv + h]));
                 }
                 smem.wy_prep.sBeta[tid] = beta;
-                Beta_out[ch_idx * C + tid] = beta;
 #if defined(__GFX9__)
                 #pragma unroll
                 for (int off = 1; off < C; off <<= 1)
@@ -2894,7 +2901,8 @@ namespace
                     const float qo1 = scaleElem(j0 + 1, gj1, kv.y, qv.y);
                     const float qo2 = scaleElem(j0 + 2, gj2, kv.z, qv.z);
                     const float qo3 = scaleElem(j0 + 3, gj3, kv.w, qv.w);
-                    *reinterpret_cast<float4 *>(qkt_dst + i * C + j0) = make_float4(qo0, qo1, qo2, qo3);
+                    if (i < clen && j0 <= i)
+                        *reinterpret_cast<float4 *>(qkt_dst + i * C + j0) = make_float4(qo0, qo1, qo2, qo3);
                 }
             }
             __syncthreads();
@@ -2970,7 +2978,7 @@ namespace
             }
             __syncthreads();
 
-            // Level 3: full 64x64 inversion
+            // Level 3: full 64x64 inversion + prepare beta*expG scale vector in dead sG[]
             {
                 const int r = (tid >> 4) * 2, c = (tid & 15) * 2;
                 float t[2][2]{};
@@ -3001,155 +3009,117 @@ namespace
                 smem.wy_prep.sL[32 + r + 1][c] = f[1][0]; smem.wy_prep.sL[32 + r + 1][c + 1] = f[1][1];
                 smem.wy_prep.sL[r][32 + c] = 0.0f;        smem.wy_prep.sL[r][32 + c + 1] = 0.0f;
                 smem.wy_prep.sL[r + 1][32 + c] = 0.0f;    smem.wy_prep.sL[r + 1][32 + c + 1] = 0.0f;
+                if (tid < C)
+                    smem.wy_prep.sG[tid] = (tid < clen) ? (smem.wy_prep.sBeta[tid] * smem.wy_prep.sExpG[tid]) : 0.0f;
             }
             __syncthreads();
 
-            // Store L_inv[64][64] (coalesced float4 writes, stays L2-resident for Phase 6a2!)
-            float *ldst = L_inv_out + ch_idx * (C * C);
-            const int r0 = (tid >> 4) * 4, c0 = (tid & 15) * 4;
-            #pragma unroll
-            for (int di = 0; di < 4; ++di)
+            // Fused in-LDS W & U0 materialization: 4 passes ({W, U0} x {col 0..63, col 64..127})
+            // reading L_inv directly from smem.wy_prep.sL[64][65] (zero L_inv HBM traffic, 0-ULP exact!)
             {
-                const int r = r0 + di;
-                *reinterpret_cast<float4 *>(ldst + r * C + c0) =
-                    make_float4(smem.wy_prep.sL[r][c0 + 0], smem.wy_prep.sL[r][c0 + 1],
-                                smem.wy_prep.sL[r][c0 + 2], smem.wy_prep.sL[r][c0 + 3]);
-            }
-            __syncthreads();
-        }
-    }
-
-    // =========================================================================
-    // Phase 6a2 (Long, live_rows >= 192): Parallel Double-Buffered W & U0 Materialization
-    //   384 tasks ({W, U0} x {col 0..63, col 64..127}) across all 180 CTAs with
-    //   double-buffered BK=16 float4 loads via smem.wy_out.
-    // =========================================================================
-    __device__ __forceinline__ void phase6a2WYMat(
-        const PrefillGDNInvocation &inv,
-        PrefillGDNShared &smem,
-        int live_rows,
-        const float *__restrict__ K_compact,
-        const float *__restrict__ L_inv_in,
-        const float *__restrict__ Beta_in,
-        const float *__restrict__ G_meta,
-        float *__restrict__ W_out,
-        float *__restrict__ U0_out)
-    {
-        constexpr int C = kWyChunk, DK = 128, DV = 128, BK = 16;
-        const int tid = freshTid();
-        const int nc = __builtin_amdgcn_readfirstlane((live_rows + C - 1) / C);
-        const int nv = __builtin_amdgcn_readfirstlane(inv.n_v_heads);
-        const int nk = __builtin_amdgcn_readfirstlane(inv.n_k_heads);
-        const int qk_stride = __builtin_amdgcn_readfirstlane(nk * DK);
-        const int v_stride = __builtin_amdgcn_readfirstlane(inv.w_qkv.n);
-        const int v_col_off = __builtin_amdgcn_readfirstlane(2 * qk_stride);
-        const int total_tasks = __builtin_amdgcn_readfirstlane(nv * nc * 4);
-        const int r0 = (tid >> 4) * 4, c0 = (tid & 15) * 4;
-        const int r4 = r0 >> 2, c4 = c0 >> 2;
-
-        #pragma unroll 1
-        for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
-        {
-            const int sub = __builtin_amdgcn_readfirstlane(task & 3);
-            const int pass = sub >> 1;          // 0 = W, 1 = U0
-            const int col_base = (sub & 1) * 64;
-            const int ch = __builtin_amdgcn_readfirstlane(task >> 2);
-            const int h = __builtin_amdgcn_readfirstlane(ch % nv);
-            const int cid = __builtin_amdgcn_readfirstlane(ch / nv);
-            const int kh = __builtin_amdgcn_readfirstlane((h + inv.global_v_offset) % nk);
-            const int t0 = __builtin_amdgcn_readfirstlane(cid * C);
-            const int clen = __builtin_amdgcn_readfirstlane(min(C, live_rows - t0));
-            if (clen <= 0) continue;
-
-            const std::size_t ch_idx = static_cast<std::size_t>(ch);
-            const float *lsrc = L_inv_in + ch_idx * (C * C);
-            const float *gm = G_meta + ch_idx * kWyGMetaStride;
-            const float *bp = Beta_in + ch_idx * C;
-            if (tid < C)
-                smem.wy_out.sSc[tid] = (tid < clen) ? ((pass == 0) ? (bp[tid] * gm[tid]) : bp[tid]) : 0.0f;
-            __syncthreads();
-
-            auto loadTile = [&](int jb, float4 &la, float4 &vb, float &vsc) __attribute__((always_inline)) {
-                const int r = tid >> 2, j4 = (tid & 3) * 4;
-                la = (r < clen) ? *reinterpret_cast<const float4 *>(lsrc + r * C + jb + j4)
-                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                const int ur = tid >> 4, uc4 = (tid & 15) * 4;
-                if (jb + ur < clen)
+                const int qk_stride = __builtin_amdgcn_readfirstlane(nk * DK);
+                const int v_stride = __builtin_amdgcn_readfirstlane(inv.w_qkv.n);
+                const int v_col_off = __builtin_amdgcn_readfirstlane(2 * qk_stride);
+                #pragma unroll 1
+                for (int sub = 0; sub < 4; ++sub)
                 {
-                    vsc = smem.wy_out.sSc[jb + ur];
-                    const std::size_t off = (pass == 0)
-                        ? (static_cast<std::size_t>(t0 + jb + ur) * qk_stride + static_cast<std::size_t>(kh) * DK + col_base + uc4)
-                        : (static_cast<std::size_t>(t0 + jb + ur) * v_stride + v_col_off + static_cast<std::size_t>(h) * DV + col_base + uc4);
-                    vb = *reinterpret_cast<const float4 *>((pass == 0 ? K_compact : inv.gdn_recurrence_in) + off);
-                }
-                else
-                {
-                    vsc = 0.0f;
-                    vb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                }
-            };
-            auto stageTile = [&](int buf, float4 la, float4 vb, float vsc) __attribute__((always_inline)) {
-                const int r = tid >> 2, j4 = (tid & 3) * 4;
-                auto *sAf = reinterpret_cast<float (*)[16][68]>(smem.wy_out.sA);
-                sAf[buf][j4 + 0][r] = la.x; sAf[buf][j4 + 1][r] = la.y;
-                sAf[buf][j4 + 2][r] = la.z; sAf[buf][j4 + 3][r] = la.w;
-                smem.wy_out.sB[buf][tid >> 4][tid & 15] = make_float4(vb.x * vsc, vb.y * vsc, vb.z * vsc, vb.w * vsc);
-            };
+                    const int pass = sub >> 1;          // 0 = W, 1 = U0
+                    const int col_base = (sub & 1) * 64;
+                    const float *src_base = readfirstlanePtr(pass == 0 ? K_compact : inv.gdn_recurrence_in);
+                    const std::size_t src_stride = static_cast<std::size_t>(pass == 0 ? qk_stride : v_stride);
+                    const std::size_t src_col0 = static_cast<std::size_t>(
+                        (pass == 0) ? (kh * DK + col_base) : (v_col_off + h * DV + col_base));
+                    auto loadB = [&](int jb, float4 &vb, float &vsc) __attribute__((always_inline)) {
+                        const int lt = freshTid();
+                        const int ur = lt >> 4;
+                        const int uc4 = (lt & 15) * 4;
+                        if (jb + ur < clen)
+                        {
+                            vsc = (pass == 0) ? smem.wy_prep.sG[jb + ur] : smem.wy_prep.sBeta[jb + ur];
+                            const std::size_t off = static_cast<std::size_t>(t0 + jb + ur) * src_stride + src_col0 + uc4;
+                            vb = *reinterpret_cast<const float4 *>(src_base + off);
+                        }
+                        else
+                        {
+                            vsc = 0.0f;
+                            vb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        }
+                    };
+                    auto stageB = [&](const float4 &vb, float vsc) __attribute__((always_inline)) {
+                        const int st = freshTid();
+                        smem.wy_prep.sB[st >> 4][st & 15] = make_float4(vb.x * vsc, vb.y * vsc, vb.z * vsc, vb.w * vsc);
+                    };
 
-            float acc[4][4]{};
-            float4 pl, pv;
-            float psc = 0.0f;
-            loadTile(0, pl, pv, psc);
-            stageTile(0, pl, pv, psc);
-            __syncthreads();
-            int cur = 0;
+                    float acc[4][4]{};
+                    float4 pv{};
+                    float psc = 0.0f;
+                    loadB(0, pv, psc);
+                    stageB(pv, psc);
+                    __syncthreads();
 
-            #pragma unroll 1
-            for (int jb = 0; jb < clen; jb += BK)
-            {
-                if (jb + BK < clen) loadTile(jb + BK, pl, pv, psc);
-                if (r0 + 3 >= jb)
-                {
-                    const int jlim = min(BK, clen - jb);
-                    #pragma unroll 2
-                    for (int j = 0; j < jlim; ++j)
+                    #pragma unroll 1
+                    for (int jb = 0; jb < clen; jb += BK)
                     {
-                        const float4 a4 = smem.wy_out.sA[cur][j][r4];
-                        const float4 b4 = smem.wy_out.sB[cur][j][c4];
-                        const float a[4] = {a4.x, a4.y, a4.z, a4.w};
-                        const float b[4] = {b4.x, b4.y, b4.z, b4.w};
-                        #pragma unroll
-                        for (int di = 0; di < 4; ++di)
-                            #pragma unroll
-                            for (int dj = 0; dj < 4; ++dj)
-                                acc[di][dj] = fmaf(a[di], b[dj], acc[di][dj]);
+                        if (jb + BK < clen) loadB(jb + BK, pv, psc);
+                        const int ct = freshTid();
+                        const int r0 = (ct >> 4) * 4;
+                        const int c4 = ct & 15;
+                        if (r0 + 3 >= jb)
+                        {
+                            const int jlim = min(BK, clen - jb);
+                            #pragma unroll 1
+                            for (int j = 0; j < jlim; ++j)
+                            {
+                                const float a0 = smem.wy_prep.sL[r0 + 0][jb + j];
+                                const float a1 = smem.wy_prep.sL[r0 + 1][jb + j];
+                                const float a2 = smem.wy_prep.sL[r0 + 2][jb + j];
+                                const float a3 = smem.wy_prep.sL[r0 + 3][jb + j];
+                                const float4 b4 = smem.wy_prep.sB[j][c4];
+                                acc[0][0] = fmaf(a0, b4.x, acc[0][0]); acc[0][1] = fmaf(a0, b4.y, acc[0][1]);
+                                acc[0][2] = fmaf(a0, b4.z, acc[0][2]); acc[0][3] = fmaf(a0, b4.w, acc[0][3]);
+                                acc[1][0] = fmaf(a1, b4.x, acc[1][0]); acc[1][1] = fmaf(a1, b4.y, acc[1][1]);
+                                acc[1][2] = fmaf(a1, b4.z, acc[1][2]); acc[1][3] = fmaf(a1, b4.w, acc[1][3]);
+                                acc[2][0] = fmaf(a2, b4.x, acc[2][0]); acc[2][1] = fmaf(a2, b4.y, acc[2][1]);
+                                acc[2][2] = fmaf(a2, b4.z, acc[2][2]); acc[2][3] = fmaf(a2, b4.w, acc[2][3]);
+                                acc[3][0] = fmaf(a3, b4.x, acc[3][0]); acc[3][1] = fmaf(a3, b4.y, acc[3][1]);
+                                acc[3][2] = fmaf(a3, b4.z, acc[3][2]); acc[3][3] = fmaf(a3, b4.w, acc[3][3]);
+                            }
+                        }
+                        if (jb + BK < clen)
+                        {
+                            __syncthreads();
+                            stageB(pv, psc);
+                            __syncthreads();
+                        }
                     }
-                }
-                if (jb + BK < clen) { cur ^= 1; stageTile(cur, pl, pv, psc); __syncthreads(); }
-            }
 
-            float *dst = (pass == 0 ? W_out : U0_out) + ch_idx * (C * 128);
-            using f32x4 = float __attribute__((ext_vector_type(4)));
-            #pragma unroll
-            for (int di = 0; di < 4; ++di)
-            {
-                if (r0 + di < clen)
-                {
-                    if (pass == 1)
+                    const int et = freshTid();
+                    const int r0 = (et >> 4) * 4;
+                    const int c0 = (et & 15) * 4;
+                    float *dst = (pass == 0 ? W_out : U0_out) + ch_idx * (C * 128);
+                    using f32x4 = float __attribute__((ext_vector_type(4)));
+                    #pragma unroll
+                    for (int di = 0; di < 4; ++di)
                     {
-                        // U0 is read only once in Phase 6b; NT store keeps W_out (read 15x!) hot in L2!
-                        __builtin_nontemporal_store(
-                            f32x4{acc[di][0], acc[di][1], acc[di][2], acc[di][3]},
-                            reinterpret_cast<f32x4 *>(dst + (r0 + di) * 128 + col_base + c0));
+                        if (r0 + di < clen)
+                        {
+                            if (pass == 1)
+                            {
+                                // U0 is read only once in Phase 6b; NT store keeps W_out (read 8x!) hot in L2!
+                                __builtin_nontemporal_store(
+                                    f32x4{acc[di][0], acc[di][1], acc[di][2], acc[di][3]},
+                                    reinterpret_cast<f32x4 *>(dst + (r0 + di) * 128 + col_base + c0));
+                            }
+                            else
+                            {
+                                *reinterpret_cast<float4 *>(dst + (r0 + di) * 128 + col_base + c0) =
+                                    make_float4(acc[di][0], acc[di][1], acc[di][2], acc[di][3]);
+                            }
+                        }
                     }
-                    else
-                    {
-                        *reinterpret_cast<float4 *>(dst + (r0 + di) * 128 + col_base + c0) =
-                            make_float4(acc[di][0], acc[di][1], acc[di][2], acc[di][3]);
-                    }
+                    __syncthreads();
                 }
             }
-            __syncthreads();
         }
     }
 
@@ -3387,8 +3357,9 @@ namespace
                         #pragma unroll 1
                         for (int jb = 0; jb <= r_row; jb += 16)
                         {
-                            const int njb = (jb + 16 <= r_row) ? (jb + 16) : jb;
-                            const float4 nm = *reinterpret_cast<const float4 *>(m_row + njb);
+                            float4 nm{};
+                            if (jb + 16 <= r_row)
+                                nm = *reinterpret_cast<const float4 *>(m_row + jb + 16);
 #if defined(__HIP_DEVICE_COMPILE__)
                             __builtin_amdgcn_sched_barrier(0);
 #endif
@@ -3828,11 +3799,11 @@ namespace
         const int nv = inv.n_v_heads;
         const int total_heads = live_rows * nv;
         const int total_ctas = (total_heads + 7) / 8;
-        const int n_bpr = nv * 4;
         const float4 gam4 = *reinterpret_cast<const float4 *>(inv.ssm_norm_gamma + lane * 4);
         const float4 g_eff = inv.ssm_norm_subtract_one
             ? make_float4(1.0f + gam4.x, 1.0f + gam4.y, 1.0f + gam4.z, 1.0f + gam4.w)
             : gam4;
+        using f32x4 = float __attribute__((ext_vector_type(4)));
 
         for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
         {
@@ -3840,7 +3811,8 @@ namespace
             if (hi >= total_heads) continue;
             const std::size_t v_off = static_cast<std::size_t>(hi) * 32u + static_cast<std::size_t>(lane);
             const float4 v = reinterpret_cast<const float4 *>(inv.attn_output)[v_off];
-            const float4 z = reinterpret_cast<const float4 *>(inv.z_out)[v_off];
+            const f32x4 zr = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(inv.z_out) + v_off);
+            const float4 z = make_float4(zr[0], zr[1], zr[2], zr[3]);
             float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
             sq += shflXor32(sq, 16); sq += shflXor32(sq, 8);
             sq += shflXor32(sq, 4);  sq += shflXor32(sq, 2); sq += shflXor32(sq, 1);
@@ -3857,9 +3829,7 @@ namespace
                 (v.w * inv_rms) * g_eff.w * act(z.w));
             if (!inv.skip_attn_output_store)
                 reinterpret_cast<float4 *>(inv.attn_output)[v_off] = out_val;
-            const int row = hi / nv;
-            const int h = hi - row * nv;
-            const std::size_t blk_off = static_cast<std::size_t>(row) * n_bpr + static_cast<std::size_t>(h) * 4u + (lane >> 3);
+            const std::size_t blk_off = static_cast<std::size_t>(hi) * 4u + static_cast<std::size_t>(lane >> 3);
             quantizeFloat4Group8(out_val, reinterpret_cast<std::uint32_t *>(out_q8), out_scales, v_off, blk_off);
         }
     }
@@ -4179,27 +4149,17 @@ namespace
         }
         else if (live_rows >= kSerialThreshold)
         {
-            auto *wy_tmp = reinterpret_cast<float *>(sp(kOffWyTmp));
+            auto *wy_gram = reinterpret_cast<float *>(sp(kOffWyTmp));
             auto *wy_w = reinterpret_cast<float *>(sp(kOffWyW));
-            const std::size_t ch_total = static_cast<std::size_t>((live_rows + kWyChunk - 1) / kWyChunk) *
-                                         static_cast<std::size_t>(inv.n_v_heads);
-            float *wy_linv = wy_tmp;
-            float *wy_beta = wy_tmp + ch_total * 4096u;
-            // Gram scratch overlays unused wy_w during Phases 6a0-6a1 when nk <= nv; otherwise uses wy_tmp tail.
-            float *wy_gram = (inv.n_k_heads <= inv.n_v_heads) ? wy_w : (wy_tmp + ch_total * 4160u);
             phase6a0WYGram(inv, smem, live_rows,
                 reinterpret_cast<float *>(sp(kOffQNorm)),
                 reinterpret_cast<float *>(sp(kOffKNorm)),
                 wy_gram);
             prefillGridSync<14u>(inv.scratch);
-            phase6a1WYInv(inv, smem, live_rows,
-                wy_gram, wy_linv, wy_beta,
+            phase6a1WYInvAndMat(inv, smem, live_rows,
+                reinterpret_cast<const float *>(sp(kOffKNorm)),
+                wy_gram,
                 reinterpret_cast<float *>(sp(kOffWyQkt)),
-                reinterpret_cast<float *>(sp(kOffWyG)));
-            prefillGridSync<15u>(inv.scratch);
-            phase6a2WYMat(inv, smem, live_rows,
-                reinterpret_cast<float *>(sp(kOffKNorm)),
-                wy_linv, wy_beta,
                 reinterpret_cast<float *>(sp(kOffWyG)),
                 wy_w,
                 reinterpret_cast<float *>(sp(kOffWyU)));

@@ -693,7 +693,7 @@
 
         // Phase 4c + Shared Down in parallel: CTA 0 builds compact directory while CTAs 1..179 compute Shared Down!
         //   Shifting Shared Down tile_begin=1 gives CTA 0 one fewer tile so phase4c is 100% hidden behind Shared Down!
-        phase4cBuildCompactDirectory(
+        phase4cBuildCompactDirectory<ShortChunk>(
             inv, smem,
             reinterpret_cast<const std::int32_t *>(sp(kOffExpertCounts)),
             reinterpret_cast<std::int32_t *>(sp(kOffExpertOffsets)),

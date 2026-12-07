@@ -233,10 +233,9 @@ namespace
         L.wy_w_off = b; b += align64(ch_total * 64u * 128u * sizeof(float));
         L.wy_u_off = b; b += align64(ch_total * 64u * 128u * sizeof(float));
         L.wy_qkt_off = b; b += align64(ch_total * 64u * 64u * sizeof(float));
-        // Zero-S_hist WY temporary scratch: holds L_inv [64x64] + Beta [64] per (chunk, head);
-        // Phase 6a0 Gram overlays unused wy_w when nk <= nv (always true for GQA/MHA), or extends wy_tmp if nk > nv.
-        const std::size_t wy_tmp_floats = ch_total * (64u * 64u + 64u) +
-            ((nk > nv) ? (2u * nc * nk * 64u * 64u) : 0u);
+        // Zero-S_hist WY temporary scratch: holds Phase 6a0 K@K^T + Q@K^T Gram blocks (2 * nc * nk * 64x64);
+        // L_inv stays 100% resident in LDS across fused phase6a1WYInvAndMat (zero L_inv/Beta global traffic!).
+        const std::size_t wy_tmp_floats = 2u * nc * nk * 64u * 64u;
         L.wy_tmp_off = b; b += align64(wy_tmp_floats * sizeof(float));
         L.wy_g_off = b; b += align64(ch_total * static_cast<std::size_t>(kWyGMetaStride) * sizeof(float));
         L.overlay_b_end = b;
@@ -351,8 +350,15 @@ namespace
         struct
         {
             float sL[64][65];
-            float sKt[8][64];
-            float sQt[8][64];
+            union
+            {
+                struct
+                {
+                    float sKt[8][64];
+                    float sQt[8][64];
+                };
+                alignas(16) float4 sB[16][16]; // 4,096 B: 16x64 B-tile for fused in-LDS L_inv @ (K, V)
+            };
             float sG[64];
             float sBeta[64];
             float sExpG[64];
@@ -375,12 +381,6 @@ namespace
                 alignas(16) float4 sK[2][16][32];      // 16,384 B (double-buffered BJ=16 K_dec tile, K[0..15] overlapped with Phase O!)
             } b; // 4,096 + 16,384 = 20,480 B <= 21,504 B!
         } wy_state; // 20,480 B (zero-S_hist 0-ULP Quad-DPP BV=16 fused carry + readout, 3 CTAs/CU on gfx906!)
-        struct
-        {
-            alignas(16) float4 sA[2][16][17];
-            alignas(16) float4 sB[2][16][17];
-            float sSc[64];
-        } wy_out; // 17,664 B (used by phase6a2WYBuildWU; native alignas(16) float4 -> ds_read_b128!)
         struct
         {
 #if defined(__GFX9__)

@@ -1252,6 +1252,7 @@ namespace
         }
     }
 
+
     /**
      * @brief Persistent 32x64 K-parallel (BPT=2) Q8_0 GEMM for short chunks (M <= 128).
      *
@@ -1629,7 +1630,9 @@ namespace
         {
             const int blk = c * 8 + sg;
             if (blk >= total_blocks) continue;
-            const int row = blk / bpr;
+            const int row = (__builtin_expect(bpr == 10, 1))
+                ? static_cast<int>(static_cast<std::uint32_t>(blk) / 10u)
+                : (blk / bpr);
             const int b = blk - row * bpr;
             const int col = b * 32 + lane;
             const std::size_t eoff = static_cast<std::size_t>(row) * static_cast<std::size_t>(R) + static_cast<std::size_t>(col);
@@ -1658,7 +1661,8 @@ namespace
                 inv.raw_down_out[eoff] = acc;
             const float x = acc * 0.25f;
             const float act = x / (1.0f + __expf(-x));
-            inv.activated_down_out[eoff] = act;
+            if (inv.activated_down_out)
+                inv.activated_down_out[eoff] = act;
             quantizeTwoTermSubgroup32(act, down_p, down_ps, down_r, down_rs, eoff, static_cast<std::size_t>(row) * bpr + b);
         }
     }

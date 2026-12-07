@@ -485,9 +485,10 @@ namespace
 
             require(exportOperand(decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref), R, 4 * H, false, inv.hc_down),
                 "RetainedROCmPrefillQSAPre failed to export hc_down operand");
-            inv.raw_down_out = static_cast<float *>(decl_.hc_down.C->gpu_data_ptr());
-            inv.activated_down_out = static_cast<float *>(
-                decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr());
+            // HC down raw/activated FP32 buffers are internal to the lowered megakernel (consumed via
+            // two-term Q8 scratch in Phase 3); skip unread FP32 HBM stores during Phase 2b.
+            inv.raw_down_out = nullptr;
+            inv.activated_down_out = nullptr;
             require(exportOperand(decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref), 4 * H, R, false, inv.hc_up),
                 "RetainedROCmPrefillQSAPre failed to export hc_up operand");
             inv.read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
