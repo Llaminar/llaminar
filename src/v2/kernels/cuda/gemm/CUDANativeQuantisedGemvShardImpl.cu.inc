@@ -35,6 +35,7 @@
 
 #include "kernels/common/ProjectionWorkLaunch.h"
 #include "kernels/cuda/gemm/CUDANativeQuantisedDecodeCommon.cuh"
+#include "kernels/cuda/gemm/CUDANativeQuantisedDirectPublishFast.cuh"
 #include "kernels/cuda/gemm/CUDACooperativeWeightDecode.cuh"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
 #include "kernels/cuda/gemm/CUDACanonicalKpartFold.h"
@@ -2572,6 +2573,15 @@ namespace
         Rows rows)
     {
 #if __CUDA_ARCH__ >= 800
+        if constexpr (CB == 8 || CB == 19 || CB == 7)
+        {
+            llaminar2::cuda_native_quantised_dp_fast::runDirectPublishFast<CB>(
+                d_A_int8, d_payload, d_meta, d_C, d_scales_A, d_C_existing, d_bias,
+                N, K, kb, alpha, beta, rows);
+            return;
+        }
+        else
+        {
         constexpr int kRows = 16;
         constexpr int kColumns = 8;
         constexpr int kWarpsPerBlock = 4;
@@ -2781,6 +2791,7 @@ namespace
                     d_C[out_idx] = sum;
                 }
             }
+        }
         }
 #else
         (void)d_A_int8; (void)d_payload; (void)d_meta; (void)d_C; (void)d_scales_A;
@@ -3536,6 +3547,37 @@ namespace
                 nativeQuantisedGemvTensorCoreDirectPublishLargeM19<<<
                     dim3(large_gx, large_gy, 1),
                     256,
+                    0,
+                    stream>>>(
+                    d_A_int8,
+                    d_payload,
+                    d_meta,
+                    d_C,
+                    d_scales_A,
+                    d_C_existing,
+                    d_bias,
+                    M,
+                    N,
+                    K,
+                    kb,
+                    alpha,
+                    beta,
+                    rows);
+                if (cudaGetLastError() != cudaSuccess)
+                    return std::nullopt;
+                return TensorCoreVerifierPublication::OrderedSinglePartition;
+            }
+        }
+        if constexpr (CB == 8)
+        {
+            const int q6_grid_x = (N + 127) / 128;
+            const int q6_grid_y = (M + 15) / 16;
+            if (M >= 2 && static_cast<size_t>(q6_grid_x) * static_cast<size_t>(q6_grid_y) >=
+                              static_cast<size_t>(std::max(1, sm_count)) * 4u)
+            {
+                llaminar2::cuda_native_quantised_dp_fast::nativeQuantisedGemvDirectPublishQ6Dp4a<<<
+                    dim3(q6_grid_x, q6_grid_y, 1),
+                    128,
                     0,
                     stream>>>(
                     d_A_int8,

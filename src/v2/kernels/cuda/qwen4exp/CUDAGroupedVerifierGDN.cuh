@@ -12,6 +12,7 @@
 
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierMma.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
 #include "tensors/TensorKernels.h"
 
@@ -36,10 +37,13 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             {
                 alignas(16) float q_local[4][128];  //  2,048 B (4-row batch precompute -> 4x fewer barriers!)
                 alignas(16) float k_local[4][128];  //  2,048 B
+                alignas(16) float v_local[4][32];   //    512 B (preloaded V -> kills global load stall in chain!)
+                alignas(16) float out_buf[4][32];   //    512 B (coalesced 32-lane attn_output flush!)
+                alignas(16) float del_buf[4][32];   //    512 B (coalesced 32-lane compact delta flush!)
                 float warp_sums[8];
                 float decay[4];
                 float beta_h[4];
-            } rec;                                  //  4,160 B (ZERO wbuf SMEM — st[16] register-direct!)
+            } rec;                                  //  5,696 B (ZERO wbuf SMEM — st[16] register-direct!)
             alignas(16) float s_stage[128][33];     // 16,896 B (coalesced KeyMajor <-> register transpose)
         };
         static_assert(sizeof(VerifierGDNShared) <= 24576u,
@@ -140,8 +144,15 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 }
                 else if (has_quant_inj)
                 {
-                    grouped_verifier::verifierTile16Dp4aRow8<19>(
-                        inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
+                    if (inv.hc_injection_quant.weights.n <= 4)
+                        grouped_verifier::verifierHCQuantInjQ8Fast(
+                            inv.hc_injection_quant, live_rows, norm_codes, norm_scales, sh.proj);
+                    else
+                        grouped_verifier::verifierTile16BestRaw<19>(
+                            inv.hc_injection_quant.weights,
+                            static_cast<unsigned>(inv.hc_injection_quant.k_partitions),
+                            static_cast<unsigned>(inv.hc_injection_quant.blocks_per_partition),
+                            0u, live_rows, norm_codes, norm_scales, sh.proj, inv.hc_injection_quant.output);
                 }
             }
             else if (use_allwarp_hd)
@@ -291,16 +302,18 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 (inv.alpha_weights != nullptr || inv.beta_weights != nullptr) ? mixed_fp16 : nullptr);
             grid.sync();
 
-            // Phase 2: Roofline 16-col x 16-half-warp Register-Direct DP4A Row8 QKV + Z (M=1..16, 0B spills, 0-ULP!)
+            // Phase 2: Roofline 16-col adaptive QKV+Z + Wave-4-overlapped 1-pass M=1..16 Alpha/Beta!
+            unsigned qz_rem = 0u;
             {
-                const unsigned qkv_tiles = (static_cast<unsigned>(inv.qkv.weights.n) + 15u) >> 4;
-                const unsigned z_tiles = (static_cast<unsigned>(inv.z.weights.n) + 15u) >> 4;
                 unsigned cta2, gd2;
                 asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(cta2));
                 asm volatile("mov.u32 %0, %%nctaid.x;" : "=r"(gd2));
+                const unsigned qkv_tiles = (static_cast<unsigned>(inv.qkv.weights.n) + 15u) >> 4;
+                const unsigned z_tiles = (static_cast<unsigned>(inv.z.weights.n) + 15u) >> 4;
+                const unsigned qz_tiles = qkv_tiles + z_tiles;
+                qz_rem = qz_tiles % gd2;
                 if constexpr (kCompat)
                 {
-                    const unsigned qz_tiles = qkv_tiles + z_tiles;
                     for (unsigned tile = cta2; tile < qz_tiles; tile += gd2)
                     {
                         const bool is_qkv = (tile < qkv_tiles);
@@ -312,22 +325,26 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 }
                 else
                 {
-                    for (unsigned tile = cta2; tile < qkv_tiles; tile += gd2)
-                        grouped_verifier::verifierTile16Dp4aRow8<kQkvCb>(
-                            inv.qkv, tile << 4, live_rows, q8_codes, q8_scales, sh.proj);
-                    const unsigned zt = (static_cast<unsigned>(inv.z.weights.n) + 15u) >> 4;
-                    for (unsigned tile = cta2; tile < zt; tile += gd2)
-                        grouped_verifier::verifierTile16Dp4aRow8<kZCb>(
-                            inv.z, tile << 4, live_rows, q8_codes, q8_scales, sh.proj);
+                    for (unsigned tile = cta2; tile < qz_tiles; tile += gd2)
+                    {
+                        if (tile < qkv_tiles)
+                            grouped_verifier::verifierDenseTile16Best<kQkvCb>(
+                                inv.qkv, tile << 4, live_rows, q8_codes, q8_scales, sh.proj);
+                        else
+                            grouped_verifier::verifierDenseTile16Best<kZCb>(
+                                inv.z, (tile - qkv_tiles) << 4, live_rows, q8_codes, q8_scales, sh.proj);
+                    }
                 }
             }
+            // Shift Alpha/Beta onto idle Wave-4 CTAs [qz_rem .. num_ctas-1] so Alpha + Beta overlap 100% with Wave 4 of QKV+Z!
+            const unsigned ab_cta0 = (static_cast<unsigned>(cta_id) + static_cast<unsigned>(num_ctas) - qz_rem) % static_cast<unsigned>(num_ctas);
             if (inv.alpha_weights != nullptr || inv.beta_weights != nullptr)
             {
                 const unsigned alpha_cols = (inv.alpha_output != nullptr && inv.alpha_weights != nullptr) ? static_cast<unsigned>(inv.n_v_heads) : 0u;
                 const unsigned beta_cols = (inv.beta_output != nullptr && inv.beta_weights != nullptr) ? static_cast<unsigned>(inv.n_v_heads) : 0u;
                 const unsigned alpha_tasks = (alpha_cols + 3u) >> 2;
                 const unsigned total_ab = alpha_tasks + ((beta_cols + 3u) >> 2);
-                for (unsigned tile = static_cast<unsigned>(cta_id); tile < total_ab; tile += static_cast<unsigned>(num_ctas))
+                for (unsigned tile = ab_cta0; tile < total_ab; tile += static_cast<unsigned>(num_ctas))
                 {
                     const bool is_a = (tile < alpha_tasks);
                     const unsigned c0 = (is_a ? tile : (tile - alpha_tasks)) * 4u;
@@ -340,19 +357,24 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                             inv.n_v_heads, inv.hidden, sh.proj, static_cast<int>(col), inv.n_v_heads);
                 }
             }
-            // Roofline 1-warp/col float4 x uint2 BF16/FP16/FP32 Alpha/Beta projections (single inlined instance!)
-#pragma unroll 1
-            for (int fp = 0; fp < 2; ++fp)
+            // Roofline 1-warp/col Alpha+Beta (non-overlapping idle CTAs during Wave 4 of QKV+Z, 0-ULP, 0B spills!)
             {
-                const bool run_fp = (fp == 0)
-                    ? (inv.alpha_output != nullptr && inv.alpha_weights == nullptr && inv.alpha_alt.encoding != WeightEncoding::Absent)
-                    : (inv.beta_output != nullptr && inv.beta_weights == nullptr && inv.beta_alt.encoding != WeightEncoding::Absent);
-                if (!run_fp) continue;
-                const auto &f_desc = (fp == 0) ? inv.alpha_alt : inv.beta_alt;
-                float *f_out = (fp == 0) ? inv.alpha_output : inv.beta_output;
-                grouped_verifier::verifierFloatRouterProjectionWarp<2>(
-                    inv.mixed_out, f_desc.floating_weights, static_cast<std::uint8_t>(f_desc.encoding),
-                    f_out, live_rows, inv.n_v_heads, inv.hidden, cta_id, num_ctas);
+                const bool run_a = (inv.alpha_output != nullptr && inv.alpha_weights == nullptr && inv.alpha_alt.encoding != WeightEncoding::Absent);
+                const bool run_b = (inv.beta_output != nullptr && inv.beta_weights == nullptr && inv.beta_alt.encoding != WeightEncoding::Absent);
+                const unsigned a_shift = run_a ? (static_cast<unsigned>(inv.n_v_heads) % static_cast<unsigned>(num_ctas)) : 0u;
+#pragma unroll 1
+                for (int fp = 0; fp < 2; ++fp)
+                {
+                    if ((fp == 0) ? !run_a : !run_b) continue;
+                    const auto &f_desc = (fp == 0) ? inv.alpha_alt : inv.beta_alt;
+                    float *f_out = (fp == 0) ? inv.alpha_output : inv.beta_output;
+                    const int eff_cta = static_cast<int>((fp == 0)
+                        ? ab_cta0
+                        : ((ab_cta0 + static_cast<unsigned>(num_ctas) - a_shift) % static_cast<unsigned>(num_ctas)));
+                    grouped_verifier::verifierFloatRouterProjectionWarp<8>(
+                        inv.mixed_out, f_desc.floating_weights, static_cast<std::uint8_t>(f_desc.encoding),
+                        f_out, live_rows, inv.n_v_heads, inv.hidden, eff_cta, num_ctas);
+                }
             }
             grid.sync();
         }
@@ -559,16 +581,132 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                             sh.rec.k_local[rb][lane + 32u] = k1 * scale;
                             sh.rec.k_local[rb][lane + 64u] = k2 * scale;
                             sh.rec.k_local[rb][lane + 96u] = k3 * scale;
+                            // Coalesced 32-lane V preload: removes 400-cycle global stall from serial recurrence chain!
+                            sh.rec.v_local[rb][lane] = __ldg(
+                                rec_row + 2u * key_span + static_cast<std::size_t>(h) * 128u + c * 32 + lane);
                         }
                     }
                     __syncthreads();
 
-#pragma unroll 1
-                    for (int rb = 0; rb < r_cnt; ++rb)
+                    const unsigned v_col = warp * 4u + static_cast<unsigned>(v_local);
+                    if (inv.tree_meta == nullptr)
                     {
-                        const int r = r_base + rb;
-                        if (inv.tree_meta != nullptr)
+#pragma unroll 1
+                        for (int rb = 0; rb < r_cnt; ++rb)
                         {
+                            const int r = r_base + rb;
+                            const float decay = sh.rec.decay[rb];
+                            const float beta_h = sh.rec.beta_h[rb];
+                            const auto *k4p = reinterpret_cast<const float4 *>(sh.rec.k_local[rb] + d_rbase);
+                            const auto *q4p = reinterpret_cast<const float4 *>(sh.rec.q_local[rb] + d_rbase);
+
+                            float pkv = 0.0f;
+#pragma unroll
+                            for (int jg = 0; jg < 4; ++jg)
+                            {
+                                const float4 kv4 = k4p[jg];
+                                st[jg * 4 + 0] = __fmul_rn(st[jg * 4 + 0], decay); pkv += st[jg * 4 + 0] * kv4.x;
+                                st[jg * 4 + 1] = __fmul_rn(st[jg * 4 + 1], decay); pkv += st[jg * 4 + 1] * kv4.y;
+                                st[jg * 4 + 2] = __fmul_rn(st[jg * 4 + 2], decay); pkv += st[jg * 4 + 2] * kv4.z;
+                                st[jg * 4 + 3] = __fmul_rn(st[jg * 4 + 3], decay); pkv += st[jg * 4 + 3] * kv4.w;
+                            }
+
+                            float kv = 0.0f;
+#pragma unroll
+                            for (int s = 0; s < 8; ++s)
+                            {
+                                const float ps = __shfl_sync(0xffffffffu, pkv, fold_src_base + s);
+                                if (d_sp == 0u) kv += ps;
+                            }
+                            float my_delta = 0.0f;
+                            if (d_sp == 0u)
+                            {
+                                my_delta = (sh.rec.v_local[rb][v_col] - kv) * beta_h;
+                                sh.rec.del_buf[rb][v_col] = my_delta;
+                            }
+                            const float delta = __shfl_sync(0xffffffffu, my_delta, fold_src_base);
+
+                            float pout = 0.0f;
+#pragma unroll
+                            for (int jg = 0; jg < 4; ++jg)
+                            {
+                                const float4 kv4 = k4p[jg];
+                                const float4 qv4 = q4p[jg];
+                                st[jg * 4 + 0] += kv4.x * delta; pout += st[jg * 4 + 0] * qv4.x;
+                                st[jg * 4 + 1] += kv4.y * delta; pout += st[jg * 4 + 1] * qv4.y;
+                                st[jg * 4 + 2] += kv4.z * delta; pout += st[jg * 4 + 2] * qv4.z;
+                                st[jg * 4 + 3] += kv4.w * delta; pout += st[jg * 4 + 3] * qv4.w;
+                            }
+
+                            if (inv.recurrence_state_snapshots != nullptr && ((leaf_mask >> r) & 1u) == 0u)
+                            {
+                                float *S_snap = inv.recurrence_state_snapshots +
+                                    (static_cast<std::size_t>(r) * n_v + h) * 128u * 128u;
+                                if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+                                {
+#pragma unroll
+                                    for (int j = 0; j < 16; ++j)
+                                        S_snap[static_cast<std::size_t>(d_rbase + j) * 128u + my_vi] = st[j];
+                                }
+                                else
+                                {
+                                    auto *sp = reinterpret_cast<float4 *>(S_snap + static_cast<std::size_t>(my_vi) * 128u + d_rbase);
+#pragma unroll
+                                    for (int jg = 0; jg < 4; ++jg)
+                                        sp[jg] = make_float4(st[jg * 4 + 0], st[jg * 4 + 1], st[jg * 4 + 2], st[jg * 4 + 3]);
+                                }
+                            }
+
+                            float out_vi = 0.0f;
+#pragma unroll
+                            for (int s = 0; s < 8; ++s)
+                            {
+                                const float ps = __shfl_sync(0xffffffffu, pout, fold_src_base + s);
+                                if (d_sp == 0u) out_vi += ps;
+                            }
+                            if (d_sp == 0u)
+                                sh.rec.out_buf[rb][v_col] = out_vi;
+                        }
+                        __syncthreads();
+                        // Coalesced 32-lane flushes for all r_cnt rows (0 strided stores in inner chain!)
+                        if (warp < 4u)
+                        {
+                            const int rb = static_cast<int>(warp);
+                            if (rb < r_cnt)
+                            {
+                                const int r = r_base + rb;
+                                inv.attn_output[static_cast<std::size_t>(r) * n_z + h * 128 + c * 32 + lane] = sh.rec.out_buf[rb][lane];
+                                if (inv.recurrence_compact_deltas != nullptr)
+                                {
+                                    float *d_row = inv.recurrence_compact_deltas +
+                                        (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                                    d_row[128 + c * 32 + lane] = sh.rec.del_buf[rb][lane];
+                                }
+                            }
+                        }
+                        else if (c == 0 && inv.recurrence_compact_deltas != nullptr)
+                        {
+                            const int rb = static_cast<int>(warp - 4u);
+                            if (rb < r_cnt)
+                            {
+                                const int r = r_base + rb;
+                                float *d_row = inv.recurrence_compact_deltas +
+                                    (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                                d_row[lane]       = sh.rec.k_local[rb][lane];
+                                d_row[lane + 32u] = sh.rec.k_local[rb][lane + 32u];
+                                d_row[lane + 64u] = sh.rec.k_local[rb][lane + 64u];
+                                d_row[lane + 96u] = sh.rec.k_local[rb][lane + 96u];
+                                if (lane == 0u) d_row[256] = sh.rec.decay[rb];
+                            }
+                        }
+                        __syncthreads();
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (int rb = 0; rb < r_cnt; ++rb)
+                        {
+                            const int r = r_base + rb;
                             const int parent = static_cast<int>(inv.tree_meta->parent_row[r]);
                             if (parent != cur_state_row)
                             {
@@ -617,87 +755,82 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                                     }
                                 }
                             }
-                        }
 
-                        const float *rec_row = inv.gdn_recurrence_in + static_cast<std::size_t>(r) * n_qkv;
-                        const float decay = sh.rec.decay[rb];
-                        const float beta_h = sh.rec.beta_h[rb];
-                        const float *q_cur = sh.rec.q_local[rb];
-                        const float *k_cur = sh.rec.k_local[rb];
+                            const float decay = sh.rec.decay[rb];
+                            const float beta_h = sh.rec.beta_h[rb];
+                            const float *q_cur = sh.rec.q_local[rb];
+                            const float *k_cur = sh.rec.k_local[rb];
 
-                        float pkv = 0.0f;
+                            float pkv = 0.0f;
 #pragma unroll
-                        for (int j = 0; j < 16; ++j)
-                        {
-                            st[j] = __fmul_rn(st[j], decay);
-                            pkv += st[j] * k_cur[d_rbase + j];
-                        }
-                        float kv = 0.0f;
-#pragma unroll
-                        for (int s = 0; s < 8; ++s)
-                        {
-                            const float ps = __shfl_sync(0xffffffffu, pkv, fold_src_base + s);
-                            if (d_sp == 0u) kv += ps;
-                        }
-                        float my_delta = 0.0f;
-                        if (d_sp == 0u)
-                        {
-                            const float v_val = rec_row[2u * key_span + static_cast<std::size_t>(h) * 128u + my_vi];
-                            my_delta = (v_val - kv) * beta_h;
-                        }
-                        const float delta = __shfl_sync(0xffffffffu, my_delta, fold_src_base);
-
-                        float pout = 0.0f;
-#pragma unroll
-                        for (int j = 0; j < 16; ++j)
-                        {
-                            st[j] += k_cur[d_rbase + j] * delta;
-                            pout += st[j] * q_cur[d_rbase + j];
-                        }
-                        cur_state_row = r;
-
-                        if (inv.recurrence_compact_deltas != nullptr)
-                        {
-                            float *d_row = inv.recurrence_compact_deltas +
-                                (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
-                            if (c == 0)
+                            for (int j = 0; j < 16; ++j)
                             {
-                                if (tid < 128u) d_row[tid] = k_cur[tid];
-                                else if (tid == 128u) d_row[256] = decay;
+                                st[j] = __fmul_rn(st[j], decay);
+                                pkv += st[j] * k_cur[d_rbase + j];
                             }
-                            if (d_sp == 0u) d_row[128 + my_vi] = my_delta;
-                        }
-                        // Byte-preserving 0-ULP leaf-store elimination: suppress 65,536 B/head dense snapshot for leaves!
-                        if (inv.recurrence_state_snapshots != nullptr && ((leaf_mask >> r) & 1u) == 0u)
-                        {
-                            float *S_snap = inv.recurrence_state_snapshots +
-                                (static_cast<std::size_t>(r) * n_v + h) * 128u * 128u;
-                            if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
-                            {
+                            float kv = 0.0f;
 #pragma unroll
-                                for (int j = 0; j < 16; ++j)
-                                    S_snap[static_cast<std::size_t>(d_rbase + j) * 128u + my_vi] = st[j];
-                            }
-                            else
+                            for (int s = 0; s < 8; ++s)
                             {
-                                auto *sp = reinterpret_cast<float4 *>(S_snap + static_cast<std::size_t>(my_vi) * 128u + d_rbase);
-#pragma unroll
-                                for (int jg = 0; jg < 4; ++jg)
-                                    sp[jg] = make_float4(st[jg * 4 + 0], st[jg * 4 + 1], st[jg * 4 + 2], st[jg * 4 + 3]);
+                                const float ps = __shfl_sync(0xffffffffu, pkv, fold_src_base + s);
+                                if (d_sp == 0u) kv += ps;
                             }
-                        }
+                            float my_delta = 0.0f;
+                            if (d_sp == 0u)
+                                my_delta = (sh.rec.v_local[rb][v_col] - kv) * beta_h;
+                            const float delta = __shfl_sync(0xffffffffu, my_delta, fold_src_base);
 
-                        float out_vi = 0.0f;
+                            float pout = 0.0f;
 #pragma unroll
-                        for (int s = 0; s < 8; ++s)
-                        {
-                            const float ps = __shfl_sync(0xffffffffu, pout, fold_src_base + s);
-                            if (d_sp == 0u) out_vi += ps;
+                            for (int j = 0; j < 16; ++j)
+                            {
+                                st[j] += k_cur[d_rbase + j] * delta;
+                                pout += st[j] * q_cur[d_rbase + j];
+                            }
+                            cur_state_row = r;
+
+                            if (inv.recurrence_compact_deltas != nullptr)
+                            {
+                                float *d_row = inv.recurrence_compact_deltas +
+                                    (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                                if (c == 0)
+                                {
+                                    if (tid < 128u) d_row[tid] = k_cur[tid];
+                                    else if (tid == 128u) d_row[256] = decay;
+                                }
+                                if (d_sp == 0u) d_row[128 + my_vi] = my_delta;
+                            }
+                            if (inv.recurrence_state_snapshots != nullptr && ((leaf_mask >> r) & 1u) == 0u)
+                            {
+                                float *S_snap = inv.recurrence_state_snapshots +
+                                    (static_cast<std::size_t>(r) * n_v + h) * 128u * 128u;
+                                if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+                                {
+#pragma unroll
+                                    for (int j = 0; j < 16; ++j)
+                                        S_snap[static_cast<std::size_t>(d_rbase + j) * 128u + my_vi] = st[j];
+                                }
+                                else
+                                {
+                                    auto *sp = reinterpret_cast<float4 *>(S_snap + static_cast<std::size_t>(my_vi) * 128u + d_rbase);
+#pragma unroll
+                                    for (int jg = 0; jg < 4; ++jg)
+                                        sp[jg] = make_float4(st[jg * 4 + 0], st[jg * 4 + 1], st[jg * 4 + 2], st[jg * 4 + 3]);
+                                }
+                            }
+
+                            float out_vi = 0.0f;
+#pragma unroll
+                            for (int s = 0; s < 8; ++s)
+                            {
+                                const float ps = __shfl_sync(0xffffffffu, pout, fold_src_base + s);
+                                if (d_sp == 0u) out_vi += ps;
+                            }
+                            if (d_sp == 0u)
+                                inv.attn_output[static_cast<std::size_t>(r) * n_z + h * 128 + my_vi] = out_vi;
                         }
-                        if (d_sp == 0u)
-                            inv.attn_output[static_cast<std::size_t>(r) * n_z + h * 128 + my_vi] = out_vi;
+                        __syncthreads();
                     }
-                    __syncthreads();
                 }
 
                 if (inv.recurrence_compact_deltas == nullptr && inv.tree_meta == nullptr)
@@ -787,7 +920,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         grid.sync();
 
         // ---------------------------------------------------------------------
-        // Phase 4: Roofline 16-col x 16-half-warp DP4A Row8 ssm_out [H, n_z] -> attn_proj (160 tiles = 1.000 wave!)
+        // Phase 4: Roofline 16-col adaptive ssm_out (160 tiles16 = 1.000 wave! TransposedMma16/1-pass M16 Q6_K/FastDp4a16!)
         // ---------------------------------------------------------------------
         {
             unsigned cta4, gd4;
@@ -797,12 +930,15 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             auto *q8_codes  = reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]);
             auto *q8_scales = reinterpret_cast<float *>(sb + inv.scratch_off[7]);
             const unsigned out_tiles = (static_cast<unsigned>(inv.ssm_out.weights.n) + 15u) >> 4;
-            for (unsigned tile = cta4; tile < out_tiles; tile += gd4)
+            if constexpr (kCompat)
             {
-                if constexpr (kCompat)
+                for (unsigned tile = cta4; tile < out_tiles; tile += gd4)
                     grouped_verifier::verifierTile16Dp4aRow8Dynamic(inv.ssm_out, tile << 4, lr4, q8_codes, q8_scales, sh.proj);
-                else
-                    grouped_verifier::verifierTile16Dp4aRow8<kOutCb>(inv.ssm_out, tile << 4, lr4, q8_codes, q8_scales, sh.proj);
+            }
+            else
+            {
+                for (unsigned tile = cta4; tile < out_tiles; tile += gd4)
+                    grouped_verifier::verifierDenseTile16Best<kOutCb>(inv.ssm_out, tile << 4, lr4, q8_codes, q8_scales, sh.proj);
             }
         }
     }

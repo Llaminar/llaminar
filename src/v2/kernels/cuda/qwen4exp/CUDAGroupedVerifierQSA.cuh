@@ -18,6 +18,7 @@
 #include "kernels/common/NativeCounter64.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierMma.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
 
 #include <cooperative_groups.h>
@@ -196,8 +197,15 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 }
                 else if (has_quant_inj)
                 {
-                    grouped_verifier::verifierTile16Dp4aRow8<19>(
-                        inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
+                    if (inv.hc_injection_quant.weights.n <= 4)
+                        grouped_verifier::verifierHCQuantInjQ8Fast(
+                            inv.hc_injection_quant, live_rows, norm_codes, norm_scales, sh.proj);
+                    else
+                        grouped_verifier::verifierTile16BestRaw<19>(
+                            inv.hc_injection_quant.weights,
+                            static_cast<unsigned>(inv.hc_injection_quant.k_partitions),
+                            static_cast<unsigned>(inv.hc_injection_quant.blocks_per_partition),
+                            0u, live_rows, norm_codes, norm_scales, sh.proj, inv.hc_injection_quant.output);
                 }
             }
             else if (use_allwarp_hd)
@@ -345,84 +353,107 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 mix_codes, mix_scales, nullptr, nullptr, cta_id, num_ctas);
             grid.sync();
 
-            // Phase 2: Roofline 16-col x 16-half-warp Register-Direct DP4A Row8 Wq(split)+Wk+Wv+Key/Query (M=1..16, 0-ULP!)
-            const unsigned wq_tiles = (static_cast<unsigned>(inv.wq.weights.n) + 15u) >> 4;
-            const unsigned wk_tiles = (static_cast<unsigned>(inv.wk.weights.n) + 15u) >> 4;
-            const unsigned wv_tiles = (static_cast<unsigned>(inv.wv.weights.n) + 15u) >> 4;
+            // Phase 2: Roofline 16-col adaptive Wq(split)+Wk+Wv+Key/Query (TransposedMma16/1-pass M16 Q6_K/FastDp4a16, 0-ULP!)
             const bool has_key_float = (inv.qsa_key_out != nullptr && inv.qsa_key_float.encoding != WeightEncoding::Absent);
             const bool has_key_quant = (inv.qsa_key_out != nullptr && !has_key_float && inv.qsa_key_quant.weights.n > 0);
-            const unsigned key_tasks = has_key_quant ? ((static_cast<unsigned>(inv.qsa_key_quant.weights.n) + 15u) >> 4) : 0u;
             const bool run_query = (inv.qsa_query_out != nullptr) &&
                 (!inv.qsa_query_ranking_only || (*inv.d_cached_tokens + live_rows) > llaminar2::qwen4exp::QwenSparseFirstRankingLogicalRow);
             const bool has_qry_float = (run_query && inv.qsa_query_float.encoding != WeightEncoding::Absent);
             const bool has_qry_quant = (run_query && !has_qry_float && inv.qsa_query_quant.weights.n > 0);
+            const int q_dim_p2 = inv.local_q_heads << 8;
+
+            const unsigned wq_tiles = (static_cast<unsigned>(inv.wq.weights.n) + 15u) >> 4;
+            const unsigned wk_tiles = (static_cast<unsigned>(inv.wk.weights.n) + 15u) >> 4;
+            const unsigned wv_tiles = (static_cast<unsigned>(inv.wv.weights.n) + 15u) >> 4;
+            const unsigned key_tasks = has_key_quant ? ((static_cast<unsigned>(inv.qsa_key_quant.weights.n) + 15u) >> 4) : 0u;
             const unsigned qry_tasks = has_qry_quant ? ((static_cast<unsigned>(inv.qsa_query_quant.weights.n) + 15u) >> 4) : 0u;
             const unsigned qkv_end = wq_tiles + wk_tiles + wv_tiles;
             const unsigned key_end = qkv_end + key_tasks;
             const unsigned total_p2 = key_end + qry_tasks;
 
-            for (unsigned tile = static_cast<unsigned>(cta_id); tile < total_p2; tile += static_cast<unsigned>(num_ctas))
+            if constexpr (kCompat)
             {
-                if (tile < wq_tiles)
+                for (unsigned tile = static_cast<unsigned>(cta_id); tile < total_p2; tile += static_cast<unsigned>(num_ctas))
                 {
-                    const int q_dim_p2 = inv.local_q_heads << 8;
-                    if constexpr (kCompat)
+                    if (tile < wq_tiles)
                         grouped_verifier::verifierTile16Dp4aRow8Dynamic<true>(
                             inv.wq, tile << 4, live_rows, mix_codes, mix_scales, sh.proj, inv.Q, inv.fa_gate, q_dim_p2);
+                    else if (tile < qkv_end)
+                    {
+                        const bool is_wk = (tile < wq_tiles + wk_tiles);
+                        const unsigned local_t = is_wk ? (tile - wq_tiles) : (tile - wq_tiles - wk_tiles);
+                        grouped_verifier::verifierTile16Dp4aRow8Dynamic(
+                            is_wk ? inv.wk : inv.wv, local_t << 4, live_rows, mix_codes, mix_scales, sh.proj);
+                    }
+                    else if (tile < key_end)
+                        grouped_verifier::verifierTile16Dp4aRow8Dynamic(
+                            inv.qsa_key_quant, (tile - qkv_end) << 4, live_rows, mix_codes, mix_scales, sh.proj);
                     else
-                        grouped_verifier::verifierTile16Dp4aRow8<kProjCb, true>(
-                            inv.wq, tile << 4, live_rows, mix_codes, mix_scales, sh.proj, inv.Q, inv.fa_gate, q_dim_p2);
-                }
-                else if (tile < qkv_end)
-                {
-                    const bool is_wk = (tile < wq_tiles + wk_tiles);
-                    const unsigned local_t = is_wk ? (tile - wq_tiles) : (tile - wq_tiles - wk_tiles);
-                    const VerifierProjection *proj_p = is_wk ? &inv.wk : &inv.wv;
-                    const unsigned cb = local_t << 4;
-                    if constexpr (kCompat)
-                        grouped_verifier::verifierTile16Dp4aRow8Dynamic(*proj_p, cb, live_rows, mix_codes, mix_scales, sh.proj);
-                    else if (is_wk)
-                        grouped_verifier::verifierTile16Dp4aRow8<kProjCb>(inv.wk, cb, live_rows, mix_codes, mix_scales, sh.proj);
-                    else
-                        grouped_verifier::verifierTile16Dp4aRow8<kProjCb>(inv.wv, cb, live_rows, mix_codes, mix_scales, sh.proj);
-                }
-                else if (tile < key_end)
-                {
-                    const unsigned t = tile - qkv_end;
-                    if constexpr (kCompat)
-                        grouped_verifier::verifierTile16Dp4aRow8Dynamic(inv.qsa_key_quant, t << 4, live_rows, mix_codes, mix_scales, sh.proj);
-                    else if (inv.qsa_key_quant.weights.codebook_id == 19u)
-                        grouped_verifier::verifierTile16Dp4aRow8<19>(inv.qsa_key_quant, t << 4, live_rows, mix_codes, mix_scales, sh.proj);
-                    else if (inv.qsa_key_quant.weights.codebook_id == kProjCb)
-                        grouped_verifier::verifierTile16Dp4aRow8<kProjCb>(inv.qsa_key_quant, t << 4, live_rows, mix_codes, mix_scales, sh.proj);
-                    else
-                        __trap();
-                }
-                else
-                {
-                    const unsigned t = tile - key_end;
-                    if constexpr (kCompat)
-                        grouped_verifier::verifierTile16Dp4aRow8Dynamic(inv.qsa_query_quant, t << 4, live_rows, mix_codes, mix_scales, sh.proj);
-                    else if (inv.qsa_query_quant.weights.codebook_id == 19u)
-                        grouped_verifier::verifierTile16Dp4aRow8<19>(inv.qsa_query_quant, t << 4, live_rows, mix_codes, mix_scales, sh.proj);
-                    else if (inv.qsa_query_quant.weights.codebook_id == kProjCb)
-                        grouped_verifier::verifierTile16Dp4aRow8<kProjCb>(inv.qsa_query_quant, t << 4, live_rows, mix_codes, mix_scales, sh.proj);
-                    else
-                        __trap();
+                        grouped_verifier::verifierTile16Dp4aRow8Dynamic(
+                            inv.qsa_query_quant, (tile - key_end) << 4, live_rows, mix_codes, mix_scales, sh.proj);
                 }
             }
-            // Roofline 1-warp/col float4 x uint2 BF16/FP16/FP32 Indexer Key & Query projections (single inlined instance!)
-#pragma unroll 1
-            for (int fp = 0; fp < 2; ++fp)
+            else
             {
-                const bool run_fp = (fp == 0) ? has_key_float : has_qry_float;
-                if (!run_fp) continue;
-                const auto &f_desc = (fp == 0) ? inv.qsa_key_float : inv.qsa_query_float;
-                float *f_out = (fp == 0) ? inv.qsa_key_out : inv.qsa_query_out;
-                grouped_verifier::verifierFloatRouterProjectionWarp(
-                    inv.mixed_out, f_desc.floating_weights,
-                    static_cast<std::uint8_t>(f_desc.encoding),
-                    f_out, live_rows, f_desc.n, inv.hidden, cta_id, num_ctas);
+                for (unsigned tile = static_cast<unsigned>(cta_id); tile < total_p2; tile += static_cast<unsigned>(num_ctas))
+                {
+                    if (tile < wq_tiles)
+                    {
+                        grouped_verifier::verifierDenseTile16Best<kProjCb, true>(
+                            inv.wq, tile << 4, live_rows, mix_codes, mix_scales, sh.proj, inv.Q, inv.fa_gate, q_dim_p2);
+                    }
+                    else
+                    {
+                        const VerifierProjection *p = nullptr;
+                        unsigned col_b = 0u;
+                        if (tile < qkv_end)
+                        {
+                            const bool is_wk = (tile < wq_tiles + wk_tiles);
+                            p = is_wk ? &inv.wk : &inv.wv;
+                            col_b = (is_wk ? (tile - wq_tiles) : (tile - wq_tiles - wk_tiles)) << 4;
+                        }
+                        else if (tile < key_end)
+                        {
+                            p = &inv.qsa_key_quant;
+                            col_b = (tile - qkv_end) << 4;
+                        }
+                        else
+                        {
+                            p = &inv.qsa_query_quant;
+                            col_b = (tile - key_end) << 4;
+                        }
+                        if (p->weights.codebook_id == kProjCb)
+                            grouped_verifier::verifierDenseTile16Best<kProjCb>(*p, col_b, live_rows, mix_codes, mix_scales, sh.proj);
+                        else if (p->weights.codebook_id == 19u)
+                            grouped_verifier::verifierDenseTile16Best<19>(*p, col_b, live_rows, mix_codes, mix_scales, sh.proj);
+                        else
+                            __trap();
+                    }
+                }
+            }
+            // Roofline 1-pass M=1..16 concurrent Indexer Key || Query projections (shifted off partial wave, 1 inlined instance!)
+            if (has_key_float || has_qry_float)
+            {
+                const unsigned p2_rem = total_p2 % static_cast<unsigned>(num_ctas);
+                const int adj_cta = static_cast<int>(
+                    (static_cast<unsigned>(cta_id) + static_cast<unsigned>(num_ctas) - p2_rem) % static_cast<unsigned>(num_ctas));
+                const bool split_kq = (has_key_float && has_qry_float && num_ctas >= 2);
+                const int half_c = num_ctas >> 1;
+                const int n_passes = split_kq ? 1 : 2;
+#pragma unroll 1
+                for (int fp = 0; fp < n_passes; ++fp)
+                {
+                    const bool is_q = split_kq ? (adj_cta >= half_c) : (fp == 1);
+                    if (!split_kq && !(is_q ? has_qry_float : has_key_float)) continue;
+                    const auto &f_desc = is_q ? inv.qsa_query_float : inv.qsa_key_float;
+                    float *f_out = is_q ? inv.qsa_query_out : inv.qsa_key_out;
+                    const int eff_cta = split_kq ? (is_q ? (adj_cta - half_c) : adj_cta) : adj_cta;
+                    const int eff_nc  = split_kq ? (is_q ? (num_ctas - half_c) : half_c) : num_ctas;
+                    grouped_verifier::verifierFloatRouterProjectionWarp<16>(
+                        inv.mixed_out, f_desc.floating_weights,
+                        static_cast<std::uint8_t>(f_desc.encoding),
+                        f_out, live_rows, f_desc.n, inv.hidden, eff_cta, eff_nc);
+                }
             }
             grid.sync();
         }
@@ -630,14 +661,17 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         }
         grid.sync();
 
-        // Phase 2: Roofline 16-col x 16-half-warp DP4A Row8 Wo [H, feature_dim] -> attn_proj (160 tiles = 1.000 wave!)
+        // Phase 2: Roofline 16-col adaptive Wo -> attn_proj (160 tiles16 = 1.000 wave! TransposedMma16/1-pass M16 Q6_K/FastDp4a16!)
         const unsigned wo_tiles = (static_cast<unsigned>(inv.wo.weights.n) + 15u) >> 4;
-        for (unsigned tile = static_cast<unsigned>(cta_id); tile < wo_tiles; tile += static_cast<unsigned>(num_ctas))
+        if constexpr (kCompat)
         {
-            if constexpr (kCompat)
+            for (unsigned tile = static_cast<unsigned>(cta_id); tile < wo_tiles; tile += static_cast<unsigned>(num_ctas))
                 grouped_verifier::verifierTile16Dp4aRow8Dynamic(inv.wo, tile << 4, live_rows, q8_codes, q8_scales, sh.proj);
-            else
-                grouped_verifier::verifierTile16Dp4aRow8<kWoCb>(inv.wo, tile << 4, live_rows, q8_codes, q8_scales, sh.proj);
+        }
+        else
+        {
+            for (unsigned tile = static_cast<unsigned>(cta_id); tile < wo_tiles; tile += static_cast<unsigned>(num_ctas))
+                grouped_verifier::verifierDenseTile16Best<kWoCb>(inv.wo, tile << 4, live_rows, q8_codes, q8_scales, sh.proj);
         }
     }
 } // namespace llaminar2::cuda::grouped_verifier_qsa
