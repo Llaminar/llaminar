@@ -143,8 +143,114 @@ __global__ __launch_bounds__(128,2) void snapshotPrior(QwenSparsePriorSnapshot p
         }
     }
 }
-/** @brief Normalize and rotate one complete 128-coordinate index head. */
-__device__ __forceinline__ void prepareHead(float value, const float *weight, int position,
+/** @brief Exact outward-upward binary16 encoding for nonnegative FP32 bounds (`+Inf` on overflow/NaN). */
+__device__ __forceinline__ std::uint16_t qsaEncodeFP16RoundUp(float x) noexcept
+{
+    if (isnan(x) || x > 65504.0f) return 0x7c00u;
+    if (x <= 0.0f) return 0x0000u;
+    if (x <= 0x1.0p-24f) return 0x0001u;
+    std::uint16_t h = __half_as_ushort(__float2half_rn(x));
+    const float f = __half2float(__ushort_as_half(h));
+    if (f < x && h < 0x7c00u) ++h;
+    return h;
+}
+/** @brief Exact outward-downward binary16 encoding for nonnegative FP32 lower bounds. */
+__device__ __forceinline__ std::uint16_t qsaEncodeFP16RoundDown(float x) noexcept
+{
+    if (isnan(x) || x < 0x1.0p-24f) return 0x0000u;
+    if (x >= 65504.0f) return isinf(x) ? 0x7c00u : 0x7bffu;
+    std::uint16_t h = __half_as_ushort(__float2half_rn(x));
+    const float f = __half2float(__ushort_as_half(h));
+    if (f > x && h > 0x0000u) --h;
+    return h;
+}
+/**
+ * @brief Emit one exact 136 B Track 50 per-pool symmetric INT8 screening record.
+ * @param value Prepared FP32 coordinate `pooled_keys[block * 128 + threadIdx.x]`.
+ * @param shared Exclusive 128-float CTA scratch (reuses `prepareHead`'s shared bank).
+ * @param dst Destination persistent Q8 screening record for this pool.
+ * @details Preserves exact outward norm bounds (`residual_l2_hi >= ||k - k_hat||_2`
+ * and `proxy_l2_hi >= ||k_hat||_2`) using fused `fmaf(-q, scale, k)`. Extreme/subnormal
+ * scales emit `0x7c00` (`+Inf`), forcing exact FP32 refinement without compromising soundness.
+ */
+__device__ __forceinline__ void emitPoolQ8Record(
+    float value, float *shared, QwenSparsePoolQ8Record *dst)
+{
+    const int d = int(threadIdx.x);
+    __syncthreads();
+    shared[d] = fabsf(value);
+    __syncthreads();
+    #pragma unroll
+    for (int width = 64; width > 0; width >>= 1)
+    {
+        if (d < width) shared[d] = fmaxf(shared[d], shared[d + width]);
+        __syncthreads();
+    }
+    const float max_abs = shared[0];
+    if (max_abs == 0.0f)
+    {
+        dst->codes[d] = 0;
+        if (d == 0)
+        {
+            dst->scale = 0.0f;
+            dst->residual_l2_hi = 0u;
+            dst->proxy_l2_hi = 0u;
+        }
+        return;
+    }
+    const float scale = max_abs * (1.0f / 127.0f);
+    if (!isfinite(max_abs) || !isfinite(scale) || scale < 1.0e-34f || scale > 1.0e34f)
+    {
+        dst->codes[d] = 0;
+        if (d == 0)
+        {
+            dst->scale = 0.0f;
+            dst->residual_l2_hi = 0x7c00u;
+            dst->proxy_l2_hi = 0x7c00u;
+        }
+        return;
+    }
+    const float inv_scale = 1.0f / scale;
+    const float scaled = fminf(127.0f, fmaxf(-127.0f, value * inv_scale));
+    const int qi = static_cast<int>(rintf(scaled));
+    dst->codes[d] = static_cast<std::int8_t>(qi);
+    const float err = fmaf(-static_cast<float>(qi), scale, value);
+    float e2 = err * err;
+    if (err != 0.0f && !(e2 > 0.0f)) e2 = 1.0e-30f;
+    __syncthreads();
+    shared[d] = e2;
+    __syncthreads();
+    #pragma unroll
+    for (int width = 64; width > 0; width >>= 1)
+    {
+        if (d < width) shared[d] += shared[d + width];
+        __syncthreads();
+    }
+    const float sum_e2 = shared[0];
+    __syncthreads();
+    shared[d] = static_cast<float>(qi * qi);
+    __syncthreads();
+    #pragma unroll
+    for (int width = 64; width > 0; width >>= 1)
+    {
+        if (d < width) shared[d] += shared[d + width];
+        __syncthreads();
+    }
+    const float sum_q2 = shared[0];
+    if (d == 0)
+    {
+        dst->scale = scale;
+        dst->residual_l2_hi = isfinite(sum_e2)
+            ? qsaEncodeFP16RoundUp(sqrtf(sum_e2) * 1.00001f)
+            : std::uint16_t{0x7c00u};
+        const float proxy_l2 = isfinite(sum_q2) ? (sqrtf(sum_q2) * scale * 1.00001f) : 0.0f;
+        dst->proxy_l2_hi = isfinite(sum_q2)
+            ? qsaEncodeFP16RoundUp((sum_q2 > 0.0f && proxy_l2 < 0x1.0p-24f) ? 0x1.0p-24f : proxy_l2)
+            : std::uint16_t{0x7c00u};
+    }
+}
+/** @brief Normalize and rotate one complete 128-coordinate index head, returning the stored value. */
+__device__ __forceinline__ float prepareHead(float value, const float *weight, int position,
     const QwenSparseIndexer &p, float *output, float *shared)
 {
     const int d = int(threadIdx.x);
@@ -278,6 +384,7 @@ __device__ __forceinline__ void prepareHead(float value, const float *weight, in
 #endif
     require(isfinite(result));
     output[d] = result;
+    return result;
 }
 // CUDA's grid-constant argument retains the immutable frequency array in
 // parameter memory; taking its pair-indexed address must not create a private
@@ -338,8 +445,10 @@ __device__ __forceinline__ void preparePoolBlock(const QwenSparseIndexer &p,
         if (block >= first_full_block)
         {
             const float raw = p.raw_keys[std::size_t(lead + (block - first_full_block)) * 128 + d];
-            prepareHead(detail::roundRepresentation(raw, p.representation), p.key_norm,
+            const float prepared = prepareHead(detail::roundRepresentation(raw, p.representation), p.key_norm,
                         position, p, p.pooled_keys + std::size_t(block) * 128, shared);
+            if (p.pooled_keys_q8)
+                emitPoolQ8Record(prepared, shared, p.pooled_keys_q8 + block);
             return;
         }
     }
@@ -353,8 +462,10 @@ __device__ __forceinline__ void preparePoolBlock(const QwenSparseIndexer &p,
         const float value = detail::roundRepresentation(raw, p.representation);
         pooled = member == 0 ? value : pooled + value;
     }
-    prepareHead(detail::roundRepresentation(pooled * 0.25f, p.representation), p.key_norm,
+    const float prepared = prepareHead(detail::roundRepresentation(pooled * 0.25f, p.representation), p.key_norm,
                 position, p, p.pooled_keys + std::size_t(block) * 128, shared);
+    if (p.pooled_keys_q8)
+        emitPoolQ8Record(prepared, shared, p.pooled_keys_q8 + block);
 }
 /**
  * @brief Prepare independent pool and query heads in one 128-thread dispatch.

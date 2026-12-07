@@ -106,6 +106,47 @@ struct QwenSparseSelectionObservation
 static_assert(sizeof(QwenSparseSelectionObservation) == 32);
 
 /**
+ * @brief Exact Track 50 aligned per-pool symmetric INT8 screening record (136 B).
+ *
+ * Emitted directly alongside FP32 `pooled_keys` during pool preparation. Both
+ * norm bounds are outward-rounded nonnegative IEEE-754 binary16 encodings
+ * (`0x7c00` +Inf on overflow or underflow-guard, forcing exact FP32 refinement).
+ * Storing outward-rounded `||k_hat||_2` in the 2-byte alignment tail avoids
+ * recomputing integer key norms during `sdot4` screening.
+ */
+struct alignas(8) QwenSparsePoolQ8Record
+{
+    std::int8_t codes[QwenSparseIndexDim]; ///< Symmetric nearest-even INT8 codes in [-127, 127].
+    float scale;                           ///< FP32 scale `max_abs / 127.0f` (`0.0f` for all-zero pool).
+    std::uint16_t residual_l2_hi;          ///< Outward-rounded FP16 upper bound on `||k - k_hat||_2`.
+    std::uint16_t proxy_l2_hi;             ///< Outward-rounded FP16 upper bound on `||k_hat||_2`.
+};
+static_assert(sizeof(QwenSparsePoolQ8Record) == 136 && alignof(QwenSparsePoolQ8Record) == 8);
+
+/**
+ * @brief Per-row quantized query and 16-subset Joint ReLU outward certificates (896 B).
+ *
+ * Precomputed once per live ranking row from `prepared_query[row, 0..3, 0..127]`.
+ * Subset `mask in [0, 15]` sums head vectors `{h : (mask >> h) & 1}` so all 16
+ * ReLU support masks can be enclosed simultaneously across 16 lanes without
+ * dead-head erasure hazards.
+ */
+struct alignas(16) QwenSparseQueryQ8Meta
+{
+    std::int32_t q_packed[QwenSparseIndexHeads][QwenSparseIndexDim / 4]; ///< 4 heads x 32 packed int8x4 words (512 B).
+    float q_scale[QwenSparseIndexHeads];    ///< Per-head symmetric FP32 scale (16 B).
+    float sub_q_l2[16];                     ///< Outward upper bound on `||q_S||_2` (64 B).
+    float sub_q_l1[16];                     ///< Outward upper bound on `||q_S||_1` (64 B).
+    float sub_u_l2[16];                     ///< Outward upper bound on `||q_hat_S||_2` (64 B).
+    float sub_u_l1[16];                     ///< Outward upper bound on `||q_hat_S||_1` (64 B).
+    float sub_eq_l2[16];                    ///< Outward upper bound on `||q_S - q_hat_S||_2` (64 B).
+    float sum_q_l2;                         ///< Outward upper bound on `sum_{h=0..3} ||q_h||_2` for `gamma_14 A` (4 B).
+    std::uint32_t flags;                    ///< Bit 0: degenerate/nonfinite query scale (forces full FP32 refinement) (4 B).
+    std::uint32_t pad[10];                  ///< Pad to 896 B (16-byte aligned, exact 224 INT32 words) (40 B).
+};
+static_assert(sizeof(QwenSparseQueryQ8Meta) == 896 && alignof(QwenSparseQueryQ8Meta) == 16);
+
+/**
  * @brief Persistent indexer state and exclusive transaction scratch.
  *
  * Indexer projections and stored pools are FP32 containers whose values are
@@ -160,6 +201,17 @@ struct QwenSparseIndexer
      * ONLY on `row = live_rows - 1` (0 differing bits on the terminal row).
      */
     bool terminal_row_only = false;
+    /**
+     * @brief Optional Track 50 per-pool 136 B symmetric INT8 screening sidecar `[block_capacity]`.
+     *
+     * When non-null, pool preparation emits exact 136 B records alongside FP32 `pooled_keys`.
+     * When both `pooled_keys_q8` and `query_q8_meta` are bound on ROCm ranking invocations
+     * (`block_capacity > 512`), the indexer executes exact `sdot4` interval screening and
+     * refines only ambiguous pools in exact FP32 `4+5+4+1` arithmetic (`memcmp == 0`).
+     */
+    QwenSparsePoolQ8Record *pooled_keys_q8 = nullptr;
+    /** @brief Optional per-row Q8 query and 16-subset Joint ReLU metadata scratch `[row_capacity]`. */
+    QwenSparseQueryQ8Meta *query_q8_meta = nullptr;
 };
 
 /**

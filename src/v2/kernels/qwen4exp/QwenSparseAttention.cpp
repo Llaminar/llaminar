@@ -224,6 +224,44 @@ void validateQwenSparseIndexer(const QwenSparseIndexer &p)
         protect_shared(span(p.cosine,coordinates,sizeof(float)));
         protect_shared(span(p.sine,coordinates,sizeof(float)));
     }
+    if(p.pooled_keys_q8)
+    {
+        const auto begin=reinterpret_cast<std::uintptr_t>(p.pooled_keys_q8);
+        const std::size_t count=std::size_t(p.block_capacity);
+        if(count>SIZE_MAX/sizeof(QwenSparsePoolQ8Record) || begin%alignof(QwenSparsePoolQ8Record) ||
+            begin>UINTPTR_MAX-count*sizeof(QwenSparsePoolQ8Record))
+            throw std::invalid_argument("QSA pooled-key Q8 sidecar span overflows or is unaligned");
+        const Span q8_pools{begin,begin+count*sizeof(QwenSparsePoolQ8Record)};
+        if(overlaps(q8_pools,pools) || (!noRanking && overlaps(q8_pools,queries)) ||
+           overlaps(q8_pools,span(p.replay,1,sizeof(*p.replay))))
+            throw std::invalid_argument("QSA pooled-key Q8 sidecar overlaps concurrent indexer operands");
+        for(const auto& input:query_reads)if(input.end>input.begin && overlaps(q8_pools,input))
+            throw std::invalid_argument("QSA pooled-key Q8 sidecar overlaps query preparation input");
+        for(const auto& input:pool_reads)if(overlaps(q8_pools,input))
+            throw std::invalid_argument("QSA pooled-key Q8 sidecar overlaps pool preparation input");
+    }
+    if(p.query_q8_meta)
+    {
+        if(noRanking)
+            throw std::invalid_argument("QSA ProvenNoRanking forbids unused query Q8 metadata scratch");
+        const auto begin=reinterpret_cast<std::uintptr_t>(p.query_q8_meta);
+        if(rows>SIZE_MAX/sizeof(QwenSparseQueryQ8Meta) || begin%alignof(QwenSparseQueryQ8Meta) ||
+            begin>UINTPTR_MAX-rows*sizeof(QwenSparseQueryQ8Meta))
+            throw std::invalid_argument("QSA query Q8 metadata span overflows or is unaligned");
+        const Span q8_meta{begin,begin+rows*sizeof(QwenSparseQueryQ8Meta)};
+        if(overlaps(q8_meta,pools) || overlaps(q8_meta,queries) ||
+           overlaps(q8_meta,span(p.scores,rows*std::size_t(p.block_capacity),sizeof(float))) ||
+           overlaps(q8_meta,span(p.selected,rows*QwenSparseSelected,sizeof(std::int32_t))) ||
+           overlaps(q8_meta,span(p.selected_count,rows,sizeof(std::int32_t))))
+            throw std::invalid_argument("QSA query Q8 metadata overlaps concurrent indexer operands");
+        if(p.pooled_keys_q8)
+        {
+            const auto q8p_begin=reinterpret_cast<std::uintptr_t>(p.pooled_keys_q8);
+            const Span q8_pools{q8p_begin,q8p_begin+std::size_t(p.block_capacity)*sizeof(QwenSparsePoolQ8Record)};
+            if(overlaps(q8_meta,q8_pools))
+                throw std::invalid_argument("QSA query Q8 metadata overlaps pooled-key Q8 sidecar");
+        }
+    }
 
 }
 void validateQwenSparseAttention(const QwenSparseAttention &p)

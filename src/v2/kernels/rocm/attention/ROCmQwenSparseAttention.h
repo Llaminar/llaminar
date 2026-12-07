@@ -78,4 +78,17 @@ void rocmQwenSparseFP16AttentionG12(const QwenSparseAttention &params, hipStream
 void rocmQwenSparseCommitPartial(const QwenSparsePartialCommit &params, hipStream_t stream);
 /** @brief Enqueue a batch of accepted raw-tail publications across QSA layers in minimal launches. */
 void rocmQwenSparseCommitPartialBatched(const QwenSparsePartialCommit *params, std::size_t count, hipStream_t stream);
+/**
+ * @brief Re-quantize a contiguous range of existing FP32 pooled keys into 136 B Q8 screening records.
+ * @param pooled_keys Device FP32 pooled key bank `[block_capacity, 128]`.
+ * @param pooled_keys_q8 Device Q8 screening sidecar `[block_capacity]`.
+ * @param first_block First complete pool block index to quantize (`>= 0`).
+ * @param block_count Number of contiguous complete pool blocks to quantize (`>= 0`).
+ * @param stream Exact non-default HIP producer/consumer stream.
+ * @details Bit-identical to inline emission inside `preparePoolBlock`; used during
+ * prefix-cache archive restore so restored prefixes immediately carry valid Track 50 bounds.
+ */
+void rocmQwenSparseQuantizePoolsRange(
+    const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block, int block_count, hipStream_t stream);
 }
