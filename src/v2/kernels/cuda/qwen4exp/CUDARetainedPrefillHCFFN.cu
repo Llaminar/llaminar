@@ -29,7 +29,7 @@ namespace detail
 {
     const void *lookupPrefillHCFFNShard1Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupPrefillHCFFNShard2Entry(PrefillHCFFNCodebookShard shard) noexcept;
-    const void *lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard shard, int iq2_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupPrefillHCFFNShardCompatEntry() noexcept;
 } // namespace detail
@@ -107,11 +107,29 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
         inv.routed_gate_up_codebook_mask, inv.routed_down_codebook_mask,
         inj_quant, router_quant, router_cb, inj_cb);
 
-    const void *entry = detail::lookupPrefillHCFFNShard1Entry(shard);
-    if (!entry) entry = detail::lookupPrefillHCFFNShard2Entry(shard);
-    if (!entry) entry = detail::lookupPrefillHCFFNShard3Entry(shard);
-    if (!entry) entry = detail::lookupPrefillHCFFNShard4Entry(shard);
-    if (!entry) entry = detail::lookupPrefillHCFFNShardCompatEntry();
+    const void *entry = nullptr;
+    if (shard == PrefillHCFFNCodebookShard::ShardIQc && !inv.routed_gate_up_all_coded)
+    {
+        entry = detail::lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard::ShardIQ2, 3);
+    }
+    else
+    {
+        int iq2_sub_mode = 3;
+        if (shard == PrefillHCFFNCodebookShard::ShardIQ2 && inv.routed_gate_up_all_coded)
+        {
+            if (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 15))
+                iq2_sub_mode = 0;
+            else if (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 14))
+                iq2_sub_mode = 1;
+            else if (inv.routed_gate_up_codebook_mask == ((std::uint64_t{1} << 13) | (std::uint64_t{1} << 15)))
+                iq2_sub_mode = 2;
+        }
+        entry = detail::lookupPrefillHCFFNShard1Entry(shard);
+        if (!entry) entry = detail::lookupPrefillHCFFNShard2Entry(shard);
+        if (!entry) entry = detail::lookupPrefillHCFFNShard3Entry(shard, iq2_sub_mode);
+        if (!entry) entry = detail::lookupPrefillHCFFNShard4Entry(shard);
+        if (!entry) entry = detail::lookupPrefillHCFFNShardCompatEntry();
+    }
 
     if (shard == PrefillHCFFNCodebookShard::GeneralCompat)
     {

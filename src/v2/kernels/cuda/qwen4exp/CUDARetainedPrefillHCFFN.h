@@ -174,6 +174,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         const std::uint8_t *direct_local_mask = nullptr;
         std::uint64_t routed_gate_up_codebook_mask = 0;
         std::uint64_t routed_down_codebook_mask = 0;
+        bool routed_gate_up_all_coded = false;
 
         float *route_partials = nullptr;
         float *routed_out = nullptr;

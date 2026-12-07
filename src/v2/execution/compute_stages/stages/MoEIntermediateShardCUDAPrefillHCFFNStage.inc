@@ -354,10 +354,22 @@ public:
             throw std::runtime_error("CUDARetainedPrefillHCFFN missing device runtime layer state");
         inv.record_prefill_demand = (p.demand == MoEGroupedPlanDemand::OrdinaryPrefill);
         std::uint64_t gu_mask = 0u, dn_mask = 0u;
+        bool saw_valid_gu = false;
+        bool gu_all_coded = true;
         for (const auto &desc : decl_.binding->descriptors)
         {
-            if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
-            if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
+            if (desc.gate.valid())
+            {
+                saw_valid_gu = true;
+                gu_mask |= (1ull << desc.gate.codebook_id);
+                if ((desc.gate.metadata_layout & 0x80u) == 0u) gu_all_coded = false;
+            }
+            if (desc.up.valid())
+            {
+                saw_valid_gu = true;
+                gu_mask |= (1ull << desc.up.codebook_id);
+                if ((desc.up.metadata_layout & 0x80u) == 0u) gu_all_coded = false;
+            }
             if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
         }
         bool has_cpu_cohort_peer = false;
@@ -376,9 +388,13 @@ public:
         {
             gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
             dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
+            gu_all_coded = false;
         }
+        if (!saw_valid_gu)
+            gu_all_coded = false;
         inv.routed_gate_up_codebook_mask = gu_mask;
         inv.routed_down_codebook_mask = dn_mask;
+        inv.routed_gate_up_all_coded = gu_all_coded;
 
         inv.route_partials = static_cast<float *>(p.route_partials.tensor->gpu_data_ptr());
         inv.routed_out = static_cast<float *>(p.output.tensor->gpu_data_ptr());

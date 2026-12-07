@@ -184,17 +184,12 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             {
                 if (cb == 26u)
                 {
-                    if (bm32_dn && sh_all.moe.args.M > 32)
+                    if (sh_all.moe.args.M > 32 || sh_all.moe.args.w_blocks_per_row > 10u)
                         retained_prefill::persistentRoutedDownQ20FastBM64<kEp>(sh_all.moe, true);
-                    else if (bm32_dn && sh_all.moe.args.M <= 32 && sh_all.moe.args.w_blocks_per_row <= 10u)
-                    {
-                        if (sh_all.moe.args.M <= 16)
-                            retained_prefill::persistentRoutedDownQ20Grouped<kEp, false>(sh_all.moe, true);
-                        else
-                            retained_prefill::persistentRoutedDownQ20Grouped<kEp, true>(sh_all.moe, true);
-                    }
+                    else if (sh_all.moe.args.M <= 16)
+                        retained_prefill::persistentRoutedDownQ20Grouped<kEp, false>(sh_all.moe, true);
                     else
-                        retained_prefill::persistentRoutedDownQ20FastBM32<kEp>(sh_all.moe, bm32_dn, true);
+                        retained_prefill::persistentRoutedDownQ20Grouped<kEp, true>(sh_all.moe, true);
                 }
                 else
                 {
@@ -209,13 +204,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
             {
                 if (cb == 6u)       retained_prefill::persistentImmaRegBM16Body<6, NT, kEp>(sh_all.imma);
-                else if (cb == 26u)
-                {
-                    if (bm32_dn && sh_all.moe.args.M > 32)
-                        retained_prefill::persistentRoutedDownQ20FastBM64<kEp>(sh_all.moe, true);
-                    else
-                        retained_prefill::persistentRoutedDownQ20FastBM32<kEp>(sh_all.moe, bm32_dn, true);
-                }
+                else if (cb == 26u) retained_prefill::persistentRoutedDownQ20FastBM64<kEp>(sh_all.moe, true);
                 else                retained_prefill::persistentImmaRegBM16Body<4, NT, kEp>(sh_all.imma);
             }
             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA1)
@@ -228,9 +217,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             {
                 if (cb == 24u)      retained_prefill::persistentImmaRegBM16Body<24, NT, kEp>(sh_all.imma);
                 else if (cb == 25u) retained_prefill::persistentImmaRegBM16Body<25, NT, kEp>(sh_all.imma);
-                else if (bm32_dn && sh_all.moe.args.M > 32)
-                                    retained_prefill::persistentRoutedDownQ20FastBM64<kEp>(sh_all.moe, true);
-                else                retained_prefill::persistentRoutedDownQ20FastBM32<kEp>(sh_all.moe, bm32_dn, true);
+                else                retained_prefill::persistentRoutedDownQ20FastBM64<kEp>(sh_all.moe, true);
             }
             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomB1)
             {
@@ -294,88 +281,6 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     sh, sh.args.w_codebook_id);
         }
 
-        /**
-         * @brief Routed-Expert Fused Gate + Up + SMEM SwiGLU-Q8 dispatcher (0 global gate/up traffic!).
-         *
-         * Same-codebook (`gate_cb == up_cb`): single NT=2 register-direct pass.
-         * Mixed-codebook (`ShardIQ2`, e.g. UD-IQ1_S L18 `{IQ2_S, IQ2_XXS}`): per-tile `StageGateSmem` +
-         * `UpWithSmemGateSwiGLUQ8` (zero global gate_buf/up_buf!).
-         */
-        template <PrefillHCFFNCodebookShard Shard>
-        __device__ __forceinline__ void dispatchRoutedFusedGateUpSwiGLUQ8(
-            PrefillHCFFNShared &sh_all,
-            const int8_t *__restrict__ A_codes,
-            const float *__restrict__ A_scales,
-            const int16_t *__restrict__ A_sums,
-            const DeviceNativeQuantisedMatrixDesc &w_gate,
-            const DeviceNativeQuantisedMatrixDesc &w_up,
-            int M,
-            int tile_start,
-            int tile_stride,
-            int8_t *__restrict__ sw_codes,
-            float *__restrict__ sw_scales,
-            int16_t *__restrict__ sw_sums,
-            int tile_end = 0x3fffffff,
-            bool lut_ready = false)
-        {
-            if (M <= 0 || w_gate.n <= 0)
-                return;
-            constexpr bool kUsesMoeShared =
-                (Shard == PrefillHCFFNCodebookShard::ShardIQ2) ||
-                (Shard == PrefillHCFFNCodebookShard::ShardIQc);
-            auto &dst_args = kUsesMoeShared ? sh_all.moe.args : sh_all.imma.args;
-            if (retained_prefill::localTid() == 0)
-            {
-                dst_args.A_codes = A_codes;
-                dst_args.A_scales = A_scales;
-                dst_args.A_sub_sums = A_sums;
-                dst_args.setWeight(w_gate);
-                dst_args.setWeight2(w_up);
-                dst_args.M = M;
-                dst_args.tile_start = tile_start;
-                dst_args.tile_stride = tile_stride;
-                dst_args.tile_end = tile_end;
-                dst_args.ep_q8_codes = sw_codes;
-                dst_args.ep_ptr0 = sw_scales;
-                dst_args.ep_q8_sums = sw_sums;
-            }
-            __syncthreads();
-            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
-            {
-                const bool pure15_coded =
-                    (sh_all.moe.args.w_codebook_id == 15u && sh_all.moe.args.w2_codebook_id == 15u) &&
-                    ((sh_all.moe.args.w_metadata_layout & sh_all.moe.args.w2_metadata_layout & 0x80u) != 0u);
-                if (pure15_coded)
-                {
-                    if (sh_all.moe.args.M <= 16)
-                        retained_prefill::persistentRoutedGateUpNoBpIQ15<false>(sh_all.moe, lut_ready);
-                    else
-                        retained_prefill::persistentRoutedGateUpNoBpIQ15<true>(sh_all.moe, lut_ready);
-                }
-                else
-                    retained_prefill::persistentRoutedGateUpBM32BN160<2>(sh_all.moe, false);
-                return;
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
-            {
-                if ((sh_all.moe.args.w_metadata_layout & sh_all.moe.args.w2_metadata_layout & 0x80u) != 0u)
-                {
-                    if (sh_all.moe.args.M <= 16)
-                        retained_prefill::persistentRoutedGateUpNoBpIQ13<false>(sh_all.moe, lut_ready);
-                    else
-                        retained_prefill::persistentRoutedGateUpNoBpIQ13<true>(sh_all.moe, lut_ready);
-                }
-                else
-                    retained_prefill::persistentRoutedGateUpBM32BN160<2>(sh_all.moe, false);
-                return;
-            }
-            else
-            {
-                invokeRoutedGateUpBM16<Shard, 2, retained_prefill::PrefillEpilogueKind::FusedGateUpSwiGLUQ8>(
-                    sh_all.imma, sh_all.imma.args.w_codebook_id);
-            }
-        }
-
         /** @brief Shared Down dispatcher (BM=64 double-buffered Q8_0 fast path + BM=16 exact codebooks). */
         template <PrefillHCFFNCodebookShard Shard, class Epilogue>
         __device__ __forceinline__ void dispatchSharedDownGemm(
@@ -412,43 +317,6 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             }
             __syncthreads();
             invokeSharedBM16<Shard, 1, Epilogue::kKind>(sh, sh.args.w_codebook_id);
-        }
-
-        /** @brief Routed Down dispatcher (BM=32 Q2_0 + BM=16 NT=4 BN=256). */
-        template <PrefillHCFFNCodebookShard Shard, class Epilogue>
-        __device__ __forceinline__ void dispatchRoutedDownGemm(
-            PrefillHCFFNShared &sh_all,
-            const int8_t *__restrict__ A_codes,
-            const float *__restrict__ A_scales,
-            const int16_t *__restrict__ A_sums,
-            const DeviceNativeQuantisedMatrixDesc &w,
-            int M,
-            int tile_start,
-            int tile_stride,
-            const Epilogue &epilogue,
-            int tile_end,
-            bool bm32_dn)
-        {
-            const bool use_moe_sh = (w.codebook_id == 26u) &&
-                (Shard == PrefillHCFFNCodebookShard::ShardIQc ||
-                 Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
-                 Shard == PrefillHCFFNCodebookShard::ShardIQd ||
-                 Shard == PrefillHCFFNCodebookShard::ShardHomA2);
-            auto &dst_args = use_moe_sh ? sh_all.moe.args : sh_all.imma.args;
-            if (retained_prefill::localTid() == 0)
-            {
-                dst_args.A_codes = A_codes;
-                dst_args.A_scales = A_scales;
-                dst_args.A_sub_sums = A_sums;
-                dst_args.setWeight(w);
-                dst_args.M = M;
-                dst_args.tile_start = tile_start;
-                dst_args.tile_stride = tile_stride;
-                dst_args.tile_end = tile_end;
-                epilogue.fillArgs(dst_args);
-            }
-            __syncthreads();
-            invokeRoutedDownBM16<Shard, 4, Epilogue::kKind>(sh_all, dst_args.w_codebook_id, bm32_dn);
         }
 
         /** @brief Epilogue storing routed expert Down output directly into route_partials[row, slot, col]. */
@@ -505,7 +373,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
      * 1 single resident launch per layer across all 48 layers; supports all 14 Unsloth mixes +
      * mixed gate!=up layers + arbitrary positive TP/EP topologies with 0B register spills!
      */
-    template <PrefillHCFFNCodebookShard Shard>
+    template <PrefillHCFFNCodebookShard Shard, int IQ2SubMode = 0>
     __global__ __launch_bounds__(256, Shard == PrefillHCFFNCodebookShard::GeneralCompat ? 1 : 2)
     void cudaRetainedPrefillHCFFNKernel(const __grid_constant__ PrefillHCFFNInvocation inv)
     {
@@ -1075,9 +943,13 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             std::uint32_t run_act = 0u, run_gu = 0u, run_dn = 0u;
             const bool use_bm32_dn = !kCompat && kShardHasQ20Down &&
                 (inv.routed_down_codebook_mask == (std::uint64_t{1} << 26));
-            const bool layer_pure_iq2_gu = !kCompat && kShardUseBN160 &&
+            const bool layer_pure_iq2_gu = !kCompat && kShardUseBN160 && inv.routed_gate_up_all_coded &&
                 ((inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 13)) ||
+                 (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 14)) ||
                  (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 15)));
+            constexpr bool kQ20AlwaysBM64 =
+                (Shard == PrefillHCFFNCodebookShard::ShardIQd) ||
+                (Shard == PrefillHCFFNCodebookShard::ShardHomA2);
             const std::uint32_t gu_tn64 = static_cast<std::uint32_t>((inv.routed_intermediate + 63) / 64);
             const std::uint32_t dn_tn128 = static_cast<std::uint32_t>((inv.hidden + 127) / 128);
             const std::uint32_t dn_grp_hot = (live_rows >= 32) ? 4u : 1u;
@@ -1109,10 +981,14 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         }
                         else
                         {
-                            const std::uint32_t tm_gu = kCompat ? ((cnt + 63u) / 64u) : (kShardUseBN160 ? ((cnt + 31u) / 32u) : ((cnt + 15u) / 16u));
+                            constexpr bool kUseM16Tiles =
+                                (Shard == PrefillHCFFNCodebookShard::ShardIQ2) && (IQ2SubMode == 2);
+                            const std::uint32_t tm_gu = kCompat
+                                ? ((cnt + 63u) / 64u)
+                                : ((kShardUseBN160 && !kUseM16Tiles) ? ((cnt + 31u) / 32u) : ((cnt + 15u) / 16u));
                             gu_w = (tm_gu * gu_tn + gu_grp - 1u) / gu_grp;
                         }
-                        if (bkt == 0 && use_bm32_dn)
+                        if (use_bm32_dn && (kQ20AlwaysBM64 || bkt == 0 || inv.routed_intermediate > 320))
                         {
                             const std::uint32_t tm_dn = (cnt + 63u) / 64u;
                             dn_w = (tm_dn * dn_tn128 + dn_grp_hot - 1u) / dn_grp_hot;
@@ -1318,7 +1194,12 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         }
         else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
         {
-            retained_prefill::initRoutedGateUpLut<0>(sh.moe);
+            if constexpr (IQ2SubMode == 0)
+                retained_prefill::initRoutedGateUpLut<0>(sh.moe);
+            else if constexpr (IQ2SubMode == 1)
+                retained_prefill::initRoutedGateUpLut<2>(sh.moe);
+            else if constexpr (IQ2SubMode == 2)
+                retained_prefill::initRoutedGateUpLut<3>(sh.moe);
         }
 
         // Phase 6: Dynamic work-stealing Routed MoE Fused Gate+Up+SwiGLU-Q8 (thread-0 setup -> 0 LICM regs!)
@@ -1436,18 +1317,36 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 {
                     if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
                     {
-                        const bool pure15_coded =
-                            (sh.moe.args.w_codebook_id == 15u) && (sh.moe.args.w2_codebook_id == 15u) &&
-                            ((sh.moe.args.w_metadata_layout & sh.moe.args.w2_metadata_layout & 0x80u) != 0u);
-                        if (pure15_coded)
+                        const bool both_coded = ((sh.moe.args.w_metadata_layout & sh.moe.args.w2_metadata_layout & 0x80u) != 0u);
+                        if constexpr (IQ2SubMode == 0)
                         {
-                            const bool layer_pure15 = (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 15));
-                            if (layer_pure15 && sh.moe.args.M > 32)
+                            if (!both_coded || sh.moe.args.w_codebook_id != 15u || sh.moe.args.w2_codebook_id != 15u)
+                                __trap();
+                            if (sh.moe.args.M > 32)
                                 retained_prefill::persistentRoutedGateUpBM64BN64<0>(sh.moe, true);
                             else if (sh.moe.args.M <= 16)
                                 retained_prefill::persistentRoutedGateUpNoBpIQ15<false>(sh.moe, true);
                             else
                                 retained_prefill::persistentRoutedGateUpNoBpIQ15<true>(sh.moe, true);
+                        }
+                        else if constexpr (IQ2SubMode == 1)
+                        {
+                            if (!both_coded || sh.moe.args.w_codebook_id != 14u || sh.moe.args.w2_codebook_id != 14u)
+                                __trap();
+                            if (sh.moe.args.M > 32)
+                                retained_prefill::persistentRoutedGateUpBM64BN64<2>(sh.moe, true);
+                            else if (sh.moe.args.M <= 16)
+                                retained_prefill::persistentRoutedGateUpNoBpIQ9B<14, false>(sh.moe, true);
+                            else
+                                retained_prefill::persistentRoutedGateUpNoBpIQ9B<14, true>(sh.moe, true);
+                        }
+                        else if constexpr (IQ2SubMode == 2)
+                        {
+                            if (!both_coded ||
+                                (sh.moe.args.w_codebook_id != 13u && sh.moe.args.w_codebook_id != 15u) ||
+                                (sh.moe.args.w2_codebook_id != 13u && sh.moe.args.w2_codebook_id != 15u))
+                                __trap();
+                            retained_prefill::persistentRoutedGateUpNoBpIQ9B<1315, false>(sh.moe, true);
                         }
                         else
                         {
@@ -1456,21 +1355,14 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     }
                     else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
                     {
-                        const bool both_coded = ((sh.moe.args.w_metadata_layout & sh.moe.args.w2_metadata_layout & 0x80u) != 0u);
-                        if (both_coded)
-                        {
-                            const bool layer_pure13 = (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 13));
-                            if (layer_pure13 && sh.moe.args.M > 32)
-                                retained_prefill::persistentRoutedGateUpBM64BN64<1>(sh.moe, true);
-                            else if (sh.moe.args.M <= 16)
-                                retained_prefill::persistentRoutedGateUpNoBpIQ13<false>(sh.moe, true);
-                            else
-                                retained_prefill::persistentRoutedGateUpBM32BN160<1>(sh.moe, true);
-                        }
+                        if (((sh.moe.args.w_metadata_layout & sh.moe.args.w2_metadata_layout & 0x80u) == 0u))
+                            __trap();
+                        if (sh.moe.args.M > 32)
+                            retained_prefill::persistentRoutedGateUpBM64BN64<1>(sh.moe, true);
+                        else if (sh.moe.args.M <= 16)
+                            retained_prefill::persistentRoutedGateUpNoBpIQ9B<13, false>(sh.moe, true);
                         else
-                        {
-                            retained_prefill::persistentRoutedGateUpBM32BN160<2>(sh.moe, false);
-                        }
+                            retained_prefill::persistentRoutedGateUpNoBpIQ9B<13, true>(sh.moe, true);
                     }
                     else
                     {
@@ -1574,7 +1466,10 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
                                 const bool use_bm32_dn_l = kShardHasQ20Down &&
                                     (inv.routed_down_codebook_mask == (std::uint64_t{1} << 26));
-                                const bool hot_dn = use_bm32_dn_l && (cnt > 32);
+                                constexpr bool kQ20AlwaysBM64 =
+                                    (Shard == PrefillHCFFNCodebookShard::ShardIQd) ||
+                                    (Shard == PrefillHCFFNCodebookShard::ShardHomA2);
+                                const bool hot_dn = use_bm32_dn_l && (kQ20AlwaysBM64 || cnt > 32 || inv.routed_intermediate > 320);
                                 const int dn_grp = hot_dn
                                     ? ((live_rows >= 32) ? 4 : 1)
                                     : (kShardHasQ20Down
