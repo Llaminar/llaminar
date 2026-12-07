@@ -1193,5 +1193,266 @@ TEST(ROCmQwenSparseAttention, TiledScorePoolsAndBoundedSelectionBitExactReplay)
         }
     }
 }
+
+/**
+ * @test Bit-exact replay of dedicated 1-row/CTA proven-sparse FA2 (`Sparse1Row<Wide12>`) across
+ *       all participant-local GQA topologies (24Q/2KV, 12Q/1KV, 6Q/1KV, 3Q/1KV, straddling 3Q/2KV,
+ *       1Q/1KV), ring-buffer wraparound, optional sigmoid gate, exact traffic observations,
+ *       large-to-small partial/empty replay (`live = 160 -> 19 -> 0 -> 160`), and dynamic prefix
+ *       transitions (`512 -> 2036 -> 2500 -> 512`) on one captured graph. Proves 0 differing
+ *       output bits against the original `selectedAttentionFP16PrefillFA2<1,4>` sparse program.
+ */
+TEST(ROCmQwenSparseAttention, FP16PrefillFA2Sparse1RowBitExactReplay)
+{
+    using observation115::Inputs;
+    auto hostRefRow = [](const Inputs &in, const std::vector<float> &hostGate,
+                         const std::vector<std::int32_t> &sel, const std::vector<std::int32_t> &cnt,
+                         int row, int qStart, int qHeads, int kvStart, int kvHeads,
+                         int origin, int capacity, std::vector<float> &refOut) {
+        refOut.assign(std::size_t(qHeads) * 256u, 0.0f);
+        const int total = cnt[row];
+        const auto *indices = sel.data() + std::size_t(row) * QwenSparseSelected;
+        for (int h = 0; h < qHeads; ++h)
+        {
+            const int kvHead = (qStart + h) / 12 - kvStart;
+            const float *qPtr = in.host_query.data() + (std::size_t(row) * qHeads + h) * 256u;
+            std::vector<double> scores(static_cast<std::size_t>(total), 0.0);
+            double maxS = -1e300;
+            for (int t = 0; t < total; ++t)
+            {
+                const int phys = (origin + indices[t]) % capacity;
+                const std::uint16_t *kPtr = in.host_keys.data() + (std::size_t(phys) * kvHeads + kvHead) * 256u;
+                double dot = 0.0;
+                for (int d = 0; d < 256; ++d)
+                    dot += double(qPtr[d]) * 0.0625 * double(detail::decodeHalf(kPtr[d]));
+                scores[t] = dot;
+                if (dot > maxS) maxS = dot;
+            }
+            double denom = 0.0;
+            std::vector<double> acc(256u, 0.0);
+            for (int t = 0; t < total; ++t)
+            {
+                const double w = std::exp(scores[t] - maxS);
+                denom += w;
+                const int phys = (origin + indices[t]) % capacity;
+                const std::uint16_t *vPtr = in.host_values.data() + (std::size_t(phys) * kvHeads + kvHead) * 256u;
+                for (int d = 0; d < 256; ++d)
+                    acc[d] += w * double(detail::decodeHalf(vPtr[d]));
+            }
+            for (int d = 0; d < 256; ++d)
+            {
+                double val = acc[d] / denom;
+                if (!hostGate.empty())
+                {
+                    const double g = double(hostGate[(std::size_t(row) * qHeads + h) * 256u + d]);
+                    val *= 1.0 / (1.0 + std::exp(-g));
+                }
+                refOut[std::size_t(h) * 256u + d] = static_cast<float>(val);
+            }
+        }
+    };
+
+    struct CapturedGraph final
+    {
+        hipStream_t stream = nullptr;
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        explicit CapturedGraph(hipStream_t s) : stream(s) {}
+        ~CapturedGraph()
+        {
+            if (stream) (void)hipStreamSynchronize(stream);
+            if (exec) (void)hipGraphExecDestroy(exec);
+            if (graph) (void)hipGraphDestroy(graph);
+        }
+        void launch()
+        {
+            check(hipGraphLaunch(exec, stream));
+            check(hipStreamSynchronize(stream));
+        }
+    };
+
+    struct Topo
+    {
+        const char *name;
+        int qStart, qHeads, kvStart, kvHeads;
+        bool useGate;
+        int ringOrigin;
+    };
+    const std::vector<Topo> topos = {
+        {"TP1_24Q_2KV_Gate",     0, 24, 0, 2, true,  0},
+        {"TP2_12Q_1KV_Ring",    12, 12, 1, 1, false, 777},
+        {"TP4_6Q_1KV_GateRing",  6,  6, 0, 1, true,  1337},
+        {"TP8_3Q_1KV",          18,  3, 1, 1, false, 0},
+        {"Straddle_3Q_2KV",     10,  3, 0, 2, true,  513},
+        {"Single_1Q_1KV",        5,  1, 0, 1, false, 0},
+    };
+
+    constexpr int rowCap = 160; // > 128 -> Parts=1 + Sparse1Row dual dispatch
+    constexpr int cap = 4096;
+
+    for (const auto &tp : topos)
+    {
+        constexpr int sparsePrefix = 2500;
+        Fixture f(rowCap, sparsePrefix, cap, QwenSparseScalar::FP16);
+        Inputs in(f, tp.qStart, tp.qHeads, tp.kvStart, tp.kvHeads);
+
+        std::uint32_t rng = 0x51a7b3c9u ^ static_cast<std::uint32_t>(tp.qStart * 17 + tp.qHeads * 31);
+        auto nextF = [&]() -> float {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            return float(int(rng & 511u) - 256) / 160.0f;
+        };
+        for (float &v : in.host_query) v = nextF();
+        for (std::uint16_t &v : in.host_keys) v = detail::encodeHalf(nextF() * 0.6f);
+        for (std::uint16_t &v : in.host_values) v = detail::encodeHalf(nextF() * 0.4f);
+        in.query.upload(in.host_query.data(), f.stream);
+        in.keys.upload(in.host_keys.data(), f.stream);
+        in.values.upload(in.host_values.data(), f.stream);
+
+        std::vector<float> hGate;
+        Buffer<float> dGate(std::size_t(rowCap) * tp.qHeads * 256u);
+        if (tp.useGate)
+        {
+            hGate.resize(std::size_t(rowCap) * tp.qHeads * 256u);
+            for (float &g : hGate) g = nextF();
+            dGate.upload(hGate.data(), f.stream);
+        }
+
+        // Capture ONE graph at rowCap=160, cap=4096 and replay across dense, straddle, sparse, partial, empty!
+        auto a = in.base();
+        a.arithmetic = QwenSparseAttentionArithmetic::TileFP16WithFP32Totals;
+        a.kv.addressing = QwenSparseKVAddressing::FixedLogicalView;
+        a.kv.logical_view = {.logical_row_origin = tp.ringOrigin, .physical_row_capacity = cap};
+        a.kv.row_parameters = nullptr;
+        a.gate = tp.useGate ? dGate.data : nullptr;
+        Buffer<float> dOut(std::size_t(rowCap) * tp.qHeads * 256u);
+        Buffer<QwenSparseAttentionObservation> dObs(std::size_t(rowCap) * tp.qHeads);
+        Buffer<QwenSparseAttentionPartial> dParts(std::size_t(rowCap) * tp.qHeads * 8u);
+        a.output = dOut.data;
+        a.observations = dObs.data;
+        a.gpu_partials = dParts.data;
+
+        CapturedGraph capG(f.stream);
+        check(hipStreamBeginCapture(f.stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseAttention(a, f.stream);
+        check(hipStreamEndCapture(f.stream, &capG.graph));
+        check(hipGraphInstantiate(&capG.exec, capG.graph, nullptr, nullptr, 0));
+
+        // 1) Proven-sparse replay (live=160 -> 19 -> 0 -> 160) + bit-exact check vs terminal_row_only FA2<1,4>!
+        std::vector<std::int32_t> sel(std::size_t(rowCap) * QwenSparseSelected, 0);
+        std::vector<std::int32_t> cnt(rowCap, 0);
+        auto fillSelection = [&](int prefix, int live) {
+            std::fill(cnt.begin(), cnt.end(), 0);
+            for (int r = 0; r < live; ++r)
+            {
+                const int vis = prefix + r + 1;
+                auto *dst = sel.data() + std::size_t(r) * QwenSparseSelected;
+                if (vis <= QwenSparseSelected)
+                {
+                    cnt[r] = vis;
+                    for (int t = 0; t < vis; ++t) dst[t] = t;
+                }
+                else
+                {
+                    const int tot = 2048 + (vis & 3);
+                    cnt[r] = tot;
+                    const int baseShift = (r * 7) % (vis - tot + 1);
+                    for (int t = 0; t < tot; ++t) dst[t] = baseShift + t;
+                }
+            }
+            f.selected.upload(sel.data(), f.stream);
+            f.count.upload(cnt.data(), f.stream);
+            f.replay = {prefix, live, 0};
+            f.state.upload(&f.replay, f.stream);
+            check(hipStreamSynchronize(f.stream));
+        };
+
+        fillSelection(sparsePrefix, rowCap);
+        capG.launch();
+        const auto outFull = dOut.download(f.stream);
+        const auto obsFull = dObs.download(f.stream);
+
+        // Verify exact bit-identity (0 differing output bits!) against original FA2<1,4> via terminal_row_only!
+        {
+            auto aTerm = a;
+            aTerm.terminal_row_only = true;
+            Buffer<float> dTermOut(std::size_t(rowCap) * tp.qHeads * 256u);
+            aTerm.output = dTermOut.data;
+            aTerm.observations = nullptr;
+            for (const int probeLive : {1, 19, 160})
+            {
+                f.replay = {sparsePrefix, probeLive, 0};
+                f.state.upload(&f.replay, f.stream);
+                check(hipStreamSynchronize(f.stream));
+                rocmQwenSparseAttention(aTerm, f.stream);
+                check(hipStreamSynchronize(f.stream));
+                const auto termOut = dTermOut.download(f.stream);
+                const int r = probeLive - 1;
+                const std::size_t rowOff = std::size_t(r) * tp.qHeads * 256u;
+                ASSERT_EQ(std::memcmp(
+                              outFull.data() + rowOff,
+                              termOut.data() + rowOff,
+                              std::size_t(tp.qHeads) * 256u * sizeof(float)),
+                          0)
+                    << "Sparse1Row differed in output bits vs FA2<1,4> on " << tp.name << " row=" << r;
+            }
+        }
+
+        // Verify observations (exact firstConsumer attribution per KV group).
+        for (const int r : {0, 18, 159})
+        {
+            for (int h = 0; h < tp.qHeads; ++h)
+            {
+                const auto &o = obsFull[std::size_t(r) * tp.qHeads + h];
+                const int globalH = tp.qStart + h;
+                const int kvG = globalH / 12;
+                const bool firstC = (globalH == std::max(kvG * 12, tp.qStart));
+                ASSERT_EQ(o.selected_tokens, static_cast<std::uint32_t>(cnt[r])) << tp.name;
+                ASSERT_EQ(o.key_elements, firstC ? static_cast<std::uint64_t>(cnt[r]) * 256u : 0u) << tp.name;
+                ASSERT_EQ(o.value_elements, firstC ? static_cast<std::uint64_t>(cnt[r]) * 256u : 0u) << tp.name;
+            }
+        }
+
+        // Large-to-small partial replay (160 -> 19 -> 0) on the SAME captured graph!
+        fillSelection(sparsePrefix, 19);
+        capG.launch();
+        const auto out19 = dOut.download(f.stream);
+        const auto obs19 = dObs.download(f.stream);
+        ASSERT_EQ(std::memcmp(outFull.data(), out19.data(), std::size_t(19) * tp.qHeads * 256u * sizeof(float)), 0)
+            << tp.name;
+        for (int r = 19; r < rowCap; ++r)
+            for (int h = 0; h < tp.qHeads; ++h)
+                ASSERT_EQ(obs19[std::size_t(r) * tp.qHeads + h].selected_tokens, 0u) << tp.name;
+
+        fillSelection(sparsePrefix, 0);
+        capG.launch();
+        const auto obs0 = dObs.download(f.stream);
+        for (int r = 0; r < rowCap; ++r)
+            for (int h = 0; h < tp.qHeads; ++h)
+                ASSERT_EQ(obs0[std::size_t(r) * tp.qHeads + h].selected_tokens, 0u) << tp.name;
+
+        // 2) Dynamic prefix transition on the SAME captured graph: sparse(2500) -> dense(512) -> straddle(2036) -> sparse(2500)!
+        std::vector<float> refRow;
+        for (const int dynPrefix : {512, 2036})
+        {
+            fillSelection(dynPrefix, 32);
+            capG.launch();
+            const auto outDyn = dOut.download(f.stream);
+            for (const int r : {0, 15, 31})
+            {
+                hostRefRow(in, hGate, sel, cnt, r, tp.qStart, tp.qHeads, tp.kvStart, tp.kvHeads, tp.ringOrigin, cap, refRow);
+                for (std::size_t i = 0; i < refRow.size(); ++i)
+                {
+                    const float got = outDyn[std::size_t(r) * tp.qHeads * 256u + i];
+                    ASSERT_TRUE(std::isfinite(got));
+                    ASSERT_NEAR(got, refRow[i], 2e-3f) << tp.name << " dynPrefix=" << dynPrefix << " r=" << r;
+                }
+            }
+        }
+        fillSelection(sparsePrefix, rowCap);
+        capG.launch();
+        const auto outAgain = dOut.download(f.stream);
+        ASSERT_EQ(std::memcmp(outFull.data(), outAgain.data(), outFull.size() * sizeof(float)), 0) << tp.name;
+    }
+}
 } // namespace llaminar2::qwen4exp::ROCmQwenSparseAttention
 #endif

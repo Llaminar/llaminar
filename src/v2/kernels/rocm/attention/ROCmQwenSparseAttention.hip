@@ -609,6 +609,25 @@ void rocmQwenSparseFP16Attention(const QwenSparseAttention& p, hipStream_t strea
         {
             const dim3 grid(p.query_heads, qBlocks, 1);
             rocm_sparse_detail::selectedAttentionFP16PrefillFA2<1, 4><<<grid, 256, 0, stream>>>(p);
+            if (!p.terminal_row_only && p.token_capacity > QwenSparseSelected)
+            {
+                checkLaunch();
+                const int firstKvGroup = p.query_head_start / 12;
+                const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+                const int numKvGroups = lastKvGroup - firstKvGroup + 1;
+                int maxGroupSize = 0;
+                for (int g = firstKvGroup; g <= lastKvGroup; ++g)
+                {
+                    const int lo = std::max(0, g * 12 - p.query_head_start);
+                    const int hi = std::min(p.query_heads, (g + 1) * 12 - p.query_head_start);
+                    maxGroupSize = std::max(maxGroupSize, hi - lo);
+                }
+                const dim3 sparseGrid(numKvGroups, p.row_capacity, 1);
+                if (maxGroupSize > 6)
+                    rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<true><<<sparseGrid, 256, 0, stream>>>(p);
+                else
+                    rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false><<<sparseGrid, 256, 0, stream>>>(p);
+            }
         }
         checkLaunch();
         return;
