@@ -971,8 +971,13 @@ json runChunkInvarianceObserver(const json &workload, const std::filesystem::pat
         throw std::invalid_argument("Chunk invariance requires its exact source, one local rank, MTP off and prefix disabled");
     const int vocabulary = workload.at("vocabulary").get<int>();
     const int requested_max = workload.at("prefill_max_bucket_size").get<int>();
+    const int requested_segment = workload.at("overlay_segment_rows").get<int>();
     if (!config.prefill_max_bucket_size || *config.prefill_max_bucket_size != requested_max)
         throw std::invalid_argument("Chunk invariance requires an explicit matching --prefill-max-bucket-size");
+    if (requested_segment > requested_max)
+        throw std::invalid_argument("Chunk invariance segment rows may not exceed the requested bucket cap");
+    if (config.moe_routed_prefill.overlay_segment_rows != requested_segment)
+        throw std::invalid_argument("Chunk invariance requires an explicit matching --moe-overlay-prefill-segment-rows");
     const auto &case_value = workload.at("case");
     const auto id = case_value.at("id").get<std::string>();
     const auto depth = case_value.at("decode_rows").get<std::size_t>();
@@ -1013,6 +1018,8 @@ json runChunkInvarianceObserver(const json &workload, const std::filesystem::pat
         {"prompt_ids", prompt}, {"continuation_ids", teachers}, {"decode_rows", depth}};
     json result = {{"schema", "llaminar.deepseek4-chunk-invariance-observation.v1"},
         {"requested_max_bucket", requested_max},
+        {"requested_overlay_segment_rows", requested_segment},
+        {"admitted_overlay_segment_rows", config.moe_routed_prefill.overlay_segment_rows},
         {"prompt_ids", prompt}, {"prompt_ids_sha256", accuracy::qfnMetadataDigest(json(prompt))},
         {"continuation_ids", teachers},
         {"actual_config", json::parse(serializeOrchestrationConfig(runner.config()))}};
