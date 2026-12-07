@@ -1963,8 +1963,9 @@ namespace llaminar2::rocm::grouped_verifier
 
             if constexpr (!WriteGlobalMixedQ8)
             {
-                // 100%-balanced 42..43 ch/CTA (`1.024x` vs `2.00x`!), packing `4 * n_ch` (168..172) cols
-                // into 6 full 64-lane waves x 2 row-quads = 12 waves/CTA with L2-cached `aux = 0` loads!
+                // 100%-balanced 42..43 ch/CTA (`1.024x` vs `2.00x`!) for the 48 HCFFN layers:
+                // packs `4 * n_ch` (168..172) cols into 6 full 64-lane waves x 2 row-quads = 12 waves/CTA (`slc`),
+                // followed by zero-division wave-per-row coalesced `ResidualRead -> mixed_out`.
                 const int ch0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
                 const int ch1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
                 const int n_ch = ch1 - ch0; // 42 or 43
@@ -2060,46 +2061,46 @@ namespace llaminar2::rocm::grouped_verifier
                     }
                 }
                 workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                if (tid < live * n_ch)
+                if (wave < live && lane < n_ch)
                 {
-                    const int row = tid / n_ch;
-                    const int c = tid - row * n_ch;
-                    const int ch = ch0 + c;
-                    const float *norm_row = hc.normalized_out + static_cast<std::size_t>(row) * 10240u + static_cast<std::size_t>(ch);
+                    const int ch = ch0 + lane;
+                    const float *norm_row =
+                        hc.normalized_out + static_cast<std::size_t>(wave) * 10240u + static_cast<std::size_t>(ch);
                     float n0 = __uint_as_float(fast_cb::loadG32<false>(norm_row));
                     float n1 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 2560u));
                     float n2 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 5120u));
                     float n3 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 7680u));
                     asm volatile("" : "+v"(n0), "+v"(n1), "+v"(n2), "+v"(n3));
                     float mixed = 0.0f;
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 0) * 44 + c], n0);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 1) * 44 + c], n1);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 2) * 44 + c], n2);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 3) * 44 + c], n3);
+                    mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 0) * 44 + lane], n0);
+                    mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 1) * 44 + lane], n1);
+                    mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 2) * 44 + lane], n2);
+                    mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 3) * 44 + lane], n3);
                     mixed *= 0.25f;
-                    hc.mixed_out[static_cast<std::size_t>(row) * 2560u + static_cast<std::size_t>(ch)] = mixed;
+                    hc.mixed_out[static_cast<std::size_t>(wave) * 2560u + static_cast<std::size_t>(ch)] = mixed;
                 }
             }
             else
             {
-                // Distribute 80 Q8 blocks across 60 CTAs: bid % 3 == 0 owns 2 blocks (64 cols), else 1 block (32 cols).
-                const int blk0 = __builtin_amdgcn_readfirstlane(bid + ((bid + 2) / 3));
-                const int n_blks = __builtin_amdgcn_readfirstlane(((bid % 3) == 0) ? 2 : 1);
-                const int ch0 = blk0 << 5;
-                const int n_ch = n_blks << 5; // 32 or 64
-
-                const int br = __builtin_amdgcn_readfirstlane(wave >> 2);       // 0..3
-                const int wc = __builtin_amdgcn_readfirstlane((wave >> 1) & 1); // 0..1
-                const int rh = __builtin_amdgcn_readfirstlane(wave & 1);        // 0..1
-                const int my_wc = (n_blks == 1) ? 0 : wc;
-                const int r_cnt_pairs = (n_blks == 1) ? 1 : 2;
-                const int r_base = (n_blks == 1) ? (((wc << 1) | rh) << 1) : (rh << 2);
-
-                if (r_base < live)
+                // Zero-extra-barrier 60-CTA Aligned-Q8-Block `HC_Up + ResidualRead + In-Register MixedQ8`
+                // for ALL 48 GDN + QSA layers: partitions all 80 Q8-blocks across all 60 CUs (1 or 2 blocks =
+                // 32 or 64 ch/CTA vs old `bid%3==0` 4 blocks on only 20 CUs -> 2x less peak work, 3x more CUs,
+                // 1 single 16-wave pass, 0 integer divisions, 0 global mixed_out reread, 0 extra gridBarrier!).
+                const int q0 = __builtin_amdgcn_readfirstlane((bid * 80) / kGrid);
+                const int q1 = __builtin_amdgcn_readfirstlane(((bid + 1) * 80) / kGrid);
+                const int n_q = q1 - q0;             // 1 (40 CTAs) or 2 (20 CTAs)
+                const int ch0 = q0 << 5;             // aligned to 32 channels
+                const int active_col_waves = n_q << 2; // 4 or 8
+                const int wc = __builtin_amdgcn_readfirstlane(wave & 7);  // 0..7
+                const int wr = __builtin_amdgcn_readfirstlane(wave >> 3); // 0..1
+                const int r_base = wr << 2;                               // 0 or 4
+                const int lc = lane >> 1;                                 // 0..31
+                const int hp = lane & 1;                                  // 0..1
+                if (r_base < live && wc < active_col_waves)
                 {
-                    const int lc = lane >> 1; // 0..31 (100%-full coalesced 32 cols = 1,024 B!)
-                    const int hp = lane & 1;  // 0..1
-                    const int col = br * H + ch0 + (my_wc << 5) + lc;
+                    const int br = __builtin_amdgcn_readfirstlane((n_q == 2) ? (wc >> 1) : wc);
+                    const int c = (n_q == 2) ? (((wc & 1) << 5) | lc) : lc;
+                    const int col = br * H + ch0 + c;
                     const auto r_wp = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(hc.hc_up.quantised.payload));
                     const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(hc.hc_up.quantised.scales));
                     auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
@@ -2115,8 +2116,6 @@ namespace llaminar2::rocm::grouped_verifier
 #pragma unroll
                         for (int rp = 0; rp < 2; ++rp)
                         {
-                            if (rp >= r_cnt_pairs)
-                                break;
                             const int r0 = r_base + (rp << 1);
                             if (r0 >= live)
                                 break;
@@ -2173,41 +2172,38 @@ namespace llaminar2::rocm::grouped_verifier
 #pragma unroll
                     for (int rp = 0; rp < 2; ++rp)
                     {
-                        if (rp >= r_cnt_pairs)
-                            break;
                         const int rr = r_base + (rp << 1) + hp;
                         if (rr < live)
-                            lds_logits[(rr * 4 + br) * n_ch + (my_wc << 5) + lc] = device_fp32_contract::add(sp[rp], sr[rp]);
+                            lds_logits[(rr * 4 + br) * 65 + c] = device_fp32_contract::add(sp[rp], sr[rp]);
                     }
                 }
                 workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-
-                // Fused ResidualRead + register-direct MixedQ8 (live * n_blks <= 16 <= 32 subgroups of 32 threads!)
-                const int sg = tid >> 5;
-                const int wl = tid & 31;
-                if (sg < live * n_blks)
+                const int sg = tid >> 5; // 0..31 (32 half-waves of 32 lanes)
+                const int wl = tid & 31; // 0..31
+                const int row = (n_q == 2) ? (sg >> 1) : sg;
+                const int qb = (n_q == 2) ? (sg & 1) : 0;
+                if (row < live)
                 {
-                    const int row = (n_blks == 1) ? sg : (sg >> 1);
-                    const int lb = (n_blks == 1) ? 0 : (sg & 1);
-                    const int c = (lb << 5) | wl;
+                    const int c = (qb << 5) | wl;
                     const int ch = ch0 + c;
-                    const float *norm_row = hc.normalized_out + static_cast<std::size_t>(row) * 10240u + static_cast<std::size_t>(ch);
+                    const float *norm_row =
+                        hc.normalized_out + static_cast<std::size_t>(row) * 10240u + static_cast<std::size_t>(ch);
                     float n0 = __uint_as_float(fast_cb::loadG32<false>(norm_row));
                     float n1 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 2560u));
                     float n2 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 5120u));
                     float n3 = __uint_as_float(fast_cb::loadG32<false>(norm_row + 7680u));
                     asm volatile("" : "+v"(n0), "+v"(n1), "+v"(n2), "+v"(n3));
                     float mixed = 0.0f;
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 0) * n_ch + c], n0);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 1) * n_ch + c], n1);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 2) * n_ch + c], n2);
-                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 3) * n_ch + c], n3);
+                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 0) * 65 + c], n0);
+                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 1) * 65 + c], n1);
+                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 2) * 65 + c], n2);
+                    mixed = appendReadBranch0ULP(mixed, lds_logits[(row * 4 + 3) * 65 + c], n3);
                     mixed *= 0.25f;
                     const std::size_t out_off = static_cast<std::size_t>(row) * 2560u + static_cast<std::size_t>(ch);
                     hc.mixed_out[out_off] = mixed;
                     quantizeBlock32Exact<MoEMixedReciprocal>(
                         mixed, sc.mixed_q8, sc.mixed_meta, out_off,
-                        static_cast<std::size_t>(row) * 80u + static_cast<std::size_t>(blk0 + lb));
+                        static_cast<std::size_t>(row) * 80u + static_cast<std::size_t>(q0 + qb));
                 }
             }
         }

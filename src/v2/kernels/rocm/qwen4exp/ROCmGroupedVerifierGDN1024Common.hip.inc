@@ -1399,8 +1399,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     const auto r_init = fast_cb::makeSlcBufferRsrc(
                         inv.compact_transaction.initial_state + static_cast<std::size_t>(h) * (128u * 128u));
                     const std::uint32_t boff = static_cast<std::uint32_t>(vi_key_off) << 2u;
-                    const uint4 v0 = fast_cb::loadBufNt4(r_init, boff);
-                    const uint4 v1 = fast_cb::loadBufNt4(r_init, boff + 16u);
+                    const uint4 v0 = fast_cb::loadBufSlc4(r_init, boff);
+                    const uint4 v1 = fast_cb::loadBufSlc4(r_init, boff + 16u);
                     state[0] = __uint_as_float(v0.x); state[1] = __uint_as_float(v0.y);
                     state[2] = __uint_as_float(v0.z); state[3] = __uint_as_float(v0.w);
                     state[4] = __uint_as_float(v1.x); state[5] = __uint_as_float(v1.y);

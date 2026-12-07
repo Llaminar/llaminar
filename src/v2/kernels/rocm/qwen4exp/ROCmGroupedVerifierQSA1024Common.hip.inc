@@ -1325,7 +1325,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_down.quantised.scales));
                 auto ld = [&](int j, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                     const std::uint32_t lin = static_cast<std::uint32_t>(g_blk0 + j) * 320u + static_cast<std::uint32_t>(col);
-                    wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                    wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                     sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
                 };
                 float acc = 0.0f;
@@ -1531,7 +1531,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_up.quantised.scales));
                 auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                     const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 10240u + static_cast<std::uint32_t>(col);
-                    wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                    wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                     sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
                 };
                 float sp = 0.0f, sr = 0.0f;
@@ -1634,7 +1634,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 const auto r_ws = fast_cb::makeSlcBufferRsrc(up.scales);
                 auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                     const std::uint32_t lin = static_cast<std::uint32_t>(bk) * up.n + static_cast<std::uint32_t>(col);
-                    wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                    wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                     sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
                 };
                 auto cs = [&](int bk, const uint4 &wv, std::uint16_t sv, float &acc) __attribute__((always_inline)) {
@@ -1747,8 +1747,6 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     storeQkvTile(ti, grp, 13);
             }
             gridBarrier1024<false>(hc_sc.bar, kGrid, bp, true);
-            // Invalidate 16 KB scalar K-cache so Phase 4 s_load_dwordx4 sees fresh mixed_q8/meta!
-            __asm__ volatile("s_dcache_inv" ::: "memory");
         }
 
         // Phase 5: Q/K RMSNorm + RoPE (8 heads total on bid < 8, wave 0).
@@ -1846,12 +1844,12 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         auto ld2 = [&](int k, uint4 &wA, std::uint16_t &sA, uint4 &wB, std::uint16_t &sB) __attribute__((always_inline)) {
             const int bk = b0 + k;
             const std::uint32_t lA = static_cast<std::uint32_t>(bk) * 2560u + static_cast<std::uint32_t>(colA);
-            wA = fast_cb::loadBufNt4(r_wp, (lA << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+            wA = fast_cb::loadBufSlc4(r_wp, (lA << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
             sA = (hp == 0) ? fast_cb::loadBufSlc16(r_ws, lA << 1u) : 0u;
             if (hasB)
             {
                 const std::uint32_t lB = static_cast<std::uint32_t>(bk) * 2560u + static_cast<std::uint32_t>(colB);
-                wB = fast_cb::loadBufNt4(r_wp, (lB << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                wB = fast_cb::loadBufSlc4(r_wp, (lB << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                 sB = (hp == 0) ? fast_cb::loadBufSlc16(r_ws, lB << 1u) : 0u;
             }
         };

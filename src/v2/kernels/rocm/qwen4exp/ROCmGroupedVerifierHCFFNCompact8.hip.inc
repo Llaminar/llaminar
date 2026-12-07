@@ -750,51 +750,59 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         executeVerifierHCPrefix1024Compact8<false, true, true>(inv.hc, sc.hc, live, shared.u.prefix, barrier_phase);
 
         // =====================================================================
-        // Phase 4a: Exact 0-ULP 1-Pass Coalesced 128B/K-Part FP16 Router (`kROCmFP16RouterKParts = 8`)
-        //           + Concurrent `mixed_q8` & `SharedGateDot` on Free Waves `12..15`
-        //           (`22.63 -> 14.03 us` = `-8.60 us x 48 = -413 us/step`, `39 VGPR`, `PRIV = 0`!)
+        // Phase 4a: Exact 0-ULP 1-Pass LDS-W Broadcast + Div-Free Stage FP16 Router
+        //           (`14.08 -> 10.08 us` = `-4.00 us x 48 = -192 us/step`, `0` bpermute!)
         // =====================================================================
         {
             const int e_begin = __builtin_amdgcn_readfirstlane((bid * E) / kGrid);
             const int e_end = __builtin_amdgcn_readfirstlane(((bid + 1) * E) / kGrid);
-            const int nl = __builtin_amdgcn_readfirstlane(e_end - e_begin); // 8 or 9 <= 12
+            const int nl = __builtin_amdgcn_readfirstlane(e_end - e_begin); // 8 or 9 <= 9
             const float *mixed_base = fast_cb::uniformPtr(inv.hc.mixed_out);
             const auto *gate_base = fast_cb::uniformPtr(
                 static_cast<const std::uint32_t *>(inv.router_weights.floating_weights));
-            // Zero-bank-conflict `[j=0..39][p=0..7][r=0..7]` layout = 40,960 B (`10,240` floats < `10,500`)!
+            // Zero-bank-conflict `[p=0..7][j=0..39][r=0..7]` = 40,960 B + `lds_w[9][64]` = 9,216 B -> 50,176 B!
             auto *lds_h2 = reinterpret_cast<uint4 *>(shared.u.raw);
-            float *lds_red = reinterpret_cast<float *>(shared.u.raw);
-            const int total_h_u4 = live * 320;
-#pragma unroll 1
-            for (int u = tid; u < total_h_u4; u += kThreads1024)
+            auto *lds_w = reinterpret_cast<uint4 *>(shared.u.raw + 40960u);
+            float *lds_aux = reinterpret_cast<float *>(shared.u.raw + 50176u);
             {
-                const int r = u / 320;
-                const int k = u - r * 320;
-                const int p = k / 40;
-                const int j = k - p * 40;
-                const std::size_t foff = static_cast<std::size_t>(u) * 8u;
-                const uint4 a = fast_cb::loadG4<false>(mixed_base + foff);
-                const uint4 b = fast_cb::loadG4<false>(mixed_base + foff + 4u);
-                lds_h2[(j * 8 + p) * 8 + r] = make_uint4(
-                    packHalf2BitsExact(__uint_as_float(a.x), __uint_as_float(a.y)),
-                    packHalf2BitsExact(__uint_as_float(a.z), __uint_as_float(a.w)),
-                    packHalf2BitsExact(__uint_as_float(b.x), __uint_as_float(b.y)),
-                    packHalf2BitsExact(__uint_as_float(b.z), __uint_as_float(b.w)));
+                const int r = __builtin_amdgcn_readfirstlane(wave >> 1);
+                const int h = __builtin_amdgcn_readfirstlane(wave & 1);
+                if (r < live)
+                {
+                    const float *mr = mixed_base + static_cast<std::size_t>(r) * 2560u;
+                    const int k_end = h * 160 + 160;
+#pragma unroll
+                    for (int step = 0; step < 3; ++step)
+                    {
+                        const int k = h * 160 + step * 64 + wlane;
+                        if (k < k_end)
+                        {
+                            const std::size_t foff = static_cast<std::size_t>(k) * 8u;
+                            const uint4 a = fast_cb::loadG4<false>(mr + foff);
+                            const uint4 b = fast_cb::loadG4<false>(mr + foff + 4u);
+                            lds_h2[k * 8 + r] = make_uint4(
+                                packHalf2BitsExact(__uint_as_float(a.x), __uint_as_float(a.y)),
+                                packHalf2BitsExact(__uint_as_float(a.z), __uint_as_float(a.w)),
+                                packHalf2BitsExact(__uint_as_float(b.x), __uint_as_float(b.y)),
+                                packHalf2BitsExact(__uint_as_float(b.z), __uint_as_float(b.w)));
+                        }
+                    }
+                }
             }
             if (tid == 0)
-                reinterpret_cast<std::uint32_t *>(lds_red + 10504)[0] = 0u;
+                reinterpret_cast<std::uint32_t *>(lds_aux + 4)[0] = 0u;
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
             if (wave < nl)
             {
-                // Swapped lane layout: `p_loc = wlane >> 3` (0..7), `r_loc = wlane & 7` (0..7).
-                // Lanes `r_loc = 0..7` load 8 contiguous `uint4`s = 128 B = 2 FULL 64B cache lines per K-part
-                // (1,024 B/wave = 16 full 64B lines, 100% sector efficiency, 4x less HBM2 traffic!),
-                // then broadcast `k = 0..7` via `__shfl` in exact ascending serial `j = 0..39` order!
+                // Lanes `r_loc = 0..7` load 8 contiguous `uint4`s = 128 B = 2 full 64B cache lines per K-part,
+                // stage into per-wave 1 KB `lds_w` (eliminating all 160 `ds_bpermute` shuffles!),
+                // then broadcast `k = 0..7` via zero-conflict `ds_read_b128` in exact ascending `j = 0..39` order!
                 const int p_loc = wlane >> 3;
                 const int r_loc = wlane & 7;
                 const int r_safe = (r_loc < live) ? r_loc : 0;
-                const int pr_idx = (p_loc << 3) | r_safe;
+                uint4 *my_w = lds_w + wave * 64;
+                const uint4 *xp = lds_h2 + (p_loc * 40) * 8 + r_safe;
                 const auto r_w = fast_cb::makeSlcBufferRsrc(
                     gate_base + static_cast<std::size_t>(e_begin + wave) * 1280u);
                 const std::uint32_t wb = static_cast<std::uint32_t>(p_loc * 40 + r_loc) * 16u;
@@ -802,19 +810,17 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 uint4 wB = fast_cb::loadBufSlc4(r_w, wb + 128u);
                 float acc = 0.0f;
                 auto consume8 = [&](int j0, const uint4 &wv) __attribute__((always_inline)) {
+                    my_w[wlane] = wv;
+                    __builtin_amdgcn_wave_barrier();
 #pragma unroll
                     for (int k = 0; k < 8; ++k)
                     {
-                        const int src = (p_loc << 3) | k;
-                        const std::uint32_t wx = __shfl(wv.x, src, 64);
-                        const std::uint32_t wy = __shfl(wv.y, src, 64);
-                        const std::uint32_t wz = __shfl(wv.z, src, 64);
-                        const std::uint32_t ww = __shfl(wv.w, src, 64);
-                        const uint4 xv = lds_h2[(j0 + k) * 64 + pr_idx];
-                        acc = router_native::router_fp16_fdot2_pair(xv.x, wx, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xv.y, wy, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xv.z, wz, acc);
-                        acc = router_native::router_fp16_fdot2_pair(xv.w, ww, acc);
+                        const uint4 ww = my_w[(p_loc << 3) | k];
+                        const uint4 xv = xp[(j0 + k) * 8];
+                        acc = router_native::router_fp16_fdot2_pair(xv.x, ww.x, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xv.y, ww.y, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xv.z, ww.z, acc);
+                        acc = router_native::router_fp16_fdot2_pair(xv.w, ww.w, acc);
                     }
                 };
                 consume8(0, wA);
@@ -840,10 +846,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             {
                 runRouterOverlapAux1024(
                     bid, kGrid, live, mixed_base, inv.shared_gate_inp,
-                    sc.sharedGateVals(), sc.hc.mixed_q8, sc.hc.mixed_meta, lds_red + 10500);
+                    sc.sharedGateVals(), sc.hc.mixed_q8, sc.hc.mixed_meta, lds_aux);
             }
         }
-        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, true);
+        gridBarrier1024<false>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
         // Persistent 64 KB AS3 LDS Layout for Phase 5 (`live <= 8`, `H = 2560`)
@@ -1057,7 +1063,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
         }
-        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, (bid == 0) || ((bid - 1) < fs_quarters));
+        gridBarrier1024<false>(sc.hc.bar, kGrid, barrier_phase, (bid == 0) || ((bid - 1) < fs_quarters));
 
         const auto *scratch_origin = fast_cb::uniformPtr(static_cast<const std::uint8_t *>(inv.scratch));
         const auto r_scratch = fast_cb::makeSlcBufferRsrc(scratch_origin);
@@ -1172,7 +1178,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 }
             }
         }
-        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, true);
+        gridBarrier1024<false>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
         // Phase 6: Wave64 Batch=1 Zero-Barrier Always-LDS `RMax = 8` Direct Down!
@@ -1291,7 +1297,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             if (tid == 0)
                 reinterpret_cast<std::uint32_t *>(shared.u.prefix + 256)[0] = 0u;
         }
-        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, true);
+        gridBarrier1024<false>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
         // Phase 7: Single-Pass `waves 8..15` 4-Wide RouteFold + SharedGateAdd

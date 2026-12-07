@@ -193,7 +193,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_down.quantised.scales));
                 auto ld = [&](int j, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                     const std::uint32_t lin = static_cast<std::uint32_t>(g_blk0 + j) * 320u + static_cast<std::uint32_t>(col);
-                    wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                    wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                     sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
                 };
                 float acc = 0.0f;
@@ -299,7 +299,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_up.quantised.scales));
                 auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                     const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 10240u + static_cast<std::uint32_t>(col);
-                    wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                    wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                     sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
                 };
                 float sp = 0.0f, sr = 0.0f;
@@ -425,17 +425,17 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                             acc = router_native::router_fp16_fdot2_pair(xv.z, wv.z, acc);
                             acc = router_native::router_fp16_fdot2_pair(xv.w, wv.w, acc);
                         };
-                        uint4 w0 = fast_cb::loadBufNt4(r_w, w_part_b + 0u);
-                        uint4 w1 = fast_cb::loadBufNt4(r_w, w_part_b + 16u);
-                        uint4 w2 = fast_cb::loadBufNt4(r_w, w_part_b + 32u);
-                        uint4 w3 = fast_cb::loadBufNt4(r_w, w_part_b + 48u);
+                        uint4 w0 = fast_cb::loadBufSlc4(r_w, w_part_b + 0u);
+                        uint4 w1 = fast_cb::loadBufSlc4(r_w, w_part_b + 16u);
+                        uint4 w2 = fast_cb::loadBufSlc4(r_w, w_part_b + 32u);
+                        uint4 w3 = fast_cb::loadBufSlc4(r_w, w_part_b + 48u);
 #pragma unroll 1
                         for (unsigned j = 0u; j < 36u; j += 4u)
                         {
-                            accW(j + 0u, w0); w0 = fast_cb::loadBufNt4(r_w, w_part_b + (j + 4u) * 16u);
-                            accW(j + 1u, w1); w1 = fast_cb::loadBufNt4(r_w, w_part_b + (j + 5u) * 16u);
-                            accW(j + 2u, w2); w2 = fast_cb::loadBufNt4(r_w, w_part_b + (j + 6u) * 16u);
-                            accW(j + 3u, w3); w3 = fast_cb::loadBufNt4(r_w, w_part_b + (j + 7u) * 16u);
+                            accW(j + 0u, w0); w0 = fast_cb::loadBufSlc4(r_w, w_part_b + (j + 4u) * 16u);
+                            accW(j + 1u, w1); w1 = fast_cb::loadBufSlc4(r_w, w_part_b + (j + 5u) * 16u);
+                            accW(j + 2u, w2); w2 = fast_cb::loadBufSlc4(r_w, w_part_b + (j + 6u) * 16u);
+                            accW(j + 3u, w3); w3 = fast_cb::loadBufSlc4(r_w, w_part_b + (j + 7u) * 16u);
                         }
                         accW(36u, w0);
                         accW(37u, w1);
@@ -501,16 +501,16 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         dst += xv.x * __uint_as_float(w.x) + xv.y * __uint_as_float(w.y) +
                                xv.z * __uint_as_float(w.z) + xv.w * __uint_as_float(w.w);
                     };
-                    uint4 w0 = fast_cb::loadBufNt4(r_w, voff, 0u);
-                    uint4 w1 = fast_cb::loadBufNt4(r_w, voff, 1024u);
-                    uint4 w2 = fast_cb::loadBufNt4(r_w, voff, 2048u);
-                    accF4(sum0, lane, w0); w0 = fast_cb::loadBufNt4(r_w, voff, 3072u);
-                    accF4(sum1, 64 + lane, w1); w1 = fast_cb::loadBufNt4(r_w, voff, 4096u);
-                    accF4(sum0, 128 + lane, w2); w2 = fast_cb::loadBufNt4(r_w, voff, 5120u);
-                    accF4(sum1, 192 + lane, w0); w0 = fast_cb::loadBufNt4(r_w, voff, 6144u);
-                    accF4(sum0, 256 + lane, w1); w1 = fast_cb::loadBufNt4(r_w, voff, 7168u);
-                    accF4(sum1, 320 + lane, w2); w2 = fast_cb::loadBufNt4(r_w, voff, 8192u);
-                    accF4(sum0, 384 + lane, w0); w0 = fast_cb::loadBufNt4(r_w, voff, 9216u);
+                    uint4 w0 = fast_cb::loadBufSlc4(r_w, voff, 0u);
+                    uint4 w1 = fast_cb::loadBufSlc4(r_w, voff, 1024u);
+                    uint4 w2 = fast_cb::loadBufSlc4(r_w, voff, 2048u);
+                    accF4(sum0, lane, w0); w0 = fast_cb::loadBufSlc4(r_w, voff, 3072u);
+                    accF4(sum1, 64 + lane, w1); w1 = fast_cb::loadBufSlc4(r_w, voff, 4096u);
+                    accF4(sum0, 128 + lane, w2); w2 = fast_cb::loadBufSlc4(r_w, voff, 5120u);
+                    accF4(sum1, 192 + lane, w0); w0 = fast_cb::loadBufSlc4(r_w, voff, 6144u);
+                    accF4(sum0, 256 + lane, w1); w1 = fast_cb::loadBufSlc4(r_w, voff, 7168u);
+                    accF4(sum1, 320 + lane, w2); w2 = fast_cb::loadBufSlc4(r_w, voff, 8192u);
+                    accF4(sum0, 384 + lane, w0); w0 = fast_cb::loadBufSlc4(r_w, voff, 9216u);
                     accF4(sum1, 448 + lane, w1);
                     accF4(sum0, 512 + lane, w2);
                     accF4(sum1, 576 + lane, w0);
@@ -571,7 +571,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             const int col = col_base + lc;
             auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                 const std::uint32_t lin = static_cast<std::uint32_t>(bk) * up.n + static_cast<std::uint32_t>(col);
-                wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                 sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
             };
             auto cs = [&](int bk, const uint4 &wv, std::uint16_t sv, float &acc) __attribute__((always_inline)) {
@@ -674,7 +674,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             const int col = col_base + lc;
             auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                 const std::uint32_t lin = static_cast<std::uint32_t>(bk) * up_s.n + static_cast<std::uint32_t>(col);
-                wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                 sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
             };
             float acc = 0.0f;
@@ -894,7 +894,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     const int col = (tile << 5) + lc;
                     auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                         const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 2560u + static_cast<std::uint32_t>(col);
-                        wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                        wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                         sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
                     };
                     float raw = 0.0f;
@@ -967,7 +967,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         const float2 *sh_ameta = fast_cb::uniformPtr(sc.sharedMeta());
                         auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
                             const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 2560u + static_cast<std::uint32_t>(col);
-                            wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                            wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                             sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
                         };
                         auto cs = [&](int bk, const uint4 &wv, std::uint16_t sv, float &dst) __attribute__((always_inline)) {
@@ -1047,7 +1047,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         for (int bk = b0; bk < b1; ++bk)
                         {
                             const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 2560u + static_cast<std::uint32_t>(col);
-                            const uint4 wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                            const uint4 wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
                             const std::uint16_t sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
                             const int4 lo = sh_aqi[bk << 1];
                             const int4 hi = sh_aqi[(bk << 1) | 1];
