@@ -21,6 +21,7 @@
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4HeadMixArithmetic.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
 #include "models/deepseek4/DeepSeekV4VerifierBankGraph.h"
 #include "../../../unit/models/deepseek4/DeepSeekV4MetadataFixture.h"
@@ -571,5 +572,41 @@ TEST(DeepSeekV4CPUVerifierTargetGraphContract, HeadMixArithmeticFreezesPerFamily
                       PrefillProjectionArithmetic::Ordinary)),
             "shape-selected-cublas-v1");
     }
+
+    // The per-call stage selector consumes the frozen family value: M>1 takes
+    // it as-is (CUDA -> MInvariantFixedOrder, CPU -> Ordinary); M=1 keeps the
+    // Ordinary stage selector even on CUDA. An ownership mismatch between the
+    // frozen family device and the actual stage device is rejected.
+    using deepseek4::headMixStageArithmetic;
+    EXPECT_EQ(headMixStageArithmetic(
+                  PrefillProjectionArithmetic::MInvariantFixedOrder, 256,
+                  DeviceId::cuda(0)),
+        PrefillProjectionArithmetic::MInvariantFixedOrder);
+    EXPECT_EQ(headMixStageArithmetic(
+                  PrefillProjectionArithmetic::Ordinary, 256,
+                  DeviceId::cpu()),
+        PrefillProjectionArithmetic::Ordinary);
+    EXPECT_EQ(headMixStageArithmetic(
+                  PrefillProjectionArithmetic::MInvariantFixedOrder, 1,
+                  DeviceId::cuda(0)),
+        PrefillProjectionArithmetic::Ordinary);
+    EXPECT_EQ(headMixStageArithmetic(
+                  PrefillProjectionArithmetic::MInvariantFixedOrder, 1,
+                  DeviceId::cpu()),
+        PrefillProjectionArithmetic::Ordinary);
+    EXPECT_EQ(headMixStageArithmetic(
+                  PrefillProjectionArithmetic::Ordinary, 1,
+                  DeviceId::cpu()),
+        PrefillProjectionArithmetic::Ordinary);
+    // Ownership guards.
+    EXPECT_THROW(headMixStageArithmetic(
+        PrefillProjectionArithmetic::MInvariantFixedOrder, 256,
+        DeviceId::cpu()), std::invalid_argument);
+    EXPECT_THROW(headMixStageArithmetic(
+        PrefillProjectionArithmetic::Ordinary, 256,
+        DeviceId::cuda(0)), std::invalid_argument);
+    EXPECT_THROW(headMixStageArithmetic(
+        PrefillProjectionArithmetic::Ordinary, 0,
+        DeviceId::cpu()), std::invalid_argument);
 }
 } // namespace llaminar2::test

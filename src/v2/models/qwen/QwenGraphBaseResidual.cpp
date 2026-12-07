@@ -20,6 +20,8 @@
 #include "../../tensors/NativeQuantisedFormatInfo.h"
 #include "../../utils/DebugEnv.h"
 #include "../deepseek4/DeepSeekV4Config.h"
+#include "../deepseek4/DeepSeekV4HeadMixArithmetic.h"
+#include "../deepseek4/DeepSeekV4HeadMixArithmetic.h"
 #include "../deepseek4/DeepSeekV4ImagePreprocess.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
@@ -706,14 +708,16 @@ std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase
     const auto live = work == Work::NativeCounted ? prefillCollectiveRows(device, rows) : std::nullopt;
     // The family-level arithmetic contract is frozen in the DeepSeekV4Graph
     // constructor (single authority, same immutable config object the prefix
-    // identity hashes). Here only the per-call operator selection applies:
-    // the typed M-invariant scope is for ordinary prefill M>1; the M=1
-    // single-row/cold graph already takes the kernel's own fixed-order M==1
-    // branch on the same body and must not be re-declared.
+    // identity hashes). The per-call stage selection consumes that frozen
+    // value through the typed resolver: M>1 takes the family contract as-is,
+    // M=1 keeps the Ordinary stage selector (the kernel's own M==1 branch
+    // already uses the same fixed-order body). An ownership mismatch between
+    // the frozen family device and the actual stage device is rejected
+    // loudly rather than trusting two matching predicates.
+    const auto stage_arithmetic = deepseek4::headMixStageArithmetic(
+        config_.deepseek4_head_mix_arithmetic, rows, device);
     const std::string mixes = addDeepSeekV4MixGEMM(graph, "hc_head_mixes", head.fn, hidden, input_buffer_id,
-        rows, device, live,
-        (device.is_cuda() && rows > 1) ? PrefillProjectionArithmetic::MInvariantFixedOrder
-                                       : PrefillProjectionArithmetic::Ordinary);
+        rows, device, live, stage_arithmetic);
     if (!dependency.empty()) graph.addDependency(mixes, dependency);
     using Stage = DeepSeekV4PrimitiveStage;
     Stage::HCRead read{
