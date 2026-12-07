@@ -122,9 +122,13 @@
             int wave_tok[8];
             std::uint32_t w16[8][4];
             std::uint32_t w24[8][4];
+            std::uint32_t w32[8];
+            std::uint32_t wrem[8];
             int bbase16[9];
             int bbase24[9];
-        } scan; // 360 B (1-pass 2-barrier packed 8-bucket tile directory scan)
+            int bbase32[3];
+            int bbaserem[3];
+        } scan; // 448 B (1-pass 2-barrier packed 8-bucket + Hot32 tile directory scan)
         struct
         {
 #if defined(__GFX9__)
@@ -162,6 +166,29 @@
             alignas(16) uint2 sGrid[1024];         // 8,192 B (full IQ2_S / IQ2_XS / IQ2_XXS LUT in LDS!)
             int sIdx[kMoENumWaves][kMoETM];        //   256 B
         } moe_iq2s; // 17,920 B <= 21,504 B
+        struct
+        {
+            union
+            {
+                struct
+                {
+                    struct MoE32SABlock
+                    {
+                        alignas(16) int4 a[32][2];
+                        alignas(16) int4 pad; // 65*16B = 1,040B = 16B mod 128B -> bank-conflict-free!
+                    };
+                    MoE32SABlock sA[8];              // 8,320 B (shared across all 4 CTA waves!)
+                    union
+                    {
+                        alignas(16) float2 sMeta[8][32]; // 2,048 B (asymmetric Q4_K / Q5_K)
+                        alignas(16) float sScale[8][32]; // 1,024 B (symmetric IQ4_XS)
+                    };
+                } comp;                              // 10,368 B
+                alignas(16) float sExch[4][16][64];  // 16,384 B (disjoint Gate/Up swap after K-loop!)
+            };
+            int sIdx[32];                            // 128 B
+            int wi;                                  // 4 B
+        } moe32; // 16,528 B <= 21,504 B (CTA-cooperative TM=32 hot-expert Gate/Up path!)
 #endif
         struct
         {
@@ -409,6 +436,7 @@
     // =========================================================================
     // Persistent Q8_0 64x64 GEMM (Double-Buffered BPT=2, 19,456 B LDS -> 3 CTAs/CU = 180 CTAs)
     // =========================================================================
+    template <bool NtOut = false>
     __device__ __forceinline__ void phaseQ8Gemm64x64(
         PrefillHCFFNShared &smem,
         const int8_t *__restrict__ A,
@@ -624,7 +652,18 @@
                     const int gn = n0 + nc_loc;
                     float *row_dst = C + (static_cast<std::size_t>(sk_id) * total_m_stride + gm) * N;
                     if (nFull || gn + 3 < N)
-                        *reinterpret_cast<float4 *>(row_dst + gn) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+                    {
+                        if constexpr (NtOut)
+                        {
+                            using f32x4 = float __attribute__((ext_vector_type(4)));
+                            const f32x4 v{acc[i][0], acc[i][1], acc[i][2], acc[i][3]};
+                            __builtin_nontemporal_store(v, reinterpret_cast<f32x4 *>(row_dst + gn));
+                        }
+                        else
+                        {
+                            *reinterpret_cast<float4 *>(row_dst + gn) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+                        }
+                    }
                     else
                     {
                         #pragma unroll
@@ -645,6 +684,7 @@
      * outer-product intensity and 100% 256-thread load utilization, preserving
      * deterministic fixed arithmetic order `(acc + r1) + (r2 + r3)`.
      */
+    template <bool NtOut = false>
     __device__ __forceinline__ void phaseQ8Gemm32x32K4(
         PrefillHCFFNShared &smem,
         const int8_t *__restrict__ A,
@@ -848,7 +888,18 @@
                         const int gn = n0 + nc_loc;
                         float *row_dst = C + (static_cast<std::size_t>(sk_id) * total_m_stride + gm) * N;
                         if (nFull || gn + 3 < N)
-                            *reinterpret_cast<float4 *>(row_dst + gn) = make_float4(o0, o1, o2, o3);
+                        {
+                            if constexpr (NtOut)
+                            {
+                                using f32x4 = float __attribute__((ext_vector_type(4)));
+                                const f32x4 v{o0, o1, o2, o3};
+                                __builtin_nontemporal_store(v, reinterpret_cast<f32x4 *>(row_dst + gn));
+                            }
+                            else
+                            {
+                                *reinterpret_cast<float4 *>(row_dst + gn) = make_float4(o0, o1, o2, o3);
+                            }
+                        }
                         else
                         {
                             const float ov[4] = {o0, o1, o2, o3};
@@ -863,7 +914,7 @@
         }
     }
 
-    template <bool ShortChunk>
+    template <bool ShortChunk, bool NtOut = false>
     __device__ __forceinline__ void phaseQ8GemmDispatch(
         PrefillHCFFNShared &smem,
         const int8_t *__restrict__ A,
@@ -878,10 +929,10 @@
         int custom_gdim = -1)
     {
         if constexpr (ShortChunk)
-            phaseQ8Gemm32x32K4(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride);
+            phaseQ8Gemm32x32K4<NtOut>(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride);
         else
-            phaseQ8Gemm64x64(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride,
-                             a_bpr_stride, custom_bid, custom_gdim);
+            phaseQ8Gemm64x64<NtOut>(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride,
+                                    a_bpr_stride, custom_bid, custom_gdim);
     }
 
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
@@ -983,21 +1034,23 @@
             if (H == 2560 && live_rows >= 2)
             {
                 // 2-wave-per-row (128 threads/row x 2 rows/CTA, same branch):
-                //   Exact 5 float4s/thread (zero idle lanes vs k=2 half-block waste), hoisted
-                //   has_previous_write (zero serialized vmcnt(0) stalls!), PreW w_inj overlap
-                //   before quantize, 1-cycle ds_swizzle inj reduction, double-buffered LDS (3 barriers),
-                //   0-ULP WaveOwnsBothRoots inv_rms & norm_q8, 0B spills!
-                const unsigned half = lane >> 7;
+                //   Wave-uniform half/row/valid/t0/b0 -> 100% saddr global_load/store (zero 64-bit vaddr!),
+                //   burst 10-load res0[0..4]+blk0[0..4] overlapping residualGate, burst gain4[0..4] overlapping
+                //   normalizationInverse, and w_inj[0..3] issued before quantizeFloat4Group8 to hide L2 latency.
+                //   Preserves exact 0-ULP WaveOwnsBothRoots inv_rms, norm_q8, and inj_partials!
+                const unsigned half = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(lane >> 7)));
                 const unsigned l128 = lane & 127u;
-                const int row_pairs = (live_rows + 1) >> 1;
-                const int pair_tasks = row_pairs * 4;
+                const int row_pairs = __builtin_amdgcn_readfirstlane((live_rows + 1) >> 1);
+                const int pair_tasks = __builtin_amdgcn_readfirstlane(row_pairs * 4);
                 const auto *w_inj4 = reinterpret_cast<const float4 *>(w_inj);
                 constexpr bool kUseNtRes = !ShortChunk;
                 const bool has_prev = __builtin_amdgcn_readfirstlane(inv.has_previous_write ? 1 : 0) != 0;
 
                 int iter = 0;
                 #pragma unroll 1
-                for (int ptask = static_cast<int>(blockIdx.x); ptask < pair_tasks; ptask += static_cast<int>(gridDim.x), ++iter)
+                for (int ptask = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x));
+                     ptask < pair_tasks;
+                     ptask += __builtin_amdgcn_readfirstlane(static_cast<int>(gridDim.x)), ++iter)
                 {
                     const int db = iter & 1;
                     const unsigned branch = static_cast<unsigned>(ptask & 3);
@@ -1014,11 +1067,11 @@
                             (has_prev ? inv.prev_write_residual : inv.trunk_out) + b0);
                         if (has_prev)
                         {
-                            const float g0 = qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0]);
+                            const float raw_gate = inv.prev_write_gates[t0];
                             const float4 *__restrict__ blk0 = reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * uH);
                             f32x4 *__restrict__ out0 = reinterpret_cast<f32x4 *>(inv.trunk_out + b0);
-                            // Burst-issue all 5 res[] loads into c[0..4] + preload blk0[0], then 2-deep ping-pong blk0[k+1]
-                            // with sched_barrier(0) so every blk0 load overlaps the prior residualValue + out0 store (0 extra spills!).
+                            // Burst-issue all 5 res[] + 2-deep blk0[0..1] via wave-uniform saddr (0B spills on gfx906 & gfx1100!)
+                            // so 7 HBM2/L2 loads overlap residualGate(raw_gate) and blk0[k+2] stays 2-ahead!
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
@@ -1033,25 +1086,21 @@
                                     c[k] = res0[idx];
                                 }
                             }
-                            float4 bv_cur = blk0[l128];
-#if defined(__HIP_DEVICE_COMPILE__)
-                            __builtin_amdgcn_sched_barrier(0);
-#endif
+                            float4 bv0 = blk0[l128];
+                            float4 bv1 = blk0[128u + l128];
+                            const float g0 = qwen4exp::branch_norm_native::residualGate(raw_gate);
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
                                 const unsigned idx = k * 128u + l128;
-                                float4 bv_nxt{};
-                                if (k + 1u < 5u) bv_nxt = blk0[(k + 1u) * 128u + l128];
-#if defined(__HIP_DEVICE_COMPILE__)
-                                __builtin_amdgcn_sched_barrier(0);
-#endif
+                                float4 bv_new{};
+                                if (k + 2u < 5u) bv_new = blk0[(k + 2u) * 128u + l128];
                                 float4 v0 = c[k];
                                 v0 = make_float4(
-                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv_cur.x),
-                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv_cur.y),
-                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv_cur.z),
-                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv_cur.w));
+                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv0.x),
+                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv0.y),
+                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv0.z),
+                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv0.w));
                                 __builtin_nontemporal_store(f32x4{v0.x, v0.y, v0.z, v0.w}, out0 + idx);
                                 c[k] = v0;
                                 if ((k & 1u) == 0u)
@@ -1064,7 +1113,8 @@
                                     p_odd = fmaf(v0.x, v0.x, p_odd); p_odd = fmaf(v0.y, v0.y, p_odd);
                                     p_odd = fmaf(v0.z, v0.z, p_odd); p_odd = fmaf(v0.w, v0.w, p_odd);
                                 }
-                                bv_cur = bv_nxt;
+                                bv0 = bv1;
+                                bv1 = bv_new;
                             }
                         }
                         else
@@ -1130,16 +1180,23 @@
                         if (l128 == 0u) smem.norm.sums2w[db][half][0] = sum;
                     }
                     __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+                    // Preload gain4[0] BEFORE 45-cycle normalizationInverse(), then overlap gain4[k+1]+w0/w1 with
+                    // quantizeFloat4Group8 and w2/w3 with w0/w1 FMAs -> zero serialized stalls & 0B spills on gfx906/gfx1100!
+                    const unsigned elane = static_cast<unsigned>(freshTid());
+                    const unsigned ehalf = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(elane >> 7)));
+                    const unsigned el128 = elane & 127u;
+                    const float4 *__restrict__ gain4 = reinterpret_cast<const float4 *>(inv.hc_norm_gain + static_cast<std::size_t>(branch) * uH);
+                    float4 g_cur{};
+                    if (valid) g_cur = gain4[el128];
                     const float ir = valid
-                        ? qwen4exp::branch_norm_native::normalizationInverse(smem.norm.sums2w[db][half][0], H, inv.hc_eps)
+                        ? qwen4exp::branch_norm_native::normalizationInverse(smem.norm.sums2w[db][ehalf][0], H, inv.hc_eps)
                         : 0.0f;
-                    if (valid && l128 == 0u) inv_rms_out[t0] = ir;
+                    if (valid && el128 == 0u) inv_rms_out[t0] = ir;
 
                     float ae0 = 0.0f, ae1 = 0.0f, ae2 = 0.0f, ae3 = 0.0f;
                     float ao0 = 0.0f, ao1 = 0.0f, ao2 = 0.0f, ao3 = 0.0f;
                     if (valid)
                     {
-                        const float4 *__restrict__ gain4 = reinterpret_cast<const float4 *>(inv.hc_norm_gain + static_cast<std::size_t>(branch) * uH);
                         const std::size_t q8_b0 = ShortChunk ? b0 : (static_cast<std::size_t>(row) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
                         std::uint32_t *__restrict__ code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + q8_b0);
                         float *__restrict__ sc0 = norm_scales + (q8_b0 >> 5);
@@ -1147,19 +1204,23 @@
                         #pragma unroll
                         for (unsigned k = 0u; k < 5u; ++k)
                         {
-                            const unsigned idx = k * 128u + l128;
-                            const float4 g0 = gain4[idx];
+                            const unsigned idx = k * 128u + el128;
                             const float4 q0 = c[k];
                             const float4 n0 = make_float4(
-                                qwen4exp::branch_norm_native::normalizedElement(q0.x, ir, g0.x),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g0.y),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g0.z),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g0.w));
-                            quantizeFloat4Group8(n0, code0 + k * 128u, sc0 + k * 16u, l128, l128 >> 3);
+                                qwen4exp::branch_norm_native::normalizedElement(q0.x, ir, g_cur.x),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g_cur.y),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g_cur.z),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g_cur.w));
+                            if (k + 1u < 5u) g_cur = gain4[(k + 1u) * 128u + el128];
+                            float4 w0{}, w1{};
                             if (do_inj_fp32)
                             {
-                                const float4 w0 = (w_b + 0u * vh4)[idx];
-                                const float4 w1 = (w_b + 1u * vh4)[idx];
+                                w0 = (w_b + 0u * vh4)[idx];
+                                w1 = (w_b + 1u * vh4)[idx];
+                            }
+                            quantizeFloat4Group8(n0, code0 + k * 128u, sc0 + k * 16u, el128, el128 >> 3);
+                            if (do_inj_fp32)
+                            {
                                 const float4 w2 = (w_b + 2u * vh4)[idx];
                                 const float4 w3 = (w_b + 3u * vh4)[idx];
                                 if ((k & 1u) == 0u)
@@ -2949,7 +3010,23 @@
                     // Vectorized float4 left-to-right sum over colTilesH (10 or 20 float4 loads for H=2560).
                     const float *gp = gdot_partials + static_cast<std::size_t>(row) * colTilesH;
                     float tot = 0.0f;
-                    if ((colTilesH & 3) == 0)
+                    if (__builtin_expect(colTilesH == 40, 1))
+                    {
+                        const auto *gp4 = reinterpret_cast<const float4 *>(gp);
+                        const float4 v0 = gp4[0], v1 = gp4[1], v2 = gp4[2], v3 = gp4[3], v4 = gp4[4];
+                        const float4 v5 = gp4[5], v6 = gp4[6], v7 = gp4[7], v8 = gp4[8], v9 = gp4[9];
+                        tot = (((tot + v0.x) + v0.y) + v0.z) + v0.w;
+                        tot = (((tot + v1.x) + v1.y) + v1.z) + v1.w;
+                        tot = (((tot + v2.x) + v2.y) + v2.z) + v2.w;
+                        tot = (((tot + v3.x) + v3.y) + v3.z) + v3.w;
+                        tot = (((tot + v4.x) + v4.y) + v4.z) + v4.w;
+                        tot = (((tot + v5.x) + v5.y) + v5.z) + v5.w;
+                        tot = (((tot + v6.x) + v6.y) + v6.z) + v6.w;
+                        tot = (((tot + v7.x) + v7.y) + v7.z) + v7.w;
+                        tot = (((tot + v8.x) + v8.y) + v8.z) + v8.w;
+                        tot = (((tot + v9.x) + v9.y) + v9.z) + v9.w;
+                    }
+                    else if ((colTilesH & 3) == 0)
                     {
                         const auto *gp4 = reinterpret_cast<const float4 *>(gp);
                         const int n4 = colTilesH >> 2;
@@ -2970,32 +3047,54 @@
                 float s[8];
                 const std::size_t row_base = static_cast<std::size_t>(row) * static_cast<std::size_t>(E);
                 // Burst-issue all 8 expert chunks per plane (8x HBM MLP, exact 0-ULP left-to-right sum, compact .text!).
-                #pragma unroll
-                for (int c = 0; c < 8; ++c)
+                if (__builtin_expect(E == 512, 1))
                 {
-                    const int e = c * 64 + l;
-                    s[c] = (c < n_chunks && e < E)
-                        ? router_partials[row_base + static_cast<std::size_t>(e)]
-                        : -FLT_MAX;
-                }
-                #pragma unroll 1
-                for (int p = 1; p < router_sk; ++p)
-                {
-                    const std::size_t p_base = static_cast<std::size_t>(p) * sk_stride + row_base;
-                    float t[8];
+                    const float *rp = router_partials + row_base + l;
                     #pragma unroll
                     for (int c = 0; c < 8; ++c)
+                        s[c] = rp[c * 64];
+                    #pragma unroll 1
+                    for (int p = 1; p < router_sk; ++p)
                     {
-                        const int e = c * 64 + l;
-                        t[c] = (c < n_chunks && e < E)
-                            ? router_partials[p_base + static_cast<std::size_t>(e)]
-                            : 0.0f;
+                        const float *rpp = rp + static_cast<std::size_t>(p) * sk_stride;
+                        float t[8];
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c)
+                            t[c] = rpp[c * 64];
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c)
+                            s[c] = __fadd_rn(s[c], t[c]);
                     }
+                }
+                else
+                {
                     #pragma unroll
                     for (int c = 0; c < 8; ++c)
                     {
                         const int e = c * 64 + l;
-                        if (c < n_chunks && e < E) s[c] = __fadd_rn(s[c], t[c]);
+                        s[c] = (c < n_chunks && e < E)
+                            ? router_partials[row_base + static_cast<std::size_t>(e)]
+                            : -FLT_MAX;
+                    }
+                    #pragma unroll 1
+                    for (int p = 1; p < router_sk; ++p)
+                    {
+                        const std::size_t p_base = static_cast<std::size_t>(p) * sk_stride + row_base;
+                        float t[8];
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c)
+                        {
+                            const int e = c * 64 + l;
+                            t[c] = (c < n_chunks && e < E)
+                                ? router_partials[p_base + static_cast<std::size_t>(e)]
+                                : 0.0f;
+                        }
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c)
+                        {
+                            const int e = c * 64 + l;
+                            if (c < n_chunks && e < E) s[c] = __fadd_rn(s[c], t[c]);
+                        }
                     }
                 }
                 float my_bv = -FLT_MAX;
@@ -3007,8 +3106,16 @@
                     if (c < n_chunks && e < E && s[c] > my_bv) { my_bv = s[c]; my_be = e; }
                 }
 
+                const int xor32_addr = (l ^ 32) << 2;
+                auto xor32F = [&](float v) __attribute__((always_inline)) -> float {
+                    return __uint_as_float(__builtin_amdgcn_ds_bpermute(xor32_addr, static_cast<int>(__float_as_uint(v))));
+                };
+                auto xor32I = [&](int v) __attribute__((always_inline)) -> int {
+                    return __builtin_amdgcn_ds_bpermute(xor32_addr, v);
+                };
+
                 float lm = my_bv;
-                lm = fmaxf(lm, __shfl_xor(lm, 32, 64));
+                lm = fmaxf(lm, xor32F(lm));
                 lm = fmaxf(lm, fastXorF32<16>(lm));
                 lm = fmaxf(lm, fastXorF32<8>(lm));
                 lm = fmaxf(lm, fastXorF32<4>(lm));
@@ -3031,7 +3138,7 @@
                         s[c] = -1.0f;
                     }
                 }
-                ls += __shfl_xor(ls, 32, 64);
+                ls += xor32F(ls);
                 ls += fastXorF32<16>(ls);
                 ls += fastXorF32<8>(ls);
                 ls += fastXorF32<4>(ls);
@@ -3059,14 +3166,16 @@
                     float bv = my_bv;
                     int be = my_be;
                     auto mergeStep = [&](float ov, int oe) __attribute__((always_inline)) {
-                        if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
+                        const bool take = (ov > bv) | ((ov == bv) & (oe < be));
+                        bv = take ? ov : bv;
+                        be = take ? oe : be;
                     };
-                    mergeStep(__shfl_xor(bv, 32, 64), __shfl_xor(be, 32, 64));
-                    mergeStep(fastXorF32<16>(bv), fastXorI32<16>(be));
-                    mergeStep(fastXorF32<8>(bv),  fastXorI32<8>(be));
-                    mergeStep(fastXorF32<4>(bv),  fastXorI32<4>(be));
-                    mergeStep(fastXorF32<2>(bv),  fastXorI32<2>(be));
-                    mergeStep(fastXorF32<1>(bv),  fastXorI32<1>(be));
+                    { const float ov = xor32F(bv);        const int oe = xor32I(be);        mergeStep(ov, oe); }
+                    { const float ov = fastXorF32<16>(bv); const int oe = fastXorI32<16>(be); mergeStep(ov, oe); }
+                    { const float ov = fastXorF32<8>(bv);  const int oe = fastXorI32<8>(be);  mergeStep(ov, oe); }
+                    { const float ov = fastXorF32<4>(bv);  const int oe = fastXorI32<4>(be);  mergeStep(ov, oe); }
+                    { const float ov = fastXorF32<2>(bv);  const int oe = fastXorI32<2>(be);  mergeStep(ov, oe); }
+                    { const float ov = fastXorF32<1>(bv);  const int oe = fastXorI32<1>(be);  mergeStep(ov, oe); }
                     if (l == k) { my_w = bv; my_e = be; }
                     if ((be & 63) == l)
                     {
@@ -3093,11 +3202,9 @@
                     const std::size_t o = static_cast<std::size_t>(row) * top_k + l;
                     inv.routing_indices_out[o] = static_cast<float>(my_e);
                     inv.routing_weights_out[o] = my_w * ti;
-                    const bool is_local = (!local_mask || local_mask[my_e] != 0u);
-                    if (is_local)
-                        atomicAdd(&expert_counts[my_e], 1);
-                    else if (inv.record_prefill_demand && inv.runtime_layer)
-                        atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[my_e]), 1ull);
+                    // Count all E <= 512 experts into L2-resident 32-bit expert_counts; phase4c filters
+                    // local_mask and publishes prefill_histogram once per expert with zero 64-bit atomics!
+                    atomicAdd(&expert_counts[my_e], 1);
                 }
             }
             return;
@@ -3305,11 +3412,18 @@
                     const std::size_t o = static_cast<std::size_t>(row) * top_k + k;
                     inv.routing_indices_out[o] = static_cast<float>(eid);
                     inv.routing_weights_out[o] = smem.topk.sw[k] * ti;
-                    const bool is_local = (!local_mask || local_mask[eid] != 0u);
-                    if (is_local)
+                    if (E <= 512)
+                    {
                         atomicAdd(&expert_counts[eid], 1);
-                    else if (inv.record_prefill_demand && inv.runtime_layer)
-                        atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[eid]), 1ull);
+                    }
+                    else
+                    {
+                        const bool is_local = (!local_mask || local_mask[eid] != 0u);
+                        if (is_local)
+                            atomicAdd(&expert_counts[eid], 1);
+                        else if (inv.record_prefill_demand && inv.runtime_layer)
+                            atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[eid]), 1ull);
+                    }
                 }
             }
             __syncthreads();
@@ -3320,14 +3434,16 @@
     // =========================================================================
     // Phase 4c: Single-CTA 1-Pass 2-Barrier Prefix Sum + 8-Bucket Heavy-First
     //           Active-Expert Tile Directories (TM=16 -> ctrl[2], TM=24 -> ctrl[4])
-    //   Replaces 9 sequential scans (28 barriers) with ONE packed uint32_t[4] scan (3 barriers)
-    //   producing bit-for-bit identical expert_offsets, write_heads, and compact_tiles order!
+    //   Uses GFX9 single-cycle DPP inclusive scan (0 ds_bpermute!) + batched single-writer
+    //   prefill_histogram publication (0 64-bit atomics!), producing bit-for-bit identical
+    //   expert_offsets, write_heads, and compact_tiles order!
     // =========================================================================
     template <bool ShortChunk>
     __device__ __forceinline__ void phase4cBuildCompactDirectory(
         const PrefillHCFFNInvocation &inv,
         PrefillHCFFNShared &smem,
-        const std::int32_t *__restrict__ expert_counts,
+        const uint8_t *__restrict__ local_mask,
+        std::int32_t *__restrict__ expert_counts,
         std::int32_t *__restrict__ expert_offsets,
         std::int32_t *__restrict__ write_heads,
         std::uint32_t *__restrict__ compact_tiles,
@@ -3338,8 +3454,14 @@
         const int E = inv.num_experts;
         const int e0 = tid * 2;
         const int e1 = e0 + 1;
-        const int c0 = (e0 < E) ? expert_counts[e0] : 0;
-        const int c1 = (e1 < E) ? expert_counts[e1] : 0;
+        const int raw_c0 = (e0 < E) ? expert_counts[e0] : 0;
+        const int raw_c1 = (e1 < E) ? expert_counts[e1] : 0;
+        const bool loc0 = (e0 < E) && (!local_mask || local_mask[e0] != 0u);
+        const bool loc1 = (e1 < E) && (!local_mask || local_mask[e1] != 0u);
+        const int c0 = loc0 ? raw_c0 : 0;
+        const int c1 = loc1 ? raw_c1 : 0;
+        if (!loc0 && raw_c0 > 0) expert_counts[e0] = 0;
+        if (!loc1 && raw_c1 > 0) expert_counts[e1] = 0;
 
         auto bucketOf = [](int c) __attribute__((always_inline)) -> int {
             if (c >= 32) return 0;
@@ -3358,10 +3480,21 @@
         const int t16_1 = (b1_id >= 0) ? ((c1 + kMoETM - 1) / kMoETM) : 0;
         const int t24_0 = (!ShortChunk && b0_id >= 0) ? ((c0 + kMoEDnTM - 1) / kMoEDnTM) : 0;
         const int t24_1 = (!ShortChunk && b1_id >= 0) ? ((c1 + kMoEDnTM - 1) / kMoEDnTM) : 0;
+        const int t32_0 = (!ShortChunk && c0 >= 17) ? ((c0 + 15) >> 5) : 0;
+        const int t32_1 = (!ShortChunk && c1 >= 17) ? ((c1 + 15) >> 5) : 0;
+        const int rem0 = ShortChunk ? 0 : (c0 - t32_0 * 32);
+        const int rem1 = ShortChunk ? 0 : (c1 - t32_1 * 32);
+        const int trem_0 = (rem0 > 0) ? 1 : 0;
+        const int trem_1 = (rem1 > 0) ? 1 : 0;
+        const int b32_0 = (t32_0 > 0) ? ((c0 >= 32) ? 0 : 1) : -1;
+        const int b32_1 = (t32_1 > 0) ? ((c1 >= 32) ? 0 : 1) : -1;
+        const int brem_0 = (rem0 >= 8) ? 0 : ((rem0 > 0) ? 1 : -1);
+        const int brem_1 = (rem1 >= 8) ? 0 : ((rem1 > 0) ? 1 : -1);
 
         int p_tok = c0 + c1;
         std::uint32_t p16[4] = {0u, 0u, 0u, 0u};
         std::uint32_t p24[4] = {0u, 0u, 0u, 0u};
+        std::uint32_t p32 = 0u, prem = 0u;
         if (b0_id >= 0)
         {
             p16[b0_id >> 1] += static_cast<std::uint32_t>(t16_0) << ((b0_id & 1) * 16);
@@ -3374,9 +3507,38 @@
             if constexpr (!ShortChunk)
                 p24[b1_id >> 1] += static_cast<std::uint32_t>(t24_1) << ((b1_id & 1) * 16);
         }
+        if constexpr (!ShortChunk)
+        {
+            if (b32_0 >= 0) p32 += static_cast<std::uint32_t>(t32_0) << (b32_0 * 16);
+            if (b32_1 >= 0) p32 += static_cast<std::uint32_t>(t32_1) << (b32_1 * 16);
+            if (brem_0 >= 0) prem += static_cast<std::uint32_t>(trem_0) << (brem_0 * 16);
+            if (brem_1 >= 0) prem += static_cast<std::uint32_t>(trem_1) << (brem_1 * 16);
+        }
 
         const int sg = tid >> 5;
         const int ln = tid & 31;
+#if defined(__GFX9__)
+        auto scan32 = [](std::uint32_t x) __attribute__((always_inline)) -> std::uint32_t {
+            x += __builtin_amdgcn_update_dpp(0u, x, 0x111, 0xf, 0xf, false);
+            x += __builtin_amdgcn_update_dpp(0u, x, 0x112, 0xf, 0xf, false);
+            x += __builtin_amdgcn_update_dpp(0u, x, 0x114, 0xf, 0xf, false);
+            x += __builtin_amdgcn_update_dpp(0u, x, 0x118, 0xf, 0xf, false);
+            x += __builtin_amdgcn_update_dpp(0u, x, 0x142, 0xa, 0xf, false);
+            return x;
+        };
+        p_tok = static_cast<int>(scan32(static_cast<std::uint32_t>(p_tok)));
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+        {
+            p16[k] = scan32(p16[k]);
+            if constexpr (!ShortChunk) p24[k] = scan32(p24[k]);
+        }
+        if constexpr (!ShortChunk)
+        {
+            p32 = scan32(p32);
+            prem = scan32(prem);
+        }
+#else
         #pragma unroll
         for (int off = 1; off < 32; off <<= 1)
         {
@@ -3393,7 +3555,14 @@
                     if (ln >= off) p24[k] += n24;
                 }
             }
+            if constexpr (!ShortChunk)
+            {
+                const std::uint32_t n32 = __shfl_up(p32, off, 32);
+                const std::uint32_t nrm = __shfl_up(prem, off, 32);
+                if (ln >= off) { p32 += n32; prem += nrm; }
+            }
         }
+#endif
         if (ln == 31)
         {
             smem.scan.wave_tok[sg] = p_tok;
@@ -3402,6 +3571,11 @@
             {
                 smem.scan.w16[sg][k] = p16[k];
                 if constexpr (!ShortChunk) smem.scan.w24[sg][k] = p24[k];
+            }
+            if constexpr (!ShortChunk)
+            {
+                smem.scan.w32[sg] = p32;
+                smem.scan.wrem[sg] = prem;
             }
         }
         __syncthreads();
@@ -3416,6 +3590,28 @@
                 w16[k] = smem.scan.w16[tid][k];
                 if constexpr (!ShortChunk) w24[k] = smem.scan.w24[tid][k];
             }
+            std::uint32_t w32v = ShortChunk ? 0u : smem.scan.w32[tid];
+            std::uint32_t wremv = ShortChunk ? 0u : smem.scan.wrem[tid];
+#if defined(__GFX9__)
+            auto scan8 = [](std::uint32_t x) __attribute__((always_inline)) -> std::uint32_t {
+                x += __builtin_amdgcn_update_dpp(0u, x, 0x111, 0xf, 0xf, false);
+                x += __builtin_amdgcn_update_dpp(0u, x, 0x112, 0xf, 0xf, false);
+                x += __builtin_amdgcn_update_dpp(0u, x, 0x114, 0xf, 0xf, false);
+                return x;
+            };
+            wt = static_cast<int>(scan8(static_cast<std::uint32_t>(wt)));
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                w16[k] = scan8(w16[k]);
+                if constexpr (!ShortChunk) w24[k] = scan8(w24[k]);
+            }
+            if constexpr (!ShortChunk)
+            {
+                w32v = scan8(w32v);
+                wremv = scan8(wremv);
+            }
+#else
             #pragma unroll
             for (int off = 1; off < 8; off <<= 1)
             {
@@ -3432,13 +3628,25 @@
                         if (tid >= off) w24[k] += n24;
                     }
                 }
+                if constexpr (!ShortChunk)
+                {
+                    const std::uint32_t n32 = __shfl_up(w32v, off, 8);
+                    const std::uint32_t nrm = __shfl_up(wremv, off, 8);
+                    if (tid >= off) { w32v += n32; wremv += nrm; }
+                }
             }
+#endif
             smem.scan.wave_tok[tid] = wt;
             #pragma unroll
             for (int k = 0; k < 4; ++k)
             {
                 smem.scan.w16[tid][k] = w16[k];
                 if constexpr (!ShortChunk) smem.scan.w24[tid][k] = w24[k];
+            }
+            if constexpr (!ShortChunk)
+            {
+                smem.scan.w32[tid] = w32v;
+                smem.scan.wrem[tid] = wremv;
             }
             if (tid == 7)
             {
@@ -3455,7 +3663,20 @@
                     }
                 }
                 smem.scan.bbase16[8] = b16;
-                if constexpr (!ShortChunk) smem.scan.bbase24[8] = b24;
+                if constexpr (!ShortChunk)
+                {
+                    smem.scan.bbase24[8] = b24;
+                    const int n32_0 = static_cast<int>(w32v & 0xFFFFu);
+                    const int n32_1 = static_cast<int>((w32v >> 16) & 0xFFFFu);
+                    smem.scan.bbase32[0] = 0;
+                    smem.scan.bbase32[1] = n32_0;
+                    smem.scan.bbase32[2] = n32_0 + n32_1;
+                    const int nrm_0 = static_cast<int>(wremv & 0xFFFFu);
+                    const int nrm_1 = static_cast<int>((wremv >> 16) & 0xFFFFu);
+                    smem.scan.bbaserem[0] = 0;
+                    smem.scan.bbaserem[1] = nrm_0;
+                    smem.scan.bbaserem[2] = nrm_0 + nrm_1;
+                }
             }
         }
         __syncthreads();
@@ -3467,20 +3688,22 @@
         {
             expert_offsets[e0] = off0;
             write_heads[e0] = off0;
-            if (c0 > 0 && inv.record_prefill_demand && inv.runtime_layer)
+            if (raw_c0 > 0 && inv.record_prefill_demand && inv.runtime_layer)
             {
-                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[e0]), static_cast<unsigned long long>(c0));
-                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[e0]), static_cast<unsigned long long>(c0));
+                inv.runtime_layer->prefill_histogram[e0] += static_cast<std::uint64_t>(raw_c0);
+                if (loc0)
+                    inv.runtime_layer->prefill_local_histogram[e0] += static_cast<std::uint64_t>(raw_c0);
             }
         }
         if (e1 < E)
         {
             expert_offsets[e1] = off1;
             write_heads[e1] = off1;
-            if (c1 > 0 && inv.record_prefill_demand && inv.runtime_layer)
+            if (raw_c1 > 0 && inv.record_prefill_demand && inv.runtime_layer)
             {
-                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[e1]), static_cast<unsigned long long>(c1));
-                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[e1]), static_cast<unsigned long long>(c1));
+                inv.runtime_layer->prefill_histogram[e1] += static_cast<std::uint64_t>(raw_c1);
+                if (loc1)
+                    inv.runtime_layer->prefill_local_histogram[e1] += static_cast<std::uint64_t>(raw_c1);
             }
         }
 
@@ -3489,6 +3712,9 @@
         std::uint32_t *compact_tiles_dn = compact_tiles + tile_stride;
         auto extractPacked = [](const std::uint32_t arr[4], int b) __attribute__((always_inline)) -> int {
             return static_cast<int>((arr[b >> 1] >> ((b & 1) * 16)) & 0xFFFFu);
+        };
+        auto extract2 = [](std::uint32_t word, int b) __attribute__((always_inline)) -> int {
+            return static_cast<int>((word >> (b * 16)) & 0xFFFFu);
         };
         int s16_0 = 0, s24_0 = 0;
         if (b0_id >= 0)
@@ -3525,6 +3751,42 @@
                     compact_tiles_dn[s24_1 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoEDnTM) << 16u);
             }
         }
+        if constexpr (!ShortChunk)
+        {
+            std::uint32_t *ct32 = compact_tiles + smem.scan.bbase16[8];
+            std::uint32_t *ctrem = ct32 + smem.scan.bbase32[2];
+            int s32_0 = 0, srem_0 = 0;
+            if (b32_0 >= 0)
+            {
+                const int sg_p32 = (sg > 0) ? extract2(smem.scan.w32[sg - 1], b32_0) : 0;
+                s32_0 = smem.scan.bbase32[b32_0] + sg_p32 + extract2(p32, b32_0) - (t32_0 + ((b32_1 == b32_0) ? t32_1 : 0));
+                for (int t = 0; t < t32_0; ++t)
+                    ct32[s32_0 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * 32) << 16u);
+            }
+            if (b32_1 >= 0)
+            {
+                const int s32_1 = (b32_1 == b32_0)
+                    ? (s32_0 + t32_0)
+                    : (smem.scan.bbase32[b32_1] + ((sg > 0) ? extract2(smem.scan.w32[sg - 1], b32_1) : 0) +
+                       extract2(p32, b32_1) - t32_1);
+                for (int t = 0; t < t32_1; ++t)
+                    ct32[s32_1 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * 32) << 16u);
+            }
+            if (brem_0 >= 0)
+            {
+                const int sg_prm = (sg > 0) ? extract2(smem.scan.wrem[sg - 1], brem_0) : 0;
+                srem_0 = smem.scan.bbaserem[brem_0] + sg_prm + extract2(prem, brem_0) - (trem_0 + ((brem_1 == brem_0) ? trem_1 : 0));
+                ctrem[srem_0] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t32_0 * 32) << 16u);
+            }
+            if (brem_1 >= 0)
+            {
+                const int srem_1 = (brem_1 == brem_0)
+                    ? (srem_0 + trem_0)
+                    : (smem.scan.bbaserem[brem_1] + ((sg > 0) ? extract2(smem.scan.wrem[sg - 1], brem_1) : 0) +
+                       extract2(prem, brem_1) - trem_1);
+                ctrem[srem_1] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t32_1 * 32) << 16u);
+            }
+        }
         if (tid == 255)
         {
             const int tot_tok = smem.scan.wave_tok[7];
@@ -3532,6 +3794,9 @@
             ctrl[3] = tot_tok;
             ctrl[2] = smem.scan.bbase16[8];
             ctrl[4] = ShortChunk ? 0 : smem.scan.bbase24[8];
+            ctrl[5] = ShortChunk ? 0 : smem.scan.bbase32[2];
+            ctrl[6] = ShortChunk ? 0 : smem.scan.bbaserem[2];
+            ctrl[7] = 0;
         }
         __syncthreads();
     }

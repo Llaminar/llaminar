@@ -242,8 +242,11 @@ namespace
                     const unsigned gn = colBase + cBase4;
                     float *out_ptr = dst + static_cast<std::size_t>(gm) * nCols + gn;
                     if (nFull || gn + 4u <= nCols)
-                        *reinterpret_cast<float4 *>(out_ptr) = make_float4(
-                            reg_tot[r][0], reg_tot[r][1], reg_tot[r][2], reg_tot[r][3]);
+                    {
+                        using f32x4 = float __attribute__((ext_vector_type(4)));
+                        const f32x4 v{reg_tot[r][0], reg_tot[r][1], reg_tot[r][2], reg_tot[r][3]};
+                        __builtin_nontemporal_store(v, reinterpret_cast<f32x4 *>(out_ptr));
+                    }
                     else
                     {
                         #pragma unroll

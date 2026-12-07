@@ -726,13 +726,17 @@
 
         // Phase 4c + Shared Down in parallel: CTA 0 builds compact directory while CTAs 1..179 compute Shared Down!
         //   Shifting Shared Down tile_begin=1 gives CTA 0 one fewer tile so phase4c is 100% hidden behind Shared Down!
-        phase4cBuildCompactDirectory<ShortChunk>(
-            inv, smem,
-            reinterpret_cast<const std::int32_t *>(sp(kOffExpertCounts)),
-            reinterpret_cast<std::int32_t *>(sp(kOffExpertOffsets)),
-            reinterpret_cast<std::int32_t *>(sp(kOffWriteHeads)),
-            reinterpret_cast<std::uint32_t *>(sp(kOffCompactTiles)),
-            reinterpret_cast<std::int32_t *>(sp(kOffCtrl)));
+        {
+            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
+            phase4cBuildCompactDirectory<ShortChunk>(
+                inv, smem, local_mask,
+                reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts)),
+                reinterpret_cast<std::int32_t *>(sp(kOffExpertOffsets)),
+                reinterpret_cast<std::int32_t *>(sp(kOffWriteHeads)),
+                reinterpret_cast<std::uint32_t *>(sp(kOffCompactTiles)),
+                reinterpret_cast<std::int32_t *>(sp(kOffCtrl)));
+        }
         {
             if constexpr (!GeneralCodebooks)
             {
@@ -815,7 +819,7 @@
                 {
                     const int sh_dn_tiles = __builtin_amdgcn_readfirstlane(
                         q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.hidden));
-                    phaseQ8GemmDispatch<ShortChunk>(
+                    phaseQ8GemmDispatch<ShortChunk, true>(
                         smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
                         inv.shared_output, live_rows, inv.hidden, inv.shared_intermediate,
                         1, 1, 1 + sh_dn_tiles, inv.row_capacity);

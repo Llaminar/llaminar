@@ -265,17 +265,19 @@ namespace
         {
             if (H == 2560 && live_rows >= 2)
             {
-                const unsigned half = lane >> 7;
+                const unsigned half = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(lane >> 7)));
                 const unsigned l128 = lane & 127u;
-                const int row_pairs = (live_rows + 1) >> 1;
-                const int pair_tasks = row_pairs * 4;
+                const int row_pairs = __builtin_amdgcn_readfirstlane((live_rows + 1) >> 1);
+                const int pair_tasks = __builtin_amdgcn_readfirstlane(row_pairs * 4);
                 const auto *w_inj4 = reinterpret_cast<const float4 *>(w_inj);
                 constexpr bool kUseNtRes = !ShortChunk;
                 const bool has_prev = __builtin_amdgcn_readfirstlane(inv.has_previous_write ? 1 : 0) != 0;
 
                 int iter = 0;
                 #pragma unroll 1
-                for (int ptask = static_cast<int>(blockIdx.x); ptask < pair_tasks; ptask += static_cast<int>(gridDim.x), ++iter)
+                for (int ptask = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x));
+                     ptask < pair_tasks;
+                     ptask += __builtin_amdgcn_readfirstlane(static_cast<int>(gridDim.x)), ++iter)
                 {
                     const int db = iter & 1;
                     const unsigned branch = static_cast<unsigned>(ptask & 3);
@@ -292,11 +294,9 @@ namespace
                             (has_prev ? inv.prev_write_residual : inv.trunk_out) + b0);
                         if (has_prev)
                         {
-                            const float g0 = qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0]);
+                            const float raw_gate = inv.prev_write_gates[t0];
                             const float4 *__restrict__ blk0 = reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * uH);
                             f32x4 *__restrict__ out0 = reinterpret_cast<f32x4 *>(inv.trunk_out + b0);
-                            // Burst-issue all 5 res[] loads into c[0..4] + preload blk0[0], then 2-deep ping-pong blk0[k+1]
-                            // with sched_barrier(0) so every blk0 load overlaps the prior residualValue + out0 store (0 extra spills!).
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
@@ -311,25 +311,21 @@ namespace
                                     c[k] = res0[idx];
                                 }
                             }
-                            float4 bv_cur = blk0[l128];
-#if defined(__HIP_DEVICE_COMPILE__)
-                            __builtin_amdgcn_sched_barrier(0);
-#endif
+                            float4 bv0 = blk0[l128];
+                            float4 bv1 = blk0[128u + l128];
+                            const float g0 = qwen4exp::branch_norm_native::residualGate(raw_gate);
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
                                 const unsigned idx = k * 128u + l128;
-                                float4 bv_nxt{};
-                                if (k + 1u < 5u) bv_nxt = blk0[(k + 1u) * 128u + l128];
-#if defined(__HIP_DEVICE_COMPILE__)
-                                __builtin_amdgcn_sched_barrier(0);
-#endif
+                                float4 bv_new{};
+                                if (k + 2u < 5u) bv_new = blk0[(k + 2u) * 128u + l128];
                                 float4 v0 = c[k];
                                 v0 = make_float4(
-                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv_cur.x),
-                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv_cur.y),
-                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv_cur.z),
-                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv_cur.w));
+                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv0.x),
+                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv0.y),
+                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv0.z),
+                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv0.w));
                                 __builtin_nontemporal_store(f32x4{v0.x, v0.y, v0.z, v0.w}, out0 + idx);
                                 c[k] = v0;
                                 if ((k & 1u) == 0u)
@@ -342,7 +338,8 @@ namespace
                                     p_odd = fmaf(v0.x, v0.x, p_odd); p_odd = fmaf(v0.y, v0.y, p_odd);
                                     p_odd = fmaf(v0.z, v0.z, p_odd); p_odd = fmaf(v0.w, v0.w, p_odd);
                                 }
-                                bv_cur = bv_nxt;
+                                bv0 = bv1;
+                                bv1 = bv_new;
                             }
                         }
                         else
@@ -407,41 +404,50 @@ namespace
                         if (l128 == 0u) smem.norm_red.sums2w[db][half][0] = sum;
                     }
                     __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+                    const unsigned elane = static_cast<unsigned>(freshTid());
+                    const unsigned ehalf = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(elane >> 7)));
+                    const unsigned el128 = elane & 127u;
+                    const float4 *__restrict__ gain4 = reinterpret_cast<const float4 *>(inv.norm_gain + static_cast<std::size_t>(branch) * uH);
+                    float4 g_cur{};
+                    if (valid) g_cur = gain4[el128];
                     const float ir = valid
-                        ? qwen4exp::branch_norm_native::normalizationInverse(smem.norm_red.sums2w[db][half][0], H, inv.hc_eps)
+                        ? qwen4exp::branch_norm_native::normalizationInverse(smem.norm_red.sums2w[db][ehalf][0], H, inv.hc_eps)
                         : 0.0f;
-                    if (valid && l128 == 0u) inv_rms_out[t0] = ir;
+                    if (valid && el128 == 0u) inv_rms_out[t0] = ir;
 
                     float ae0 = 0.0f, ae1 = 0.0f, ae2 = 0.0f, ae3 = 0.0f;
                     float ao0 = 0.0f, ao1 = 0.0f, ao2 = 0.0f, ao3 = 0.0f;
-                    const unsigned elane = static_cast<unsigned>(freshTid());
-                    const unsigned ehalf = elane >> 7;
-                    const unsigned el128 = elane & 127u;
                     if (valid)
                     {
-                        const float4 *__restrict__ gain4 = reinterpret_cast<const float4 *>(inv.norm_gain + static_cast<std::size_t>(branch) * uH);
                         const std::size_t q8_b0 = ShortChunk ? b0 : (static_cast<std::size_t>(row) * q8_row_stride + static_cast<std::size_t>(branch) * uH);
                         std::uint32_t *__restrict__ code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + q8_b0);
                         float *__restrict__ sc0 = norm_scales + (q8_b0 >> 5);
-                        const float4 *__restrict__ w_b = w_inj4 + static_cast<std::size_t>(branch) * vh;
+                        const float4 *__restrict__ w_b0 = w_inj4 + static_cast<std::size_t>(branch) * vh;
+                        const float4 *__restrict__ w_b1 = w_b0 + vh4;
+                        const float4 *__restrict__ w_b2 = w_b1 + vh4;
+                        const float4 *__restrict__ w_b3 = w_b2 + vh4;
                         #pragma unroll
                         for (unsigned k = 0u; k < 5u; ++k)
                         {
                             const unsigned idx = k * 128u + el128;
-                            const float4 g = gain4[idx];
                             const float4 q0 = c[k];
                             const float4 n0 = make_float4(
-                                qwen4exp::branch_norm_native::normalizedElement(q0.x, ir, g.x),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g.y),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g.z),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g.w));
+                                qwen4exp::branch_norm_native::normalizedElement(q0.x, ir, g_cur.x),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g_cur.y),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g_cur.z),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g_cur.w));
+                            if (k + 1u < 5u) g_cur = gain4[(k + 1u) * 128u + el128];
+                            float4 w0{}, w1{}, w2{}, w3{};
+                            if (do_inj_fp32)
+                            {
+                                w0 = w_b0[idx];
+                                w1 = w_b1[idx];
+                                w2 = w_b2[idx];
+                                w3 = w_b3[idx];
+                            }
                             quantizeFloat4Group8(n0, code0 + k * 128u, sc0 + k * 16u, el128, el128 >> 3);
                             if (do_inj_fp32)
                             {
-                                const float4 w0 = (w_b + 0u * vh4)[idx];
-                                const float4 w1 = (w_b + 1u * vh4)[idx];
-                                const float4 w2 = (w_b + 2u * vh4)[idx];
-                                const float4 w3 = (w_b + 3u * vh4)[idx];
                                 if ((k & 1u) == 0u)
                                 {
                                     ae0 = fmaf(n0.x, w0.x, fmaf(n0.y, w0.y, fmaf(n0.z, w0.z, fmaf(n0.w, w0.w, ae0))));
@@ -984,7 +990,7 @@ namespace
     // =========================================================================
     // Reusable Fast Double-Buffered 64x64 Q8_0 GEMM (optional Wq Q/gate split!)
     // =========================================================================
-    template <bool SplitQGate, bool DirectFP16V = false>
+    template <bool SplitQGate, bool DirectFP16V = false, bool NtOut = false>
     __device__ __forceinline__ void phaseQ8Gemm64x64(
         PrefillQSAShared &smem,
         const int8_t *__restrict__ a_q8,
@@ -1200,13 +1206,21 @@ namespace
                     const bool is_gate = (within >= 256u);
                     const unsigned dst_col = head * 256u + (is_gate ? (within - 256u) : within) + static_cast<unsigned>(lc);
                     float *base_dst = is_gate ? dst_gate : dst_primary;
+                    using f32x4 = float __attribute__((ext_vector_type(4)));
                     #pragma unroll
                     for (int r = 0; r < 4; ++r)
                     {
                         const unsigned gr = rowBase + static_cast<unsigned>(lr + r);
                         if (mFull || gr < uM)
-                            *reinterpret_cast<float4 *>(base_dst + static_cast<std::size_t>(gr) * qCols + dst_col) =
-                                make_float4(sum[r][0], sum[r][1], sum[r][2], sum[r][3]);
+                        {
+                            float *dst_ptr = base_dst + static_cast<std::size_t>(gr) * qCols + dst_col;
+                            // fa_gate is only consumed later in QSAPost -> NT store preserves 4 MB L2 for q_out + Wq!
+                            if (NtOut && is_gate)
+                                __builtin_nontemporal_store(f32x4{sum[r][0], sum[r][1], sum[r][2], sum[r][3]},
+                                                            reinterpret_cast<f32x4 *>(dst_ptr));
+                            else
+                                *reinterpret_cast<float4 *>(dst_ptr) = make_float4(sum[r][0], sum[r][1], sum[r][2], sum[r][3]);
+                        }
                     }
                 }
                 else if constexpr (DirectFP16V)
@@ -1236,6 +1250,7 @@ namespace
                 }
                 else
                 {
+                    using f32x4 = float __attribute__((ext_vector_type(4)));
                     const unsigned gc = colBase + static_cast<unsigned>(lc);
                     float *plane = dst_primary + static_cast<std::size_t>(sk_id) * static_cast<std::size_t>(row_cap) * nCols;
                     #pragma unroll
@@ -1246,7 +1261,13 @@ namespace
                         {
                             float *row_dst = plane + static_cast<std::size_t>(gr) * nCols;
                             if (nFull || gc + 3u < nCols)
-                                *reinterpret_cast<float4 *>(row_dst + gc) = make_float4(sum[r][0], sum[r][1], sum[r][2], sum[r][3]);
+                            {
+                                if constexpr (NtOut)
+                                    __builtin_nontemporal_store(f32x4{sum[r][0], sum[r][1], sum[r][2], sum[r][3]},
+                                                                reinterpret_cast<f32x4 *>(row_dst + gc));
+                                else
+                                    *reinterpret_cast<float4 *>(row_dst + gc) = make_float4(sum[r][0], sum[r][1], sum[r][2], sum[r][3]);
+                            }
                             else
                             {
                                 #pragma unroll
@@ -1538,7 +1559,7 @@ namespace
         }
     }
 
-    template <bool SplitQGate, bool ShortChunk, bool DirectFP16V = false, typename SmemT = PrefillQSAShared>
+    template <bool SplitQGate, bool ShortChunk, bool DirectFP16V = false, bool NtOut = false, typename SmemT = PrefillQSAShared>
     __device__ __forceinline__ void phaseQ8GemmDispatch(
         SmemT &smem,
         const int8_t *__restrict__ a_q8,
@@ -1556,7 +1577,7 @@ namespace
             phaseQ8Gemm32x64K2<SplitQGate, DirectFP16V>(smem, a_q8, a_scales, W, dst_primary, dst_gate,
                 M, N, K, split_k, tile_begin, tile_end, row_cap, kv_inv, kv_old_head);
         else
-            phaseQ8Gemm64x64<SplitQGate, DirectFP16V>(smem, a_q8, a_scales, W, dst_primary, dst_gate,
+            phaseQ8Gemm64x64<SplitQGate, DirectFP16V, NtOut>(smem, a_q8, a_scales, W, dst_primary, dst_gate,
                 M, N, K, split_k, tile_begin, tile_end, row_cap, kv_inv, kv_old_head, a_bpr_stride);
     }
 
@@ -3753,7 +3774,7 @@ namespace
                 const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
                 const int k_tiles = mTiles * ((inv.wk.n + 63) >> 6);
                 const int v_tiles = mTiles * ((inv.wv.n + 63) >> 6);
-                phaseQ8GemmDispatch<true, ShortChunk>(smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
+                phaseQ8GemmDispatch<true, ShortChunk, false, true>(smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
                     q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, q_row_cap, nullptr, 0, mixed_bpr_stride);
                 if (inv.direct_fp16_kv_only)
                 {
@@ -4236,7 +4257,8 @@ namespace
         if constexpr (Mode == detail::QSAKernelMode::Q8Only)
         {
             const int tiles = q8MTiles<ShortChunk>(post_rows) * ((inv.hidden + 63) >> 6) * sk;
-            phaseQ8GemmDispatch<false, ShortChunk>(smem, attn_q8, attn_scales, inv.wo.quantised,
+            // Non-temporal stores on 5.24 MB wo_out avoid dirty 4 MB L2 writeback stalls before RCCL AllReduce.
+            phaseQ8GemmDispatch<false, ShortChunk, false, true>(smem, attn_q8, attn_scales, inv.wo.quantised,
                 dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
         }
         else if constexpr (Mode == detail::QSAKernelMode::Q6Fast)
