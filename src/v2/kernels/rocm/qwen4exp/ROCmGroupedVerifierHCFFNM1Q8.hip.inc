@@ -1,0 +1,929 @@
+/**
+ * @file ROCmGroupedVerifierHCFFNM1Q8.hip.inc
+ * @brief L1I-resident (< 24 KB) M=1 Q8_0 persistent cooperative HC+FFN+MoE megakernel for predictor blk.48.
+ *
+ * Targets 60-CU GFX906 (`H = 2560`, `R = 320`, `E = 512`, `topK = 10`, `Fr = 160`, `Fs in {160, 640}`,
+ * all weights `Q8_0` including optional `Q8_0`/`FP32` `hc_ffn_inject`, `row_capacity == 1`):
+ *   - Phase 1-3: Lean M=1 HC prefix (deferred trunk/norm writes across Bar 1, 15-wave 5x3 Pipe=3 HC_Down,
+ *     parallel Q8_0/FP32 Injection on CTAs 10..13, 80-blk 8-wave Pipe=3 HC_Up + ResidualRead + fused MixedQ8).
+ *   - Phase 4a: Single-stage 10 KB LDS Router (`512x2560` FP32, exact sum0+sum1 order) || 4-wave SharedGateScalar.
+ *   - Phase 4b: Exact 512-expert Top-K on CTA 0 || True-SMEM-A 2-lane/col SharedGU + fused SwiGLU+Q8 on CTAs 1..Fs/32.
+ *   - Phase 5: 50-CTA True-SMEM-A 2-lane/col RoutedGU + fused SwiGLU+Q8 (zero intermediate global write, zero atomics).
+ *   - Phase 6: 960-wave static RoutedDown + SharedDown (`True-SMEM-A` 2-lane/col, zero atomics, zero LDS staging).
+ *   - Phase 7: Exact ascending RouteFold + SharedGateCombine || overlapped `selectMoEIntermediateShardRow` validation.
+ */
+#pragma once
+
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNCompact8.hip.inc"
+
+namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
+{
+    using namespace grouped_verifier;
+
+    __global__ __launch_bounds__(kThreads1024, 1)
+    void groupedVerifierHCFFNM1Q8Kernel(GroupedVerifierHCFFNInvocation inv)
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int H = 2560;
+        constexpr int R = 320;
+        constexpr int E = 512;
+        constexpr int kTopK = 10;
+        constexpr int kGrid = 60;
+        __shared__ alignas(64) std::uint8_t lds_raw[16384];
+
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        const int tid = static_cast<int>(threadIdx.x);
+        const int bid = static_cast<int>(blockIdx.x);
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+        const int lane = tid & 63;
+
+        if (live == 0)
+        {
+            const int col = bid * 64 + lane;
+            if (wave == 0 && bid < 40)
+            {
+                if (inv.routed_out) inv.routed_out[col] = 0.0f;
+                if (inv.shared_output) inv.shared_output[col] = 0.0f;
+                inv.combined_out[col] = 0.0f;
+            }
+            return;
+        }
+
+        const int Fr = __builtin_amdgcn_readfirstlane(inv.routed_intermediate);
+        const int fr_blks = __builtin_amdgcn_readfirstlane(Fr >> 5);
+        const int rt_dn_kp = __builtin_amdgcn_readfirstlane(inv.routed_down_k_partitions);
+        const int rt_dn_bpp = __builtin_amdgcn_readfirstlane((fr_blks + rt_dn_kp - 1) / rt_dn_kp);
+        const int rt_dn_parts = __builtin_amdgcn_readfirstlane((fr_blks + rt_dn_bpp - 1) / rt_dn_bpp);
+        const int Fs = __builtin_amdgcn_readfirstlane(inv.shared_intermediate);
+        const int fs_blks = __builtin_amdgcn_readfirstlane(Fs >> 5);
+        const int fs_dn_kp = __builtin_amdgcn_readfirstlane(inv.shared_down.k_partitions);
+        const int fs_dn_bpp = __builtin_amdgcn_readfirstlane((fs_blks + fs_dn_kp - 1) / fs_dn_kp);
+        const int fs_dn_parts = __builtin_amdgcn_readfirstlane((fs_blks + fs_dn_bpp - 1) / fs_dn_bpp);
+
+        std::size_t hc_tail = 0;
+        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, 1, H, R, hc_tail);
+        const HCFFN1024ScratchLayout sc{hc_sc, hc_tail, 1, H, E, kTopK, Fr, Fs};
+        const auto *rt = fast_cb::uniformPtr(reinterpret_cast<const DeviceMoELayerRuntimeView *>(inv.runtime_layer));
+        const std::uint32_t exec_bank_idx = __builtin_amdgcn_readfirstlane(
+            router_native::runtime_require_decode_execution_bank(rt));
+        const DeviceMoEPlacementBankView *banks = fast_cb::uniformPtr(router_native::runtime_placement_banks(rt));
+        if (!banks)
+            __builtin_trap();
+        const DeviceMoEPlacementBankView &bank = *fast_cb::uniformPtr(&banks[exec_bank_idx]);
+        unsigned bp = 0u;
+
+        // =====================================================================
+        // Phase 1: 4-CTA BranchRMSNorm (row 0, 4 branches), defer trunk/norm writes across Bar 1.
+        // =====================================================================
+        const bool do_norm = (bid < 4);
+        const std::size_t norm_base = static_cast<std::size_t>(bid) * 2560u;
+        float4 def_p4{};
+        float4 def_n4{};
+        if (do_norm)
+        {
+            const float *bg = fast_cb::uniformPtr(inv.hc.norm_gain + norm_base);
+            float *lds_red = reinterpret_cast<float *>(lds_raw);
+            float *lds_vals = reinterpret_cast<float *>(lds_raw + 1024u);
+            auto *lds_vals4 = reinterpret_cast<float4 *>(lds_vals);
+            float4 my_g4{};
+            if (tid < 640)
+            {
+                const uint4 gu = fast_cb::loadG4<false>(bg + (tid << 2));
+                my_g4 = make_float4(__uint_as_float(gu.x), __uint_as_float(gu.y),
+                                    __uint_as_float(gu.z), __uint_as_float(gu.w));
+                if (inv.hc.has_previous_write)
+                {
+                    const float *rb = fast_cb::uniformPtr(inv.hc.prev_write_residual + norm_base);
+                    const float *bb = fast_cb::uniformPtr(inv.hc.prev_write_block);
+                    const uint4 rvu = fast_cb::loadG4<false>(rb + (tid << 2));
+                    const uint4 bvu = fast_cb::loadG4<false>(bb + (tid << 2));
+                    const float gate = qwen4exp::branch_norm_native::residualGate(
+                        __uint_as_float(__builtin_amdgcn_readfirstlane(
+                            fast_cb::loadG32<false>(inv.hc.prev_write_gates + bid))));
+                    def_p4.x = qwen4exp::branch_norm_native::residualValue(__uint_as_float(rvu.x), gate, __uint_as_float(bvu.x));
+                    def_p4.y = qwen4exp::branch_norm_native::residualValue(__uint_as_float(rvu.y), gate, __uint_as_float(bvu.y));
+                    def_p4.z = qwen4exp::branch_norm_native::residualValue(__uint_as_float(rvu.z), gate, __uint_as_float(bvu.z));
+                    def_p4.w = qwen4exp::branch_norm_native::residualValue(__uint_as_float(rvu.w), gate, __uint_as_float(bvu.w));
+                }
+                else
+                {
+                    const uint4 svu = fast_cb::loadG4<false>(fast_cb::uniformPtr(inv.hc.trunk_out + norm_base) + (tid << 2));
+                    def_p4 = make_float4(__uint_as_float(svu.x), __uint_as_float(svu.y),
+                                         __uint_as_float(svu.z), __uint_as_float(svu.w));
+                }
+                lds_vals4[tid] = def_p4;
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            float partial = 0.0f;
+            if (tid < 256)
+            {
+                float v0 = lds_vals[tid + 0 * 256], v1 = lds_vals[tid + 1 * 256];
+                float v2 = lds_vals[tid + 2 * 256], v3 = lds_vals[tid + 3 * 256];
+                float v4 = lds_vals[tid + 4 * 256], v5 = lds_vals[tid + 5 * 256];
+                float v6 = lds_vals[tid + 6 * 256], v7 = lds_vals[tid + 7 * 256];
+                float v8 = lds_vals[tid + 8 * 256], v9 = lds_vals[tid + 9 * 256];
+                asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3), "+v"(v4),
+                                  "+v"(v5), "+v"(v6), "+v"(v7), "+v"(v8), "+v"(v9));
+                partial = fmaf(v0, v0, partial); partial = fmaf(v1, v1, partial);
+                partial = fmaf(v2, v2, partial); partial = fmaf(v3, v3, partial);
+                partial = fmaf(v4, v4, partial); partial = fmaf(v5, v5, partial);
+                partial = fmaf(v6, v6, partial); partial = fmaf(v7, v7, partial);
+                partial = fmaf(v8, v8, partial); partial = fmaf(v9, v9, partial);
+            }
+            (void)qwen4exp::branch_norm_native::squareSum<
+                qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                partial, lds_red, static_cast<unsigned>(tid), tid < 256);
+            if (tid < 640)
+            {
+                const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(
+                    lds_red[0], 2560, inv.hc.hc_eps);
+                def_n4.x = qwen4exp::branch_norm_native::normalizedElement(def_p4.x, inv_rms, my_g4.x);
+                def_n4.y = qwen4exp::branch_norm_native::normalizedElement(def_p4.y, inv_rms, my_g4.y);
+                def_n4.z = qwen4exp::branch_norm_native::normalizedElement(def_p4.z, inv_rms, my_g4.z);
+                def_n4.w = qwen4exp::branch_norm_native::normalizedElement(def_p4.w, inv_rms, my_g4.w);
+                quantizeQuad8LaneExact(
+                    def_n4, sc.hc.normQ8() + norm_base + static_cast<std::size_t>(tid << 2),
+                    sc.hc.normMeta(), (norm_base >> 5) + static_cast<std::size_t>(tid >> 3), tid & 7);
+            }
+        }
+        gridBarrier1024<false>(sc.hc.bar, kGrid, bp, do_norm);
+
+        // =====================================================================
+        // Phase 2: Flush deferred trunk/norm + 15-wave 5x3 Split-P Pipe=3 HC_Down.
+        // =====================================================================
+        if (do_norm && tid < 640)
+        {
+            if (inv.hc.has_previous_write)
+                reinterpret_cast<float4 *>(inv.hc.trunk_out + norm_base)[tid] = def_p4;
+            reinterpret_cast<float4 *>(inv.hc.normalized_out + norm_base)[tid] = def_n4;
+        }
+        {
+            constexpr int kDownStride = 87;
+            const int pc0 = __builtin_amdgcn_readfirstlane((bid * 5120) / kGrid);
+            const int pc1 = __builtin_amdgcn_readfirstlane(((bid + 1) * 5120) / kGrid);
+            const int pc_cnt = pc1 - pc0;
+            const int p_min = __builtin_amdgcn_readfirstlane(pc0 / 320);
+            const int p_max = __builtin_amdgcn_readfirstlane((pc1 - 1) / 320);
+            const int blk_base = p_min * 20;
+            const int blk_cnt = (p_max - p_min + 1) * 20;
+            auto *lds_q8_u4 = reinterpret_cast<uint4 *>(lds_raw);
+            const auto *lds_q8_i4 = reinterpret_cast<const int4 *>(lds_raw);
+            float *lds_sc = reinterpret_cast<float *>(lds_raw + 2048u);
+            float *lds_terms = reinterpret_cast<float *>(lds_raw + 2560u);
+            if (tid < (blk_cnt << 1))
+                lds_q8_u4[tid] = fast_cb::loadG4<false>(
+                    reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(sc.hc.normQ8())) + (blk_base << 1) + tid);
+            if (tid < blk_cnt)
+                lds_sc[tid] = fast_cb::uniformPtr(sc.hc.normMeta())[blk_base + tid].x;
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+            const int lc = lane >> 1;
+            const int hp = lane & 1;
+            const int wg = __builtin_amdgcn_readfirstlane(wave / 3);
+            const int wc = __builtin_amdgcn_readfirstlane(wave % 3);
+            const int pc_loc = (wc << 5) + lc;
+            if (wave < 15 && pc_loc < pc_cnt)
+            {
+                const int pc = pc0 + pc_loc;
+                const int part = pc / 320;
+                const int col = pc - part * 320;
+                const int b_off = (part - p_min) * 20 + (wg << 2);
+                const int g_blk0 = part * 20 + (wg << 2);
+                const auto r_wp = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_down.quantised.payload));
+                const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_down.quantised.scales));
+                auto ld = [&](int j, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
+                    const std::uint32_t lin = static_cast<std::uint32_t>(g_blk0 + j) * 320u + static_cast<std::uint32_t>(col);
+                    wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                    sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
+                };
+                float acc = 0.0f;
+                auto cs = [&](int j, const uint4 &wv, std::uint16_t sv) __attribute__((always_inline)) {
+                    const int4 a0 = lds_q8_i4[((b_off + j) << 1) + hp];
+                    int d = rocm_integer_contract::signedDot4(a0.x, static_cast<int>(wv.x), 0);
+                    d = rocm_integer_contract::signedDot4(a0.y, static_cast<int>(wv.y), d);
+                    d = rocm_integer_contract::signedDot4(a0.z, static_cast<int>(wv.z), d);
+                    d = rocm_integer_contract::signedDot4(a0.w, static_cast<int>(wv.w), d);
+                    const int dm = pairSumXor1Prefix(d);
+                    if (hp == 0)
+                    {
+                        const float term = device_native_quantised_contract::singleScaleBlock(
+                            dm, __half2float(__ushort_as_half(sv)), lds_sc[b_off + j]);
+                        if (wg == 0)
+                            acc = device_fp32_contract::add(acc, term);
+                        else
+                            lds_terms[((wg << 2) + j - 3) * kDownStride + pc_loc] = term;
+                    }
+                };
+                uint4 w0{}, w1{}, w2{};
+                std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
+                ld(0, w0, s0); ld(1, w1, s1); ld(2, w2, s2);
+                cs(0, w0, s0); ld(3, w0, s0);
+                cs(1, w1, s1); cs(2, w2, s2); cs(3, w0, s0);
+                if (wg == 0 && hp == 0)
+                    lds_terms[pc_loc] = acc;
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (tid < pc_cnt)
+            {
+                const float *fp = lds_terms + tid;
+                float s = fp[0];
+#pragma unroll 1
+                for (int k = 1; k < 17; k += 4)
+                {
+                    float v0 = fp[(k + 0) * kDownStride], v1 = fp[(k + 1) * kDownStride];
+                    float v2 = fp[(k + 2) * kDownStride], v3 = fp[(k + 3) * kDownStride];
+                    asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+                    s = device_fp32_contract::add(s, v0); s = device_fp32_contract::add(s, v1);
+                    s = device_fp32_contract::add(s, v2); s = device_fp32_contract::add(s, v3);
+                }
+                sc.hc.hcDownPartials()[pc0 + tid] = s;
+            }
+        }
+        gridBarrier1024<false>(sc.hc.bar, kGrid, bp, true);
+
+        // =====================================================================
+        // Phase 3a: Fold down_partials (CTAs 0..9) || Q8_0 / FP32 Injection (CTAs 10..13).
+        // =====================================================================
+        {
+            float *lds_inj = reinterpret_cast<float *>(lds_raw);
+            if (bid < 10 && tid < 32)
+            {
+                const int col = bid * 32 + tid;
+                const float *dp = fast_cb::uniformPtr(sc.hc.hcDownPartials()) + col;
+                float raw = 0.0f;
+#pragma unroll 1
+                for (int pi = 0; pi < 16; pi += 4)
+                {
+                    float v0 = __uint_as_float(fast_cb::loadG32<false>(dp + (pi + 0) * 320));
+                    float v1 = __uint_as_float(fast_cb::loadG32<false>(dp + (pi + 1) * 320));
+                    float v2 = __uint_as_float(fast_cb::loadG32<false>(dp + (pi + 2) * 320));
+                    float v3 = __uint_as_float(fast_cb::loadG32<false>(dp + (pi + 3) * 320));
+                    asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+                    raw = device_fp32_contract::add(raw, v0); raw = device_fp32_contract::add(raw, v1);
+                    raw = device_fp32_contract::add(raw, v2); raw = device_fp32_contract::add(raw, v3);
+                }
+                if (inv.hc.raw_down_out != nullptr)
+                    inv.hc.raw_down_out[col] = raw;
+                const float scaled = raw * 0.25f;
+                const float val = scaled * (1.0f / (1.0f + expf(-scaled)));
+                if (inv.hc.activated_down_out != nullptr)
+                    inv.hc.activated_down_out[col] = val;
+                quantizeTwoTermBlock32ToGlobal(val, sc.hc, bid, tid);
+            }
+            else if (bid >= 10 && bid < 14 && inv.hc.injection_out != nullptr)
+            {
+                const int col = bid - 10;
+                if (inv.hc.injection.encoding == WeightEncoding::NativeQuantised)
+                {
+                    const auto up_i = fast_cb::hoistUniformPlanes(inv.hc.injection.quantised, 4u);
+                    float b_term = 0.0f;
+                    if (lane < 20)
+                    {
+                        const int b = wave * 20 + lane;
+                        const std::uint32_t lin = static_cast<std::uint32_t>(b) * 4u + static_cast<std::uint32_t>(col);
+                        const uint4 w0 = fast_cb::loadG4<false>(up_i.payload + static_cast<std::size_t>(lin) * 32u);
+                        const uint4 w1 = fast_cb::loadG4<false>(up_i.payload + static_cast<std::size_t>(lin) * 32u + 16u);
+                        const float ws = __half2float(__ushort_as_half(
+                            fast_cb::loadG16<false>(static_cast<const std::uint16_t *>(up_i.scales) + lin)));
+                        const int4 a0 = fast_cb::loadActInt4(sc.hc.normQ8() + static_cast<std::size_t>(b) * 32u);
+                        const int4 a1 = fast_cb::loadActInt4(sc.hc.normQ8() + static_cast<std::size_t>(b) * 32u + 16u);
+                        int d = rocm_integer_contract::signedDot4(a0.x, static_cast<int>(w0.x), 0);
+                        d = rocm_integer_contract::signedDot4(a0.y, static_cast<int>(w0.y), d);
+                        d = rocm_integer_contract::signedDot4(a0.z, static_cast<int>(w0.z), d);
+                        d = rocm_integer_contract::signedDot4(a0.w, static_cast<int>(w0.w), d);
+                        d = rocm_integer_contract::signedDot4(a1.x, static_cast<int>(w1.x), d);
+                        d = rocm_integer_contract::signedDot4(a1.y, static_cast<int>(w1.y), d);
+                        d = rocm_integer_contract::signedDot4(a1.z, static_cast<int>(w1.z), d);
+                        d = rocm_integer_contract::signedDot4(a1.w, static_cast<int>(w1.w), d);
+                        const float as = fast_cb::uniformPtr(sc.hc.normMeta())[b].x;
+                        b_term = device_native_quantised_contract::singleScaleBlock(d, ws, as);
+                    }
+                    if (lane < 20)
+                        lds_inj[wave * 20 + lane] = b_term;
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    if (tid < 16)
+                    {
+                        float psum = 0.0f;
+                        const float *bp_ptr = lds_inj + tid * 20;
+                        for (int j = 0; j < 20; ++j)
+                            psum = device_fp32_contract::add(psum, bp_ptr[j]);
+                        lds_inj[320 + tid] = psum;
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    if (tid == 0)
+                    {
+                        float tot = 0.0f;
+                        for (int pi = 0; pi < 16; ++pi)
+                            tot = device_fp32_contract::add(tot, lds_inj[320 + pi]);
+                        inv.hc.injection_out[col] = tot;
+                    }
+                }
+                else if (inv.hc.injection.encoding == WeightEncoding::FP32)
+                {
+                    if (tid < 256)
+                    {
+                        const float *x_g = fast_cb::uniformPtr(inv.hc.normalized_out);
+                        const float *w_g = fast_cb::uniformPtr(
+                            static_cast<const float *>(inv.hc.injection.floating_weights) +
+                            static_cast<std::size_t>(col) * 10240u);
+                        float partial = 0.0f;
+#pragma unroll 1
+                        for (int base = 0; base < 10240; base += 2048)
+                        {
+                            float xv[8], wv[8];
+#pragma unroll
+                            for (int p = 0; p < 8; ++p)
+                            {
+                                const int idx = base + p * 256 + tid;
+                                xv[p] = __uint_as_float(fast_cb::loadG32<false>(x_g + idx));
+                                wv[p] = __uint_as_float(fast_cb::loadG32<false>(w_g + idx));
+                            }
+#pragma unroll
+                            for (int p = 0; p < 8; ++p)
+                                partial += xv[p] * wv[p];
+                        }
+                        lds_inj[tid] = partial;
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    if (wave == 0)
+                    {
+                        float v = (lds_inj[lane] + lds_inj[lane + 128]) +
+                                  (lds_inj[lane + 64] + lds_inj[lane + 192]);
+#pragma unroll
+                        for (unsigned stride = 32u; stride > 0u; stride >>= 1u)
+                        {
+                            const float partner = __shfl_down(v, stride, 64);
+                            if (static_cast<unsigned>(lane) < stride)
+                                v += partner;
+                        }
+                        if (lane == 0)
+                            inv.hc.injection_out[col] = v;
+                    }
+                }
+            }
+            gridBarrier1024<false>(sc.hc.bar, kGrid, bp, bid < 14);
+        }
+
+        // =====================================================================
+        // Phase 3b: 80-block Q8-aligned 8-wave Pipe=3 HC_Up + ResidualRead + fused MixedQ8.
+        // =====================================================================
+        {
+            auto *lds_p_u4 = reinterpret_cast<uint4 *>(lds_raw);
+            auto *lds_r_u4 = reinterpret_cast<uint4 *>(lds_raw + 320u);
+            const auto *lds_p_i4 = reinterpret_cast<const int4 *>(lds_raw);
+            const auto *lds_r_i4 = reinterpret_cast<const int4 *>(lds_raw + 320u);
+            float *lds_ps = reinterpret_cast<float *>(lds_raw + 640u);
+            float *lds_rs = reinterpret_cast<float *>(lds_raw + 704u);
+            float *lds_logits = reinterpret_cast<float *>(lds_raw + 768u);
+            if (tid < 20)
+            {
+                lds_p_u4[tid] = fast_cb::loadG4<false>(
+                    reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(sc.hc.downP())) + tid);
+                lds_r_u4[tid] = fast_cb::loadG4<false>(
+                    reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(sc.hc.downR())) + tid);
+            }
+            if (tid < 10)
+            {
+                lds_ps[tid] = fast_cb::uniformPtr(sc.hc.downPMeta())[tid].x;
+                lds_rs[tid] = fast_cb::uniformPtr(sc.hc.downRMeta())[tid].x;
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            const int blk0 = __builtin_amdgcn_readfirstlane(bid + ((bid + 2) / 3));
+            const int n_blks = __builtin_amdgcn_readfirstlane(((bid % 3) == 0) ? 2 : 1);
+            const int ch0 = blk0 << 5;
+            const int n_ch = n_blks << 5;
+            const int br = __builtin_amdgcn_readfirstlane(wave >> 1);
+            const int wc = __builtin_amdgcn_readfirstlane(wave & 1);
+            if (wave < 8 && wc < n_blks)
+            {
+                const int lc = lane >> 1;
+                const int hp = lane & 1;
+                const int col = br * H + ch0 + (wc << 5) + lc;
+                const auto r_wp = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_up.quantised.payload));
+                const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_up.quantised.scales));
+                auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
+                    const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 10240u + static_cast<std::uint32_t>(col);
+                    wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                    sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
+                };
+                float sp = 0.0f, sr = 0.0f;
+                auto cs = [&](int bk, const uint4 &wv, std::uint16_t sv) __attribute__((always_inline)) {
+                    const float wsf = __half2float(__ushort_as_half(sv));
+                    const int w0 = static_cast<int>(wv.x), w1 = static_cast<int>(wv.y);
+                    const int w2 = static_cast<int>(wv.z), w3 = static_cast<int>(wv.w);
+                    const int4 pa = lds_p_i4[(bk << 1) + hp];
+                    int dp = rocm_integer_contract::signedDot4(pa.x, w0, 0);
+                    dp = rocm_integer_contract::signedDot4(pa.y, w1, dp);
+                    dp = rocm_integer_contract::signedDot4(pa.z, w2, dp);
+                    dp = rocm_integer_contract::signedDot4(pa.w, w3, dp);
+                    const int4 ra = lds_r_i4[(bk << 1) + hp];
+                    int dq = rocm_integer_contract::signedDot4(ra.x, w0, 0);
+                    dq = rocm_integer_contract::signedDot4(ra.y, w1, dq);
+                    dq = rocm_integer_contract::signedDot4(ra.z, w2, dq);
+                    dq = rocm_integer_contract::signedDot4(ra.w, w3, dq);
+                    const int dpm = pairSumXor1Prefix(dp);
+                    const int dqm = pairSumXor1Prefix(dq);
+                    if (hp == 0)
+                    {
+                        sp = device_fp32_contract::add(sp, device_native_quantised_contract::singleScaleBlock(dpm, wsf, lds_ps[bk]));
+                        sr = device_fp32_contract::add(sr, device_native_quantised_contract::singleScaleBlock(dqm, wsf, lds_rs[bk]));
+                    }
+                };
+                uint4 w0{}, w1{}, w2{};
+                std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
+                ld(0, w0, s0); ld(1, w1, s1);
+#pragma unroll 1
+                for (int b = 0; b < 6; b += 3)
+                {
+                    ld(b + 2, w2, s2); cs(b + 0, w0, s0);
+                    ld(b + 3, w0, s0); cs(b + 1, w1, s1);
+                    ld(b + 4, w1, s1); cs(b + 2, w2, s2);
+                }
+                ld(8, w2, s2); cs(6, w0, s0);
+                ld(9, w0, s0); cs(7, w1, s1);
+                cs(8, w2, s2); cs(9, w0, s0);
+                if (hp == 0)
+                {
+                    const float lg_v = device_fp32_contract::add(sp, sr);
+                    lds_logits[br * n_ch + (wc << 5) + lc] = lg_v;
+                    if (inv.hc.read_logits_out != nullptr)
+                        inv.hc.read_logits_out[col] = lg_v;
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            const int sg = tid >> 5;
+            const int wl = tid & 31;
+            if (sg < n_blks)
+            {
+                const int c = (sg << 5) | wl;
+                const int ch = ch0 + c;
+                const float *nr = inv.hc.normalized_out + ch;
+                float n0 = __uint_as_float(fast_cb::loadG32<false>(nr));
+                float n1 = __uint_as_float(fast_cb::loadG32<false>(nr + 2560));
+                float n2 = __uint_as_float(fast_cb::loadG32<false>(nr + 5120));
+                float n3 = __uint_as_float(fast_cb::loadG32<false>(nr + 7680));
+                asm volatile("" : "+v"(n0), "+v"(n1), "+v"(n2), "+v"(n3));
+                float m = 0.0f;
+                m = appendReadBranch0ULP(m, lds_logits[0 * n_ch + c], n0);
+                m = appendReadBranch0ULP(m, lds_logits[1 * n_ch + c], n1);
+                m = appendReadBranch0ULP(m, lds_logits[2 * n_ch + c], n2);
+                m = appendReadBranch0ULP(m, lds_logits[3 * n_ch + c], n3);
+                m *= 0.25f;
+                inv.hc.mixed_out[ch] = m;
+                quantizeBlock32Exact<false>(m, sc.hc.mixed_q8, sc.hc.mixed_meta,
+                                            static_cast<std::size_t>(ch), static_cast<std::size_t>(blk0 + sg));
+            }
+            gridBarrier1024<false>(sc.hc.bar, kGrid, bp, true);
+            __asm__ volatile("s_dcache_inv" ::: "memory");
+        }
+
+        // =====================================================================
+        // Phase 4a: Single-Stage 10 KB LDS Router (`512x2560` FP32) || SharedGateScalar on CTA 0 waves 12..15.
+        // =====================================================================
+        {
+            auto *lds_x4 = reinterpret_cast<float4 *>(lds_raw);
+            float *sg_lds = reinterpret_cast<float *>(lds_raw + 10240u);
+            const auto *x_src4 = reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(inv.hc.mixed_out));
+            if (tid < 640)
+            {
+                const uint4 xv = fast_cb::loadG4<false>(x_src4 + tid);
+                lds_x4[tid] = make_float4(__uint_as_float(xv.x), __uint_as_float(xv.y),
+                                          __uint_as_float(xv.z), __uint_as_float(xv.w));
+            }
+            if (bid == 0 && tid == 0)
+                reinterpret_cast<std::uint32_t *>(sg_lds + 4)[0] = 0u;
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+            const int e0 = __builtin_amdgcn_readfirstlane((bid * E) / kGrid);
+            const int e1 = __builtin_amdgcn_readfirstlane(((bid + 1) * E) / kGrid);
+            const int e = e0 + wave;
+            if (e < e1)
+            {
+                const float *w_row = fast_cb::uniformPtr(
+                    static_cast<const float *>(inv.router_weights.floating_weights) +
+                    static_cast<std::size_t>(e) * 2560u);
+                const auto r_w = fast_cb::makeSlcBufferRsrc(w_row);
+                const std::uint32_t voff = static_cast<std::uint32_t>(lane) << 4u;
+                float sum0 = 0.0f, sum1 = 0.0f;
+                auto accF4 = [&](float &dst, int off, const uint4 &w) __attribute__((always_inline)) {
+                    const float4 xv = lds_x4[off];
+                    dst += xv.x * __uint_as_float(w.x) + xv.y * __uint_as_float(w.y) +
+                           xv.z * __uint_as_float(w.z) + xv.w * __uint_as_float(w.w);
+                };
+                uint4 w0 = fast_cb::loadBufNt4(r_w, voff, 0u);
+                uint4 w1 = fast_cb::loadBufNt4(r_w, voff, 1024u);
+                uint4 w2 = fast_cb::loadBufNt4(r_w, voff, 2048u);
+                accF4(sum0, lane, w0); w0 = fast_cb::loadBufNt4(r_w, voff, 3072u);
+                accF4(sum1, 64 + lane, w1); w1 = fast_cb::loadBufNt4(r_w, voff, 4096u);
+                accF4(sum0, 128 + lane, w2); w2 = fast_cb::loadBufNt4(r_w, voff, 5120u);
+                accF4(sum1, 192 + lane, w0); w0 = fast_cb::loadBufNt4(r_w, voff, 6144u);
+                accF4(sum0, 256 + lane, w1); w1 = fast_cb::loadBufNt4(r_w, voff, 7168u);
+                accF4(sum1, 320 + lane, w2); w2 = fast_cb::loadBufNt4(r_w, voff, 8192u);
+                accF4(sum0, 384 + lane, w0); w0 = fast_cb::loadBufNt4(r_w, voff, 9216u);
+                accF4(sum1, 448 + lane, w1);
+                accF4(sum0, 512 + lane, w2);
+                accF4(sum1, 576 + lane, w0);
+                const float sr0 = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum0);
+                const float sr1 = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum1);
+                if (lane == 0)
+                    sc.routerLogits()[e] = sr0 + sr1;
+            }
+            else if (bid == 0 && wave >= 12)
+            {
+                const int w4 = wave - 12;
+                const int t256 = (w4 << 6) | lane;
+                const auto *g4 = reinterpret_cast<const float4 *>(fast_cb::uniformPtr(inv.shared_gate_inp));
+                float sum = 0.0f;
+                for (int i = t256; i < 640; i += 256)
+                {
+                    const float4 xv = lds_x4[i];
+                    const float4 gv = g4[i];
+                    sum += xv.x * gv.x + xv.y * gv.y + xv.z * gv.z + xv.w * gv.w;
+                }
+                sum = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum);
+                if (lane == 0)
+                    sg_lds[w4] = sum;
+                __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                unsigned arr = 0u;
+                if (lane == 0)
+                    arr = atomicAdd(reinterpret_cast<std::uint32_t *>(sg_lds + 4), 1u);
+                if (__builtin_amdgcn_readfirstlane(arr) == 3u)
+                {
+                    float tot = (lane < 4) ? sg_lds[lane] : 0.0f;
+                    tot = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(tot);
+                    if (lane == 0)
+                        sc.sharedGateVals()[0] = 1.0f / (1.0f + expf(-tot));
+                }
+            }
+            gridBarrier1024<false>(sc.hc.bar, kGrid, bp, true);
+        }
+
+        // Helper for 16-wave (8 Gate + 8 Up) True-SMEM-A 2-lane/col Pipe=2 32-col Gate/Up tile!
+        const auto *mixed_aqi = reinterpret_cast<const int4 *>(fast_cb::uniformPtr(sc.hc.mixed_q8));
+        const float2 *mixed_ameta = fast_cb::uniformPtr(sc.hc.mixed_meta);
+        const int lc = lane >> 1;
+        const int hp = lane & 1;
+
+        auto runGateUpPair32 = [&](
+            const DeviceNativeQuantisedMatrixDesc &wg,
+            const DeviceNativeQuantisedMatrixDesc &wu,
+            int N_cols,
+            int col_base,
+            float *lds_fold,
+            auto &&store_fn) __attribute__((always_inline)) {
+            const int is_up = __builtin_amdgcn_readfirstlane(wave >> 3);
+            const int gw = __builtin_amdgcn_readfirstlane(wave & 7);
+            const auto up = fast_cb::hoistUniformPlanes(is_up ? wu : wg, static_cast<std::uint32_t>(N_cols));
+            const auto r_wp = fast_cb::makeSlcBufferRsrc(up.payload);
+            const auto r_ws = fast_cb::makeSlcBufferRsrc(up.scales);
+            const int col = col_base + lc;
+            auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
+                const std::uint32_t lin = static_cast<std::uint32_t>(bk) * up.n + static_cast<std::uint32_t>(col);
+                wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
+            };
+            auto cs = [&](int bk, const uint4 &wv, std::uint16_t sv, float &acc) __attribute__((always_inline)) {
+                const int4 lo = mixed_aqi[bk << 1];
+                const int4 hi = mixed_aqi[(bk << 1) | 1];
+                const int a0 = hp ? hi.x : lo.x, a1 = hp ? hi.y : lo.y;
+                const int a2 = hp ? hi.z : lo.z, a3 = hp ? hi.w : lo.w;
+                int d = rocm_integer_contract::signedDot4(a0, static_cast<int>(wv.x), 0);
+                d = rocm_integer_contract::signedDot4(a1, static_cast<int>(wv.y), d);
+                d = rocm_integer_contract::signedDot4(a2, static_cast<int>(wv.z), d);
+                d = rocm_integer_contract::signedDot4(a3, static_cast<int>(wv.w), d);
+                const int dm = pairSumXor1Prefix(d);
+                if (hp == 0)
+                {
+                    acc = device_fp32_contract::add(
+                        acc, device_native_quantised_contract::singleScaleBlock(
+                                 dm, __half2float(__ushort_as_half(sv)), mixed_ameta[bk].x));
+                }
+            };
+            const int b0 = gw * 10;
+            uint4 w0{}, w1{};
+            std::uint16_t s0 = 0u, s1 = 0u;
+            ld(b0 + 0, w0, s0);
+            float acc0 = 0.0f, acc1 = 0.0f;
+            ld(b0 + 1, w1, s1); cs(b0 + 0, w0, s0, acc0);
+            ld(b0 + 2, w0, s0); cs(b0 + 1, w1, s1, acc0);
+            ld(b0 + 3, w1, s1); cs(b0 + 2, w0, s0, acc0);
+            ld(b0 + 4, w0, s0); cs(b0 + 3, w1, s1, acc0);
+            ld(b0 + 5, w1, s1); cs(b0 + 4, w0, s0, acc0);
+            ld(b0 + 6, w0, s0); cs(b0 + 5, w1, s1, acc1);
+            ld(b0 + 7, w1, s1); cs(b0 + 6, w0, s0, acc1);
+            ld(b0 + 8, w0, s0); cs(b0 + 7, w1, s1, acc1);
+            ld(b0 + 9, w1, s1); cs(b0 + 8, w0, s0, acc1);
+            cs(b0 + 9, w1, s1, acc1);
+            if (hp == 0)
+            {
+                lds_fold[(is_up * 16 + gw * 2 + 0) * 32 + lc] = acc0;
+                lds_fold[(is_up * 16 + gw * 2 + 1) * 32 + lc] = acc1;
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (tid < 32)
+            {
+                float gv = 0.0f, uv = 0.0f;
+#pragma unroll
+                for (int pi = 0; pi < 16; ++pi)
+                {
+                    gv = device_fp32_contract::add(gv, lds_fold[pi * 32 + tid]);
+                    uv = device_fp32_contract::add(uv, lds_fold[(16 + pi) * 32 + tid]);
+                }
+                store_fn(tid, gv, uv);
+            }
+        };
+
+        // =====================================================================
+        // Phase 4b: Exact 512-Expert Top-K (CTA 0) || Overlapped SharedGU + SwiGLU+Q8 (CTAs 1..fs_blks).
+        // =====================================================================
+        if (bid == 0)
+        {
+            auto *lds_mask_all = reinterpret_cast<std::uint32_t *>(lds_raw);
+            auto *lds_slot_eid = reinterpret_cast<std::int32_t *>(lds_raw + 64u);
+            auto *lds_slot_loc = reinterpret_cast<std::uint8_t *>(lds_raw + 128u);
+            float *lds_row_p = reinterpret_cast<float *>(lds_raw + 256u);
+            if (tid < 16)
+                lds_mask_all[tid] = 0u;
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (wave == 0)
+            {
+                selectExact512Wave1PerRow(
+                    sc.routerLogits(), 0, kTopK, inv.norm_topk_prob, rt, bank,
+                    inv.routing_indices_out, inv.routing_weights_out,
+                    sc.slotExpertId(), sc.slotWeight(), sc.slotIsLocal(),
+                    lds_slot_eid, lds_slot_loc, lds_row_p);
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (tid < kTopK)
+            {
+                const int eid = lds_slot_eid[tid];
+                atomicOr(&lds_mask_all[eid >> 5], 1u << (eid & 31));
+                const std::uint8_t is_loc = (fast_cb::uniformPtr(bank.local_compute_mask)[eid] != 0u)
+                                                ? std::uint8_t{1}
+                                                : std::uint8_t{0};
+                sc.slotIsLocal()[tid] = is_loc;
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (tid < 16)
+                reinterpret_cast<std::uint32_t *>(sc.routerLogits())[tid] = lds_mask_all[tid];
+        }
+        else if (bid <= fs_blks)
+        {
+            const int pair = bid - 1;
+            const int col_base = pair << 5;
+            runGateUpPair32(
+                inv.shared_gate.quantised, inv.shared_up.quantised, Fs, col_base,
+                reinterpret_cast<float *>(lds_raw),
+                [&](int c32, float gv, float uv) __attribute__((always_inline)) {
+                    const std::size_t off = static_cast<std::size_t>(col_base + c32);
+                    if (inv.shared_gate_scratch) inv.shared_gate_scratch[off] = gv;
+                    if (inv.shared_up_scratch) inv.shared_up_scratch[off] = uv;
+                    const float sw = rocm::decode_equivalent::swigluValue(gv, uv);
+                    quantizeBlock32MoE1024(sw, sc.sharedQ8(), sc.sharedMeta(), off, static_cast<std::size_t>(pair));
+                });
+        }
+        gridBarrier1024<false>(sc.hc.bar, kGrid, bp, bid <= fs_blks);
+        __asm__ volatile("s_dcache_inv" ::: "memory");
+
+        // =====================================================================
+        // Phase 5: True-SMEM-A RoutedGU + fused SwiGLU+Q8 (`10 * fr_blks` 32-col pairs across 60 CTAs).
+        // =====================================================================
+        {
+            const int total_rt_pairs = kTopK * fr_blks;
+            for (int rp = bid; rp < total_rt_pairs; rp += kGrid)
+            {
+                const int slot = __builtin_amdgcn_readfirstlane(rp / fr_blks);
+                const int pair = __builtin_amdgcn_readfirstlane(rp - slot * fr_blks);
+                const std::uint8_t is_loc = __builtin_amdgcn_readfirstlane(
+                    static_cast<std::uint8_t>(fast_cb::uniformPtr(sc.slotIsLocal())[slot]));
+                if (is_loc != 0u)
+                {
+                    const int eid = __builtin_amdgcn_readfirstlane(fast_cb::uniformPtr(sc.slotExpertId())[slot]);
+                    const auto &ed = *fast_cb::uniformPtr(&bank.experts[eid]);
+                    const int col_base = pair << 5;
+                    runGateUpPair32(
+                        ed.gate, ed.up, Fr, col_base,
+                        reinterpret_cast<float *>(lds_raw),
+                        [&](int c32, float gv, float uv) __attribute__((always_inline)) {
+                            const float sw = rocm::decode_equivalent::swigluValue(gv, uv);
+                            const std::size_t eoff = static_cast<std::size_t>(slot * Fr + col_base + c32);
+                            const std::size_t boff = static_cast<std::size_t>(slot * fr_blks + pair);
+                            quantizeBlock32MoE1024(sw, sc.routedQ8(), sc.routedMeta(), eoff, boff);
+                        });
+                }
+                if (rp + kGrid < total_rt_pairs)
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            }
+            gridBarrier1024<false>(sc.hc.bar, kGrid, bp, bid < total_rt_pairs);
+            __asm__ volatile("s_dcache_inv" ::: "memory");
+        }
+
+        // =====================================================================
+        // Phase 6: 960-Wave Static True-SMEM-A SharedDown (waves 0..79) + RoutedDown (waves 80..879).
+        // =====================================================================
+        {
+            const int w_gid = __builtin_amdgcn_readfirstlane(wave * kGrid + bid);
+            if (w_gid < 80)
+            {
+                const int col = (w_gid << 5) + lc;
+                const auto up_d = fast_cb::hoistUniformPlanes(inv.shared_down.quantised, 2560u);
+                const auto r_wp = fast_cb::makeSlcBufferRsrc(up_d.payload);
+                const auto r_ws = fast_cb::makeSlcBufferRsrc(up_d.scales);
+                const auto *sh_aqi = reinterpret_cast<const int4 *>(fast_cb::uniformPtr(sc.sharedQ8()));
+                const float2 *sh_ameta = fast_cb::uniformPtr(sc.sharedMeta());
+                float raw = 0.0f;
+#pragma unroll 1
+                for (int pi = 0; pi < fs_dn_parts; ++pi)
+                {
+                    const int b0 = pi * fs_dn_bpp;
+                    const int b1 = (b0 + fs_dn_bpp < fs_blks) ? (b0 + fs_dn_bpp) : fs_blks;
+                    float part = 0.0f;
+                    for (int bk = b0; bk < b1; ++bk)
+                    {
+                        const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 2560u + static_cast<std::uint32_t>(col);
+                        const uint4 wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                        const std::uint16_t sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
+                        const int4 lo = sh_aqi[bk << 1];
+                        const int4 hi = sh_aqi[(bk << 1) | 1];
+                        const int a0 = hp ? hi.x : lo.x, a1 = hp ? hi.y : lo.y;
+                        const int a2 = hp ? hi.z : lo.z, a3 = hp ? hi.w : lo.w;
+                        int d = rocm_integer_contract::signedDot4(a0, static_cast<int>(wv.x), 0);
+                        d = rocm_integer_contract::signedDot4(a1, static_cast<int>(wv.y), d);
+                        d = rocm_integer_contract::signedDot4(a2, static_cast<int>(wv.z), d);
+                        d = rocm_integer_contract::signedDot4(a3, static_cast<int>(wv.w), d);
+                        const int dm = pairSumXor1Prefix(d);
+                        if (hp == 0)
+                        {
+                            part = device_fp32_contract::add(
+                                part, device_native_quantised_contract::singleScaleBlock(
+                                          dm, __half2float(__ushort_as_half(sv)), sh_ameta[bk].x));
+                        }
+                    }
+                    if (hp == 0)
+                        raw = device_fp32_contract::add(raw, part);
+                }
+                if (hp == 0)
+                {
+                    sc.sharedRaw()[col] = rocm_native_quantised_accumulate_rn(
+                        0.0f, rocm_native_quantised_weight_route_rn(1.0f, raw));
+                }
+            }
+            else if (w_gid < 880)
+            {
+                const int rt_idx = w_gid - 80;
+                const int slot = __builtin_amdgcn_readfirstlane(rt_idx / 80);
+                const int tile = __builtin_amdgcn_readfirstlane(rt_idx - slot * 80);
+                const std::uint8_t is_loc = __builtin_amdgcn_readfirstlane(
+                    static_cast<std::uint8_t>(fast_cb::uniformPtr(sc.slotIsLocal())[slot]));
+                if (is_loc != 0u)
+                {
+                    const int eid = __builtin_amdgcn_readfirstlane(fast_cb::uniformPtr(sc.slotExpertId())[slot]);
+                    const float wt = __uint_as_float(__builtin_amdgcn_readfirstlane(
+                        __float_as_uint(fast_cb::uniformPtr(sc.slotWeight())[slot])));
+                    const auto &ed = *fast_cb::uniformPtr(&bank.experts[eid]);
+                    const auto up_d = fast_cb::hoistUniformPlanes(ed.down, 2560u);
+                    const auto r_wp = fast_cb::makeSlcBufferRsrc(up_d.payload);
+                    const auto r_ws = fast_cb::makeSlcBufferRsrc(up_d.scales);
+                    const auto *rt_aqi = reinterpret_cast<const int4 *>(
+                        fast_cb::uniformPtr(sc.routedQ8()) + static_cast<std::size_t>(slot * Fr));
+                    const float2 *rt_ameta = fast_cb::uniformPtr(sc.routedMeta()) + static_cast<std::size_t>(slot * fr_blks);
+                    const int col = (tile << 5) + lc;
+                    auto ld = [&](int bk, uint4 &wv, std::uint16_t &sv) __attribute__((always_inline)) {
+                        const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 2560u + static_cast<std::uint32_t>(col);
+                        wv = fast_cb::loadBufNt4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp) << 4u));
+                        sv = fast_cb::loadBufSlc16(r_ws, lin << 1u);
+                    };
+                    float raw = 0.0f;
+                    auto cs = [&](int bk, const uint4 &wv, std::uint16_t sv, float &dst) __attribute__((always_inline)) {
+                        const int4 lo = rt_aqi[bk << 1];
+                        const int4 hi = rt_aqi[(bk << 1) | 1];
+                        const int a0 = hp ? hi.x : lo.x, a1 = hp ? hi.y : lo.y;
+                        const int a2 = hp ? hi.z : lo.z, a3 = hp ? hi.w : lo.w;
+                        int d = rocm_integer_contract::signedDot4(a0, static_cast<int>(wv.x), 0);
+                        d = rocm_integer_contract::signedDot4(a1, static_cast<int>(wv.y), d);
+                        d = rocm_integer_contract::signedDot4(a2, static_cast<int>(wv.z), d);
+                        d = rocm_integer_contract::signedDot4(a3, static_cast<int>(wv.w), d);
+                        const int dm = pairSumXor1Prefix(d);
+                        if (hp == 0)
+                        {
+                            dst = device_fp32_contract::add(
+                                dst, device_native_quantised_contract::singleScaleBlock(
+                                         dm, __half2float(__ushort_as_half(sv)), rt_ameta[bk].x));
+                        }
+                    };
+                    if (__builtin_expect(fr_blks == 5 && rt_dn_bpp == 1, 1))
+                    {
+                        uint4 w0{}, w1{}, w2{};
+                        std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
+                        ld(0, w0, s0); ld(1, w1, s1); ld(2, w2, s2);
+                        cs(0, w0, s0, raw); ld(3, w0, s0);
+                        cs(1, w1, s1, raw); ld(4, w1, s1);
+                        cs(2, w2, s2, raw); cs(3, w0, s0, raw); cs(4, w1, s1, raw);
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (int pi = 0; pi < rt_dn_parts; ++pi)
+                        {
+                            const int b0 = pi * rt_dn_bpp;
+                            const int b1 = (b0 + rt_dn_bpp < fr_blks) ? (b0 + rt_dn_bpp) : fr_blks;
+                            float part = 0.0f;
+                            for (int bk = b0; bk < b1; ++bk)
+                            {
+                                uint4 wv{}; std::uint16_t sv = 0u;
+                                ld(bk, wv, sv);
+                                cs(bk, wv, sv, part);
+                            }
+                            if (hp == 0)
+                                raw = device_fp32_contract::add(raw, part);
+                        }
+                    }
+                    if (hp == 0)
+                    {
+                        inv.route_partials[static_cast<std::size_t>(slot) * 2560u + static_cast<std::size_t>(col)] =
+                            rocm_native_quantised_weight_route_rn(wt, raw);
+                    }
+                }
+            }
+            gridBarrier1024<false>(sc.hc.bar, kGrid, bp, true);
+        }
+
+        // =====================================================================
+        // Phase 7: Ascending RouteFold + SharedGateCombine (CTAs 0..39 wave 0) || shard check (waves 4..7).
+        // =====================================================================
+        if (wave >= 4 && wave < 8)
+        {
+            const auto *g_mask_all = fast_cb::uniformPtr(reinterpret_cast<const std::uint32_t *>(sc.routerLogits()));
+            const auto &binding = *fast_cb::uniformPtr(&rt->intermediate_shard);
+            const int participant_id = __builtin_amdgcn_readfirstlane(
+                static_cast<int>(*fast_cb::uniformPtr(&rt->participant_id)));
+            const std::uint8_t *local_mask_ptr = fast_cb::uniformPtr(bank.local_compute_mask);
+            const int eid = bid + (((wave - 4) << 6) | lane) * kGrid;
+            if (eid < E)
+            {
+                const std::uint32_t mw = g_mask_all[eid >> 5];
+                if ((mw >> (eid & 31)) & 1u)
+                {
+                    MoEIntermediateShardRowSelection sel{};
+                    [[clang::always_inline]] sel = selectMoEIntermediateShardRow(binding, bank, eid, participant_id);
+                    const bool expect_loc = (local_mask_ptr[eid] != 0u);
+                    if (sel.disposition == MoEIntermediateShardRowDisposition::Invalid ||
+                        (sel.disposition == MoEIntermediateShardRowDisposition::Local) != expect_loc)
+                        __builtin_trap();
+                }
+            }
+        }
+        else if (wave == 0 && bid < 40)
+        {
+            const int col = bid * 64 + lane;
+            const std::uint8_t *slot_loc = fast_cb::uniformPtr(sc.slotIsLocal());
+            const float sh_raw_v = __uint_as_float(fast_cb::loadG32<false>(fast_cb::uniformPtr(sc.sharedRaw()) + col));
+            const float sh_gate_v = __uint_as_float(__builtin_amdgcn_readfirstlane(
+                __float_as_uint(fast_cb::uniformPtr(sc.sharedGateVals())[0])));
+            std::uint32_t loc_mask = 0u;
+#pragma unroll
+            for (int route = 0; route < kTopK; ++route)
+            {
+                if (__builtin_amdgcn_readfirstlane(slot_loc[route]) != 0u)
+                    loc_mask |= (1u << static_cast<unsigned>(route));
+            }
+            const float *rp_base = inv.route_partials + static_cast<std::size_t>(col);
+            auto loadRoute = [&](int rt_i) __attribute__((always_inline)) -> float {
+                return ((loc_mask >> static_cast<unsigned>(rt_i)) & 1u)
+                    ? __uint_as_float(fast_cb::loadG32<false>(rp_base + static_cast<std::size_t>(rt_i) * 2560u))
+                    : 0.0f;
+            };
+            float routed = 0.0f;
+            {
+                float c0 = loadRoute(0), c1 = loadRoute(1), c2 = loadRoute(2), c3 = loadRoute(3);
+                asm volatile("" : "+v"(c0), "+v"(c1), "+v"(c2), "+v"(c3));
+                routed = rocm_native_quantised_accumulate_rn(routed, c0);
+                routed = rocm_native_quantised_accumulate_rn(routed, c1);
+                routed = rocm_native_quantised_accumulate_rn(routed, c2);
+                routed = rocm_native_quantised_accumulate_rn(routed, c3);
+            }
+            {
+                float c4 = loadRoute(4), c5 = loadRoute(5), c6 = loadRoute(6), c7 = loadRoute(7);
+                asm volatile("" : "+v"(c4), "+v"(c5), "+v"(c6), "+v"(c7));
+                routed = rocm_native_quantised_accumulate_rn(routed, c4);
+                routed = rocm_native_quantised_accumulate_rn(routed, c5);
+                routed = rocm_native_quantised_accumulate_rn(routed, c6);
+                routed = rocm_native_quantised_accumulate_rn(routed, c7);
+            }
+            {
+                float c8 = loadRoute(8), c9 = loadRoute(9);
+                asm volatile("" : "+v"(c8), "+v"(c9));
+                routed = rocm_native_quantised_accumulate_rn(routed, c8);
+                routed = rocm_native_quantised_accumulate_rn(routed, c9);
+            }
+            const float sh_gated = device_fp32_contract::multiply(sh_gate_v, sh_raw_v);
+            if (inv.routed_out) inv.routed_out[col] = routed;
+            if (inv.shared_output) inv.shared_output[col] = sh_gated;
+            inv.combined_out[col] = device_fp32_contract::add(routed, sh_gated);
+        }
+#else
+        (void)inv;
+        __builtin_trap();
+#endif
+    }
+} // namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail

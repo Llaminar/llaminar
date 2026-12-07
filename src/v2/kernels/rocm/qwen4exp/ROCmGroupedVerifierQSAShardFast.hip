@@ -38,4 +38,14 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         if (wo == 5)  return reinterpret_cast<const void *>(groupedVerifierQSAPostCompact8Kernel<5>);
         return nullptr;
     }
+
+    const void *getDenseFAM1PreVerifierKernelFast() noexcept
+    {
+        return reinterpret_cast<const void *>(groupedVerifierDenseFAM1Kernel);
+    }
+
+    const void *getDenseFAM1PostVerifierKernelFast() noexcept
+    {
+        return reinterpret_cast<const void *>(groupedVerifierDenseFAPostM1Kernel);
+    }
 } // namespace llaminar2::rocm::grouped_verifier_qsa::detail

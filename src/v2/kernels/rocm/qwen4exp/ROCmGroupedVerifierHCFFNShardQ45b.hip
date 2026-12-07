@@ -1,8 +1,13 @@
 /** @file ROCmGroupedVerifierHCFFNShardQ45b.hip — Q5_1/Q8_0 gate/up + Q5_1/Q8_0/Q6_K down fast shard. */
-#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNCompact8.hip.inc"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Q8.hip.inc"
 
 namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 {
+    const void *getHCFFNVerifierM1Q8KernelFast() noexcept
+    {
+        return reinterpret_cast<const void *>(groupedVerifierHCFFNM1Q8Kernel);
+    }
+
     const void *getHCFFNVerifierKernelShardQ45b(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept
     {
         if (sh_gu == 19 && sh_dn == 19)

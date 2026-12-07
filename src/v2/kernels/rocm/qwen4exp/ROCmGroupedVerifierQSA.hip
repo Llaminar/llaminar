@@ -19,6 +19,8 @@ namespace detail
     const void *getQSAPostVerifierKernelFast(int wo) noexcept;
     const void *getQSAPreVerifierCompact8KernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierCompact8KernelFast(int wo) noexcept;
+    const void *getDenseFAM1PreVerifierKernelFast() noexcept;
+    const void *getDenseFAM1PostVerifierKernelFast() noexcept;
     const void *getQSAPreVerifierKernelGen() noexcept;
     const void *getQSAPostVerifierKernelGen() noexcept;
 } // namespace detail
@@ -103,9 +105,12 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
     int warp_size = 0;
+    int arch_major = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
     if (st == hipSuccess)
         st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+    if (st == hipSuccess)
+        st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
 
     GroupedVerifierQSAPreInvocation bound = invocation;
     if (bound.hc.optional_read_logits_omittable && !uses_gen &&
@@ -114,7 +119,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
         bound.hc.read_logits_out = nullptr;
     }
 
-    if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
+    if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
         bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
@@ -147,6 +152,28 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
                     fn = compact_fn;
             }
         }
+    }
+    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+             bound.row_capacity == 1 && !bound.has_qsa_indexer &&
+             bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
+             bound.hc.hc_down.quantised.codebook_id == 19 &&
+             bound.hc.hc_up.quantised.codebook_id == 19 &&
+             bound.hc.hc_down.k_partitions == 16 && bound.hc.hc_up.k_partitions == 1 &&
+             ((bound.hc.injection.encoding == WeightEncoding::Absent) ||
+              (bound.hc.injection.encoding == WeightEncoding::NativeQuantised &&
+               bound.hc.injection.quantised.codebook_id == 19 &&
+               bound.hc.injection.n == 4 && bound.hc.injection.k == 10240 &&
+               bound.hc.injection.k_partitions == 16) ||
+              (bound.hc.injection.encoding == WeightEncoding::FP32 &&
+               bound.hc.injection.n == 4 && bound.hc.injection.k == 10240)) &&
+             bound.wq.quantised.codebook_id == 19 && bound.wk.quantised.codebook_id == 19 &&
+             bound.wv.quantised.codebook_id == 19 &&
+             bound.wq.k_partitions == 16 && bound.wk.k_partitions == 16 && bound.wv.k_partitions == 16 &&
+             bound.local_kv_heads == 2 &&
+             ((bound.local_q_heads == 24 && bound.wq.n == 12288) ||
+              (bound.local_q_heads == 6 && bound.wq.n == 3072)))
+    {
+        fn = detail::getDenseFAM1PreVerifierKernelFast();
     }
 
     int max_blocks_per_cu = 0;
@@ -208,20 +235,40 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     if (st != hipSuccess) return st;
 
     const bool uses_gen = (fn == detail::getQSAPostVerifierKernelGen());
-    const int launch_threads = uses_gen ? kThreads : 1024;
+    int launch_threads = uses_gen ? kThreads : 1024;
+    bool use_densefa_m1_post = false;
     int cu_count = 0;
     int warp_size = 0;
+    int arch_major = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
     if (st == hipSuccess)
         st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+    if (st == hipSuccess)
+        st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
 
-    if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
+    if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         invocation.row_capacity >= 2 && invocation.row_capacity <= 8 &&
         invocation.hidden == 2560 && invocation.feature_dim > 0 && invocation.feature_dim <= 2560 &&
         invocation.wo.k_partitions >= 1 && invocation.wo.k_partitions <= 16)
     {
         if (const void *compact_fn = detail::getQSAPostVerifierCompact8KernelFast(invocation.wo.quantised.codebook_id))
             fn = compact_fn;
+    }
+    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+             invocation.row_capacity == 1 && invocation.hidden == 2560 &&
+             (invocation.feature_dim == 6144 || invocation.feature_dim == 1536) &&
+             invocation.wo.quantised.codebook_id == 19 &&
+             invocation.wo.k_partitions == 16)
+    {
+        const void *m1_fn = detail::getDenseFAM1PostVerifierKernelFast();
+        int m1_blocks_per_cu = 0;
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&m1_blocks_per_cu, m1_fn, 512, 0) == hipSuccess &&
+            m1_blocks_per_cu * cu_count >= 80)
+        {
+            fn = m1_fn;
+            launch_threads = 512;
+            use_densefa_m1_post = true;
+        }
     }
 
     int max_blocks_per_cu = 0;
@@ -242,8 +289,10 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     const unsigned cap_per_cu = uses_gen ? 4u : 1u;
     admission.invocation = bound;
     admission.function = fn;
-    admission.grid_blocks = std::max(1u, static_cast<unsigned>(cu_count) *
-                                         static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
+    admission.grid_blocks = use_densefa_m1_post
+        ? 80u
+        : std::max(1u, static_cast<unsigned>(cu_count) *
+                       static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
     admission.block_threads = static_cast<unsigned>(launch_threads);
     admission.device_ordinal = device_ordinal;
     return hipSuccess;

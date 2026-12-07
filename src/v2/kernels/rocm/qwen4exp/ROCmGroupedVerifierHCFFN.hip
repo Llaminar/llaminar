@@ -22,6 +22,7 @@ namespace detail
     const void *getHCFFNVerifierKernelShardIQa(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardIQb(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
+    const void *getHCFFNVerifierM1Q8KernelFast() noexcept;
     const void *getHCFFNVerifierKernelShardGen() noexcept;
 } // namespace detail
 
@@ -38,6 +39,7 @@ namespace
 
     const void *selectHCFFNVerifierKernel(
         const GroupedVerifierHCFFNInvocation &inv,
+        int arch_major,
         int warp_size,
         int cu_count,
         bool &needs_iq,
@@ -64,12 +66,41 @@ namespace
             align64(iq_bytes);
         const bool lds_fits = (lds_mixed_bytes + 4096u <= 64000u);
 
+        const bool inj_m1q8_ok =
+            (inv.hc.injection.encoding == WeightEncoding::Absent) ||
+            (inv.hc.injection.encoding == WeightEncoding::NativeQuantised &&
+             inv.hc.injection.quantised.codebook_id == 19 &&
+             inv.hc.injection.n == 4 && inv.hc.injection.k == 10240 &&
+             inv.hc.injection.k_partitions == 16) ||
+            (inv.hc.injection.encoding == WeightEncoding::FP32 &&
+             inv.hc.injection.n == 4 && inv.hc.injection.k == 10240);
+        if (arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+            inv.row_capacity == 1 &&
+            inv.hc.hidden == 2560 && inv.hc.low_rank == 320 &&
+            hcd == 19 && hcu == 19 &&
+            inv.hc.hc_down.k_partitions == 16 && inv.hc.hc_up.k_partitions == 1 &&
+            inj_m1q8_ok &&
+            inv.num_experts == 512 && inv.top_k == 10 &&
+            inv.router_weights.encoding == WeightEncoding::FP32 &&
+            inv.router_weights.n == 512 && inv.router_weights.k == 2560 &&
+            inv.shared_gate_inp != nullptr &&
+            sh_g == 19 && sh_u == 19 && sh_d == 19 && r_gu == 19 && r_dn == 19 &&
+            (inv.routed_intermediate == 160 || inv.routed_intermediate == 640) &&
+            (inv.shared_intermediate == 640 || inv.shared_intermediate == 160) &&
+            inv.routed_gate_k_partitions == 16 && inv.routed_up_k_partitions == 16 &&
+            inv.routed_down_k_partitions >= 1 && inv.routed_down_k_partitions <= 16 &&
+            inv.shared_gate.k_partitions == 16 && inv.shared_up.k_partitions == 16 &&
+            inv.shared_down.k_partitions >= 1 && inv.shared_down.k_partitions <= 16)
+        {
+            return detail::getHCFFNVerifierM1Q8KernelFast();
+        }
+
         const bool inj_compact8_ok =
             (inv.hc.injection.encoding == WeightEncoding::Absent) ||
             (inv.hc.injection.encoding == WeightEncoding::FP32 &&
              inv.hc.injection.n == 4 && inv.hc.injection.k == 10240);
         const bool compact8 =
-            (warp_size == 64 && cu_count == 60) &&
+            (arch_major == 9 && warp_size == 64 && cu_count == 60) &&
             (inv.row_capacity >= 1 && inv.row_capacity <= 8) &&
             (inv.hc.hidden == 2560 && inv.hc.low_rank == 320 && inv.hc.hc_down.k_partitions == 16) &&
             (inv.hc.optional_read_logits_omittable || inv.hc.read_logits_out == nullptr) &&
@@ -182,14 +213,17 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
 
     int cu_count = 0;
     int warp_size = 0;
+    int arch_major = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
     if (st == hipSuccess)
         st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+    if (st == hipSuccess)
+        st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
 
     bool needs_iq = false;
     bool uses_compat = false;
     const void *fn = (st == hipSuccess && cu_count > 0)
-        ? selectHCFFNVerifierKernel(invocation, warp_size, cu_count, needs_iq, uses_compat)
+        ? selectHCFFNVerifierKernel(invocation, arch_major, warp_size, cu_count, needs_iq, uses_compat)
         : nullptr;
     const int launch_threads = uses_compat ? kThreads : 1024;
     int max_blocks_per_cu = 0;

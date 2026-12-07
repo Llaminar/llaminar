@@ -1864,6 +1864,126 @@ __global__ __launch_bounds__(MaxThreads, MinBlocksPerCU) void gemv_native_q8_fus
 }
 
 /**
+ * @brief Wide-N (`lm_head`) zero-LDS, zero-barrier register-fold Q8_0 M=1 GEMV (256 cols/CTA).
+ *
+ * Each 256-thread CTA runs 4 independent waves x 2 contiguous 32-col tiles = 256 contiguous columns
+ * (8 KB contiguous weight stripe per K-block) with branchless 2-step `glc|slc` (`aux=3`) payload
+ * ping-pong, `slc` (`aux=2`) L1-cached scales, and scalar K-cache activations. Eliminates LDS,
+ * CTA barriers, and partition-reduction overhead while preserving 0-ULP serial ascending partition
+ * fold order (`rocm_native_quantised_accumulate_rn`).
+ */
+template<bool HasWork>
+__global__ __launch_bounds__(256, 4) void gemv_native_q8_wide_regfold_kernel_t(
+    const int8_t* __restrict__ A, const uint8_t* __restrict__ payload,
+    const uint16_t* __restrict__ scales, float* __restrict__ output,
+    const float* __restrict__ row_scale, const float* __restrict__ block_scales,
+    int N, int K, int partitions, llaminar2::ProjectionRowWork work)
+{
+    if constexpr (HasWork)
+        if (!llaminar2::projectionWorkRowIsActiveUniform(work, 0)) return;
+
+    const unsigned tid = threadIdx.x;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+    const int wid = __builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6));
+#else
+    const int wid = static_cast<int>(tid >> 6);
+#endif
+    const unsigned lane = tid & 63u;
+    const unsigned col_local = lane >> 1;
+    const unsigned half = lane & 1u;
+
+    const int col_base = ((static_cast<int>(blockIdx.x) * 4 + wid) * 2) << 5;
+    if (col_base >= N) return;
+
+    const int blocks = K >> 5;
+    const int per = (blocks + partitions - 1) / partitions;
+    const float rscale = block_scales ? 1.0f : row_scale[0];
+    const auto* a4_src = reinterpret_cast<const int4*>(A);
+    const auto pay_view = makeGemvSlcBufferView(payload);
+    const auto sc_view = makeGemvSlcBufferView(scales);
+    const std::uint32_t stride_w = static_cast<std::uint32_t>(N) << 5;
+    const std::uint32_t stride_s = static_cast<std::uint32_t>(N) << 1;
+
+    const int n0 = min(col_base + static_cast<int>(col_local), N - 1);
+    const int n1 = min(col_base + 32 + static_cast<int>(col_local), N - 1);
+    const std::uint32_t pv0 = (static_cast<std::uint32_t>(n0) << 5) | (half << 4);
+    const std::uint32_t pv1 = (static_cast<std::uint32_t>(n1) << 5) | (half << 4);
+    const std::uint32_t sv0 = static_cast<std::uint32_t>(n0) << 1;
+    const std::uint32_t sv1 = static_cast<std::uint32_t>(n1) << 1;
+
+    float total0 = 0.0f, total1 = 0.0f;
+    float pacc0 = 0.0f, pacc1 = 0.0f;
+    int in_p = 0;
+
+    auto ldPair = [&](std::uint32_t psoff, std::uint32_t ssoff,
+                      int4& w0, int4& w1, std::uint16_t& s0, std::uint16_t& s1) __attribute__((always_inline)) {
+        w0 = gemvNtBufLoadInt4(pay_view, pv0, psoff);
+        w1 = gemvNtBufLoadInt4(pay_view, pv1, psoff);
+        s0 = gemvSlcLoadU16(sc_view, sv0, ssoff);
+        s1 = gemvSlcLoadU16(sc_view, sv1, ssoff);
+    };
+    auto csPair = [&](int b, const int4& w0, const int4& w1, std::uint16_t s0, std::uint16_t s1) __attribute__((always_inline)) {
+        const int4 a4 = rocm_q8_load_a_half_scalar(a4_src, b, half);
+        const float as = rocm_load_block_scale_scalar(block_scales, b);
+        int32_t d0 = ::llaminar2::rocm_integer_contract::signedDot4(a4.x, w0.x, 0);
+        d0 = ::llaminar2::rocm_integer_contract::signedDot4(a4.y, w0.y, d0);
+        d0 = ::llaminar2::rocm_integer_contract::signedDot4(a4.z, w0.z, d0);
+        d0 = ::llaminar2::rocm_integer_contract::signedDot4(a4.w, w0.w, d0);
+        const int32_t f0 = d0 + rocm_q8_xor1_peer(d0);
+        int32_t d1 = ::llaminar2::rocm_integer_contract::signedDot4(a4.x, w1.x, 0);
+        d1 = ::llaminar2::rocm_integer_contract::signedDot4(a4.y, w1.y, d1);
+        d1 = ::llaminar2::rocm_integer_contract::signedDot4(a4.z, w1.z, d1);
+        d1 = ::llaminar2::rocm_integer_contract::signedDot4(a4.w, w1.w, d1);
+        const int32_t f1 = d1 + rocm_q8_xor1_peer(d1);
+        const float ws0 = rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(s0, 0);
+        const float ws1 = rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(s1, 0);
+        pacc0 = rocm_native_quantised_commit_single_scale_block(pacc0, f0, ws0, as);
+        pacc1 = rocm_native_quantised_commit_single_scale_block(pacc1, f1, ws1, as);
+        if (++in_p == per || b + 1 == blocks) {
+            const float pv0_f = pacc0 * rscale;
+            const float pv1_f = pacc1 * rscale;
+            total0 = (partitions == 1) ? pv0_f : rocm_native_quantised_accumulate_rn(total0, pv0_f);
+            total1 = (partitions == 1) ? pv1_f : rocm_native_quantised_accumulate_rn(total1, pv1_f);
+            pacc0 = 0.0f;
+            pacc1 = 0.0f;
+            in_p = 0;
+        }
+    };
+
+    if (blocks > 0) {
+        std::uint32_t psoff = 0u, ssoff = 0u;
+        int4 wA0{}, wA1{}, wB0{}, wB1{};
+        std::uint16_t sA0 = 0u, sA1 = 0u, sB0 = 0u, sB1 = 0u;
+        ldPair(psoff, ssoff, wA0, wA1, sA0, sA1);
+        psoff += stride_w; ssoff += stride_s;
+        int b = 0;
+#pragma unroll 1
+        for (; b + 2 < blocks; b += 2) {
+            ldPair(psoff, ssoff, wB0, wB1, sB0, sB1);
+            psoff += stride_w; ssoff += stride_s;
+            csPair(b, wA0, wA1, sA0, sA1);
+            ldPair(psoff, ssoff, wA0, wA1, sA0, sA1);
+            psoff += stride_w; ssoff += stride_s;
+            csPair(b + 1, wB0, wB1, sB0, sB1);
+        }
+        if (b + 1 < blocks) {
+            ldPair(psoff, ssoff, wB0, wB1, sB0, sB1);
+            csPair(b, wA0, wA1, sA0, sA1);
+            csPair(b + 1, wB0, wB1, sB0, sB1);
+        } else {
+            csPair(b, wA0, wA1, sA0, sA1);
+        }
+    }
+
+    if (half == 0u) {
+        const int c0 = col_base + static_cast<int>(col_local);
+        const int c1 = c0 + 32;
+        if (c0 < N) output[c0] = total0;
+        if (c1 < N) output[c1] = total1;
+    }
+}
+
+/**
  * @brief High-occupancy zero-LDS 64-thread SlcBufferView Q8_0 M=1 partials producer for narrow-N HC-down.
  *
  * Launches `dim3(N / 32, partitions, 1)` single-wave64 CTAs (e.g. `10 x 16 = 160` CTAs across
@@ -2469,6 +2589,17 @@ void launchNativeQuantisedSerialGeometry(
                             reinterpret_cast<const void*>(gemv_native_q8_kb1_nt_kernel_t<HasWork>),
                             HasWork ? "gemv_native_q8_kb1_nt_kernel_t<true>" : "gemv_native_q8_kb1_nt_kernel_t<false>",
                             grid_ctas, 1, 128);
+                    }
+                    else if(N >= 16384 && kb >= 2 && kb <= 16)
+                    {
+                        const int grid_ctas = (N + 255) / 256;
+                        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_wide_regfold_kernel_t<HasWork>),
+                            dim3(grid_ctas,1,1),dim3(256,1,1),0,static_cast<hipStream_t>(stream),
+                            A,payload,meta.primary,output,scale_a,block_scales,N,K,kb,work);
+                        actual_producer = make_launch(
+                            reinterpret_cast<const void*>(gemv_native_q8_wide_regfold_kernel_t<HasWork>),
+                            HasWork ? "gemv_native_q8_wide_regfold_kernel_t<true>" : "gemv_native_q8_wide_regfold_kernel_t<false>",
+                            grid_ctas, 1, 256);
                     }
                     else
                     {
