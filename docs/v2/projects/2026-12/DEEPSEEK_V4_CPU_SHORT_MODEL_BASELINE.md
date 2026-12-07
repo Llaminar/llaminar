@@ -154,7 +154,8 @@ useful, treat each prefill number as one noisy sample.
 
 ## 7. What was not run
 
-- Nothing beyond M2. No M3 (chunk-size invariance), M4, M5.
+- M3 (chunk-size invariance) was run 2026-12-07: see section 8. No M4, M5, no
+  real-model GPU work.
 - No full `ctest` on this pod (same as M1); the M2 work used direct runs of
   published scripts and binaries only.
 - No real 43-layer model (it cannot be admitted on node 0), no GPU, no
@@ -168,3 +169,87 @@ Receipts: `ds-3/m2/` (`build-hashes.txt`, `reference/`, `reference.log`,
 `reference-memory.tsv`, `engine/`, `engine.log`, `engine-memory.tsv`,
 `compare.py`, `comparison.json`, `prompt-*.txt`, `run-benchmark.sh`,
 `timing-short-1/`, `timing-short-2/`, `timing-long-1/`, `timing-long-2/`).
+M3 receipts under `ds-3/m3/` (see section 8).
+
+## 8. Chunk-size invariance on the CPU
+
+Question (M3, 2026-12-07): on the CPU, are the prefill logits byte-identical
+when one fixed >4096-token prompt is processed with `--prefill-max-bucket-size`
+512, 1024 and 4096? **This is a separate backend control: it neither reproduces
+nor disproves the GB10 difference located in a cuBLAS call and fixed for CUDA
+in `3aee0944e`.** It asks only whether CPU prefill bytes depend on the chunk cap.
+
+The published diagnostic `scripts/ci/deepseek4_chunk_invariance.py` (and its
+observer in `llaminar_model_kld_canary`) was used unmodified. Three builds,
+three identical results below: first the M2 build (`build-release-bd0ddab02`,
+valid while the branch tip had no `src/` change since `bd0ddab02`; canary
+`6717fa85…`); then, because the tip moved during M3 with `src/`-touching
+commits (head-mix/prefix-identity fixes from `d33fa92f6`/`db5283f28`/
+`6139e0372` and `9fd631ef0`; none touches the chunk-invariance observer or
+tool), fresh CPU Release builds at `1fae15ac8` (canary `57e223a2…`) and at the
+final tip `364d1e6a1` (canary `11f9e98b…`), rerunning the arms with each.
+Descriptor `ds-3/m3/workload.json`: schema
+`llaminar.deepseek4-chunk-invariance.v1`,
+vocabulary 129280, one case (`ds3-cpu-long-a1`) with the same 6,467-token
+public prompt as section 5, a public continuation and 2 decode rows. Engine
+args per arm: `-m <test model> --device cpu:0 -c 8192 --threads 32
+--no-mtp --no-prefix-cache` (the tool appends the bucket flags). M2 run
+environment, `NUMPY_MADVISE_HUGEPAGE=0`, `taskset -c 0-31`, torch-python
+first on PATH, arms one at a time (the tool's own sequencing), memory sampler
+and 60 GiB cgroup-RSS guard: peaks 36.4 GiB (all three builds), guard never
+fired; cgroup *usage* peaked at 82.8 GiB (includes the ~48 GiB reclaimable
+model-file page cache, see section 5).
+
+Requested geometry per arm (from each arm's workload JSON and the appended
+flags; the verifier's own `actual_config` check would compare these):
+
+| Arm | prefill_max_bucket_size | overlay_segment_rows |
+|---|---|---|
+| 512 | 512 | 512 |
+| 1024 | 1024 | 1024 |
+| 4096 | 4096 | 4096 |
+
+**Result: not determinable on the CPU with this published diagnostic.** Every
+arm was refused by the observer itself, before any bank comparison, in all
+three runs (9 arm logs + 9 failure receipts, identical):
+
+1. Refusal, identical in every arm log and failure receipt:
+   `Chunk invariance lost its native continuation chunk evidence`, thrown by
+   `requireQFN` at `src/v2/tools/ModelKLDCanary.cpp:364`. The reason is in
+   lines 339-348: `verifyChunkGeometry` only accepts `prefill_graph_phase`
+   PerfStats records whose device starts with `CUDA:` or `ROCm:`, and the CPU
+   run publishes none at all — each arm's `perf.json` (2,082 records) holds 0
+   `prefill_graph_phase` records and 0 `bucket_seq_len` tags; the CPU forward
+   path publishes host-graph records only (`host_graph_completed_calls`,
+   `forward_cache_lookup`, …), so the expected evidence family is GPU-only.
+2. The published verifier cannot report this: with no complete arm it raises
+   `ValueError('chunk-invariance arms used different prompt token IDs')` at
+   `scripts/ci/deepseek4_chunk_invariance.py:280` and writes no verdict file.
+3. One alternate placement was tried and is reported *as a different
+   placement*: explicit single-tier ExpertOverlay on cpu:0
+   (`--expert-tier 'capacity=cpu:0;priority=0'`, no `--device` flag; admission
+   refuses `--device` together with an explicit tier). It was refused earlier,
+   before any model work: MPIBootstrapPhase self-launched 2 ranks and they
+   raced to create the observer's fresh output directory, so rank 2 exited
+   with `Chunk invariance requires fresh output`
+   (`src/v2/tools/ModelKLDCanary.cpp:1255`). That is the last permitted
+   retry; no further placement was attempted.
+
+Outside-verifier observation (explicitly **not** a chunk-invariance result):
+the observer did publish complete full-vocabulary banks before refusing (3
+rows × 129,280 × 4 bytes = 1,551,360 bytes per arm). They are byte-identical
+— SHA-256 `c11424f9609ac8089a1c2956b1468e805d7e7687e85d7e30c5a56d882d614084`
+for all three, `cmp` equal pair-wise. This equality cannot be attributed to
+chunk-size invariance: no arm published `chunk_geometry` (the receipts are
+failure receipts), so no arm has a verified submitted geometry, and every
+arm's PerfStats shows one single full-prompt prefill group
+(`moe_routed_grouped_decode_equivalent_prefill_rows`, `seq_len=6467`) with no
+bucket/segment record anywhere — all evidence is consistent with all three
+arms executing the same unsegmented 6,467-row CPU prefill despite the
+requested caps. Per the diagnostic's own rule, arms with the same submitted
+geometry are not a comparison.
+
+Limits: no CPU chunk-invariance conclusion of any kind (neither identical nor
+differs); no change to the tool, its test or anything under `src/`; nothing
+under the hashed-file set touched; the model remains the 6-layer TEST model
+(section 1).
