@@ -1357,6 +1357,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                     prefill_policy.imma_gateup_columns,
                     prefill_policy.imma_down_columns,
                     prefill_policy.imma_gateup_schedule,
+                    prefill_policy.imma_down_tile_rows,
                     device_ordinal_,
                     producer_stream, execution, CUDAMoERuntimeGateContract{}, swiglu_limit_);
             },
@@ -1413,6 +1414,9 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
             prefill_policy.imma_gateup_columns,
             prefill_policy.imma_down_columns,
             prefill_policy.imma_gateup_schedule,
+            prefill_policy.imma_down_tile_rows,
+            execution.modelColumns(),
+            prefill_imma_directory_entries_cap_,
             prefill_policy.source);
         return true;
     }
@@ -1893,6 +1897,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                     prefill_policy.imma_gateup_columns,
                     prefill_policy.imma_down_columns,
                     prefill_policy.imma_gateup_schedule,
+                    prefill_policy.imma_down_tile_rows,
                     device_ordinal_,
                     producer_stream, execution, gate_contract, swiglu_limit_);
             },
@@ -1947,6 +1952,9 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
             prefill_policy.imma_gateup_columns,
             prefill_policy.imma_down_columns,
             prefill_policy.imma_gateup_schedule,
+            prefill_policy.imma_down_tile_rows,
+            execution.modelColumns(),
+            prefill_imma_directory_entries_cap_,
             prefill_policy.source);
         return true;
     }

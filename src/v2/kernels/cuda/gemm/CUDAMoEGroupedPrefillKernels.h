@@ -233,6 +233,54 @@ namespace llaminar2::cuda::moe
                columns == 256;
     }
 
+    /** @return true when one row count names a compiled grouped-IMMA Down tile. */
+    [[nodiscard]] inline constexpr bool validGroupedImmaDownTileRows(
+        int tile_rows) noexcept
+    {
+        return tile_rows == 16 || tile_rows == 32 || tile_rows == 64;
+    }
+
+    /** @return whether the compiled wide-tile specialization exists at a width.
+     * The 32- and 64-row tiles are compiled only for the production CTA widths
+     * (32/64 output columns); wider CTAs keep the 16-row tile where their
+     * register budget was qualified.  This is a dispatch-time boundary of the
+     * shared compiled body, not a new default. */
+    [[nodiscard]] inline constexpr bool groupedImmaDownWideTileAdmitted(
+        int tile_rows, GroupedImmaColumns columns) noexcept
+    {
+        return tile_rows == 16 ||
+               (groupedImmaColumns(columns) <= 64);
+    }
+
+    /** @brief Exact legal CUDA grid for one projection directory launch. */
+    struct GroupedImmaProjectionGrid
+    {
+        unsigned int x = 0; ///< Column-tile count.
+        unsigned int y = 0; ///< Directory-entry rows.
+        unsigned int z = 0; ///< Directory-entry planes.
+    };
+
+    /** @return the exact grid produced by the standalone projection launcher. */
+    [[nodiscard]] inline constexpr GroupedImmaProjectionGrid
+    groupedImmaProjectionGrid(int n, int directory_entries, int columns_per_block) noexcept
+    {
+        constexpr unsigned int kGridDimensionLimit = 65535u;
+        if (n <= 0 || directory_entries <= 0 || columns_per_block <= 0)
+            return {};
+        const unsigned int rows =
+            static_cast<unsigned int>(directory_entries);
+        const unsigned int rows_y = std::min(rows, kGridDimensionLimit);
+        const unsigned int rows_z = (rows + rows_y - 1u) / rows_y;
+        if (rows_z == 0 || rows_z > kGridDimensionLimit)
+            return {};
+        GroupedImmaProjectionGrid grid{};
+        grid.x = static_cast<unsigned int>(
+            (n + columns_per_block - 1) / columns_per_block);
+        grid.y = rows_y;
+        grid.z = rows_z;
+        return grid;
+    }
+
     /** @return true when a gate/up warp schedule names a compiled kernel. */
     [[nodiscard]] inline constexpr bool validGroupedImmaGateUpSchedule(
         GroupedImmaGateUpSchedule schedule) noexcept
@@ -255,17 +303,20 @@ namespace llaminar2::cuda::moe
      */
     [[nodiscard]] inline constexpr std::size_t groupedImmaDirectoryEntries(
         std::size_t total_slots,
-        std::size_t num_experts) noexcept
+        std::size_t num_experts,
+        int tile_rows = kGroupedImmaTileRows) noexcept
     {
         total_slots = std::max<std::size_t>(1, total_slots);
         num_experts = std::max<std::size_t>(1, num_experts);
+        const std::size_t row_count =
+            tile_rows <= 0 ? static_cast<std::size_t>(kGroupedImmaTileRows)
+                           : static_cast<std::size_t>(tile_rows);
         const std::size_t active_expert_bound =
             std::min(total_slots, num_experts);
         return std::min(
             total_slots,
             active_expert_bound +
-                (total_slots + kGroupedImmaTileRows - 1) /
-                    kGroupedImmaTileRows);
+                (total_slots + row_count - 1) / row_count);
     }
 
     /**
@@ -309,6 +360,7 @@ extern "C"
         int num_experts,
         int total_slots,
         int directory_entries,
+        int tile_rows,
         int device_idx,
         void *stream);
 
@@ -338,6 +390,8 @@ extern "C"
      * @param codebook_mask OR-mask of every descriptor codebook in the table.
      * @param k_partitions Public serial-M1 partition count.
      * @param columns Capture-time output-column ownership per CTA.
+     * @param tile_rows Rows per grouped-Down work tile; 16 is the production
+     *        value, 32/64 are benchmark-only compiled specializations.
      * @param device_idx CUDA ordinal owning every pointer.
      * @param stream Exact non-null producer stream.
      * @return true when every required specialization launch was accepted.
@@ -359,6 +413,7 @@ extern "C"
         uint32_t codebook_mask,
         int k_partitions,
         llaminar2::cuda::moe::GroupedImmaColumns columns,
+        int tile_rows,
         int device_idx,
         void *stream);
 
@@ -440,6 +495,7 @@ extern "C"
     bool cudaMoEGroupedImma_queryKernelResources(
         uint8_t codebook_id,
         llaminar2::cuda::moe::GroupedImmaColumns columns,
+        int tile_rows,
         int *registers_per_thread,
         std::size_t *local_memory_bytes_per_thread,
         std::size_t *static_shared_memory_bytes,

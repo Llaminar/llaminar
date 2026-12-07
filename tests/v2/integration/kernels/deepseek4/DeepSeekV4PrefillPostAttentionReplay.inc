@@ -651,14 +651,15 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                     constexpr auto c = moe::GroupedImmaColumns::Columns32;
                     const auto sourceRows = llaminar2::MoEGroupedSourceRows::routeIndices(groupedSlots.data, active, topK);
                     ASSERT_TRUE(cudaMoEGroupedImma_buildDirectory(counts.data, directory.data + 1, experts, active * topK,
-                        directoryCapacity, ordinal, stream_));
+                        directoryCapacity, llaminar2::cuda::moe::kGroupedImmaTileRows, ordinal, stream_));
                     ASSERT_TRUE(cudaMoEGroupedImma_projectGateUpSwiGlu(hiddenCodes.data, hiddenScales.data, sourceRows,
                         gate.data, up.data, counts.data, offsets.data, directory.data + 1, swigluCodes.data, swigluScales.data,
                         directoryCapacity, experts, active * topK, intermediate, width, 1u << rg.codebook_id, gateParts,
                         c, moe::GroupedImmaGateUpSchedule::PairedProjections, ordinal, stream_, clamp));
                     ASSERT_TRUE(cudaMoEGroupedImma_project(swigluCodes.data, swigluScales.data, down.data, counts.data,
                         offsets.data, directory.data + 1, groupedWeights.data, compact.data, directoryCapacity, experts,
-                        active * topK, width, intermediate, 1u << rd.codebook_id, downParts, c, ordinal, stream_));
+                        active * topK, width, intermediate, 1u << rd.codebook_id, downParts, c,
+                        llaminar2::cuda::moe::kGroupedImmaTileRows, ordinal, stream_));
                 }
                 const auto compactReference = download(compact);
                 std::vector<float> canonicalReference(active * topK * width), routedReference(active * width);

@@ -531,6 +531,8 @@ namespace
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule
             imma_gateup_schedule = llaminar2::cuda::moe::
                 GroupedImmaGateUpSchedule::ParallelProjections;
+        int imma_down_tile_rows =
+            llaminar2::cuda::moe::kGroupedImmaTileRows;
         const char *source = "missing";
     };
 
@@ -647,6 +649,8 @@ namespace
                 policy.imma_gateup_schedule = static_cast<
                     llaminar2::cuda::moe::GroupedImmaGateUpSchedule>(
                     gemm.cuda_moe_imma_gateup_schedule);
+                policy.imma_down_tile_rows =
+                    gemm.cuda_moe_imma_down_tile_rows;
                 policy.gateup_tile_n =
                     gemm.cuda_moe_imma_gateup_columns;
                 policy.source = "tensor_core_imma_explicit_override";
@@ -656,7 +660,9 @@ namespace
                 !llaminar2::cuda::moe::validGroupedImmaDownColumns(
                     policy.imma_down_columns) ||
                 !llaminar2::cuda::moe::validGroupedImmaGateUpSchedule(
-                    policy.imma_gateup_schedule))
+                    policy.imma_gateup_schedule) ||
+                !llaminar2::cuda::moe::validGroupedImmaDownTileRows(
+                    policy.imma_down_tile_rows))
             {
                 return {};
             }
@@ -760,6 +766,9 @@ namespace
         llaminar2::cuda::moe::GroupedImmaColumns imma_down_columns,
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule
             imma_gateup_schedule,
+        int imma_down_tile_rows,
+        int proj_n,
+        int directory_entries,
         const char *policy_source)
     {
         auto tags = groupedPrefillTags(seq_len, top_k, num_experts, active_expert_slots, tile_m, tile_n);
@@ -798,6 +807,14 @@ namespace
                                                    PairedProjections
                     ? "paired_projections"
                     : "parallel_projections";
+            tags["imma_down_tile_rows"] = std::to_string(
+                imma_down_tile_rows);
+            const auto down_grid =
+                llaminar2::cuda::moe::groupedImmaProjectionGrid(
+                    proj_n, directory_entries, groupedImmaColumns(imma_down_columns));
+            tags["imma_down_grid_x"] = std::to_string(down_grid.x);
+            tags["imma_down_grid_y"] = std::to_string(down_grid.y);
+            tags["imma_down_grid_z"] = std::to_string(down_grid.z);
         }
         tags["gateup_codebook_mask"] =
             cudaCodebookMaskTag(gateup_codebook_mask);
@@ -1933,6 +1950,7 @@ extern "C"
         llaminar2::cuda::moe::GroupedImmaColumns imma_down_columns,
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule
             imma_gateup_schedule,
+        int imma_down_tile_rows,
         int device_idx,
         void *stream,
         const llaminar2::MoEPrefillProjectionExecution &execution,

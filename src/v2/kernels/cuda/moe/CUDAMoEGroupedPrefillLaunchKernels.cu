@@ -1671,6 +1671,7 @@ extern "C"
         llaminar2::cuda::moe::GroupedImmaColumns imma_down_columns,
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule
             imma_gateup_schedule,
+        int imma_down_tile_rows,
         int device_idx,
         void *stream,
         const llaminar2::MoEPrefillProjectionExecution &execution,
@@ -1726,7 +1727,9 @@ extern "C"
              !llaminar2::cuda::moe::validGroupedImmaDownColumns(
                  imma_down_columns) ||
              !llaminar2::cuda::moe::validGroupedImmaGateUpSchedule(
-                 imma_gateup_schedule)))
+                 imma_gateup_schedule) ||
+             !llaminar2::cuda::moe::validGroupedImmaDownTileRows(
+                 imma_down_tile_rows)))
         {
             return false;
         }
@@ -1833,6 +1836,7 @@ extern "C"
                         num_experts,
                         total_slots,
                         group_work_directory_entries,
+                        imma_down_tile_rows,
                         device_idx,
                         stream))
                 {
@@ -2175,7 +2179,8 @@ extern "C"
         if (use_grouped_imma && !executes_gateup &&
             !cudaMoEGroupedImma_buildDirectory(
                 d_group_counts, d_group_work_directory, num_experts,
-                total_slots, group_work_directory_entries, device_idx, stream))
+                total_slots, group_work_directory_entries, imma_down_tile_rows,
+                device_idx, stream))
             return false;
 
         if (use_grouped_imma)
@@ -2201,6 +2206,7 @@ extern "C"
                     llaminar2::CUDAMoEBatchInvariantPolicy::
                         down_k_partitions,
                     imma_down_columns,
+                    imma_down_tile_rows,
                     device_idx,
                     stream))
             {

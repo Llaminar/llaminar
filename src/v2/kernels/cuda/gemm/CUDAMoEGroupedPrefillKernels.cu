@@ -1032,6 +1032,7 @@ namespace
      * capacity and exits on the explicit sentinel tail, so replay never needs a
      * host-visible live tile count.
      */
+    template <int TileRows = llaminar2::cuda::moe::kGroupedImmaTileRows>
     __global__ __launch_bounds__(
         llaminar2::cuda::moe::kGroupedImmaMaximumExperts,
         1) void buildGroupedImmaDirectoryKernel(
@@ -1043,6 +1044,7 @@ namespace
     {
         constexpr int kMaximumExperts =
             llaminar2::cuda::moe::kGroupedImmaMaximumExperts;
+        constexpr int kRows = TileRows;
         const int tid = static_cast<int>(threadIdx.x);
         if (num_experts <= 0 || num_experts > kMaximumExperts ||
             total_slots <= 0 || directory_entries <= 0)
@@ -1117,14 +1119,18 @@ namespace
      * compiler scheduling bound limits live registers without changing storage
      * or the integer/FP contribution order.
      */
-    template <uint8_t CodebookId, int ColumnsPerBlock>
+    template <uint8_t CodebookId, int ColumnsPerBlock,
+              int TileRows = llaminar2::cuda::moe::kGroupedImmaTileRows>
     __global__ __launch_bounds__(
         GroupedImmaGeometry<ColumnsPerBlock>::projection_threads,
-        (ColumnsPerBlock == 32 &&
+        (TileRows == llaminar2::cuda::moe::kGroupedImmaTileRows &&
+         ColumnsPerBlock == 32 &&
          (llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_lut ||
           CodebookId == 13)) ? 10 :
-        GroupedImmaGeometry<ColumnsPerBlock>::
-            projection_minimum_blocks_per_sm)
+        (TileRows == llaminar2::cuda::moe::kGroupedImmaTileRows
+             ? GroupedImmaGeometry<ColumnsPerBlock>::
+                   projection_minimum_blocks_per_sm
+             : 1))
     void groupedImmaProjectionKernel(
         const int8_t *__restrict__ A_int8,
         const float *__restrict__ scales_A,
@@ -1142,6 +1148,7 @@ namespace
         int k_partitions)
     {
         using Geometry = GroupedImmaGeometry<ColumnsPerBlock>;
+        constexpr int kRows = TileRows;
         const int directory_index = directoryIndexFromGrid();
         if (directory_index >= directory_entries)
             return;
@@ -1169,8 +1176,8 @@ namespace
         }
 
 #define LLAMINAR_IMMA_COLUMN_TILE static_cast<int>(blockIdx.x)
-#define LLAMINAR_IMMA_DOWN_SUMS __shared__ float streamed_sums[kStreamContributions ? 8 * kStreamThreads : 1]
-#define LLAMINAR_IMMA_DOWN_DOTS __shared__ int32_t streamed_dots[kStreamContributions ? kStreamDotPlanes * kStreamThreads : 1]
+#define LLAMINAR_IMMA_DOWN_SUMS __shared__ float streamed_sums[kStreamContributions ? 8 * kStreamThreads * kRowGroups : 1]
+#define LLAMINAR_IMMA_DOWN_DOTS __shared__ int32_t streamed_dots[kStreamContributions ? kStreamDotPlanes * kStreamThreads * kRowGroups : 1]
 #define LLAMINAR_IMMA_DOWN_STORAGE __shared__ __align__(16) uint32_t shared_storage[kOperandBytes / sizeof(uint32_t) + kStagedMetadataWords]
 #include "CUDAMoEGroupedDownTileBody.inc"
 #undef LLAMINAR_IMMA_DOWN_STORAGE
@@ -1831,22 +1838,19 @@ namespace
         constexpr unsigned int kGridDimensionLimit = 65535u;
         if (N <= 0 || directory_entries <= 0 || columns_per_block <= 0)
             return false;
-        const unsigned int rows =
-            static_cast<unsigned int>(directory_entries);
-        const unsigned int rows_y = std::min(rows, kGridDimensionLimit);
-        const unsigned int rows_z = (rows + rows_y - 1u) / rows_y;
-        if (rows_z == 0 || rows_z > kGridDimensionLimit)
+        const auto exact =
+            llaminar2::cuda::moe::groupedImmaProjectionGrid(
+                N, directory_entries, columns_per_block);
+        if (exact.x == 0 || exact.y == 0 || exact.z == 0)
             return false;
-        grid = dim3(
-            static_cast<unsigned int>((N + columns_per_block - 1) /
-                                      columns_per_block),
-            rows_y,
-            rows_z);
-        return grid.x > 0;
+        (void)kGridDimensionLimit;
+        grid = dim3(exact.x, exact.y, exact.z);
+        return true;
     }
 
     /** Launch one codebook specialization when its table mask bit is present. */
-    template <uint8_t CodebookId, int ColumnsPerBlock>
+    template <uint8_t CodebookId, int ColumnsPerBlock,
+              int TileRows = llaminar2::cuda::moe::kGroupedImmaTileRows>
     bool launchCodebookProjection(
         uint32_t codebook_mask,
         const dim3 &grid,
@@ -1869,7 +1873,7 @@ namespace
     {
         if ((codebook_mask & (uint32_t{1} << CodebookId)) == 0)
             return true;
-        groupedImmaProjectionKernel<CodebookId, ColumnsPerBlock><<<
+        groupedImmaProjectionKernel<CodebookId, ColumnsPerBlock, TileRows><<<
             grid,
             GroupedImmaGeometry<ColumnsPerBlock>::projection_threads,
             0,
@@ -2028,7 +2032,7 @@ namespace
     }
 
     /** Dispatch every codebook in a mixed descriptor table at one CTA width. */
-    template <int ColumnsPerBlock>
+    template <int ColumnsPerBlock, int TileRows = llaminar2::cuda::moe::kGroupedImmaTileRows>
     bool launchGroupedImmaProjectionTable(
         uint32_t codebook_mask,
         cudaStream_t stream,
@@ -2047,6 +2051,13 @@ namespace
         int K,
         int k_partitions)
     {
+        static constexpr bool kAdmitted =
+            llaminar2::cuda::moe::groupedImmaDownWideTileAdmitted(
+                TileRows,
+                static_cast<llaminar2::cuda::moe::GroupedImmaColumns>(
+                    ColumnsPerBlock));
+        if constexpr (kAdmitted)
+        {
         dim3 grid;
         if (!makeProjectionGrid(N, directory_entries, ColumnsPerBlock, grid))
             return false;
@@ -2055,7 +2066,7 @@ namespace
 #define LAUNCH_CODEBOOK(CB)                                                     \
     do                                                                           \
     {                                                                            \
-        if (!launchCodebookProjection<CB, ColumnsPerBlock>(                      \
+        if (!launchCodebookProjection<CB, ColumnsPerBlock, TileRows>(            \
                 codebook_mask, grid, stream, A_int8, scales_A, descriptors,     \
                 group_counts, group_offsets, directory, route_weights,          \
                 output, directory_entries, num_experts, total_slots, N, K,      \
@@ -2087,6 +2098,10 @@ namespace
 
 #undef LAUNCH_CODEBOOK
         return launched;
+        }
+        // Not a compiled specialization: the caller's dispatch-time admission
+        // rejects it before this launcher can be reached.
+        return false;
     }
 
     /** Dispatch every fused gate/up codebook at one capture-time CTA width. */
@@ -2228,6 +2243,7 @@ extern "C" bool cudaMoEGroupedImma_buildDirectory(
     int num_experts,
     int total_slots,
     int directory_entries,
+    int tile_rows,
     int device_idx,
     void *stream)
 {
@@ -2237,26 +2253,57 @@ extern "C" bool cudaMoEGroupedImma_buildDirectory(
         total_slots <= 0 ||
         static_cast<uint32_t>(total_slots) > llaminar2::moe_grouped_directory::kMaximumRows ||
         directory_entries <= 0 ||
+        !llaminar2::cuda::moe::validGroupedImmaDownTileRows(tile_rows) ||
         static_cast<std::size_t>(directory_entries) <
             llaminar2::cuda::moe::groupedImmaDirectoryEntries(
                 static_cast<std::size_t>(total_slots),
-                static_cast<std::size_t>(num_experts)))
+                static_cast<std::size_t>(num_experts),
+                tile_rows))
     {
         return false;
     }
     if (cudaSetDevice(device_idx) != cudaSuccess)
         return false;
 
-    buildGroupedImmaDirectoryKernel<<<
-        1,
-        llaminar2::moe_grouped_directory::directoryThreads(num_experts),
-        0,
-        static_cast<cudaStream_t>(stream)>>>(
-        d_group_counts,
-        d_directory,
-        num_experts,
-        total_slots,
-        directory_entries);
+    switch (tile_rows)
+    {
+    case 16:
+        buildGroupedImmaDirectoryKernel<16><<<
+            1,
+            llaminar2::moe_grouped_directory::directoryThreads(num_experts),
+            0,
+            static_cast<cudaStream_t>(stream)>>>(
+            d_group_counts,
+            d_directory,
+            num_experts,
+            total_slots,
+            directory_entries);
+        break;
+    case 32:
+        buildGroupedImmaDirectoryKernel<32><<<
+            1,
+            llaminar2::moe_grouped_directory::directoryThreads(num_experts),
+            0,
+            static_cast<cudaStream_t>(stream)>>>(
+            d_group_counts,
+            d_directory,
+            num_experts,
+            total_slots,
+            directory_entries);
+        break;
+    case 64:
+        buildGroupedImmaDirectoryKernel<64><<<
+            1,
+            llaminar2::moe_grouped_directory::directoryThreads(num_experts),
+            0,
+            static_cast<cudaStream_t>(stream)>>>(
+            d_group_counts,
+            d_directory,
+            num_experts,
+            total_slots,
+            directory_entries);
+        break;
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2277,6 +2324,7 @@ extern "C" bool cudaMoEGroupedImma_project(
     uint32_t codebook_mask,
     int k_partitions,
     llaminar2::cuda::moe::GroupedImmaColumns columns,
+    int tile_rows,
     int device_idx,
     void *stream)
 {
@@ -2288,7 +2336,10 @@ extern "C" bool cudaMoEGroupedImma_project(
         total_slots <= 0 || N <= 0 || K <= 0 || (K % kQuantBlock) != 0 ||
         codebook_mask == 0 || (codebook_mask & ~kSupportedCodebookMask) != 0 ||
         k_partitions <= 0 ||
-        !llaminar2::cuda::moe::validGroupedImmaDownColumns(columns))
+        !llaminar2::cuda::moe::validGroupedImmaDownColumns(columns) ||
+        !llaminar2::cuda::moe::validGroupedImmaDownTileRows(tile_rows) ||
+        !llaminar2::cuda::moe::groupedImmaDownWideTileAdmitted(
+            tile_rows, columns))
     {
         return false;
     }
@@ -2297,34 +2348,42 @@ extern "C" bool cudaMoEGroupedImma_project(
 
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     using llaminar2::cuda::moe::GroupedImmaColumns;
+#define LLAMINAR_PROJECT_COLUMNS(COLS)                                    \
+    case GroupedImmaColumns::Columns##COLS:                              \
+        switch (tile_rows)                                               \
+        {                                                                \
+        case 16:                                                         \
+            return launchGroupedImmaProjectionTable<COLS, 16>(           \
+                codebook_mask, cuda_stream, d_A_int8, d_scales_A,       \
+                d_desc_table, d_group_counts, d_group_offsets,           \
+                d_directory, d_route_weights, d_output,                  \
+                directory_entries, num_experts, total_slots, N, K,       \
+                k_partitions);                                           \
+        case 32:                                                         \
+            return launchGroupedImmaProjectionTable<COLS, 32>(           \
+                codebook_mask, cuda_stream, d_A_int8, d_scales_A,       \
+                d_desc_table, d_group_counts, d_group_offsets,           \
+                d_directory, d_route_weights, d_output,                  \
+                directory_entries, num_experts, total_slots, N, K,       \
+                k_partitions);                                           \
+        case 64:                                                         \
+            return launchGroupedImmaProjectionTable<COLS, 64>(           \
+                codebook_mask, cuda_stream, d_A_int8, d_scales_A,       \
+                d_desc_table, d_group_counts, d_group_offsets,           \
+                d_directory, d_route_weights, d_output,                  \
+                directory_entries, num_experts, total_slots, N, K,       \
+                k_partitions);                                           \
+        }                                                                \
+        return false;
     switch (columns)
     {
-    case GroupedImmaColumns::Columns32:
-        return launchGroupedImmaProjectionTable<32>(
-            codebook_mask, cuda_stream, d_A_int8, d_scales_A, d_desc_table,
-            d_group_counts, d_group_offsets, d_directory, d_route_weights,
-            d_output, directory_entries, num_experts, total_slots, N, K,
-            k_partitions);
-    case GroupedImmaColumns::Columns64:
-        return launchGroupedImmaProjectionTable<64>(
-            codebook_mask, cuda_stream, d_A_int8, d_scales_A, d_desc_table,
-            d_group_counts, d_group_offsets, d_directory, d_route_weights,
-            d_output, directory_entries, num_experts, total_slots, N, K,
-            k_partitions);
-    case GroupedImmaColumns::Columns128:
-        return launchGroupedImmaProjectionTable<128>(
-            codebook_mask, cuda_stream, d_A_int8, d_scales_A, d_desc_table,
-            d_group_counts, d_group_offsets, d_directory, d_route_weights,
-            d_output, directory_entries, num_experts, total_slots, N, K,
-            k_partitions);
-    case GroupedImmaColumns::Columns256:
-        return launchGroupedImmaProjectionTable<256>(
-            codebook_mask, cuda_stream, d_A_int8, d_scales_A, d_desc_table,
-            d_group_counts, d_group_offsets, d_directory, d_route_weights,
-            d_output, directory_entries, num_experts, total_slots, N, K,
-            k_partitions);
+        LLAMINAR_PROJECT_COLUMNS(32)
+        LLAMINAR_PROJECT_COLUMNS(64)
+        LLAMINAR_PROJECT_COLUMNS(128)
+        LLAMINAR_PROJECT_COLUMNS(256)
     }
     return false;
+#undef LLAMINAR_PROJECT_COLUMNS
 }
 
 extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
@@ -2428,7 +2487,8 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
 namespace
 {
     /** Query compiler resources for one exact IMMA specialization. */
-    template <uint8_t CodebookId, int ColumnsPerBlock>
+    template <uint8_t CodebookId, int ColumnsPerBlock,
+              int TileRows = llaminar2::cuda::moe::kGroupedImmaTileRows>
     bool queryGroupedImmaKernelResources(
         int *registers_per_thread,
         std::size_t *local_memory_bytes_per_thread,
@@ -2439,8 +2499,8 @@ namespace
         cudaFuncAttributes attributes{};
         if (cudaFuncGetAttributes(
                 &attributes,
-                groupedImmaProjectionKernel<CodebookId, ColumnsPerBlock>) !=
-            cudaSuccess)
+                groupedImmaProjectionKernel<CodebookId, ColumnsPerBlock,
+                                            TileRows>) != cudaSuccess)
         {
             (void)cudaGetLastError();
             return false;
@@ -2449,7 +2509,8 @@ namespace
         int active_blocks = 0;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                 &active_blocks,
-                groupedImmaProjectionKernel<CodebookId, ColumnsPerBlock>,
+                groupedImmaProjectionKernel<CodebookId, ColumnsPerBlock,
+                                            TileRows>,
                 GroupedImmaGeometry<ColumnsPerBlock>::projection_threads,
                 0) != cudaSuccess)
         {
@@ -2547,7 +2608,7 @@ namespace
     }
 
     /** Resolve one down-projection codebook at a compile-time geometry. */
-    template <int ColumnsPerBlock>
+    template <int ColumnsPerBlock, int TileRows = llaminar2::cuda::moe::kGroupedImmaTileRows>
     bool queryGroupedImmaCodebookResources(
         uint8_t codebook_id,
         int *registers_per_thread,
@@ -2556,9 +2617,16 @@ namespace
         int *max_threads_per_block,
         int *max_active_blocks_per_sm)
     {
+        static constexpr bool kAdmitted =
+            llaminar2::cuda::moe::groupedImmaDownWideTileAdmitted(
+                TileRows,
+                static_cast<llaminar2::cuda::moe::GroupedImmaColumns>(
+                    ColumnsPerBlock));
+        if constexpr (kAdmitted)
+        {
 #define QUERY_CODEBOOK(CB)                                                      \
     case CB:                                                                    \
-        return queryGroupedImmaKernelResources<CB, ColumnsPerBlock>(            \
+        return queryGroupedImmaKernelResources<CB, ColumnsPerBlock, TileRows>(   \
             registers_per_thread, local_memory_bytes_per_thread,                \
             static_shared_memory_bytes, max_threads_per_block,                  \
             max_active_blocks_per_sm)
@@ -2589,6 +2657,10 @@ namespace
         }
 
 #undef QUERY_CODEBOOK
+        }
+        // Not compiled: wide tiles above 64 output columns are outside the
+        // admitted benchmark specialization set.
+        return false;
     }
 
     /** Resolve one fused gate/up codebook at a compile-time geometry. */
@@ -2647,6 +2719,7 @@ namespace
 extern "C" bool cudaMoEGroupedImma_queryKernelResources(
     uint8_t codebook_id,
     llaminar2::cuda::moe::GroupedImmaColumns columns,
+    int tile_rows,
     int *registers_per_thread,
     std::size_t *local_memory_bytes_per_thread,
     std::size_t *static_shared_memory_bytes,
@@ -2655,36 +2728,43 @@ extern "C" bool cudaMoEGroupedImma_queryKernelResources(
 {
     if (!registers_per_thread || !local_memory_bytes_per_thread ||
         !static_shared_memory_bytes || !max_threads_per_block ||
-        !max_active_blocks_per_sm)
+        !max_active_blocks_per_sm ||
+        !llaminar2::cuda::moe::validGroupedImmaDownTileRows(tile_rows))
     {
         return false;
     }
 
     using llaminar2::cuda::moe::GroupedImmaColumns;
+#define LLAMINAR_QUERY_COLUMNS(COLS)                                             \
+    case GroupedImmaColumns::Columns##COLS:                                      \
+        switch (tile_rows)                                                       \
+        {                                                                        \
+        case 16:                                                                 \
+            return queryGroupedImmaCodebookResources<COLS, 16>(                  \
+                codebook_id, registers_per_thread,                              \
+                local_memory_bytes_per_thread, static_shared_memory_bytes,       \
+                max_threads_per_block, max_active_blocks_per_sm);                \
+        case 32:                                                                 \
+            return queryGroupedImmaCodebookResources<COLS, 32>(                  \
+                codebook_id, registers_per_thread,                              \
+                local_memory_bytes_per_thread, static_shared_memory_bytes,       \
+                max_threads_per_block, max_active_blocks_per_sm);                \
+        case 64:                                                                 \
+            return queryGroupedImmaCodebookResources<COLS, 64>(                  \
+                codebook_id, registers_per_thread,                              \
+                local_memory_bytes_per_thread, static_shared_memory_bytes,       \
+                max_threads_per_block, max_active_blocks_per_sm);                \
+        }                                                                        \
+        return false;
     switch (columns)
     {
-    case GroupedImmaColumns::Columns32:
-        return queryGroupedImmaCodebookResources<32>(
-            codebook_id, registers_per_thread, local_memory_bytes_per_thread,
-            static_shared_memory_bytes, max_threads_per_block,
-            max_active_blocks_per_sm);
-    case GroupedImmaColumns::Columns64:
-        return queryGroupedImmaCodebookResources<64>(
-            codebook_id, registers_per_thread, local_memory_bytes_per_thread,
-            static_shared_memory_bytes, max_threads_per_block,
-            max_active_blocks_per_sm);
-    case GroupedImmaColumns::Columns128:
-        return queryGroupedImmaCodebookResources<128>(
-            codebook_id, registers_per_thread, local_memory_bytes_per_thread,
-            static_shared_memory_bytes, max_threads_per_block,
-            max_active_blocks_per_sm);
-    case GroupedImmaColumns::Columns256:
-        return queryGroupedImmaCodebookResources<256>(
-            codebook_id, registers_per_thread, local_memory_bytes_per_thread,
-            static_shared_memory_bytes, max_threads_per_block,
-            max_active_blocks_per_sm);
+        LLAMINAR_QUERY_COLUMNS(32)
+        LLAMINAR_QUERY_COLUMNS(64)
+        LLAMINAR_QUERY_COLUMNS(128)
+        LLAMINAR_QUERY_COLUMNS(256)
     }
     return false;
+#undef LLAMINAR_QUERY_COLUMNS
 }
 
 extern "C" bool cudaMoEGroupedImma_queryGateUpKernelResources(
