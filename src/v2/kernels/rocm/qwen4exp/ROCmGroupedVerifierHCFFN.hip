@@ -16,12 +16,12 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
 {
 namespace detail
 {
-    const void *getHCFFNVerifierKernelShardQ45a(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
-    const void *getHCFFNVerifierKernelShardQ45b(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
-    const void *getHCFFNVerifierKernelShardQ6(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
-    const void *getHCFFNVerifierKernelShardIQa(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
-    const void *getHCFFNVerifierKernelShardIQb(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
-    const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardQ45a(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
+    const void *getHCFFNVerifierKernelShardQ45b(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
+    const void *getHCFFNVerifierKernelShardQ6(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
+    const void *getHCFFNVerifierKernelShardIQa(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
+    const void *getHCFFNVerifierKernelShardIQb(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
+    const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardGen() noexcept;
 } // namespace detail
 
@@ -38,6 +38,8 @@ namespace
 
     const void *selectHCFFNVerifierKernel(
         const GroupedVerifierHCFFNInvocation &inv,
+        int warp_size,
+        int cu_count,
         bool &needs_iq,
         bool &uses_compat) noexcept
     {
@@ -62,25 +64,48 @@ namespace
             align64(iq_bytes);
         const bool lds_fits = (lds_mixed_bytes + 4096u <= 64000u);
 
+        const bool inj_compact8_ok =
+            (inv.hc.injection.encoding == WeightEncoding::Absent) ||
+            (inv.hc.injection.encoding == WeightEncoding::FP32 &&
+             inv.hc.injection.n == 4 && inv.hc.injection.k == 10240);
+        const bool compact8 =
+            (warp_size == 64 && cu_count == 60) &&
+            (inv.row_capacity >= 1 && inv.row_capacity <= 8) &&
+            (inv.hc.hidden == 2560 && inv.hc.low_rank == 320 && inv.hc.hc_down.k_partitions == 16) &&
+            (inv.hc.optional_read_logits_omittable || inv.hc.read_logits_out == nullptr) &&
+            inj_compact8_ok &&
+            (inv.num_experts == 512 && inv.top_k == 10) &&
+            (inv.router_weights.encoding == WeightEncoding::FP32 &&
+             inv.router_weights.n == 512 && inv.router_weights.k == 2560) &&
+            (inv.shared_gate_inp != nullptr) &&
+            (inv.routed_intermediate > 0 && inv.routed_intermediate <= 256 &&
+             inv.shared_intermediate > 0 && inv.shared_intermediate <= 256) &&
+            (inv.routed_gate_k_partitions >= 10 && inv.routed_gate_k_partitions <= 16 &&
+             inv.routed_gate_k_partitions == inv.routed_up_k_partitions) &&
+            (inv.shared_gate.k_partitions >= 10 && inv.shared_gate.k_partitions <= 16 &&
+             inv.shared_gate.k_partitions == inv.shared_up.k_partitions) &&
+            (inv.routed_down_k_partitions >= (inv.routed_intermediate >> 5)) &&
+            (inv.shared_down.k_partitions >= (inv.shared_intermediate >> 5));
+
         if (inj_ok && lds_fits && hcd == 19 && hcu == 19 && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
         {
-            if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn))
+            if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn, compact8))
                 return fn;
-            if (const void *fn = detail::getHCFFNVerifierKernelShardQ45b(sh_g, sh_d, r_gu, r_dn))
+            if (const void *fn = detail::getHCFFNVerifierKernelShardQ45b(sh_g, sh_d, r_gu, r_dn, compact8))
                 return fn;
-            if (const void *fn = detail::getHCFFNVerifierKernelShardQ6(sh_g, sh_d, r_gu, r_dn))
+            if (const void *fn = detail::getHCFFNVerifierKernelShardQ6(sh_g, sh_d, r_gu, r_dn, compact8))
                 return fn;
-            if (const void *fn = detail::getHCFFNVerifierKernelShardIQa(sh_g, sh_d, r_gu, r_dn))
+            if (const void *fn = detail::getHCFFNVerifierKernelShardIQa(sh_g, sh_d, r_gu, r_dn, compact8))
             {
                 needs_iq = true;
                 return fn;
             }
-            if (const void *fn = detail::getHCFFNVerifierKernelShardIQb(sh_g, sh_d, r_gu, r_dn))
+            if (const void *fn = detail::getHCFFNVerifierKernelShardIQb(sh_g, sh_d, r_gu, r_dn, compact8))
             {
                 needs_iq = true;
                 return fn;
             }
-            if (const void *fn = detail::getHCFFNVerifierKernelShardIQc(sh_g, sh_d, r_gu, r_dn))
+            if (const void *fn = detail::getHCFFNVerifierKernelShardIQc(sh_g, sh_d, r_gu, r_dn, compact8))
             {
                 needs_iq = true;
                 return fn;
@@ -149,26 +174,31 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
         return hipErrorInvalidValue;
     }
 
-    bool needs_iq = false;
-    bool uses_compat = false;
-    const void *fn = selectHCFFNVerifierKernel(invocation, needs_iq, uses_compat);
-    if (!fn)
-        return hipErrorInvalidDeviceFunction;
-
     int prev_device = -1;
     (void)hipGetDevice(&prev_device);
     hipError_t st = hipSetDevice(device_ordinal);
     if (st != hipSuccess)
         return st;
 
-    const int launch_threads = uses_compat ? kThreads : 1024;
     int cu_count = 0;
+    int warp_size = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
+    if (st == hipSuccess)
+        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+
+    bool needs_iq = false;
+    bool uses_compat = false;
+    const void *fn = (st == hipSuccess && cu_count > 0)
+        ? selectHCFFNVerifierKernel(invocation, warp_size, cu_count, needs_iq, uses_compat)
+        : nullptr;
+    const int launch_threads = uses_compat ? kThreads : 1024;
     int max_blocks_per_cu = 0;
-    if (st == hipSuccess && cu_count > 0)
+    if (st == hipSuccess && fn && cu_count > 0)
         st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
     if (prev_device >= 0 && prev_device != device_ordinal)
         (void)hipSetDevice(prev_device);
+    if (!fn)
+        return st != hipSuccess ? st : hipErrorInvalidDeviceFunction;
     if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
         return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
 

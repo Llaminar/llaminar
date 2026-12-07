@@ -910,17 +910,46 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             const int g_den = is_q ? g_q : g_kv;
             const int c0 = __builtin_amdgcn_readfirstlane((local_g * my_n) / g_den);
             const int c1 = __builtin_amdgcn_readfirstlane(((local_g + 1) * my_n) / g_den);
-            const auto up = fast_cb::hoistUniformPlanes(
-                is_q ? inv.wq.quantised : (is_k ? inv.wk.quantised : inv.wv.quantised),
-                static_cast<std::uint32_t>(my_n));
-            const int kp = is_q ? inv.wq.k_partitions : (is_k ? inv.wk.k_partitions : inv.wv.k_partitions);
-            const QSAQkvStore1024 st{
-                is_q ? inv.Q_out : (is_k ? inv.K_out : inv.V_out),
-                inv.fa_gate_out,
-                is_q ? q_stride : kv_stride,
-                is_q};
+            fast_cb::UniformMatrixPlanes up{};
+            int kp = 1;
+            if (is_q)
+            {
+                up = fast_cb::hoistUniformPlanes(inv.wq.quantised, static_cast<std::uint32_t>(my_n));
+                kp = __builtin_amdgcn_readfirstlane(inv.wq.k_partitions);
+            }
+            else if (is_k)
+            {
+                up = fast_cb::hoistUniformPlanes(inv.wk.quantised, static_cast<std::uint32_t>(my_n));
+                kp = __builtin_amdgcn_readfirstlane(inv.wk.k_partitions);
+            }
+            else
+            {
+                up = fast_cb::hoistUniformPlanes(inv.wv.quantised, static_cast<std::uint32_t>(my_n));
+                kp = __builtin_amdgcn_readfirstlane(inv.wv.k_partitions);
+            }
+            auto store_qkv = [&](int row, int col, float val) __attribute__((always_inline)) {
+                if (is_q)
+                {
+                    const int head = col >> 9;
+                    const int local = col & 511;
+                    const std::size_t dst_off =
+                        static_cast<std::size_t>(row) * static_cast<std::size_t>(q_stride) +
+                        static_cast<std::size_t>(head) * 256u +
+                        static_cast<std::size_t>(local & 255);
+                    if (local < 256)
+                        inv.Q_out[dst_off] = val;
+                    else
+                        inv.fa_gate_out[dst_off] = val;
+                }
+                else
+                {
+                    float *dst = is_k ? inv.K_out : inv.V_out;
+                    dst[static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
+                        static_cast<std::size_t>(col)] = val;
+                }
+            };
             denseQuantisedProj2x8Compact8<QkvCB>(
-                up, kp, c0, c1 - c0, live, H, lds_q8, lds_meta, decoder, lds_fold, st);
+                up, kp, c0, c1 - c0, live, H, lds_q8, lds_meta, decoder, lds_fold, store_qkv);
 
             const bool run_query =
                 inv.has_query_proj &&
