@@ -1896,6 +1896,21 @@ namespace
         return make_float2(result, shared.fold.denominator);
     }
 
+    /** @brief Exact round-toward-+Inf FP16 encoder for non-negative finite floats (bit-exact with QwenSparseGPU.cuh). */
+    __device__ __forceinline__ std::uint16_t qsaROCmEncodeFP16RoundUp(float x) noexcept
+    {
+        if (!isfinite(x))
+            return 0x7c00u;
+        if (x <= 0.0f)
+            return 0u;
+        if (x > 65504.0f)
+            return 0x7c00u;
+        std::uint16_t h = __half_as_ushort(__float2half_rn(x));
+        if (h < 0x7c00u && __half2float(__ushort_as_half(h)) < x)
+            ++h;
+        return h;
+    }
+
     /** @brief Exact 0-ULP 2-barrier bursted ProvenNoRanking pool block preparation (bit-exact with preparePools). */
     __device__ __forceinline__ void qsaROCmPreparePoolBlockIn1024(
         const llaminar2::qwen4exp::QwenSparseIndexer &p,
@@ -1969,6 +1984,7 @@ namespace
         }
         if (!reg_rope64)
             llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+        float pool_val = 0.0f;
         if (tid < 128u)
         {
             const float shfl_p = (reg_rope64 && tid < 64u) ? __shfl_xor(normalized, 32, 64) : 0.0f;
@@ -1995,6 +2011,110 @@ namespace
             }
             qsaROCmRequire(isfinite(result));
             p.pooled_keys[static_cast<std::size_t>(block) * 128u + tid] = result;
+            pool_val = result;
+        }
+        if (p.pooled_keys_q8 != nullptr)
+        {
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+            if (tid < 128u)
+                shared_128[tid] = fabsf(pool_val);
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+            if (tid < 64u)
+            {
+                float acc = fmaxf(shared_128[tid], shared_128[tid + 64u]);
+                acc = fmaxf(acc, __shfl_down(acc, 32, 64));
+                acc = fmaxf(acc, __shfl_down(acc, 16, 64));
+                acc = fmaxf(acc, __shfl_down(acc, 8, 64));
+                acc = fmaxf(acc, __shfl_down(acc, 4, 64));
+                acc = fmaxf(acc, __shfl_down(acc, 2, 64));
+                acc = fmaxf(acc, __shfl_down(acc, 1, 64));
+                if (tid == 0u)
+                    shared_128[128] = acc;
+            }
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+            const float max_abs = shared_128[128];
+            const float scale = max_abs * (1.0f / 127.0f);
+            const bool bad = !isfinite(max_abs) || !isfinite(scale) ||
+                             (max_abs != 0.0f && (scale < 1.0e-34f || scale > 1.0e34f));
+            auto *rec = p.pooled_keys_q8 + block;
+            if (bad || max_abs == 0.0f)
+            {
+                if (tid < 128u)
+                    rec->codes[tid] = 0;
+                if (tid == 0u)
+                {
+                    rec->scale = 0.0f;
+                    const std::uint16_t sentinel = bad ? 0x7c00u : 0u;
+                    rec->residual_l2_hi = sentinel;
+                    rec->proxy_l2_hi = sentinel;
+                }
+            }
+            else
+            {
+                float q2 = 0.0f;
+                if (tid < 128u)
+                {
+                    const float inv = 1.0f / scale;
+                    const float scaled = fminf(127.0f, fmaxf(-127.0f, pool_val * inv));
+                    const int qi = static_cast<int>(rintf(scaled));
+                    rec->codes[tid] = static_cast<std::int8_t>(qi);
+                    const float qval = static_cast<float>(qi) * scale;
+                    const float err = fmaf(-static_cast<float>(qi), scale, pool_val);
+                    float e2 = err * err;
+                    if (err != 0.0f && !(e2 > 0.0f))
+                        e2 = 1.0e-30f;
+                    q2 = qval * qval;
+                    if (qval != 0.0f && !(q2 > 0.0f))
+                        q2 = 1.0e-30f;
+                    shared_128[tid] = e2;
+                }
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                if (tid < 64u)
+                {
+                    float acc = shared_128[tid] + shared_128[tid + 64u];
+                    acc += __shfl_down(acc, 32, 64);
+                    acc += __shfl_down(acc, 16, 64);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                    acc += qsaDppMove<0x108>(acc);
+                    acc += qsaDppMove<0x104>(acc);
+                    acc += qsaDppMove<0x102>(acc);
+                    acc += qsaDppMove<0x101>(acc);
+#else
+                    acc += __shfl_down(acc, 8, 64);
+                    acc += __shfl_down(acc, 4, 64);
+                    acc += __shfl_down(acc, 2, 64);
+                    acc += __shfl_down(acc, 1, 64);
+#endif
+                    if (tid == 0u)
+                        rec->residual_l2_hi = qsaROCmEncodeFP16RoundUp(sqrtf(acc) * 1.00001f);
+                }
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                if (tid < 128u)
+                    shared_128[tid] = q2;
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                if (tid < 64u)
+                {
+                    float acc = shared_128[tid] + shared_128[tid + 64u];
+                    acc += __shfl_down(acc, 32, 64);
+                    acc += __shfl_down(acc, 16, 64);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                    acc += qsaDppMove<0x108>(acc);
+                    acc += qsaDppMove<0x104>(acc);
+                    acc += qsaDppMove<0x102>(acc);
+                    acc += qsaDppMove<0x101>(acc);
+#else
+                    acc += __shfl_down(acc, 8, 64);
+                    acc += __shfl_down(acc, 4, 64);
+                    acc += __shfl_down(acc, 2, 64);
+                    acc += __shfl_down(acc, 1, 64);
+#endif
+                    if (tid == 0u)
+                    {
+                        rec->scale = scale;
+                        rec->proxy_l2_hi = qsaROCmEncodeFP16RoundUp(sqrtf(acc) * 1.00001f);
+                    }
+                }
+            }
         }
     }
 
@@ -3265,6 +3385,9 @@ hipError_t prepareROCmRetainedQSAPreAttention(
             idx.row_capacity != 1 || idx.transaction_prior != nullptr ||
             !idx.replay || !idx.raw_keys || !idx.partial_keys || !idx.pooled_keys ||
             !idx.key_norm || !idx.selected || !idx.selected_count ||
+            (idx.pooled_keys_q8 &&
+             reinterpret_cast<std::uintptr_t>(idx.pooled_keys_q8) %
+                 alignof(llaminar2::qwen4exp::QwenSparsePoolQ8Record) != 0) ||
             idx.block_capacity <= 0 || idx.rotary_dim <= 0 || idx.rotary_dim > 128 || (idx.rotary_dim & 1) != 0)
             return hipErrorInvalidValue;
     }

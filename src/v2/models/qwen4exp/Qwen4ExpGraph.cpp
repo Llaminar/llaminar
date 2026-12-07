@@ -606,6 +606,9 @@ Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationSt
         if(config_.flash_next->mixers().at(layer)==Qwen4ExpMixer::SparseAttention)
         {
             const auto poolBytes=static_cast<std::size_t>(poolCapacity())*qwen4exp::QwenSparseIndexDim*sizeof(float);
+            const bool useQ8Screening=qwen4exp::usesQwenSparseQ8Screening(
+                config_.default_device.type,static_cast<std::size_t>(poolCapacity()));
+            const auto poolQ8Bytes=static_cast<std::size_t>(poolCapacity())*sizeof(qwen4exp::QwenSparsePoolQ8Record);
             for(int sequence=0;sequence<config_.max_request_count;++sequence)
             {
                 const auto bank=sparseIndex*config_.max_request_count+sequence;
@@ -622,7 +625,8 @@ Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationSt
                 params.sparseLayers.push_back({layer,cacheLayer,sequence,cache.max_seq_len(),
                     fp32(BufferId::QFN_QSA_POOLED_KEYS,bank*poolBytes),
                     fp32(BufferId::QFN_QSA_PARTIAL_KEYS,bank*qwen4exp::QwenSparsePool*qwen4exp::QwenSparseIndexDim*sizeof(float)),
-                    std::move(verifier)});
+                    std::move(verifier),
+                    useQ8Screening ? std::optional{integer(BufferId::QFN_QSA_POOLED_KEYS_Q8,bank*poolQ8Bytes)} : std::nullopt});
             }
             ++sparseIndex;
         }
@@ -1191,7 +1195,9 @@ std::optional<std::string> Qwen4ExpGraph::addModelAttentionConsumer(ComputeGraph
             pool.partialKeys,pool.pooledKeys,fp32(BufferId::QFN_QSA_PREPARED_QUERY),fp32(BufferId::QFN_QSA_SCORES),
             integer(BufferId::QFN_QSA_SELECTED),integer(BufferId::QFN_QSA_SELECTED_COUNT),rowParameters(binding.device),
             binding.device.is_gpu()?std::optional{integer(BufferId::QFN_QSA_PARTIALS)}:std::nullopt,
-            integer(BufferId::QFN_QSA_OBSERVATIONS),replayReady,ready,retained});
+            integer(BufferId::QFN_QSA_OBSERVATIONS),replayReady,ready,retained,
+            pool.pooledKeysQ8,
+            pool.pooledKeysQ8 ? std::optional{integer(BufferId::QFN_QSA_QUERY_Q8_META)} : std::nullopt});
     if(priorLease)std::move(*priorLease).retainForPublication(graph,binding.prefix+"qsa_retain_candidates");
     return terminal;
 }

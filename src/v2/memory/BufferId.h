@@ -211,6 +211,8 @@ namespace llaminar2
         QFN_QSA_REPLAY, ///< Execution-owned immutable transaction base per request/layer.
         QFN_QSA_POOLED_KEYS, ///< Accepted complete indexer pools and overwriteable candidate suffix.
         QFN_QSA_PARTIAL_KEYS, ///< Accepted incomplete raw pool banks.
+        QFN_QSA_POOLED_KEYS_Q8, ///< ROCm Phase 2A per-pool symmetric INT8 screening sidecar (136 B/pool).
+        QFN_QSA_QUERY_Q8_META, ///< ROCm Phase 2A per-row quantized query and 16-subset Joint ReLU bounds (896 B/row).
 
         QFN_QSA_CANDIDATE_RAW_KEYS, ///< Retained MTP target keys by local sparse layer and flattened verifier row.
         QFN_QSA_CANDIDATE_COPY_BYTES, ///< Native UINT64 live candidate bytes by sparse layer/request (two INT32 words).
@@ -543,6 +545,8 @@ namespace llaminar2
         case BufferId::QFN_QSA_REPLAY: return "QFN_QSA_REPLAY";
         case BufferId::QFN_QSA_POOLED_KEYS: return "QFN_QSA_POOLED_KEYS";
         case BufferId::QFN_QSA_PARTIAL_KEYS: return "QFN_QSA_PARTIAL_KEYS";
+        case BufferId::QFN_QSA_POOLED_KEYS_Q8: return "QFN_QSA_POOLED_KEYS_Q8";
+        case BufferId::QFN_QSA_QUERY_Q8_META: return "QFN_QSA_QUERY_Q8_META";
         case BufferId::QFN_PLE_TRANSACTION_LIVE: return "QFN_PLE_TRANSACTION_LIVE";
         case BufferId::QFN_PLE_RETAINED_TOKENS: return "QFN_PLE_RETAINED_TOKENS";
         case BufferId::QFN_PLE_RETAINED_NORMALIZED: return "QFN_PLE_RETAINED_NORMALIZED";

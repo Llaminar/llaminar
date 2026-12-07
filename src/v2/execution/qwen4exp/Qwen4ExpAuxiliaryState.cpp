@@ -10,6 +10,9 @@
 #include "Qwen4ExpAuxiliaryState.h"
 #include "../../kernels/qwen4exp/Qwen4ExpStateIO.h"
 #include "../../kernels/qwen4exp/Qwen4ExpCheckpointGeometry.h"
+#ifdef HAVE_ROCM
+#include "../../kernels/rocm/attention/ROCmQwenSparseAttention.h"
+#endif
 #include "../../backends/BackendManager.h"
 #include "../../backends/ExplicitGPUStream.h"
 #include "../../transfer/TransferEngine.h"
@@ -129,6 +132,14 @@ Qwen4ExpAuxiliaryState::Qwen4ExpAuxiliaryState(Params params):params_(std::move(
             entry.contextTokens==params_.cache.max_seq_len(),"QFN auxiliary sparse bank has invalid layer/request/context identity");
         validate(entry.pooledKeys,std::size_t((std::int64_t(entry.contextTokens)+3)/4)*128*4);
         validate(entry.partialKeys,4*128*4);
+        if(entry.pooledKeysQ8) {
+            require(qwen4exp::supportsQwenSparseQ8Screening(params_.device.type) &&
+                entry.pooledKeysQ8->buffer==BufferId::QFN_QSA_POOLED_KEYS_Q8 &&
+                entry.pooledKeysQ8->byteOffset%alignof(qwen4exp::QwenSparsePoolQ8Record)==0,
+                "QFN auxiliary Q8 pooled-key bank requires a Phase 2A Q8-capable backend and aligned QFN_QSA_POOLED_KEYS_Q8 role");
+            validate(*entry.pooledKeysQ8,
+                std::size_t((std::int64_t(entry.contextTokens)+3)/4)*sizeof(qwen4exp::QwenSparsePoolQ8Record));
+        }
         if(entry.verifier) {
             const auto& v=*entry.verifier;
             require(v.rowCapacity>0 && v.prior.storage.buffer==BufferId::QFN_QSA_TRANSACTION_PRIOR &&
@@ -169,6 +180,8 @@ Qwen4ExpAuxiliaryState::Qwen4ExpAuxiliaryState(Params params):params_(std::move(
     };
     for(const auto &e:params_.sparseLayers) {
         seal(e.pooledKeys,std::size_t((std::int64_t(e.contextTokens)+3)/4)*128*4);seal(e.partialKeys,4*128*4);
+        if(e.pooledKeysQ8)
+            seal(*e.pooledKeysQ8,std::size_t((std::int64_t(e.contextTokens)+3)/4)*sizeof(qwen4exp::QwenSparsePoolQ8Record));
         if(e.verifier) {
             const auto& v=*e.verifier;
             seal(v.prior.storage,sizeof(qwen4exp::QwenSparseTransactionPrior),false);
@@ -374,7 +387,22 @@ void Qwen4ExpAuxiliaryState::importBlock(CacheAuxiliaryBlockRange range,CacheAux
 {
     const auto bytes=blockArchiveBytes(range);require(source.capacity>=bytes,"QFN pool archive source is undersized");if(!bytes)return;
     const auto &e=sparse(range.layer,range.sequence);
-    archiveCopy(pointer<float>(e.pooledKeys)+std::size_t(range.firstToken/4)*128,source.data,bytes,source.domain,false,stream);publish(stream);
+    archiveCopy(pointer<float>(e.pooledKeys)+std::size_t(range.firstToken/4)*128,source.data,bytes,source.domain,false,stream);
+    if(qwen4exp::supportsQwenSparseQ8Screening(params_.device.type) && e.pooledKeysQ8) {
+        constexpr std::size_t poolFp32Bytes=std::size_t(qwen4exp::QwenSparseIndexDim)*sizeof(float);
+        require(bytes%poolFp32Bytes==0,"QFN archive block byte count must be whole pools");
+        const int firstBlock=range.firstToken/4;
+        const int blockCount=static_cast<int>(bytes/poolFp32Bytes);
+#ifdef HAVE_ROCM
+        if(params_.device.is_rocm()) {
+            qwen4exp::rocmQwenSparseQuantizePoolsRange(
+                pointer<const float>(e.pooledKeys),
+                pointer<qwen4exp::QwenSparsePoolQ8Record>(*e.pooledKeysQ8),
+                firstBlock,blockCount,static_cast<hipStream_t>(stream));
+        }
+#endif
+    }
+    publish(stream);
 }
 std::size_t Qwen4ExpAuxiliaryState::endpointArchiveBytes(int sequence,int logicalTokens)const
 {

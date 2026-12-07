@@ -31,6 +31,20 @@ inline constexpr int QwenSparseIndexHeads = 4; ///< Indexer query heads.
 inline constexpr int QwenSparseIndexDim = 128; ///< Indexer coordinates per head.
 inline constexpr int QwenSparsePool = 4; ///< Visible tokens per complete pool.
 inline constexpr int QwenSparseBlocks = 512; ///< Maximum selected complete pools.
+inline constexpr int kQwenSparsePhase2AMinBlockCapacity = 4097; ///< Minimum admitted pool capacity (>16K context) where Phase 2A int8x4 screening activates.
+
+/** @brief Whether `backend` implements Phase 2A exact `int8x4` (`sdot4`/`__dp4a`) QSA indexer screening. */
+constexpr bool supportsQwenSparseQ8Screening(DeviceType backend) noexcept
+{
+    return backend == DeviceType::ROCm;
+}
+
+/** @brief Whether `backend` with admitted `block_capacity` pools enables the Phase 2A Q8 screening sidecar. */
+constexpr bool usesQwenSparseQ8Screening(DeviceType backend, std::size_t block_capacity) noexcept
+{
+    return supportsQwenSparseQ8Screening(backend) &&
+           block_capacity >= static_cast<std::size_t>(kQwenSparsePhase2AMinBlockCapacity);
+}
 inline constexpr int QwenSparseFirstRankingLogicalRow = QwenSparsePool*(QwenSparseBlocks+1)-1; ///< First zero-based row that needs pool ranking.
 inline constexpr int QwenSparseSelected = 2051; ///< 2048 complete tokens plus tail.
 inline constexpr int QwenSparseQueryHeads = 24; ///< Core attention query heads.

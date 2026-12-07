@@ -71,6 +71,8 @@ public:
         qwen4exp::QwenSparseQueryDemand queryDemand = qwen4exp::QwenSparseQueryDemand::AllLive; ///< Original-query authorship, independent of selection arithmetic.
         bool prepooledRawKeys = false; ///< Upstream prefill megakernel pre-pooled complete 4-token blocks in rawKey.
         bool terminalRowOnly = false; ///< Track 31B terminal-layer lightcone: preparePools on all rows, query/score/select ONLY on live_rows - 1.
+        std::optional<Qwen4ExpIntBinding> pooledKeysQ8; ///< Optional ROCm Phase 2A per-pool symmetric INT8 screening sidecar (136 B/pool).
+        std::optional<Qwen4ExpIntBinding> queryQ8Meta; ///< Optional ROCm Phase 2A per-row quantized query & 16-subset Joint ReLU bounds (896 B/row).
     };
     /** @brief Immutable selected-read cache identity and explicit publication encoding. */
     struct NativeCache

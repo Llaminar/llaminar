@@ -35,6 +35,10 @@ extern "C" bool hipOps_rope_fp32_decode(float *,float *,const float *,int,int,in
 
 #ifdef HAVE_ROCM
 #include "../qwen4exp/QwenSparseFP16OnlineRescaleROCmTest.h"
+#include "execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.h"
+#include "execution/local_execution/graph/GraphResolver.h"
+#include "models/qwen4exp/Qwen4ExpBufferLayout.h"
+#include "tensors/Tensors.h"
 
 namespace llaminar2::qwen4exp::online_rescale_trial
 {
@@ -2100,6 +2104,130 @@ TEST(ROCmQwenSparseAttention, Phase2AInt8Sdot4ExactScreeningBitExactAndAdversari
             }
         }
     }
+}
+
+/** @test Phase 2A production BOM gate (>16K ROCm, backend-symmetric helper) and stage contracts. */
+TEST(QSA_SUITE, Phase2AProductionBOMGateAndStageContracts)
+{
+    EXPECT_TRUE(supportsQwenSparseQ8Screening(DeviceType::ROCm));
+    EXPECT_FALSE(supportsQwenSparseQ8Screening(DeviceType::CUDA));
+    EXPECT_FALSE(supportsQwenSparseQ8Screening(DeviceType::CPU));
+    EXPECT_FALSE(usesQwenSparseQ8Screening(DeviceType::ROCm, 4096));
+    EXPECT_TRUE(usesQwenSparseQ8Screening(DeviceType::ROCm, 4097));
+    EXPECT_TRUE(usesQwenSparseQ8Screening(DeviceType::ROCm, 8192));
+    EXPECT_FALSE(usesQwenSparseQ8Screening(DeviceType::CUDA, 16384));
+    EXPECT_FALSE(usesQwenSparseQ8Screening(DeviceType::CPU, 16384));
+
+    // Verify canonical Qwen4ExpBufferLayout BOM admission across <=16K vs >16K contexts.
+    Qwen4ExpMemoryGeometry geom{};
+    geom.residual_branches = 4;
+    geom.residual_width = 10240;
+    geom.residual_gate_rank = 320;
+    geom.compression_ratio = 4;
+    geom.ple_decoder_layer = 1;
+    geom.ple_heads = 16;
+    geom.ple_table_row_bytes = 90;
+    geom.sparse_decoder_layers = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47};
+
+    for (const int ctx : {4096, 16384, 16388, 32768, 65536})
+    {
+        const std::size_t pools = static_cast<std::size_t>((ctx + 3) / 4);
+        const int rows = 512;
+        const int requests = 1;
+        GraphResolverConfig resolver;
+        resolver.seq_len = rows;
+        resolver.d_model = 2560;
+        resolver.local_n_heads = 6;
+        Qwen4ExpBufferDimensions d{
+            .main_layers = 48, .first_layer = 0, .layer_count = 48, .compute_width = 2560,
+            .context_tokens = ctx, .request_capacity = requests, .flattened_rows = rows,
+            .local_query_heads = 6, .retained_mtp_candidate_rows = 8,
+            .device = DeviceId::rocm(0)};
+        GraphSchema rocmSchema;
+        applyQwen4ExpBufferLayout(rocmSchema, geom, d);
+        const auto has = [](const GraphSchema &s, const char *name) {
+            return std::any_of(s.layer_buffers.begin(), s.layer_buffers.end(),
+                               [&](const BufferSpec &b) { return b.name == name; });
+        };
+        const bool expectQ8 = pools >= static_cast<std::size_t>(kQwenSparsePhase2AMinBlockCapacity);
+        EXPECT_EQ(has(rocmSchema, "qfn_qsa_pooled_keys_q8"), expectQ8) << "ctx=" << ctx;
+        EXPECT_EQ(has(rocmSchema, "qfn_qsa_query_q8_meta"), expectQ8) << "ctx=" << ctx;
+
+        auto dCuda = d;
+        dCuda.device = DeviceId::cuda(0);
+        GraphSchema cudaSchema;
+        applyQwen4ExpBufferLayout(cudaSchema, geom, dCuda);
+        EXPECT_FALSE(has(cudaSchema, "qfn_qsa_pooled_keys_q8"));
+        EXPECT_FALSE(has(cudaSchema, "qfn_qsa_query_q8_meta"));
+
+        const auto rocmBytes = qwen4ExpArenaExtensionBytes(GraphSchema{}, resolver, geom, d);
+        const auto cudaBytes = qwen4ExpArenaExtensionBytes(GraphSchema{}, resolver, geom, dCuda);
+        const std::size_t expectedDelta = expectQ8
+            ? (geom.sparse_decoder_layers.size() * requests * pools * sizeof(QwenSparsePoolQ8Record) +
+               static_cast<std::size_t>(rows) * sizeof(QwenSparseQueryQ8Meta))
+            : 0u;
+        EXPECT_EQ(rocmBytes - cudaBytes, expectedDelta) << "ctx=" << ctx;
+    }
+
+    // Verify QwenSparseAttentionStage::Indexer contract for ProvenNoRanking vs AllLive with Q8 sidecar.
+    constexpr int kRows = 4;
+    constexpr int kCtx = 32768;
+    constexpr int kBlocks = kCtx / 4;
+    INT32Tensor tReplay{{3}};
+    FP32Tensor tQuery{{kRows, 512}}, tRaw{{kRows, 128}}, tPrior{{4, 128}}, tPools{{kBlocks, 128}};
+    FP32Tensor tQNorm{{128}}, tKNorm{{128}}, tPrepQ{{kRows, 512}}, tScores{{kRows, kBlocks}};
+    INT32Tensor tSel{{kRows, QwenSparseSelected}}, tCnt{{kRows, 1}};
+    INT32Tensor tPoolsQ8{{kBlocks, 34}}, tQMeta{{kRows, 224}};
+
+    auto makeIndexer = [&](DeviceId dev, QwenSparseQueryDemand demand, bool bindQ8) {
+        QwenSparseAttentionStage::Indexer op{
+            Qwen4ExpFloatBinding(tQuery, BufferId::QFN_QSA_QUERY),
+            Qwen4ExpFloatBinding(tRaw, BufferId::QFN_QSA_RAW_KEY),
+            Qwen4ExpFloatBinding(tPrior, BufferId::QFN_QSA_PARTIAL_KEYS),
+            Qwen4ExpFloatBinding(tPools, BufferId::QFN_QSA_POOLED_KEYS),
+            Qwen4ExpImmutableWeightBinding(tQNorm),
+            Qwen4ExpImmutableWeightBinding(tKNorm),
+            std::nullopt, std::nullopt,
+            Qwen4ExpFloatBinding(tPrepQ, BufferId::QFN_QSA_PREPARED_QUERY),
+            Qwen4ExpFloatBinding(tScores, BufferId::QFN_QSA_SCORES),
+            Qwen4ExpIntBinding(tSel, BufferId::QFN_QSA_SELECTED),
+            Qwen4ExpIntBinding(tCnt, BufferId::QFN_QSA_SELECTED_COUNT),
+            kBlocks, kCtx, 64, 1.0e-6f, QwenSparseScalar::FP32,
+            QwenSparseRotarySource::AnalyticTheta, 10000000.0f,
+            std::nullopt, QwenSparsePoolSelection::Bounded1024_1024, demand,
+            false, false,
+            bindQ8 ? std::optional{Qwen4ExpIntBinding(tPoolsQ8, BufferId::QFN_QSA_POOLED_KEYS_Q8)} : std::nullopt,
+            bindQ8 ? std::optional{Qwen4ExpIntBinding(tQMeta, BufferId::QFN_QSA_QUERY_Q8_META)} : std::nullopt};
+        return QwenSparseAttentionStage(QwenSparseAttentionStage::Params{
+            .device_id = dev, .rowCapacity = kRows, .tokenCapacity = kCtx,
+            .replay = Qwen4ExpIntBinding(tReplay, BufferId::QFN_QSA_REPLAY),
+            .operation = std::move(op)});
+    };
+
+    const auto stageFp32 = makeIndexer(DeviceId::rocm(0), QwenSparseQueryDemand::AllLive, false);
+    const auto stageQ8All = makeIndexer(DeviceId::rocm(0), QwenSparseQueryDemand::AllLive, true);
+    const auto stageQ8NoRank = makeIndexer(DeviceId::rocm(0), QwenSparseQueryDemand::ProvenNoRanking, true);
+
+    EXPECT_NE(stageFp32.graphCaptureVariantSignature(), stageQ8All.graphCaptureVariantSignature());
+    EXPECT_NE(stageQ8All.graphCaptureVariantSignature(), stageQ8NoRank.graphCaptureVariantSignature());
+
+    const auto hasId = [](const auto &views, BufferId id) {
+        return std::any_of(views.begin(), views.end(), [&](const auto &v) { return v.id == id; });
+    };
+    const auto cAll = stageQ8All.bufferContract();
+    EXPECT_TRUE(hasId(cAll.inouts, BufferId::QFN_QSA_POOLED_KEYS_Q8));
+    EXPECT_TRUE(hasId(cAll.outputs, BufferId::QFN_QSA_QUERY_Q8_META));
+
+    const auto cNoRank = stageQ8NoRank.bufferContract();
+    EXPECT_TRUE(hasId(cNoRank.inouts, BufferId::QFN_QSA_POOLED_KEYS_Q8));
+    EXPECT_FALSE(hasId(cNoRank.outputs, BufferId::QFN_QSA_QUERY_Q8_META));
+
+    // buildDumpInfoImpl() must skip private Q8 acceleration buffers without failing snapshot shape validation.
+    EXPECT_NO_THROW((void)stageQ8All.buildDumpInfoImpl());
+    EXPECT_NO_THROW((void)stageQ8NoRank.buildDumpInfoImpl());
+
+    // Unsupported backends must reject Q8 sidecar bindings at construction time.
+    EXPECT_THROW((void)makeIndexer(DeviceId::cpu(), QwenSparseQueryDemand::AllLive, true), std::invalid_argument);
 }
 } // namespace llaminar2::qwen4exp::ROCmQwenSparseAttention
 #endif

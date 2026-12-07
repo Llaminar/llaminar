@@ -232,6 +232,14 @@ namespace
                 extra_inputs_.push_back({idx.pooledKeys.tensor, idx.pooledKeys.buffer});
                 addOut("qsa_pooled_keys", idx.pooledKeys.tensor, idx.pooledKeys.buffer, idx.pooledKeys.byteOffset,
                        static_cast<std::size_t>(idx.blockCapacity) * 128u * sizeof(float));
+                if (idx.pooledKeysQ8)
+                {
+                    extra_inputs_.push_back({idx.pooledKeysQ8->tensor, idx.pooledKeysQ8->buffer});
+                    addOut("qsa_pooled_keys_q8", idx.pooledKeysQ8->tensor, idx.pooledKeysQ8->buffer,
+                           idx.pooledKeysQ8->byteOffset,
+                           static_cast<std::size_t>(idx.blockCapacity) *
+                               sizeof(llaminar2::qwen4exp::QwenSparsePoolQ8Record));
+                }
                 addOut("qsa_selected", idx.selected.tensor, idx.selected.buffer, idx.selected.byteOffset,
                        static_cast<std::size_t>(llaminar2::qwen4exp::QwenSparseSelected) * sizeof(std::int32_t));
                 addOut("qsa_selected_count", idx.selectedCount.tensor, idx.selectedCount.buffer, idx.selectedCount.byteOffset,
@@ -501,7 +509,12 @@ namespace
                     .transaction_prior = nullptr,
                     .pool_selection = idx.poolSelection,
                     .selection_observations = nullptr,
-                    .query_demand = idx.queryDemand};
+                    .query_demand = idx.queryDemand,
+                    .pooled_keys_q8 = idx.pooledKeysQ8
+                        ? static_cast<llaminar2::qwen4exp::QwenSparsePoolQ8Record *>(
+                              bindPtr(idx.pooledKeysQ8->tensor, idx.pooledKeysQ8->byteOffset))
+                        : nullptr,
+                    .query_q8_meta = nullptr};
             }
             inv.scratch = scratch_->data();
             inv.scratch_bytes = native::retainedROCmQSAScratchBytes();
@@ -600,7 +613,11 @@ namespace
                 info.addOutput(label, phase_outputs_[i].tensor, 1, phase_outputs_[i].tensor->cols());
             }
             for (const auto &o : outputs_)
+            {
+                if (std::string_view(o.label) == "qsa_pooled_keys_q8")
+                    continue;
                 info.addOutput(o.label, o.tensor, 1, o.byte_extent / sizeof(float));
+            }
             return info;
         }
 
@@ -980,7 +997,11 @@ namespace
         {
             StageDumpInfo info;
             for (const auto &o : outputs_)
+            {
+                if (std::string_view(o.label) == "qsa_pooled_keys_q8")
+                    continue;
                 info.addOutput(o.label, o.tensor, 1, o.byte_extent / sizeof(float));
+            }
             return info;
         }
 
