@@ -1548,12 +1548,12 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 ok[j] = true;
                                 if (local_mask != nullptr)
                                 {
-                                    const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[r_slot_base + sl]);
-                                    ok[j] = (local_mask[eid] != 0u);
+                                    const int32_t eid = static_cast<int32_t>(__ldg(inv.routing_indices_out + r_slot_base + sl));
+                                    ok[j] = (__ldg(local_mask + eid) != 0u);
                                 }
                                 if (ok[j])
                                 {
-                                    w[j] = inv.routing_weights_out[r_slot_base + sl];
+                                    w[j] = __ldg(inv.routing_weights_out + r_slot_base + sl);
                                     const float *pp = inv.route_partials + (r_slot_base + sl) * inv.hidden + col;
                                     asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
                                         : "=f"(p0[j]), "=f"(p1[j]), "=f"(p2[j]), "=f"(p3[j]) : "l"(pp));
