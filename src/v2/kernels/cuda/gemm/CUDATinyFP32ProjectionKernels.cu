@@ -201,6 +201,84 @@ namespace
     }
 
     /**
+     * @brief M=1 4-column activation-reuse projection preserving the exact stride-256 reduction tree (0-ULP!).
+     *
+     * Cuts CTA count and activation read traffic 4x on wide BF16/FP16/FP32 M=1 projections (e.g.
+     * PLE N=10240/2560, K=2560: 10,240 -> 2,560 CTAs) while keeping all 4 columns reduced in parallel
+     * by warps 0..3 using the identical 128/64/32/16/8/4/2/1 reduction order.
+     */
+    template <int WeightDtype, bool HalfActivation = false, class Rows = llaminar2::FloatingProjectionPrefixRows>
+    __global__ __launch_bounds__(TINY_FP32_BLOCK)
+    void floating_tiny_block_m1_4col_projection_kernel(
+        const float *const *d_A_array, const float *const *d_B_array,
+        float *const *d_C_array, int N, int K,
+        const __grid_constant__ Rows row_range)
+    {
+        if (!row_range.rowIsActiveUniform(0)) return;
+        const int n_base = static_cast<int>(blockIdx.x) * 4;
+        const int batch = static_cast<int>(blockIdx.z);
+        if (n_base >= N) return;
+        const float *a = d_A_array[batch], *b = d_B_array[batch];
+        float *c = d_C_array[batch];
+        if (!a || !b || !c) return;
+
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        const size_t k_sz = static_cast<size_t>(K);
+        if (n_base + 3 < N)
+        {
+            const size_t r0 = static_cast<size_t>(n_base + 0) * k_sz;
+            const size_t r1 = static_cast<size_t>(n_base + 1) * k_sz;
+            const size_t r2 = static_cast<size_t>(n_base + 2) * k_sz;
+            const size_t r3 = static_cast<size_t>(n_base + 3) * k_sz;
+#pragma unroll 1
+            for (int k = threadIdx.x; k < K; k += TINY_FP32_BLOCK)
+            {
+                const float av = projection_activation<HalfActivation>(a, static_cast<size_t>(k));
+                const size_t ks = static_cast<size_t>(k);
+                s0 += av * projection_weight<WeightDtype>(b, r0 + ks);
+                s1 += av * projection_weight<WeightDtype>(b, r1 + ks);
+                s2 += av * projection_weight<WeightDtype>(b, r2 + ks);
+                s3 += av * projection_weight<WeightDtype>(b, r3 + ks);
+            }
+        }
+        else
+        {
+#pragma unroll 1
+            for (int k = threadIdx.x; k < K; k += TINY_FP32_BLOCK)
+            {
+                const float av = projection_activation<HalfActivation>(a, static_cast<size_t>(k));
+                const size_t ks = static_cast<size_t>(k);
+                if (n_base + 0 < N) s0 += av * projection_weight<WeightDtype>(b, static_cast<size_t>(n_base + 0) * k_sz + ks);
+                if (n_base + 1 < N) s1 += av * projection_weight<WeightDtype>(b, static_cast<size_t>(n_base + 1) * k_sz + ks);
+                if (n_base + 2 < N) s2 += av * projection_weight<WeightDtype>(b, static_cast<size_t>(n_base + 2) * k_sz + ks);
+                if (n_base + 3 < N) s3 += av * projection_weight<WeightDtype>(b, static_cast<size_t>(n_base + 3) * k_sz + ks);
+            }
+        }
+
+        __shared__ float parts[4][TINY_FP32_BLOCK];
+        parts[0][threadIdx.x] = s0;
+        parts[1][threadIdx.x] = s1;
+        parts[2][threadIdx.x] = s2;
+        parts[3][threadIdx.x] = s3;
+        __syncthreads();
+
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        if (warp < 4 && (n_base + warp) < N)
+        {
+            const float *p = parts[warp];
+            const float low = (p[lane] + p[lane + 128]) + (p[lane + 64] + p[lane + 192]);
+            const float high = (p[lane + 32] + p[lane + 160]) + (p[lane + 96] + p[lane + 224]);
+            float result = low + high;
+            #pragma unroll
+            for (int stride = 16; stride > 0; stride >>= 1)
+                result += __shfl_down_sync(0xffffffffu, result, stride);
+            if (lane == 0)
+                c[n_base + warp] = result;
+        }
+    }
+
+    /**
      * @brief Multi-row (2 <= M <= 16) 4-col weight+activation-reuse schedule preserving the exact 256-part tree.
      *
      * Computes `ColsPerCta = 4` output columns per CTA simultaneously, reading each persistent weight
@@ -692,6 +770,12 @@ namespace
                 else
                     floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 16, Rows, 4>
                         <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+            }
+            else if (m == 1 && n >= 256)
+            {
+                const int grid_cols = (n + 3) / 4;
+                floating_tiny_block_m1_4col_projection_kernel<WeightDtype, HalfActivation, Rows>
+                    <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, n, k, row_range);
             }
             else
             {

@@ -245,8 +245,8 @@ namespace llaminar2::cuda::grouped_verifier
                 if constexpr (!kLowOnly)
                     idx |= ((pkt.high_indices >> (kHighBits * g)) & ((1u << kHighBits) - 1u)) << 8;
                 uint32_t mag = 0u;
-                if constexpr (CodebookId == 13)      mag = __ldg(verifier_iq2_s_selectors.words + idx);
-                else if constexpr (CodebookId == 14) mag = __ldg(verifier_iq2_xs_selectors.words + idx);
+                if constexpr (CodebookId == 13)      mag = smem_iq2_lut ? smem_iq2_lut[idx] : __ldg(verifier_iq2_s_selectors.words + idx);
+                else if constexpr (CodebookId == 14) mag = smem_iq2_lut ? smem_iq2_lut[idx] : __ldg(verifier_iq2_xs_selectors.words + idx);
                 else                                 mag = smem_iq2_lut ? smem_iq2_lut[idx] : __ldg(verifier_iq2_xxs_selectors.words + idx);
                 const uint32_t sel = mag | verifier_iq2_sign_selectors((pkt.signs >> (8 * g)) & 0xffu);
                 w_words[g * 2]     = static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel));
