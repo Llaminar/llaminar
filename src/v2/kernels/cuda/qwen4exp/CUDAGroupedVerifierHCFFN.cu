@@ -29,6 +29,10 @@ namespace detail
     const void *lookupVerifierHCFFNShard2Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNShard3Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNShard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupVerifierHCFFNM1Shard1Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupVerifierHCFFNM1Shard2Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupVerifierHCFFNM1Shard3Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupVerifierHCFFNM1Shard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupVerifierHCFFNShardCompatEntry() noexcept;
 } // namespace detail
 
@@ -126,7 +130,16 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
         shard = PrefillHCFFNCodebookShard::GeneralCompat;
     }
 
-    const void *entry = detail::lookupVerifierHCFFNShard1Entry(shard);
+    const void *entry = nullptr;
+    if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat &&
+        shard != PrefillHCFFNCodebookShard::ShardIQd && hc_allwarp_ok)
+    {
+        entry = detail::lookupVerifierHCFFNM1Shard1Entry(shard);
+        if (!entry) entry = detail::lookupVerifierHCFFNM1Shard2Entry(shard);
+        if (!entry) entry = detail::lookupVerifierHCFFNM1Shard3Entry(shard);
+        if (!entry) entry = detail::lookupVerifierHCFFNM1Shard4Entry(shard);
+    }
+    if (!entry) entry = detail::lookupVerifierHCFFNShard1Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShard2Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShard3Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShard4Entry(shard);

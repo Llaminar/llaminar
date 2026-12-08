@@ -611,6 +611,18 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             nullptr, nullptr, 0, sh.dp16.iq2_lut);
                         return;
                     }
+                    if (w.codebook_id == 14u && grouped_verifier::verifierUsesPrimaryMetadataForm<14>(w))
+                    {
+                        grouped_verifier::verifierTile16BestRaw<14, false, true, true, false, false, false>(
+                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
+                        return;
+                    }
+                    if (w.codebook_id == 13u && grouped_verifier::verifierUsesPrimaryMetadataForm<13>(w))
+                    {
+                        grouped_verifier::verifierTile16BestRaw<13, false, true, true, false, false, false>(
+                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
+                        return;
+                    }
                 }
                 else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
                 {
