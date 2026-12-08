@@ -1100,72 +1100,22 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
             const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
             const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
-            const unsigned hd_min_ctas = (((static_cast<unsigned>(inv.low_rank) >> 4) * hd_kb) + 7u) >> 3;
-            const unsigned avail_inj_ctas = (static_cast<unsigned>(num_ctas) > hd_min_ctas)
-                ? (static_cast<unsigned>(num_ctas) - hd_min_ctas) : 0u;
-            const unsigned inj_groups = has_float_inj
-                ? min(static_cast<unsigned>(live_rows), min(8u, max(1u, avail_inj_ctas >> 2)))
-                : 1u;
-            const unsigned aw_inj_tasks = has_float_inj ? (4u * inj_groups) : (has_quant_inj ? 1u : 0u);
             constexpr bool kAllowSlowHC = kCompat || (Shard == PrefillHCFFNCodebookShard::ShardIQd);
             const bool use_allwarp_hd = (!kAllowSlowHC) ||
                 ((inv.hc_down.weights.codebook_id == 19u) &&
                  (hd_kb >= 8u) && ((static_cast<unsigned>(inv.low_rank) & 15u) == 0u) &&
-                 (hd_kb <= hd_slots0 + hd_slots1) && (num_ctas > static_cast<int>(aw_inj_tasks)));
+                 (hd_kb <= hd_slots0 + hd_slots1) && (num_ctas >= 1));
 
             if (use_allwarp_hd)
             {
-                const int hd_ctas = num_ctas - static_cast<int>(aw_inj_tasks);
-                if (cta_id < hd_ctas)
-                {
-                    grouped_verifier::verifierHCDownQ8AllWarps(
-                        inv.hc_down, live_rows, norm_codes, norm_scales,
-                        hd_slots0, inv.hc_read_logits_out, inv.route_partials, hd_slots1,
-                        cta_id, hd_ctas);
-                }
-                else
-                {
-                    const unsigned task = static_cast<unsigned>(cta_id - hd_ctas);
-                    if (has_float_inj)
-                    {
-                        const unsigned col = task & 3u;
-                        const unsigned grp = task >> 2;
-                        const int r_begin = static_cast<int>((grp * static_cast<unsigned>(live_rows)) / inj_groups);
-                        const int r_end   = static_cast<int>(((grp + 1u) * static_cast<unsigned>(live_rows)) / inj_groups);
-                        grouped_verifier::verifierFloatingRowProjectionSlice(
-                            inv.hc_normalized_out, inv.hc_injection.floating_weights,
-                            static_cast<std::uint8_t>(inv.hc_injection.encoding),
-                            inv.hc_injection_out, r_begin, r_end, 4, inv.hidden * 4, sh.proj,
-                            static_cast<int>(col));
-                    }
-                    else if constexpr (kAllowSlowHC)
-                    {
-                        if constexpr (kCompat)
-                            grouped_verifier::verifierProjectTile32Dynamic(
-                                inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
-                        else if (inv.hc_injection_quant.weights.n <= 4)
-                            grouped_verifier::verifierHCQuantInjQ8Fast(
-                                inv.hc_injection_quant, live_rows, norm_codes, norm_scales, sh.proj);
-                        else
-                            grouped_verifier::verifierTile16BestRaw<19>(
-                                inv.hc_injection_quant.weights,
-                                static_cast<unsigned>(inv.hc_injection_quant.k_partitions),
-                                static_cast<unsigned>(inv.hc_injection_quant.blocks_per_partition),
-                                0u, live_rows, norm_codes, norm_scales, sh.proj, inv.hc_injection_quant.output);
-                    }
-                    else if (has_quant_inj)
-                    {
-                        if (inv.hc_injection_quant.weights.n <= 4)
-                            grouped_verifier::verifierHCQuantInjQ8Fast(
-                                inv.hc_injection_quant, live_rows, norm_codes, norm_scales, sh.proj);
-                        else
-                            grouped_verifier::verifierTile16BestRaw<19>(
-                                inv.hc_injection_quant.weights,
-                                static_cast<unsigned>(inv.hc_injection_quant.k_partitions),
-                                static_cast<unsigned>(inv.hc_injection_quant.blocks_per_partition),
-                                0u, live_rows, norm_codes, norm_scales, sh.proj, inv.hc_injection_quant.output);
-                    }
-                }
+                // Wave-balanced HCDown || HC_Inj: preserves HCDown's exact wave count while hiding HC_Inj 100% in P1b!
+                grouped_verifier::phaseVerifierHCDownAndInj<kCompat>(
+                    inv.hc_down, live_rows, inv.hidden, inv.low_rank,
+                    hd_slots0, inv.hc_read_logits_out, inv.route_partials, hd_slots1,
+                    has_float_inj, has_quant_inj, inv.hc_normalized_out,
+                    inv.hc_injection.floating_weights, static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                    inv.hc_injection_out, inv.hc_injection_quant, norm_codes, norm_scales,
+                    sh.proj, cta_id, num_ctas);
             }
             else if constexpr (kAllowSlowHC)
             {
@@ -1240,8 +1190,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 grouped_verifier::phaseVerifierHCDownReduce2BufSiluTwoTerm(
                     live_rows, inv.low_rank, hd_kb, hd_slots0, inv.hc_read_logits_out,
-                    hd_slots1, inv.route_partials,
-                    inv.hc_down.output, inv.hc_activated_down_out,
+                    hd_slots1, inv.route_partials, inv.hc_down.output, inv.hc_activated_down_out,
                     down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas);
             }
             else if constexpr (kAllowSlowHC)
@@ -1811,14 +1760,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 sh.loop_meta[0] = rt_tiles16 * 2;
                 sh.loop_meta[1] = rt_tiles16;
                 sh.loop_meta[2] = n_act * rt_tiles16 * 2;
+                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
+                    sh.loop_meta[3] = detail::readCtaIdFresh();
             }
             __syncthreads();
-            const int gd = static_cast<int>(gridDim.x);
-            const unsigned kb_rt = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
-            const unsigned bps_rt = (static_cast<unsigned>(inv.hidden >> 5) + kb_rt - 1u) / kb_rt;
-#pragma unroll 1
-            for (int task = detail::readCtaIdFresh(); task < sh.loop_meta[2]; task += gd)
-            {
+            auto run_gu_task = [&](int task) __attribute__((always_inline)) {
+                const unsigned kb_rt = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
+                const unsigned bps_rt = (static_cast<unsigned>(inv.hidden >> 5) + kb_rt - 1u) / kb_rt;
                 const int per_exp = sh.loop_meta[0];
                 const int rt_tiles16 = sh.loop_meta[1];
                 const int ae = task / per_exp;
@@ -1844,6 +1792,23 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
                     reinterpret_cast<const float *>(sb + inv.scratch_off[7]),
                     sh.proj, dst_f32, start, pk_gu);
+            };
+            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
+            {
+#pragma unroll 1
+                while (sh.loop_meta[3] < sh.loop_meta[2])
+                {
+                    run_gu_task(sh.loop_meta[3]);
+                    if (tid == 0u)
+                        sh.loop_meta[3] += static_cast<int>(gridDim.x);
+                    __syncthreads();
+                }
+            }
+            else
+            {
+#pragma unroll 1
+                for (int task = detail::readCtaIdFresh(); task < sh.loop_meta[2]; task += static_cast<int>(gridDim.x))
+                    run_gu_task(task);
             }
 
             const std::uint8_t *local_mask = inv.runtime_layer

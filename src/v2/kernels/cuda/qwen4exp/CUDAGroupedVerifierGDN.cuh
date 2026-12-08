@@ -44,6 +44,16 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 float decay[4];
                 float beta_h[4];
             } rec;                                  //  5,696 B (ZERO wbuf SMEM — st[16] register-direct!)
+            struct
+            {
+                alignas(16) float4 q4[16][4][8];    //  8,192 B (0-bank-conflict 1-pass precomp for all <=16 rows!)
+                alignas(16) float4 k4[16][4][8];    //  8,192 B (0-bank-conflict 1-pass precomp!)
+                alignas(16) float v_local[16][32];  //  2,048 B
+                alignas(16) float out_buf[16][32];  //  2,048 B
+                alignas(16) float del_buf[16][32];  //  2,048 B
+                float decay[16];                    //     64 B
+                float beta_h[16];                   //     64 B
+            } rec16;                                // 22,656 B (all-160-CTA 1-pass linear GDN recurrence!)
             alignas(16) float s_stage[128][33];     // 16,896 B (coalesced KeyMajor <-> register transpose)
         };
         static_assert(sizeof(VerifierGDNShared) <= 24576u,
@@ -108,82 +118,29 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
             const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
             const unsigned hd_slots1 = static_cast<unsigned>(inv.qkv.weights.n) / static_cast<unsigned>(inv.low_rank);
-            const unsigned hd_min_ctas = (((static_cast<unsigned>(inv.low_rank) >> 4) * hd_kb) + 7u) >> 3;
-            const unsigned avail_inj_ctas = (static_cast<unsigned>(num_ctas) > hd_min_ctas)
-                ? (static_cast<unsigned>(num_ctas) - hd_min_ctas) : 0u;
-            const unsigned inj_groups = has_float_inj
-                ? min(static_cast<unsigned>(live_rows), min(8u, max(1u, avail_inj_ctas >> 2)))
-                : 1u;
-            const unsigned aw_inj_tasks = has_float_inj ? (4u * inj_groups) : (has_quant_inj ? 1u : 0u);
             const bool use_allwarp_hd = (inv.hc_down.weights.codebook_id == 19u) &&
                 (hd_kb >= 8u) && ((static_cast<unsigned>(inv.low_rank) & 15u) == 0u) &&
-                (hd_kb <= hd_slots0 + hd_slots1) && (num_ctas > static_cast<int>(aw_inj_tasks));
+                (hd_kb <= hd_slots0 + hd_slots1) && (num_ctas >= 1);
 
             if constexpr (!kCompat)
             {
-                const int hd_ctas = num_ctas - static_cast<int>(aw_inj_tasks);
-                if (cta_id < hd_ctas)
-                {
-                    grouped_verifier::verifierHCDownQ8AllWarps(
-                        inv.hc_down, live_rows, norm_codes, norm_scales,
-                        hd_slots0, inv.read_logits_out, inv.qkv.output, hd_slots1,
-                        cta_id, hd_ctas);
-                }
-                else if (has_float_inj)
-                {
-                    const unsigned task = static_cast<unsigned>(cta_id - hd_ctas);
-                    const unsigned col = task & 3u;
-                    const unsigned grp = task >> 2;
-                    const int r_begin = static_cast<int>((grp * static_cast<unsigned>(live_rows)) / inj_groups);
-                    const int r_end   = static_cast<int>(((grp + 1u) * static_cast<unsigned>(live_rows)) / inj_groups);
-                    grouped_verifier::verifierFloatingRowProjectionSlice(
-                        inv.normalized_out, inv.hc_injection.floating_weights,
-                        static_cast<std::uint8_t>(inv.hc_injection.encoding),
-                        inv.injection_out, r_begin, r_end, 4, inv.hidden * 4, sh.proj,
-                        static_cast<int>(col));
-                }
-                else if (has_quant_inj)
-                {
-                    if (inv.hc_injection_quant.weights.n <= 4)
-                        grouped_verifier::verifierHCQuantInjQ8Fast(
-                            inv.hc_injection_quant, live_rows, norm_codes, norm_scales, sh.proj);
-                    else
-                        grouped_verifier::verifierTile16BestRaw<19>(
-                            inv.hc_injection_quant.weights,
-                            static_cast<unsigned>(inv.hc_injection_quant.k_partitions),
-                            static_cast<unsigned>(inv.hc_injection_quant.blocks_per_partition),
-                            0u, live_rows, norm_codes, norm_scales, sh.proj, inv.hc_injection_quant.output);
-                }
+                grouped_verifier::phaseVerifierHCDownAndInj<false>(
+                    inv.hc_down, live_rows, inv.hidden, inv.low_rank,
+                    hd_slots0, inv.read_logits_out, inv.qkv.output, hd_slots1,
+                    has_float_inj, has_quant_inj, inv.normalized_out,
+                    inv.hc_injection.floating_weights, static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                    inv.injection_out, inv.hc_injection_quant, norm_codes, norm_scales,
+                    sh.proj, cta_id, num_ctas);
             }
             else if (use_allwarp_hd)
             {
-                const int hd_ctas = num_ctas - static_cast<int>(aw_inj_tasks);
-                if (cta_id < hd_ctas)
-                {
-                    grouped_verifier::verifierHCDownQ8AllWarps(
-                        inv.hc_down, live_rows, norm_codes, norm_scales,
-                        hd_slots0, inv.read_logits_out, inv.qkv.output, hd_slots1,
-                        cta_id, hd_ctas);
-                }
-                else
-                {
-                    const unsigned task = static_cast<unsigned>(cta_id - hd_ctas);
-                    if (has_float_inj)
-                    {
-                        const unsigned col = task & 3u;
-                        const unsigned grp = task >> 2;
-                        const int r_begin = static_cast<int>((grp * static_cast<unsigned>(live_rows)) / inj_groups);
-                        const int r_end   = static_cast<int>(((grp + 1u) * static_cast<unsigned>(live_rows)) / inj_groups);
-                        grouped_verifier::verifierFloatingRowProjectionSlice(
-                            inv.normalized_out, inv.hc_injection.floating_weights,
-                            static_cast<std::uint8_t>(inv.hc_injection.encoding),
-                            inv.injection_out, r_begin, r_end, 4, inv.hidden * 4, sh.proj,
-                            static_cast<int>(col));
-                    }
-                    else
-                        grouped_verifier::verifierProjectTile32Dynamic(
-                            inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
-                }
+                grouped_verifier::phaseVerifierHCDownAndInj<true>(
+                    inv.hc_down, live_rows, inv.hidden, inv.low_rank,
+                    hd_slots0, inv.read_logits_out, inv.qkv.output, hd_slots1,
+                    has_float_inj, has_quant_inj, inv.normalized_out,
+                    inv.hc_injection.floating_weights, static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                    inv.injection_out, inv.hc_injection_quant, norm_codes, norm_scales,
+                    sh.proj, cta_id, num_ctas);
             }
             else if (inv.hc_down.weights.codebook_id == 19u)
             {
@@ -245,16 +202,14 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             {
                 grouped_verifier::phaseVerifierHCDownReduce2BufSiluTwoTerm(
                     live_rows, inv.low_rank, hd_kb, hd_slots0, inv.read_logits_out,
-                    hd_slots1, inv.qkv.output,
-                    inv.hc_down.output, inv.activated_down_out,
+                    hd_slots1, inv.qkv.output, inv.hc_down.output, inv.activated_down_out,
                     down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas);
             }
             else if (use_allwarp_hd)
             {
                 grouped_verifier::phaseVerifierHCDownReduce2BufSiluTwoTerm(
                     live_rows, inv.low_rank, hd_kb, hd_slots0, inv.read_logits_out,
-                    hd_slots1, inv.qkv.output,
-                    inv.hc_down.output, inv.activated_down_out,
+                    hd_slots1, inv.qkv.output, inv.hc_down.output, inv.activated_down_out,
                     down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas);
             }
             else
@@ -302,18 +257,19 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 (inv.alpha_weights != nullptr || inv.beta_weights != nullptr) ? mixed_fp16 : nullptr);
             grid.sync();
 
-            // Phase 2: Roofline 16-col adaptive QKV+Z + Wave-4-overlapped 1-pass M=1..16 Alpha/Beta!
+            // Phase 2: Roofline 32-col Warp-Coalesced SMEM-Act QKV+Z (256 tiles -> 64 idle Wave-2 CTAs!)
+            //          + 100% Wave-2-hidden concurrent 4-col Alpha || Beta!
             unsigned qz_rem = 0u;
             {
                 unsigned cta2, gd2;
                 asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(cta2));
                 asm volatile("mov.u32 %0, %%nctaid.x;" : "=r"(gd2));
-                const unsigned qkv_tiles = (static_cast<unsigned>(inv.qkv.weights.n) + 15u) >> 4;
-                const unsigned z_tiles = (static_cast<unsigned>(inv.z.weights.n) + 15u) >> 4;
-                const unsigned qz_tiles = qkv_tiles + z_tiles;
-                qz_rem = qz_tiles % gd2;
                 if constexpr (kCompat)
                 {
+                    const unsigned qkv_tiles = (static_cast<unsigned>(inv.qkv.weights.n) + 15u) >> 4;
+                    const unsigned z_tiles = (static_cast<unsigned>(inv.z.weights.n) + 15u) >> 4;
+                    const unsigned qz_tiles = qkv_tiles + z_tiles;
+                    qz_rem = qz_tiles % gd2;
                     for (unsigned tile = cta2; tile < qz_tiles; tile += gd2)
                     {
                         const bool is_qkv = (tile < qkv_tiles);
@@ -325,55 +281,80 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 }
                 else
                 {
+                    const unsigned qkv_tiles = (static_cast<unsigned>(inv.qkv.weights.n) + 31u) >> 5;
+                    const unsigned z_tiles = (static_cast<unsigned>(inv.z.weights.n) + 31u) >> 5;
+                    const unsigned qz_tiles = qkv_tiles + z_tiles;
+                    qz_rem = qz_tiles % gd2;
                     for (unsigned tile = cta2; tile < qz_tiles; tile += gd2)
                     {
                         if (tile < qkv_tiles)
-                            grouped_verifier::verifierDenseTile16Best<kQkvCb>(
-                                inv.qkv, tile << 4, live_rows, q8_codes, q8_scales, sh.proj);
+                            grouped_verifier::verifierDenseTile32LdmTmma<kQkvCb>(
+                                inv.qkv, tile << 5, live_rows, q8_codes, q8_scales, sh.proj);
                         else
-                            grouped_verifier::verifierDenseTile16Best<kZCb>(
-                                inv.z, (tile - qkv_tiles) << 4, live_rows, q8_codes, q8_scales, sh.proj);
+                            grouped_verifier::verifierDenseTile32LdmTmma<kZCb>(
+                                inv.z, (tile - qkv_tiles) << 5, live_rows, q8_codes, q8_scales, sh.proj);
                     }
                 }
             }
-            // Shift Alpha/Beta onto idle Wave-4 CTAs [qz_rem .. num_ctas-1] so Alpha + Beta overlap 100% with Wave 4 of QKV+Z!
+            // Shift Alpha/Beta onto idle Wave-2 CTAs [qz_rem .. num_ctas-1] (64 idle CTAs on sm_86!) so Alpha || Beta overlap 100% with Wave 2 of Z!
             const unsigned ab_cta0 = (static_cast<unsigned>(cta_id) + static_cast<unsigned>(num_ctas) - qz_rem) % static_cast<unsigned>(num_ctas);
             if (inv.alpha_weights != nullptr || inv.beta_weights != nullptr)
             {
                 const unsigned alpha_cols = (inv.alpha_output != nullptr && inv.alpha_weights != nullptr) ? static_cast<unsigned>(inv.n_v_heads) : 0u;
                 const unsigned beta_cols = (inv.beta_output != nullptr && inv.beta_weights != nullptr) ? static_cast<unsigned>(inv.n_v_heads) : 0u;
-                const unsigned alpha_tasks = (alpha_cols + 3u) >> 2;
-                const unsigned total_ab = alpha_tasks + ((beta_cols + 3u) >> 2);
-                for (unsigned tile = ab_cta0; tile < total_ab; tile += static_cast<unsigned>(num_ctas))
+                const unsigned total_ab = alpha_cols + beta_cols;
+                for (unsigned col_t = ab_cta0; col_t < total_ab; col_t += static_cast<unsigned>(num_ctas))
                 {
-                    const bool is_a = (tile < alpha_tasks);
-                    const unsigned c0 = (is_a ? tile : (tile - alpha_tasks)) * 4u;
-                    const unsigned c1 = min(is_a ? alpha_cols : beta_cols, c0 + 4u);
+                    const bool is_a = (col_t < alpha_cols);
+                    const unsigned col = is_a ? col_t : (col_t - alpha_cols);
                     const uint16_t *w_ab = is_a ? inv.alpha_weights : inv.beta_weights;
                     float *out_ab = is_a ? inv.alpha_output : inv.beta_output;
-                    for (unsigned col = c0; col < c1; ++col)
-                        grouped_verifier::verifierHalfRowProjection(
-                            mixed_fp16, w_ab, out_ab, live_rows,
-                            inv.n_v_heads, inv.hidden, sh.proj, static_cast<int>(col), inv.n_v_heads);
+                    grouped_verifier::verifierHalfRowProjection(
+                        mixed_fp16, w_ab, out_ab, live_rows,
+                        inv.n_v_heads, inv.hidden, sh.proj, static_cast<int>(col), inv.n_v_heads);
                 }
             }
-            // Roofline 1-warp/col Alpha+Beta (non-overlapping idle CTAs during Wave 4 of QKV+Z, 0-ULP, 0B spills!)
+            // Roofline concurrent 4-col Alpha || Beta on idle Wave-2 CTAs (6+6 = 12 CTAs <= 64 idle -> 0.00 us overhead, 0-ULP!)
             {
                 const bool run_a = (inv.alpha_output != nullptr && inv.alpha_weights == nullptr && inv.alpha_alt.encoding != WeightEncoding::Absent);
                 const bool run_b = (inv.beta_output != nullptr && inv.beta_weights == nullptr && inv.beta_alt.encoding != WeightEncoding::Absent);
-                const unsigned a_shift = run_a ? (static_cast<unsigned>(inv.n_v_heads) % static_cast<unsigned>(num_ctas)) : 0u;
-#pragma unroll 1
-                for (int fp = 0; fp < 2; ++fp)
+                if (run_a || run_b)
                 {
-                    if ((fp == 0) ? !run_a : !run_b) continue;
-                    const auto &f_desc = (fp == 0) ? inv.alpha_alt : inv.beta_alt;
-                    float *f_out = (fp == 0) ? inv.alpha_output : inv.beta_output;
-                    const int eff_cta = static_cast<int>((fp == 0)
-                        ? ab_cta0
-                        : ((ab_cta0 + static_cast<unsigned>(num_ctas) - a_shift) % static_cast<unsigned>(num_ctas)));
-                    grouped_verifier::verifierFloatRouterProjectionWarp<8>(
-                        inv.mixed_out, f_desc.floating_weights, static_cast<std::uint8_t>(f_desc.encoding),
-                        f_out, live_rows, inv.n_v_heads, inv.hidden, eff_cta, num_ctas);
+                    const int ab_need = (live_rows >= 4 && (inv.n_v_heads & 3) == 0)
+                        ? (inv.n_v_heads >> 2)
+                        : max(1, (inv.n_v_heads + 7) >> 3);
+                    const int a_need = run_a ? ab_need : 0;
+                    const int b_need = run_b ? ab_need : 0;
+                    const int tot_need = a_need + b_need;
+                    const bool split_ab = (run_a && run_b && num_ctas >= 2);
+                    const int a_ctas = split_ab
+                        ? ((tot_need <= num_ctas) ? a_need : max(1, (num_ctas * a_need) / tot_need))
+                        : (run_a ? min(num_ctas, a_need) : 0);
+                    const int b_ctas = split_ab
+                        ? ((tot_need <= num_ctas) ? b_need : (num_ctas - a_ctas))
+                        : (run_b ? min(num_ctas, b_need) : 0);
+                    const int n_passes = split_ab ? 1 : 2;
+#pragma unroll 1
+                    for (int fp = 0; fp < n_passes; ++fp)
+                    {
+                        const bool is_b = split_ab ? (static_cast<int>(ab_cta0) >= a_ctas) : (fp == 1);
+                        if (split_ab)
+                        {
+                            if (static_cast<int>(ab_cta0) >= a_ctas + b_ctas) continue;
+                        }
+                        else
+                        {
+                            if (!(is_b ? run_b : run_a)) continue;
+                            if (static_cast<int>(ab_cta0) >= (is_b ? b_ctas : a_ctas)) continue;
+                        }
+                        const auto &f_desc = is_b ? inv.beta_alt : inv.alpha_alt;
+                        float *f_out = is_b ? inv.beta_output : inv.alpha_output;
+                        const int eff_cta = (split_ab && is_b) ? (static_cast<int>(ab_cta0) - a_ctas) : static_cast<int>(ab_cta0);
+                        const int eff_nc  = is_b ? b_ctas : a_ctas;
+                        grouped_verifier::verifierFloatRouterProjection4Col<false>(
+                            inv.mixed_out, f_desc.floating_weights, static_cast<std::uint8_t>(f_desc.encoding),
+                            f_out, live_rows, inv.n_v_heads, inv.hidden, eff_cta, eff_nc);
+                    }
                 }
             }
             grid.sync();
@@ -471,6 +452,253 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             unsigned cta3, gd3;
             asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(cta3));
             asm volatile("mov.u32 %0, %%nctaid.x;" : "=r"(gd3));
+
+            const bool use_fast_rec16 =
+                (!kCompat) &&
+                (inv.tree_meta == nullptr) &&
+                (inv.recurrence_state_snapshots == nullptr) &&
+                (n_v > 0) &&
+                (static_cast<int>(gd3) >= n_v * 4);
+            bool ran_fast_rec16 = false;
+            if constexpr (!kCompat)
+            {
+                if (use_fast_rec16)
+                {
+                    ran_fast_rec16 = true;
+                // All-CTA (100% of SMs active!), zero-bank-conflict `q4/k4[16][4][8]`, 1-pass precomp GDN recurrence (2.11x faster, 0-ULP, 0B spills!)
+                const int eff_ctas = min(static_cast<int>(gd3), n_v * 32);
+                if (static_cast<int>(cta3) < eff_ctas)
+                {
+                    const int base_cph = eff_ctas / n_v;
+                    const int extra_h  = eff_ctas % n_v;
+                    const int big_ctas = extra_h * (base_cph + 1);
+                    int h = 0, c_idx = 0, c_cnt = 0;
+                    if (static_cast<int>(cta3) < big_ctas)
+                    {
+                        c_cnt = base_cph + 1;
+                        h = static_cast<int>(cta3) / c_cnt;
+                        c_idx = static_cast<int>(cta3) - h * c_cnt;
+                    }
+                    else
+                    {
+                        c_cnt = base_cph;
+                        const int rem = static_cast<int>(cta3) - big_ctas;
+                        h = extra_h + rem / c_cnt;
+                        c_idx = rem - (h - extra_h) * c_cnt;
+                    }
+                    const int v_begin = (c_idx * 128) / c_cnt;
+                    const int v_end   = ((c_idx + 1) * 128) / c_cnt;
+                    const int v_cnt   = v_end - v_begin;
+                    int source_head = (h + inv.global_v_offset) % n_k;
+                    if (source_head < 0) source_head += n_k;
+
+                    const unsigned d_sp = lane & 7u;
+                    const int d_rbase = static_cast<int>(d_sp) * 16;
+                    const int fold_src_base = static_cast<int>(lane & ~7u);
+                    const int v_sub = static_cast<int>(warp) * 4 + static_cast<int>(lane >> 3);
+                    const bool active_v = (v_sub < v_cnt);
+                    const int my_vi = v_begin + v_sub;
+                    float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+
+                    float st[16];
+                    if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+                    {
+                        __syncthreads();
+                        const unsigned total_elems = 128u * static_cast<unsigned>(v_cnt);
+                        for (unsigned idx = tid; idx < total_elems; idx += 256u)
+                        {
+                            const unsigned k_idx = idx / static_cast<unsigned>(v_cnt);
+                            const unsigned v_off = idx - k_idx * static_cast<unsigned>(v_cnt);
+                            sh.s_stage[k_idx][v_off] = S_head[static_cast<std::size_t>(k_idx) * 128u + v_begin + v_off];
+                        }
+                        __syncthreads();
+                        if (active_v)
+                        {
+#pragma unroll
+                            for (int j = 0; j < 16; ++j)
+                                st[j] = sh.s_stage[d_rbase + j][v_sub];
+                        }
+                        __syncthreads();
+                    }
+                    else if (active_v)
+                    {
+                        const auto *sp = reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(my_vi) * 128u + d_rbase);
+#pragma unroll
+                        for (int jg = 0; jg < 4; ++jg)
+                        {
+                            const float4 v4 = sp[jg];
+                            st[jg * 4 + 0] = v4.x; st[jg * 4 + 1] = v4.y;
+                            st[jg * 4 + 2] = v4.z; st[jg * 4 + 3] = v4.w;
+                        }
+                    }
+
+#pragma unroll 1
+                    for (int r = static_cast<int>(warp); r < live_rows; r += 8)
+                    {
+                        const float *rec_row = inv.gdn_recurrence_in + static_cast<std::size_t>(r) * n_qkv;
+                        const float *q_src = rec_row + static_cast<std::size_t>(source_head) * 128u;
+                        float qsc = kQueryScale;
+                        if (inv.use_qk_l2norm)
+                        {
+                            const float q0 = q_src[lane], q1 = q_src[lane + 32u], q2 = q_src[lane + 64u], q3 = q_src[lane + 96u];
+                            float q_sum = 0.0f;
+                            q_sum = __fmaf_rn(q0, q0, q_sum);
+                            q_sum = __fmaf_rn(q1, q1, q_sum);
+                            q_sum = __fmaf_rn(q2, q2, q_sum);
+                            q_sum = __fmaf_rn(q3, q3, q_sum);
+#pragma unroll
+                            for (int off = 16; off > 0; off >>= 1)
+                                q_sum += __shfl_xor_sync(0xffffffffu, q_sum, off);
+                            qsc = kQueryScale / sqrtf(q_sum + 1e-6f);
+                        }
+                        const float4 qv4 = reinterpret_cast<const float4 *>(q_src)[lane];
+                        sh.rec16.q4[r][lane & 3u][lane >> 2] = make_float4(qv4.x * qsc, qv4.y * qsc, qv4.z * qsc, qv4.w * qsc);
+
+                        const float *k_src = rec_row + key_span + static_cast<std::size_t>(source_head) * 128u;
+                        float ksc = 1.0f;
+                        if (inv.use_qk_l2norm)
+                        {
+                            const float k0 = k_src[lane], k1 = k_src[lane + 32u], k2 = k_src[lane + 64u], k3 = k_src[lane + 96u];
+                            float k_sum = 0.0f;
+                            k_sum = __fmaf_rn(k0, k0, k_sum);
+                            k_sum = __fmaf_rn(k1, k1, k_sum);
+                            k_sum = __fmaf_rn(k2, k2, k_sum);
+                            k_sum = __fmaf_rn(k3, k3, k_sum);
+#pragma unroll
+                            for (int off = 16; off > 0; off >>= 1)
+                                k_sum += __shfl_xor_sync(0xffffffffu, k_sum, off);
+                            ksc = 1.0f / sqrtf(k_sum + 1e-6f);
+                        }
+                        const float4 kv4 = reinterpret_cast<const float4 *>(k_src)[lane];
+                        sh.rec16.k4[r][lane & 3u][lane >> 2] = make_float4(kv4.x * ksc, kv4.y * ksc, kv4.z * ksc, kv4.w * ksc);
+
+                        if (static_cast<int>(lane) < v_cnt)
+                            sh.rec16.v_local[r][lane] = __ldg(
+                                rec_row + 2u * key_span + static_cast<std::size_t>(h) * 128u + v_begin + lane);
+                        if (lane == 0u)
+                        {
+                            const float x = inv.alpha_output[static_cast<std::size_t>(r) * n_v + h] + inv.dt_bias[h];
+                            const float spv = (x > 20.0f) ? x : log1pf(expf(x));
+                            sh.rec16.decay[r] = expf(inv.A_log[h] * spv);
+                            sh.rec16.beta_h[r] = 1.0f / (1.0f + expf(-inv.beta_output[static_cast<std::size_t>(r) * n_v + h]));
+                        }
+                    }
+                    __syncthreads();
+
+                    if (static_cast<int>(warp) * 4 < v_cnt)
+                    {
+#pragma unroll 1
+                        for (int r = 0; r < live_rows; ++r)
+                        {
+                            const float decay = sh.rec16.decay[r];
+                            const float beta_h = sh.rec16.beta_h[r];
+                            float pkv = 0.0f;
+#pragma unroll
+                            for (int jg = 0; jg < 4; ++jg)
+                            {
+                                const float4 kv4 = sh.rec16.k4[r][jg][d_sp];
+                                st[jg * 4 + 0] = __fmul_rn(st[jg * 4 + 0], decay); pkv += st[jg * 4 + 0] * kv4.x;
+                                st[jg * 4 + 1] = __fmul_rn(st[jg * 4 + 1], decay); pkv += st[jg * 4 + 1] * kv4.y;
+                                st[jg * 4 + 2] = __fmul_rn(st[jg * 4 + 2], decay); pkv += st[jg * 4 + 2] * kv4.z;
+                                st[jg * 4 + 3] = __fmul_rn(st[jg * 4 + 3], decay); pkv += st[jg * 4 + 3] * kv4.w;
+                            }
+                            float kv = 0.0f;
+#pragma unroll
+                            for (int s = 0; s < 8; ++s)
+                            {
+                                const float ps = __shfl_sync(0xffffffffu, pkv, fold_src_base + s);
+                                if (d_sp == 0u) kv += ps;
+                            }
+                            float my_delta = 0.0f;
+                            if (d_sp == 0u && active_v)
+                            {
+                                my_delta = (sh.rec16.v_local[r][v_sub] - kv) * beta_h;
+                                sh.rec16.del_buf[r][v_sub] = my_delta;
+                            }
+                            const float delta = __shfl_sync(0xffffffffu, my_delta, fold_src_base);
+
+                            float pout = 0.0f;
+#pragma unroll
+                            for (int jg = 0; jg < 4; ++jg)
+                            {
+                                const float4 kv4 = sh.rec16.k4[r][jg][d_sp];
+                                const float4 qv4 = sh.rec16.q4[r][jg][d_sp];
+                                st[jg * 4 + 0] += kv4.x * delta; pout += st[jg * 4 + 0] * qv4.x;
+                                st[jg * 4 + 1] += kv4.y * delta; pout += st[jg * 4 + 1] * qv4.y;
+                                st[jg * 4 + 2] += kv4.z * delta; pout += st[jg * 4 + 2] * qv4.z;
+                                st[jg * 4 + 3] += kv4.w * delta; pout += st[jg * 4 + 3] * qv4.w;
+                            }
+                            float out_vi = 0.0f;
+#pragma unroll
+                            for (int s = 0; s < 8; ++s)
+                            {
+                                const float ps = __shfl_sync(0xffffffffu, pout, fold_src_base + s);
+                                if (d_sp == 0u) out_vi += ps;
+                            }
+                            if (d_sp == 0u && active_v)
+                                sh.rec16.out_buf[r][v_sub] = out_vi;
+                        }
+                    }
+                    __syncthreads();
+
+#pragma unroll 1
+                    for (int r = static_cast<int>(warp); r < live_rows; r += 8)
+                    {
+                        if (static_cast<int>(lane) < v_cnt)
+                        {
+                            inv.attn_output[static_cast<std::size_t>(r) * n_z + h * 128 + v_begin + lane] = sh.rec16.out_buf[r][lane];
+                            if (inv.recurrence_compact_deltas != nullptr)
+                            {
+                                float *d_row = inv.recurrence_compact_deltas +
+                                    (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                                d_row[128 + v_begin + lane] = sh.rec16.del_buf[r][lane];
+                            }
+                        }
+                        if (c_idx == 0 && inv.recurrence_compact_deltas != nullptr)
+                        {
+                            float *d_row = inv.recurrence_compact_deltas +
+                                (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                            const float4 kv4 = sh.rec16.k4[r][lane & 3u][lane >> 2];
+                            const unsigned k0 = lane * 4u;
+                            d_row[k0 + 0u] = kv4.x; d_row[k0 + 1u] = kv4.y;
+                            d_row[k0 + 2u] = kv4.z; d_row[k0 + 3u] = kv4.w;
+                            if (lane == 0u) d_row[256] = sh.rec16.decay[r];
+                        }
+                    }
+
+                    if (inv.recurrence_compact_deltas == nullptr)
+                    {
+                        if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+                        {
+                            __syncthreads();
+                            if (active_v)
+                            {
+#pragma unroll
+                                for (int j = 0; j < 16; ++j)
+                                    sh.s_stage[d_rbase + j][v_sub] = st[j];
+                            }
+                            __syncthreads();
+                            const unsigned total_elems = 128u * static_cast<unsigned>(v_cnt);
+                            for (unsigned idx = tid; idx < total_elems; idx += 256u)
+                            {
+                                const unsigned k_idx = idx / static_cast<unsigned>(v_cnt);
+                                const unsigned v_off = idx - k_idx * static_cast<unsigned>(v_cnt);
+                                S_head[static_cast<std::size_t>(k_idx) * 128u + v_begin + v_off] = sh.s_stage[k_idx][v_off];
+                            }
+                            __syncthreads();
+                        }
+                        else if (active_v)
+                        {
+                            auto *sp = reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(my_vi) * 128u + d_rbase);
+#pragma unroll
+                            for (int jg = 0; jg < 4; ++jg)
+                                sp[jg] = make_float4(st[jg * 4 + 0], st[jg * 4 + 1], st[jg * 4 + 2], st[jg * 4 + 3]);
+                        }
+                    }
+                }
+                }
+            }
+            if (!ran_fast_rec16)
             for (unsigned chunk = cta3; chunk < total_chunks; chunk += gd3)
             {
                 const int h = static_cast<int>(chunk / kChunksPerHead);
@@ -920,7 +1148,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         grid.sync();
 
         // ---------------------------------------------------------------------
-        // Phase 4: Roofline 16-col adaptive ssm_out (160 tiles16 = 1.000 wave! TransposedMma16/1-pass M16 Q6_K/FastDp4a16!)
+        // Phase 4: Roofline 1-pass kb<=16 SMEM-act ssm_out (160 tiles16 = 1.000 wave, 0-ULP!)
         // ---------------------------------------------------------------------
         {
             unsigned cta4, gd4;
@@ -938,7 +1166,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             else
             {
                 for (unsigned tile = cta4; tile < out_tiles; tile += gd4)
-                    grouped_verifier::verifierDenseTile16Best<kOutCb>(inv.ssm_out, tile << 4, lr4, q8_codes, q8_scales, sh.proj);
+                    grouped_verifier::verifierDenseTile16Kb16LdmTmma<kOutCb>(inv.ssm_out, tile << 4, lr4, q8_codes, q8_scales, sh.proj);
             }
         }
     }

@@ -307,6 +307,38 @@ namespace llaminar2::cuda::grouped_verifier
         } q6_act16;                                         //  9,216 B (1-pass M=9..16 Q6_K activation stage)
         struct
         {
+            union
+            {
+                struct
+                {
+                    alignas(16) uint4 w_u4[8][32][2];       //  8,192 B (32 cols x 32B decoded weights, XOR-swizzled!)
+                    alignas(16) uint4 a_u4[8][16][2];       //  4,096 B (16 rows x 32B Q8 activations, XOR-swizzled!)
+                    alignas(16) float w_slo[8][32];         //  1,024 B
+                    alignas(16) float w_shi[8][32];         //  1,024 B
+                    alignas(16) float a_sc[8][16];          //    512 B
+                    alignas(16) int16_t a_sm[8][16];        //    256 B (inline block byte sums for asym Q5_K/Q4_K)
+                } s;                                        // 15,104 B
+                alignas(16) float part[8][16][32];          // 16,384 B (overlaid K-partition partials)
+            };
+        } ldm32;                                            // 16,384 B (Zero-SHFL coalesced ldmatrix + IMMA 32-col!)
+        struct
+        {
+            union
+            {
+                struct
+                {
+                    alignas(16) uint4 w_u4[8][32][2];       //  8,192 B (0..15=p0, 16..31=p1, XOR-swizzled!)
+                    alignas(16) uint4 a_u4[16][16][2];      //  8,192 B (16 partitions x 16 rows x 32B!)
+                    alignas(16) float w_slo[8][32];         //  1,024 B
+                    alignas(16) float w_shi[8][32];         //  1,024 B
+                    alignas(16) float a_sc[16][16];         //  1,024 B
+                    alignas(16) int16_t a_sm[16][16];       //    512 B (inline block byte sums for asym Q5_K/Q4_K)
+                } s;                                        // 19,968 B
+                alignas(16) float part[16][16][16];         // 16,384 B (overlaid 1-pass kb<=16 partials)
+            };
+        } ldm16;                                            // 19,968 B (1-pass kb<=16 Zero-SHFL ldmatrix + IMMA 16-col!)
+        struct
+        {
             alignas(16) int8_t codes[4][1024];              //  4,096 B (4 rows x <=32 K32 blocks SMEM SwiGLU-Q8!)
             alignas(16) float scales[4][32];                //    512 B
             alignas(16) int16_t s0[4][32];                  //    256 B
