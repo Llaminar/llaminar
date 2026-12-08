@@ -341,7 +341,209 @@ projects 0.75–0.95 s if all its paths hold.
 5. Build what steps 1, 3 and 4 confirm; certify per topology.
 6. Hosted lane plan; movement payback study.
 
-## 7. References
+## 7. Durable prefill-arithmetic identities versus actual selection (A3 source audit)
+
+A3 option (b). Pinned commit `5abcc279700d010febb09d4e98100397f8807f2d` (rebased onto `0f5fb3f8e`;
+src/ and Dockerfile byte-identical between the two — verified; all file:line read there). Docs only:
+nothing built or run; nothing cross-device qualified.
+
+### 7.1 The matrix
+
+Producer (all three fields), `DeviceGraphOrchestratorPrefixCache.cpp:4467-4478`, inside
+`if (graph_builder_->architectureName() == "deepseek4" && state_.device_id.is_cuda())`: constant strings
+pushed into `material.runtime` — `"counted-hopper-bf16-fixed-k64-fp64-partitions-v1"` (output `:4469`),
+`"counted-hopper-bf16-fixed-k64-fp64-device-only-v1"` (shared `:4471`, query `:4473`). Inputs: architecture
+name and `is_cuda()` only.
+
+The material is not finished there. `PrefixCache.cpp:4673-4674` runs
+`graph_builder_->appendPrefixCacheFingerprintMaterial(material)`: `DeepSeekV4Graph.cpp:667-676` calls the
+base (`:669`) and adds `dsv4.prompt_image_publication=rooted_broadcast` only for dense TP with prompt
+images; `Qwen35MoEGraph.cpp:889-926` adds `material.moe` graph fields (num_experts/top_k/
+portable_runtime_version/owner_order/owner_participant_index/owner_participant_count, `:890-897`), then
+either `expert_overlay.plan.enabled=false` (`:901-903`) or `appendExpertOverlayPlanFingerprintFields`
+(`Qwen35MoEGraphInternal.h:1473-1550`: enabled/topology/continuation_domain/effective_base_model_domain/
+shared_expert_domain/residency_policy/owner_order/continuation_spec.*/dense_domain.*/expert_domain.*/
+routed_tier.*/placement.*; per domain backend, compute+assignment policies, owner_rank, participant
+addresses (`appendAddressVectorFields`, `:1407-1415`), ranks, weights), and either
+`expert_overlay.runtime.enabled=false` or `appendExpertOverlayRuntimeFingerprintFields` (`:1552-1617`:
+current_world_rank; per domain backend/policies/primary_participant(+device/world_rank(_known))/owner_rank/
+primary_is_local/primary_owned_by_current_rank/local_reachable_for_mvp; per participant address/
+participant_index/world_rank(_known)/owned_by_current_rank/locally_addressable/local_device; routed_tier.*). Head-mix from a typed config value
+(`:4481-4482`). Fields are sorted by (name, value) and FNV-hashed into `parts.runtime`
+(`PrefixCacheFingerprint.cpp:161-180,215-225`) under `"prefix-cache-v19"` (`:277-299`); overlay fields hash
+in `parts.moe`.
+
+**Row 1 — `deepseek4_prefill_output_arithmetic`** (prefill attention output: low-rank stripe `wo_a` +
+full-width `wo_b`, `CUDADeepSeekV4PrefillOutputTiles.cuh`).
+(a) Binds "counted Hopper BF16 fixed-K64 FP64 partitions v1". (b) Selection `:101-108`: `countedHopper =
+owner.count && sm_major == 9 && sm_minor == 0`; `if (countedHopper && a.format == WeightFormat::BF16)` sets
+the stripe reader `CountedFixedKDouble` (`:102-104`); `fullReader = countedHopper && kind == BF16 ?
+CountedFixedKDouble : Original` (`:108`). Inputs: device-counted authority presence (`DeviceRowRange.h:71-79`), runtime sm
+(`CUDAHardwareMetadata.cu:73,87`), prepared weight kind per projection (`CUDAResidentProjectionWave.cuh:304-317`).
+(c) CAN DISAGREE (SM and weight-kind axes, 7.2 ii/iii): non-Hopper — both readers original FP32 while the
+key says `counted-hopper`; Hopper + Q8_0 stripe — `PipelinedQ8` (`CUDADeepSeekV4PrefillQ8OutputTile.cuh:30-36`).
+Concrete case: device-only counted prefill, A100 vs H100 — identical key (no SM field; the
+single-participant key has only `"device"="CUDA:0"`, `PrefixCache.cpp:4528-4529`), A100 original FP32, H100
+counted FP64.
+
+**Row 2 — `deepseek4_prefill_shared_arithmetic`** (dense shared expert Gate/Up and Down of prefill
+post-attention).
+(a) Binds "counted Hopper BF16 fixed-K64 FP64, device-only". (b) Selection
+`CUDADeepSeekV4PrefillPostAttentionProgram.inc:556-559`: `fixedKDouble` argument =
+`!std::holds_alternative<ColocatedCPUPostAttention>(b.boundary)`; inside `:335-337`: `hopper = sm_major == 9
+&& sm_minor == 0; gateUp.fixedKDouble = hopper && !gateUp.packs; down.fixedKDouble = hopper && !down.packs;`.
+Inputs: boundary role, sm, per-wave `packs` (`CUDAResidentProjectionWave.cuh:317`).
+(c) CAN DISAGREE on (i) SM (as Row 1); (ii) weight kind — any packed Q8 member sets the whole wave; (iii)
+un-hashed hosted setup facts (7.2 i): `debugEnv().moe_expert_overlay.dense_transfer`
+(`Qwen35MoEGraph.cpp:1589-1590`) — sparse: `ColocatedCPUPostAttention` boundary, FP32 chain; dense:
+`hostedTopology` nullopt → device-only boundary, counted FP64 on Hopper-BF16 — same key.
+Standard hosted families are key-fixed (7.1). Draft/verifier: factory members, never the
+archive writer (7.2 iv). Concrete case: one CPU-tier plan, DebugEnv sparse vs
+dense — sparse archives FP32 shared bytes, dense runs counted FP64, key identical.
+
+**Row 3 — `deepseek4_prefill_query_arithmetic`** (ingress Q_B projection wave, `CUDADeepSeekV4PrefillIngress.inc`).
+(a) Same device-only literal. (b) Two-step. Graph owner sets the typed enum only for non-hosted counted
+prefill (`DeepSeekV4Graph.cpp:875-876`): `if (prefill_rows && !hostedDispatchTopologyForForward(device).has_value())
+prefill_rows->queryArithmetic = ...CountedHopperFixedKDouble;` (default `OriginalFP32`,
+`...PrefillIngress.h:29`). Launch admission (`...Ingress.inc:333-341`): `if (extent.count && !draftMixer &&
+queryArithmetic == CountedHopperFixedKDouble) { ... query.fixedKDouble = sm_major == 9 && sm_minor == 0; }`.
+Inputs: `ExactPrefillIngressRows::from` (`DeepSeekV4DecodeIngressLowering.cpp:37-50`); hosted topology
+(`Qwen35MoEGraph.cpp:1581-1593`, incl. `dense_transfer` `:1589-1590`); sm; counted finish admission
+`counted_query::admits` (`...Ingress.inc:292`; `CUDADeepSeekV4PrefillQueryNormRope.cuh:15-18`) — else the
+seal throws.
+(c) CAN DISAGREE on the same axes as Row 2; concrete case: sparse vs dense under one plan — same key,
+actual query FP32 vs counted.
+
+Coverage:
+
+- Heterogeneity inside one phase: stripe/full independent (Row 1); gate/up one wave one flag (Row 2);
+  query projection vs counted-warp vs fixed-CTA finish (Ingress:139-146, `:303`).
+- Shape/count restrictions: counted authority (pointer presence); Q8_0/alignment predicate (Row 1);
+  `counted_query::admits` (Row 3, throw); routed experts switch engine at `rows <= maximum_verifier_rows`
+  (`CUDAMoEBatchInvariantPolicy.h:55,109-113`; used `CUDAMoEKernelExecution.cpp:1122-1129` and draft
+  `CUDADeepSeekV4DraftPostAttention.inc:242`) — no field covers the routed path.
+- Fixed draft / DSpark families: draft = fullyActive + `false` shared + `!draftMixer` (above); verifier
+  exact-program constraints `...Program.inc:135-143`; specializations `CaptureTape/ExactVerifier`
+  (`CUDADeepSeekV4PrefillPostAttentionProgram.cuh:170`) share the same projection leaves; MTP geometry is
+  hashed when a DSpark endpoint exists (7.2 iv).
+- Hosted vs device-only: shared gates on the boundary (Row 2), query in the graph owner (Row 3); output
+  does not gate on hosted (`DeepSeekV4Graph.cpp:1034`),
+  consistent with "FP64 output published on all topologies" (Issue 1).
+- SM90 vs non-Hopper trap branches: host flips `fixedKDouble`; device sides trap —
+  `CUDADeepSeekV4PrefillOutputTiles.cuh:193-196,225-229` (`__CUDA_ARCH__ != 900 ... __trap()`),
+  `CUDAResidentFixedKDoubleTile.cuh:31-33`.
+
+### 7.2 Family contract versus single path — per axis
+
+All three literals are versioned (`-v1`) and two carry a rule in the name (`device-only`); the comments at
+`:4470` and `:4472` name the hosted member ("hosted keeps FP32"). Per axis:
+
+(i) **Hosted vs device-only** — standard families: MEMBER FIXED BY KEY FACTS. No-overlay
+device-only: `expert_overlay.plan.enabled=false` + `runtime.enabled=false` (`Qwen35MoEGraph.cpp:901-903,
+918-920`), and the selector's first gate is the same plan absence (`:1584-1586`); overlay-with-CPU-tier:
+the plan/domain/runtime fields (7.1) hash the CPU member, StaticOwner policies, single-participant
+continuation, rank 0/current_world_rank and the continuation domain (`hostedTopology` gates,
+`DeepSeekV4ResidentAdmission.h:72-88`). Residual, NOT IN THE KEY: `dense_transfer`
+(`Qwen35MoEGraph.cpp:1589-1590`); `OrdinaryResidentRequest::from` (`DeepSeekV4ResidentAdmission.h:33-36`:
+`request_capacity != 1 || retainsMTPGraphCapacity(mtp)`, `RuntimeConfig.h:1066`:
+`mtp.enabled || mtp.graph_capacity_draft_tokens > 0` — `max_request_count` and
+`graph_capacity_draft_tokens` are not hashed, `mtp.enabled` is); the overlay MPI world size (rank is
+hashed, world size is not). These sub-axes assert one path but can run the other under one key. The FP32 "hosted" member is selected by the serial colocated-ticket predicate — world 1, rank 0,
+SparseTokenRows, capacity 1 without retained MTP graph, single-participant StaticOwner continuation
+(`DeepSeekV4ResidentAdmission.h:33-36,72-88`; `Qwen35MoEGraph.cpp:1584-1593`) — NOT by "a CPU expert tier
+exists"; other CPU-tier setups take the device-only member (counted FP64 shared/query on Hopper BF16). The panel's two-topology coverage of those setups is NOT DETERMINED (outside this audit).
+(ii) **SM family** — NOT IN THE KEY, asserted single path ("hopper"). Only device fields: `"device"="CUDA:0"`
+(`PrefixCache.cpp:4528-4529`; `DeviceId.h:159-171` — backend + ordinal only) and overlay
+`primary_device`/`local_device` (same toString); nothing hashes `sm_major`/`sm_minor` or compiled arch.
+(iii) **Prepared weight kind** — NOT IN THE KEY, fixed at archive scope: model artifact identity
+(`sha256FileSetIdentityHex`, `PrefixRestore.cpp:500-518`) names the archive (`<identity>.kvcache`,
+`DiskPrefixStorageBackend.cpp:1041-1049`); the key's model part carries
+architecture/shape only (`material.model`, `PrefixCache.cpp:4444-4451`). One model ⇒ one member per
+archive; another quantization ⇒ another archive (no key collision). Legitimate at archive scope; the three
+fields alone do not express it.
+(iv) **Row authority (fixed draft / exact verifier)** — their outputs do not write the archived prefix
+state; MTP family geometry is hashed when a DSpark endpoint exists (`material.mtp` :4557-4590).
+The draft/verifier FP32 memberships are factory constants that the fields never name: NOT DETERMINED whether a durable identity must name them (determiner: an
+MTP-vs-serial gate on archived state). Routed-expert arithmetic is covered by no field (Coverage).
+
+### 7.3 When the facts are known
+
+Setup-time, BEFORE prefix lookup (first build `DeviceGraphOrchestratorPrefixRestore.cpp:285-318`; identity
+cached model-lifetime while the MoE epoch is unchanged, `:302-315`) and BEFORE graph capture: arch +
+`is_cuda`; head-mix policy (`DeepSeekV4Graph.cpp:89-92`); sm (`CUDAHardwareMetadata.cu:111-115`); weight
+kinds (PreparedWeightStore); overlay plan+MPI context (setup); request capacity+MTP policy (config);
+DebugEnv (sealed at startup; `dense_transfer` `Qwen35MoEGraph.cpp:1589-1590`); compile-time `CUDART_VERSION >= 13000` gates
+`__CUDA_ARCH__` per cubin. Per-forward EVALUATION only (graph build): `hostedDispatchTopologyForForward`
+reads `forward_input_construction_` and re-checks `OrdinaryResidentRequest::admits`
+(`Qwen35MoEGraph.cpp:1585-1587`; `DeepSeekV4ResidentAdmission.h:49-53`) — constants of the admitted family: the hosted outcome is fixed per setup, evaluated during capture,
+never after lookup. `prefill_rows`/`b.boundary`/shared-vs-verifier presence and captured routed-engine rows
+(`CUDAMoEKernelExecution.cpp:1122`) are capture-time. A truthful identity can use the setup-time
+facts.
+
+Compiled support: image default `ARG LLAMINAR_CUDA_ARCHS="80;86;89;90"` (`Dockerfile:52`), exported as
+`CUDAARCHS` (`:82`) and passed as `-DCMAKE_CUDA_ARCHITECTURES` (`:544`) — the default image includes an
+sm_90 target; a bare local configure defaults to `86` (`src/v2/CMakeLists.txt:216-218`; `:262-277` requires
+at least one SM80+ target, no sm_90 requirement). Which arch list a deployed image was built with is NOT DETERMINED here; without sm_90 the host-side flip is a
+guaranteed `__trap()`, never a silent change.
+
+### 7.4 The repaired head-mix contract as control (nonregression reference; no change)
+
+One typed policy value, frozen once before graph build from the default device (`DeepSeekV4Graph.cpp:89-92`). One hashing authority: `appendDeepSeekV4HeadMixArithmeticFingerprintField`
+rejects invalid or duplicate policies (`PrefixCacheFingerprint.cpp:97-110`) and records the stable name
+(`prefillProjectionArithmeticName`, `PrefillProjectionArithmetic.h:31-40`); a legacy pre-contract material
+therefore hashes differently and is never restored. The selector
+consumes the same frozen value through `headMixStageArithmetic(family, rows, device)`
+(`DeepSeekV4HeadMixArithmetic.h:37-55`): M>1 returns the family contract, M=1 keeps the Ordinary selector
+; an ownership mismatch throws instead of trusting two predicates; the consumer
+validates the typed declaration (`GEMMStage.cpp:266-273`). The identity is family-level, never keyed on the last executed M (`GraphTypes.h:151-152`). This is the
+pattern the three fields do not follow.
+
+### 7.5 Planned-change key table (per-family byte identity; no global flush)
+
+| Family | Field today | Truthful member | Bytes | Old key on restore |
+|---|---|---|---|---|
+| H100 device-only counted, all-BF16, no overlay | `counted-hopper-...v1` (all three) | same | SAME | unaffected (byte-identical) |
+| H100 hosted (CPU-tier plan) | `...device-only-v1` shared/query | SAME (family name; member resolved from key-visible plan facts) | SAME | unaffected |
+| Non-Hopper CUDA | `counted-hopper-...v1` | original FP32 members | CHANGED (all three) | wrong hit possible TODAY across SM; after fix: miss |
+| CPU deepseek4 | no fields | no fields | SAME | unaffected |
+| Q8_0-stripe / FP32-full model (per archive) | `counted-hopper-bf16-...v1` | pipelined-Q8 / original members | CHANGED in that archive | miss; no cross-model collision today (7.2 iii) |
+| Same plan, dense vs sparse / capacity ≠ 1 / MTP graph retention / world ≠ 1 | `...v1` literals | member per setup fact | CHANGED for divergent setup | wrong hit possible TODAY (same key); after fix: miss |
+
+One name per member (an explicit hosted literal) would change those bytes; not required. History: the fields
+came with the 2026-12-06 counted commits (`15c7fc596`, `adb825d29`, `be959e9d6`); earlier keys miss.
+
+### 7.6 Planned tests (named)
+
+- Producer, device-free, hook covered: `V2_Unit_DeepSeekV4PrefillIdentityMemberFacts` — a fixture (arch, is_cuda, plan absent/CPU-tier/GPU-only, dense/sparse) runs
+  through `appendPrefixCacheFingerprintMaterial` (7.1): material carries the hosted-determining fields, identity bytes == member facts.
+  hashes to a recorded byte-identical key before and after the change.
+- Producer/consumer, real path: `V2_Integration_DeepSeekV4PrefillArithmeticIdentityH100` — per admitted
+  topology (device-only counted, hosted, Q8-mixed): identity members == admitted kernels; needs real H100 +
+  model (PCAI host).
+- Consumer, device-free: `V2_Unit_DeepSeekV4PrefillSelectionPredicates` — the predicates over (sm,
+  counted/fullyActive, weight kinds, boundary, dense/sparse).
+- Restore, device-free: `V2_Unit_PrefixCacheFingerprintDeepSeekV4LegacyMiss` — with vs without the three
+  fields (and head-mix): different keys (old-key miss, no flush).
+- Restore, real path: `V2_Integration_DeepSeekV4PrefillArithmeticRestoreCrossFamily` — changed-member
+  archives (hosted shared/query, non-Hopper) restore as misses, cross-SM and dense/sparse wrong-hit
+  candidates proven or disproven; needs H100 + non-Hopper (or a sanctioned fixture).
+- UNKNOWN: which arch list a deployed image was built with (release record); whether TP2 denseGrid/sharded
+  lanes (`DeepSeekV4Graph.cpp:1025`, `DeepSeekV4PostAttentionLowering.cpp:1121-1126`) select the same members
+  in every lane (TP wiring trace); whether a durable identity names draft/verifier arithmetic (7.2 iv).
+### 7.7 Recommendation
+
+The audit supports resolving each field as a versioned family contract from setup-time facts, following the
+head-mix control (7.4). Per family this preserves bytes where the truth matches: H100 device-only
+counted all-BF16 no-overlay and CPU keep their current bytes exactly (per family, not globally). The standard hosted family also keeps bytes: its key is already distinct
+(plan/domain fields) and its member is resolved from key-visible facts, so the literal stays the family
+name (one name per member would change those bytes; not required). New key material is needed only for the un-hashed setup axes — `dense_transfer`, request capacity /
+MTP retained-graph capacity, overlay world size — the only today wrong-hit candidates on the hosted axis,
+and for SM/compiled arch (a missing sm_90 cubin is a crash by trap design) and weight-kind members of
+models whose mix is not all-BF16. No global
+flush: old keys miss where the truthful member moves, unaffected families keep bytes. No dispatch or
+arithmetic change is proposed.
+
+## 8. References
 
 - Follow-up with kernel-level proposals: [`DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md`](DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md)
 - Fixed-K contract: `src/v2/kernels/common/FixedKProjectionContract.h`
