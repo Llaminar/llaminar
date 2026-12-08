@@ -211,6 +211,10 @@ namespace
         auto *sb = static_cast<unsigned char *>(inv.scratch);
         auto *norm_codes = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[0]);
         auto *norm_scales = reinterpret_cast<float *>(sb + inv.scratch_off[1]);
+        auto *down_p_codes = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[2]);
+        auto *down_p_scales = reinterpret_cast<float *>(sb + inv.scratch_off[3]);
+        auto *down_r_codes = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[4]);
+        auto *down_r_scales = reinterpret_cast<float *>(sb + inv.scratch_off[5]);
         auto *down_partials = reinterpret_cast<float *>(sb + inv.scratch_off[6]);
 
         // Phase 1: Optional ResidualWrite + BranchRMSNorm + SingleQ8.
@@ -281,37 +285,71 @@ namespace
         }
         grid.sync();
 
-        // Phase 3a: In-CTA fold of L2-hot down_partials -> /4-SiLU -> Q8 in SMEM (eliminates Barrier 3!).
-#pragma unroll 1
-        for (unsigned blk = warp; blk < kRBlocks; blk += 8u)
+        // Phase 2b: 10-CTA parallel fold of down_partials (58.88 KB read ONCE, NOT 400x = 23.5 MB L2 thrash!)
+        // -> /4-SiLU -> Q8 into compact 360B/720B scratch! Exact ascending __fadd_rn order (0-ULP).
+        if (warp == 0u)
         {
-            const unsigned col = (blk << 5) | lane;
-            float raw = 0.0f;
-            const float *dp = down_partials + col;
+            for (unsigned blk = bid; blk < kRBlocks; blk += gdim)
+            {
+                const unsigned col = (blk << 5) | lane;
+                float raw = 0.0f;
+                const float *dp = down_partials + col;
+                unsigned p = 0u;
 #pragma unroll 1
-            for (unsigned p = 0u; p < down_kb; ++p)
-                raw = __fadd_rn(raw, dp[p * kR]);
-            if (bid == 0u && inv.hc_down.output != nullptr)
-                inv.hc_down.output[col] = raw;
-            const float scaled = raw * 0.25f;
-            const float val = scaled * (1.0f / (1.0f + expf(-scaled)));
-            if (!isfinite(val))
-                __trap();
-            if (bid == 0u && inv.activated_down_out != nullptr)
-                inv.activated_down_out[col] = val;
+                for (; p + 3u < down_kb; p += 4u)
+                {
+                    const float v0 = dp[(p + 0u) * kR];
+                    const float v1 = dp[(p + 1u) * kR];
+                    const float v2 = dp[(p + 2u) * kR];
+                    const float v3 = dp[(p + 3u) * kR];
+                    raw = __fadd_rn(raw, v0);
+                    raw = __fadd_rn(raw, v1);
+                    raw = __fadd_rn(raw, v2);
+                    raw = __fadd_rn(raw, v3);
+                }
+                for (; p < down_kb; ++p)
+                    raw = __fadd_rn(raw, dp[p * kR]);
+                if (inv.hc_down.output != nullptr)
+                    inv.hc_down.output[col] = raw;
+                const float scaled = raw * 0.25f;
+                const float val = scaled * (1.0f / (1.0f + expf(-scaled)));
+                if (!isfinite(val))
+                    __trap();
+                if (inv.activated_down_out != nullptr)
+                    inv.activated_down_out[col] = val;
+                if constexpr (TwoTermUp)
+                {
+                    quantizeTwoTermBlock32(
+                        val,
+                        down_p_codes + (blk << 5), down_p_scales + blk,
+                        down_r_codes + (blk << 5), down_r_scales + blk,
+                        lane);
+                }
+                else
+                {
+                    original_single_q8::publish(
+                        val, true, down_p_codes + (blk << 5), down_p_scales + blk, nullptr, lane);
+                }
+            }
+        }
+        grid.sync();
+
+        // Phase 3a: Stage compact 360B/720B quantized down vector into SMEM (single L2 broadcast!).
+        if (tid < (kR >> 4)) // 20 uint4s = 320 B
+        {
+            reinterpret_cast<uint4 *>(sh.p3.p_codes)[tid] =
+                reinterpret_cast<const uint4 *>(down_p_codes)[tid];
             if constexpr (TwoTermUp)
             {
-                quantizeTwoTermBlock32(
-                    val,
-                    sh.p3.p_codes + (blk << 5), sh.p3.p_scales + blk,
-                    sh.p3.r_codes + (blk << 5), sh.p3.r_scales + blk,
-                    lane);
+                reinterpret_cast<uint4 *>(sh.p3.r_codes)[tid] =
+                    reinterpret_cast<const uint4 *>(down_r_codes)[tid];
             }
-            else
-            {
-                original_single_q8::publish(
-                    val, true, sh.p3.p_codes + (blk << 5), sh.p3.p_scales + blk, nullptr, lane);
-            }
+        }
+        if (tid < kRBlocks)
+        {
+            sh.p3.p_scales[tid] = down_p_scales[tid];
+            if constexpr (TwoTermUp)
+                sh.p3.r_scales[tid] = down_r_scales[tid];
         }
         __syncthreads();
 
@@ -394,21 +432,20 @@ namespace
                 const float logit = TwoTermUp ? __fadd_rn(sp, sr) : sp;
                 if (inv.hc_up.output != nullptr)
                     inv.hc_up.output[br * H + ch_base + ch] = logit;
-                sh.p3.logit[br][ch] = logit;
-            }
-            __syncthreads();
-
-            if (tid < 8u)
-            {
-                const unsigned ch = ch_base + tid;
-                float mixed = 0.0f;
-#pragma unroll
-                for (unsigned br = 0u; br < 4u; ++br)
+                const float l0 = __shfl_sync(0xffffffffu, logit, ch);
+                const float l1 = __shfl_sync(0xffffffffu, logit, 8u + ch);
+                const float l2 = __shfl_sync(0xffffffffu, logit, 16u + ch);
+                const float l3 = __shfl_sync(0xffffffffu, logit, 24u + ch);
+                if (tid < 8u)
                 {
-                    mixed = qwen4exp::branch_norm_native::appendReadBranch(
-                        mixed, sh.p3.logit[br][tid], inv.normalized_out[br * H + ch]);
+                    const unsigned gc = ch_base + tid;
+                    float mixed = 0.0f;
+                    mixed = qwen4exp::branch_norm_native::appendReadBranch(mixed, l0, inv.normalized_out[0u * H + gc]);
+                    mixed = qwen4exp::branch_norm_native::appendReadBranch(mixed, l1, inv.normalized_out[1u * H + gc]);
+                    mixed = qwen4exp::branch_norm_native::appendReadBranch(mixed, l2, inv.normalized_out[2u * H + gc]);
+                    mixed = qwen4exp::branch_norm_native::appendReadBranch(mixed, l3, inv.normalized_out[3u * H + gc]);
+                    inv.mixed_out[gc] = mixed * 0.25f;
                 }
-                inv.mixed_out[ch] = mixed * 0.25f;
             }
             if (tile + gdim < ch_tiles)
                 __syncthreads();
@@ -719,7 +756,13 @@ GroupedVerifierHCHeadAdmission prepareCUDAGroupedVerifierHCHead(
         NativeResidentLaunchPolicy::Cooperative, co_residency);
     if (admitted.resources().private_bytes != 0u)
         throw std::invalid_argument("CUDAGroupedVerifierHCHead requires zero register spills");
-    const unsigned grid = admitted.maximumGrid();
+    unsigned grid = admitted.maximumGrid();
+    if (m1_q8_ok)
+    {
+        const unsigned ch_tiles = static_cast<unsigned>(inv.hidden) >> 3;
+        if (ch_tiles >= 4u && grid > ch_tiles)
+            grid = ch_tiles;
+    }
     if (grid < 4u)
         throw std::invalid_argument("CUDAGroupedVerifierHCHead requires at least 4 resident CTAs");
 

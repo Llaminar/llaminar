@@ -45,7 +45,8 @@ namespace llaminar2::cuda::grouped_verifier_mtp_input_mix
 namespace
 {
     constexpr unsigned kThreads = 256u;
-    constexpr unsigned kMaxFastHidden = 2560u;
+    constexpr unsigned kM1Threads = 320u; // 10 warps/CTA -> exact 1:1 balance for half_kb=10 (eh_proj kb=20)!
+    constexpr unsigned kM1Warps = kM1Threads >> 5;
     constexpr unsigned kPartChunk = 16u;
 
     __device__ __forceinline__ int2 ldGlobalCsInt2(const int2 *p)
@@ -90,21 +91,24 @@ namespace
         const int v_warps = v_stride >> 5;  // 8 or 32
 
         // Emulate exact `rmsnorm_fp32_kernel` virtual thread assignment (stride = 256 or 1024).
-#pragma unroll 1
-        for (int g = 0; g < v_groups; ++g)
+        if (tid < 256u)
         {
-            const int vtid = (g << 8) + static_cast<int>(tid);
-            float sum_sq = 0.0f;
-            for (int i = vtid; i < H; i += v_stride)
+#pragma unroll 1
+            for (int g = 0; g < v_groups; ++g)
             {
-                const float v = row_in[i];
-                sum_sq += v * v;
-            }
+                const int vtid = (g << 8) + static_cast<int>(tid);
+                float sum_sq = 0.0f;
+                for (int i = vtid; i < H; i += v_stride)
+                {
+                    const float v = row_in[i];
+                    sum_sq += v * v;
+                }
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
-            if (lane == 0u)
-                sh_buf[static_cast<unsigned>(g) * 8u + warp] = sum_sq;
+                for (int off = 16; off > 0; off >>= 1)
+                    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+                if (lane == 0u)
+                    sh_buf[static_cast<unsigned>(g) * 8u + warp] = sum_sq;
+            }
         }
         __syncthreads();
 
@@ -122,10 +126,11 @@ namespace
         const float inv_rms = rsqrtf(sh_buf[0] / static_cast<float>(H) + eps);
         const unsigned blocks_h = static_cast<unsigned>(H) >> 5;
         const std::size_t h_sz = static_cast<std::size_t>(H);
+        const unsigned n_warps = blockDim.x >> 5;
 
         // Normalize + quantize in complete warp-32 K32 blocks (no extra CTA barrier needed).
 #pragma unroll 1
-        for (unsigned blk = warp; blk < blocks_h; blk += 8u)
+        for (unsigned blk = warp; blk < blocks_h; blk += n_warps)
         {
             const unsigned c = (blk << 5) | lane;
             const float out = row_in[c] * inv_rms * gamma[c];
@@ -133,10 +138,12 @@ namespace
             if (concat_row_base != nullptr)
             {
                 const std::uint32_t bits = __float_as_uint(out);
-                reinterpret_cast<std::uint32_t *>(concat_row_base + 0u * h_sz)[c] = bits;
-                reinterpret_cast<std::uint32_t *>(concat_row_base + 2u * h_sz)[c] = bits;
-                reinterpret_cast<std::uint32_t *>(concat_row_base + 4u * h_sz)[c] = bits;
-                reinterpret_cast<std::uint32_t *>(concat_row_base + 6u * h_sz)[c] = bits;
+                auto *cp = reinterpret_cast<std::uint32_t *>(concat_row_base) + c;
+                const unsigned step = static_cast<unsigned>(h_sz) << 1;
+                *cp = bits; cp += step;
+                *cp = bits; cp += step;
+                *cp = bits; cp += step;
+                *cp = bits;
             }
             original_single_q8::publish(out, true, q8_dst + (blk << 5), sc_dst + blk, nullptr, lane);
         }
@@ -155,20 +162,27 @@ namespace
         float *__restrict__ sh_norm256,
         unsigned tid)
     {
+        const bool member = (tid < 256u);
         float partial = 0.0f;
-        for (int c = static_cast<int>(tid); c < H; c += static_cast<int>(kThreads))
+        if (member)
         {
-            const float v = src[c];
-            partial = fmaf(v, v, partial);
+            for (int c = static_cast<int>(tid); c < H; c += 256)
+            {
+                const float v = src[c];
+                partial = fmaf(v, v, partial);
+            }
         }
-        const float total = qwen4exp::branch_norm_native::squareSum(partial, sh_norm256, tid, true);
+        (void)qwen4exp::branch_norm_native::squareSum(partial, sh_norm256, tid, member);
+        // Note: squareSum returns 0.0f for non-members (tid >= 256), while sh_norm256[0] is published to all warps!
+        const float total = sh_norm256[0];
         const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total, H, eps);
 
         const unsigned warp = tid >> 5;
         const unsigned lane = tid & 31u;
         const unsigned blocks_h = static_cast<unsigned>(H) >> 5;
+        const unsigned n_warps = blockDim.x >> 5;
 #pragma unroll 1
-        for (unsigned blk = warp; blk < blocks_h; blk += 8u)
+        for (unsigned blk = warp; blk < blocks_h; blk += n_warps)
         {
             const unsigned c = (blk << 5) | lane;
             const float nv = qwen4exp::branch_norm_native::normalizedElement(src[c], inv_rms, gain[c]);
@@ -239,35 +253,31 @@ namespace
         }
     }
 
-    /** @brief Phase-exclusive SMEM for 4-CTA/SM M=1 Q8_0 MTP InputMix (17,280 B <= 25 KB on sm_86 MaxShared). */
-    struct MTPInputMixM1Q8Shared
+    /** @brief Phase-exclusive SMEM for 4-CTA/SM 10-warp M=1 Q8_0 MTP InputMix (2,720 B -> full 100 KB L1!). */
+    union MTPInputMixM1Q8Shared
     {
-        alignas(16) std::int8_t act_codes[5u * kMaxFastHidden];       // 12,800 B (flat stride = H)
-        alignas(16) float act_scales[5u * (kMaxFastHidden / 32u)];    //  1,600 B (flat stride = H/32)
-        union
+        float norm256[256];                                       // 1,024 B
+        struct
         {
-            float norm256[256];                                       //  1,024 B
-            struct
-            {
-                float emb_part[kPartChunk][8];                        //    512 B
-                float hid_part[4][kPartChunk][8];                     //  2,048 B
-                float emb_acc[8];                                     //     32 B
-                float br_acc[4][8];                                   //    128 B
-            } fold;                                                   //  2,720 B
-        };
+            float emb_part[kPartChunk][8];                        //   512 B
+            float hid_part[4][kPartChunk][8];                     // 2,048 B
+            float emb_acc[8];                                     //    32 B
+            float br_acc[4][8];                                   //   128 B
+        } fold;                                                   // 2,720 B
     };
-    static_assert(sizeof(MTPInputMixM1Q8Shared) <= 17408u);
+    static_assert(sizeof(MTPInputMixM1Q8Shared) <= 3072u);
 
     /**
-     * @brief Persistent 4-CTA/SM M=1 Q8_0 MTP InputMix megakernel (1 grid.sync(), 1-pass weight stream).
+     * @brief Persistent 4-CTA/SM 10-warp (320T) M=1 Q8_0 MTP InputMix megakernel (1 grid.sync(), 1-pass weight stream).
      *
-     * Stages compact 5-slot Q8 activations (`[emb, hid0..3]`) in SMEM (<= 14.4 KB) once per CTA,
-     * then executes exact 8-column tiles (`320` tiles = 1.000 exact wave on 82-SM sm_86 with 2-SM reserve):
+     * Leaves the compact 5-slot Q8 activation vector (`14.4 KB` for `H=2560`) in the full 100 KB L1 cache
+     * (no 4.6 MB L2->SMEM copy, no MaxShared carveout!), and launches 10 warps/CTA x 320 CTAs (`83.3%` SM
+     * occupancy on 82-SM sm_86 with 2-SM reserve):
+     * - For `half_kb == 10` (`eh_proj kb=20`), every warp owns 1 exact embedding partition AND 1 exact
+     *   4-branch hidden partition (`100.0%` warp & CTA utilization, ZERO tail wave, SINGLE `__syncthreads()`!).
      * - `4` lanes/col x `int2` = `256 B` contiguous coalesced `ld.global.cs.v2.u32` streaming loads.
-     * - Shared `norm_embedding` half (`b < H/32`) runs 1 dot product broadcast across all 4 branches.
-     * - 4-branch `norm_hidden` half (`b >= H/32`) reads each weight once and runs 4 DP4A dots.
      */
-    __global__ __launch_bounds__(kThreads, 4)
+    __global__ __launch_bounds__(kM1Threads, 4)
     void cudaGroupedVerifierMTPInputMixM1Q8Kernel(
         const __grid_constant__ GroupedVerifierMTPInputMixInvocation inv)
     {
@@ -279,43 +289,33 @@ namespace
 
         __shared__ MTPInputMixM1Q8Shared sh;
         auto grid = cooperative_groups::this_grid();
-        auto *sb = static_cast<unsigned char *>(inv.scratch);
-        auto *compact_q8 = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[0]);
-        auto *compact_sc = reinterpret_cast<float *>(sb + inv.scratch_off[1]);
-
-        // Phase 1: Parallel 4-branch hidden norm + exact embedding norm + concat + SingleQ8.
-        runInputMixPhase1(inv, 1, compact_q8, compact_sc, sh.norm256);
+        {
+            auto *sb = static_cast<unsigned char *>(inv.scratch);
+            auto *compact_q8_p1 = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[0]);
+            auto *compact_sc_p1 = reinterpret_cast<float *>(sb + inv.scratch_off[1]);
+            // Phase 1: Parallel 4-branch hidden norm + exact embedding norm + concat + SingleQ8.
+            if (blockIdx.x < 5u)
+                runInputMixPhase1(inv, 1, compact_q8_p1, compact_sc_p1, sh.norm256);
+        }
         grid.sync();
 
-        // Phase 2: Vectorized stage of all 5 compact Q8 slots into CTA SMEM (stride = H / blocks_h).
+        // Phase 2: Streaming eh_proj reading compact Q8 activations directly from L1 cache (14.4 KB << 100 KB L1!).
+        auto *sb = static_cast<unsigned char *>(inv.scratch);
+        const auto *compact_q8 = reinterpret_cast<const std::int8_t *>(sb + inv.scratch_off[0]);
+        const auto *compact_sc = reinterpret_cast<const float *>(sb + inv.scratch_off[1]);
         const unsigned tid = threadIdx.x;
         const unsigned warp = tid >> 5;
         const unsigned lane = tid & 31u;
         const unsigned H = static_cast<unsigned>(inv.hidden);
         const unsigned blocks_h = H >> 5;
-        const unsigned total_q8_u4 = (5u * H) >> 4;
-        const auto *src_u4 = reinterpret_cast<const uint4 *>(compact_q8);
-        auto *dst_u4 = reinterpret_cast<uint4 *>(sh.act_codes);
-#pragma unroll 1
-        for (unsigned i = tid; i < total_q8_u4; i += kThreads)
-            dst_u4[i] = src_u4[i];
-        const unsigned total_sc = 5u * blocks_h;
-        for (unsigned i = tid; i < total_sc; i += kThreads)
-            sh.act_scales[i] = compact_sc[i];
-        __syncthreads();
-
-        const auto &w = inv.fc.weights;
-        const unsigned n = static_cast<unsigned>(w.n);
-        const unsigned total_blocks = static_cast<unsigned>(w.blocks_per_row);
+        const unsigned n = static_cast<unsigned>(inv.fc.weights.n);
+        const unsigned total_blocks = static_cast<unsigned>(inv.fc.weights.blocks_per_row);
         const unsigned kb = static_cast<unsigned>(inv.fc.k_partitions);
         const unsigned bps = static_cast<unsigned>(inv.fc.blocks_per_partition);
-        const auto *w_scales = static_cast<const uint16_t *>(w.scales);
-        float *out = inv.fc.output;
-
         const unsigned col_in_tile = lane >> 2; // 0..7
         const unsigned q_part = lane & 3u;      // 0..3
         const unsigned num_tiles = (n + 7u) >> 3;
-        const bool even_split = ((kb & 1u) == 0u) && ((kb >> 1) * bps == blocks_h);
+        const unsigned half_kb = kb >> 1;
 
 #pragma unroll 1
         for (unsigned tile = blockIdx.x; tile < num_tiles; tile += gridDim.x)
@@ -324,276 +324,113 @@ namespace
             const unsigned col = col_base + col_in_tile;
             const bool valid_col = (col < n);
 
-            if (even_split)
+            // Part A: Shared embedding half (partitions 0 .. half_kb - 1), 1 dot reused 4x.
+#pragma unroll 1
+            for (unsigned dp = warp; dp < half_kb; dp += kM1Warps)
             {
-                const unsigned half_kb = kb >> 1;
-                if (tid < 8u)
-                    sh.fold.emb_acc[tid] = 0.0f;
-
-                // Part A: Shared embedding half (partitions 0 .. half_kb - 1), 1 dot product reused 4x.
-#pragma unroll 1
-                for (unsigned p_base = 0u; p_base < half_kb; p_base += kPartChunk)
+                const unsigned b_begin = dp * bps;
+                const unsigned b_end = min(blocks_h, b_begin + bps);
+                float acc = 0.0f;
+                if (b_begin < b_end && valid_col)
                 {
-                    const unsigned chunk = min(kPartChunk, half_kb - p_base);
+                    const unsigned elem0 = b_begin * n + col;
+                    const int2 *pw = reinterpret_cast<const int2 *>(
+                        inv.fc.weights.payload + static_cast<std::size_t>(elem0) * 32u) + q_part;
+                    const uint16_t *ps = static_cast<const uint16_t *>(inv.fc.weights.scales) + elem0;
+                    const int2 *pa = reinterpret_cast<const int2 *>(compact_q8 + b_begin * 32u) + q_part;
+                    const float *psc = compact_sc + b_begin;
+                    const unsigned row_i2_stride = n << 2;
 #pragma unroll 1
-                    for (unsigned dp = warp; dp < chunk; dp += 8u)
+                    for (unsigned b = b_begin; b < b_end; ++b)
                     {
-                        const unsigned b_begin = (p_base + dp) * bps;
-                        const unsigned b_end = min(blocks_h, b_begin + bps);
-                        float acc = 0.0f;
-                        if (b_begin < b_end)
-                        {
-                            unsigned elem = b_begin * n + col;
-                            int2 w_cur = valid_col
-                                ? ldGlobalCsInt2(reinterpret_cast<const int2 *>(
-                                      w.payload + static_cast<std::size_t>(elem) * 32u) + q_part)
-                                : make_int2(0, 0);
-                            uint16_t sc_cur = (q_part == 0u && valid_col) ? ldGlobalCsU16(w_scales + elem) : 0u;
-#pragma unroll 1
-                            for (unsigned b = b_begin; b < b_end; ++b)
-                            {
-                                int2 w_nxt = make_int2(0, 0);
-                                uint16_t sc_nxt = 0u;
-                                if (b + 1u < b_end && valid_col)
-                                {
-                                    const unsigned ne = elem + n;
-                                    w_nxt = ldGlobalCsInt2(reinterpret_cast<const int2 *>(
-                                        w.payload + static_cast<std::size_t>(ne) * 32u) + q_part);
-                                    if (q_part == 0u)
-                                        sc_nxt = ldGlobalCsU16(w_scales + ne);
-                                }
-                                const int2 a2 = reinterpret_cast<const int2 *>(
-                                    sh.act_codes + b * 32u)[q_part];
-                                int d = __dp4a(w_cur.x, a2.x, 0);
-                                d = __dp4a(w_cur.y, a2.y, d);
-                                d += __shfl_xor_sync(0xffffffffu, d, 1);
-                                d += __shfl_xor_sync(0xffffffffu, d, 2);
-                                if (q_part == 0u && valid_col)
-                                {
-                                    const float ws = __half2float(__ushort_as_half(sc_cur));
-                                    acc = __fadd_rn(acc,
-                                        device_native_quantised_contract::singleScaleBlock(
-                                            d, ws, sh.act_scales[b]));
-                                }
-                                w_cur = w_nxt;
-                                sc_cur = sc_nxt;
-                                elem += n;
-                            }
-                        }
-                        if (q_part == 0u)
-                            sh.fold.emb_part[dp][col_in_tile] = acc;
-                    }
-                    __syncthreads();
-                    if (tid < 8u && (col_base + tid) < n)
-                    {
-                        float s = sh.fold.emb_acc[tid];
-#pragma unroll 1
-                        for (unsigned dp = 0u; dp < chunk; ++dp)
-                            s = __fadd_rn(s, sh.fold.emb_part[dp][tid]);
-                        sh.fold.emb_acc[tid] = s;
-                    }
-                    __syncthreads();
-                }
-
-                if (tid < 32u)
-                    sh.fold.br_acc[tid >> 3][tid & 7u] = sh.fold.emb_acc[tid & 7u];
-
-                // Part B: 4-branch hidden half (partitions half_kb .. kb - 1), 1 weight read for 4 branches.
-#pragma unroll 1
-                for (unsigned p_base = 0u; p_base < half_kb; p_base += kPartChunk)
-                {
-                    const unsigned chunk = min(kPartChunk, half_kb - p_base);
-#pragma unroll 1
-                    for (unsigned dp = warp; dp < chunk; dp += 8u)
-                    {
-                        const unsigned b_begin = (half_kb + p_base + dp) * bps;
-                        const unsigned b_end = min(total_blocks, b_begin + bps);
-                        float ac0 = 0.0f, ac1 = 0.0f, ac2 = 0.0f, ac3 = 0.0f;
-                        if (b_begin < b_end)
-                        {
-                            unsigned elem = b_begin * n + col;
-                            int2 w_cur = valid_col
-                                ? ldGlobalCsInt2(reinterpret_cast<const int2 *>(
-                                      w.payload + static_cast<std::size_t>(elem) * 32u) + q_part)
-                                : make_int2(0, 0);
-                            uint16_t sc_cur = (q_part == 0u && valid_col) ? ldGlobalCsU16(w_scales + elem) : 0u;
-#pragma unroll 1
-                            for (unsigned b = b_begin; b < b_end; ++b)
-                            {
-                                int2 w_nxt = make_int2(0, 0);
-                                uint16_t sc_nxt = 0u;
-                                if (b + 1u < b_end && valid_col)
-                                {
-                                    const unsigned ne = elem + n;
-                                    w_nxt = ldGlobalCsInt2(reinterpret_cast<const int2 *>(
-                                        w.payload + static_cast<std::size_t>(ne) * 32u) + q_part);
-                                    if (q_part == 0u)
-                                        sc_nxt = ldGlobalCsU16(w_scales + ne);
-                                }
-                                const unsigned lb = b - blocks_h;
-                                const int2 a0 = reinterpret_cast<const int2 *>(sh.act_codes + 1u * H + lb * 32u)[q_part];
-                                const int2 a1 = reinterpret_cast<const int2 *>(sh.act_codes + 2u * H + lb * 32u)[q_part];
-                                const int2 a2 = reinterpret_cast<const int2 *>(sh.act_codes + 3u * H + lb * 32u)[q_part];
-                                const int2 a3 = reinterpret_cast<const int2 *>(sh.act_codes + 4u * H + lb * 32u)[q_part];
-                                int d0 = __dp4a(w_cur.y, a0.y, __dp4a(w_cur.x, a0.x, 0));
-                                int d1 = __dp4a(w_cur.y, a1.y, __dp4a(w_cur.x, a1.x, 0));
-                                int d2 = __dp4a(w_cur.y, a2.y, __dp4a(w_cur.x, a2.x, 0));
-                                int d3 = __dp4a(w_cur.y, a3.y, __dp4a(w_cur.x, a3.x, 0));
-                                d0 += __shfl_xor_sync(0xffffffffu, d0, 1);
-                                d0 += __shfl_xor_sync(0xffffffffu, d0, 2);
-                                d1 += __shfl_xor_sync(0xffffffffu, d1, 1);
-                                d1 += __shfl_xor_sync(0xffffffffu, d1, 2);
-                                d2 += __shfl_xor_sync(0xffffffffu, d2, 1);
-                                d2 += __shfl_xor_sync(0xffffffffu, d2, 2);
-                                d3 += __shfl_xor_sync(0xffffffffu, d3, 1);
-                                d3 += __shfl_xor_sync(0xffffffffu, d3, 2);
-                                if (q_part == 0u && valid_col)
-                                {
-                                    const float ws = __half2float(__ushort_as_half(sc_cur));
-                                    ac0 = __fadd_rn(ac0, device_native_quantised_contract::singleScaleBlock(d0, ws, sh.act_scales[1u * blocks_h + lb]));
-                                    ac1 = __fadd_rn(ac1, device_native_quantised_contract::singleScaleBlock(d1, ws, sh.act_scales[2u * blocks_h + lb]));
-                                    ac2 = __fadd_rn(ac2, device_native_quantised_contract::singleScaleBlock(d2, ws, sh.act_scales[3u * blocks_h + lb]));
-                                    ac3 = __fadd_rn(ac3, device_native_quantised_contract::singleScaleBlock(d3, ws, sh.act_scales[4u * blocks_h + lb]));
-                                }
-                                w_cur = w_nxt;
-                                sc_cur = sc_nxt;
-                                elem += n;
-                            }
-                        }
+                        const int2 wv = ldGlobalCsInt2(pw);
+                        const uint16_t sc = (q_part == 0u) ? ldGlobalCsU16(ps) : 0u;
+                        const int2 av = *pa;
+                        int d = __dp4a(wv.y, av.y, __dp4a(wv.x, av.x, 0));
+                        d += __shfl_xor_sync(0xffffffffu, d, 1);
+                        d += __shfl_xor_sync(0xffffffffu, d, 2);
                         if (q_part == 0u)
                         {
-                            sh.fold.hid_part[0][dp][col_in_tile] = ac0;
-                            sh.fold.hid_part[1][dp][col_in_tile] = ac1;
-                            sh.fold.hid_part[2][dp][col_in_tile] = ac2;
-                            sh.fold.hid_part[3][dp][col_in_tile] = ac3;
+                            const float ws = __half2float(__ushort_as_half(sc));
+                            acc = __fadd_rn(acc,
+                                device_native_quantised_contract::singleScaleBlock(d, ws, *psc));
                         }
+                        pw += row_i2_stride;
+                        ps += n;
+                        pa += 4u;
+                        ++psc;
                     }
-                    __syncthreads();
-                    if (tid < 32u)
-                    {
-                        const unsigned br = tid >> 3;
-                        const unsigned c = tid & 7u;
-                        if (col_base + c < n)
-                        {
-                            float s = sh.fold.br_acc[br][c];
-#pragma unroll 1
-                            for (unsigned dp = 0u; dp < chunk; ++dp)
-                                s = __fadd_rn(s, sh.fold.hid_part[br][dp][c]);
-                            sh.fold.br_acc[br][c] = s;
-                        }
-                    }
-                    __syncthreads();
                 }
+                if (q_part == 0u)
+                    sh.fold.emb_part[dp][col_in_tile] = acc;
+            }
 
-                if (tid < 32u)
+            // Part B: 4-branch hidden half immediately (no intermediate barrier!), 1 weight read for 4 branches.
+#pragma unroll 1
+            for (unsigned dp = warp; dp < half_kb; dp += kM1Warps)
+            {
+                const unsigned b_begin = (half_kb + dp) * bps;
+                const unsigned b_end = min(total_blocks, b_begin + bps);
+                float ac0 = 0.0f, ac1 = 0.0f, ac2 = 0.0f, ac3 = 0.0f;
+                if (b_begin < b_end && valid_col)
                 {
-                    const unsigned br = tid >> 3;
-                    const unsigned c = tid & 7u;
-                    if (col_base + c < n)
-                        out[static_cast<std::size_t>(br) * n + col_base + c] = sh.fold.br_acc[br][c];
+                    unsigned elem = b_begin * n + col;
+                    unsigned lb = b_begin - blocks_h;
+                    const unsigned slot_b = H;
+#pragma unroll 1
+                    for (unsigned b = b_begin; b < b_end; ++b)
+                    {
+                        const int2 wv = ldGlobalCsInt2(
+                            reinterpret_cast<const int2 *>(
+                                inv.fc.weights.payload + static_cast<std::size_t>(elem) * 32u) + q_part);
+                        const float ws = (q_part == 0u)
+                            ? __half2float(__ushort_as_half(
+                                  ldGlobalCsU16(static_cast<const uint16_t *>(inv.fc.weights.scales) + elem)))
+                            : 0.0f;
+                        const unsigned aoff = lb * 32u;
+                        auto stepBr = [&](unsigned s, float &ac) __attribute__((always_inline)) {
+                            const int2 av = reinterpret_cast<const int2 *>(
+                                compact_q8 + s * slot_b + aoff)[q_part];
+                            int d = __dp4a(wv.y, av.y, __dp4a(wv.x, av.x, 0));
+                            d += __shfl_xor_sync(0xffffffffu, d, 1);
+                            d += __shfl_xor_sync(0xffffffffu, d, 2);
+                            if (q_part == 0u)
+                                ac = __fadd_rn(ac, device_native_quantised_contract::singleScaleBlock(
+                                    d, ws, compact_sc[s * blocks_h + lb]));
+                        };
+                        stepBr(1u, ac0);
+                        stepBr(2u, ac1);
+                        stepBr(3u, ac2);
+                        stepBr(4u, ac3);
+                        elem += n;
+                        ++lb;
+                    }
+                }
+                if (q_part == 0u)
+                {
+                    sh.fold.hid_part[0][dp][col_in_tile] = ac0;
+                    sh.fold.hid_part[1][dp][col_in_tile] = ac1;
+                    sh.fold.hid_part[2][dp][col_in_tile] = ac2;
+                    sh.fold.hid_part[3][dp][col_in_tile] = ac3;
                 }
             }
-            else
+            __syncthreads();
+
+            // Single exact ascending fold: emb_part[0..half_kb-1] then hid_part[br][0..half_kb-1] (0-ULP!).
+            if (tid < 32u)
             {
-                // Arbitrary partition split (odd kb or partition crossing block H/32): exact ascending order.
-                if (tid < 32u)
-                    sh.fold.br_acc[tid >> 3][tid & 7u] = 0.0f;
-                __syncthreads();
-#pragma unroll 1
-                for (unsigned p_base = 0u; p_base < kb; p_base += kPartChunk)
+                const unsigned br = tid >> 3;
+                const unsigned c = tid & 7u;
+                if (col_base + c < n)
                 {
-                    const unsigned chunk = min(kPartChunk, kb - p_base);
+                    float s = 0.0f;
 #pragma unroll 1
-                    for (unsigned dp = warp; dp < chunk; dp += 8u)
-                    {
-                        const unsigned b_begin = (p_base + dp) * bps;
-                        const unsigned b_end = min(total_blocks, b_begin + bps);
-                        float ac0 = 0.0f, ac1 = 0.0f, ac2 = 0.0f, ac3 = 0.0f;
+                    for (unsigned dp = 0u; dp < half_kb; ++dp)
+                        s = __fadd_rn(s, sh.fold.emb_part[dp][c]);
 #pragma unroll 1
-                        for (unsigned b = b_begin; b < b_end; ++b)
-                        {
-                            const unsigned elem = b * n + col;
-                            const int2 w2 = valid_col
-                                ? ldGlobalCsInt2(reinterpret_cast<const int2 *>(
-                                      w.payload + static_cast<std::size_t>(elem) * 32u) + q_part)
-                                : make_int2(0, 0);
-                            const float ws = (q_part == 0u && valid_col)
-                                ? __half2float(__ushort_as_half(ldGlobalCsU16(w_scales + elem)))
-                                : 0.0f;
-                            if (b < blocks_h)
-                            {
-                                const int2 ae = reinterpret_cast<const int2 *>(sh.act_codes + b * 32u)[q_part];
-                                int d = __dp4a(w2.y, ae.y, __dp4a(w2.x, ae.x, 0));
-                                d += __shfl_xor_sync(0xffffffffu, d, 1);
-                                d += __shfl_xor_sync(0xffffffffu, d, 2);
-                                if (q_part == 0u && valid_col)
-                                {
-                                    const float t = device_native_quantised_contract::singleScaleBlock(
-                                        d, ws, sh.act_scales[b]);
-                                    ac0 = __fadd_rn(ac0, t);
-                                    ac1 = __fadd_rn(ac1, t);
-                                    ac2 = __fadd_rn(ac2, t);
-                                    ac3 = __fadd_rn(ac3, t);
-                                }
-                            }
-                            else
-                            {
-                                const unsigned lb = b - blocks_h;
-                                const int2 a0 = reinterpret_cast<const int2 *>(sh.act_codes + 1u * H + lb * 32u)[q_part];
-                                const int2 a1 = reinterpret_cast<const int2 *>(sh.act_codes + 2u * H + lb * 32u)[q_part];
-                                const int2 a2 = reinterpret_cast<const int2 *>(sh.act_codes + 3u * H + lb * 32u)[q_part];
-                                const int2 a3 = reinterpret_cast<const int2 *>(sh.act_codes + 4u * H + lb * 32u)[q_part];
-                                int d0 = __dp4a(w2.y, a0.y, __dp4a(w2.x, a0.x, 0));
-                                int d1 = __dp4a(w2.y, a1.y, __dp4a(w2.x, a1.x, 0));
-                                int d2 = __dp4a(w2.y, a2.y, __dp4a(w2.x, a2.x, 0));
-                                int d3 = __dp4a(w2.y, a3.y, __dp4a(w2.x, a3.x, 0));
-                                d0 += __shfl_xor_sync(0xffffffffu, d0, 1);
-                                d0 += __shfl_xor_sync(0xffffffffu, d0, 2);
-                                d1 += __shfl_xor_sync(0xffffffffu, d1, 1);
-                                d1 += __shfl_xor_sync(0xffffffffu, d1, 2);
-                                d2 += __shfl_xor_sync(0xffffffffu, d2, 1);
-                                d2 += __shfl_xor_sync(0xffffffffu, d2, 2);
-                                d3 += __shfl_xor_sync(0xffffffffu, d3, 1);
-                                d3 += __shfl_xor_sync(0xffffffffu, d3, 2);
-                                if (q_part == 0u && valid_col)
-                                {
-                                    ac0 = __fadd_rn(ac0, device_native_quantised_contract::singleScaleBlock(d0, ws, sh.act_scales[1u * blocks_h + lb]));
-                                    ac1 = __fadd_rn(ac1, device_native_quantised_contract::singleScaleBlock(d1, ws, sh.act_scales[2u * blocks_h + lb]));
-                                    ac2 = __fadd_rn(ac2, device_native_quantised_contract::singleScaleBlock(d2, ws, sh.act_scales[3u * blocks_h + lb]));
-                                    ac3 = __fadd_rn(ac3, device_native_quantised_contract::singleScaleBlock(d3, ws, sh.act_scales[4u * blocks_h + lb]));
-                                }
-                            }
-                        }
-                        if (q_part == 0u)
-                        {
-                            sh.fold.hid_part[0][dp][col_in_tile] = ac0;
-                            sh.fold.hid_part[1][dp][col_in_tile] = ac1;
-                            sh.fold.hid_part[2][dp][col_in_tile] = ac2;
-                            sh.fold.hid_part[3][dp][col_in_tile] = ac3;
-                        }
-                    }
-                    __syncthreads();
-                    if (tid < 32u)
-                    {
-                        const unsigned br = tid >> 3;
-                        const unsigned c = tid & 7u;
-                        if (col_base + c < n)
-                        {
-                            float s = sh.fold.br_acc[br][c];
-#pragma unroll 1
-                            for (unsigned dp = 0u; dp < chunk; ++dp)
-                                s = __fadd_rn(s, sh.fold.hid_part[br][dp][c]);
-                            sh.fold.br_acc[br][c] = s;
-                        }
-                    }
-                    __syncthreads();
-                }
-                if (tid < 32u)
-                {
-                    const unsigned br = tid >> 3;
-                    const unsigned c = tid & 7u;
-                    if (col_base + c < n)
-                        out[static_cast<std::size_t>(br) * n + col_base + c] = sh.fold.br_acc[br][c];
+                    for (unsigned dp = 0u; dp < half_kb; ++dp)
+                        s = __fadd_rn(s, sh.fold.hid_part[br][dp][c]);
+                    inv.fc.output[static_cast<std::size_t>(br) * n + col_base + c] = s;
                 }
             }
             if (tile + gridDim.x < num_tiles)
@@ -769,14 +606,19 @@ GroupedVerifierMTPInputMixAdmission prepareCUDAGroupedVerifierMTPInputMix(
     const std::uint8_t fc_cb = inv.fc.weights.codebook_id;
     VerifierMTPInputMixMode mode = VerifierMTPInputMixMode::GeneralCompat;
     const void *entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixGeneralKernel<false>);
+    const unsigned blocks_h = static_cast<unsigned>(inv.hidden) >> 5;
+    const unsigned fc_kb = static_cast<unsigned>(inv.fc.k_partitions);
+    const unsigned fc_bps = static_cast<unsigned>(inv.fc.blocks_per_partition);
+    const bool even_m1_split = ((fc_kb & 1u) == 0u) && ((fc_kb >> 1) <= kPartChunk) &&
+                               ((fc_kb >> 1) * fc_bps == blocks_h);
+    unsigned launch_threads = kThreads;
     if (fc_cb == 19u)
     {
-        if (inv.row_capacity == 1 && static_cast<unsigned>(inv.hidden) <= kMaxFastHidden)
+        if (inv.row_capacity == 1 && even_m1_split)
         {
             mode = VerifierMTPInputMixMode::M1Q8Fast;
             entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixM1Q8Kernel);
-            (void)cudaFuncSetAttribute(
-                entry, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            launch_threads = kM1Threads;
         }
         else
         {
@@ -788,11 +630,17 @@ GroupedVerifierMTPInputMixAdmission prepareCUDAGroupedVerifierMTPInputMix(
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
         hardware.sm_count > 4 ? 2u : 0u);
     const auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
-        device, entry, kThreads, 0u, workspace_generation,
+        device, entry, launch_threads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);
     if (admitted.resources().private_bytes != 0u)
         throw std::invalid_argument("CUDAGroupedVerifierMTPInputMix requires zero register spills");
-    const unsigned grid = admitted.maximumGrid();
+    unsigned grid = admitted.maximumGrid();
+    if (mode == VerifierMTPInputMixMode::M1Q8Fast)
+    {
+        const unsigned num_tiles = (static_cast<unsigned>(inv.fc.weights.n) + 7u) >> 3;
+        if (num_tiles >= 4u && grid > num_tiles)
+            grid = num_tiles;
+    }
     if (grid < 4u)
         throw std::invalid_argument("CUDAGroupedVerifierMTPInputMix requires at least 4 resident CTAs");
 
