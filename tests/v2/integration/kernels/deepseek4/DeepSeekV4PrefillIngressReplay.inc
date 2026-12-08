@@ -46,7 +46,7 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
     upload(reducedFFN, randomVector(reducedFFN.count, 1114, 0.125f));
     DeviceBuffer<std::int32_t> positions(capacity);
     DeviceBuffer<float> matrix(heads * dim * hc * hidden), partials(capacity * 2u * dim * hidden / 32u);
-    DeviceBuffer<std::uint16_t> halfMatrix(heads * dim * rank), queryAMatrix(ExactQueryA ? rank * hidden : 0);
+    DeviceBuffer<std::uint16_t> halfMatrix(heads * dim * rank);
     DeviceBuffer<std::int8_t> codes(capacity * hidden);
     DeviceBuffer<float> scales(capacity * hidden / 32);
     DeviceBuffer<std::int32_t> sums(scales.count);
@@ -69,22 +69,41 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
         return backend::DecodeProjectionOutput{projection::FloatingDecodeProjection{
             projection::FloatingDecodeProjection::Encoding::FP32, matrix.data, widths[r], width}, ptr(r), widths[r]};
     };
-    // Keep the original packed fixture alive when exercising the quantized
-    // path. The exact q_a test uses BF16 and a K tail, not a K256 quant block.
+    // Keep the original packed fixture alive. The exact normalized roles
+    // use distinct BF16 operands and cross a K256 boundary in every role.
     using Enc = projection::FloatingDecodeProjection::Encoding;
+    constexpr std::array normalizedRoles{QueryA, RawKV, CompKV, CompScore, IndexKV, IndexScore, IndexWeights};
+    constexpr std::array roleNames{"q_a", "kv", "comp_kv", "comp_gate", "idx_kv", "idx_gate", "idx_w"};
+    std::array<std::unique_ptr<DeviceBuffer<std::uint16_t>>, RegionCount> normalizedWeights;
+    std::array<std::vector<std::uint16_t>, RegionCount> originalWeights;
+    const auto normalizedProjection = [&](Region r, int columns) {
+        if constexpr (ExactQueryA)
+            return backend::DecodeProjectionOutput{projection::FloatingDecodeProjection{
+                Enc::BF16, normalizedWeights[r]->data, columns, hidden}, ptr(r), columns};
+        else
+            return backend::DecodeProjectionOutput{projection::FloatingDecodeProjection{
+                Enc::FP32, matrix.data, columns, hidden}, ptr(r), columns};
+    };
     auto queryA = projected(QueryA, hidden), rawKV = projected(RawKV, hidden);
-    std::vector<std::uint16_t> queryAWeights;
     decltype(llaminar2::test::quantizedVerifierFormat("Q8_0").create({rank, hidden}, 207)) nativeA, nativeKV;
     std::optional<llaminar2::test::GpuPreparedGemm> preparedA, preparedKV;
     if constexpr (ExactQueryA)
     {
-        const auto weights = randomVector(queryAMatrix.count, 920, 0.03f);
-        queryAWeights.resize(weights.size());
-        std::transform(weights.begin(), weights.end(), queryAWeights.begin(), [](float w) {
-            return static_cast<std::uint16_t>(qat::bitsOf(w) >> 16);
-        });
-        upload(queryAMatrix, queryAWeights);
-        queryA.weights = projection::FloatingDecodeProjection{Enc::BF16, queryAMatrix.data, rank, hidden};
+        static_assert(hidden > 512 && hidden % 256 != 0 && rank % 8 != 0 && idxHeads % 8 != 0);
+        for (std::size_t slot = 0; slot < normalizedRoles.size(); ++slot)
+        {
+            const auto r = normalizedRoles[slot];
+            auto &buffer = normalizedWeights[r] = std::make_unique<DeviceBuffer<std::uint16_t>>(widths[r] * hidden);
+            auto &bf16 = originalWeights[r];
+            const auto weights = randomVector(buffer->count, 920 + 17 * static_cast<int>(slot), 0.03f);
+            bf16.resize(weights.size());
+            std::transform(weights.begin(), weights.end(), bf16.begin(), [](float w) {
+                return static_cast<std::uint16_t>(qat::bitsOf(w) >> 16);
+            });
+            upload(*buffer, bf16);
+        }
+        queryA = normalizedProjection(QueryA, rank);
+        rawKV = normalizedProjection(RawKV, dim);
     }
     else
     {
@@ -174,20 +193,15 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
         const bool fp64QueryB = hopper && (ExactQueryA || ratio != 0);
         if (ratio != 0)
         {
-            auto a = projected(CompKV, hidden);
-            auto b = projected(CompScore, hidden);
-            if (ratio == 128)
-            {
-                a.columns = b.columns = dim;
-                std::get<projection::FloatingDecodeProjection>(a.weights).columns = dim;
-                std::get<projection::FloatingDecodeProjection>(b.weights).columns = dim;
-            }
-            inv.compressor = backend::DecodeCompressorInputs{a, b};
+            const auto columns = ratio == 128 ? dim : wide;
+            inv.compressor = backend::DecodeCompressorInputs{
+                normalizedProjection(CompKV, columns), normalizedProjection(CompScore, columns)};
         }
         if (ratio == 4)
             inv.indexer = backend::DecodeIndexerInputs{
-                {projected(IndexKV, hidden), projected(IndexScore, hidden)}, projected(IndexWeights, hidden),
-                projected(IndexQuery, rank), {row, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false,
+                {normalizedProjection(IndexKV, 2 * idxDim), normalizedProjection(IndexScore, 2 * idxDim)},
+                normalizedProjection(IndexWeights, idxHeads), projected(IndexQuery, rank),
+                {row, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false,
                     ActivationQuant::HadamardFP4, positions.data, ptr(IndexQuery)}};
         std::optional<CompactArchive> compressed, indexer;
         if (ratio) compressed.emplace(CompressorGeometry{ratio, dim, 4224 / ratio, CompressedStream::Attention, 64});
@@ -342,57 +356,63 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
                 }
                 ASSERT_NO_FATAL_FAILURE(project(oracle.mixes, trunk.data, hc * hidden, rows));
                 gpu_->hcRead(oracle.read, stream_);
-                // Tiny BF16 projection uses its original stride-256 tree and
-                // never executes the resident ingress's vector staging helper.
-                ASSERT_NO_FATAL_FAILURE(project(oracle.queryA, ptr(Normalized), hidden, rows));
-                if constexpr (ExactQueryA)
-                {
-                    if (rows == capacity && pass == 0 && chunk == 0)
+                // The independent tiny BF16 operator retains the original
+                // stride-256 tree without the ingress's vector stage. Prove
+                // every bound role can detect a changed FMA order before any
+                // in-place head epilogue reduces its visible precision.
+                const auto projectNormalized = [&](Region region, const backend::DecodeProjectionOutput &p) {
+                    ASSERT_NO_FATAL_FAILURE(project(p, ptr(Normalized), hidden, rows));
+                    if constexpr (ExactQueryA)
                     {
+                        if (rows != capacity || pass != 0 || chunk != 0) return;
                         auto x = download(*banks[Normalized]);
-                        const auto originalQA = download(*banks[QueryA]);
-                        auto swappedWeights = queryAWeights;
-                        // Exchange terms at k and k+256 in every original
-                        // chain. The real products are identical, but the
-                        // FP32 FMA order in each of the 256 chains is not.
+                        const auto original = download(*banks[region]);
+                        auto swappedWeights = originalWeights[region];
+                        // Exchange identical products at k and k+256 in
+                        // each chain, not the values of those products.
                         const auto swapSteps = [](auto *data, int count) {
                             for (int r = 0; r < count; ++r, data += hidden)
                                 std::swap_ranges(data, data + 256, data + 256);
                         };
                         swapSteps(x.data() + 1, rows);
-                        swapSteps(swappedWeights.data(), rank);
+                        swapSteps(swappedWeights.data(), p.columns);
                         upload(*banks[Normalized], x);
-                        upload(queryAMatrix, swappedWeights);
-                        ASSERT_NO_FATAL_FAILURE(project(oracle.queryA, ptr(Normalized), hidden, rows));
-                        const auto reordered = download(*banks[QueryA]);
+                        upload(*normalizedWeights[region], swappedWeights);
+                        ASSERT_NO_FATAL_FAILURE(project(p, ptr(Normalized), hidden, rows));
+                        const auto reordered = download(*banks[region]);
                         std::size_t changed = 0;
-                        for (int i = 1; i <= rows * rank; ++i)
-                            changed += qat::bitsOf(reordered[i]) != qat::bitsOf(originalQA[i]);
-                        EXPECT_GT(changed, 0u);
-                        std::printf("q_a order negative: ratio=%d prior=%d differing=%zu/%d\n", ratio, int(prior), changed, rows * rank);
+                        const auto words = rows * p.columns;
+                        for (int i = 1; i <= words; ++i)
+                            changed += qat::bitsOf(reordered[i]) != qat::bitsOf(original[i]);
+                        const auto role = std::find(normalizedRoles.begin(), normalizedRoles.end(), region);
+                        ASSERT_NE(role, normalizedRoles.end());
+                        const auto name = roleNames[role - normalizedRoles.begin()];
+                        EXPECT_GT(changed, 0u) << name;
+                        std::printf("%s order negative: ratio=%d prior=%d differing=%zu/%d\n", name, ratio, int(prior), changed, words);
                         swapSteps(x.data() + 1, rows);
                         upload(*banks[Normalized], x);
-                        upload(queryAMatrix, queryAWeights);
-                        upload(*banks[QueryA], originalQA);
+                        upload(*normalizedWeights[region], originalWeights[region]);
+                        upload(*banks[region], original);
                         CUDA_OK(cudaStreamSynchronize(stream_));
                     }
-                }
-                ASSERT_NO_FATAL_FAILURE(project(oracle.rawKV, ptr(Normalized), hidden, rows));
+                };
+                ASSERT_NO_FATAL_FAILURE(projectNormalized(QueryA, oracle.queryA));
+                ASSERT_NO_FATAL_FAILURE(projectNormalized(RawKV, oracle.rawKV));
                 gpu_->headNormRope(oracle.queryBottleneck, stream_);
                 gpu_->headNormRope(oracle.rawFinish, stream_);
                 ASSERT_NO_FATAL_FAILURE(project(oracle.queryB, ptr(QueryA), rank, rows));
                 gpu_->headNormRope(oracle.queryFinish, stream_);
                 if (oracle.compressor)
                 {
-                    ASSERT_NO_FATAL_FAILURE(project(oracle.compressor->kv, ptr(Normalized), hidden, rows));
-                    ASSERT_NO_FATAL_FAILURE(project(oracle.compressor->score, ptr(Normalized), hidden, rows));
+                    ASSERT_NO_FATAL_FAILURE(projectNormalized(CompKV, oracle.compressor->kv));
+                    ASSERT_NO_FATAL_FAILURE(projectNormalized(CompScore, oracle.compressor->score));
                 }
                 if (auto &i = oracle.indexer)
                 {
                     i->queryFinish.extent = fixed;
-                    ASSERT_NO_FATAL_FAILURE(project(i->compressor.kv, ptr(Normalized), hidden, rows));
-                    ASSERT_NO_FATAL_FAILURE(project(i->compressor.score, ptr(Normalized), hidden, rows));
-                    ASSERT_NO_FATAL_FAILURE(project(i->weights, ptr(Normalized), hidden, rows));
+                    ASSERT_NO_FATAL_FAILURE(projectNormalized(IndexKV, i->compressor.kv));
+                    ASSERT_NO_FATAL_FAILURE(projectNormalized(IndexScore, i->compressor.score));
+                    ASSERT_NO_FATAL_FAILURE(projectNormalized(IndexWeights, i->weights));
                     ASSERT_NO_FATAL_FAILURE(project(i->query, ptr(QueryA), rank, rows));
                     gpu_->headNormRope(i->queryFinish, stream_);
                 }
@@ -487,7 +507,10 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
                 const auto actual = download(*banks[i]);
                 EXPECT_EQ(std::memcmp(original[i].data(), actual.data(), actual.size() * sizeof(float)), 0) << i;
                 EXPECT_EQ(actual.front(), sentinel) << i;
-                EXPECT_TRUE(std::all_of(actual.begin() + 1u + rows * widths[i], actual.end(),
+                auto columns = widths[i];
+                if (i == CompKV || i == CompScore) columns = inv.compressor ? inv.compressor->kv.columns : 0;
+                if (i >= IndexKV && !inv.indexer) columns = 0;
+                EXPECT_TRUE(std::all_of(actual.begin() + 1u + rows * columns, actual.end(),
                     [](float value) { return value == sentinel; })) << i;
                 if constexpr (ExactQueryA)
                 {
@@ -519,7 +542,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
     ASSERT_NO_FATAL_FAILURE(replayResidentPrefillIngress<false>());
 }
 
-/** @test Independent BF16 q_a order, tail extents and retained compact state at a chunk seam and after reset. */
+/** @test Independent normalized BF16 order, tail extents and retained compact state at a chunk seam and after reset. */
 TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillQueryAStagingReplay)
 {
     ASSERT_NO_FATAL_FAILURE(replayResidentPrefillIngress<true>());

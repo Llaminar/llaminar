@@ -31,6 +31,9 @@ namespace
     /** @brief Original fixed draft/verifier or original counted prefill query ownership. */
     enum class QueryFinishOwner : std::uint8_t { FixedCTA, CountedWarp };
 
+    /** @brief Original insertion order of the normalized, FP32-accumulated projection wave. */
+    enum class NormalizedRole : unsigned { QueryA, RawKV, CompressorKV, CompressorGate, IndexKV, IndexGate, IndexWeight };
+
     /** @brief Complete device operand image. Count and positions remain original device storage. */
     struct PrefillIngressArgs
     {
@@ -110,16 +113,37 @@ namespace
         }
     }
 
+    /** @brief Admit only the original normalized BF16 roles to row-vector staging.
+     * @details Exact verifier ingress retains its leading q_a ownership. Counted
+     * prefill also stages raw KV and the roles of admitted compact owners: ratio
+     * 4 or 128 main compressor and ratio 4 indexer. Binding validated those
+     * geometries against the corresponding projection widths and destinations.
+     * Neither a particular SM nor an aligned/full global tile is required.
+     * Other encodings and the separate query (including counted FP64) are not
+     * selected by this slot mask.
+     */
+    __device__ __forceinline__ wave::ResidentRowVectorSlots normalizedVectorSlots(const PrefillIngressArgs &a)
+    {
+        const auto bit = [](NormalizedRole role) { return 1u << static_cast<unsigned>(role); };
+        auto mask = bit(NormalizedRole::QueryA);
+        if (a.queryOwner == QueryFinishOwner::CountedWarp)
+        {
+            mask |= bit(NormalizedRole::RawKV);
+            if (a.compressedAttention.pool.pool)
+                mask |= bit(NormalizedRole::CompressorKV) | bit(NormalizedRole::CompressorGate);
+            if (a.compressedIndexer.pool.pool)
+                mask |= bit(NormalizedRole::IndexKV) | bit(NormalizedRole::IndexGate) | bit(NormalizedRole::IndexWeight);
+        }
+        return {mask};
+    }
+
     /** @brief Finish the original shared Q/KV wave after the caller's completed HC mixer. */
-    template<wave::FloatingStageOwner Stage = wave::FloatingStageOwner::ScalarRows>
     __device__ __forceinline__ void publishIngressAfterMix(const PrefillIngressArgs &a, unsigned rows,
-        PrefillIngressScratch &scratch, cooperative_groups::grid_group grid)
+        PrefillIngressScratch &scratch, cooperative_groups::grid_group grid, wave::ResidentRowVectorSlots vectors = {})
     {
         hc_warp::publishRows(a.read, rows, scratch.hcWarp);
         grid.sync();
-        // The normalized wave binds q_a first, before any raw KV or compact role.
-        wave::publishResidentProjectionWave<wave::bk::ResidentBK64TileDomain::AllCodebooks, Stage>(
-            a.normalized, a.bank, rows, scratch.projection, grid);
+        wave::publishResidentProjectionWave(a.normalized, a.bank, rows, scratch.projection, grid, vectors);
         for (auto task = blockIdx.x; task < 2u * rows; task += gridDim.x)
         {
             const bool raw = task >= rows;
@@ -212,7 +236,7 @@ namespace
             grid.sync();
         }
         wave::publishResidentProjectionWave(a.mix, a.bank, rows, scratch.projection, grid);
-        publishIngressAfterMix<wave::FloatingStageOwner::LeadingQueryBottleneck>(a, rows, scratch, grid);
+        publishIngressAfterMix(a, rows, scratch, grid, normalizedVectorSlots(a));
         // Compressor operands were published by earlier completed projection
         // waves. Head transforms and both compact streams are disjoint.
         commitPrefillCompactState(a.compressedAttention, rows, grid);
@@ -317,19 +341,24 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             throw std::invalid_argument("DeepSeek-V4 fixed draft ingress lost its exact original HC mixer");
     }
     else bind(a.mix, b.mixes);
-    bind(a.normalized, b.queryA);
-    bind(a.normalized, b.rawKV);
+    const auto bindNormalized = [&](NormalizedRole role, const DecodeProjectionOutput &p) {
+        if (a.normalized.count != static_cast<unsigned>(role))
+            throw std::invalid_argument("DeepSeek-V4 normalized prefill projection is out of role order");
+        bind(a.normalized, p);
+    };
+    bindNormalized(NormalizedRole::QueryA, b.queryA);
+    bindNormalized(NormalizedRole::RawKV, b.rawKV);
     bind(a.query, b.queryB);
     if (b.compressor)
     {
-        bind(a.normalized, b.compressor->kv);
-        bind(a.normalized, b.compressor->score);
+        bindNormalized(NormalizedRole::CompressorKV, b.compressor->kv);
+        bindNormalized(NormalizedRole::CompressorGate, b.compressor->score);
     }
     if (b.indexer)
     {
-        bind(a.normalized, b.indexer->compressor.kv);
-        bind(a.normalized, b.indexer->compressor.score);
-        bind(a.normalized, b.indexer->weights);
+        bindNormalized(NormalizedRole::IndexKV, b.indexer->compressor.kv);
+        bindNormalized(NormalizedRole::IndexGate, b.indexer->compressor.score);
+        bindNormalized(NormalizedRole::IndexWeight, b.indexer->weights);
         bind(a.query, b.indexer->query);
         a.indexFinish = b.indexer->queryFinish;
     }

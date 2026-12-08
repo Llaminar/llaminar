@@ -252,7 +252,7 @@ namespace llaminar2::cuda::resident_projection
     }
 
     /**
-     * @brief Publish the resident ingress's BF16 q_a tile from the original FP32 row bank.
+     * @brief Publish a normalized BF16 ingress tile from the original contiguous FP32 row bank.
      * @tparam Interior The CTA owns all eight rows and columns; edge tiles use the same vector stage with live bounds.
      * @details Each thread carries the same 8 × 8 FP32 chains as the original
      * floating tile. Full K steps admit all their terms once at the CTA level;
@@ -263,7 +263,7 @@ namespace llaminar2::cuda::resident_projection
      * the shared vector stage before reuse, including on an edge tile.
      */
     template<bool Interior>
-    __device__ __forceinline__ void publishResidentQueryBottleneckTile(const ResidentProjection &p, const float *input,
+    __device__ __forceinline__ void publishResidentNormalizedBF16Tile(const ResidentProjection &p, const float *input,
         unsigned reduction, unsigned firstRow, unsigned liveRows, unsigned firstColumn, ResidentRowVectorStage &tile)
     {
         constexpr unsigned step = kResidentProjectionThreads;
@@ -353,21 +353,27 @@ namespace llaminar2::cuda::resident_projection
         }
     }
 
-    /** @brief The normalized ingress wave binds the BF16 query bottleneck in slot zero. */
-    enum class FloatingStageOwner : std::uint8_t { ScalarRows, LeadingQueryBottleneck };
+    /** @brief Architectural slots that own the row-vector stage of a sealed matrix wave. */
+    struct ResidentRowVectorSlots
+    {
+        unsigned mask = 0u;
+
+        __device__ __forceinline__ bool contains(unsigned slot) const { return (mask & (1u << slot)) != 0u; }
+    };
 
     /** @brief Publish original dense projections with an already joined K32 bank when packed. */
-    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks,
-        FloatingStageOwner Stage = FloatingStageOwner::ScalarRows, unsigned Slots, class Input>
+    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, unsigned Slots, class Input>
     __device__ __forceinline__ void publishResidentProjectionWaveTiles(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
-        Input input, const float *matrixInput = nullptr)
+        Input input, const float *matrixInput = nullptr, ResidentRowVectorSlots vectors = {})
     {
+        static_assert(Slots <= std::numeric_limits<unsigned>::digits);
         unsigned begin = 0;
         for (unsigned i = 0u; i < wave.count; ++i)
         {
             const auto &p = wave.projections[i];
             const unsigned total = residentProjectionTiles(p, rows, wave.fixedKDouble), end = begin + total;
+            const bool vectorStage = vectors.contains(i);
             const bool fixed = wave.fixedKDouble && p.kind == ResidentProjectionEncoding::BF16;
             // The FP64 leaf stages a row-major FP32 bank; an expression input
             // must be materialized by the caller before this wave.
@@ -412,19 +418,20 @@ namespace llaminar2::cuda::resident_projection
                     case ResidentProjectionEncoding::F32: publishResidentFloatingTile<fp::NativeWeight::FP32>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
                     case ResidentProjectionEncoding::F16: publishResidentFloatingTile<fp::NativeWeight::FP16>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
                     case ResidentProjectionEncoding::BF16:
-                        if constexpr (Stage == FloatingStageOwner::LeadingQueryBottleneck)
-                            if (i == 0u)
-                            {
-                                // Both interior and edge CTAs use the q_a vector stage.
-                                // Only the edge instantiation keeps row/column masks.
-                                if (liveRows == kResidentFloatingRows && p.columns - firstColumn >= kResidentFloatingColumns)
-                                    publishResidentQueryBottleneckTile<true>(p, matrixInput, wave.reduction, firstRow,
-                                        liveRows, firstColumn, scratch.rowVectors);
-                                else
-                                    publishResidentQueryBottleneckTile<false>(p, matrixInput, wave.reduction, firstRow,
-                                        liveRows, firstColumn, scratch.rowVectors);
-                                break;
-                            }
+                        if (vectorStage)
+                        {
+                            // The binder seals positive contiguous N/K, with scalar global
+                            // accesses. Only shared scratch requires vector alignment.
+                            // Interior and edge CTAs use the same FP32 row-vector stage;
+                            // only the latter retains row/column masks.
+                            if (liveRows == kResidentFloatingRows && p.columns - firstColumn >= kResidentFloatingColumns)
+                                publishResidentNormalizedBF16Tile<true>(p, matrixInput, wave.reduction, firstRow,
+                                    liveRows, firstColumn, scratch.rowVectors);
+                            else
+                                publishResidentNormalizedBF16Tile<false>(p, matrixInput, wave.reduction, firstRow,
+                                    liveRows, firstColumn, scratch.rowVectors);
+                            break;
+                        }
                         publishResidentFloatingTile<fp::NativeWeight::BF16>(p, input, wave.reduction, firstRow,
                             liveRows, firstColumn, scratch.floating);
                         break;
@@ -438,10 +445,10 @@ namespace llaminar2::cuda::resident_projection
     }
 
     /** @brief Publish the original common K32 bank and disjoint output tiles of one regular dense wave. */
-    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks,
-        FloatingStageOwner Stage = FloatingStageOwner::ScalarRows, unsigned Slots>
+    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, unsigned Slots>
     __device__ __forceinline__ void publishResidentProjectionWave(const ResidentProjectionWave<Slots> &wave,
-        ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid)
+        ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
+        ResidentRowVectorSlots vectors = {})
     {
         if (wave.packs)
         {
@@ -455,9 +462,9 @@ namespace llaminar2::cuda::resident_projection
             }
             grid.sync();
         }
-        publishResidentProjectionWaveTiles<Domain, Stage>(wave, bank, rows, scratch, grid,
+        publishResidentProjectionWaveTiles<Domain>(wave, bank, rows, scratch, grid,
             [&](unsigned r, unsigned k) { return wave.input[static_cast<std::size_t>(r) * wave.reduction + k]; },
-            wave.input);
+            wave.input, vectors);
     }
 
     /** @brief Bind a prepared projection and reject inconsistent wave ownership and flattened extent. */
