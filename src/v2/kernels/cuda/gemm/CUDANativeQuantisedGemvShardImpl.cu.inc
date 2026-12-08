@@ -4673,6 +4673,22 @@ namespace
         if (force_two_phase != 1)
             return false;
 
+        if constexpr (CB == 8)
+        {
+            const int q6_grid_x = (N + 127) / 128;
+            if (!g_sweep.active && N >= 32768 && K >= 2048 && (K % BLOCK_K) == 0 &&
+                static_cast<size_t>(q6_grid_x) >= static_cast<size_t>(std::max(1, num_sms)) * 4u)
+            {
+                llaminar2::dispatchProjectionRows(1, nullptr, [&](auto work) {
+                    llaminar2::cuda_native_quantised_dp_fast::nativeQuantisedGemvDirectPublishQ6M1Coalesced<<<
+                        q6_grid_x, 128, 0, stream>>>(
+                        d_A_int8, d_payload, d_meta, d_C, d_scales_A,
+                        d_C_existing, d_bias, N, K, kb_capped, alpha, beta, work);
+                });
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
+
         dim3 grid(grid_n, kb_capped);
 
         float *d_partials = getKparPartials(
