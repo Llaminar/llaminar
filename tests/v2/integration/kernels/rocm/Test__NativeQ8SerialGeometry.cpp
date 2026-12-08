@@ -610,12 +610,15 @@ TEST(NativeQ8SerialGeometry, WideSlabCapturedReplayMatchesSerialAcrossPartitions
             };
 
             const auto [slab_receipt, slab_bits] = captureLaunch(nullptr, forced_kb);
-            if (n >= min_slab_n && hw.maximum_threads_per_block >= 1024)
+            if (n >= min_slab_n && hw.maximum_threads_per_block >= 256)
             {
                 EXPECT_NE(std::string(slab_receipt.producer.specialization).find("gemv_native_q8_wide_slab_kernel_t"),
                           std::string::npos) << "actual=" << slab_receipt.producer.specialization;
-                EXPECT_EQ(slab_receipt.producer.grid_x, cu_count);
-                EXPECT_EQ(slab_receipt.producer.block_x, 1024);
+                EXPECT_GT(slab_receipt.producer.grid_x, 0);
+                EXPECT_EQ(slab_receipt.producer.grid_x % cu_count, 0);
+                EXPECT_GE(slab_receipt.producer.block_x, 256);
+                EXPECT_LE(slab_receipt.producer.block_x, 1024);
+                EXPECT_EQ(slab_receipt.producer.block_x % 64, 0);
                 EXPECT_EQ(slab_receipt.reducer.function, nullptr);
             }
             if (forced_kb <= 0)
@@ -1001,7 +1004,7 @@ TEST(NativeQ8SerialGeometry, FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTies
     });
 }
 
-/** @test Wide-N Q6_K M=1 slab and M=2..16 small-M 32x2 (including 16-row single-pass and partial/odd rows) match serial M=1 at 0 diff bits. */
+/** @test Wide-N Q6_K and Q8_0 M=1 slabs and M=2..16 small-M 64x1 (including 16-row single-pass, kb=1/16, and partial/odd rows) match serial M=1 at 0 diff bits. */
 TEST(NativeQ8SerialGeometry, WideNQ6KSlabAndSmallMVerifierBitExactReplay)
 {
     GPUDeviceContextPool::instance().getAMDContext(0).submitAndWait([]
@@ -1021,7 +1024,7 @@ TEST(NativeQ8SerialGeometry, WideNQ6KSlabAndSmallMVerifierBitExactReplay)
         const int wide_even = std::max(62080, min_slab_n + 640);
         const int wide_odd = wide_even + 1;
 
-        auto proveSmallM = [&](int n, int k, int max_m, const std::vector<int> &m_sweep,
+        auto proveSmallM = [&](bool is_q8, int n, int k, int max_m, const std::vector<int> &m_sweep,
                                int forced_kb, const std::string &label)
         {
             SCOPED_TRACE(::testing::Message() << label << " N=" << n << " K=" << k << " kb=" << forced_kb);
@@ -1031,8 +1034,10 @@ TEST(NativeQ8SerialGeometry, WideNQ6KSlabAndSmallMVerifierBitExactReplay)
                 ~OverrideGuard() { rocmGemv_native_quantised_set_tuning_overrides(-1, -1); }
             } kb_guard(forced_kb);
 
-            auto q6_w = TestTensorFactory::createQ6_KRandom({std::size_t(n), std::size_t(k)}, 7070u + n + forced_kb);
-            auto prepared = makeGpuPreparedGemm(q6_w.get(), device, "wide_q6k_small_m." + label);
+            std::unique_ptr<TensorBase> w_tensor = is_q8
+                ? std::unique_ptr<TensorBase>(TestTensorFactory::createQ8_0Random({std::size_t(n), std::size_t(k)}, 9090u + n + forced_kb))
+                : std::unique_ptr<TensorBase>(TestTensorFactory::createQ6_KRandom({std::size_t(n), std::size_t(k)}, 7070u + n + forced_kb));
+            auto prepared = makeGpuPreparedGemm(w_tensor.get(), device, "wide_small_m." + label);
             auto *rocm_gemm = dynamic_cast<ROCmQuantisedGemmKernel *>(prepared.kernel);
             ASSERT_NE(rocm_gemm, nullptr);
 
@@ -1123,9 +1128,14 @@ TEST(NativeQ8SerialGeometry, WideNQ6KSlabAndSmallMVerifierBitExactReplay)
             rocm_gemm->unbindWorkspace();
         };
 
-        ASSERT_NO_FATAL_FAILURE(proveSmallM(wide_even, 2560, 16, {2, 3, 4, 7, 8, 9, 13, 16}, 16, "even_kb16"));
-        ASSERT_NO_FATAL_FAILURE(proveSmallM(wide_even, 2560, 16, {2, 4, 8, 16}, 1, "even_kb1"));
-        ASSERT_NO_FATAL_FAILURE(proveSmallM(wide_odd, 2560, 16, {3, 8, 13, 16}, 16, "odd_kb16"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(false, wide_even, 2560, 16, {2, 3, 4, 7, 8, 9, 13, 16}, 16, "q6_even_kb16"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(false, wide_even, 2560, 16, {2, 4, 8, 16}, 1, "q6_even_kb1"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(false, wide_odd, 2560, 16, {3, 8, 13, 16}, 1, "q6_odd_kb1"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(false, wide_odd, 2560, 16, {3, 8, 13, 16}, 16, "q6_odd_kb16"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(true, wide_even, 2560, 16, {2, 3, 4, 7, 8, 9, 13, 16}, 1, "q8_even_kb1"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(true, wide_even, 2560, 16, {2, 4, 8, 9, 13, 16}, 16, "q8_even_kb16"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(true, wide_odd, 2560, 16, {3, 8, 13, 16}, 1, "q8_odd_kb1"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(true, wide_odd, 2560, 16, {3, 8, 13, 16}, 16, "q8_odd_kb16"));
     });
 }
 } // namespace llaminar2::test
