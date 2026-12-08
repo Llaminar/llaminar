@@ -1780,6 +1780,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 if (chunk_idx + kGrid < total_chunks)
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
+            // Join all waves after the final recurrence chunk before tid==0 zeroes shared.prefix[256]
+            // (which aliases shared.rec.q_rows[2][0] and races active recurrence waves at live >= 3).
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             if (tid == 0)
                 reinterpret_cast<std::uint32_t *>(shared.prefix + 256)[0] = 0u;
             gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, bid < total_chunks);
