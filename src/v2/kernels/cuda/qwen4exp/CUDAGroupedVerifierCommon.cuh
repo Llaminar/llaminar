@@ -415,6 +415,11 @@ namespace llaminar2::cuda::grouped_verifier
         } dn_f32;                                           //  5,632 B (fused SMEM SwiGLU-Q8 + Down!)
         struct
         {
+            alignas(16) float partials[16][16][16];         // 16,384 B (col-owned 16-col fused Q2_0 Down + SMEM RouteFold!)
+            alignas(16) uint32_t next_ae;                   //      4 B (per-CTA SMEM atomic expert counter!)
+        } q20_fold;                                         // 16,400 B (<= 23,552 B!)
+        struct
+        {
             alignas(16) float acc_hi[8][15][32];  // 15,360 B (rows 1..15 accumulators/partials)
             union
             {
@@ -1188,6 +1193,7 @@ namespace llaminar2::cuda::grouped_verifier
      *        - `M == 1`: 920 single-wave `int4` DP4A warp-tasks (1 reg `s0`, ZERO SMEM!).
      *        - `M >= 2`: ZERO-SMEM direct-register `mma.sync.m16n8k32` Tensor Core (1,840 warp-tasks, 4 regs `acc[4]`, 0-ULP!).
      */
+    template <bool Use16Col = false>
     __device__ __forceinline__ void verifierHCDownQ8AllWarps(
         const VerifierProjection &proj,
         int live_rows,
@@ -1200,7 +1206,8 @@ namespace llaminar2::cuda::grouped_verifier
         int cta_id,
         int hd_ctas,
         float *__restrict__ tmp2 = nullptr,
-        unsigned slots2 = 0u)
+        unsigned slots2 = 0u,
+        VerifierProjectShared *sh_opt = nullptr)
     {
         const unsigned warp = threadIdx.x >> 5;
         const unsigned lane = threadIdx.x & 31u;
@@ -1215,6 +1222,135 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned g_warp = warp * static_cast<unsigned>(hd_ctas) + static_cast<unsigned>(cta_id);
 
 #if __CUDA_ARCH__ >= 800
+        if constexpr (Use16Col)
+        {
+            if (live_rows >= 2 && sh_opt != nullptr && (n & 15u) == 0u &&
+                (reinterpret_cast<uintptr_t>(w.payload) & 15u) == 0u)
+            {
+                // Single-wave 16-col/warp Q8_0 IMMA: 1x coalesced 128-bit ld.global.cs.v4.u32 + 1-ahead + XOR ldmatrix.x4
+                // sharing a[4] & act_scales across both 8-col halves (-1.81/-2.53 us/L across all 96 layers, 0-ULP!).
+                const bool has_hi = (live_rows > 8);
+                const unsigned tiles16 = n >> 4;
+                const unsigned total_tasks = tiles16 * kb;
+                const unsigned lane_row = lane >> 2;
+                const unsigned kword = lane & 3u;
+                const unsigned c_lo = kword * 2u;
+                const unsigned c_hi = c_lo + 1u;
+                const unsigned hl = lane >> 1;
+                const unsigned hp = lane & 1u;
+                const unsigned lr = lane & 15u;
+                const unsigned lh = lane >> 4;
+                const int row0 = min(static_cast<int>(lane_row), live_rows - 1);
+                const int row1 = min(static_cast<int>(lane_row) + 8, live_rows - 1);
+                const auto *act_w = reinterpret_cast<const uint32_t *>(act_codes);
+                const uint32_t act_base0 = static_cast<uint32_t>(row0) * (K >> 2) + kword;
+                const uint32_t act_base1 = static_cast<uint32_t>(row1) * (K >> 2) + kword;
+                const uint32_t sc_base0 = static_cast<uint32_t>(row0) * blocks;
+                const uint32_t sc_base1 = static_cast<uint32_t>(row1) * blocks;
+                const uint32_t waddr = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(&sh_opt->ldm32.s.w_u4[warp][lr][lh ^ (lr & 1u)]));
+
+#pragma unroll 1
+                for (unsigned task = g_warp; task < total_tasks; task += total_warps)
+                {
+                    const unsigned p = task / tiles16;
+                    const unsigned col_base = (task - p * tiles16) * 16u;
+                    const unsigned b_begin = p * bps;
+                    const unsigned b_end = min(blocks, b_begin + bps);
+                    float aL[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    float aH[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    if (b_begin < b_end)
+                    {
+                        auto load_q8_16 = [&](unsigned b, uint4 &v4, uint16_t &sc16) __attribute__((always_inline)) {
+                            const auto *wp = reinterpret_cast<const uint4 *>(
+                                w.payload + (static_cast<std::size_t>(b) * n + col_base + hl) * 32u) + hp;
+                            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                                         : "=r"(v4.x), "=r"(v4.y), "=r"(v4.z), "=r"(v4.w) : "l"(wp));
+                            if (lane < 16u)
+                                asm volatile("ld.global.cs.u16 %0, [%1];"
+                                             : "=h"(sc16) : "l"(w_scales + static_cast<std::size_t>(b) * n + col_base + lane));
+                        };
+                        uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
+                        uint16_t s0 = 0u;
+                        load_q8_16(b_begin, v0, s0);
+#pragma unroll 1
+                        for (unsigned b = b_begin; b < b_end; ++b)
+                        {
+                            // Store v0 to SMEM first, then prefetch b+1 IN-PLACE (-5 live regs!).
+                            sh_opt->ldm32.s.w_u4[warp][hl][hp ^ (hl & 1u)] = v0;
+                            const uint16_t s_cur = s0;
+                            if (b + 1u < b_end)
+                                load_q8_16(b + 1u, v0, s0);
+                            __syncwarp(0xffffffffu);
+                            uint32_t wf[4];
+                            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                         : "=r"(wf[0]), "=r"(wf[1]), "=r"(wf[2]), "=r"(wf[3]) : "r"(waddr));
+                            __syncwarp(0xffffffffu);
+                            const unsigned a_off = b * 8u;
+                            const uint32_t a[4] = {
+                                __ldg(act_w + act_base0 + a_off),
+                                has_hi ? __ldg(act_w + act_base1 + a_off) : 0u,
+                                __ldg(act_w + act_base0 + a_off + 4u),
+                                has_hi ? __ldg(act_w + act_base1 + a_off + 4u) : 0u,
+                            };
+                            const float mw = (lane < 16u) ? __half2float(__ushort_as_half(s_cur)) : 0.0f;
+                            const float sc0 = __ldg(act_scales + sc_base0 + b);
+                            const float sc1 = has_hi ? __ldg(act_scales + sc_base1 + b) : 0.0f;
+                            auto step_h = [&](uint32_t bx0, uint32_t bx1, unsigned sh_off, float (&ac)[4]) __attribute__((always_inline)) {
+                                const uint32_t bm[2] = {bx0, bx1};
+                                int32_t d[4] = {0, 0, 0, 0};
+                                mmaM16N8K32(d, a, bm);
+                                const float w0 = __shfl_sync(0xffffffffu, mw, sh_off + c_lo);
+                                const float w1 = __shfl_sync(0xffffffffu, mw, sh_off + c_hi);
+                                ac[0] = __fadd_rn(ac[0], device_native_quantised_contract::singleScaleBlock(d[0], w0, sc0));
+                                ac[1] = __fadd_rn(ac[1], device_native_quantised_contract::singleScaleBlock(d[1], w1, sc0));
+                                if (has_hi)
+                                {
+                                    ac[2] = __fadd_rn(ac[2], device_native_quantised_contract::singleScaleBlock(d[2], w0, sc1));
+                                    ac[3] = __fadd_rn(ac[3], device_native_quantised_contract::singleScaleBlock(d[3], w1, sc1));
+                                }
+                            };
+                            step_h(wf[0], wf[2], 0u, aL);
+                            step_h(wf[1], wf[3], 8u, aH);
+                        }
+                    }
+                    float *dst_buf = tmp0;
+                    unsigned dst_slots = slots0;
+                    unsigned dst_slot = p;
+                    if (p >= slots0 + slots1 && tmp2 != nullptr)
+                    {
+                        dst_buf = tmp2; dst_slots = slots2; dst_slot = p - (slots0 + slots1);
+                    }
+                    else if (p >= slots0)
+                    {
+                        dst_buf = tmp1; dst_slots = slots1; dst_slot = p - slots0;
+                    }
+                    const int r_lo = static_cast<int>(lane_row);
+                    const unsigned out_col = col_base + c_lo;
+                    if (r_lo < live_rows)
+                    {
+                        const std::size_t o = (static_cast<std::size_t>(r_lo) * dst_slots + dst_slot) * n + out_col;
+                        dst_buf[o]      = aL[0];
+                        dst_buf[o + 1u] = aL[1];
+                        dst_buf[o + 8u] = aH[0];
+                        dst_buf[o + 9u] = aH[1];
+                    }
+                    if (has_hi)
+                    {
+                        const int r_hi = r_lo + 8;
+                        if (r_hi < live_rows)
+                        {
+                            const std::size_t o = (static_cast<std::size_t>(r_hi) * dst_slots + dst_slot) * n + out_col;
+                            dst_buf[o]      = aL[2];
+                            dst_buf[o + 1u] = aL[3];
+                            dst_buf[o + 8u] = aH[2];
+                            dst_buf[o + 9u] = aH[3];
+                        }
+                    }
+                }
+                return;
+            }
+        }
         if (live_rows >= 2)
         {
             const bool has_hi = (live_rows > 8);
@@ -1699,51 +1835,66 @@ namespace llaminar2::cuda::grouped_verifier
         }
 
 #if __CUDA_ARCH__ >= 800
-        if ((n & 7u) == 0u)
+        if ((n & 7u) == 0u && (reinterpret_cast<uintptr_t>(w.payload) & 15u) == 0u)
         {
-            // ZERO-SMEM, ZERO-BARRIER direct-register m16n8k32 Two-Term Q8 Tensor Core (1-block prefetch + has_hi guard)!
+            // Full-grid 8-col/warp coalesced 128-bit ld.global.cs.v4.u32 (lanes 0..15 -> 256 B = 2x128B lines)
+            // + XOR-swizzled ldmatrix.x2 + 2-ahead m16n8k32 Two-Term Q8 Tensor Core (-2.05 us/L across 96L, 0-ULP!).
             const bool has_hi = (live_rows > 8);
             const unsigned total_tiles8 = n >> 3;
             const unsigned lane_row = lane >> 2;
             const unsigned kword = lane & 3u;
             const unsigned c_lo = kword * 2u;
             const unsigned c_hi = c_lo + 1u;
+            const unsigned lr_m = lane & 7u;
+            const unsigned lh_m = (lane >> 3) & 1u;
+            const uint32_t waddr = static_cast<uint32_t>(
+                __cvta_generic_to_shared(&sh.ldm32.s.w_u4[warp][lr_m][lh_m ^ (lr_m & 1u)]));
             const int row0 = min(static_cast<int>(lane_row), live_rows - 1);
             const int row1 = min(static_cast<int>(lane_row) + 8, live_rows - 1);
             const auto *p_w = reinterpret_cast<const uint32_t *>(prim_codes);
             const auto *r_w = reinterpret_cast<const uint32_t *>(res_codes);
-            const auto *wt_w = reinterpret_cast<const uint32_t *>(w.payload);
-            const std::size_t ab0 = static_cast<std::size_t>(row0) * (K >> 2) + kword;
-            const std::size_t ab1 = static_cast<std::size_t>(row1) * (K >> 2) + kword;
-            const std::size_t sb0 = static_cast<std::size_t>(row0) * blocks;
-            const std::size_t sb1 = static_cast<std::size_t>(row1) * blocks;
+            const uint32_t ab0 = static_cast<uint32_t>(row0) * (K >> 2) + kword;
+            const uint32_t ab1 = static_cast<uint32_t>(row1) * (K >> 2) + kword;
+            const uint32_t sb0 = static_cast<uint32_t>(row0) * blocks;
+            const uint32_t sb1 = static_cast<uint32_t>(row1) * blocks;
 
             for (unsigned tile8 = global_warp; tile8 < total_tiles8; tile8 += total_warps)
             {
                 const unsigned col_base = tile8 * 8u;
-                const unsigned src_col = col_base + lane_row;
                 const unsigned out_col = col_base + c_lo;
                 float p_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 float r_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (blocks > 0u)
                 {
-                    auto load_up = [&](unsigned b, uint32_t &b0, uint32_t &b1, uint16_t &sc16) __attribute__((always_inline)) {
-                        const std::size_t w_off = (static_cast<std::size_t>(b) * n + src_col) * 8u + kword;
-                        asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(b0) : "l"(wt_w + w_off));
-                        asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(b1) : "l"(wt_w + w_off + 4u));
+                    auto load_up = [&](unsigned b, uint4 &v4, uint16_t &sc16) __attribute__((always_inline)) {
+                        if (lane < 16u)
+                        {
+                            const auto *wp = reinterpret_cast<const uint4 *>(
+                                w.payload + (static_cast<std::size_t>(b) * n + col_base + half_lane) * 32u) + half_part;
+                            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                                         : "=r"(v4.x), "=r"(v4.y), "=r"(v4.z), "=r"(v4.w) : "l"(wp));
+                        }
                         if (lane < 8u)
-                            asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(sc16) : "l"(w_scales + static_cast<std::size_t>(b) * n + col_base + lane));
+                            asm volatile("ld.global.cs.u16 %0, [%1];"
+                                         : "=h"(sc16) : "l"(w_scales + static_cast<std::size_t>(b) * n + col_base + lane));
                     };
-                    uint32_t bm0 = 0u, bm1 = 0u; uint16_t sc16 = 0u;
-                    load_up(0u, bm0, bm1, sc16);
+                    uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
+                    uint16_t s0 = 0u;
+                    load_up(0u, v0, s0);
 #pragma unroll 1
                     for (unsigned b = 0u; b < blocks; ++b)
                     {
-                        uint32_t nb0 = 0u, nb1 = 0u; uint16_t nsc = 0u;
-                        if (b + 1u < blocks) load_up(b + 1u, nb0, nb1, nsc);
+                        if (lane < 16u)
+                            sh.ldm32.s.w_u4[warp][half_lane][half_part ^ (half_lane & 1u)] = v0;
+                        const uint16_t sc_cur = s0;
+                        if (b + 1u < blocks) load_up(b + 1u, v0, s0);
+                        __syncwarp(0xffffffffu);
+                        uint32_t bm[2];
+                        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                                     : "=r"(bm[0]), "=r"(bm[1]) : "r"(waddr));
+                        __syncwarp(0xffffffffu);
                         const unsigned a_off = b * 8u;
-                        const uint32_t bm[2] = {bm0, bm1};
-                        const float my_w = (lane < 8u) ? __half2float(__ushort_as_half(sc16)) : 0.0f;
+                        const float my_w = (lane < 8u) ? __half2float(__ushort_as_half(sc_cur)) : 0.0f;
                         const float w0 = __shfl_sync(0xffffffffu, my_w, c_lo);
                         const float w1 = __shfl_sync(0xffffffffu, my_w, c_hi);
                         {
@@ -1784,7 +1935,6 @@ namespace llaminar2::cuda::grouped_verifier
                                 r_acc[3] = __fadd_rn(r_acc[3], device_native_quantised_contract::singleScaleBlock(dr[3], w1, rs1));
                             }
                         }
-                        bm0 = nb0; bm1 = nb1; sc16 = nsc;
                     }
                 }
                 const int r_lo = static_cast<int>(lane_row);
@@ -1851,6 +2001,7 @@ namespace llaminar2::cuda::grouped_verifier
         }
     }
 
+
     /**
      * @brief Roofline 20-CTA 128-col Q8_0 Shared Down with on-the-fly SMEM SwiGLU-Q8 (`blocks <= 32`).
      *        - `M == 1`: 1-reg `int4` DP4A.
@@ -1883,8 +2034,8 @@ namespace llaminar2::cuda::grouped_verifier
             const int r = blk / static_cast<int>(blocks);
             const int bi = blk - r * static_cast<int>(blocks);
             const std::size_t off = static_cast<std::size_t>(r) * shared_intermediate + static_cast<std::size_t>(bi) * 32u + lane;
-            const float g = __ldg(sh_gate_f32 + off);
-            const float u = __ldg(sh_up_f32 + off);
+            const float g = sh_gate_f32[off];
+            const float u = sh_up_f32[off];
             const float y = (g / (1.0f + expf(-g))) * u;
             verifierQuantizeBlock32(y, act_base + static_cast<unsigned>(r) * act_row_stride + static_cast<unsigned>(bi) * 32u,
                                     &sh.shared_act.scales[r][bi], lane);
@@ -1931,13 +2082,16 @@ namespace llaminar2::cuda::grouped_verifier
                         if (valid_l8)
                             asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(sc16) : "l"(w_scales + static_cast<std::size_t>(b) * n + col_base + lane));
                     };
-                    uint32_t bm0 = 0u, bm1 = 0u; uint16_t sc16 = 0u;
-                    load_sh(0u, bm0, bm1, sc16);
+                    uint32_t bm0 = 0u, bm1 = 0u, p1_0 = 0u, p1_1 = 0u, p2_0 = 0u, p2_1 = 0u;
+                    uint16_t sc0_w = 0u, sc1_w = 0u, sc2_w = 0u;
+                    load_sh(0u, bm0, bm1, sc0_w);
+                    if (blocks > 1u) load_sh(1u, p1_0, p1_1, sc1_w);
+                    if (blocks > 2u) load_sh(2u, p2_0, p2_1, sc2_w);
 #pragma unroll 1
                     for (unsigned b = 0u; b < blocks; ++b)
                     {
                         uint32_t nb0 = 0u, nb1 = 0u; uint16_t nsc = 0u;
-                        if (b + 1u < blocks) load_sh(b + 1u, nb0, nb1, nsc);
+                        if (b + 3u < blocks) load_sh(b + 3u, nb0, nb1, nsc);
                         const auto *a0p = reinterpret_cast<const uint32_t *>(r0_ptr + b * 32u);
                         const auto *a1p = reinterpret_cast<const uint32_t *>(r1_ptr + b * 32u);
                         const uint32_t a[4] = {
@@ -1947,7 +2101,7 @@ namespace llaminar2::cuda::grouped_verifier
                         const uint32_t bm[2] = {bm0, bm1};
                         int32_t dot[4] = {0, 0, 0, 0};
                         mmaM16N8K32(dot, a, bm);
-                        const float my_w = valid_l8 ? __half2float(__ushort_as_half(sc16)) : 0.0f;
+                        const float my_w = valid_l8 ? __half2float(__ushort_as_half(sc0_w)) : 0.0f;
                         const float w0 = __shfl_sync(0xffffffffu, my_w, c_lo);
                         const float w1 = __shfl_sync(0xffffffffu, my_w, c_hi);
                         const float sc0 = sh.shared_act.scales[row0][b];
@@ -1959,7 +2113,9 @@ namespace llaminar2::cuda::grouped_verifier
                             acc[2] = __fadd_rn(acc[2], device_native_quantised_contract::singleScaleBlock(dot[2], w0, sc1));
                             acc[3] = __fadd_rn(acc[3], device_native_quantised_contract::singleScaleBlock(dot[3], w1, sc1));
                         }
-                        bm0 = nb0; bm1 = nb1; sc16 = nsc;
+                        bm0 = p1_0; bm1 = p1_1; sc0_w = sc1_w;
+                        p1_0 = p2_0; p1_1 = p2_1; sc1_w = sc2_w;
+                        p2_0 = nb0; p2_1 = nb1; sc2_w = nsc;
                     }
                 }
                 const int r_lo = static_cast<int>(lane_row);
@@ -4456,7 +4612,71 @@ namespace llaminar2::cuda::grouped_verifier
     {
         if (live_rows < 4 || (N & 3) != 0 || (K & 7) != 0 || (Unroll2 && ((K >> 3) & 63) != 0))
         {
-            verifierHalfRouterProjectionWarp(x_fp16, w_fp16, out, live_rows, N, K, cta_id, num_ctas);
+            // Compact 0-ULP warp fallback (avoids inlining 16-row unrolled duplicate -> saves ~25 KB .text/shard!).
+            const unsigned w_id = threadIdx.x >> 5;
+            const unsigned ln = threadIdx.x & 31u;
+            const int tot_w = num_ctas * 8;
+            const int gw = static_cast<int>(w_id) * num_ctas + cta_id;
+            const int kv8 = K >> 3;
+            for (int col = gw; col < N; col += tot_w)
+            {
+                const std::size_t woff = static_cast<std::size_t>(col) * K;
+                if ((K & 7) == 0)
+                {
+                    const auto *w8 = reinterpret_cast<const uint4 *>(w_fp16 + woff);
+#pragma unroll 1
+                    for (int r0 = 0; r0 < live_rows; r0 += 3)
+                    {
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                        const bool h1 = (r0 + 1 < live_rows), h2 = (r0 + 2 < live_rows);
+                        const auto *x0 = reinterpret_cast<const uint4 *>(x_fp16) + static_cast<std::size_t>(r0) * kv8;
+#pragma unroll 1
+                        for (int kv = static_cast<int>(ln); kv < kv8; kv += 32)
+                        {
+                            const uint4 wv = __ldg(w8 + kv);
+                            auto step8 = [&](float acc, uint4 xv) __attribute__((always_inline)) -> float {
+                                const float2 xf0 = __half22float2(*reinterpret_cast<const __half2 *>(&xv.x));
+                                const float2 xf1 = __half22float2(*reinterpret_cast<const __half2 *>(&xv.y));
+                                const float2 xf2 = __half22float2(*reinterpret_cast<const __half2 *>(&xv.z));
+                                const float2 xf3 = __half22float2(*reinterpret_cast<const __half2 *>(&xv.w));
+                                const float2 wf0 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.x));
+                                const float2 wf1 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.y));
+                                const float2 wf2 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.z));
+                                const float2 wf3 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.w));
+                                acc = fmaf(xf0.x, wf0.x, acc); acc = fmaf(xf0.y, wf0.y, acc);
+                                acc = fmaf(xf1.x, wf1.x, acc); acc = fmaf(xf1.y, wf1.y, acc);
+                                acc = fmaf(xf2.x, wf2.x, acc); acc = fmaf(xf2.y, wf2.y, acc);
+                                acc = fmaf(xf3.x, wf3.x, acc); acc = fmaf(xf3.y, wf3.y, acc);
+                                return acc;
+                            };
+                            s0 = step8(s0, __ldg(x0 + kv));
+                            if (h1) s1 = step8(s1, __ldg(x0 + kv8 + kv));
+                            if (h2) s2 = step8(s2, __ldg(x0 + 2 * kv8 + kv));
+                        }
+                        auto wr = [&](int rr, float s) __attribute__((always_inline)) {
+                            for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+                            if (ln == 0u) out[static_cast<std::size_t>(rr) * N + col] = s;
+                        };
+                        wr(r0, s0);
+                        if (h1) wr(r0 + 1, s1);
+                        if (h2) wr(r0 + 2, s2);
+                    }
+                }
+                else
+                {
+#pragma unroll 1
+                    for (int r = 0; r < live_rows; ++r)
+                    {
+                        float s = 0.0f;
+                        const __half *xr = x_fp16 + static_cast<std::size_t>(r) * K;
+#pragma unroll 1
+                        for (int k = static_cast<int>(ln); k < K; k += 32)
+                            s = fmaf(__half2float(xr[k]), __half2float(__ushort_as_half(w_fp16[woff + k])), s);
+                        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+                        if (ln == 0u) out[static_cast<std::size_t>(r) * N + col] = s;
+                    }
+                }
+            }
             return;
         }
         const unsigned warp = threadIdx.x >> 5;
@@ -4569,9 +4789,87 @@ namespace llaminar2::cuda::grouped_verifier
         int cta_id,
         int num_ctas)
     {
-        if (live_rows < 4 || (N & 3) != 0 || (K & 3) != 0 || (Unroll2 && ((K >> 2) & 63) != 0))
+        if (live_rows < 4 || (N & 3) != 0 || (K & 3) != 0 ||
+            (Unroll2 && encoding_u8 == 4u && ((K >> 2) & 63) != 0))
         {
-            verifierFloatRouterProjectionWarp<8>(x_fp32, w_ptr, encoding_u8, out, live_rows, N, K, cta_id, num_ctas);
+            // Compact 0-ULP warp fallback (avoids inlining 3-encoding x 8-row unrolled duplicate -> saves ~55 KB .text!).
+            const unsigned w_id = threadIdx.x >> 5;
+            const unsigned ln = threadIdx.x & 31u;
+            const int tot_w = num_ctas * 8;
+            const int gw = static_cast<int>(w_id) * num_ctas + cta_id;
+            const int kv4 = K >> 2;
+            for (int col = gw; col < N; col += tot_w)
+            {
+                const std::size_t woff = static_cast<std::size_t>(col) * K;
+                if ((K & 3) == 0)
+                {
+#pragma unroll 1
+                    for (int r0 = 0; r0 < live_rows; r0 += 3)
+                    {
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                        const bool h1 = (r0 + 1 < live_rows), h2 = (r0 + 2 < live_rows);
+                        const auto *x0 = reinterpret_cast<const float4 *>(x_fp32) + static_cast<std::size_t>(r0) * kv4;
+#pragma unroll 1
+                        for (int kv = static_cast<int>(ln); kv < kv4; kv += 32)
+                        {
+                            float4 wf;
+                            if (encoding_u8 == 4u)
+                            {
+                                wf = __ldg(reinterpret_cast<const float4 *>(static_cast<const float *>(w_ptr) + woff) + kv);
+                            }
+                            else
+                            {
+                                const uint2 w2 = __ldg(reinterpret_cast<const uint2 *>(static_cast<const uint16_t *>(w_ptr) + woff) + kv);
+                                if (encoding_u8 == 3u)
+                                    wf = make_float4(__uint_as_float((w2.x & 0xffffu) << 16), __uint_as_float(w2.x & 0xffff0000u),
+                                                     __uint_as_float((w2.y & 0xffffu) << 16), __uint_as_float(w2.y & 0xffff0000u));
+                                else
+                                {
+                                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.x));
+                                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.y));
+                                    wf = make_float4(f0.x, f0.y, f1.x, f1.y);
+                                }
+                            }
+                            auto step4 = [&](float s, float4 xf) __attribute__((always_inline)) -> float {
+                                s = fmaf(xf.x, wf.x, s); s = fmaf(xf.y, wf.y, s);
+                                s = fmaf(xf.z, wf.z, s); s = fmaf(xf.w, wf.w, s);
+                                return s;
+                            };
+                            s0 = step4(s0, __ldg(x0 + kv));
+                            if (h1) s1 = step4(s1, __ldg(x0 + kv4 + kv));
+                            if (h2) s2 = step4(s2, __ldg(x0 + 2 * kv4 + kv));
+                        }
+                        auto wr = [&](int rr, float s) __attribute__((always_inline)) {
+                            for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+                            if (ln == 0u) out[static_cast<std::size_t>(rr) * N + col] = s;
+                        };
+                        wr(r0, s0);
+                        if (h1) wr(r0 + 1, s1);
+                        if (h2) wr(r0 + 2, s2);
+                    }
+                }
+                else
+                {
+#pragma unroll 1
+                    for (int r = 0; r < live_rows; ++r)
+                    {
+                        float s = 0.0f;
+                        const float *xr = x_fp32 + static_cast<std::size_t>(r) * K;
+#pragma unroll 1
+                        for (int k = static_cast<int>(ln); k < K; k += 32)
+                        {
+                            float wv = (encoding_u8 == 3u)
+                                ? __uint_as_float(static_cast<std::uint32_t>(static_cast<const std::uint16_t *>(w_ptr)[woff + k]) << 16)
+                                : ((encoding_u8 == 2u)
+                                    ? __half2float(__ushort_as_half(static_cast<const std::uint16_t *>(w_ptr)[woff + k]))
+                                    : static_cast<const float *>(w_ptr)[woff + k]);
+                            s = fmaf(xr[k], wv, s);
+                        }
+                        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+                        if (ln == 0u) out[static_cast<std::size_t>(r) * N + col] = s;
+                    }
+                }
+            }
             return;
         }
         const unsigned warp = threadIdx.x >> 5;
@@ -4592,8 +4890,9 @@ namespace llaminar2::cuda::grouped_verifier
             return s;
         };
 
-        auto run_encoded = [&](auto enc_tag) __attribute__((always_inline)) {
+        auto run_encoded = [&](auto enc_tag, auto u2_tag) __attribute__((always_inline)) {
             constexpr std::uint8_t kEnc = enc_tag.value;
+            constexpr bool kU2 = u2_tag.value;
             auto load_wf = [&](std::size_t w_off, int kv) __attribute__((always_inline)) -> float4 {
                 if constexpr (kEnc == 3u)
                 {
@@ -4623,7 +4922,7 @@ namespace llaminar2::cuda::grouped_verifier
                 const std::size_t wo3 = static_cast<std::size_t>(c0 + 3) * K;
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-                if constexpr (Unroll2)
+                if constexpr (kU2)
                 {
 #pragma unroll 1
                     for (int kv = static_cast<int>(lane); kv < k_vec4; kv += 64)
@@ -4680,11 +4979,11 @@ namespace llaminar2::cuda::grouped_verifier
         };
 
         if (encoding_u8 == 4u)
-            run_encoded(std::integral_constant<std::uint8_t, 4u>{});
+            run_encoded(std::integral_constant<std::uint8_t, 4u>{}, std::bool_constant<Unroll2>{});
         else if (encoding_u8 == 3u)
-            run_encoded(std::integral_constant<std::uint8_t, 3u>{});
+            run_encoded(std::integral_constant<std::uint8_t, 3u>{}, std::false_type{});
         else
-            run_encoded(std::integral_constant<std::uint8_t, 2u>{});
+            run_encoded(std::integral_constant<std::uint8_t, 2u>{}, std::false_type{});
     }
 
     /**
@@ -4774,9 +5073,6 @@ namespace llaminar2::cuda::grouped_verifier
             const int r_cnt = min(4, r_end - r0);
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             const float *x0 = x_fp32 + static_cast<std::size_t>(r0) * K;
-            const float *x1 = x0 + K;
-            const float *x2 = x1 + K;
-            const float *x3 = x2 + K;
             if (encoding_u8 == 3u)
             {
                 const auto *wb = static_cast<const std::uint16_t *>(w_ptr) + w_row_off;
@@ -4795,6 +5091,7 @@ namespace llaminar2::cuda::grouped_verifier
                         a0 = fmaf(v2, w2, a0);
                         a0 = fmaf(v3, w3, a0);
                     }
+#pragma unroll 1
                     for (; k < K; k += 256)
                         a0 = fmaf(__ldg(x0 + k), __uint_as_float(static_cast<std::uint32_t>(__ldg(wb + k)) << 16), a0);
                 }
@@ -4806,31 +5103,33 @@ namespace llaminar2::cuda::grouped_verifier
                         const float w0 = __uint_as_float(static_cast<std::uint32_t>(__ldg(wb + k)) << 16);
                         const float w1 = __uint_as_float(static_cast<std::uint32_t>(__ldg(wb + k + 256)) << 16);
                         a0 = fmaf(__ldg(x0 + k + 256), w1, fmaf(__ldg(x0 + k), w0, a0));
-                        a1 = fmaf(__ldg(x1 + k + 256), w1, fmaf(__ldg(x1 + k), w0, a1));
-                        if (r_cnt > 2) a2 = fmaf(__ldg(x2 + k + 256), w1, fmaf(__ldg(x2 + k), w0, a2));
-                        if (r_cnt > 3) a3 = fmaf(__ldg(x3 + k + 256), w1, fmaf(__ldg(x3 + k), w0, a3));
+                        a1 = fmaf(__ldg(x0 + K + k + 256), w1, fmaf(__ldg(x0 + K + k), w0, a1));
+                        if (r_cnt > 2) a2 = fmaf(__ldg(x0 + 2 * K + k + 256), w1, fmaf(__ldg(x0 + 2 * K + k), w0, a2));
+                        if (r_cnt > 3) a3 = fmaf(__ldg(x0 + 3 * K + k + 256), w1, fmaf(__ldg(x0 + 3 * K + k), w0, a3));
                     }
+#pragma unroll 1
                     for (; k < K; k += 256)
                     {
                         const float wv = __uint_as_float(static_cast<std::uint32_t>(__ldg(wb + k)) << 16);
                         a0 = fmaf(__ldg(x0 + k), wv, a0);
-                        a1 = fmaf(__ldg(x1 + k), wv, a1);
-                        if (r_cnt > 2) a2 = fmaf(__ldg(x2 + k), wv, a2);
-                        if (r_cnt > 3) a3 = fmaf(__ldg(x3 + k), wv, a3);
+                        a1 = fmaf(__ldg(x0 + K + k), wv, a1);
+                        if (r_cnt > 2) a2 = fmaf(__ldg(x0 + 2 * K + k), wv, a2);
+                        if (r_cnt > 3) a3 = fmaf(__ldg(x0 + 3 * K + k), wv, a3);
                     }
                 }
             }
             else
             {
+#pragma unroll 1
                 for (int k = static_cast<int>(tid); k < K; k += 256)
                 {
                     const float wv = (encoding_u8 == 2u)
                         ? __half2float(__ushort_as_half(__ldg(static_cast<const std::uint16_t *>(w_ptr) + w_row_off + k)))
                         : __ldg(static_cast<const float *>(w_ptr) + w_row_off + k);
                     a0 = fmaf(__ldg(x0 + k), wv, a0);
-                    if (r_cnt > 1) a1 = fmaf(__ldg(x1 + k), wv, a1);
-                    if (r_cnt > 2) a2 = fmaf(__ldg(x2 + k), wv, a2);
-                    if (r_cnt > 3) a3 = fmaf(__ldg(x3 + k), wv, a3);
+                    if (r_cnt > 1) a1 = fmaf(__ldg(x0 + K + k), wv, a1);
+                    if (r_cnt > 2) a2 = fmaf(__ldg(x0 + 2 * K + k), wv, a2);
+                    if (r_cnt > 3) a3 = fmaf(__ldg(x0 + 3 * K + k), wv, a3);
                 }
             }
             sh.row_proj.row_reduce[0][tid] = a0;
