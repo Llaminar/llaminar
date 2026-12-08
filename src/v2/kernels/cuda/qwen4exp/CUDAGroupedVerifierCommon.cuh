@@ -100,6 +100,46 @@ namespace
     __device__ const auto verifier_iq2_xs_selectors  = make_verifier_iq2_selector_grid<::llaminar2::iq2xs_grid>();
     __device__ const auto verifier_iq2_xxs_selectors = make_verifier_iq2_selector_grid<::llaminar2::iq2xxs_grid>();
 
+    /** @brief Compact 512 B LUT fusing 7-bit IQ2_XXS/IQ2_XS parity + 8-lane PRMT sign selector expansion. */
+    struct VerifierIQ2Sign7Grid
+    {
+        uint32_t words[128];
+    };
+    consteval VerifierIQ2Sign7Grid make_verifier_iq2_sign7_grid()
+    {
+        VerifierIQ2Sign7Grid g{};
+        for (uint32_t s7 = 0u; s7 < 128u; ++s7)
+        {
+            uint32_t p = s7 ^ (s7 >> 4);
+            p ^= (p >> 2);
+            p ^= (p >> 1);
+            const uint32_t s8 = s7 | ((p & 1u) << 7);
+            const uint32_t even = ((s8 & 0x55u) * 0x104104u) & 0x04040404u;
+            const uint32_t odd  = (((s8 >> 1) & 0x55u) * 0x1041040u) & 0x40404040u;
+            g.words[s7] = even | odd;
+        }
+        return g;
+    }
+    __device__ const VerifierIQ2Sign7Grid verifier_iq2_sign7_selectors = make_verifier_iq2_sign7_grid();
+
+    /** @brief Compact 1 KiB LUT expanding 8-bit IQ2_S sign mask directly into 8-lane PRMT sign selectors. */
+    struct VerifierIQ2Sign8Grid
+    {
+        uint32_t words[256];
+    };
+    consteval VerifierIQ2Sign8Grid make_verifier_iq2_sign8_grid()
+    {
+        VerifierIQ2Sign8Grid g{};
+        for (uint32_t s8 = 0u; s8 < 256u; ++s8)
+        {
+            const uint32_t even = ((s8 & 0x55u) * 0x104104u) & 0x04040404u;
+            const uint32_t odd  = (((s8 >> 1) & 0x55u) * 0x1041040u) & 0x40404040u;
+            g.words[s8] = even | odd;
+        }
+        return g;
+    }
+    __device__ const VerifierIQ2Sign8Grid verifier_iq2_sign8_selectors = make_verifier_iq2_sign8_grid();
+
     __host__ __device__ __forceinline__ constexpr uint32_t verifier_iq2_sign_selectors(uint32_t signs)
     {
         const uint32_t even = ((signs & 0x55u) * 0x104104u) & 0x04040404u;
@@ -128,18 +168,25 @@ namespace
         const unsigned offset = reinterpret_cast<uintptr_t>(payload) & 3u;
         const auto *words = reinterpret_cast<const uint32_t *>(payload - offset);
         const unsigned shift = 8u * offset;
-        uint32_t head = words[0];
+        auto ld_cs32 = [](const uint32_t *p) __attribute__((always_inline)) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            uint32_t v;
+            asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+            return v;
+#else
+            return *p;
+#endif
+        };
+        uint32_t rw[IndexWords + 2];
+#pragma unroll
+        for (int i = 0; i < IndexWords + 2; ++i)
+            rw[i] = ld_cs32(words + i);
         VerifierOddGridPacket<IndexWords> pkt{};
 #pragma unroll
         for (int i = 0; i < IndexWords; ++i)
-        {
-            const uint32_t next = words[i + 1];
-            pkt.indices[i] = __funnelshift_r(head, next, shift);
-            head = next;
-        }
-        const uint32_t last = words[IndexWords + 1];
-        pkt.high_indices = (head >> shift) & 0xffu;
-        pkt.signs = __funnelshift_rc(head, last, shift + 8u);
+            pkt.indices[i] = __funnelshift_r(rw[i], rw[i + 1], shift);
+        pkt.high_indices = (rw[IndexWords] >> shift) & 0xffu;
+        pkt.signs = __funnelshift_rc(rw[IndexWords], rw[IndexWords + 1], shift + 8u);
         return pkt;
     }
 #endif
@@ -299,6 +346,26 @@ namespace llaminar2::cuda::grouped_verifier
             alignas(16) uint32_t lut_xs[512];               //  2,048 B (IQ2_XS selector LUT)
             alignas(16) uint32_t lut_s[1024];               //  4,096 B (IQ2_S selector LUT)
         } iq2_tmma;                                         // 23,552 B EXACT (all 3 IQ2 LUTs resident across Phase 3a!)
+        struct
+        {
+            union
+            {
+                struct
+                {
+                    alignas(16) uint4 w_u4[8][32][2];       //  8,192 B (32 cols x 32B decoded IQ2 weights, XOR-swizzled!)
+                    alignas(16) uint4 a_u4[8][16][2];       //  4,096 B (16 rows x 32B gathered Q8 acts, XOR-swizzled!)
+                    alignas(16) float w_slo[8][32];         //  1,024 B
+                    alignas(16) float w_shi[8][32];         //  1,024 B
+                    alignas(16) float a_sc[8][16];          //    512 B
+                    alignas(16) int16_t a_sm[8][16];        //    256 B
+                } s;                                        // 15,104 B
+                alignas(16) float part[8][16][32];          // 16,384 B (8-warp ldmatrix IMMA partition partials)
+                alignas(16) float dp_part[2][16][4][32];    // 16,384 B (1-sync fused Gate+Up kb<=16 x 4 rows x 32 cols!)
+            };
+            alignas(16) uint32_t lut_xxs[256];              //  1,024 B (exact same offset as iq2_tmma.lut_*!)
+            alignas(16) uint32_t lut_xs[512];               //  2,048 B
+            alignas(16) uint32_t lut_s[1024];               //  4,096 B
+        } ldm_iq2;                                          // 23,552 B EXACT (zero SMEM increase!)
         struct
         {
             alignas(16) int4 lo[16][16];                    //  4,096 B (16 half-warps x 16 rows low-16 Q8)
@@ -1801,21 +1868,26 @@ namespace llaminar2::cuda::grouped_verifier
         int dst_stride_n,
         VerifierProjectShared &sh)
     {
-        static_assert(ColsPerCta == 128u || ColsPerCta == 64u);
-        constexpr unsigned kSubs = ColsPerCta / 64u;
+        static_assert(ColsPerCta == 128u || ColsPerCta == 64u || ColsPerCta == 32u);
+        constexpr unsigned kSubs = (ColsPerCta == 128u) ? 2u : 1u;
+        constexpr unsigned kActiveWarps = (ColsPerCta == 32u) ? 4u : 8u;
         const unsigned warp = threadIdx.x >> 5;
         const unsigned lane = threadIdx.x & 31u;
         const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+        // Odd-multiple-of-16B padded row stride eliminates 8-way SMEM bank conflicts on [row0][kword] reads!
+        const unsigned act_row_stride = (blocks <= 31u) ? (blocks * 32u + 16u) : 1024u;
+        int8_t *act_base = &sh.shared_act.codes[0][0];
         const int total_blks = live_rows * static_cast<int>(blocks);
         for (int blk = static_cast<int>(warp); blk < total_blks; blk += 8)
         {
             const int r = blk / static_cast<int>(blocks);
             const int bi = blk - r * static_cast<int>(blocks);
             const std::size_t off = static_cast<std::size_t>(r) * shared_intermediate + static_cast<std::size_t>(bi) * 32u + lane;
-            const float g = sh_gate_f32[off];
-            const float u = sh_up_f32[off];
+            const float g = __ldg(sh_gate_f32 + off);
+            const float u = __ldg(sh_up_f32 + off);
             const float y = (g / (1.0f + expf(-g))) * u;
-            verifierQuantizeBlock32(y, sh.shared_act.codes[r] + bi * 32u, &sh.shared_act.scales[r][bi], lane);
+            verifierQuantizeBlock32(y, act_base + static_cast<unsigned>(r) * act_row_stride + static_cast<unsigned>(bi) * 32u,
+                                    &sh.shared_act.scales[r][bi], lane);
         }
         __syncthreads();
 
@@ -1825,6 +1897,8 @@ namespace llaminar2::cuda::grouped_verifier
 #if __CUDA_ARCH__ >= 800
         if (live_rows >= 2)
         {
+            if (warp < kActiveWarps)
+            {
             const bool has_hi = (live_rows > 8);
             const unsigned lane_row = lane >> 2;
             const unsigned kword = lane & 3u;
@@ -1833,6 +1907,8 @@ namespace llaminar2::cuda::grouped_verifier
             const int row0 = min(static_cast<int>(lane_row), live_rows - 1);
             const int row1 = min(static_cast<int>(lane_row) + 8, live_rows - 1);
             const auto *wt_w = reinterpret_cast<const uint32_t *>(w.payload);
+            const int8_t *r0_ptr = act_base + static_cast<unsigned>(row0) * act_row_stride;
+            const int8_t *r1_ptr = act_base + static_cast<unsigned>(row1) * act_row_stride;
 #pragma unroll 1
             for (unsigned sub = 0u; sub < kSubs; ++sub)
             {
@@ -1862,8 +1938,8 @@ namespace llaminar2::cuda::grouped_verifier
                     {
                         uint32_t nb0 = 0u, nb1 = 0u; uint16_t nsc = 0u;
                         if (b + 1u < blocks) load_sh(b + 1u, nb0, nb1, nsc);
-                        const auto *a0p = reinterpret_cast<const uint32_t *>(sh.shared_act.codes[row0] + b * 32u);
-                        const auto *a1p = reinterpret_cast<const uint32_t *>(sh.shared_act.codes[row1] + b * 32u);
+                        const auto *a0p = reinterpret_cast<const uint32_t *>(r0_ptr + b * 32u);
+                        const auto *a1p = reinterpret_cast<const uint32_t *>(r1_ptr + b * 32u);
                         const uint32_t a[4] = {
                             a0p[kword], has_hi ? a1p[kword] : 0u,
                             a0p[kword + 4u], has_hi ? a1p[kword + 4u] : 0u
@@ -1904,6 +1980,7 @@ namespace llaminar2::cuda::grouped_verifier
                     }
                 }
             }
+            }
             __syncthreads();
             return;
         }
@@ -1911,7 +1988,7 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned half_lane = lane >> 1;
         const unsigned half_part = lane & 1u;
         const unsigned col = col_base_cta + warp * (kSubs * 8u) + half_lane;
-        const bool valid_col = (half_lane < (kSubs * 8u)) && (col < n);
+        const bool valid_col = (warp < kActiveWarps) && (half_lane < (kSubs * 8u)) && (col < n);
         float s0 = 0.0f;
 #pragma unroll 1
         for (unsigned b = 0u; b < blocks; ++b)
