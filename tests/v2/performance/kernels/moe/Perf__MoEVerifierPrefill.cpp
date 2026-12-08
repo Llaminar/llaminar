@@ -3658,13 +3658,24 @@ TEST(Perf__MoEVerifierPrefill, CUDA_B1RoutedExpertDownTileMProductionVsWide)
             << "failed to open B1 Down-tile comparison CSV " << path;
         csv = owned_csv.get();
     }
+    // Rows are emitted by writeCudaMoEProductionEvidence, so the header must
+    // match that writer exactly (trainer column order plus the B1 extensions
+    // down_tile_rows and down_grid_*).
     std::fprintf(
         csv,
-        "backend,case_id,gate,up,down,down_execution_codebook,route_profile,"
-        "m,down_tile_rows,down_tile_columns,bit_mismatches,"
-        "down_local_bytes,down_registers,down_shared_bytes,"
-        "down_active_blocks_per_sm,route_counter_ok,"
-        "grid_x,grid_y,grid_z,min_us,median_us,p95_us,mad_us,cv\n");
+        "backend,phase,case_id,route_profile,source_gate,source_up,source_down,"
+        "gate_execution_codebook,up_execution_codebook,"
+        "down_execution_codebook,hidden_size,expert_width,expert_count,"
+        "top_k,route_active_experts,route_max_assignments,route_assignment_cv,"
+        "m,candidate_id,gate_tile_m,gate_tile_n,down_tile_m,"
+        "down_tile_n,down_tile_rows,gate_local_bytes,down_local_bytes,"
+        "gate_registers,down_registers,gate_shared_bytes,down_shared_bytes,"
+        "gate_active_blocks_per_sm,down_active_blocks_per_sm,"
+        "down_grid_x,down_grid_y,down_grid_z,"
+        "screening_sample_count,screening_replays,robust_sample_count,"
+        "robust_replays,selected_sample_count,selected_replays,min_us,"
+        "median_us,p95_us,mad_us,cv,timing_sample_digest,bit_mismatches,"
+        "first_bit_mismatch,route_counter_ok,finalist,is_winner\n");
 
     CudaMoEProductionSweepSettings settings{};
     settings.screening_warmups = 1;
