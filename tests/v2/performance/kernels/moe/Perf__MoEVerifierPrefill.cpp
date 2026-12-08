@@ -1269,6 +1269,10 @@ namespace
         CudaMoEPrefillKernelResources gateup_resources;
         CudaMoEPrefillKernelResources down_resources;
         llaminar2::cuda::moe::GroupedImmaProjectionGrid down_grid{};
+        int down_live_tiles = 0;   ///< Exact per-owner live directory entries for this cell.
+        int down_empty_ctas = 0;   ///< Submitted CTAs that early-exit on the unused-entry sentinel.
+        int down_capacity = 0;     ///< Captured directory capacity actually submitted by the launcher.
+        int down_padded_rows = 0;  ///< Zero-padded rows executed inside live tiles (MMA capacity, not live data).
         std::vector<double> screening_samples_ms;
         std::vector<double> robust_samples_ms;
         int screening_replays_per_sample = 0;
@@ -1278,6 +1282,37 @@ namespace
         bool route_counter_ok = false;
         bool finalist = false;
         bool winner = false;
+
+        static std::vector<int> exactExpertRouteCounts(
+            const std::vector<float> &routing_indices, int num_experts);
+
+        /** @brief Exact live directory entries (sum of ceil(count/tile_rows)). */
+        static int liveDirectoryTiles(
+            const std::vector<int> &per_expert_counts, int tile_rows)
+        {
+            if (tile_rows <= 0)
+                return 0;
+            int live = 0;
+            for (int count : per_expert_counts)
+                if (count > 0)
+                    live += (count + tile_rows - 1) / tile_rows;
+            return live;
+        }
+
+        /** @brief Zero-padded rows inside live tiles (tile_rows rounds each owner up). */
+        static int paddedRows(
+            const std::vector<int> &per_expert_counts, int tile_rows)
+        {
+            if (tile_rows <= 0)
+                return 0;
+            int padded = 0;
+            for (int count : per_expert_counts)
+                if (count > 0)
+                    padded += ((count + tile_rows - 1) / tile_rows) *
+                                  tile_rows -
+                              count;
+            return padded;
+        }
 
         /** @return Robust samples when available, otherwise screening samples. */
         const std::vector<double> &selectedSamplesMs() const
@@ -1304,6 +1339,24 @@ namespace
                        : samples[samples.size() / 2] * 1000.0;
         }
     };
+
+    /** Exact per-expert route counts from the host routing matrix (device-free). */
+    inline std::vector<int> CudaMoEProductionEvidence::exactExpertRouteCounts(
+        const std::vector<float> &routing_indices, int num_experts)
+    {
+        if (num_experts <= 0)
+            return {};
+        std::vector<int> counts(static_cast<size_t>(num_experts), 0);
+        for (float expert : routing_indices)
+        {
+            const int id = static_cast<int>(expert);
+            if (id < 0 || id >= num_experts)
+                throw std::invalid_argument(
+                    "routing index outside expert range");
+            ++counts[static_cast<size_t>(id)];
+        }
+        return counts;
+    }
 
     /** Own one non-default CUDA stream for a complete production sweep cell. */
     class ScopedCudaMoEPrefillStream
@@ -1547,7 +1600,9 @@ namespace
     /** @brief Prove PerfStats observed one exact forced CUDA candidate. */
     bool observedCudaMoEProductionCandidate(
         int rows,
-        const CudaMoEProductionCandidate &candidate)
+        int model_columns,
+        const CudaMoEProductionCandidate &candidate,
+        int directory_capacity)
     {
         const char *expected_schedule =
             candidate.schedule == llaminar2::cuda::moe::
@@ -1578,7 +1633,16 @@ namespace
                 tag("imma_down_tile_rows") ==
                     std::to_string(candidate.down_tile_rows) &&
                 tag("imma_gateup_schedule") == expected_schedule &&
-                tag("down_publication") == "ordered_direct")
+                tag("down_publication") == "ordered_direct" &&
+                tag("imma_down_grid_x") ==
+                    std::to_string(
+                        llaminar2::cuda::moe::groupedImmaProjectionGrid(
+                            model_columns,
+                            directory_capacity,
+                            static_cast<int>(candidate.down_columns))
+                            .x) &&
+                tag("imma_down_grid_y") ==
+                    std::to_string(directory_capacity))
             {
                 return true;
             }
@@ -1667,6 +1731,10 @@ namespace
             << evidence.down_grid.x << ','
             << evidence.down_grid.y << ','
             << evidence.down_grid.z << ','
+            << evidence.down_live_tiles << ','
+            << evidence.down_empty_ctas << ','
+            << evidence.down_capacity << ','
+            << evidence.down_padded_rows << ','
             << evidence.screening_samples_ms.size() << ','
             << evidence.screening_replays_per_sample << ','
             << evidence.robust_samples_ms.size() << ','
@@ -2066,7 +2134,14 @@ namespace
         }
         if (!observedCudaMoEProductionCandidate(
                 rows,
-                reference_candidate))
+                routed_case.hidden_size,
+                reference_candidate,
+                static_cast<int>(llaminar2::cuda::moe::
+                                     groupedImmaDirectoryEntries(
+                                     static_cast<std::size_t>(
+                                         rows * routed_case.experts_per_token),
+                                     static_cast<std::size_t>(
+                                         routed_case.expert_count)))))
         {
             auto observed_tags =
                 observedCudaMoETagDiagnostic(rows, reference_candidate);
@@ -2173,7 +2248,14 @@ namespace
             }
             evidence.route_counter_ok = observedCudaMoEProductionCandidate(
                 rows,
-                candidate);
+                routed_case.hidden_size,
+                candidate,
+                static_cast<int>(llaminar2::cuda::moe::
+                                     groupedImmaDirectoryEntries(
+                                     static_cast<std::size_t>(
+                                         rows * routed_case.experts_per_token),
+                                     static_cast<std::size_t>(
+                                         routed_case.expert_count))));
             if (!evidence.route_counter_ok)
             {
                 throw std::runtime_error(
@@ -2197,19 +2279,44 @@ namespace
                     "CUDA candidate " + candidate.id() +
                     " changed serial-proven output bytes");
             }
-            // Live launch geometry: the production launcher sizes grid.x from
-            // the Down output width and grid.y/z from the captured directory
-            // capacity (the conservative 16-row bound, which also covers every
-            // positive 32/64-row tile count).
-            const auto directory_entries =
+            // Submitted launch geometry: the production launcher sizes grid.x
+            // from the Down output width and grid.y/z from the captured
+            // directory capacity (the conservative 16-row bound, which also
+            // covers every positive 32/64-row tile count). The live extent is
+            // the exact per-owner directory entry count for THIS tile size;
+            // CTAs beyond it early-exit on the unused-entry sentinel and are
+            // protocol control, not useful compute. The production directory
+            // capacity is frozen at the 16-row formula (GroupedImma-
+            // DirectoryStorage::forGeometry), so all three tile sizes submit
+            // the same capacity grid.
+            const int directory_entries = static_cast<int>(
                 llaminar2::cuda::moe::groupedImmaDirectoryEntries(
                     static_cast<std::size_t>(rows * routed_case.experts_per_token),
-                    static_cast<std::size_t>(routed_case.expert_count));
+                    static_cast<std::size_t>(routed_case.expert_count)));
             evidence.down_grid =
                 llaminar2::cuda::moe::groupedImmaProjectionGrid(
                     routed_case.hidden_size,
-                    static_cast<int>(directory_entries),
+                    directory_entries,
                     candidate.down_columns);
+            evidence.down_capacity = directory_entries;
+            const std::vector<int> per_expert_counts =
+                CudaMoEProductionEvidence::exactExpertRouteCounts(
+                    routing_indices, routed_case.expert_count);
+            evidence.down_live_tiles =
+                CudaMoEProductionEvidence::liveDirectoryTiles(
+                    per_expert_counts, candidate.down_tile_rows);
+            evidence.down_empty_ctas =
+                evidence.down_grid.y * evidence.down_grid.z -
+                evidence.down_live_tiles;
+            evidence.down_padded_rows =
+                CudaMoEProductionEvidence::paddedRows(
+                    per_expert_counts, candidate.down_tile_rows);
+            if (evidence.down_live_tiles <= 0 ||
+                evidence.down_empty_ctas < 0)
+            {
+                throw std::runtime_error(
+                    "invalid B1 live/extent audit " + candidate.id());
+            }
 
             if (isolated_profile)
             {
@@ -3157,7 +3264,7 @@ TEST(Perf__MoEVerifierPrefill, CUDA_ProductionGGUFMixtureCandidateTrainer)
             "down_tile_n,down_tile_rows,gate_local_bytes,down_local_bytes,gate_registers,"
             "down_registers,gate_shared_bytes,down_shared_bytes,"
             "gate_active_blocks_per_sm,down_active_blocks_per_sm,"
-            "down_grid_x,down_grid_y,down_grid_z,"
+            "down_grid_x,down_grid_y,down_grid_z,down_live_tiles,down_empty_ctas,down_capacity,down_padded_rows,"
             "screening_sample_count,screening_replays,robust_sample_count,"
             "robust_replays,selected_sample_count,selected_replays,min_us,"
             "median_us,p95_us,mad_us,cv,timing_sample_digest,bit_mismatches,"
@@ -3671,7 +3778,7 @@ TEST(Perf__MoEVerifierPrefill, CUDA_B1RoutedExpertDownTileMProductionVsWide)
         "down_tile_n,down_tile_rows,gate_local_bytes,down_local_bytes,"
         "gate_registers,down_registers,gate_shared_bytes,down_shared_bytes,"
         "gate_active_blocks_per_sm,down_active_blocks_per_sm,"
-        "down_grid_x,down_grid_y,down_grid_z,"
+        "down_grid_x,down_grid_y,down_grid_z,down_live_tiles,down_empty_ctas,down_capacity,down_padded_rows,"
         "screening_sample_count,screening_replays,robust_sample_count,"
         "robust_replays,selected_sample_count,selected_replays,min_us,"
         "median_us,p95_us,mad_us,cv,timing_sample_digest,bit_mismatches,"
