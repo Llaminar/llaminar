@@ -83,36 +83,46 @@ bool selectGeneratedGroupedTuningByCodebook(
     uint8_t policy_cb, bool graph_captured, int m, int n, int k,
     GeneratedGroupedTuning &tuning)
 {
-    detail::GeneratedGroupedTuning raw{};
-    bool ok = false;
-    switch (policy_cb)
-    {
+    auto lookup = [&](int query_m, detail::GeneratedGroupedTuning &out) -> bool {
+        switch (policy_cb)
+        {
 #define LLAMINAR_CUDA_GROUPED_CASE(CB) \
-    case CB: ok = detail::selectGeneratedGroupedTuning<CB>(graph_captured, m, n, k, raw); break;
-        LLAMINAR_CUDA_GROUPED_CASE(0)
-        LLAMINAR_CUDA_GROUPED_CASE(4)
-        LLAMINAR_CUDA_GROUPED_CASE(5)
-        LLAMINAR_CUDA_GROUPED_CASE(6)
-        LLAMINAR_CUDA_GROUPED_CASE(7)
-        LLAMINAR_CUDA_GROUPED_CASE(8)
-        LLAMINAR_CUDA_GROUPED_CASE(9)
-        LLAMINAR_CUDA_GROUPED_CASE(10)
-        LLAMINAR_CUDA_GROUPED_CASE(11)
-        LLAMINAR_CUDA_GROUPED_CASE(12)
-        LLAMINAR_CUDA_GROUPED_CASE(13)
-        LLAMINAR_CUDA_GROUPED_CASE(14)
-        LLAMINAR_CUDA_GROUPED_CASE(15)
-        LLAMINAR_CUDA_GROUPED_CASE(16)
-        LLAMINAR_CUDA_GROUPED_CASE(17)
-        LLAMINAR_CUDA_GROUPED_CASE(19)
-        case 25:
-        case 26: ok = detail::selectGeneratedGroupedTuning<0>(graph_captured, m, n, k, raw); break;
+    case CB: return detail::selectGeneratedGroupedTuning<CB>(graph_captured, query_m, n, k, out);
+            LLAMINAR_CUDA_GROUPED_CASE(0)
+            LLAMINAR_CUDA_GROUPED_CASE(4)
+            LLAMINAR_CUDA_GROUPED_CASE(5)
+            LLAMINAR_CUDA_GROUPED_CASE(6)
+            LLAMINAR_CUDA_GROUPED_CASE(7)
+            LLAMINAR_CUDA_GROUPED_CASE(8)
+            LLAMINAR_CUDA_GROUPED_CASE(9)
+            LLAMINAR_CUDA_GROUPED_CASE(10)
+            LLAMINAR_CUDA_GROUPED_CASE(11)
+            LLAMINAR_CUDA_GROUPED_CASE(12)
+            LLAMINAR_CUDA_GROUPED_CASE(13)
+            LLAMINAR_CUDA_GROUPED_CASE(14)
+            LLAMINAR_CUDA_GROUPED_CASE(15)
+            LLAMINAR_CUDA_GROUPED_CASE(16)
+            LLAMINAR_CUDA_GROUPED_CASE(17)
+            LLAMINAR_CUDA_GROUPED_CASE(19)
+            case 25:
+            case 26: return detail::selectGeneratedGroupedTuning<0>(graph_captured, query_m, n, k, out);
 #undef LLAMINAR_CUDA_GROUPED_CASE
-    default:
+        default:
+            return false;
+        }
+    };
+    detail::GeneratedGroupedTuning raw{};
+    if (!lookup(m, raw))
         return false;
+    // Enforce monotonicity across the full 16-row Tensor Core tile boundary (M=15 -> M=16):
+    // if M=15 already selected TensorCoreMma16, M=16 (100% tile occupancy) must never flip
+    // back to Dp4aRows due to noisy single-point training boundary variance.
+    if (m == 16 && raw.kernel == detail::GeneratedGroupedKernel::Dp4aRows)
+    {
+        detail::GeneratedGroupedTuning raw15{};
+        if (lookup(15, raw15) && raw15.kernel == detail::GeneratedGroupedKernel::TensorCoreMma16)
+            raw = raw15;
     }
-    if (!ok)
-        return false;
     tuning = {static_cast<GeneratedGroupedKernel>(raw.kernel), raw.grouped_rows};
     return true;
 }
