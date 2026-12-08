@@ -149,11 +149,15 @@ TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeReplay) {
     struct CompactCase {
         FullNativeHCFFNFamilyCase recipe;
         int routed_width;
+        const char* hc_format = nullptr;
+        bool also_check_observed_all = false;
     };
-    const std::array<CompactCase, 7> cases{{
+    const std::array<CompactCase, 9> cases{{
         {{0, "Compact_IQ3_XXS_DownQ5_0_SharedQ6_K_DownQ8_0", "IQ3_XXS", "Q5_0", "Q6_K", "Q8_0"}, 160},
         {{0, "Compact_IQ4_XS_DownIQ4_NL_SharedQ6_K_DownQ8_0", "IQ4_XS", "IQ4_NL", "Q6_K", "Q8_0"}, 160},
         {{0, "Compact_IQ2_S_DownQ2_0_SharedQ6_K_DownQ8_0", "IQ2_S", "Q2_0", "Q6_K", "Q8_0"}, 128},
+        {{0, "Compact_IQ2_XXS_DownQ2_0_SharedQ8_0", "IQ2_XXS", "Q2_0", "Q8_0", nullptr}, 128},
+        {{0, "Compact_IQ4_NL_HC_IQ4_NL_DownIQ4_NL_SharedQ8_0", "IQ4_NL", "IQ4_NL", "Q8_0", nullptr}, 160, "IQ4_NL", true},
         {{0, "Compact_Q5_K_DownQ8_0_SharedQ8_0", "Q5_K", "Q8_0", "Q8_0", nullptr}, 160},
         {{0, "Compact_Q4_K_DownQ5_1_SharedQ8_0", "Q4_K", "Q5_1", "Q8_0", nullptr}, 160},
         {{0, "Compact_Q4_K_DownQ8_0_SharedQ8_0", "Q4_K", "Q8_0", "Q8_0", nullptr}, 160},
@@ -169,6 +173,7 @@ TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeReplay) {
         const auto& down = quantizedVerifierFormat(recipe.down);
         const auto& shared = quantizedVerifierFormat(recipe.shared);
         const auto& shared_down = recipe.shared_down ? quantizedVerifierFormat(recipe.shared_down) : shared;
+        const QuantizedVerifierFormatCase* hc_fmt = entry.hc_format ? &quantizedVerifierFormat(entry.hc_format) : nullptr;
         requireQuantizedVerifierSourceShape(shared_down, compact_shape.hidden, compact_shape.shared);
         requireQuantizedVerifierSourceShape(gate, compact_shape.routed, compact_shape.hidden);
         requireQuantizedVerifierSourceShape(down, compact_shape.hidden, compact_shape.routed);
@@ -182,6 +187,7 @@ TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeReplay) {
         source.down_quantized = &down;
         source.shared_quantized = &shared;
         if (recipe.shared_down) source.shared_down_quantized = &shared_down;
+        source.hc_quantized = hc_fmt;
         source.expected_native_layout_groups = 0;
 
         rocm::ResidentMoEFFNExecutionMasks exec{};
@@ -200,6 +206,12 @@ TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeReplay) {
                 LocalFFNProgram::Original, compact_shape, CastagnaPhaseObservation::Disabled,
                 FullProductionHCProbe::Disabled, FullProductionHCStorageReuse::Distinct, false,
                 FullProductionHCObservation::DemandedOnly);
+            if (entry.also_check_observed_all) {
+                proveOriginalFinalization(devices, false, OriginalSourceQualification::FullNativeHCFFNFinal, &source,
+                    LocalFFNProgram::Original, compact_shape, CastagnaPhaseObservation::Disabled,
+                    FullProductionHCProbe::Disabled, FullProductionHCStorageReuse::Distinct, false,
+                    FullProductionHCObservation::ObservedAll);
+            }
         }, "gfx906", addresses.front().empty() ? std::span<const std::string_view>{} : std::span<const std::string_view>{addresses});
     }
 }

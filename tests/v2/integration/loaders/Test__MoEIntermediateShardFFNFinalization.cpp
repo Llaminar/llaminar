@@ -221,6 +221,7 @@ struct SourceFormat
     std::uint8_t expected_native_layout_groups = 0; ///< Optional exact compiled family asserted from original source envelopes.
     const QuantizedVerifierFormatCase *shared_up_quantized = nullptr; ///< Optional genuine shared-up encoding.
     const QuantizedVerifierFormatCase *shared_down_quantized = nullptr; ///< Optional original shared-down encoding independent of gate/up.
+    const QuantizedVerifierFormatCase *hc_quantized = nullptr; ///< Optional HC down/up encoding (defaults to Q8_0 when null).
 };
 
 /**
@@ -2376,7 +2377,8 @@ void proveOriginalFinalization(const std::vector<DeviceId> &devices, bool single
                             shared[member],*manager.tensorParallelConfig(),*store,shape,
                             qualification==OriginalSourceQualification::FullNativeHCFFNMiddle?
                                 FullProductionHCProbe::MiddleRead:FullProductionHCProbe::FinalRead,hc_storage_reuse,
-                            format.expected_native_layout_groups,full_hc_timing,full_hc_observation,original_window);
+                            format.expected_native_layout_groups,full_hc_timing,full_hc_observation,original_window,
+                            format.hc_quantized);
                     else
 #endif
 #if defined(LLAMINAR_CASTAGNA_KERNEL_AB)

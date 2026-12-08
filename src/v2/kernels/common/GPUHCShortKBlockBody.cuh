@@ -27,7 +27,26 @@ struct OriginalWeightReader {
   return *reinterpret_cast<const T*>(pointer);
  }
 };
-/** @brief Original complete K32 contribution.
+/** @brief Decode 4 low (hp=0) or high (hp=1) IQ4_NL nibbles from one packed word into 4 signed int8 codes. */
+__device__ __forceinline__ int decodeIQ4NLHalfWord(unsigned w,unsigned hp) {
+#if defined(__HIP_DEVICE_COMPILE__)
+ const unsigned shifted=w>>(hp<<2);
+ const unsigned idx=shifted&0x07070707u;
+ const unsigned p0=__builtin_amdgcn_perm(0xf6eaddcfu,0xbfad9881u,idx);
+ const unsigned p1=__builtin_amdgcn_perm(0x71594535u,0x26190d01u,idx);
+ const unsigned sel=0x03020100u|((shifted>>1u)&0x04040404u);
+ return static_cast<int>(__builtin_amdgcn_perm(p1,p0,sel));
+#else
+ static constexpr signed char kLut[16]{-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+ const unsigned shifted=w>>(hp<<2);
+ const unsigned b0=static_cast<unsigned char>(kLut[(shifted>>0u)&0xFu]);
+ const unsigned b1=static_cast<unsigned char>(kLut[(shifted>>8u)&0xFu]);
+ const unsigned b2=static_cast<unsigned char>(kLut[(shifted>>16u)&0xFu]);
+ const unsigned b3=static_cast<unsigned char>(kLut[(shifted>>24u)&0xFu]);
+ return static_cast<int>(b0|(b1<<8u)|(b2<<16u)|(b3<<24u));
+#endif
+}
+/** @brief Original complete K32 contribution (signed Q8_0 or IQ4_NL).
  * @tparam Reader Weight-address policy; original generic acquisition by default.
  * @param a Original native source/banks. @param group Original K32 index.
  * @param column Original output column. @param p Primary term. @param q Residual term.
@@ -38,18 +57,33 @@ __device__ __forceinline__ void contribution(const GPUQ8ResidualCorrectionArgs& 
  std::uint64_t column,float& p,float& q,Reader reader={}) {
 
   const auto linear=static_cast<std::uint64_t>(group)*a.weights.n+column;
-  const auto*payload=a.weights.payload+linear*32;
-  const int4 low=reader.template read<int4>(payload),high=reader.template read<int4>(payload+16);
-  const int weights[8]{low.x,low.y,low.z,low.w,high.x,high.y,high.z,high.w};
   const auto bits=reader.template read<unsigned short>(static_cast<const unsigned short*>(a.weights.scales)+linear);
   const float weightScale=__half2float(__ushort_as_half(bits));
   const auto*p0=reinterpret_cast<const int*>(a.primary+group*32);
   const auto*p1=reinterpret_cast<const int*>(a.residual+group*32);
   int dot0=0,dot1=0;
+  if(a.weights.codebook_id==4u) {
+   const int4 raw=reader.template read<int4>(a.weights.payload+linear*16);
+   const unsigned words[4]{static_cast<unsigned>(raw.x),static_cast<unsigned>(raw.y),
+                           static_cast<unsigned>(raw.z),static_cast<unsigned>(raw.w)};
+#pragma unroll 1
+   for(int i=0;i<4;++i) {
+    const int w0=decodeIQ4NLHalfWord(words[i],0u);
+    dot0=hc_short_k_native::dot4(p0[i],w0,dot0);
+    dot1=hc_short_k_native::dot4(p1[i],w0,dot1);
+    const int w1=decodeIQ4NLHalfWord(words[i],1u);
+    dot0=hc_short_k_native::dot4(p0[i+4],w1,dot0);
+    dot1=hc_short_k_native::dot4(p1[i+4],w1,dot1);
+   }
+  } else {
+   const auto*payload=a.weights.payload+linear*32;
+   const int4 low=reader.template read<int4>(payload),high=reader.template read<int4>(payload+16);
+   const int weights[8]{low.x,low.y,low.z,low.w,high.x,high.y,high.z,high.w};
 #pragma unroll
-  for(int word=0;word<8;++word) {
-   dot0=hc_short_k_native::dot4(p0[word],weights[word],dot0);
-   dot1=hc_short_k_native::dot4(p1[word],weights[word],dot1);
+   for(int word=0;word<8;++word) {
+    dot0=hc_short_k_native::dot4(p0[word],weights[word],dot0);
+    dot1=hc_short_k_native::dot4(p1[word],weights[word],dot1);
+   }
   }
   p=device_native_quantised_contract::singleScaleBlock(dot0,weightScale,a.primaryScales[group]);
   q=device_native_quantised_contract::singleScaleBlock(dot1,weightScale,a.residualScales[group]);

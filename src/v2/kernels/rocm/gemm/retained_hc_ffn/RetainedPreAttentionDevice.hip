@@ -102,7 +102,8 @@ struct alignas(16) PreAttnQ8Block48
         };
     };
     float scale;
-    std::int32_t pad[3];
+    std::int32_t sum_a;
+    std::int32_t pad[2];
 };
 static_assert(sizeof(PreAttnQ8Block48) == 48u && alignof(PreAttnQ8Block48) == 16u);
 
@@ -417,6 +418,19 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
                         part_acc = numeric::add(part_acc, f2);
                         part_acc = numeric::add(part_acc, f3);
                     }
+                } else {
+                    if (__builtin_expect(b + 3u == bl, 1)) {
+                        float f0 = terms_lds[(b + 0u) * cols + lc];
+                        float f1 = terms_lds[(b + 1u) * cols + lc];
+                        float f2 = terms_lds[(b + 2u) * cols + lc];
+#if defined(__HIP_DEVICE_COMPILE__)
+                        asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2));
+#endif
+                        part_acc = numeric::add(part_acc, f0);
+                        part_acc = numeric::add(part_acc, f1);
+                        part_acc = numeric::add(part_acc, f2);
+                        b = bl;
+                    }
                 }
 #pragma unroll 1
                 for (; b < bl; ++b)
@@ -657,6 +671,19 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
                         part_acc = numeric::add(part_acc, f2);
                         part_acc = numeric::add(part_acc, f3);
                     }
+                } else {
+                    if (__builtin_expect(b + 3u == bl, 1)) {
+                        float f0 = terms_lds[(b + 0u) * cols + lc];
+                        float f1 = terms_lds[(b + 1u) * cols + lc];
+                        float f2 = terms_lds[(b + 2u) * cols + lc];
+#if defined(__HIP_DEVICE_COMPILE__)
+                        asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2));
+#endif
+                        part_acc = numeric::add(part_acc, f0);
+                        part_acc = numeric::add(part_acc, f1);
+                        part_acc = numeric::add(part_acc, f2);
+                        b = bl;
+                    }
                 }
 #pragma unroll 1
                 for (; b < bl; ++b)
@@ -704,13 +731,16 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
  * Covers Q5_K GDN input and output projections (UD-Q2_0, UD-IQ1_M, UD-IQ1_S) with exact
  * 0-ULP NativeDecoder parity and 1-barrier Wave16 ascending 16-partition fold.
  */
-template<bool InlineConv = false, bool CompactPath = false>
+template<bool InlineConv = false, bool CompactPath = false, bool WithDeferredFlush = false>
 __device__ __forceinline__ void completeProjectionFlatQ5K(
     const ProbeProjection& projection, unsigned c_begin, unsigned c_end,
     const PreAttnQ8Block48* activated, unsigned width, float* lds_buf, unsigned lds_floats,
     bool do_conv = false,
     const float* conv_weight = nullptr, const float* conv_bias = nullptr,
-    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr)
+    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr,
+    DeferredGDNStateFlush* deferred_state = nullptr,
+    const unsigned char* deferred_lds_base = nullptr,
+    float* recurrence_state_out = nullptr)
 {
     namespace numeric = llaminar2::device_fp32_contract;
     if (c_begin >= c_end) return;
@@ -721,6 +751,14 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
     const unsigned n_cols = static_cast<unsigned>(projection.weights.n);
     const std::uint8_t* pay_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(projection.weights.payload);
     const auto meta_planes = llaminar2::native_quantised_scale::metadataPlanes(projection.weights);
+    const bool is_coded = __builtin_amdgcn_readfirstlane(meta_planes.coded());
+    const unsigned cbs = __builtin_amdgcn_readfirstlane(is_coded ? static_cast<unsigned>(meta_planes.code_bit_shift) : 0u);
+    const unsigned sb_phase = __builtin_amdgcn_readfirstlane(is_coded ? static_cast<unsigned>(meta_planes.superblock_phase) : 0u);
+    const std::uint8_t* p_plane_bytes = reinterpret_cast<const std::uint8_t*>(
+        llaminar2::rocm::full_hc_native::prefixWaveUniform(meta_planes.primary));
+    const std::uint8_t* s_plane_bytes = reinterpret_cast<const std::uint8_t*>(
+        llaminar2::rocm::full_hc_native::prefixWaveUniform(meta_planes.secondary));
+    if (__builtin_expect(!p_plane_bytes || !s_plane_bytes, 0)) __builtin_trap();
     using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
     const auto* act_lds = (const PreAttnQ8Block48 __attribute__((opencl_local))*)(
         (const unsigned char __attribute__((opencl_local))*)activated);
@@ -740,40 +778,81 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
         const unsigned total_tasks = blocks * cols;
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
+        const auto pay_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(pay_base);
+        const auto p_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(p_plane_bytes);
+        const auto s_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(s_plane_bytes);
         const auto load_q5k = [&](unsigned t, uint4& ql, std::uint32_t& qh,
-                                  std::uint16_t& primary, std::uint16_t& secondary, unsigned& blk_out) {
+                                  std::uint32_t& m0, std::uint32_t& m1, unsigned& blk_shift_out) {
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
-            blk_out = blk;
             const unsigned col = cb + lc;
             const unsigned elem = blk * n_cols + col;
             const unsigned pay_off = elem * 20u;
-            ql = native_global_weight_read<uint4>(pay_base + pay_off);
-            qh = native_global_weight_read<std::uint32_t>(pay_base + pay_off + 16u);
-            const auto meta = llaminar2::rocm_native_metadata::blockMetadata<7u>(meta_planes, blk, col, n_cols);
-            primary = meta.primary;
-            secondary = meta.secondary;
+            const int4 ql_i = llaminar2::rocm::full_hc_native::slcBufLoadInt4(pay_view, pay_off);
+            ql = make_uint4(static_cast<unsigned>(ql_i.x), static_cast<unsigned>(ql_i.y),
+                            static_cast<unsigned>(ql_i.z), static_cast<unsigned>(ql_i.w));
+            qh = llaminar2::rocm::full_hc_native::slcBufLoadU32(pay_view, pay_off + 16u);
+            if (__builtin_expect(is_coded, 1)) {
+                const unsigned bit = cbs + elem * 12u;
+                m0 = llaminar2::rocm::full_hc_native::slcBufLoadU32(p_view, bit >> 3);
+                const unsigned sb_idx = ((blk + sb_phase) >> 3) * n_cols + col;
+                m1 = llaminar2::rocm::full_hc_native::slcBufLoadU32(s_view, sb_idx << 2);
+                blk_shift_out = blk | ((bit & 7u) << 24);
+            } else {
+                m0 = llaminar2::rocm::full_hc_native::slcBufLoadU16(p_view, elem << 1);
+                m1 = llaminar2::rocm::full_hc_native::slcBufLoadU16(s_view, elem << 1);
+                blk_shift_out = blk;
+            }
         };
-        const auto consume_q5k = [&](unsigned t, unsigned blk, uint4 ql, std::uint32_t qh,
-                                     std::uint16_t primary, std::uint16_t secondary) {
+        const auto unpack_q5_hi4 = [](std::uint32_t nib) -> std::uint32_t {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            std::uint32_t m;
+            asm("v_mul_u32_u24 %0, %1, %2" : "=v"(m) : "s"(0x00204081u), "v"(nib));
+            return (m & 0x01010101u) << 4;
+#else
+            return llaminar2::native_quantised::q5HighBitsToPackedBytes(nib);
+#endif
+        };
+        const auto consume_q5k = [&]<bool UnrollG>(unsigned t, unsigned blk_shift, uint4 ql, std::uint32_t qh,
+                                     std::uint32_t m0, std::uint32_t m1) {
+            const unsigned blk = blk_shift & 0xFFFFFFu;
             const auto* a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(act_lds[blk].qs);
             const RawLdsInt4 a0 = a128[0];
             const RawLdsInt4 a1 = a128[1];
             const float act_scale = act_lds[blk].scale;
+            const std::int32_t sum_a = act_lds[blk].sum_a;
             const std::uint32_t raws[4]{ql.x, ql.y, ql.z, ql.w};
-            constexpr std::int32_t ones = 0x01010101;
-            std::int32_t dot = 0, sum_a = 0;
+            std::int32_t dot = 0;
+            if constexpr (UnrollG) {
 #pragma unroll
-            for (unsigned g = 0u; g < 4u; ++g) {
-                const std::uint32_t raw = raws[g];
-                const std::uint32_t hb_lo = llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> (g * 4u)) & 0xFu);
-                const std::uint32_t hb_hi = llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> (g * 4u + 16u)) & 0xFu);
-                const std::int32_t w_lo = static_cast<std::int32_t>((raw & 0x0F0F0F0Fu) | hb_lo);
-                const std::int32_t w_hi = static_cast<std::int32_t>(((raw >> 4) & 0x0F0F0F0Fu) | hb_hi);
-                dot = llaminar2::rocm_integer_contract::signedDot4(a0[g], w_lo, dot);
-                dot = llaminar2::rocm_integer_contract::signedDot4(a1[g], w_hi, dot);
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a0[g], ones, sum_a);
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a1[g], ones, sum_a);
+                for (unsigned g = 0u; g < 4u; ++g) {
+                    const std::uint32_t raw = raws[g];
+                    const std::uint32_t hb_lo = unpack_q5_hi4((qh >> (g * 4u)) & 0xFu);
+                    const std::uint32_t hb_hi = unpack_q5_hi4((qh >> (g * 4u + 16u)) & 0xFu);
+                    const std::int32_t w_lo = static_cast<std::int32_t>((raw & 0x0F0F0F0Fu) | hb_lo);
+                    const std::int32_t w_hi = static_cast<std::int32_t>(((raw >> 4) & 0x0F0F0F0Fu) | hb_hi);
+                    dot = llaminar2::rocm_integer_contract::signedDot4(a0[g], w_lo, dot);
+                    dot = llaminar2::rocm_integer_contract::signedDot4(a1[g], w_hi, dot);
+                }
+            } else {
+#pragma unroll 1
+                for (unsigned g = 0u; g < 4u; ++g) {
+                    const std::uint32_t raw = raws[g];
+                    const std::uint32_t hb_lo = unpack_q5_hi4((qh >> (g * 4u)) & 0xFu);
+                    const std::uint32_t hb_hi = unpack_q5_hi4((qh >> (g * 4u + 16u)) & 0xFu);
+                    const std::int32_t w_lo = static_cast<std::int32_t>((raw & 0x0F0F0F0Fu) | hb_lo);
+                    const std::int32_t w_hi = static_cast<std::int32_t>(((raw >> 4) & 0x0F0F0F0Fu) | hb_hi);
+                    dot = llaminar2::rocm_integer_contract::signedDot4(a0[g], w_lo, dot);
+                    dot = llaminar2::rocm_integer_contract::signedDot4(a1[g], w_hi, dot);
+                }
+            }
+            std::uint16_t primary = static_cast<std::uint16_t>(m0);
+            std::uint16_t secondary = static_cast<std::uint16_t>(m1);
+            if (__builtin_expect(is_coded, 1)) {
+                const unsigned code = (m0 >> (blk_shift >> 24)) & 0xFFFu;
+                const auto meta = llaminar2::native_quantised_superblock::decodeSuperblockMetadata<7u>(code, m1);
+                primary = meta.primary;
+                secondary = meta.secondary;
             }
             terms_lds[t] = decoder.template native_quantised_block_contribution_from_reduced_terms_rn<7u>(
                 dot, 0, act_scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
@@ -782,25 +861,25 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
         if (tid < total_tasks) {
             uint4 ql_a{}, ql_b{};
             std::uint32_t qh_a = 0u, qh_b = 0u;
-            std::uint16_t p_a = 0u, s_a = 0u, p_b = 0u, s_b = 0u;
+            std::uint32_t m0_a = 0u, m1_a = 0u, m0_b = 0u, m1_b = 0u;
             unsigned blk_a = 0u, blk_b = 0u;
-            load_q5k(tid, ql_a, qh_a, p_a, s_a, blk_a);
+            load_q5k(tid, ql_a, qh_a, m0_a, m1_a, blk_a);
             unsigned t = tid;
 #pragma unroll 1
             for (; t + 2u * NT < total_tasks; t += 2u * NT) {
-                load_q5k(t + NT, ql_b, qh_b, p_b, s_b, blk_b);
-                consume_q5k(t, blk_a, ql_a, qh_a, p_a, s_a);
-                load_q5k(t + 2u * NT, ql_a, qh_a, p_a, s_a, blk_a);
-                consume_q5k(t + NT, blk_b, ql_b, qh_b, p_b, s_b);
+                load_q5k(t + NT, ql_b, qh_b, m0_b, m1_b, blk_b);
+                consume_q5k.template operator()<true>(t, blk_a, ql_a, qh_a, m0_a, m1_a);
+                load_q5k(t + 2u * NT, ql_a, qh_a, m0_a, m1_a, blk_a);
+                consume_q5k.template operator()<true>(t + NT, blk_b, ql_b, qh_b, m0_b, m1_b);
             }
 #pragma unroll 1
             for (;;) {
                 const bool has_next = (t + NT < total_tasks);
-                if (has_next) load_q5k(t + NT, ql_b, qh_b, p_b, s_b, blk_b);
-                consume_q5k(t, blk_a, ql_a, qh_a, p_a, s_a);
+                if (has_next) load_q5k(t + NT, ql_b, qh_b, m0_b, m1_b, blk_b);
+                consume_q5k.template operator()<false>(t, blk_a, ql_a, qh_a, m0_a, m1_a);
                 if (!has_next) break;
                 t += NT;
-                ql_a = ql_b; qh_a = qh_b; p_a = p_b; s_a = s_b; blk_a = blk_b;
+                ql_a = ql_b; qh_a = qh_b; m0_a = m0_b; m1_a = m1_b; blk_a = blk_b;
             }
         }
 
@@ -832,20 +911,36 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
                 unsigned b = bf;
+                if constexpr (!WithDeferredFlush) {
 #pragma unroll 1
-                for (; b + 4u <= bl; b += 4u) {
-                    float f0 = terms_lds[(b + 0u) * cols + lc];
-                    float f1 = terms_lds[(b + 1u) * cols + lc];
-                    float f2 = terms_lds[(b + 2u) * cols + lc];
-                    float f3 = terms_lds[(b + 3u) * cols + lc];
+                    for (; b + 4u <= bl; b += 4u) {
+                        float f0 = terms_lds[(b + 0u) * cols + lc];
+                        float f1 = terms_lds[(b + 1u) * cols + lc];
+                        float f2 = terms_lds[(b + 2u) * cols + lc];
+                        float f3 = terms_lds[(b + 3u) * cols + lc];
 #if defined(__HIP_DEVICE_COMPILE__)
-                    asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
+                        asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
 #endif
-                    part_acc = numeric::add(part_acc, f0);
-                    part_acc = numeric::add(part_acc, f1);
-                    part_acc = numeric::add(part_acc, f2);
-                    part_acc = numeric::add(part_acc, f3);
+                        part_acc = numeric::add(part_acc, f0);
+                        part_acc = numeric::add(part_acc, f1);
+                        part_acc = numeric::add(part_acc, f2);
+                        part_acc = numeric::add(part_acc, f3);
+                    }
+                } else {
+                    if (__builtin_expect(b + 3u == bl, 1)) {
+                        float f0 = terms_lds[(b + 0u) * cols + lc];
+                        float f1 = terms_lds[(b + 1u) * cols + lc];
+                        float f2 = terms_lds[(b + 2u) * cols + lc];
+#if defined(__HIP_DEVICE_COMPILE__)
+                        asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2));
+#endif
+                        part_acc = numeric::add(part_acc, f0);
+                        part_acc = numeric::add(part_acc, f1);
+                        part_acc = numeric::add(part_acc, f2);
+                        b = bl;
+                    }
                 }
+#pragma unroll 1
                 for (; b < bl; ++b)
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
                 const float final_total = gdnFold16Ascending(part_acc);
@@ -864,6 +959,19 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
                         preAttnStoreFloatGlobal(conv_state, s_base + 2u, final_total);
                         preAttnStoreFloatGlobal(gdn_recurrence_in, column, sum / (1.0f + expf(-sum)));
                     }
+                }
+            }
+            if constexpr (WithDeferredFlush && !InlineConv && CompactPath) {
+                if (deferred_state->active && cb == c_begin && c_off == 0u) {
+                    const unsigned fold_tid_end = (16u * sub_c + 63u) & ~63u;
+                    const bool overlapped = (fold_tid_end < NT);
+                    if (!overlapped || tid >= fold_tid_end) {
+                        flushDeferredGDNStateRange(
+                            *deferred_state, deferred_lds_base, recurrence_state_out,
+                            overlapped ? (tid - fold_tid_end) : tid,
+                            overlapped ? (NT - fold_tid_end) : NT);
+                    }
+                    deferred_state->active = false;
                 }
             }
         }
@@ -892,14 +1000,30 @@ __device__ __forceinline__ void publishSingleQ8FourLds(
 #endif
     const float scale = llaminar2::rocm::decode_equivalent::q8Scale(maximum);
     const float inverse = 1.0f / scale;
-    const unsigned q0 = static_cast<unsigned>(llaminar2::rocm::decode_equivalent::quantizeQ8(val.x, inverse)) & 255u;
-    const unsigned q1 = static_cast<unsigned>(llaminar2::rocm::decode_equivalent::quantizeQ8(val.y, inverse)) & 255u;
-    const unsigned q2 = static_cast<unsigned>(llaminar2::rocm::decode_equivalent::quantizeQ8(val.z, inverse)) & 255u;
-    const unsigned q3 = static_cast<unsigned>(llaminar2::rocm::decode_equivalent::quantizeQ8(val.w, inverse)) & 255u;
-    const unsigned packed = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    const int q0_i = llaminar2::rocm::decode_equivalent::quantizeQ8(val.x, inverse);
+    const int q1_i = llaminar2::rocm::decode_equivalent::quantizeQ8(val.y, inverse);
+    const int q2_i = llaminar2::rocm::decode_equivalent::quantizeQ8(val.z, inverse);
+    const int q3_i = llaminar2::rocm::decode_equivalent::quantizeQ8(val.w, inverse);
+    const unsigned packed = (static_cast<unsigned>(q0_i) & 255u)
+        | ((static_cast<unsigned>(q1_i) & 255u) << 8)
+        | ((static_cast<unsigned>(q2_i) & 255u) << 16)
+        | ((static_cast<unsigned>(q3_i) & 255u) << 24);
+    int sum_a = (q0_i + q1_i) + (q2_i + q3_i);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    sum_a += __builtin_amdgcn_mov_dpp(sum_a, 0xb1, 0xf, 0xf, true);
+    sum_a += __builtin_amdgcn_mov_dpp(sum_a, 0x4e, 0xf, 0xf, true);
+    sum_a += __builtin_amdgcn_mov_dpp(sum_a, 0x104, 0xf, 0xf, true);
+#else
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1)
+        sum_a += __shfl_down(sum_a, offset, 8);
+#endif
     auto& blk = act_lds[quad >> 3];
     blk.qs[quad & 7u] = __builtin_bit_cast(std::int32_t, packed);
-    if ((quad & 7u) == 0u) blk.scale = scale;
+    if ((quad & 7u) == 0u) {
+        blk.scale = scale;
+        blk.sum_a = sum_a;
+    }
 }
 
 /** @brief Exact ordered four-segment quarter dot using preloaded VGPRs + 1-cycle GFX906 DPP row_shr:1 (0 ds_bpermute!). */
@@ -1464,9 +1588,24 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                         const unsigned sub = lane & 31u;
                         const unsigned blk = (hi << 1) + (lane >> 5);
                         const std::uint32_t packed = gdnPackQuadQ8Exact(q, sub);
+                        int sum_a = q;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                        sum_a += __builtin_amdgcn_mov_dpp(sum_a, 0xb1, 0xf, 0xf, true);
+                        sum_a += __builtin_amdgcn_mov_dpp(sum_a, 0x4e, 0xf, 0xf, true);
+                        sum_a += __builtin_amdgcn_mov_dpp(sum_a, 0x104, 0xf, 0xf, true);
+                        sum_a += __builtin_amdgcn_mov_dpp(sum_a, 0x108, 0xf, 0xf, true);
+                        sum_a += __shfl_down(sum_a, 16, 32);
+#else
+#pragma unroll
+                        for (int shift = 16; shift > 0; shift >>= 1)
+                            sum_a += __shfl_down(sum_a, shift, 32);
+#endif
                         auto& dst = gdn_out_q8_global[h * 4u + blk];
                         if ((sub & 3u) == 0u) dst.qs[sub >> 2] = __builtin_bit_cast(std::int32_t, packed);
-                        if (sub == 0u) dst.scale = scale;
+                        if (sub == 0u) {
+                            dst.scale = scale;
+                            dst.sum_a = sum_a;
+                        }
                     }
                 }
             }
@@ -1518,9 +1657,16 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                     packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 1, 32))) << 8;
                     packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 2, 32))) << 16;
                     packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 3, 32))) << 24;
+                    int sum_a = q;
+#pragma unroll
+                    for (int shift = 16; shift > 0; shift >>= 1)
+                        sum_a += __shfl_down(sum_a, shift, 32);
                     auto& dst = gdn_out_q8_global[h * 4u + blk];
                     if ((sub & 3u) == 0u) dst.qs[sub >> 2] = __builtin_bit_cast(std::int32_t, packed);
-                    if (sub == 0u) dst.scale = scale;
+                    if (sub == 0u) {
+                        dst.scale = scale;
+                        dst.sum_a = sum_a;
+                    }
                 }
                 if (!single_chunk_cta)
                     __syncthreads();
@@ -2264,9 +2410,10 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                 ssm_lds, ssm_lds_floats, false, nullptr, nullptr, nullptr, nullptr,
                 &deferred_state, dynamic_storage, full.recurrence_state);
         } else if constexpr (kOutIsQ5K) {
-            completeProjectionFlatQ5K<false, CompactPath>(
+            completeProjectionFlatQ5K<false, CompactPath, CompactPath>(
                 full.ssm_out, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim,
-                ssm_lds, ssm_lds_floats);
+                ssm_lds, ssm_lds_floats, false, nullptr, nullptr, nullptr, nullptr,
+                &deferred_state, dynamic_storage, full.recurrence_state);
         } else {
             const bool ssm_is_q8 = __builtin_amdgcn_readfirstlane(
                 full.ssm_out.weights.codebook_id == 19u &&
@@ -2292,8 +2439,8 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                     &shared_iq, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim, ssm_lds, ssm_lds_floats);
             }
         }
-        // Fallback flush for non-CompactPath or Q5K/general ssm_out (CompactPath Q8/Q6K always flushes inline above!).
-        if constexpr (!(CompactPath && (kOutIsQ8 || kOutIsQ6K))) {
+        // Fallback flush for non-CompactPath or general ssm_out (CompactPath Q8/Q6K/Q5K always flush inline above!).
+        if constexpr (!(CompactPath && (kOutIsQ8 || kOutIsQ6K || kOutIsQ5K))) {
             if (deferred_state.active) {
                 flushDeferredGDNStateRange(
                     deferred_state, dynamic_storage, full.recurrence_state, threadIdx.x, NT);

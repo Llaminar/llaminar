@@ -203,6 +203,33 @@ TEST(ROCmFastHCFFNCodebookDispatch, CoversAllUnslothQFNQuantMixesWithoutCompatFa
         EXPECT_EQ(selected_compact, compact) << c.label;
         EXPECT_FALSE(isFastFullNativeHCFFNCompatFunction(selected_compact)) << c.label;
 
+        // Also prove IQ4_NL (4u) HC_Down & HC_Up dispatch safely:
+        // - IQ4_NL experts select their specialized CompactFastPath kernel (zero compat fallback);
+        // - non-IQ4_NL experts (e.g. UD-Q4_K_XL) with hypothetical IQ4_NL HC route to compat (never
+        //   to a specialized shard compiled without IQ4_NL HC-prefix decode).
+        if (std::string(c.label) == "IQ4_NL_local")
+        {
+            auto iq4nl_hc_args = args;
+            iq4nl_hc_args.prefix.hc.down_weights.codebook_id = kIQ4NL;
+            iq4nl_hc_args.prefix.hc.up.weights.codebook_id = kIQ4NL;
+            const void *iq4nl_compact = selectFullNativeHCFFNCompactKernelFunction(
+                iq4nl_hc_args, /*grid=*/60u, /*dynamic_bytes=*/56320u, /*allow_compat=*/false);
+            EXPECT_EQ(iq4nl_compact, compact) << "IQ4_NL HC prefix compact selection";
+        }
+        else if (std::string(c.label) == "UD-Q4_K_XL_main")
+        {
+            auto mixed_iq4nl_hc_args = args;
+            mixed_iq4nl_hc_args.prefix.hc.down_weights.codebook_id = kIQ4NL;
+            mixed_iq4nl_hc_args.prefix.hc.up.weights.codebook_id = kIQ4NL;
+            EXPECT_EQ(selectFullNativeHCFFNCompactKernelFunction(
+                          mixed_iq4nl_hc_args, /*grid=*/60u, /*dynamic_bytes=*/56320u, /*allow_compat=*/false),
+                      nullptr);
+            const void *mixed_compat = selectFullNativeHCFFNCompactKernelFunction(
+                mixed_iq4nl_hc_args, /*grid=*/60u, /*dynamic_bytes=*/56320u, /*allow_compat=*/true);
+            EXPECT_NE(mixed_compat, nullptr);
+            EXPECT_TRUE(isFastFullNativeHCFFNCompatFunction(mixed_compat));
+        }
+
         const void *follower_spec = fastMappedFollowerMoESpecializedFunction(c.routed_gate, c.routed_down);
         const void *follower = fastMappedFollowerMoEKernelFunction(c.routed_gate, c.routed_down);
         EXPECT_NE(follower_spec, nullptr) << "follower " << c.label;

@@ -168,9 +168,9 @@ namespace llaminar2
     {
         using Format = GGUFTensorType;
         const std::string prefix = "blk." + std::to_string(layer) + ".";
-        // HC down/up projections require signed Q8_0 per PersistentHCRead contract.
+        // HC down/up projections support signed Q8_0 and nibble-LUT IQ4_NL per PersistentHCRead contract.
         for (const auto *name : {"hc_ffn_down.weight", "hc_ffn_up.weight"})
-            if (!matches(prefix + name, Format::Q8_0))
+            if (!matches(prefix + name, Format::Q8_0) && !matches(prefix + name, Format::IQ4_NL))
                 return false;
 
         // Shared and routed FFN experts may use ANY NativeQuantised GGUF codebook.

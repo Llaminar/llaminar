@@ -49,7 +49,7 @@ namespace llaminar2::rocm::fast_full_hc_ffn
 
         FastWeightedGridBarrier grid{args.prefix.barrier_state};
         grid.validateEntry();
-        fastHCPrefixPhase(args.prefix, grid, shared.hc, dynamic_storage, dynamic_bytes);
+        fastHCPrefixPhase<FastWeightedGridBarrier, false, true>(args.prefix, grid, shared.hc, dynamic_storage, dynamic_bytes);
 
         const unsigned tid = threadIdx.x;
         const unsigned bid = blockIdx.x;

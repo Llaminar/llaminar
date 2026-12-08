@@ -197,6 +197,18 @@ inline std::size_t fastFullNativeHCFFNDynamicBytes(
 }
 
 /**
+ * @brief True iff the specialized fast HC/FFN shard for @p execution compiles IQ4_NL HC-prefix decode.
+ *
+ * Non-IQ4_NL specialized shards omit IQ4_NL HC-prefix ISA to keep Q8_0 prefix footprint inside L1I;
+ * any hypothetical mix pairing IQ4_NL HC weights with non-IQ4_NL experts routes through the dynamic
+ * compat entry (which always compiles IQ4_NL HC-prefix support).
+ */
+inline bool fastFullNativeHCFFNSpecializedAllowsIQ4NLHC(const ResidentMoEFFNExecutionMasks& execution) noexcept
+{
+    return ((execution.routed_gate | execution.routed_down | execution.shared_gate) & (std::uint32_t{1} << 4u)) != 0u;
+}
+
+/**
  * @brief Select the exact full-entry function admitted for these bindings.
  * @param args Cold-resolved complete full HC/FFN arguments.
  * @param program Authenticated physical decoder union for fallback coverage.
@@ -210,8 +222,17 @@ inline const void* selectFullNativeHCFFNKernelFunction(
 {
     if (fastFullNativeHCFFNGeometryEligible(args, prefix_bytes))
     {
-        if (const void* fast = fastFullNativeHCFFNKernelFunction(args.suffix.ffn.execution))
+        const bool hc_uses_iq4nl = (args.prefix.hc.down_weights.codebook_id == 4u ||
+                                    args.prefix.hc.up.weights.codebook_id == 4u);
+        if (hc_uses_iq4nl && !fastFullNativeHCFFNSpecializedAllowsIQ4NLHC(args.suffix.ffn.execution))
+        {
+            if (const void* compat = fastFullNativeHCFFNCompatFunction(args.suffix.ffn.execution))
+                return compat;
+        }
+        else if (const void* fast = fastFullNativeHCFFNKernelFunction(args.suffix.ffn.execution))
+        {
             return fast;
+        }
     }
     return fullNativeHCFFNKernelFunction(program);
 }
@@ -252,8 +273,11 @@ inline bool fastFullNativeHCFFNCompactEligible(
         return false;
     if (experts != 512u || routes < 2u || routes >= 16u || F == 0u || F > 256u || S == 0u || (S & 31u) != 0u)
         return false;
-    if (hc.down_weights.codebook_id != 19u || hc.down_weights.mins || hc.down_weights.emins ||
-        hc.up.weights.codebook_id != 19u || hc.up.weights.mins || hc.up.weights.emins)
+    const bool hc_down_ok = (hc.down_weights.codebook_id == 19u || hc.down_weights.codebook_id == 4u) &&
+        !hc.down_weights.mins && !hc.down_weights.emins;
+    const bool hc_up_ok = (hc.up.weights.codebook_id == 19u || hc.up.weights.codebook_id == 4u) &&
+        !hc.up.weights.mins && !hc.up.weights.emins;
+    if (!hc_down_ok || !hc_up_ok)
         return false;
     if (R == 0u || total_parts == 0u || down_blocks == 0u || (down_blocks % total_parts) != 0u || up_groups == 0u)
         return false;
@@ -361,6 +385,10 @@ inline const void* selectFullNativeHCFFNCompactKernelFunction(
     if (!fastFullNativeHCFFNCompactEligible(args, grid, dynamic_bytes))
         return nullptr;
     const auto& exec = args.suffix.ffn.execution;
+    const bool hc_uses_iq4nl = (args.prefix.hc.down_weights.codebook_id == 4u ||
+                                args.prefix.hc.up.weights.codebook_id == 4u);
+    if (hc_uses_iq4nl && !fastFullNativeHCFFNSpecializedAllowsIQ4NLHC(exec))
+        return allow_compat ? fastFullNativeHCFFNCompatCompactFunction(exec) : nullptr;
     if (const void* fn = fastFullNativeHCFFNShard0CompactFunction(exec))
     {
         const bool is_q4_gate = (exec.routed_gate == (std::uint32_t{1} << 5u));

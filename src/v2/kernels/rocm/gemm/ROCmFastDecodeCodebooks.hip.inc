@@ -911,8 +911,9 @@ __device__ __forceinline__ void fastDownExpertPerWave(
                         d, 0, q8_blk->scale, sv, 0u, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
                     commit_blk(b, c);
                 }
-            } else if constexpr (DownCB == 4u || DownCB == 6u || DownCB == 12u || DownCB == 24u || DownCB == 25u) {
-                // 2-in-flight NT ping-pong for compact <= 20B codebooks (Q4_0, Q5_0, IQ3_XXS, IQ4_XS, MXFP4).
+            } else if constexpr (DownCB == 4u || DownCB == 6u || DownCB == 12u || DownCB == 24u || DownCB == 25u ||
+                                 DownCB == kNativeQuantisedQ2_0Codebook) {
+                // 2-in-flight NT ping-pong for compact <= 20B codebooks (IQ4_NL, Q5_0, IQ3_XXS, IQ4_XS, MXFP4, Q2_0).
                 auto op0 = fastPreloadBlockPtr<DownCB, false, true>(
                     pay, sc, mn, em, mlay, 0u, safe_col, H, 0u);
                 FastBlockOperand<DownCB> op1{};

@@ -2534,9 +2534,9 @@ namespace
             const bool is_floating_cta = (f_ctas > 0u && bid >= q_ctas);
             const bool stage_mixed = CompactPath ? true : (lds_floats >= kHidden);
 
-            if constexpr (Mode == QSACodebookMode::AllQ8 && CompactPath)
+            if constexpr ((Mode == QSACodebookMode::AllQ8 || Mode == QSACodebookMode::AllQ6K) && CompactPath)
             {
-                // Pre-barrier cold HBM2 weight overlap on BOTH q_ctas (Wq/Wk/Wv Pass 0+1) and
+                // Pre-barrier cold HBM2 weight overlap on BOTH q_ctas (Wq/Wk/Wv Pass 0[+1]) and
                 // f_ctas (BF16 row 0 steps 0+1): issue L2-hot mixed read FIRST (VMEM slot 0),
                 // then launch cold HBM2 weight loads (slots 1..4), then quantize/stage mixed
                 // (vmcnt waits ONLY for slot 0!) + workgroupJoin completely overlapped with HBM2!
@@ -2581,145 +2581,157 @@ namespace
                     sc_div.divmod(sb * sn, s0, rem);
                     sc_div.divmod((sb + 1u) * sn, s1, rem);
 
-                    constexpr unsigned kHalfNT = kThreads >> 1;
-                    const unsigned pair_id = tid >> 1;
-                    const unsigned half_part = tid & 1u;
-                    const unsigned blocks = kHidden >> 5;
-                    const unsigned total_c = (s1 > s0) ? (s1 - s0) : 0u;
-                    const unsigned lds_col_cap = max(1u, lds_floats / blocks);
-                    const unsigned chunks = (total_c > 0u) ? ((total_c + lds_col_cap - 1u) / lds_col_cap) : 0u;
-                    const unsigned max_chunk_cols = (chunks > 0u) ? ((total_c + chunks - 1u) / chunks) : 0u;
-                    const unsigned cols0 = min(max_chunk_cols, total_c);
-                    const unsigned tasks0 = blocks * cols0;
-                    const unsigned n_cols = static_cast<unsigned>(proj.weights.n);
-                    const auto pay_view = full_hc_native::makeSlcBufferView(proj.weights.payload);
-                    const auto sc_view = full_hc_native::makeSlcBufferView(proj.weights.scales);
-                    const auto col_div0 = full_hc_native::PrefixFastDiv32::make(max(1u, cols0));
-                    const unsigned q_step0 = (cols0 > 0u) ? (kHalfNT / cols0) : 0u;
-                    const unsigned r_step0 = (cols0 > 0u) ? (kHalfNT - q_step0 * cols0) : 0u;
-
-                    int4 w0{}, w1{};
-                    unsigned short sc0 = 0u, sc1 = 0u;
-                    unsigned blk0 = 0u, lc0 = 0u, blk1 = 0u, lc1 = 0u;
-                    const bool has_t0 = (pair_id < tasks0);
-                    const bool has_t1 = (pair_id + kHalfNT < tasks0);
-                    if (has_t0)
+                    if constexpr (Mode == QSACodebookMode::AllQ8)
                     {
-                        col_div0.divmod(pair_id, blk0, lc0);
-                        const std::uint32_t e0 = blk0 * n_cols + (s0 + lc0);
-                        w0 = full_hc_native::slcBufLoadInt4(pay_view, (e0 << 5) | (half_part << 4));
-                        sc0 = full_hc_native::slcBufLoadU16(sc_view, e0 << 1);
-                        if (has_t1)
-                        {
-                            blk1 = blk0 + q_step0;
-                            lc1 = lc0 + r_step0;
-                            if (lc1 >= cols0)
-                            {
-                                lc1 -= cols0;
-                                ++blk1;
-                            }
-                            const std::uint32_t e1 = blk1 * n_cols + (s0 + lc1);
-                            w1 = full_hc_native::slcBufLoadInt4(pay_view, (e1 << 5) | (half_part << 4));
-                            sc1 = full_hc_native::slcBufLoadU16(sc_view, e1 << 1);
-                        }
-                    }
-                    if (has_mixed)
-                        qsaPublishSingleQ8FourLds(mv4, tid, shared.activation);
-                    llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                        constexpr unsigned kHalfNT = kThreads >> 1;
+                        const unsigned pair_id = tid >> 1;
+                        const unsigned half_part = tid & 1u;
+                        const unsigned blocks = kHidden >> 5;
+                        const unsigned total_c = (s1 > s0) ? (s1 - s0) : 0u;
+                        const unsigned lds_col_cap = max(1u, lds_floats / blocks);
+                        const unsigned chunks = (total_c > 0u) ? ((total_c + lds_col_cap - 1u) / lds_col_cap) : 0u;
+                        const unsigned max_chunk_cols = (chunks > 0u) ? ((total_c + chunks - 1u) / chunks) : 0u;
+                        const unsigned cols0 = min(max_chunk_cols, total_c);
+                        const unsigned tasks0 = blocks * cols0;
+                        const unsigned n_cols = static_cast<unsigned>(proj.weights.n);
+                        const auto pay_view = full_hc_native::makeSlcBufferView(proj.weights.payload);
+                        const auto sc_view = full_hc_native::makeSlcBufferView(proj.weights.scales);
+                        const auto col_div0 = full_hc_native::PrefixFastDiv32::make(max(1u, cols0));
+                        const unsigned q_step0 = (cols0 > 0u) ? (kHalfNT / cols0) : 0u;
+                        const unsigned r_step0 = (cols0 > 0u) ? (kHalfNT - q_step0 * cols0) : 0u;
 
-                    if (total_c > 0u)
-                    {
-                        using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
-                        const auto *act_lds = (const QSAQ8Block48 __attribute__((opencl_local)) *)(
-                            (const unsigned char __attribute__((opencl_local)) *)shared.activation);
-                        auto *terms_lds = (float __attribute__((opencl_local)) *)(
-                            (unsigned char __attribute__((opencl_local)) *)tile_lds);
-                        const unsigned kb = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(proj.k_partitions));
-                        const auto consume_task = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv)
-                        {
-                            const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local)) *>(
-                                act_lds[blk].qs)[half_part];
-                            int d = 0;
-                            d = rocm_integer_contract::signedDot4(aq[0], wv.x, d);
-                            d = rocm_integer_contract::signedDot4(aq[1], wv.y, d);
-                            d = rocm_integer_contract::signedDot4(aq[2], wv.z, d);
-                            d = rocm_integer_contract::signedDot4(aq[3], wv.w, d);
-                            const int full = full_hc_native::prefixPairSumXor1(d);
-                            if (half_part == 0u)
-                            {
-                                unsigned sv_u = sv;
-#if defined(__HIP_DEVICE_COMPILE__)
-                                asm volatile("" : "+v"(sv_u));
-#endif
-                                const float ws = __half2float(__ushort_as_half(static_cast<unsigned short>(sv_u)));
-                                terms_lds[t] =
-                                    device_native_quantised_contract::singleScaleBlock(full, ws, act_lds[blk].scale);
-                            }
-                        };
-                        const auto load_at0 = [&](unsigned blk, unsigned lc, int4 &wv, unsigned short &sv)
-                        {
-                            const std::uint32_t e = blk * n_cols + (s0 + lc);
-                            wv = full_hc_native::slcBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
-                            sv = full_hc_native::slcBufLoadU16(sc_view, e << 1);
-                        };
-                        const auto step0 = [&](unsigned b, unsigned l, unsigned &bo, unsigned &lo)
-                        {
-                            bo = b + q_step0;
-                            lo = l + r_step0;
-                            if (lo >= cols0)
-                            {
-                                lo -= cols0;
-                                ++bo;
-                            }
-                        };
+                        int4 w0{}, w1{};
+                        unsigned short sc0 = 0u, sc1 = 0u;
+                        unsigned blk0 = 0u, lc0 = 0u, blk1 = 0u, lc1 = 0u;
+                        const bool has_t0 = (pair_id < tasks0);
+                        const bool has_t1 = (pair_id + kHalfNT < tasks0);
                         if (has_t0)
                         {
-                            if (!has_t1)
+                            col_div0.divmod(pair_id, blk0, lc0);
+                            const std::uint32_t e0 = blk0 * n_cols + (s0 + lc0);
+                            w0 = full_hc_native::slcBufLoadInt4(pay_view, (e0 << 5) | (half_part << 4));
+                            sc0 = full_hc_native::slcBufLoadU16(sc_view, e0 << 1);
+                            if (has_t1)
                             {
-                                consume_task(pair_id, blk0, w0, sc0);
-                            }
-                            else
-                            {
-                                unsigned t = pair_id;
-#pragma unroll 1
-                                for (; t + 3u * kHalfNT < tasks0; t += 2u * kHalfNT)
+                                blk1 = blk0 + q_step0;
+                                lc1 = lc0 + r_step0;
+                                if (lc1 >= cols0)
                                 {
-                                    unsigned blk2 = 0u, lc2 = 0u;
-                                    step0(blk1, lc1, blk2, lc2);
-                                    consume_task(t, blk0, w0, sc0);
-                                    load_at0(blk2, lc2, w0, sc0);
-                                    blk0 = blk2;
-                                    lc0 = lc2;
-                                    unsigned blk3 = 0u, lc3 = 0u;
-                                    step0(blk0, lc0, blk3, lc3);
-                                    consume_task(t + kHalfNT, blk1, w1, sc1);
-                                    load_at0(blk3, lc3, w1, sc1);
-                                    blk1 = blk3;
-                                    lc1 = lc3;
+                                    lc1 -= cols0;
+                                    ++blk1;
                                 }
-                                const bool has_t2 = (t + 2u * kHalfNT < tasks0);
-                                unsigned blk2 = 0u, lc2 = 0u;
-                                if (has_t2)
-                                    step0(blk1, lc1, blk2, lc2);
-                                consume_task(t, blk0, w0, sc0);
-                                if (has_t2)
-                                    load_at0(blk2, lc2, w0, sc0);
-                                consume_task(t + kHalfNT, blk1, w1, sc1);
-                                if (has_t2)
-                                    consume_task(t + 2u * kHalfNT, blk2, w0, sc0);
+                                const std::uint32_t e1 = blk1 * n_cols + (s0 + lc1);
+                                w1 = full_hc_native::slcBufLoadInt4(pay_view, (e1 << 5) | (half_part << 4));
+                                sc1 = full_hc_native::slcBufLoadU16(sc_view, e1 << 1);
                             }
                         }
+                        if (has_mixed)
+                            qsaPublishSingleQ8FourLds(mv4, tid, shared.activation);
                         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
-                        qsaFoldAndPublishChunk<kThreads, true>(
-                            terms_lds, blocks, kb, cols0, s0, lds_floats, col_div0,
-                            split_q, proj.output, inv.Q, inv.fa_gate);
-                        if (s0 + max_chunk_cols < s1)
+
+                        if (total_c > 0u)
                         {
+                            using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
+                            const auto *act_lds = (const QSAQ8Block48 __attribute__((opencl_local)) *)(
+                                (const unsigned char __attribute__((opencl_local)) *)shared.activation);
+                            auto *terms_lds = (float __attribute__((opencl_local)) *)(
+                                (unsigned char __attribute__((opencl_local)) *)tile_lds);
+                            const unsigned kb = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(proj.k_partitions));
+                            const auto consume_task = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv)
+                            {
+                                const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local)) *>(
+                                    act_lds[blk].qs)[half_part];
+                                int d = 0;
+                                d = rocm_integer_contract::signedDot4(aq[0], wv.x, d);
+                                d = rocm_integer_contract::signedDot4(aq[1], wv.y, d);
+                                d = rocm_integer_contract::signedDot4(aq[2], wv.z, d);
+                                d = rocm_integer_contract::signedDot4(aq[3], wv.w, d);
+                                const int full = full_hc_native::prefixPairSumXor1(d);
+                                if (half_part == 0u)
+                                {
+                                    unsigned sv_u = sv;
+#if defined(__HIP_DEVICE_COMPILE__)
+                                    asm volatile("" : "+v"(sv_u));
+#endif
+                                    const float ws = __half2float(__ushort_as_half(static_cast<unsigned short>(sv_u)));
+                                    terms_lds[t] =
+                                        device_native_quantised_contract::singleScaleBlock(full, ws, act_lds[blk].scale);
+                                }
+                            };
+                            const auto load_at0 = [&](unsigned blk, unsigned lc, int4 &wv, unsigned short &sv)
+                            {
+                                const std::uint32_t e = blk * n_cols + (s0 + lc);
+                                wv = full_hc_native::slcBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
+                                sv = full_hc_native::slcBufLoadU16(sc_view, e << 1);
+                            };
+                            const auto step0 = [&](unsigned b, unsigned l, unsigned &bo, unsigned &lo)
+                            {
+                                bo = b + q_step0;
+                                lo = l + r_step0;
+                                if (lo >= cols0)
+                                {
+                                    lo -= cols0;
+                                    ++bo;
+                                }
+                            };
+                            if (has_t0)
+                            {
+                                if (!has_t1)
+                                {
+                                    consume_task(pair_id, blk0, w0, sc0);
+                                }
+                                else
+                                {
+                                    unsigned t = pair_id;
+#pragma unroll 1
+                                    for (; t + 3u * kHalfNT < tasks0; t += 2u * kHalfNT)
+                                    {
+                                        unsigned blk2 = 0u, lc2 = 0u;
+                                        step0(blk1, lc1, blk2, lc2);
+                                        consume_task(t, blk0, w0, sc0);
+                                        load_at0(blk2, lc2, w0, sc0);
+                                        blk0 = blk2;
+                                        lc0 = lc2;
+                                        unsigned blk3 = 0u, lc3 = 0u;
+                                        step0(blk0, lc0, blk3, lc3);
+                                        consume_task(t + kHalfNT, blk1, w1, sc1);
+                                        load_at0(blk3, lc3, w1, sc1);
+                                        blk1 = blk3;
+                                        lc1 = lc3;
+                                    }
+                                    const bool has_t2 = (t + 2u * kHalfNT < tasks0);
+                                    unsigned blk2 = 0u, lc2 = 0u;
+                                    if (has_t2)
+                                        step0(blk1, lc1, blk2, lc2);
+                                    consume_task(t, blk0, w0, sc0);
+                                    if (has_t2)
+                                        load_at0(blk2, lc2, w0, sc0);
+                                    consume_task(t + kHalfNT, blk1, w1, sc1);
+                                    if (has_t2)
+                                        consume_task(t + 2u * kHalfNT, blk2, w0, sc0);
+                                }
+                            }
                             llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
-                            qsaCompleteFlatQ8<kThreads, true>(
-                                proj, s0 + max_chunk_cols, s1, shared.activation, kHidden,
-                                tile_lds, lds_floats, split_q, inv.Q, inv.fa_gate);
+                            qsaFoldAndPublishChunk<kThreads, true>(
+                                terms_lds, blocks, kb, cols0, s0, lds_floats, col_div0,
+                                split_q, proj.output, inv.Q, inv.fa_gate);
+                            if (s0 + max_chunk_cols < s1)
+                            {
+                                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                                qsaCompleteFlatQ8<kThreads, true>(
+                                    proj, s0 + max_chunk_cols, s1, shared.activation, kHidden,
+                                    tile_lds, lds_floats, split_q, inv.Q, inv.fa_gate);
+                            }
                         }
+                    }
+                    else
+                    {
+                        if (has_mixed)
+                            qsaPublishSingleQ8FourLds(mv4, tid, shared.activation);
+                        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                        qsaCompleteFlatQ6K<kThreads, true>(
+                            proj, s0, s1, shared.activation, kHidden,
+                            tile_lds, lds_floats, split_q, inv.Q, inv.fa_gate);
                     }
                 }
                 else

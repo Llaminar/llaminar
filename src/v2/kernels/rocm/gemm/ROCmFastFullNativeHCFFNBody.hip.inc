@@ -2207,7 +2207,7 @@ struct FastLdsRegisterNormQ8Output {
  * @brief Compact, L1I-resident HC prefix adapter forwarding directly to the canonical
  *        split-injection + 2-wave-prefetched + ZeroGap-Up fullNativeHCFFNPrefix.
  */
-template<class Grid, bool CompactFastPath = false>
+template<class Grid, bool CompactFastPath = false, bool AllowIQ4NLHC = false>
 __device__ __forceinline__ void fastHCPrefixPhase(
     const FullNativeHCFFNPrefixArgs& prefix,
     Grid& grid,
@@ -2227,7 +2227,7 @@ __device__ __forceinline__ void fastHCPrefixPhase(
         __device__ __forceinline__ void sync() { syncEx(true); }
     };
     FastPrefixGridAdapter adapter{grid, 0u};
-    fullNativeHCFFNPrefix<FastPrefixGridAdapter, true, true, CompactFastPath>(
+    fullNativeHCFFNPrefix<FastPrefixGridAdapter, true, true, CompactFastPath, AllowIQ4NLHC>(
         prefix, adapter, local, dynamic_storage, dynamic_bytes);
 }
 
@@ -4808,7 +4808,9 @@ __device__ __forceinline__ void fastPhase3PreloadAndDown(
     unsigned p2_my_cohort)
 {
     (void)suffix;
-    static_assert((DownCB == 5u || DownCB == 7u || DownCB == 19u) && SharedDownCB == 19u);
+    static_assert((DownCB == 4u || DownCB == 5u || DownCB == 6u || DownCB == 7u || DownCB == 19u ||
+                   DownCB == kNativeQuantisedQ2_0Codebook) &&
+                  SharedDownCB == 19u);
     const unsigned tid = threadIdx.x;
     const unsigned bid = blockIdx.x;
     const unsigned gdim = gridDim.x;
@@ -4893,6 +4895,18 @@ __device__ __forceinline__ void fastPhase3PreloadAndDown(
                     meta0_s16 = full_hc_native::slcBufLoadU16(sc_v, idx0 << 1);
                     meta0_m16 = full_hc_native::slcBufLoadU16(mn_v, idx0 << 1);
                 }
+            } else if constexpr (DownCB == 4u || DownCB == 6u || DownCB == kNativeQuantisedQ2_0Codebook) {
+                if constexpr (DownCB == kNativeQuantisedQ2_0Codebook) {
+                    const std::uint64_t q2 = full_hc_native::slcBufLoadU64(pay_v, idx0 * 8u);
+                    w0.x = static_cast<int>(static_cast<std::uint32_t>(q2));
+                    w0.y = static_cast<int>(static_cast<std::uint32_t>(q2 >> 32));
+                } else {
+                    constexpr std::uint32_t kPayBytes = (DownCB == 6u) ? 20u : 16u;
+                    w0 = full_hc_native::slcBufLoadInt4(pay_v, idx0 * kPayBytes);
+                    if constexpr (DownCB == 6u)
+                        qh0 = full_hc_native::slcBufLoadU32(pay_v, idx0 * kPayBytes + 16u);
+                }
+                meta0_s16 = full_hc_native::slcBufLoadU16(sc_v, idx0 << 1);
             } else {
                 w0 = full_hc_native::slcBufLoadInt4(pay_v, idx0 * 32u);
                 w0_hi = full_hc_native::slcBufLoadInt4(pay_v, idx0 * 32u + 16u);
@@ -5109,6 +5123,88 @@ __device__ __forceinline__ void fastPhase3PreloadAndDown(
                     commit_blk(b, cons_direct_b(b, w0, qh0, meta0_s16, meta0_m16));
                     if (has1) commit_blk(b + 1u, cons_direct_b(b + 1u, w1, qh1, s1, m1));
                 }
+            } else if constexpr (DownCB == 4u || DownCB == 6u || DownCB == kNativeQuantisedQ2_0Codebook) {
+                const auto load_sym_b = [&](unsigned b, int4& wv, std::uint32_t& qhv, std::uint16_t& sv) {
+                    const std::uint32_t idx = b * p3_H + safe_col;
+                    if constexpr (DownCB == kNativeQuantisedQ2_0Codebook) {
+                        const std::uint64_t q2 = full_hc_native::slcBufLoadU64(pay_v, idx * 8u);
+                        wv.x = static_cast<int>(static_cast<std::uint32_t>(q2));
+                        wv.y = static_cast<int>(static_cast<std::uint32_t>(q2 >> 32));
+                    } else {
+                        constexpr std::uint32_t kPayBytes = (DownCB == 6u) ? 20u : 16u;
+                        wv = full_hc_native::slcBufLoadInt4(pay_v, idx * kPayBytes);
+                        if constexpr (DownCB == 6u)
+                            qhv = full_hc_native::slcBufLoadU32(pay_v, idx * kPayBytes + 16u);
+                    }
+                    sv = full_hc_native::slcBufLoadU16(sc_v, idx << 1);
+                };
+                const auto cons_sym_b = [&](unsigned b, int4 w, std::uint32_t qh_bits, std::uint16_t sv) -> float {
+                    const auto* q8_blk = d_q8 + base_q8 + b;
+                    const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
+                    const int4 a0 = ldsLoadInt4(a128, 0u);
+                    const int4 a1 = ldsLoadInt4(a128, 1u);
+                    const std::int32_t aa[8]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                    int d = 0;
+                    if constexpr (DownCB == 4u) {
+                        const std::uint32_t rw4[4]{
+                            static_cast<std::uint32_t>(w.x), static_cast<std::uint32_t>(w.y),
+                            static_cast<std::uint32_t>(w.z), static_cast<std::uint32_t>(w.w)};
+#pragma unroll
+                        for (unsigned g = 0u; g < 4u; ++g) {
+                            std::uint32_t lo = 0u, hi = 0u;
+                            fastDecodeNibbleLutWord<4u>(rw4[g], lo, hi);
+                            d = rocm_integer_contract::signedDot4(aa[g], static_cast<std::int32_t>(lo), d);
+                            d = rocm_integer_contract::signedDot4(aa[g + 4u], static_cast<std::int32_t>(hi), d);
+                        }
+                    } else if constexpr (DownCB == 6u) {
+                        const std::uint32_t rw4[4]{
+                            static_cast<std::uint32_t>(w.x), static_cast<std::uint32_t>(w.y),
+                            static_cast<std::uint32_t>(w.z), static_cast<std::uint32_t>(w.w)};
+#pragma unroll
+                        for (unsigned g = 0u; g < 4u; ++g) {
+                            const std::uint32_t hb_lo = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
+                            const std::uint32_t hb_hi = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
+                            const std::uint32_t vlo = (rw4[g] & 0x0F0F0F0Fu) | hb_lo;
+                            const std::uint32_t vhi = ((rw4[g] >> 4) & 0x0F0F0F0Fu) | hb_hi;
+                            d = rocm_integer_contract::signedDot4(
+                                aa[g], static_cast<std::int32_t>((vlo + 0x70707070u) ^ 0x80808080u), d);
+                            d = rocm_integer_contract::signedDot4(
+                                aa[g + 4u], static_cast<std::int32_t>((vhi + 0x70707070u) ^ 0x80808080u), d);
+                        }
+                    } else {
+                        const std::uint32_t w_lo = static_cast<std::uint32_t>(w.x);
+                        const std::uint32_t w_hi = static_cast<std::uint32_t>(w.y);
+#pragma unroll
+                        for (unsigned g = 0u; g < 8u; ++g) {
+                            const std::uint32_t bv = ((g < 4u ? w_lo : w_hi) >> ((g & 3u) * 8u)) & 0xFFu;
+                            const std::uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) |
+                                ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                            d = rocm_integer_contract::signedDot4(
+                                aa[g], static_cast<std::int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u), d);
+                        }
+                    }
+                    unsigned sv_u = sv;
+#if defined(__HIP_DEVICE_COMPILE__)
+                    asm volatile("" : "+v"(sv_u));
+#endif
+                    return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<DownCB>(
+                        d, 0, q8_blk->scale, static_cast<std::uint16_t>(sv_u), 0u, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
+                };
+                int4 w1{};
+                std::uint32_t qh1 = 0u;
+                std::uint16_t s1 = 0u;
+                unsigned b = 0u;
+#pragma unroll 1
+                for (; b + 2u < f_blocks; b += 2u) {
+                    load_sym_b(b + 1u, w1, qh1, s1);
+                    commit_blk(b, cons_sym_b(b, w0, qh0, meta0_s16));
+                    load_sym_b(b + 2u, w0, qh0, meta0_s16);
+                    commit_blk(b + 1u, cons_sym_b(b + 1u, w1, qh1, s1));
+                }
+                const bool has1 = (b + 1u < f_blocks);
+                if (has1) load_sym_b(b + 1u, w1, qh1, s1);
+                commit_blk(b, cons_sym_b(b, w0, qh0, meta0_s16));
+                if (has1) commit_blk(b + 1u, cons_sym_b(b + 1u, w1, qh1, s1));
             } else {
                 // DownCB == 19u (Q8_0): consume prefetched b=0 immediately, then b=1..f_blocks-1.
                 commit_blk(0u, cons_q8(w0, w0_hi, meta0_s16, d_q8 + base_q8));
@@ -5255,7 +5351,10 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
 
     FastWeightedGridBarrier grid{prefix.barrier_state};
     grid.validateEntry();
-    fastHCPrefixPhase<FastWeightedGridBarrier, CompactFastPath>(prefix, grid, shared.hc, dynamic_storage, dynamic_bytes);
+    constexpr bool kAllowIQ4NLHC = (GateCB == 4u || DownCB == 4u || SharedCB == 4u ||
+        GateCB == kFastDynamicCodebook || DownCB == kFastDynamicCodebook);
+    fastHCPrefixPhase<FastWeightedGridBarrier, CompactFastPath, kAllowIQ4NLHC>(
+        prefix, grid, shared.hc, dynamic_storage, dynamic_bytes);
 
     // After Barrier 3, ZERO prefix fields remain live (only `grid` = 2 SGPRs)!
     const unsigned tid = threadIdx.x;
@@ -5438,7 +5537,8 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
 
         const float4* gate_partials4 = reinterpret_cast<const float4*>(waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials)));
         if constexpr (CompactFastPath && !AllowExpanded &&
-                      (DownCB == 5u || DownCB == 7u || DownCB == 19u) && SharedDownCB == 19u) {
+                      (DownCB == 4u || DownCB == 5u || DownCB == 6u || DownCB == 7u || DownCB == 19u ||
+                       DownCB == kNativeQuantisedQ2_0Codebook) && SharedDownCB == 19u) {
             fastPhase3PreloadAndDown<DownCB, SharedDownCB>(
                 suffix, shared.ffn, decoder, d_q8, lds_completed, gate_partials4,
                 p3_H, p3_F, p3_S, routes, values, defer_shared_to_p2, p2_my_cohort);

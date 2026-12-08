@@ -87,8 +87,9 @@ namespace llaminar2::test
                 .dimensions = {128, 2560}, .type = format});
         };
         const auto complete_layer = [&](int layer, Format gate, Format up, Format down,
-                                         Format shared_down = Format::Q8_0, Format hc_up = Format::Q8_0) {
-            add(layer, "hc_ffn_down.weight", Format::Q8_0);
+                                         Format shared_down = Format::Q8_0, Format hc_up = Format::Q8_0,
+                                         Format hc_down = Format::Q8_0) {
+            add(layer, "hc_ffn_down.weight", hc_down);
             add(layer, "hc_ffn_up.weight", hc_up);
             add(layer, "ffn_gate_shexp.weight", Format::Q8_0);
             add(layer, "ffn_up_shexp.weight", Format::Q8_0);
@@ -105,15 +106,15 @@ namespace llaminar2::test
         complete_layer(5, Format::Q5_K, Format::Q5_K, Format::Q5_1);
         complete_layer(6, Format::Q4_K, Format::Q4_K, Format::Q5_1, Format::Q6_K);
         complete_layer(7, Format::Q4_K, Format::Q4_K, Format::Q5_1, Format::Q8_0, Format::Q6_K);
+        complete_layer(8, Format::IQ4_NL, Format::IQ4_NL, Format::IQ4_NL, Format::Q8_0, Format::IQ4_NL, Format::IQ4_NL);
         complete_layer(48, Format::Q4_K, Format::Q4_K, Format::Q5_1);
         const Qwen4ExpConfig config(model);
-        for (int layer = 0; layer < 9; ++layer)
+        for (int layer = 0; layer < 10; ++layer)
         {
             SCOPED_TRACE(layer);
-            // Layers 0..6 all have Q8_0 HC projections and NativeQuantised routed/shared experts
-            // (including mixed IQ2_S/IQ3_S/IQ4_NL/Q6_K and Q4_K/Q5_K/Q5_1). Layer 7 has Q6_K HC up,
-            // layer 8 has no weights, and layer 48 is a predictor block.
-            EXPECT_EQ(config.hasRetainedM1HCFFNSources(layer), layer < 7);
+            // Layers 0..6 (Q8_0 HC) and layer 8 (IQ4_NL HC down/up + IQ4_NL experts) are admitted;
+            // layer 7 has unsupported Q6_K HC up, layer 9 has no weights, and layer 48 is a predictor block.
+            EXPECT_EQ(config.hasRetainedM1HCFFNSources(layer), layer < 7 || layer == 8);
         }
         EXPECT_FALSE(config.hasRetainedM1HCFFNSources(48));
     }

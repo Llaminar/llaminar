@@ -297,7 +297,8 @@ void replayFullNativeHCFFN(DeviceId device,int member,ILocalTPContext& tp,std::b
     FullProductionHCProbe mode,FullProductionHCStorageReuse storage_reuse=FullProductionHCStorageReuse::Distinct,
     unsigned expected_groups=0,bool timing=false,
     FullProductionHCObservation observation=FullProductionHCObservation::ObservedAll,
-    RealRetainedTPSourceWindow* original_window=nullptr)
+    RealRetainedTPSourceWindow* original_window=nullptr,
+    const QuantizedVerifierFormatCase* hc_quantized=nullptr)
 {
     require(device.is_rocm()&&tp.degree()==1&&member==0&&shape.hidden==2560&&mode!=FullProductionHCProbe::Disabled,
         "full production replay uses its explicit ordinary original M1 local source");
@@ -387,6 +388,9 @@ void replayFullNativeHCFFN(DeviceId device,int member,ILocalTPContext& tp,std::b
                 std::memcpy(p.gain->mutable_data(),gain->raw_data(),K*sizeof(float));
                 TransferEngine::prepareDeviceInput(p.gain.get(),device,stream);
                 require(completion.join(),"retire original real HC gain publication");
+            } else if(hc_quantized) {
+                p.down_source=hc_quantized->create({R,K},864411u);
+                p.up_source=hc_quantized->create({K,R},864412u);
             } else {
                 p.down_source=TestTensorFactory::createQ8_0Random({R,K},864411u);
                 p.up_source=TestTensorFactory::createQ8_0Random({K,R},864412u);
