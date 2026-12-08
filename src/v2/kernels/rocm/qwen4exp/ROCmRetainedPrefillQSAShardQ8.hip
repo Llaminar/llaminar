@@ -27,4 +27,10 @@ const void *getPLEKernelFnQ8(bool short_chunk) noexcept
         ? reinterpret_cast<const void *>(&rocmRetainedPrefillPLEKernel<QSAKernelMode::Q8Only, true>)
         : reinterpret_cast<const void *>(&rocmRetainedPrefillPLEKernel<QSAKernelMode::Q8Only, false>);
 }
+const void *getPLEKernelFnFloat(bool short_chunk) noexcept
+{
+    return short_chunk
+        ? reinterpret_cast<const void *>(&rocmRetainedPrefillPLEKernel<QSAKernelMode::FloatFast, true>)
+        : reinterpret_cast<const void *>(&rocmRetainedPrefillPLEKernel<QSAKernelMode::FloatFast, false>);
+}
 } // namespace llaminar2::rocm::retained_prefill_qsa::detail

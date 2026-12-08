@@ -1002,7 +1002,10 @@ namespace
         int split_k, int tile_begin, int tile_end, int row_cap,
         const PrefillQSAPreInvocation *kv_inv = nullptr,
         int kv_old_head = 0,
-        int a_bpr_stride = 0)
+        int a_bpr_stride = 0,
+        void *dyn_scr = nullptr,
+        unsigned dyn_slot = 0u,
+        int *carry_tile = nullptr)
     {
         constexpr int Rows = 64, Cols = 64, Words = 8, BPT = 2;
         const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(N));
@@ -1016,7 +1019,9 @@ namespace
         const unsigned qCols = SplitQGate ? __builtin_amdgcn_readfirstlane(nCols >> 1) : nCols;
 
         #pragma unroll 1
-        for (int gtile = static_cast<int>(blockIdx.x); gtile < tile_end; gtile += static_cast<int>(gridDim.x))
+        for (int gtile = (dyn_scr && carry_tile) ? *carry_tile : static_cast<int>(blockIdx.x);
+             gtile < tile_end;
+             (([&]() __attribute__((always_inline)) { gtile = dyn_scr ? fetchNextDynTile(dyn_scr, dyn_slot, &smem.q8_gemm.sA[0].b0[0][0]) : (gtile + static_cast<int>(gridDim.x)); if (dyn_scr && carry_tile) *carry_tile = gtile; })()))
         {
             if (gtile < tile_begin) continue;
             const unsigned tile = static_cast<unsigned>(gtile - tile_begin);
@@ -1278,7 +1283,7 @@ namespace
                     }
                 }
             }
-            __syncthreads();
+            if (!dyn_scr) __syncthreads();
         }
     }
 
@@ -1571,15 +1576,890 @@ namespace
         int split_k, int tile_begin, int tile_end, int row_cap,
         const PrefillQSAPreInvocation *kv_inv = nullptr,
         int kv_old_head = 0,
-        int a_bpr_stride = 0)
+        int a_bpr_stride = 0,
+        void *dyn_scr = nullptr,
+        unsigned dyn_slot = 0u,
+        int *carry_tile = nullptr)
     {
         if constexpr (ShortChunk)
             phaseQ8Gemm32x64K2<SplitQGate, DirectFP16V>(smem, a_q8, a_scales, W, dst_primary, dst_gate,
                 M, N, K, split_k, tile_begin, tile_end, row_cap, kv_inv, kv_old_head);
         else
             phaseQ8Gemm64x64<SplitQGate, DirectFP16V, NtOut>(smem, a_q8, a_scales, W, dst_primary, dst_gate,
-                M, N, K, split_k, tile_begin, tile_end, row_cap, kv_inv, kv_old_head, a_bpr_stride);
+                M, N, K, split_k, tile_begin, tile_end, row_cap, kv_inv, kv_old_head, a_bpr_stride,
+                dyn_scr, dyn_slot, carry_tile);
     }
+
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q6K) && LLAMINAR_PREFILL_QSA_ENABLE_Q6K
+    /** @brief Private 64x64 BPT=2 Q6_K GEMM with padded A row stride, integer dynamic tile queue, and optional NT store. */
+    template <bool SplitQGate = false>
+    __device__ __forceinline__ void phaseQSAQ6KGemm64x64Dyn(
+        void *__restrict__ raw_smem,
+        const int8_t *__restrict__ a_q8,
+        const float *__restrict__ a_scales,
+        const DeviceNativeQuantisedMatrixDesc &W,
+        float *__restrict__ dst_primary,
+        float *__restrict__ dst_gate,
+        int M, int N, int K,
+        int split_k, int tile_begin, int tile_end, int total_m_stride,
+        int custom_bid = -1, int custom_gdim = -1,
+        void *dyn_scr = nullptr, unsigned dyn_slot = 0u, int *carry_tile = nullptr,
+        int a_bpr_stride = 0, bool nt_out = false)
+    {
+        using namespace prefill_fast_q6k;
+        auto &q6 = *reinterpret_cast<Q6KGemm64x64Shared *>(raw_smem);
+        constexpr int BM = 64, BN = 64, BPT = 2;
+        const unsigned uM = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(M));
+        const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(N));
+        const unsigned kBlocks = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(K >> 5));
+        const unsigned aBpr = __builtin_amdgcn_readfirstlane(
+            static_cast<unsigned>((a_bpr_stride > 0) ? a_bpr_stride : (K >> 5)));
+        const bool use_nt = (__builtin_amdgcn_readfirstlane(nt_out ? 1 : 0) != 0);
+        const unsigned mTiles = __builtin_amdgcn_readfirstlane((uM + BM - 1u) >> 6);
+        const unsigned nTiles = __builtin_amdgcn_readfirstlane((nCols + BN - 1u) >> 6);
+        const unsigned mnTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles);
+        const unsigned sk = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(split_k));
+        const unsigned qCols = (SplitQGate || dst_gate != nullptr) ? __builtin_amdgcn_readfirstlane(nCols >> 1) : nCols;
+
+        const auto *ap_s = prefill_fast_q6k::readfirstlanePtr(a_q8);
+        const auto *as_s = prefill_fast_q6k::readfirstlanePtr(a_scales);
+        const auto *wp_s = prefill_fast_q6k::readfirstlanePtr(W.payload);
+        const auto *ws_s = prefill_fast_q6k::readfirstlanePtr(W.scales);
+        const auto *wm_s = prefill_fast_q6k::readfirstlanePtr(W.mins);
+        const std::uint8_t layout = prefill_fast_q6k::loadUniformMetadataLayout(W);
+        const bool q6_coded = (::llaminar2::nativeQuantisedLayoutRepresentation(layout) ==
+                               ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        const std::uint32_t q6_phase = ::llaminar2::nativeQuantisedLayoutPhase(layout);
+
+#if defined(__GFX9__)
+        // Populate 256-entry qh_byte -> 4x signed high-nibble {0xE0,0xF0,0x00,0x10} LUT once per phase (0 HBM reads).
+        {
+            const std::uint32_t lt = static_cast<std::uint32_t>(prefill_fast_q6k::freshTid());
+            constexpr std::uint32_t kLut4 = 0x1000F0E0u;
+            q6.sQhLut[lt] = ((kLut4 >> ((lt & 3u) * 8u)) & 0xFFu) |
+                            (((kLut4 >> (((lt >> 2u) & 3u) * 8u)) & 0xFFu) << 8u) |
+                            (((kLut4 >> (((lt >> 4u) & 3u) * 8u)) & 0xFFu) << 16u) |
+                            (((kLut4 >> (((lt >> 6u) & 3u) * 8u)) & 0xFFu) << 24u);
+            __syncthreads();
+        }
+#endif
+
+        const int eff_bid = (custom_bid >= 0) ? custom_bid : static_cast<int>(blockIdx.x);
+        const int eff_gdim = (custom_gdim > 0) ? custom_gdim : static_cast<int>(gridDim.x);
+        #pragma unroll 1
+        for (int gtile = (dyn_scr && carry_tile) ? *carry_tile : eff_bid;
+             gtile < tile_end;
+             (([&]() __attribute__((always_inline)) { gtile = dyn_scr ? fetchNextDynTile(dyn_scr, dyn_slot, &q6.sA[0][0]) : (gtile + eff_gdim); if (dyn_scr && carry_tile) *carry_tile = gtile; })()))
+        {
+            if (gtile < tile_begin) continue;
+            const unsigned tile = static_cast<unsigned>(gtile - tile_begin);
+            const unsigned sk_id = __builtin_amdgcn_readfirstlane((sk > 1u && mnTiles > 0u) ? (tile / mnTiles) : 0u);
+            const unsigned mn = __builtin_amdgcn_readfirstlane((sk > 1u && mnTiles > 0u) ? (tile - sk_id * mnTiles) : tile);
+            const unsigned rowBase = __builtin_amdgcn_readfirstlane((mn % mTiles) * BM);
+            const unsigned colBase = __builtin_amdgcn_readfirstlane((mn / mTiles) * BN);
+            const unsigned kBegin = __builtin_amdgcn_readfirstlane((kBlocks * sk_id) / sk);
+            const unsigned kEnd   = __builtin_amdgcn_readfirstlane((kBlocks * (sk_id + 1u)) / sk);
+            if (kBegin >= kEnd) continue;
+            const bool mFull = (rowBase + BM <= uM);
+            const bool nFull = (colBase + BN <= nCols);
+
+            // In-flight prefetch regs (unconditionally written in both arms -> ZERO loop-carried PHIs, ZERO vmcnt(0) in issue()!):
+            //   tf < 128 (A): v0, v1 = 32B Q8, sc_raw = FP32 scale bits.
+            //   tf >= 128 (W): v0 = {ql0..3}, v1 = {qh_lo, qh_hi, ws_u16, wm_u16}.
+            // XORing threadIdx.x with (blockIdx.x & 1) << 7 balances Q6_K stage(W) 50/50 across SIMDs 0..1 and 2..3!
+            const int aw_flip = (__builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x)) & 1) << 7;
+            uint4 v0{}, v1{};
+            std::uint32_t sc_or_base = 0u; // t < 128: FP32 A scale bits; t >= 128: cached FP32 Q6_K superblock d bits!
+
+            auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
+                const int t = prefill_fast_q6k::freshTid() ^ aw_flip;
+                const bool kFull = __builtin_amdgcn_readfirstlane((blkBase + 1u < kEnd) ? 1 : 0) != 0;
+                if (t < 128)
+                {
+                    const int bp = t & 1;
+                    const int idx64 = t >> 1;
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                    const unsigned gm = rowBase + static_cast<unsigned>(idx64);
+                    // Separate wave-uniform interior arm prevents LLVM from emitting unconditional
+                    // v_mov_b32 0 + s_waitcnt vmcnt(0) before prefetch loads on every K-iteration!
+                    if (__builtin_expect(kFull && mFull, 1))
+                    {
+                        const std::uint32_t ab = gm * aBpr + gb;
+                        const std::uint32_t aoff = ab * 32u;
+                        v0 = prefill_fast_q6k::loadSAddrU4(ap_s, aoff);
+                        v1 = prefill_fast_q6k::loadSAddrU4(ap_s, aoff + 16u);
+                        sc_or_base = prefill_fast_q6k::loadSAddrU32(as_s, ab * 4u);
+                    }
+                    else if (gb < kEnd && gm < uM)
+                    {
+                        const std::uint32_t ab = gm * aBpr + gb;
+                        const std::uint32_t aoff = ab * 32u;
+                        v0 = prefill_fast_q6k::loadSAddrU4(ap_s, aoff);
+                        v1 = prefill_fast_q6k::loadSAddrU4(ap_s, aoff + 16u);
+                        sc_or_base = prefill_fast_q6k::loadSAddrU32(as_s, ab * 4u);
+                    }
+                    else
+                    {
+                        v0 = make_uint4(0u, 0u, 0u, 0u);
+                        v1 = make_uint4(0u, 0u, 0u, 0u);
+                        sc_or_base = 0u;
+                    }
+                }
+                else
+                {
+                    const int lw = t - 128;
+                    const int bp = lw >> 6;
+                    const int idx64 = lw & 63;
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                    const unsigned gn = colBase + static_cast<unsigned>(idx64);
+                    if (__builtin_expect(kFull && nFull, 1))
+                    {
+                        const std::uint32_t wb = gb * nCols + gn;
+                        const std::uint32_t woff = (wb << 4u) + (wb << 3u);
+                        const std::uint32_t cur_sb = (gb + q6_phase) >> 3u;
+                        const bool load_d = (!q6_coded) || (blkBase == kBegin) || (((gb + q6_phase) & 7u) < 2u);
+                        v0 = loadSAddrU4Align4(wp_s, woff);
+                        const uint2 qh01 = loadSAddrU2(wp_s, woff + 16u);
+                        const std::uint32_t ws_val = prefill_fast_q6k::loadSAddrU16(ws_s, wb * 2u);
+                        std::uint32_t wm_val = 0u;
+                        if (load_d)
+                        {
+                            const std::uint32_t m_idx = q6_coded ? (cur_sb * nCols + gn) : wb;
+                            wm_val = prefill_fast_q6k::loadSAddrU16(wm_s, m_idx * 2u);
+                        }
+                        v1 = make_uint4(qh01.x, qh01.y, ws_val, wm_val);
+                    }
+                    else if (gb < kEnd && gn < nCols)
+                    {
+                        const std::uint32_t wb = gb * nCols + gn;
+                        const std::uint32_t woff = (wb << 4u) + (wb << 3u);
+                        const std::uint32_t cur_sb = (gb + q6_phase) >> 3u;
+                        const bool load_d = (!q6_coded) || (blkBase == kBegin) || (((gb + q6_phase) & 7u) < 2u);
+                        v0 = loadSAddrU4Align4(wp_s, woff);
+                        const uint2 qh01 = loadSAddrU2(wp_s, woff + 16u);
+                        const std::uint32_t ws_val = prefill_fast_q6k::loadSAddrU16(ws_s, wb * 2u);
+                        std::uint32_t wm_val = 0u;
+                        if (load_d)
+                        {
+                            const std::uint32_t m_idx = q6_coded ? (cur_sb * nCols + gn) : wb;
+                            wm_val = prefill_fast_q6k::loadSAddrU16(wm_s, m_idx * 2u);
+                        }
+                        v1 = make_uint4(qh01.x, qh01.y, ws_val, wm_val);
+                    }
+                    else
+                    {
+                        v0 = make_uint4(0u, 0u, 0u, 0u);
+                        v1 = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            };
+
+            auto stage = [&](int buf, unsigned blkBase) __attribute__((always_inline)) {
+                const int t = prefill_fast_q6k::freshTid() ^ aw_flip;
+                auto *sB32 = reinterpret_cast<std::int32_t (*)[16][64]>(q6.sB);
+                auto *sAsF = reinterpret_cast<float (*)[2][80]>(q6.sAs);
+                auto *sBsLoF = reinterpret_cast<float (*)[2][64]>(q6.sBsLo);
+                auto *sBsHiF = reinterpret_cast<float (*)[2][64]>(q6.sBsHi);
+                if (t < 128)
+                {
+                    const int bp = t & 1;
+                    const int idx64 = t >> 1;
+                    auto *sA32 = reinterpret_cast<std::int32_t (*)[64]>(q6.sA[buf][bp].rows);
+                    sA32[0][idx64] = static_cast<std::int32_t>(v0.x);
+                    sA32[1][idx64] = static_cast<std::int32_t>(v0.y);
+                    sA32[2][idx64] = static_cast<std::int32_t>(v0.z);
+                    sA32[3][idx64] = static_cast<std::int32_t>(v0.w);
+                    sA32[4][idx64] = static_cast<std::int32_t>(v1.x);
+                    sA32[5][idx64] = static_cast<std::int32_t>(v1.y);
+                    sA32[6][idx64] = static_cast<std::int32_t>(v1.z);
+                    sA32[7][idx64] = static_cast<std::int32_t>(v1.w);
+                    sAsF[buf][bp][idx64] = __uint_as_float(sc_or_base);
+                }
+                else
+                {
+                    const int lw = t - 128;
+                    const int bp = lw >> 6;
+                    const int idx64 = lw & 63;
+                    const int kg = bp * 8;
+                    const std::uint32_t qh_lo = v1.x;
+                    const std::uint32_t qh_hi = v1.y;
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                    const bool load_d = (!q6_coded) || (blkBase == kBegin) || (((gb + q6_phase) & 7u) < 2u);
+                    const std::uint16_t c16 = static_cast<std::uint16_t>(q6_coded ? v1.z : v1.w);
+                    if (load_d)
+                    {
+                        const std::uint16_t d16 = static_cast<std::uint16_t>(q6_coded ? v1.w : v1.z);
+                        sc_or_base = __float_as_uint(__half2float(__ushort_as_half(d16)));
+                    }
+                    const float base_f = __uint_as_float(sc_or_base);
+                    sBsLoF[buf][bp][idx64] = base_f * static_cast<float>(static_cast<std::int8_t>(c16 & 0xFFu));
+                    sBsHiF[buf][bp][idx64] = base_f * static_cast<float>(static_cast<std::int8_t>(c16 >> 8u));
+#if defined(__GFX9__)
+                    // Batch all 8 1-cycle LDS qh LUT gathers up front -> saturates LDS pipes, 0B spills at 72 VGPRs!
+                    const std::uint32_t h0 = q6.sQhLut[qh_lo & 0xFFu];
+                    const std::uint32_t h1 = q6.sQhLut[(qh_lo >> 8u) & 0xFFu];
+                    const std::uint32_t h2 = q6.sQhLut[(qh_lo >> 16u) & 0xFFu];
+                    const std::uint32_t h3 = q6.sQhLut[qh_lo >> 24u];
+                    const std::uint32_t h4 = q6.sQhLut[qh_hi & 0xFFu];
+                    const std::uint32_t h5 = q6.sQhLut[(qh_hi >> 8u) & 0xFFu];
+                    const std::uint32_t h6 = q6.sQhLut[(qh_hi >> 16u) & 0xFFu];
+                    const std::uint32_t h7 = q6.sQhLut[qh_hi >> 24u];
+                    sB32[buf][kg + 0][idx64] = static_cast<std::int32_t>((v0.x & 0x0F0F0F0Fu) | h0);
+                    sB32[buf][kg + 1][idx64] = static_cast<std::int32_t>((v0.y & 0x0F0F0F0Fu) | h1);
+                    sB32[buf][kg + 2][idx64] = static_cast<std::int32_t>((v0.z & 0x0F0F0F0Fu) | h2);
+                    sB32[buf][kg + 3][idx64] = static_cast<std::int32_t>((v0.w & 0x0F0F0F0Fu) | h3);
+                    sB32[buf][kg + 4][idx64] = static_cast<std::int32_t>(((v0.x >> 4u) & 0x0F0F0F0Fu) | h4);
+                    sB32[buf][kg + 5][idx64] = static_cast<std::int32_t>(((v0.y >> 4u) & 0x0F0F0F0Fu) | h5);
+                    sB32[buf][kg + 6][idx64] = static_cast<std::int32_t>(((v0.z >> 4u) & 0x0F0F0F0Fu) | h6);
+                    sB32[buf][kg + 7][idx64] = static_cast<std::int32_t>(((v0.w >> 4u) & 0x0F0F0F0Fu) | h7);
+#else
+                    sB32[buf][kg + 0][idx64] = decodeQ6WordFromQh<0>(v0.x, qh_lo);
+                    sB32[buf][kg + 4][idx64] = decodeQ6WordFromQh<0>(v0.x >> 4u, qh_hi);
+                    sB32[buf][kg + 1][idx64] = decodeQ6WordFromQh<1>(v0.y, qh_lo);
+                    sB32[buf][kg + 5][idx64] = decodeQ6WordFromQh<1>(v0.y >> 4u, qh_hi);
+                    sB32[buf][kg + 2][idx64] = decodeQ6WordFromQh<2>(v0.z, qh_lo);
+                    sB32[buf][kg + 6][idx64] = decodeQ6WordFromQh<2>(v0.z >> 4u, qh_hi);
+                    sB32[buf][kg + 3][idx64] = decodeQ6WordFromQh<3>(v0.w, qh_lo);
+                    sB32[buf][kg + 7][idx64] = decodeQ6WordFromQh<3>(v0.w >> 4u, qh_hi);
+#endif
+                }
+            };
+
+            float acc[4][4]{};
+            issue(kBegin);
+            stage(0, kBegin);
+            __syncthreads();
+            int cur = 0;
+
+            #pragma unroll 1
+            for (unsigned gb = kBegin; gb < kEnd; gb += 2u)
+            {
+                const bool hasNext = (gb + 2u < kEnd);
+                if (hasNext) issue(gb + 2u);
+                const int tc = prefill_fast_q6k::freshTid();
+                const int mr4 = tc & 15;
+                const int nc4 = tc >> 4;
+                auto doSlot = [&](int s) __attribute__((always_inline)) {
+                    if (gb + static_cast<unsigned>(s) >= kEnd) return;
+#if defined(__GFX9__)
+                    // Continuous g=0..7 SW-pipelined 4x4 direct epilogue: 72 VGPRs (0B spills!), ~22 TFLOP/s, 0-ULP exact!
+                    int4 av = q6.sA[cur][s].rows[0][mr4];
+                    int4 bv = q6.sB[cur][s * 8 + 0][nc4];
+                    float4 as4{}, bs_lo4{}, bs_hi4{};
+                    {
+                        std::int32_t d[4][4];
+                        #pragma unroll
+                        for (int g = 0; g < 4; ++g)
+                        {
+                            const int4 an = q6.sA[cur][s].rows[g + 1][mr4];
+                            const int4 bn = q6.sB[cur][s * 8 + g + 1][nc4];
+                            if (g == 3)
+                            {
+                                bs_lo4 = q6.sBsLo[cur][s][nc4];
+                                as4 = q6.sAs[cur][s][mr4];
+                            }
+                            const std::int32_t a4[4] = {av.x, av.y, av.z, av.w};
+                            const std::int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                #pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    d[i][j] = (g == 0)
+                                        ? rocm_integer_contract::signedDot4(a4[i], b4[j], 0)
+                                        : rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
+                            av = an;
+                            bv = bn;
+                        }
+                        const float b_lo[4] = {bs_lo4.x, bs_lo4.y, bs_lo4.z, bs_lo4.w};
+                        const float af[4] = {as4.x, as4.y, as4.z, as4.w};
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                acc[i][j] = fmaf(af[i] * b_lo[j], static_cast<float>(d[i][j]), acc[i][j]);
+                    }
+                    {
+                        std::int32_t d[4][4];
+                        #pragma unroll
+                        for (int g = 4; g < 8; ++g)
+                        {
+                            int4 an{}, bn{};
+                            if (g < 7)
+                            {
+                                an = q6.sA[cur][s].rows[g + 1][mr4];
+                                bn = q6.sB[cur][s * 8 + g + 1][nc4];
+                            }
+                            else
+                            {
+                                bs_hi4 = q6.sBsHi[cur][s][nc4];
+                            }
+                            const std::int32_t a4[4] = {av.x, av.y, av.z, av.w};
+                            const std::int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                #pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    d[i][j] = (g == 4)
+                                        ? rocm_integer_contract::signedDot4(a4[i], b4[j], 0)
+                                        : rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
+                            av = an;
+                            bv = bn;
+                        }
+                        const float b_hi[4] = {bs_hi4.x, bs_hi4.y, bs_hi4.z, bs_hi4.w};
+                        const float af[4] = {as4.x, as4.y, as4.z, as4.w};
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                acc[i][j] = fmaf(af[i] * b_hi[j], static_cast<float>(d[i][j]), acc[i][j]);
+                    }
+#else
+                    const float4 bs_lo4 = q6.sBsLo[cur][s][nc4];
+                    const float4 bs_hi4 = q6.sBsHi[cur][s][nc4];
+                    const float4 as4 = q6.sAs[cur][s][mr4];
+                    const float b_lo[4] = {bs_lo4.x, bs_lo4.y, bs_lo4.z, bs_lo4.w};
+                    const float b_hi[4] = {bs_hi4.x, bs_hi4.y, bs_hi4.z, bs_hi4.w};
+                    const float af[4] = {as4.x, as4.y, as4.z, as4.w};
+                    #pragma unroll
+                    for (int rp = 0; rp < 2; ++rp)
+                    {
+                        const int r0 = rp * 2;
+                        std::int32_t d[2][4];
+                        #pragma unroll
+                        for (int g = 0; g < 4; ++g)
+                        {
+                            const int2 av2 = reinterpret_cast<const int2 *>(&q6.sA[cur][s].rows[g][mr4])[rp];
+                            const int4 bv = q6.sB[cur][s * 8 + g][nc4];
+                            const std::int32_t a2[2] = {av2.x, av2.y};
+                            const std::int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
+                            #pragma unroll
+                            for (int i = 0; i < 2; ++i)
+                                #pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    d[i][j] = (g == 0)
+                                        ? rocm_integer_contract::signedDot4(a2[i], b4[j], 0)
+                                        : rocm_integer_contract::signedDot4(a2[i], b4[j], d[i][j]);
+                        }
+                        float lo_f[2][4];
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                lo_f[i][j] = device_fp32_contract::multiply(b_lo[j], static_cast<float>(d[i][j]));
+
+                        #pragma unroll
+                        for (int g = 4; g < 8; ++g)
+                        {
+                            const int2 av2 = reinterpret_cast<const int2 *>(&q6.sA[cur][s].rows[g][mr4])[rp];
+                            const int4 bv = q6.sB[cur][s * 8 + g][nc4];
+                            const std::int32_t a2[2] = {av2.x, av2.y};
+                            const std::int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
+                            #pragma unroll
+                            for (int i = 0; i < 2; ++i)
+                                #pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    d[i][j] = (g == 4)
+                                        ? rocm_integer_contract::signedDot4(a2[i], b4[j], 0)
+                                        : rocm_integer_contract::signedDot4(a2[i], b4[j], d[i][j]);
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                            {
+                                const float paired = device_fp32_contract::add(
+                                    lo_f[i][j],
+                                    device_fp32_contract::multiply(b_hi[j], static_cast<float>(d[i][j])));
+                                acc[r0 + i][j] = device_fp32_contract::add(
+                                    acc[r0 + i][j], device_fp32_contract::multiply(af[r0 + i], paired));
+                            }
+                    }
+#endif
+                };
+                doSlot(0);
+                doSlot(1);
+                if (hasNext) { cur ^= 1; stage(cur, gb + 2u); __syncthreads(); }
+            }
+
+            {
+                const int te = prefill_fast_q6k::freshTid();
+                const int lr = (te & 15) * 4;
+                const int lc = (te >> 4) * 4;
+                if (SplitQGate || dst_gate != nullptr)
+                {
+                    const unsigned head = colBase >> 9;
+                    const unsigned within = colBase & 511u;
+                    const bool is_gate = (within >= 256u);
+                    const unsigned dst_col = head * 256u + (is_gate ? (within - 256u) : within) + static_cast<unsigned>(lc);
+                    float *base_dst = is_gate ? dst_gate : dst_primary;
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const unsigned gr = rowBase + static_cast<unsigned>(lr + r);
+                        if (mFull || gr < uM)
+                            {
+                                using f32x4 = float __attribute__((ext_vector_type(4)));
+                                float *p_out = base_dst + static_cast<std::size_t>(gr) * qCols + dst_col;
+                                if (use_nt)
+                                    __builtin_nontemporal_store(f32x4{acc[r][0], acc[r][1], acc[r][2], acc[r][3]}, reinterpret_cast<f32x4 *>(p_out));
+                                else
+                                    *reinterpret_cast<float4 *>(p_out) = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+                            }
+                    }
+                }
+                else
+                {
+                    const unsigned gc = colBase + static_cast<unsigned>(lc);
+                    float *plane = dst_primary + static_cast<std::size_t>(sk_id) * static_cast<std::size_t>(total_m_stride) * nCols;
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const unsigned gr = rowBase + static_cast<unsigned>(lr + r);
+                        if (mFull || gr < uM)
+                        {
+                            float *row_dst = plane + static_cast<std::size_t>(gr) * nCols;
+                            if (nFull || gc + 3u < nCols)
+                            {
+                                using f32x4 = float __attribute__((ext_vector_type(4)));
+                                if (use_nt)
+                                    __builtin_nontemporal_store(f32x4{acc[r][0], acc[r][1], acc[r][2], acc[r][3]}, reinterpret_cast<f32x4 *>(row_dst + gc));
+                                else
+                                    *reinterpret_cast<float4 *>(row_dst + gc) = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+                            }
+                            else
+                            {
+                                #pragma unroll
+                                for (int c = 0; c < 4; ++c)
+                                    if (gc + static_cast<unsigned>(c) < nCols) row_dst[gc + c] = acc[r][c];
+                            }
+                        }
+                    }
+                }
+            }
+            if (!dyn_scr) __syncthreads();
+        }
+    }
+#endif
+
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q45K) && LLAMINAR_PREFILL_QSA_ENABLE_Q45K
+    /** @brief Private 64x64 BPT=2 dense GEMM (Q5_K/Q4_K/IQ4_NL) with padded A stride, integer dynamic queue, and optional NT store. */
+    template <int CB, bool SplitQGate = false>
+    __device__ __forceinline__ void phaseQSAFastDenseGemm64x64Dyn(
+        void *__restrict__ raw_smem,
+        const int8_t *__restrict__ a_q8,
+        const float *__restrict__ a_scales,
+        const DeviceNativeQuantisedMatrixDesc &W,
+        float *__restrict__ dst_primary,
+        float *__restrict__ dst_gate,
+        int M, int N, int K,
+        int split_k, int tile_begin, int tile_end, int total_m_stride,
+        void *dyn_scr = nullptr, unsigned dyn_slot = 0u, int *carry_tile = nullptr,
+        int a_bpr_stride = 0, bool nt_out = false)
+    {
+        using namespace prefill_fast_dense;
+        static_assert(CB == 4 || CB == 5 || CB == 7);
+        constexpr bool kAsym = (CB == 5 || CB == 7);
+        auto &sm = *reinterpret_cast<DenseGemm64x64Shared *>(raw_smem);
+        constexpr int BM = 64, BN = 64;
+        const unsigned uM = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(M));
+        const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(N));
+        const unsigned kBlocks = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(K >> 5));
+        const unsigned aBpr = __builtin_amdgcn_readfirstlane(
+            static_cast<unsigned>((a_bpr_stride > 0) ? a_bpr_stride : (K >> 5)));
+        const bool use_nt = (__builtin_amdgcn_readfirstlane(nt_out ? 1 : 0) != 0);
+        const unsigned mTiles = __builtin_amdgcn_readfirstlane((uM + BM - 1u) >> 6);
+        const unsigned sk = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(split_k));
+        const unsigned qCols = (SplitQGate || dst_gate != nullptr) ? __builtin_amdgcn_readfirstlane(nCols >> 1) : nCols;
+
+        const auto *ap_s = prefill_fast_dense::readfirstlanePtr(a_q8);
+        const auto *as_s = prefill_fast_dense::readfirstlanePtr(a_scales);
+        const auto *wp_s = prefill_fast_dense::readfirstlanePtr(W.payload);
+        const auto *ws_s = prefill_fast_dense::readfirstlanePtr(W.scales);
+        const auto *wm_s = prefill_fast_dense::readfirstlanePtr(W.mins);
+        const std::uint8_t layout = prefill_fast_dense::loadUniformMetadataLayout(W);
+        const bool coded = kAsym && (::llaminar2::nativeQuantisedLayoutRepresentation(layout) ==
+                                     ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        const std::uint32_t sb_phase = ::llaminar2::nativeQuantisedLayoutPhase(layout);
+        const std::uint32_t code_bshift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(layout);
+
+        #pragma unroll 1
+        for (int gtile = (dyn_scr && carry_tile) ? *carry_tile : static_cast<int>(blockIdx.x);
+             gtile < tile_end;
+             (([&]() __attribute__((always_inline)) { gtile = dyn_scr ? fetchNextDynTile(dyn_scr, dyn_slot, &sm.sA[0][0]) : (gtile + static_cast<int>(gridDim.x)); if (dyn_scr && carry_tile) *carry_tile = gtile; })()))
+        {
+            if (gtile < tile_begin) continue;
+            const unsigned tile = static_cast<unsigned>(gtile - tile_begin);
+            const unsigned sk_id = __builtin_amdgcn_readfirstlane(sk > 1u ? (tile % sk) : 0u);
+            const unsigned mn = __builtin_amdgcn_readfirstlane(sk > 1u ? (tile / sk) : tile);
+            const unsigned rowBase = __builtin_amdgcn_readfirstlane((mn % mTiles) * BM);
+            const unsigned colBase = __builtin_amdgcn_readfirstlane((mn / mTiles) * BN);
+            const unsigned kBegin = __builtin_amdgcn_readfirstlane((kBlocks * sk_id) / sk);
+            const unsigned kEnd   = __builtin_amdgcn_readfirstlane((kBlocks * (sk_id + 1u)) / sk);
+            if (kBegin >= kEnd) continue;
+            const bool mFull = (rowBase + BM <= uM);
+            const bool nFull = (colBase + BN <= nCols);
+
+            const int aw_flip = (__builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x)) & 1) << 7;
+            uint4 v0{}, v1{};
+            std::uint32_t sc_or_sb = 0u; // t < 128: FP32 A scale; t >= 128: cached SB word (d16 | dmin16<<16)
+
+            auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
+                const int t = prefill_fast_dense::freshTid() ^ aw_flip;
+                const bool kFull = __builtin_amdgcn_readfirstlane((blkBase + 1u < kEnd) ? 1 : 0) != 0;
+                if (t < 128)
+                {
+                    const int bp = t & 1;
+                    const int idx64 = t >> 1;
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                    const unsigned gm = rowBase + static_cast<unsigned>(idx64);
+                    if (__builtin_expect(kFull && mFull, 1))
+                    {
+                        const std::uint32_t ab = gm * aBpr + gb;
+                        const std::uint32_t aoff = ab * 32u;
+                        v0 = prefill_fast_dense::loadSAddrU4(ap_s, aoff);
+                        v1 = prefill_fast_dense::loadSAddrU4(ap_s, aoff + 16u);
+                        sc_or_sb = prefill_fast_dense::loadSAddrU32(as_s, ab * 4u);
+                    }
+                    else if (gb < kEnd && gm < uM)
+                    {
+                        const std::uint32_t ab = gm * aBpr + gb;
+                        const std::uint32_t aoff = ab * 32u;
+                        v0 = prefill_fast_dense::loadSAddrU4(ap_s, aoff);
+                        v1 = prefill_fast_dense::loadSAddrU4(ap_s, aoff + 16u);
+                        sc_or_sb = prefill_fast_dense::loadSAddrU32(as_s, ab * 4u);
+                    }
+                    else
+                    {
+                        v0 = make_uint4(0u, 0u, 0u, 0u);
+                        v1 = make_uint4(0u, 0u, 0u, 0u);
+                        sc_or_sb = 0u;
+                    }
+                }
+                else
+                {
+                    const int lw = t - 128;
+                    const int bp = lw >> 6;
+                    const int idx64 = lw & 63;
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                    const unsigned gn = colBase + static_cast<unsigned>(idx64);
+                    auto loadW = [&]() __attribute__((always_inline)) {
+                        const std::uint32_t wb = gb * nCols + gn;
+                        std::uint32_t qh_w = 0u, ws_w = 0u, wm_w = 0u;
+                        if constexpr (CB == 7)
+                        {
+                            const std::uint32_t woff = (wb << 4u) + (wb << 2u);
+                            v0 = prefill_fast_dense::loadSAddrU4Align4(wp_s, woff);
+                            qh_w = prefill_fast_dense::loadSAddrU32(wp_s, woff + 16u);
+                        }
+                        else
+                        {
+                            v0 = prefill_fast_dense::loadSAddrU4(wp_s, wb * 16u);
+                        }
+                        if constexpr (kAsym)
+                        {
+                            if (coded)
+                            {
+                                const std::uint32_t bit_off = code_bshift + wb * 12u;
+                                ws_w = prefill_fast_dense::loadSAddrU32Unaligned(ws_s, bit_off >> 3u);
+                                const bool load_sb = (blkBase == kBegin) || (((gb + sb_phase) & 7u) < 2u);
+                                if (load_sb)
+                                {
+                                    const std::uint32_t cur_sb = (gb + sb_phase) >> 3u;
+                                    wm_w = prefill_fast_dense::loadSAddrU32(wm_s, (cur_sb * nCols + gn) * 4u);
+                                }
+                            }
+                            else
+                            {
+                                ws_w = prefill_fast_dense::loadSAddrU16(ws_s, wb * 2u);
+                                wm_w = prefill_fast_dense::loadSAddrU16(wm_s, wb * 2u);
+                            }
+                        }
+                        else
+                        {
+                            ws_w = prefill_fast_dense::loadSAddrU16(ws_s, wb * 2u);
+                        }
+                        v1 = make_uint4(qh_w, ws_w, wm_w, 1u);
+                    };
+                    if (__builtin_expect(kFull && nFull, 1))
+                        loadW();
+                    else if (gb < kEnd && gn < nCols)
+                        loadW();
+                    else
+                    {
+                        v0 = make_uint4(0u, 0u, 0u, 0u);
+                        v1 = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            };
+
+            auto stage = [&](int buf, unsigned blkBase) __attribute__((always_inline)) {
+                const int t = prefill_fast_dense::freshTid() ^ aw_flip;
+                auto *sB32 = reinterpret_cast<std::int32_t (*)[16][64]>(sm.sB);
+                auto *sAsF = reinterpret_cast<float (*)[2][80]>(sm.sAs);
+                auto *sAsumF = reinterpret_cast<float (*)[2][64]>(sm.sAsum);
+                auto *sBsF = reinterpret_cast<float (*)[2][64]>(sm.sBs);
+                auto *sBmF = reinterpret_cast<float (*)[2][64]>(sm.sBm);
+                if (t < 128)
+                {
+                    const int bp = t & 1;
+                    const int idx64 = t >> 1;
+                    auto *sA32 = reinterpret_cast<std::int32_t (*)[64]>(sm.sA[buf][bp].rows);
+                    sA32[0][idx64] = static_cast<std::int32_t>(v0.x);
+                    sA32[1][idx64] = static_cast<std::int32_t>(v0.y);
+                    sA32[2][idx64] = static_cast<std::int32_t>(v0.z);
+                    sA32[3][idx64] = static_cast<std::int32_t>(v0.w);
+                    sA32[4][idx64] = static_cast<std::int32_t>(v1.x);
+                    sA32[5][idx64] = static_cast<std::int32_t>(v1.y);
+                    sA32[6][idx64] = static_cast<std::int32_t>(v1.z);
+                    sA32[7][idx64] = static_cast<std::int32_t>(v1.w);
+                    sAsF[buf][bp][idx64] = __uint_as_float(sc_or_sb);
+                    if constexpr (kAsym)
+                    {
+                        constexpr std::int32_t ones = 0x01010101;
+                        std::int32_t asum = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v0.x), ones, 0);
+                        asum = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v0.y), ones, asum);
+                        asum = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v0.z), ones, asum);
+                        asum = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v0.w), ones, asum);
+                        asum = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v1.x), ones, asum);
+                        asum = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v1.y), ones, asum);
+                        asum = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v1.z), ones, asum);
+                        asum = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v1.w), ones, asum);
+                        sAsumF[buf][bp][idx64] = static_cast<float>(asum);
+                    }
+                }
+                else
+                {
+                    const int lw = t - 128;
+                    const int bp = lw >> 6;
+                    const int idx64 = lw & 63;
+                    const int kg = bp * 8;
+                    const bool valid_w = (v1.w != 0u);
+                    if constexpr (kAsym)
+                    {
+                        if (valid_w)
+                        {
+                            if (coded)
+                            {
+                                const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                                const unsigned gn = colBase + static_cast<unsigned>(idx64);
+                                const std::uint32_t wb = gb * nCols + gn;
+                                const bool load_sb = (blkBase == kBegin) || (((gb + sb_phase) & 7u) < 2u);
+                                if (load_sb) sc_or_sb = v1.z;
+                                const float d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sc_or_sb & 0xFFFFu)));
+                                const float dmin = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sc_or_sb >> 16u)));
+                                const std::uint32_t shift = (code_bshift + wb * 12u) & 7u;
+                                const std::uint32_t code = (v1.y >> shift) & 0xFFFu;
+                                sBsF[buf][bp][idx64] = __fadd_rn(__half2float(__float2half_rn(d * static_cast<float>(code & 63u))), 0.0f);
+                                sBmF[buf][bp][idx64] = __fadd_rn(__half2float(__float2half_rn((-dmin) * static_cast<float>((code >> 6u) & 63u))), 0.0f);
+                            }
+                            else
+                            {
+                                sBsF[buf][bp][idx64] = __half2float(__ushort_as_half(static_cast<std::uint16_t>(v1.y & 0xFFFFu)));
+                                sBmF[buf][bp][idx64] = __half2float(__ushort_as_half(static_cast<std::uint16_t>(v1.z & 0xFFFFu)));
+                            }
+                        }
+                        else
+                        {
+                            sBsF[buf][bp][idx64] = 0.0f;
+                            sBmF[buf][bp][idx64] = 0.0f;
+                        }
+                    }
+                    else
+                    {
+                        sBsF[buf][bp][idx64] = valid_w
+                            ? __half2float(__ushort_as_half(static_cast<std::uint16_t>(v1.y & 0xFFFFu)))
+                            : 0.0f;
+                    }
+                    std::int32_t w[8];
+                    prefill_fast_dense::unpackDenseBlock<CB>(v0, v1.x, w);
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g)
+                        sB32[buf][kg + g][idx64] = w[g];
+                }
+            };
+
+            float acc[4][4]{};
+            issue(kBegin);
+            stage(0, kBegin);
+            __syncthreads();
+            int cur = 0;
+
+            #pragma unroll 1
+            for (unsigned gb = kBegin; gb < kEnd; gb += 2u)
+            {
+                const bool hasNext = (gb + 2u < kEnd);
+                if (hasNext) issue(gb + 2u);
+                const int tc = prefill_fast_dense::freshTid();
+                const int mr4 = tc & 15;
+                const int nc4 = tc >> 4;
+                auto doSlot = [&](int s) __attribute__((always_inline)) {
+                    if (gb + static_cast<unsigned>(s) >= kEnd) return;
+#if defined(__GFX9__)
+                    int4 av = sm.sA[cur][s].rows[0][mr4];
+                    int4 bv = sm.sB[cur][s * 8 + 0][nc4];
+                    float4 as4{}, bs4{}, bm4{}, asum4{};
+                    std::int32_t d[4][4];
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g)
+                    {
+                        int4 an{}, bn{};
+                        if (g < 7)
+                        {
+                            an = sm.sA[cur][s].rows[g + 1][mr4];
+                            bn = sm.sB[cur][s * 8 + g + 1][nc4];
+                        }
+                        else
+                        {
+                            bs4 = sm.sBs[cur][s][nc4];
+                            as4 = sm.sAs[cur][s][mr4];
+                            if constexpr (kAsym)
+                            {
+                                bm4 = sm.sBm[cur][s][nc4];
+                                asum4 = sm.sAsum[cur][s][mr4];
+                            }
+                        }
+                        const std::int32_t a4[4] = {av.x, av.y, av.z, av.w};
+                        const std::int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                d[i][j] = (g == 0)
+                                    ? rocm_integer_contract::signedDot4(a4[i], b4[j], 0)
+                                    : rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
+                        av = an;
+                        bv = bn;
+                    }
+                    const float af[4] = {as4.x, as4.y, as4.z, as4.w};
+                    const float bf[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
+                    if constexpr (kAsym)
+                    {
+                        const float mf[4] = {bm4.x, bm4.y, bm4.z, bm4.w};
+                        const float sf[4] = {asum4.x, asum4.y, asum4.z, asum4.w};
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                acc[i][j] = fmaf(af[i], fmaf(bf[j], static_cast<float>(d[i][j]), mf[j] * sf[i]), acc[i][j]);
+                    }
+                    else
+                    {
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                acc[i][j] = fmaf(af[i] * bf[j], static_cast<float>(d[i][j]), acc[i][j]);
+                    }
+#else
+                    const float4 as4 = sm.sAs[cur][s][mr4];
+                    const float4 bs4 = sm.sBs[cur][s][nc4];
+                    const float af[4] = {as4.x, as4.y, as4.z, as4.w};
+                    const float bf[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
+                    float4 bm4{}, asum4{};
+                    if constexpr (kAsym)
+                    {
+                        bm4 = sm.sBm[cur][s][nc4];
+                        asum4 = sm.sAsum[cur][s][mr4];
+                    }
+                    const float mf[4] = {bm4.x, bm4.y, bm4.z, bm4.w};
+                    const float sf[4] = {asum4.x, asum4.y, asum4.z, asum4.w};
+                    #pragma unroll
+                    for (int rp = 0; rp < 2; ++rp)
+                    {
+                        const int r0 = rp * 2;
+                        std::int32_t d[2][4];
+                        #pragma unroll
+                        for (int g = 0; g < 8; ++g)
+                        {
+                            const int2 av2 = reinterpret_cast<const int2 *>(&sm.sA[cur][s].rows[g][mr4])[rp];
+                            const int4 bv = sm.sB[cur][s * 8 + g][nc4];
+                            const std::int32_t a2[2] = {av2.x, av2.y};
+                            const std::int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
+                            #pragma unroll
+                            for (int i = 0; i < 2; ++i)
+                                #pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    d[i][j] = (g == 0)
+                                        ? rocm_integer_contract::signedDot4(a2[i], b4[j], 0)
+                                        : rocm_integer_contract::signedDot4(a2[i], b4[j], d[i][j]);
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                            {
+                                if constexpr (kAsym)
+                                    acc[r0 + i][j] = fmaf(af[r0 + i], fmaf(bf[j], static_cast<float>(d[i][j]), mf[j] * sf[r0 + i]), acc[r0 + i][j]);
+                                else
+                                    acc[r0 + i][j] = fmaf(af[r0 + i] * bf[j], static_cast<float>(d[i][j]), acc[r0 + i][j]);
+                            }
+                    }
+#endif
+                };
+                doSlot(0);
+                doSlot(1);
+                if (hasNext) { cur ^= 1; stage(cur, gb + 2u); __syncthreads(); }
+            }
+
+            {
+                const int te = prefill_fast_dense::freshTid();
+                const int lr = (te & 15) * 4;
+                const int lc = (te >> 4) * 4;
+                if (SplitQGate || dst_gate != nullptr)
+                {
+                    const unsigned head = colBase >> 9;
+                    const unsigned within = colBase & 511u;
+                    const bool is_gate = (within >= 256u);
+                    const unsigned dst_col = head * 256u + (is_gate ? (within - 256u) : within) + static_cast<unsigned>(lc);
+                    float *base_dst = is_gate ? dst_gate : dst_primary;
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const unsigned gr = rowBase + static_cast<unsigned>(lr + r);
+                        if (mFull || gr < uM)
+                            {
+                                using f32x4 = float __attribute__((ext_vector_type(4)));
+                                float *p_out = base_dst + static_cast<std::size_t>(gr) * qCols + dst_col;
+                                if (use_nt)
+                                    __builtin_nontemporal_store(f32x4{acc[r][0], acc[r][1], acc[r][2], acc[r][3]}, reinterpret_cast<f32x4 *>(p_out));
+                                else
+                                    *reinterpret_cast<float4 *>(p_out) = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+                            }
+                    }
+                }
+                else
+                {
+                    const unsigned gc = colBase + static_cast<unsigned>(lc);
+                    float *plane = dst_primary + static_cast<std::size_t>(sk_id) * static_cast<std::size_t>(total_m_stride) * nCols;
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const unsigned gr = rowBase + static_cast<unsigned>(lr + r);
+                        if (mFull || gr < uM)
+                        {
+                            float *row_dst = plane + static_cast<std::size_t>(gr) * nCols;
+                            if (nFull || gc + 3u < nCols)
+                            {
+                                using f32x4 = float __attribute__((ext_vector_type(4)));
+                                if (use_nt)
+                                    __builtin_nontemporal_store(f32x4{acc[r][0], acc[r][1], acc[r][2], acc[r][3]}, reinterpret_cast<f32x4 *>(row_dst + gc));
+                                else
+                                    *reinterpret_cast<float4 *>(row_dst + gc) = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+                            }
+                            else
+                            {
+                                #pragma unroll
+                                for (int c = 0; c < 4; ++c)
+                                    if (gc + static_cast<unsigned>(c) < nCols) row_dst[gc + c] = acc[r][c];
+                            }
+                        }
+                    }
+                }
+            }
+            if (!dyn_scr) __syncthreads();
+        }
+    }
+#endif
 
     template <bool SplitQGate, detail::QSAKernelMode Mode, bool ShortChunk, typename SmemT>
     __device__ __forceinline__ void phaseFastDenseGemmDispatch(
@@ -2376,7 +3256,10 @@ namespace
         int M, int N, int K,
         int split_k, int row_cap,
         int tile_begin = 0,
-        PrepoolRowMap prepool = {})
+        PrepoolRowMap prepool = {},
+        void *dyn_scr = nullptr,
+        unsigned dyn_slot = 0u,
+        int *carry_tile = nullptr)
     {
         constexpr int BM = 64, BN = 64;
         const WeightEncoding enc = W.encoding;
@@ -2385,6 +3268,7 @@ namespace
         const int sk = __builtin_amdgcn_readfirstlane(split_k);
         const int totalTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * sk);
         const int tile_end = __builtin_amdgcn_readfirstlane(tile_begin + totalTiles);
+        const bool use_dyn = (dyn_scr != nullptr && carry_tile != nullptr);
 
         if ((enc == WeightEncoding::FP16 || enc == WeightEncoding::BF16) && (K & 31) == 0)
         {
@@ -2395,7 +3279,13 @@ namespace
             auto *sh_w = reinterpret_cast<uint32_t (*)[BK_PAIRS][68]>(smem.f_gemm.sB);
 
             #pragma unroll 1
-            for (int gtile = static_cast<int>(blockIdx.x); gtile < tile_end; gtile += static_cast<int>(gridDim.x))
+            for (int gtile = use_dyn ? __builtin_amdgcn_readfirstlane(*carry_tile) : static_cast<int>(blockIdx.x);
+                 gtile < tile_end;
+                 (([&]() __attribute__((always_inline)) {
+                     gtile = use_dyn ? fetchNextDynTile(dyn_scr, dyn_slot, &smem.f_gemm.sA[0][0][0])
+                                     : (gtile + static_cast<int>(gridDim.x));
+                     if (use_dyn) *carry_tile = gtile;
+                 })()))
             {
                 if (gtile < tile_begin) continue;
                 const int tile = __builtin_amdgcn_readfirstlane(gtile - tile_begin);
@@ -2522,7 +3412,7 @@ namespace
                         }
                     }
                 }
-                __syncthreads();
+                if (!use_dyn) __syncthreads();
             }
             return;
         }
@@ -2531,7 +3421,13 @@ namespace
         const int kTiles = __builtin_amdgcn_readfirstlane(K / BK);
 
         #pragma unroll 1
-        for (int gtile = static_cast<int>(blockIdx.x); gtile < tile_end; gtile += static_cast<int>(gridDim.x))
+        for (int gtile = use_dyn ? __builtin_amdgcn_readfirstlane(*carry_tile) : static_cast<int>(blockIdx.x);
+             gtile < tile_end;
+             (([&]() __attribute__((always_inline)) {
+                 gtile = use_dyn ? fetchNextDynTile(dyn_scr, dyn_slot, &smem.f_gemm.sA[0][0][0])
+                                 : (gtile + static_cast<int>(gridDim.x));
+                 if (use_dyn) *carry_tile = gtile;
+             })()))
         {
             if (gtile < tile_begin) continue;
             const int tile = __builtin_amdgcn_readfirstlane(gtile - tile_begin);
@@ -2633,7 +3529,7 @@ namespace
                     }
                 }
             }
-            __syncthreads();
+            if (!use_dyn) __syncthreads();
         }
     }
 
@@ -2895,12 +3791,18 @@ namespace
         bool is_k,
         int tile_begin,
         int tile_end,
-        int a_bpr_stride = 0)
+        int a_bpr_stride = 0,
+        void *dyn_scr = nullptr,
+        unsigned dyn_slot = 0u,
+        int *carry_tile = nullptr)
     {
         static_assert(CB == 19 || CB == 8 || CB == 7 || CB == 5);
         constexpr bool kQ8 = (CB == 19);
         constexpr bool kQ6 = (CB == 8);
         constexpr bool kAsym = (CB == 7 || CB == 5);
+        const bool use_dyn = (dyn_scr != nullptr && carry_tile != nullptr);
+        if (use_dyn && __builtin_amdgcn_readfirstlane(*carry_tile) >= tile_end)
+            return;
 
         const unsigned uM = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(live_rows));
         const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(W.n));
@@ -2949,7 +3851,13 @@ namespace
 #endif
 
         #pragma unroll 1
-        for (int gtile = static_cast<int>(blockIdx.x); gtile < tile_end; gtile += static_cast<int>(gridDim.x))
+        for (int gtile = use_dyn ? __builtin_amdgcn_readfirstlane(*carry_tile) : static_cast<int>(blockIdx.x);
+             gtile < tile_end;
+             (([&]() __attribute__((always_inline)) {
+                 gtile = use_dyn ? fetchNextDynTile(dyn_scr, dyn_slot, &smem.direct_kv.sA[0][0][0])
+                                 : (gtile + static_cast<int>(gridDim.x));
+                 if (use_dyn) *carry_tile = gtile;
+             })()))
         {
             if (gtile < tile_begin) continue;
             const unsigned tile = static_cast<unsigned>(gtile - tile_begin);
@@ -3294,7 +4202,7 @@ namespace
             }
 
             emitDirectKV16x256Epilogue(inv, smem, sum, rowBase, uM, kv_h, old_head, is_k_u);
-            __syncthreads();
+            if (!use_dyn) __syncthreads();
         }
     }
 
@@ -3725,7 +4633,7 @@ namespace
         prefillGridSync<3u>(inv.scratch);
 
         // Phase 3: Fused HC Up Two-Term + ResidualRead + SingleQ8(mixed)
-        constexpr unsigned kMixedPadBlocks = (!ShortChunk && Mode == detail::QSAKernelMode::Q8Only) ? 2u : 0u;
+        constexpr unsigned kMixedPadBlocks = (!ShortChunk && Mode != detail::QSAKernelMode::General) ? 2u : 0u;
         {
             QSADecoder decoder = makeQSADecoder(inv.iq_tables);
             const bool fused_done = phase3FusedHCUpReadQ8<GeneralCodebooks, ShortChunk>(inv, smem, decoder, live_rows,
@@ -3744,6 +4652,8 @@ namespace
                     kMixedPadBlocks * 32u);
             }
         }
+        if constexpr (!ShortChunk && Mode != detail::QSAKernelMode::General)
+            resetDynTileCounter<0u>(inv.scratch, gridDim.x);
         prefillGridSync<5u>(inv.scratch);
 
         // Phase 4: Barrier-free Wq (split Q/fa_gate) + Wk + Wv + qsa_key + optional qsa_query
@@ -3769,31 +4679,39 @@ namespace
             };
             int qkv_tiles = 0;
 
+            int p4_tile = static_cast<int>(blockIdx.x);
+            void *p4_dyn_s = (!ShortChunk && !GeneralCodebooks) ? inv.scratch : nullptr;
+            int *p4_carry_p = (!ShortChunk && !GeneralCodebooks) ? &p4_tile : nullptr;
             if constexpr (Mode == detail::QSAKernelMode::Q8Only)
             {
                 const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
                 const int k_tiles = mTiles * ((inv.wk.n + 63) >> 6);
                 const int v_tiles = mTiles * ((inv.wv.n + 63) >> 6);
                 phaseQ8GemmDispatch<true, ShortChunk, false, true>(smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
-                    q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, q_row_cap, nullptr, 0, mixed_bpr_stride);
+                    q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, q_row_cap, nullptr, 0,
+                    mixed_bpr_stride, p4_dyn_s, 0u, p4_carry_p);
                 if (inv.direct_fp16_kv_only)
                 {
                     const int kv_old_head = computeDirectKvOldHead();
                     const int kv_direct_tiles = __builtin_amdgcn_readfirstlane(((live_rows + 15) >> 4) * inv.local_kv_heads);
                     phaseDirectKV16x256<19>(inv, smem, mixed_q8, mixed_scales, inv.wk.quantised,
-                        live_rows, kv_old_head, true, q_tiles, q_tiles + kv_direct_tiles, mixed_bpr_stride);
+                        live_rows, kv_old_head, true, q_tiles, q_tiles + kv_direct_tiles, mixed_bpr_stride,
+                        p4_dyn_s, 0u, p4_carry_p);
                     phaseQ8GemmDispatch<false, ShortChunk, true>(smem, mixed_q8, mixed_scales, inv.wv.quantised,
                         nullptr, nullptr, live_rows, inv.wv.n, inv.hidden, 1,
                         q_tiles + kv_direct_tiles, q_tiles + kv_direct_tiles + v_tiles,
-                        inv.row_capacity, &inv, kv_old_head, mixed_bpr_stride);
+                        inv.row_capacity, &inv, kv_old_head, mixed_bpr_stride,
+                        p4_dyn_s, 0u, p4_carry_p);
                     qkv_tiles = q_tiles + kv_direct_tiles + v_tiles;
                 }
                 else
                 {
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wk.quantised,
-                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, q_tiles, q_tiles + k_tiles, inv.row_capacity, nullptr, 0, mixed_bpr_stride);
+                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, q_tiles, q_tiles + k_tiles,
+                        inv.row_capacity, nullptr, 0, mixed_bpr_stride, p4_dyn_s, 0u, p4_carry_p);
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wv.quantised,
-                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, q_tiles + k_tiles, q_tiles + k_tiles + v_tiles, inv.row_capacity, nullptr, 0, mixed_bpr_stride);
+                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, q_tiles + k_tiles, q_tiles + k_tiles + v_tiles,
+                        inv.row_capacity, nullptr, 0, mixed_bpr_stride, p4_dyn_s, 0u, p4_carry_p);
                     qkv_tiles = q_tiles + k_tiles + v_tiles;
                 }
             }
@@ -3822,9 +4740,10 @@ namespace
                             &smem, a_p, a_s, op.quantised,
                             dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
                     else
-                        prefill_fast_q6k::phaseQ6KGemm64x64<false>(
+                        phaseQSAQ6KGemm64x64Dyn<false>(
                             &smem, a_p, a_s, op.quantised,
-                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
+                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap,
+                            -1, -1, inv.scratch, 0u, &p4_tile, mixed_bpr_stride, pi == 0);
                 }
                 const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
                 if (inv.direct_fp16_kv_only)
@@ -3837,7 +4756,8 @@ namespace
                         const auto &op = (kv_pass == 0) ? inv.wk : inv.wv;
                         const int tb = q_tiles + kv_pass * kv_direct_tiles;
                         phaseDirectKV16x256<8>(inv, smem, mixed_q8, mixed_scales, op.quantised,
-                            live_rows, kv_old_head, kv_pass == 0, tb, tb + kv_direct_tiles);
+                            live_rows, kv_old_head, kv_pass == 0, tb, tb + kv_direct_tiles, mixed_bpr_stride,
+                            p4_dyn_s, 0u, p4_carry_p);
                     }
                     qkv_tiles = q_tiles + 2 * kv_direct_tiles;
                 }
@@ -3872,9 +4792,10 @@ namespace
                             &smem, a_p, a_s, op.quantised,
                             dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
                     else
-                        prefill_fast_dense::phaseFastDenseGemm64x64<kCB, false>(
+                        phaseQSAFastDenseGemm64x64Dyn<kCB, false>(
                             &smem, a_p, a_s, op.quantised,
-                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
+                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap,
+                            inv.scratch, 0u, &p4_tile, mixed_bpr_stride, pi == 0);
                 }
                 const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
                 if (inv.direct_fp16_kv_only)
@@ -3887,7 +4808,8 @@ namespace
                         const auto &op = (kv_pass == 0) ? inv.wk : inv.wv;
                         const int tb = q_tiles + kv_pass * kv_direct_tiles;
                         phaseDirectKV16x256<kCB>(inv, smem, mixed_q8, mixed_scales, op.quantised,
-                            live_rows, kv_old_head, kv_pass == 0, tb, tb + kv_direct_tiles);
+                            live_rows, kv_old_head, kv_pass == 0, tb, tb + kv_direct_tiles, mixed_bpr_stride,
+                            p4_dyn_s, 0u, p4_carry_p);
                     }
                     qkv_tiles = q_tiles + 2 * kv_direct_tiles;
                 }
@@ -4022,7 +4944,7 @@ namespace
                 {
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.qsa_key.quantised,
                         inv.qsa_key_out, nullptr, live_rows, inv.qsa_key.n, inv.hidden, 1, key_tb, key_tb + kt, inv.row_capacity,
-                        nullptr, 0, mixed_bpr_stride);
+                        nullptr, 0, mixed_bpr_stride, p4_dyn_s, 0u, p4_carry_p);
                 }
                 else
                 {
@@ -4045,7 +4967,8 @@ namespace
                 const int key_plane_stride = splitKCompactPlaneStrideRows(key_rows);
                 float *dst = (key_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_key_out;
                 phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_key, dst,
-                    key_rows, inv.qsa_key.n, inv.hidden, key_sk, key_plane_stride, key_tb, key_prepool);
+                    key_rows, inv.qsa_key.n, inv.hidden, key_sk, key_plane_stride, key_tb, key_prepool,
+                    p4_dyn_s, 0u, p4_carry_p);
             }
 
             // Optional qsa_query_proj [512, H]
@@ -4246,6 +5169,8 @@ namespace
                 }
             }
         }
+        if constexpr (!ShortChunk && Mode != detail::QSAKernelMode::General)
+            resetDynTileCounter<0u>(inv.scratch, gridDim.x);
         prefillGridSync<0u>(inv.scratch);
 
         // Phase 2: Wo projection [H, F]
@@ -4259,7 +5184,8 @@ namespace
             const int tiles = q8MTiles<ShortChunk>(post_rows) * ((inv.hidden + 63) >> 6) * sk;
             // Non-temporal stores on 5.24 MB wo_out avoid dirty 4 MB L2 writeback stalls before RCCL AllReduce.
             phaseQ8GemmDispatch<false, ShortChunk, false, true>(smem, attn_q8, attn_scales, inv.wo.quantised,
-                dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride,
+                nullptr, 0, 0, ShortChunk ? nullptr : inv.scratch, 0u, nullptr);
         }
         else if constexpr (Mode == detail::QSAKernelMode::Q6Fast)
         {
@@ -4270,9 +5196,10 @@ namespace
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
                     dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
             else
-                prefill_fast_q6k::phaseQ6KGemm64x64<false>(
+                phaseQSAQ6KGemm64x64Dyn<false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride,
+                    -1, -1, inv.scratch, 0u, nullptr, 0, sk == 1);
 #endif
         }
         else if constexpr (Mode == detail::QSAKernelMode::Q5Fast || Mode == detail::QSAKernelMode::Q4Fast)
@@ -4285,9 +5212,10 @@ namespace
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
                     dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
             else
-                prefill_fast_dense::phaseFastDenseGemm64x64<kCB, false>(
+                phaseQSAFastDenseGemm64x64Dyn<kCB, false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
-                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride);
+                    dst, nullptr, post_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, wo_plane_stride,
+                    inv.scratch, 0u, nullptr, 0, sk == 1);
 #endif
         }
         else

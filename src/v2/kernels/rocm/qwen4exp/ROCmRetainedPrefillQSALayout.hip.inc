@@ -46,6 +46,8 @@ namespace detail
         General = 2,
         Q5Fast = 3,
         Q4Fast = 4,
+        FloatFast = 5,
+        IQ4Fast = 6,
     };
 
     const void *getQSAPreKernelFnQ8(bool short_chunk) noexcept;
@@ -59,6 +61,8 @@ namespace detail
     const void *getQSAPostKernelFnQ4(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnGen(bool short_chunk) noexcept;
     const void *getPLEKernelFnQ8(bool short_chunk) noexcept;
+    const void *getPLEKernelFnFloat(bool short_chunk) noexcept;
+    const void *getPLEKernelFnIQ4(bool short_chunk) noexcept;
     const void *getPLEKernelFnGen(bool short_chunk) noexcept;
 } // namespace detail
 
@@ -66,7 +70,11 @@ namespace
 {
     constexpr int kThreads = 256;
     constexpr int kHeadDim = 256;
-    constexpr std::size_t kBarrierBytes = 512u;
+    // Preserve [0..511] exclusively for persistent generation barriers across all serial-overlaid
+    // megakernels; place dynamic work-queue counters in [512..767] (4 x 64B) and keep 1024 B header
+    // (2 x 512 B) to preserve exact mod-512 B HBM2 channel alignment of scratch buffers.
+    constexpr std::size_t kDynQueueWordBase = 128u;
+    constexpr std::size_t kBarrierBytes = 1024u;
 
     __host__ __device__ __forceinline__ std::size_t align64(std::size_t v) noexcept
     {
@@ -335,6 +343,80 @@ namespace
 #endif
     }
 
+    /**
+     * @brief Reset an integer-only dynamic tile work-queue counter in the scratch header.
+     *
+     * Must execute before the `prefillGridSync` preceding the consuming GEMM phase so all CTAs
+     * observe `init_val` (typically `gridDim.x`, since each CTA computes static tile `blockIdx.x`
+     * first). Integer-only work assignment; each tile writes disjoint coordinates in fixed K-order.
+     */
+    template <unsigned Slot>
+    __device__ __forceinline__ void resetDynTileCounter(void *scratch_base, unsigned init_val) noexcept
+    {
+        static_assert(Slot < 4u, "Max 4 dedicated 64B dynamic tile queue slots in QSA header");
+#if defined(__HIP_DEVICE_COMPILE__)
+        if (__builtin_amdgcn_readfirstlane(blockIdx.x) == 0u)
+        {
+            auto *ctr = reinterpret_cast<std::uint32_t *>(scratch_base) + kDynQueueWordBase + Slot * 16u;
+#if defined(__GFX9__)
+            if (threadIdx.x < 64u)
+            {
+                unsigned v = __builtin_amdgcn_readfirstlane(init_val);
+                __asm__ volatile("s_atomic_swap %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                                 : "+s"(v) : "s"(ctr) : "memory");
+            }
+#else
+            if (threadIdx.x == 0u)
+                atomicExch(ctr, init_val);
+#endif
+        }
+#else
+        (void)scratch_base;
+        (void)init_val;
+#endif
+    }
+
+    /**
+     * @brief Claim the next sequential dynamic tile index for the calling CTA.
+     *
+     * Brackets LDS broadcast word reuse (`smem_u32`) with two `__syncthreads()`, so callers
+     * need no extra trailing `__syncthreads()` between dynamic tiles and `smem` is barrier-clean
+     * on loop exit.
+     */
+    __device__ __forceinline__ int fetchNextDynTile(void *scratch_base, unsigned slot, void *smem_u32) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        auto *st = reinterpret_cast<std::uint32_t *>(smem_u32);
+        __syncthreads();
+#if defined(__GFX9__)
+        if (threadIdx.x < 64u)
+        {
+            auto *ctr = reinterpret_cast<std::uint32_t *>(scratch_base) + kDynQueueWordBase + slot * 16u;
+            unsigned inc = 1u;
+            __asm__ volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                             : "+s"(inc) : "s"(ctr) : "memory");
+            if (threadIdx.x == 0u)
+                *st = inc;
+        }
+#else
+        if (threadIdx.x == 0u)
+        {
+            auto *ctr = reinterpret_cast<std::uint32_t *>(scratch_base) + kDynQueueWordBase + slot * 16u;
+            *st = atomicAdd(ctr, 1u);
+        }
+#endif
+        __syncthreads();
+        const int next = __builtin_amdgcn_readfirstlane(static_cast<int>(*st));
+        __syncthreads();
+        return next;
+#else
+        (void)scratch_base;
+        (void)slot;
+        (void)smem_u32;
+        return 0;
+#endif
+    }
+
     /** @brief Phase-exclusive static LDS union (<= 21,504 B -> 3 CTAs/CU on gfx906!). */
     union alignas(16) PrefillQSAShared
     {
@@ -390,6 +472,11 @@ namespace
             alignas(16) float4 sA[2][16][17];
             alignas(16) float4 sB[2][16][17];
         } f_gemm;
+        struct
+        {
+            alignas(16) uint4 sA[16][33]; // 8,448 B: 128 rows x 16 FP16-pairs (+1 uint4 pad)
+            alignas(16) uint4 sB[16][17]; // 4,352 B:  64 cols x 16 FP16-pairs (+1 uint4 pad)
+        } ple_f128x64; // 12,800 B <= 21,504 B (single-buffered + reg-prefetched 3-CTA/CU PLE BF16/FP16!)
         struct
         {
             alignas(16) int4 sA[2][8][4];           //  1,024 B: 2 buffers x 8 k-words x 16 rows

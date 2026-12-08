@@ -76,7 +76,11 @@ namespace
     constexpr int kSerialThreshold = 192;
     constexpr unsigned kMaxBarrierPhases = 16u;
     constexpr std::size_t kBarrierWordsPerPhase = 4u;
-    constexpr std::size_t kBarrierBytes = 512u;
+    // Preserve [0..511] exclusively for persistent generation barriers across all serial-overlaid
+    // megakernels (GDN, QSA, PLE, HCFFN); place dynamic work-queue counters in [512..767] (4 x 64B)
+    // and pad header to 1024 B (2 x 512 B) to preserve mod-512 B HBM2 channel alignment.
+    constexpr std::size_t kDynQueueWordBase = 128u;
+    constexpr std::size_t kBarrierBytes = 1024u;
 
     constexpr std::size_t align64(std::size_t n) noexcept
     {
@@ -297,6 +301,81 @@ namespace
 #endif
 #else
         (void)scratch_base;
+#endif
+    }
+
+    /**
+     * @brief Reset an integer-only dynamic tile work-queue counter in the scratch header.
+     *
+     * Must be invoked before the `prefillGridSync` preceding the consuming GEMM phase so every
+     * CTA observes `init_val` (typically `gridDim.x`, because each CTA executes static tile
+     * `blockIdx.x` first). Uses integer scalar atomics strictly for work assignment — each
+     * tile owns disjoint output coordinates and runs in fixed K-order (0 differing FP32 bits).
+     */
+    template <unsigned Slot>
+    __device__ __forceinline__ void resetDynTileCounter(void *scratch_base, unsigned init_val) noexcept
+    {
+        static_assert(Slot < 4u, "Max 4 dedicated 64B dynamic tile queue slots in GDN header");
+#if defined(__HIP_DEVICE_COMPILE__)
+        if (__builtin_amdgcn_readfirstlane(blockIdx.x) == 0u)
+        {
+            auto *ctr = reinterpret_cast<std::uint32_t *>(scratch_base) + kDynQueueWordBase + Slot * 16u;
+#if defined(__GFX9__)
+            if (threadIdx.x < 64u)
+            {
+                unsigned v = __builtin_amdgcn_readfirstlane(init_val);
+                __asm__ volatile("s_atomic_swap %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                                 : "+s"(v) : "s"(ctr) : "memory");
+            }
+#else
+            if (threadIdx.x == 0u)
+                atomicExch(ctr, init_val);
+#endif
+        }
+#else
+        (void)scratch_base;
+        (void)init_val;
+#endif
+    }
+
+    /**
+     * @brief Claim the next sequential dynamic tile index for the calling CTA.
+     *
+     * Brackets LDS broadcast word reuse (`smem_u32`) with two `__syncthreads()`, so callers
+     * need no extra trailing `__syncthreads()` between dynamic tiles and `smem` is barrier-clean
+     * on loop exit.
+     */
+    __device__ __forceinline__ int fetchNextDynTile(void *scratch_base, unsigned slot, void *smem_u32) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        auto *st = reinterpret_cast<std::uint32_t *>(smem_u32);
+        __syncthreads();
+#if defined(__GFX9__)
+        if (threadIdx.x < 64u)
+        {
+            auto *ctr = reinterpret_cast<std::uint32_t *>(scratch_base) + kDynQueueWordBase + slot * 16u;
+            unsigned inc = 1u;
+            __asm__ volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                             : "+s"(inc) : "s"(ctr) : "memory");
+            if (threadIdx.x == 0u)
+                *st = inc;
+        }
+#else
+        if (threadIdx.x == 0u)
+        {
+            auto *ctr = reinterpret_cast<std::uint32_t *>(scratch_base) + kDynQueueWordBase + slot * 16u;
+            *st = atomicAdd(ctr, 1u);
+        }
+#endif
+        __syncthreads();
+        const int next = __builtin_amdgcn_readfirstlane(static_cast<int>(*st));
+        __syncthreads();
+        return next;
+#else
+        (void)scratch_base;
+        (void)slot;
+        (void)smem_u32;
+        return 0;
 #endif
     }
 

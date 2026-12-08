@@ -352,17 +352,31 @@ hipError_t prepareROCmRetainedPrefillPLE(
     bound.scratch_off[kPLEOffEmbScales]   = static_cast<std::uint32_t>(L.emb_scales_off);
     bound.scratch_off[kPLEOffUniqEmbFP32] = static_cast<std::uint32_t>(L.uniq_emb_fp32_off);
 
+    const auto isFloat16Fast = [](const MatrixOperand &op) noexcept {
+        return op.encoding == WeightEncoding::BF16 || op.encoding == WeightEncoding::FP16;
+    };
+    const auto isIQ4NLFast = [](const MatrixOperand &op) noexcept {
+        return op.encoding == WeightEncoding::NativeQuantised &&
+               op.quantised.codebook_id == 4 &&
+               op.quantised.metadata_layout == 0u;
+    };
     const bool q8_fast = isQ8Fast(bound.w_key) && isQ8Fast(bound.w_value);
-    const bool need_iq = (!q8_fast) &&
+    const bool float_fast = !q8_fast && ((H & 31) == 0) &&
+                            isFloat16Fast(bound.w_key) && isFloat16Fast(bound.w_value);
+    const bool iq4_fast = !q8_fast && !float_fast &&
+                          isIQ4NLFast(bound.w_key) && isIQ4NLFast(bound.w_value);
+    const bool specialized_fast = q8_fast || float_fast || iq4_fast;
+    const bool need_iq = (!specialized_fast) &&
                          ((bound.w_key.encoding == WeightEncoding::NativeQuantised && bound.w_key.quantised.codebook_id != 19) ||
                           (bound.w_value.encoding == WeightEncoding::NativeQuantised && bound.w_value.quantised.codebook_id != 19));
     if (need_iq && !rocmNativeEmbeddingIQTableView(device, &bound.iq_tables))
         return hipErrorInvalidValue;
 
     const bool short_chunk = (bound.row_capacity <= 128);
-    const void *fn = q8_fast
-        ? detail::getPLEKernelFnQ8(short_chunk)
-        : detail::getPLEKernelFnGen(short_chunk);
+    const void *fn = q8_fast    ? detail::getPLEKernelFnQ8(short_chunk)
+                   : float_fast ? detail::getPLEKernelFnFloat(short_chunk)
+                   : iq4_fast   ? detail::getPLEKernelFnIQ4(short_chunk)
+                                : detail::getPLEKernelFnGen(short_chunk);
     if (!fn) return hipErrorInvalidValue;
 
     int prev_dev = -1;
@@ -383,7 +397,7 @@ hipError_t prepareROCmRetainedPrefillPLE(
             admission.function = fn;
             admission.device = device;
             admission.grid = static_cast<unsigned>(active * cus);
-            admission.general_codebooks = !q8_fast;
+            admission.general_codebooks = !specialized_fast;
         }
         else st = hipErrorInvalidConfiguration;
     }
