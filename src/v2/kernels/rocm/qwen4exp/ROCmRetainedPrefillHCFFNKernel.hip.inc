@@ -378,7 +378,7 @@
 #else
             false;
 #endif
-        const bool use_fused_p3 = ((!GeneralCodebooks && !kAllowIQ4NLHC) || inv.hc_up.quantised.codebook_id == 19) && ((inv.hidden & 63) == 0);
+        const bool use_fused_p3 = (!GeneralCodebooks || inv.hc_up.quantised.codebook_id == 19) && ((inv.hidden & 63) == 0);
         // Phase 1b reads FP32 hc_normalized_out for FP16/BF16 injection weights on every shard
         // (specialized and universal alike), so never suppress normalized-row publication for them.
         const bool need_norm_fp32 = !use_fused_p3 ||
@@ -387,11 +387,16 @@
               inv.hc_injection.encoding == WeightEncoding::BF16 ||
               (GeneralCodebooks && inv.hc_injection.encoding != WeightEncoding::Absent &&
                inv.hc_injection.encoding != WeightEncoding::FP32)));
+        const int hcd_cb = __builtin_amdgcn_readfirstlane(static_cast<int>(inv.hc_down.quantised.codebook_id));
         const bool pad_norm_q8 = (!GeneralCodebooks && !ShortChunk &&
-            __builtin_amdgcn_readfirstlane(static_cast<int>(inv.hc_down.quantised.codebook_id)) == 19 &&
+            (hcd_cb == 19
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
+             || hcd_cb == 4
+#endif
+             ) &&
             (inv.hc_injection.encoding == WeightEncoding::Absent || inv.hc_injection.encoding == WeightEncoding::FP32));
         const unsigned norm_pad_blocks = pad_norm_q8 ? 2u : 0u;
-        phase1HCWriteNormQ8Inj<ShortChunk, (!GeneralCodebooks && !kAllowIQ4NLHC)>(
+        phase1HCWriteNormQ8Inj<ShortChunk, (!GeneralCodebooks)>(
             inv, smem, live_rows,
             reinterpret_cast<int8_t *>(sp(kOffNormQ8)),
             reinterpret_cast<float *>(sp(kOffNormScales)),
@@ -429,7 +434,7 @@
         bool p3_fused = false;
         {
             PrefillDecoder decoder(inv.iq_tables);
-            p3_fused = phase3FusedHCUpReadQ8Sum<GeneralCodebooks, ShortChunk>(inv, smem, decoder, live_rows);
+            p3_fused = phase3FusedHCUpReadQ8Sum<GeneralCodebooks, ShortChunk, kAllowIQ4NLHC>(inv, smem, decoder, live_rows);
         }
         prefillGridSync<3u>(inv.scratch);
 
@@ -738,12 +743,14 @@
             const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
                 ? (inv.hidden / 32) : (inv.hidden / 16);
             const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
-            phase4bRouterTopKCount<ShortChunk>(
+            const bool iq4nl_p3b_gdot = kAllowIQ4NLHC && p3_fused &&
+                (__builtin_amdgcn_readfirstlane(inv.hc_up.quantised.codebook_id) == 4);
+            phase4bRouterTopKCount<ShortChunk, kAllowIQ4NLHC>(
                 inv, smem, live_rows, router_sk,
                 reinterpret_cast<const float *>(sp(kOffRouterPartials)),
                 local_mask,
                 reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts)),
-                shared_gate_sc, gdot_partials, p3_fused);
+                shared_gate_sc, gdot_partials, p3_fused, iq4nl_p3b_gdot);
 
             bool sh_q6k_short = false;
 #if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
