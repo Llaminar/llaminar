@@ -23214,6 +23214,29 @@ add_v2_test(V2_Perf_GemmTuningSweep
     LABELS "V2;Performance;GEMM;Tuning"
 )
 
+# M7 test-only benchmark: byte-exact dense CPU prefill kernel candidates for
+# run_fp32xbf16_skinny_matmul (ds-3 ROADMAP-2 M7). Not in any default or
+# preflight run: LABELS carry no Regression/Preflight marker, and the perf
+# register takes the same place as the other v2_perf_* targets. The default
+# run is the equality set plus the M=882/M=1 32-thread timings (a few
+# minutes); the long benchmark cases are DISABLED_ tests run explicitly.
+add_executable(v2_perf_dsv4_dense_skinny_candidates
+    performance/kernels/cpu/gemm/Perf__DSV4DenseSkinnyByteExactCandidates.cpp)
+target_link_libraries(v2_perf_dsv4_dense_skinny_candidates
+    llaminar2_core
+    GTest::gtest
+    GTest::gtest_main
+)
+target_include_directories(v2_perf_dsv4_dense_skinny_candidates PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+add_v2_test(V2_Perf_DSV4DenseSkinnyCandidates
+    COMMAND $<TARGET_FILE:v2_perf_dsv4_dense_skinny_candidates>
+    LABELS "V2;Performance;GEMM;CPU;Dense;ByteExact;M7"
+    MPI_PROCS 1
+    TIMEOUT 1200
+)
+
 # Performance Test: KVCache
 add_executable(v2_perf_kvcache performance/tensors/kvcache/Perf__KVCache.cpp)
 target_link_libraries(v2_perf_kvcache 
