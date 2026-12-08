@@ -217,4 +217,29 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         void *stream,
         GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous,
         const grouped_verifier::VerifierTreeMeta *tree_meta = nullptr);
+
+    /** @brief Per-layer immutable buffer tuple for batched 1-launch CUDA GDN restore (conv + recurrence). */
+    struct BatchedGDNRestoreLayerEntry
+    {
+        float *recurrence_state = nullptr;       ///< [n_v_heads, 128, 128] live recurrent state (in-place from S_0).
+        const float *compact_deltas = nullptr;   ///< [row_capacity, n_v_heads, 260] compact exact deltas.
+        float *conv_state = nullptr;             ///< [conv_state_size] live short-conv state (optional if conv_state_size == 0).
+        const float *conv_snap = nullptr;        ///< [row_capacity, conv_state_size] captured short-conv snapshots.
+    };
+
+    /**
+     * @brief Batched capture-safe CUDA restore fusing all layers' short-conv copy AND compact
+     *        recurrence replay into ONE kernel launch per <= 64 layers (0-ULP bit-exact, zero alloc/H2D).
+     */
+    bool launchCUDAGroupedVerifierGDNRestoreBatched(
+        const BatchedGDNRestoreLayerEntry *layers,
+        std::size_t layer_count,
+        const int *device_row_index,
+        int row_capacity,
+        int n_v_heads,
+        int conv_state_size,
+        int device_ordinal,
+        void *stream,
+        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+        const grouped_verifier::VerifierTreeMeta *tree_meta = nullptr);
 } // namespace llaminar2::cuda::grouped_verifier_gdn

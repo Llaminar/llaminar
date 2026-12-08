@@ -4,11 +4,14 @@
  */
 #pragma once
 
+#include <span>
 #include <string>
+#include <vector>
 
 namespace llaminar2
 {
     class ComputeGraph;
+    class IComputeStage;
 
     /**
      * @brief Contract a participant-local CUDA M = 1..16 Grouped Verifier GDN region
@@ -24,4 +27,22 @@ namespace llaminar2
         ComputeGraph &graph,
         const std::string &gdnProjectionName,
         const std::string &previousInputBoundary);
+
+    /**
+     * @brief Batch-publish accepted ShortConv1d + compact GDN recurrence states across all
+     *        matching RetainedCUDAGroupedVerifierGDNStage instances in ONE capture-safe CUDA launch
+     *        per <= 64 matching layers (72 -> 1 launch on 36-layer QFN, 0-ULP bit-exact).
+     * @param stages Execution stages participating in speculative state publication.
+     * @param device_row_index Device pointer view to the accepted verifier row scalar.
+     * @param stream Explicit non-null CUDA stream.
+     * @param handled Output mask updated to true for stages published by this batch.
+     * @param restored_count Output count incremented by the number of stages published.
+     * @return False only if a native GPU batch launch failed; true on success or no-op.
+     */
+    bool tryBatchPublishCUDAGroupedVerifierGDNStages(
+        const std::vector<IComputeStage *> &stages,
+        std::span<const int> device_row_index,
+        void *stream,
+        std::vector<bool> &handled,
+        int &restored_count);
 } // namespace llaminar2

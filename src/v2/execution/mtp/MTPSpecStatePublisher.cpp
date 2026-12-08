@@ -15,6 +15,7 @@
 #include "MTPSpecStatePublisher.h"
 
 #include "../compute_stages/IComputeStage.h"
+#include "../compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.h"
 #include "../compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.h"
 #include "../compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
 #include "../local_execution/graph/ComputeGraph.h"
@@ -767,6 +768,26 @@ namespace llaminar2
                 return devicePublicationFailure(
                     shape,
                     "device-indexed MTP spec-state publication failed batched ROCm QSA restore");
+            }
+        }
+        else if (device.is_cuda())
+        {
+            for (size_t i = 0; i < state_stages.size(); ++i)
+            {
+                if (state_stages[i] == nullptr)
+                {
+                    std::ostringstream msg;
+                    msg << "device-indexed MTP spec-state publication received null stage at index "
+                        << i;
+                    return devicePublicationFailure(shape, msg.str());
+                }
+            }
+            if (!tryBatchPublishCUDAGroupedVerifierGDNStages(
+                    state_stages, device_verifier_restore_row, stream, handled, result.restored_stage_count))
+            {
+                return devicePublicationFailure(
+                    shape,
+                    "device-indexed MTP spec-state publication failed batched CUDA GDN restore");
             }
         }
 

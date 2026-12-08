@@ -326,6 +326,33 @@ namespace
                 decl_.rec.kernel->recurrenceStateLayout());
         }
 
+        bool extractBatchedRestoreEntry(
+            native::BatchedGDNRestoreLayerEntry &entry,
+            int &row_capacity,
+            int &n_v_heads,
+            int &conv_state_size,
+            int &device_ordinal,
+            GDNRecurrenceStateLayout &layout) const noexcept
+        {
+            if (capture_rows_ <= 0 || !conv_state_ || !rec_state_ ||
+                !conv_snap_ || !rec_snap_ || !decl_.rec.kernel ||
+                decl_.rec.n_heads <= 0 || conv_state_size_ < 0 ||
+                device().ordinal < 0)
+                return false;
+            entry = {
+                .recurrence_state = rec_state_,
+                .compact_deltas = static_cast<const float *>(rec_snap_->data()),
+                .conv_state = conv_state_,
+                .conv_snap = static_cast<const float *>(conv_snap_->data()),
+            };
+            row_capacity = capture_rows_;
+            n_v_heads = decl_.rec.n_heads;
+            conv_state_size = conv_state_size_;
+            device_ordinal = device().ordinal;
+            layout = decl_.rec.kernel->recurrenceStateLayout();
+            return true;
+        }
+
         void clearVerifierStateCaptureBindingAfterPublication() override {}
 
         StageBufferContract bufferContract() const override
@@ -1014,6 +1041,84 @@ bool lowerRetainedCUDAGroupedVerifierGDN(
     });
     return true;
 }
+
+bool tryBatchPublishCUDAGroupedVerifierGDNStages(
+    const std::vector<IComputeStage *> &stages,
+    std::span<const int> device_row_index,
+    void *stream,
+    std::vector<bool> &handled,
+    int &restored_count)
+{
+    if (!stream || !deviceVerifierStateMetadataCovers(device_row_index, 1, 1))
+        return true;
+
+    std::vector<std::size_t> indices;
+    std::vector<native::BatchedGDNRestoreLayerEntry> entries;
+    indices.reserve(stages.size());
+    entries.reserve(stages.size());
+
+    // Group matching GDN stages by (device, row_capacity, n_v_heads, conv_state_size, layout)
+    // so arbitrary multi-layer models batch cleanly into 1 launch per <= 64 matching layers.
+    for (;;)
+    {
+        indices.clear();
+        entries.clear();
+        int batch_rows = 0;
+        int batch_heads = 0;
+        int batch_conv_sz = 0;
+        int batch_dev = -1;
+        GDNRecurrenceStateLayout batch_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous;
+
+        for (std::size_t i = 0; i < stages.size(); ++i)
+        {
+            if (handled[i] || stages[i] == nullptr)
+                continue;
+            auto *gdn_stage = dynamic_cast<RetainedCUDAGroupedVerifierGDNStage *>(stages[i]);
+            if (!gdn_stage || !gdn_stage->hasVerifierStateCapture())
+                continue;
+            native::BatchedGDNRestoreLayerEntry e{};
+            int rows = 0, heads = 0, conv_sz = 0, dev_ord = -1;
+            GDNRecurrenceStateLayout layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous;
+            if (!gdn_stage->extractBatchedRestoreEntry(e, rows, heads, conv_sz, dev_ord, layout))
+                continue;
+            if (indices.empty())
+            {
+                batch_rows = rows;
+                batch_heads = heads;
+                batch_conv_sz = conv_sz;
+                batch_dev = dev_ord;
+                batch_layout = layout;
+            }
+            else if (rows != batch_rows || heads != batch_heads || conv_sz != batch_conv_sz ||
+                     dev_ord != batch_dev || layout != batch_layout)
+            {
+                continue;
+            }
+            indices.push_back(i);
+            entries.push_back(e);
+        }
+
+        if (indices.empty())
+            break;
+
+        if (!native::launchCUDAGroupedVerifierGDNRestoreBatched(
+                entries.data(), entries.size(), device_row_index.data(),
+                batch_rows, batch_heads, batch_conv_sz, batch_dev, stream, batch_layout))
+        {
+            LOG_ERROR("[RetainedCUDAGroupedVerifierGDN] Batched conv+recurrence restore failed for "
+                      << entries.size() << " layer(s)");
+            return false;
+        }
+
+        for (std::size_t idx : indices)
+        {
+            handled[idx] = true;
+            ++restored_count;
+            stages[idx]->clearVerifierStateCaptureBindingAfterPublication();
+        }
+    }
+    return true;
+}
 } // namespace llaminar2
 #else
 namespace llaminar2
@@ -1021,6 +1126,15 @@ namespace llaminar2
 bool lowerRetainedCUDAGroupedVerifierGDN(ComputeGraph &, const std::string &, const std::string &)
 {
     return false;
+}
+bool tryBatchPublishCUDAGroupedVerifierGDNStages(
+    const std::vector<IComputeStage *> &,
+    std::span<const int>,
+    void *,
+    std::vector<bool> &,
+    int &)
+{
+    return true;
 }
 } // namespace llaminar2
 #endif

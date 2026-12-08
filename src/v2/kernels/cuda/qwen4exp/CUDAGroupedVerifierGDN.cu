@@ -288,6 +288,254 @@ namespace
             *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u) = sv1;
         }
     }
+    constexpr std::size_t kMaxBatchedGDNRestoreLayers = 64u;
+
+    struct BatchedGDNRestoreArgs
+    {
+        BatchedGDNRestoreLayerEntry layers[kMaxBatchedGDNRestoreLayers];
+        const int *device_row_index = nullptr;
+        int layer_count = 0;
+        int row_capacity = 0;
+        int n_v_heads = 0;
+        int conv_state_size = 0;
+        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous;
+        const grouped_verifier::VerifierTreeMeta *tree_meta = nullptr;
+    };
+    static_assert(sizeof(BatchedGDNRestoreArgs) <= 2176u,
+        "BatchedGDNRestoreArgs must remain compact inside __grid_constant__ parameter space");
+
+    __device__ __forceinline__ float4 ldGlobalCsFloat4(const float4 *p)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        float4 v;
+        asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                     : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+        return v;
+#else
+        return *p;
+#endif
+    }
+
+    __device__ __forceinline__ void stGlobalCsFloat4(float4 *p, const float4 &v)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#else
+        *p = v;
+#endif
+    }
+
+    /**
+     * @brief Batched 1-launch GDN restore fusing short-conv snapshot copy + compact recurrence replay
+     *        across up to 64 GDN layers (36 layers = 72 -> 1 launch on Qwen3.8-Flash-Next, 0-ULP!).
+     *
+     * Grid layout:
+     * - `blockIdx.y` in `[0, layer_count)`: layer index.
+     * - `blockIdx.x` in `[0, n_v_heads * 8)`: recurrence `128 x 16` head slice (vectorized `float4`
+     *   streaming loads/stores in `KeyMajorValueContiguous` and `ValueMajorKeyContiguous`).
+     * - `blockIdx.x == n_v_heads * 8` (present only when `conv_state_size > 0`): vectorized `float4`
+     *   short-conv state copy for layer `blockIdx.y` (exact bounds: `0 <= target_row < row_capacity`).
+     */
+    __global__ __launch_bounds__(256, 4)
+    void cudaGroupedVerifierGDNRestoreBatchedKernel(
+        const __grid_constant__ BatchedGDNRestoreArgs args)
+    {
+        const int layer_idx = static_cast<int>(blockIdx.y);
+        if (layer_idx >= args.layer_count)
+            return;
+        const int target_row = *args.device_row_index;
+        if (target_row < 0)
+            return;
+
+        const BatchedGDNRestoreLayerEntry &entry = args.layers[layer_idx];
+        const int chunk = static_cast<int>(blockIdx.x);
+        const int rec_chunks = args.n_v_heads * 8;
+        const unsigned tid = threadIdx.x;
+
+        if (chunk == rec_chunks)
+        {
+            if (target_row >= args.row_capacity || args.conv_state_size <= 0 ||
+                !entry.conv_state || !entry.conv_snap)
+                return;
+            const std::size_t sz = static_cast<std::size_t>(args.conv_state_size);
+            const float *src = entry.conv_snap + static_cast<std::size_t>(target_row) * sz;
+            float *dst = entry.conv_state;
+            if ((sz & 3u) == 0u &&
+                ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) & 15u) == 0u)
+            {
+                const std::size_t sz4 = sz >> 2;
+                const auto *s4 = reinterpret_cast<const float4 *>(src);
+                auto *d4 = reinterpret_cast<float4 *>(dst);
+                for (std::size_t i = tid; i < sz4; i += 256u)
+                    d4[i] = s4[i];
+            }
+            else
+            {
+                for (std::size_t i = tid; i < sz; i += 256u)
+                    dst[i] = src[i];
+            }
+            return;
+        }
+        if (chunk > rec_chunks)
+            return;
+
+        const int end_row = (target_row < args.row_capacity) ? target_row : (args.row_capacity - 1);
+        const int h = chunk >> 3;
+        const int c = chunk & 7;
+
+        __shared__ float s_stage[128][17];
+        const unsigned warp = tid >> 5;
+        const unsigned lane = tid & 31u;
+        const int vi0 = c * 16 + static_cast<int>(warp) * 2;
+        const int vi1 = vi0 + 1;
+
+        float *S_head = entry.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+        const bool aligned16 = (reinterpret_cast<std::uintptr_t>(S_head) & 15u) == 0u;
+        float4 sv0, sv1;
+        if (args.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+        {
+            if (aligned16)
+            {
+#pragma unroll
+                for (unsigned pass = 0u; pass < 2u; ++pass)
+                {
+                    const unsigned idx4 = pass * 256u + tid; // 0..511 (128 rows x 4 float4s)
+                    const unsigned k_idx = idx4 >> 2;
+                    const unsigned v4 = (idx4 & 3u) << 2;
+                    const float4 fv = ldGlobalCsFloat4(
+                        reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(k_idx) * 128u + c * 16u + v4));
+                    s_stage[k_idx][v4 + 0u] = fv.x;
+                    s_stage[k_idx][v4 + 1u] = fv.y;
+                    s_stage[k_idx][v4 + 2u] = fv.z;
+                    s_stage[k_idx][v4 + 3u] = fv.w;
+                }
+            }
+            else
+            {
+                for (unsigned idx = tid; idx < 128u * 16u; idx += 256u)
+                {
+                    const unsigned k_idx = idx >> 4;
+                    const unsigned v_sub = idx & 15u;
+                    s_stage[k_idx][v_sub] = S_head[static_cast<std::size_t>(k_idx) * 128u + c * 16 + v_sub];
+                }
+            }
+            __syncthreads();
+            const unsigned v0 = warp * 2u;
+            const unsigned v1 = v0 + 1u;
+            const unsigned k0 = lane * 4u;
+            sv0 = make_float4(s_stage[k0 + 0u][v0], s_stage[k0 + 1u][v0],
+                              s_stage[k0 + 2u][v0], s_stage[k0 + 3u][v0]);
+            sv1 = make_float4(s_stage[k0 + 0u][v1], s_stage[k0 + 1u][v1],
+                              s_stage[k0 + 2u][v1], s_stage[k0 + 3u][v1]);
+        }
+        else
+        {
+            sv0 = ldGlobalCsFloat4(reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4u));
+            sv1 = ldGlobalCsFloat4(reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u));
+        }
+
+        const float *compact_deltas = entry.compact_deltas;
+        const int n_v_heads = args.n_v_heads;
+        if (args.tree_meta == nullptr)
+        {
+#pragma unroll 1
+            for (int r = 0; r <= end_row; ++r)
+            {
+                const float *d_row = compact_deltas +
+                    (static_cast<std::size_t>(r) * n_v_heads + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                const float decay = d_row[256];
+                const float4 kv4 = *reinterpret_cast<const float4 *>(d_row + lane * 4u);
+                const float delta0 = d_row[128 + vi0];
+                const float delta1 = d_row[128 + vi1];
+                sv0.x = fmaf(kv4.x, delta0, __fmul_rn(sv0.x, decay));
+                sv0.y = fmaf(kv4.y, delta0, __fmul_rn(sv0.y, decay));
+                sv0.z = fmaf(kv4.z, delta0, __fmul_rn(sv0.z, decay));
+                sv0.w = fmaf(kv4.w, delta0, __fmul_rn(sv0.w, decay));
+                sv1.x = fmaf(kv4.x, delta1, __fmul_rn(sv1.x, decay));
+                sv1.y = fmaf(kv4.y, delta1, __fmul_rn(sv1.y, decay));
+                sv1.z = fmaf(kv4.z, delta1, __fmul_rn(sv1.z, decay));
+                sv1.w = fmaf(kv4.w, delta1, __fmul_rn(sv1.w, decay));
+            }
+        }
+        else
+        {
+            uint64_t packed_path = 0u;
+            int plen = 0;
+            for (int cur = end_row; cur >= 0 && plen < kMaxVerifierRows; ++plen)
+            {
+                packed_path = (packed_path << 4) | (static_cast<uint64_t>(cur) & 0xFu);
+                cur = static_cast<int>(args.tree_meta->parent_row[cur]);
+            }
+#pragma unroll 1
+            for (int step = 0; step < plen; ++step)
+            {
+                const int r = static_cast<int>(packed_path & 0xFu);
+                packed_path >>= 4;
+                const float *d_row = compact_deltas +
+                    (static_cast<std::size_t>(r) * n_v_heads + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                const float decay = d_row[256];
+                const float4 kv4 = *reinterpret_cast<const float4 *>(d_row + lane * 4u);
+                const float delta0 = d_row[128 + vi0];
+                const float delta1 = d_row[128 + vi1];
+                sv0.x = fmaf(kv4.x, delta0, __fmul_rn(sv0.x, decay));
+                sv0.y = fmaf(kv4.y, delta0, __fmul_rn(sv0.y, decay));
+                sv0.z = fmaf(kv4.z, delta0, __fmul_rn(sv0.z, decay));
+                sv0.w = fmaf(kv4.w, delta0, __fmul_rn(sv0.w, decay));
+                sv1.x = fmaf(kv4.x, delta1, __fmul_rn(sv1.x, decay));
+                sv1.y = fmaf(kv4.y, delta1, __fmul_rn(sv1.y, decay));
+                sv1.z = fmaf(kv4.z, delta1, __fmul_rn(sv1.z, decay));
+                sv1.w = fmaf(kv4.w, delta1, __fmul_rn(sv1.w, decay));
+            }
+        }
+
+        if (args.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+        {
+            __syncthreads();
+            const unsigned v0 = warp * 2u;
+            const unsigned v1 = v0 + 1u;
+            const unsigned k0 = lane * 4u;
+            s_stage[k0 + 0u][v0] = sv0.x;
+            s_stage[k0 + 1u][v0] = sv0.y;
+            s_stage[k0 + 2u][v0] = sv0.z;
+            s_stage[k0 + 3u][v0] = sv0.w;
+            s_stage[k0 + 0u][v1] = sv1.x;
+            s_stage[k0 + 1u][v1] = sv1.y;
+            s_stage[k0 + 2u][v1] = sv1.z;
+            s_stage[k0 + 3u][v1] = sv1.w;
+            __syncthreads();
+            if (aligned16)
+            {
+#pragma unroll
+                for (unsigned pass = 0u; pass < 2u; ++pass)
+                {
+                    const unsigned idx4 = pass * 256u + tid;
+                    const unsigned k_idx = idx4 >> 2;
+                    const unsigned v4 = (idx4 & 3u) << 2;
+                    const float4 fv = make_float4(
+                        s_stage[k_idx][v4 + 0u], s_stage[k_idx][v4 + 1u],
+                        s_stage[k_idx][v4 + 2u], s_stage[k_idx][v4 + 3u]);
+                    stGlobalCsFloat4(
+                        reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(k_idx) * 128u + c * 16u + v4),
+                        fv);
+                }
+            }
+            else
+            {
+                for (unsigned idx = tid; idx < 128u * 16u; idx += 256u)
+                {
+                    const unsigned k_idx = idx >> 4;
+                    const unsigned v_sub = idx & 15u;
+                    S_head[static_cast<std::size_t>(k_idx) * 128u + c * 16 + v_sub] = s_stage[k_idx][v_sub];
+                }
+            }
+        }
+        else
+        {
+            stGlobalCsFloat4(reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4u), sv0);
+            stGlobalCsFloat4(reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u), sv1);
+        }
+    }
 } // namespace
 
 bool launchCUDAGroupedVerifierGDNRestoreRecurrenceCompact(
@@ -333,5 +581,55 @@ bool launchCUDAGroupedVerifierGDNRestoreRecurrenceCompactHostRow(
     cudaGroupedVerifierGDNRestoreRecurrenceCompactKernel<<<static_cast<unsigned>(n_v_heads) * 8u, 256u, 0, native>>>(
         recurrence_state, compact_deltas, nullptr, host_row_index, row_capacity, n_v_heads, state_layout, tree_meta);
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool launchCUDAGroupedVerifierGDNRestoreBatched(
+    const BatchedGDNRestoreLayerEntry *layers,
+    std::size_t layer_count,
+    const int *device_row_index,
+    int row_capacity,
+    int n_v_heads,
+    int conv_state_size,
+    int device_ordinal,
+    void *stream,
+    GDNRecurrenceStateLayout state_layout,
+    const grouped_verifier::VerifierTreeMeta *tree_meta)
+{
+    const auto native = static_cast<cudaStream_t>(stream);
+    if (!layers || layer_count == 0u || !device_row_index ||
+        row_capacity <= 0 || n_v_heads <= 0 || conv_state_size < 0 || device_ordinal < 0 ||
+        !native || native == cudaStreamLegacy || native == cudaStreamPerThread)
+        return false;
+    for (std::size_t i = 0u; i < layer_count; ++i)
+    {
+        if (!layers[i].recurrence_state || !layers[i].compact_deltas)
+            return false;
+        if (conv_state_size > 0 && (!layers[i].conv_state || !layers[i].conv_snap))
+            return false;
+    }
+    if (cudaSetDevice(device_ordinal) != cudaSuccess)
+        return false;
+
+    const unsigned grid_x = static_cast<unsigned>(n_v_heads) * 8u + (conv_state_size > 0 ? 1u : 0u);
+    for (std::size_t offset = 0u; offset < layer_count; offset += kMaxBatchedGDNRestoreLayers)
+    {
+        const std::size_t chunk = (layer_count - offset < kMaxBatchedGDNRestoreLayers)
+            ? (layer_count - offset)
+            : kMaxBatchedGDNRestoreLayers;
+        BatchedGDNRestoreArgs args{};
+        for (std::size_t i = 0u; i < chunk; ++i)
+            args.layers[i] = layers[offset + i];
+        args.device_row_index = device_row_index;
+        args.layer_count = static_cast<int>(chunk);
+        args.row_capacity = row_capacity;
+        args.n_v_heads = n_v_heads;
+        args.conv_state_size = conv_state_size;
+        args.state_layout = state_layout;
+        args.tree_meta = tree_meta;
+        cudaGroupedVerifierGDNRestoreBatchedKernel<<<dim3(grid_x, static_cast<unsigned>(chunk), 1u), 256u, 0, native>>>(args);
+        if (cudaGetLastError() != cudaSuccess)
+            return false;
+    }
+    return true;
 }
 } // namespace llaminar2::cuda::grouped_verifier_gdn
