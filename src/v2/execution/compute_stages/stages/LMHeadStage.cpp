@@ -12,6 +12,9 @@
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
 #endif
+#ifdef HAVE_CUDA
+#include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
+#endif
 #include "../../../backends/BackendManager.h"
 #include "../../../backends/IBackend.h"
 #include "../../local_execution/graph/GraphCaptureGuard.h"
@@ -61,7 +64,8 @@ namespace llaminar2
 
     GraphLaunchPreparationPolicy LMHeadStage::graphLaunchPreparationPolicy() const
     {
-        if (params_.fused_shard_local_argmax.has_value() && params_.device_id.is_rocm())
+        if (params_.fused_shard_local_argmax.has_value() &&
+            (params_.device_id.is_rocm() || params_.device_id.is_cuda()))
             return GraphLaunchPreparationPolicy::CaptureOnly;
         return GraphLaunchPreparationPolicy::None;
     }
@@ -71,10 +75,11 @@ namespace llaminar2
         (void)ctx;
         if (stream)
             setGPUStream(stream);
-        if (!params_.fused_shard_local_argmax.has_value() || !params_.device_id.is_rocm())
+        if (!params_.fused_shard_local_argmax.has_value() ||
+            (!params_.device_id.is_rocm() && !params_.device_id.is_cuda()))
             return true;
 
-#ifdef HAVE_ROCM
+#if defined(HAVE_ROCM) || defined(HAVE_CUDA)
         if (isGraphCaptureActive())
         {
             LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Cannot initialize fused shard-local argmax completion counter during graph capture");
@@ -89,8 +94,16 @@ namespace llaminar2
         setGPUStream(effective_stream);
 
         ITensorGemm *lm_gemm = resolvePreparedKernel("LMHeadStage::prepareGraphLaunch");
-        auto *rocm_gemm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(lm_gemm);
-        if (!rocm_gemm)
+        bool has_fused_quant_kernel = false;
+#ifdef HAVE_ROCM
+        if (params_.device_id.is_rocm() && dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(lm_gemm) != nullptr)
+            has_fused_quant_kernel = true;
+#endif
+#ifdef HAVE_CUDA
+        if (params_.device_id.is_cuda() && dynamic_cast<cuda::CUDAQuantisedGemmKernel *>(lm_gemm) != nullptr)
+            has_fused_quant_kernel = true;
+#endif
+        if (!has_fused_quant_kernel)
         {
             // Non-quantized (floating) LM heads execute the general two-stage route.
             fused_completion_state_.reset();
@@ -450,6 +463,68 @@ namespace llaminar2
             }
 #endif
 
+#ifdef HAVE_CUDA
+            if (params_.device_id.is_cuda() &&
+                params_.serial_equivalent_partition_width == 0 &&
+                !params_.verifier_row_range.has_value())
+            {
+                if (auto *cuda_gemm = dynamic_cast<cuda::CUDAQuantisedGemmKernel *>(lm_gemm))
+                {
+                    const bool completion_ready =
+                        fused_completion_state_ &&
+                        bound_workspace_ &&
+                        fused_completion_state_->workspace == bound_workspace_ &&
+                        fused_completion_state_->generation == bound_workspace_->id() &&
+                        fused_completion_state_->counter_device ==
+                            bound_workspace_->getBuffer(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION) &&
+                        fused_completion_state_->lease != nullptr;
+                    if (!completion_ready)
+                    {
+                        if (isGraphCaptureActive())
+                        {
+                            LOG_ERROR("[LMHeadStage] Fused shard-local argmax completion counter was not prepared before graph capture");
+                            return false;
+                        }
+                        if (!prepareGraphLaunch(ctx, stream))
+                            return false;
+                    }
+
+                    const auto status = cuda_gemm->multiply_m1_fused_shard_local_argmax(
+                        hidden_states,
+                        pairs_output,
+                        params_.vocab_size,
+                        params_.d_model,
+                        lm_activation_offset,
+                        fused.vocab_offset,
+                        params_.bias_tensor,
+                        fused.argmax_partial_values_device,
+                        fused.argmax_partial_indices_device,
+                        fused.argmax_partial_capacity,
+                        fused_completion_state_->counter_device,
+                        bound_workspace_);
+                    if (status == cuda::CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus::FusedLaunched)
+                    {
+                        gpuExecution().publish(pairs_output);
+                        if (logits->gpu_data_ptr())
+                            gpuExecution().publish(logits);
+                        PerfStatsCollector::addCounter(
+                            "lm_head",
+                            "cuda_fused_shard_local_argmax",
+                            1.0,
+                            "gemm",
+                            params_.device_id.to_string(),
+                            {{"route", "fused_q6_coalesced"}});
+                        return true;
+                    }
+                    if (status == cuda::CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus::Error)
+                    {
+                        LOG_ERROR("[LMHeadStage] Fused CUDA Q6_K LM-head + shard-local argmax failed");
+                        return false;
+                    }
+                }
+            }
+#endif
+
             // Complete all-codebook general two-stage path (Q4/Q5/Q6/IQ/floating/bias/small-N/CUDA).
             const bool gemm_ok = lm_gemm->multiply_tensor(
                 hidden_states,
@@ -500,7 +575,7 @@ namespace llaminar2
             gpuExecution().publish(pairs_output);
             PerfStatsCollector::addCounter(
                 "lm_head",
-                "rocm_fused_shard_local_argmax",
+                params_.device_id.is_cuda() ? "cuda_fused_shard_local_argmax" : "rocm_fused_shard_local_argmax",
                 1.0,
                 "gemm",
                 params_.device_id.to_string(),
@@ -777,7 +852,7 @@ namespace llaminar2
         // so WorkspaceDeclaration preflight (which builds the MTP graph before live argmax
         // partial pointers are bound) and live fused-argmax capture publish identical
         // SerialGraphFamily workspace schemas.
-        if (params_.device_id.is_rocm())
+        if (params_.device_id.is_rocm() || params_.device_id.is_cuda())
         {
             reqs.buffers.emplace_back(
                 GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION,

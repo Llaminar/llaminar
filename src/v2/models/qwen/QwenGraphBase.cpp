@@ -2782,13 +2782,7 @@ namespace llaminar2
                 device,
                 lm_layout);
 
-        graph.addNode("lm_head",
-                      ComputeStageFactory::createLMHead(lm_params),
-                      device);
-        graph.addDependency("lm_head", lm_head_dependency);
-        prev_node = "lm_head";
-
-        // Phase 5: Compact shard-local argmax + 8B/row AllGather for greedy MTP verifier, or full-vocab AllGather
+        // Phase 5: Compact shard-local argmax + 8B/row AllGather for greedy MTP verifier or ordinary M=1
         const auto lm_terminal_collective = terminalLogitsCollective(use_column_parallel);
         const auto lm_gather_rows = lm_layout.compute_all_positions
             ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
@@ -2817,8 +2811,29 @@ namespace llaminar2
             throw std::logic_error(
                 "Ordinary compact shard-argmax requested but graph terminal layout is ineligible");
         }
+        const bool use_fused_ordinary_lm_head_argmax =
+            use_ordinary_shard_argmax && !lm_layout.compute_all_positions;
+        if (use_fused_ordinary_lm_head_argmax)
+        {
+            const auto &binding = *input.ordinary_compact_shard_argmax;
+            lm_params.fused_shard_local_argmax = LMHeadStage::FusedShardLocalArgmax{
+                .pairs_output = buffers_.logits,
+                .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+                .argmax_partial_values_device = binding.argmax_partial_values_device,
+                .argmax_partial_indices_device = binding.argmax_partial_indices_device,
+                .argmax_partial_capacity = binding.argmax_partial_capacity,
+                .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+            };
+        }
+
+        graph.addNode("lm_head",
+                      ComputeStageFactory::createLMHead(lm_params),
+                      device);
+        graph.addDependency("lm_head", lm_head_dependency);
+        prev_node = "lm_head";
+
         const bool use_shard_argmax = use_verifier_shard_argmax || use_ordinary_shard_argmax;
-        if (use_shard_argmax)
+        if (use_shard_argmax && !use_fused_ordinary_lm_head_argmax)
         {
             const std::string shard_stage_name = "lm_head_shard_argmax";
             ShardLocalArgmaxStage::Params shard_params;
@@ -3197,13 +3212,7 @@ namespace llaminar2
                     device,
                     lm_layout);
 
-            graph.addNode("lm_head",
-                          ComputeStageFactory::createLMHead(lm_params),
-                          device);
-            graph.addDependency("lm_head", lm_head_dependency);
-            prev_node = "lm_head";
-
-            // Compact shard-local argmax + 8B/row AllGather for greedy MTP verifier, or full-vocab AllGather
+            // Compact shard-local argmax + 8B/row AllGather for greedy MTP verifier or ordinary M=1
             const auto lm_terminal_collective = terminalLogitsCollective(use_column_parallel);
             const auto lm_gather_rows = lm_layout.compute_all_positions
                 ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
@@ -3232,8 +3241,29 @@ namespace llaminar2
                 throw std::logic_error(
                     "Ordinary compact shard-argmax requested but partial graph terminal layout is ineligible");
             }
+            const bool use_fused_ordinary_lm_head_argmax =
+                use_ordinary_shard_argmax && !lm_layout.compute_all_positions;
+            if (use_fused_ordinary_lm_head_argmax)
+            {
+                const auto &binding = *input.ordinary_compact_shard_argmax;
+                lm_params.fused_shard_local_argmax = LMHeadStage::FusedShardLocalArgmax{
+                    .pairs_output = buffers_.logits,
+                    .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+                    .argmax_partial_values_device = binding.argmax_partial_values_device,
+                    .argmax_partial_indices_device = binding.argmax_partial_indices_device,
+                    .argmax_partial_capacity = binding.argmax_partial_capacity,
+                    .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                };
+            }
+
+            graph.addNode("lm_head",
+                          ComputeStageFactory::createLMHead(lm_params),
+                          device);
+            graph.addDependency("lm_head", lm_head_dependency);
+            prev_node = "lm_head";
+
             const bool use_shard_argmax = use_verifier_shard_argmax || use_ordinary_shard_argmax;
-            if (use_shard_argmax)
+            if (use_shard_argmax && !use_fused_ordinary_lm_head_argmax)
             {
                 const std::string shard_stage_name = "lm_head_shard_argmax";
                 ShardLocalArgmaxStage::Params shard_params;
