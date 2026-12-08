@@ -14,6 +14,8 @@
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #ifdef HAVE_CUDA
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierMTPInputMixStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.h"
 #endif
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
@@ -109,6 +111,10 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     if (device.is_rocm())
         (void)lowerRetainedROCmGroupedVerifierMTPInputMix(graph, context.prefix, *arena_);
 #endif
+#ifdef HAVE_CUDA
+    if (device.is_cuda())
+        (void)lowerRetainedCUDAGroupedVerifierMTPInputMix(graph, context.prefix, *arena_);
+#endif
     const auto layer = toLegacyLayerWeights(frozen.fa_block);
     if (input.kv_cache_only)
     {
@@ -179,6 +185,13 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         {
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, ffn_ready);
         }
+    }
+#endif
+#ifdef HAVE_CUDA
+    if (device.is_cuda())
+    {
+        (void)lowerRetainedCUDAGroupedVerifierHCHead(
+            graph, context.prefix + "hc_head_", context.prefix + "final_norm", ffn_ready);
     }
 #endif
     const bool spans_global = config_.tp_ctx && !config_.tp_ctx->isLocal() && config_.tp_ctx->degree() > 1;

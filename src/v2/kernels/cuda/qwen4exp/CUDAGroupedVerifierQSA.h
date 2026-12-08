@@ -133,13 +133,14 @@ namespace llaminar2::cuda::grouped_verifier_qsa
 
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
-        std::size_t scratch_off[8] = {};
+        std::size_t scratch_off[9] = {};
 
         /// Optional device-resident prefix-tree metadata (nullptr = zero-overhead linear chain).
         const grouped_verifier::VerifierTreeMeta *tree_meta = nullptr;
     };
 
-    /** @brief Complete immutable M = 1..16 QSA Post-Attention Verifier invocation. */
+    /** @brief Complete immutable M = 1..16 QSA / DenseFA Post-Attention Verifier invocation.
+     *  When `gpu_partials == nullptr` (`attention_parts == 0`), reads `attn_output` directly (DenseFA mode). */
     struct GroupedVerifierQSAPostInvocation
     {
         int row_capacity = 16;
@@ -161,7 +162,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
     };
 
     [[nodiscard]] inline std::size_t populateCUDAGroupedVerifierQSAPreScratchOffsets(
-        int row_capacity, int hidden, int low_rank, std::size_t (&off)[8]) noexcept
+        int row_capacity, int hidden, int low_rank, std::size_t (&off)[9]) noexcept
     {
         const std::size_t M = static_cast<std::size_t>(row_capacity);
         const std::size_t H = static_cast<std::size_t>(hidden);
@@ -176,6 +177,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         alloc(5, M * (R / 32u) * sizeof(float));
         alloc(6, M * H * sizeof(std::int8_t));
         alloc(7, M * (H / 32u) * sizeof(float));
+        alloc(8, (row_capacity == 1) ? ((4u * H / 32u) * R * sizeof(float)) : 0u);
         return cur;
     }
 
@@ -193,7 +195,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
     [[nodiscard]] inline std::size_t groupedVerifierQSAPreScratchBytes(
         int row_capacity, int hidden, int low_rank) noexcept
     {
-        std::size_t off[8]{};
+        std::size_t off[9]{};
         return populateCUDAGroupedVerifierQSAPreScratchOffsets(row_capacity, hidden, low_rank, off);
     }
 

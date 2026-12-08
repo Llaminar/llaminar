@@ -594,67 +594,75 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         {
             const int r = task / n_q;
             const int h = task - r * n_q;
-            const auto *pbase = inv.gpu_partials + (static_cast<std::size_t>(r) * n_q + h) * parts;
-
-            // Exact live prefix partition count matching cudaQwenSparseFP16TilesOnly / CUDARetainedQSA.cu!
-            // Unwritten slots [fold_parts..parts-1] hold stale/uninitialized memory and MUST NOT be read.
-            int fold_parts = 8;
-            if (parts == 33)
+            const std::size_t off = static_cast<std::size_t>(r) * feature_dim + h * 256u + tid;
+            float attn_val = 0.0f;
+            if (inv.gpu_partials != nullptr)
             {
-                const int selected = inv.selected_count ? inv.selected_count[r] : 0;
-                if (selected <= 8 * 64)
-                    fold_parts = 8;
-                else if (selected <= 12 * 64)
-                    fold_parts = 12;
-                else if (selected <= 16 * 64)
-                    fold_parts = 16;
-                else if (selected <= 32 * 64)
-                    fold_parts = 32;
-                else
-                    fold_parts = 33;
-            }
+                const auto *pbase = inv.gpu_partials + (static_cast<std::size_t>(r) * n_q + h) * parts;
 
-            // Exact ascending online-max partial merge matching CUDARetainedQSAPostAttention (0-ULP!):
-            // preserve zero-partition fmaf(0.0f, 0.0f, acc) so -0.0f canonicalizes identically
-            // to +0.0f across trailing empty partitions, and fail closed on non-positive or
-            // non-finite denominators just like qsaRequire(isfinite(sum) && sum > 0.0f).
-            float max_val = -INFINITY;
+                // Exact live prefix partition count matching cudaQwenSparseFP16TilesOnly / CUDARetainedQSA.cu!
+                // Unwritten slots [fold_parts..parts-1] hold stale/uninitialized memory and MUST NOT be read.
+                int fold_parts = 8;
+                if (parts == 33)
+                {
+                    const int selected = inv.selected_count ? inv.selected_count[r] : 0;
+                    if (selected <= 8 * 64)
+                        fold_parts = 8;
+                    else if (selected <= 12 * 64)
+                        fold_parts = 12;
+                    else if (selected <= 16 * 64)
+                        fold_parts = 16;
+                    else if (selected <= 32 * 64)
+                        fold_parts = 32;
+                    else
+                        fold_parts = 33;
+                }
+
+                // Exact ascending online-max partial merge matching CUDARetainedQSAPostAttention (0-ULP!):
+                // preserve zero-partition fmaf(0.0f, 0.0f, acc) so -0.0f canonicalizes identically
+                // to +0.0f across trailing empty partitions, and fail closed on non-positive or
+                // non-finite denominators just like qsaRequire(isfinite(sum) && sum > 0.0f).
+                float max_val = -INFINITY;
 #pragma unroll 1
-            for (int p = 0; p < fold_parts; ++p)
-                max_val = fmaxf(max_val, pbase[p].maximum);
+                for (int p = 0; p < fold_parts; ++p)
+                    max_val = fmaxf(max_val, pbase[p].maximum);
 
-            float denom = 0.0f;
-            float num = 0.0f;
-#pragma unroll 1
-            for (int p = 0; p < fold_parts; ++p)
-            {
-                const float pm = pbase[p].maximum;
-                const float pd = pbase[p].denominator;
-                const float sc = (pd == 0.0f) ? 0.0f : expf(pm - max_val);
-                const float weighted = (pd == 0.0f) ? 0.0f : pbase[p].weighted[tid];
-                denom = fmaf(pd, sc, denom);
-                num = fmaf(weighted, sc, num);
-            }
-            if (fold_parts < parts)
-                num = fmaf(0.0f, 0.0f, num);
-            if (fold_parts + 1 < parts)
-                num = fmaf(0.0f, 0.0f, num);
-            if (tid == 0u && inv.observations != nullptr)
-            {
-                llaminar2::qwen4exp::QwenSparseAttentionObservation obs{};
+                float denom = 0.0f;
+                float num = 0.0f;
 #pragma unroll 1
                 for (int p = 0; p < fold_parts; ++p)
                 {
-                    obs.key_elements += pbase[p].key_elements;
-                    obs.value_elements += pbase[p].value_elements;
+                    const float pm = pbase[p].maximum;
+                    const float pd = pbase[p].denominator;
+                    const float sc = (pd == 0.0f) ? 0.0f : expf(pm - max_val);
+                    const float weighted = (pd == 0.0f) ? 0.0f : pbase[p].weighted[tid];
+                    denom = fmaf(pd, sc, denom);
+                    num = fmaf(weighted, sc, num);
                 }
-                obs.selected_tokens = inv.selected_count ? inv.selected_count[r] : 0;
-                inv.observations[static_cast<std::size_t>(r) * n_q + h] = obs;
+                if (fold_parts < parts)
+                    num = fmaf(0.0f, 0.0f, num);
+                if (fold_parts + 1 < parts)
+                    num = fmaf(0.0f, 0.0f, num);
+                if (tid == 0u && inv.observations != nullptr)
+                {
+                    llaminar2::qwen4exp::QwenSparseAttentionObservation obs{};
+#pragma unroll 1
+                    for (int p = 0; p < fold_parts; ++p)
+                    {
+                        obs.key_elements += pbase[p].key_elements;
+                        obs.value_elements += pbase[p].value_elements;
+                    }
+                    obs.selected_tokens = inv.selected_count ? inv.selected_count[r] : 0;
+                    inv.observations[static_cast<std::size_t>(r) * n_q + h] = obs;
+                }
+                if (!(isfinite(denom) && denom > 0.0f))
+                    __trap();
+                attn_val = num / denom;
             }
-            if (!(isfinite(denom) && denom > 0.0f))
-                __trap();
-            const float attn_val = num / denom;
-            const std::size_t off = static_cast<std::size_t>(r) * feature_dim + h * 256u + tid;
+            else
+            {
+                attn_val = inv.attn_output[off];
+            }
             const float gate = 1.0f / (1.0f + expf(-inv.fa_gate[off]));
             const float gated = gate * attn_val;
             inv.attn_output[off] = gated;

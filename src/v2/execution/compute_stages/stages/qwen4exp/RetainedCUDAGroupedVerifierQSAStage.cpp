@@ -1021,6 +1021,225 @@ namespace
         std::uint64_t workspace_id_ = 0;
         std::optional<native::GroupedVerifierQSAPostAdmission> admission_;
     };
+
+    struct VerifierDenseFAPostDecl
+    {
+        DeviceId device;
+        std::string terminal_name;
+        int row_capacity = 0;
+        int hidden = 0;
+        int local_q_heads = 0;
+        std::optional<Qwen4ExpIntInput> live_rows_input;
+        const std::int32_t *live_rows_fallback = nullptr;
+        AttentionOutputGateStage::Params gate;
+        GEMMStage::Params wo;
+    };
+
+    /** @brief Fused DenseFA post-attention stage (`attn_output_gate` + SingleQ8 + `wo_proj` -> 1 launch). */
+    class RetainedCUDAGroupedVerifierDenseFAPostStage final : public IComputeStage, public IWorkspaceConsumer
+    {
+    public:
+        explicit RetainedCUDAGroupedVerifierDenseFAPostStage(VerifierDenseFAPostDecl decl)
+            : IComputeStage(decl.device), decl_(std::move(decl))
+        {
+            const std::size_t uM = static_cast<std::size_t>(decl_.row_capacity);
+            const std::size_t uH = static_cast<std::size_t>(decl_.hidden);
+            const std::size_t uF = static_cast<std::size_t>(decl_.local_q_heads) * kHeadDim;
+            inputs_.push_back({dynamic_cast<TensorBase *>(decl_.gate.input), *decl_.gate.input_buffer_id,
+                0, uM * uF * sizeof(float), {}});
+            inputs_.push_back({dynamic_cast<TensorBase *>(decl_.gate.gate), *decl_.gate.gate_buffer_id,
+                0, uM * uF * sizeof(float), {}});
+            if (decl_.live_rows_input)
+            {
+                if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&decl_.live_rows_input->value))
+                    inputs_.push_back({b->tensor, b->buffer, b->byteOffset, sizeof(std::int32_t), {}});
+            }
+            outputs_.push_back({dynamic_cast<TensorBase *>(decl_.gate.output), *decl_.gate.output_buffer_id,
+                0, uM * uF * sizeof(float), {}});
+            outputs_.push_back({dynamic_cast<TensorBase *>(decl_.wo.C), *decl_.wo.c_buffer_id,
+                0, uM * uH * sizeof(float), {}});
+        }
+
+        ComputeStageType type() const override { return ComputeStageType::GEMM; }
+        std::string name() const override { return decl_.terminal_name; }
+        bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_CUDA; }
+        bool isGraphCapturable() const override { return admission_.has_value(); }
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+        bool supportsPaddedPrefillGraphCapturePreflight() const override { return true; }
+        bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
+        bool supportsPaddedPrefillRealLengthContract() const override { return true; }
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
+        {
+            return GraphLaunchPreparationPolicy::CaptureOnly;
+        }
+        CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
+
+        StageBufferContract bufferContract() const override
+        {
+            StageBufferContract c;
+            for (const auto &in : inputs_) c.addInput(in.id);
+            for (const auto &out : outputs_) c.addOutput(out.id);
+            c.addPreparedWeight(const_cast<ITensor *>(decl_.wo.B), decl_.wo.prepared_store, *decl_.wo.prepared_ref);
+            return c;
+        }
+
+        StageBufferRequirements getBufferRequirements() const override { return {}; }
+
+        WorkspaceRequirements getWorkspaceRequirements(int, int = 0, int = 0) const override
+        {
+            WorkspaceRequirements req;
+            const std::size_t bytes = native::groupedVerifierQSAPostScratchBytes(
+                decl_.row_capacity, decl_.local_q_heads);
+            req.buffers.emplace_back(kPostScratchBank, bytes, 64, true,
+                WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+            return req;
+        }
+
+        void bindWorkspace(DeviceWorkspaceManager *workspace) override
+        {
+            if (admission_ && workspace_ != workspace)
+                throw std::logic_error("RetainedCUDAGroupedVerifierDenseFAPost workspace changed while captured");
+            workspace_ = workspace;
+        }
+
+        void unbindWorkspace() override
+        {
+            if (admission_)
+                throw std::logic_error("RetainedCUDAGroupedVerifierDenseFAPost must retire before workspace unbind");
+            workspace_ = nullptr;
+        }
+
+        bool hasWorkspace() const override { return workspace_ != nullptr; }
+        DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+        {
+            require(ctx && ctx->deviceId() == device() && workspace_ && workspace_->device() == device() &&
+                    reinterpret_cast<std::uintptr_t>(stream) > 2 && !isGraphCaptureActive(),
+                "RetainedCUDAGroupedVerifierDenseFAPost requires valid context, workspace, and cold stream");
+            if (admission_)
+            {
+                validateStorage(stream);
+                return true;
+            }
+            setGPUStream(stream);
+            for (auto &in : inputs_)
+                in.lease = TransferEngine::instance().retainCapturedDeviceStorage(*in.tensor, device(), in.offset + in.bytes);
+            for (auto &out : outputs_)
+                out.lease = TransferEngine::instance().retainCapturedDeviceStorage(*out.tensor, device(), out.offset + out.bytes);
+
+            const std::size_t scratch_bytes = native::groupedVerifierQSAPostScratchBytes(
+                decl_.row_capacity, decl_.local_q_heads);
+            scratch_ = workspace_->retainBuffer(kPostScratchBank, 0, scratch_bytes);
+            require(scratch_ && scratch_->data(), "RetainedCUDAGroupedVerifierDenseFAPost failed to retain scratch");
+
+            const auto &hw = cudaHardwareMetadata().at(device().ordinal);
+            native::GroupedVerifierQSAPostInvocation inv{};
+            inv.row_capacity = decl_.row_capacity;
+            inv.live_rows = resolveLiveRowsDevicePtr(decl_.live_rows_input, decl_.live_rows_fallback, device());
+            inv.local_q_heads = decl_.local_q_heads;
+            inv.hidden = decl_.hidden;
+            inv.attention_parts = 0;
+            inv.gpu_partials = nullptr;
+            inv.selected_count = nullptr;
+            inv.observations = nullptr;
+            inv.fa_gate = static_cast<const float *>(dynamic_cast<const TensorBase *>(decl_.gate.gate)->gpu_data_ptr());
+            inv.attn_output = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.gate.output)->gpu_data_ptr());
+            require(bindVerifierProjection(decl_.wo.prepared_store->gemmKernel(*decl_.wo.prepared_ref),
+                                           static_cast<float *>(dynamic_cast<TensorBase *>(decl_.wo.C)->gpu_data_ptr()),
+                                           decl_.hidden, decl_.local_q_heads * kHeadDim, hw.sm_count, inv.wo),
+                "RetainedCUDAGroupedVerifierDenseFAPost unsupported Wo encoding");
+            inv.scratch = scratch_->data();
+            inv.scratch_bytes = scratch_bytes;
+
+            workspace_id_ = workspace_->id();
+            admission_ = native::prepareCUDAGroupedVerifierQSAPost(device(), inv, workspace_id_);
+            prepared_stream_ = stream;
+            validateStorage(stream);
+            return true;
+        }
+
+        bool execute(IDeviceContext *ctx) override
+        {
+            require(ctx && ctx->deviceId() == device(),
+                "RetainedCUDAGroupedVerifierDenseFAPost participant changed");
+            const auto execution = gpuExecution();
+            validateStorage(execution.nativeStream());
+            for (const auto &in : inputs_) execution.requirePreparedInput(in.tensor);
+            for (const auto &out : outputs_) execution.requirePreparedOutput(out.tensor);
+            native::launchCUDAGroupedVerifierQSAPost(*admission_, execution.nativeStream(), workspace_id_);
+            for (const auto &out : outputs_) execution.publish(out.tensor);
+            PerfStatsCollector::addCounter("qfn_cuda_megakernel",
+                "cuda_grouped_verifier_dense_fa_post_launched", 1.0,
+                "graph_capture", device().toString(),
+                {{"compat", native::isVerifierQSACompatCodebookMode(admission_->mode) ? "1" : "0"},
+                 {"grid", std::to_string(admission_->grid)}});
+            return true;
+        }
+
+        std::uint64_t graphCaptureVariantSignature() const override
+        {
+            std::uint64_t h = 0xcbf29ce484222325ull ^ 0x444641504f535431ull;
+            auto mix = [&](std::uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+            mix(static_cast<std::uint64_t>(device().ordinal));
+            mix(static_cast<std::uint64_t>(decl_.row_capacity));
+            mix(static_cast<std::uint64_t>(decl_.hidden));
+            mix(static_cast<std::uint64_t>(decl_.local_q_heads));
+            if (admission_)
+            {
+                validateStorage(prepared_stream_);
+                mix(static_cast<std::uint64_t>(admission_->mode));
+                mix(admission_->grid);
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wo.weights.payload));
+                mix(reinterpret_cast<std::uintptr_t>(prepared_stream_));
+                mix(workspace_id_);
+                for (const auto &in : inputs_) mix(reinterpret_cast<std::uintptr_t>(in.tensor->gpu_data_ptr()));
+                for (const auto &out : outputs_) mix(reinterpret_cast<std::uintptr_t>(out.tensor->gpu_data_ptr()));
+            }
+            return h ? h : 1u;
+        }
+
+        void invalidateKernelDynamicState() override
+        {
+            admission_.reset();
+            scratch_.reset();
+            for (auto &in : inputs_) in.lease.reset();
+            for (auto &out : outputs_) out.lease.reset();
+            prepared_stream_ = nullptr;
+            workspace_id_ = 0;
+        }
+
+        StageDumpInfo buildDumpInfoImpl() const override
+        {
+            StageDumpInfo info;
+            info.addScalarInt("cuda_grouped_verifier_dense_fa_post", 1);
+            return info;
+        }
+
+    private:
+        void validateStorage(void *stream) const
+        {
+            if (!admission_ || !workspace_ || workspace_->id() != workspace_id_ ||
+                prepared_stream_ != stream || !scratch_ ||
+                scratch_->data() != admission_->invocation.scratch)
+                throw std::logic_error("RetainedCUDAGroupedVerifierDenseFAPost workspace/stream identity changed");
+            for (const auto &in : inputs_)
+                TransferEngine::instance().requireCapturedDeviceStorage(*in.lease, *in.tensor, device(), in.offset + in.bytes);
+            for (const auto &out : outputs_)
+                TransferEngine::instance().requireCapturedDeviceStorage(*out.lease, *out.tensor, device(), out.offset + out.bytes);
+        }
+
+        VerifierDenseFAPostDecl decl_;
+        std::vector<BufferLeaseSlot> inputs_;
+        std::vector<BufferLeaseSlot> outputs_;
+        DeviceWorkspaceManager *workspace_ = nullptr;
+        std::shared_ptr<const WorkspaceBufferLease> scratch_;
+        void *prepared_stream_ = nullptr;
+        std::uint64_t workspace_id_ = 0;
+        std::optional<native::GroupedVerifierQSAPostAdmission> admission_;
+    };
 } // namespace
 
 bool lowerRetainedCUDAGroupedVerifierQSA(
@@ -1359,6 +1578,47 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
             catch (const std::exception &e)
             {
                 LOG_WARN("[RetainedCUDAGroupedVerifierQSA] " << layerPrefix << " post lowering exception: " << e.what());
+            }
+        }
+    }
+    else if (gate_stage && wo_stage)
+    {
+        // Dense AttentionComputeStage post-attention fusion: attn_output_gate + SingleQ8 + wo_proj -> 1 launch.
+        const auto &gp = gate_stage->getParams();
+        const auto &wp = wo_stage->getParams();
+        if (gp.seq_len == M && gp.feature_dim > 0 && (gp.feature_dim % kHeadDim) == 0 &&
+            gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
+            *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
+            wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
+            wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
+            !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
+            wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
+            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+        {
+            VerifierDenseFAPostDecl post_decl{
+                .device = dev,
+                .terminal_name = wo_name,
+                .row_capacity = M,
+                .hidden = H,
+                .local_q_heads = gp.feature_dim / kHeadDim,
+                .live_rows_input = post_live_rows_input,
+                .live_rows_fallback = post_live_rows_fallback,
+                .gate = gp,
+                .wo = wp,
+            };
+            GraphComposer composer(graph);
+            GraphNodeRef post_terminal = composer.ref(wo_name);
+            try
+            {
+                (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                    .members = {composer.ref(gate_name), post_terminal},
+                    .terminal = post_terminal,
+                    .replacement = std::make_unique<RetainedCUDAGroupedVerifierDenseFAPostStage>(std::move(post_decl)),
+                });
+            }
+            catch (const std::exception &e)
+            {
+                LOG_WARN("[RetainedCUDAGroupedVerifierDenseFA] " << layerPrefix << " post lowering exception: " << e.what());
             }
         }
     }
