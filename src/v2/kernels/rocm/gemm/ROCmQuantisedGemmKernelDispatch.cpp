@@ -3030,6 +3030,44 @@ namespace llaminar2
                 return FusedShardLocalArgmaxStatus::Error;
             }
 
+            const uint8_t policy_cb = requireNativeQuantisedArithmeticPolicyCodebook(
+                impl_->native_quantised_codebook_id,
+                impl_->native_source_identity);
+
+            // Q6_K M=1 uses 1-launch leader-quantized slab argmax when d_input is 16B-aligned
+            // (eliminates the separate QuantQ8 launch with 0 extra workspace bytes and 0-ULP parity).
+            if (is_q6 && impl_->d_scales_A_blockwise != nullptr &&
+                ((reinterpret_cast<std::uintptr_t>(d_input) & 15u) == 0u))
+            {
+                const int fused_q_rc = rocmGemv_native_quantised_q6k_wide_slab_argmax_from_fp32(
+                    d_input,
+                    impl_->d_A_int8,
+                    impl_->d_scales_A_blockwise,
+                    impl_->d_weights_native_quantised,
+                    impl_->nativeMetadataPlanes(),
+                    n,
+                    k,
+                    vocab_offset,
+                    policy_cb,
+                    partial_vals_device,
+                    partial_idxs_device,
+                    partial_capacity,
+                    completion_counter_device,
+                    d_pairs,
+                    rocm_device_id_,
+                    gpu_stream_);
+                if (fused_q_rc == 1)
+                {
+                    publishROCmTensorWrite(*pairs_fp32, rocm_device_id_, gpu_stream_);
+                    return FusedShardLocalArgmaxStatus::FusedLaunched;
+                }
+                if (fused_q_rc < 0)
+                {
+                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Fused Q6_K single-launch slab argmax failed");
+                    return FusedShardLocalArgmaxStatus::Error;
+                }
+            }
+
             if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
                     d_input, impl_->d_A_int8, impl_->d_scales_A_blockwise, 1, k,
                     rocm_device_id_, gpu_stream_))
@@ -3048,9 +3086,7 @@ namespace llaminar2
                 k,
                 vocab_offset,
                 impl_->native_quantised_codebook_id,
-                requireNativeQuantisedArithmeticPolicyCodebook(
-                    impl_->native_quantised_codebook_id,
-                    impl_->native_source_identity),
+                policy_cb,
                 partial_vals_device,
                 partial_idxs_device,
                 partial_capacity,

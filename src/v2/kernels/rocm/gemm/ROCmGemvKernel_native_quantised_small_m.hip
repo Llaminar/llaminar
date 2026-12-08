@@ -861,30 +861,28 @@ struct SmallMSmemI8
     int4 hi;
 };
 
-/** @brief Wave-uniform 32B activation load via single `s_load_dwordx8` (Scalar K-Cache, 0 VMEM). */
-__device__ __forceinline__ SmallMSmemI8 small_m_smem_load_a8(const void* __restrict__ a_base, int blk_idx) noexcept
+/** @brief Wave-uniform 32B activation load via single `s_load_dwordx8` from a direct pointer (Scalar K-Cache, 0 VMEM). */
+__device__ __forceinline__ SmallMSmemI8 small_m_smem_load_a8_ptr(const int8_t* __restrict__ ptr) noexcept
 {
     using RawConstI8 = int __attribute__((ext_vector_type(8)));
-    const int iu = __builtin_amdgcn_readfirstlane(blk_idx);
-    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(a_base);
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(ptr);
     const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u));
     const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u >> 32u));
     const auto* cptr = reinterpret_cast<const RawConstI8 __attribute__((address_space(4)))*>(
         static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
-    const RawConstI8 v = cptr[iu];
+    const RawConstI8 v = *cptr;
     return {make_int4(v[0], v[1], v[2], v[3]), make_int4(v[4], v[5], v[6], v[7])};
 }
 
-/** @brief Wave-uniform FP32 activation block scale load via `s_load_dword` (Scalar K-Cache). */
-__device__ __forceinline__ float small_m_smem_load_f32(const float* __restrict__ base, int idx) noexcept
+/** @brief Wave-uniform FP32 activation block scale load via `s_load_dword` from a direct pointer (Scalar K-Cache). */
+__device__ __forceinline__ float small_m_smem_load_f32_ptr(const float* __restrict__ ptr) noexcept
 {
-    const int iu = __builtin_amdgcn_readfirstlane(idx);
-    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(base);
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(ptr);
     const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u));
     const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u >> 32u));
     const auto* cptr = reinterpret_cast<const float __attribute__((address_space(4)))*>(
         static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
-    return cptr[iu];
+    return *cptr;
 }
 
 __device__ __forceinline__ uint32_t small_m_q6_expand_qh(uint32_t packed_fields) noexcept
@@ -1256,18 +1254,18 @@ __global__ __launch_bounds__(TILE_N) void gemv_native_quantised_small_m_fused_kb
 }
 
 /**
- * @brief Persistent balanced-wave `64x1` coalesced-LDS SMEM-A Q6_K fused-KB kernel (`M = 2..16`).
+ * @brief Hardware-SPI single-wave `64x1` coalesced-LDS SMEM-A Q6_K fused-KB kernel (`M = 2..16`).
  *
- * Each wave64 owns 64 contiguous columns (`64 x 24 B = 1,536 B`): full tiles issue one 64B-aligned
- * `buffer_load_dwordx4` (`1,024 B`) plus one 64B-aligned `buffer_load_dwordx2` (`512 B`) into a
- * 1,536 B wave-local LDS coalescing scratch (zero barriers in the K-loop, zero cache-line straddles,
- * zero DPP weight/dot exchanges). Activations and block scales stream directly from Scalar K-Cache
- * via `s_load_dwordx8` / `s_load_dword` (`address_space(4)`), skipping inactive MTP rows via a
- * wave-uniform scalar branch. `SingleKB=true` (`kb == 1`) omits `total[ROWS]` to stay within 4
- * CTAs/CU even at `ROWS_PER_TILE == 16`, with 0B spills and 0-ULP parity with serial M=1.
+ * Launches one wave64 (`64` threads) per live 64-column tile (`grid.x = ceil(N / 64)`), letting the
+ * hardware SPI saturate all CUs evenly with zero orphan tail-wave cliffs across arbitrary `N`, TP
+ * widths, and CU counts. Full tiles issue one 64B-aligned `buffer_load_dwordx4` (`1,024 B`) plus
+ * one 64B-aligned `buffer_load_dwordx2` (`512 B`) into a 16B-aligned 1,536 B LDS scratch via
+ * `ds_write_b128` + `ds_write_b64` and `3x ds_read_b64` (zero barriers, zero cache-line straddles),
+ * paired with a 1 KB `s_qh_lut[256]` and 1-row-ahead software-pipelined `s_load_dwordx8` activation
+ * prefetch (`2,560 B` LDS/CTA, `0B` spills/private, `0-ULP` parity with canonical serial M=1).
  */
 template <int ROWS_PER_TILE, bool Coded, bool SingleKB, bool HasWork, bool Fold>
-__global__ __launch_bounds__(256, (!HasWork && ROWS_PER_TILE <= 8) ? 4 : 3)
+__global__ __launch_bounds__(64)
 void gemv_native_quantised_small_m_q6k_64x1_fused_kb_kernel_t(
     const int8_t* __restrict__ d_A_int8,
     const uint8_t* __restrict__ d_payload,
@@ -1287,13 +1285,18 @@ void gemv_native_quantised_small_m_q6k_64x1_fused_kb_kernel_t(
     const unsigned blocks_per_row = K >> 5;
     const unsigned b_per = (blocks_per_row + kblocks - 1u) / kblocks;
 
-    const unsigned tid = threadIdx.x;
-    const unsigned wid = tid >> 6;
-    const unsigned lane = tid & 63u;
-    const unsigned waves_per_cta = blockDim.x >> 6;
-    const unsigned total_waves = gridDim.x * waves_per_cta;
-    const unsigned wave_global = blockIdx.x * waves_per_cta + wid;
+    const unsigned lane = threadIdx.x & 63u;
+    const unsigned tile = blockIdx.x;
     const unsigned total_tiles64 = (N + 63u) >> 6;
+    if (tile >= total_tiles64)
+        return;
+
+    __shared__ __align__(16) uint32_t s_w[384];
+    __shared__ uint32_t s_qh_lut[256];
+    #pragma unroll
+    for (unsigned i = lane; i < 256u; i += 64u)
+        s_qh_lut[i] = small_m_q6_expand_qh(i);
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
     const SmallMSlcRsrc r_pay = small_m_make_slc_rsrc(d_payload);
     const SmallMSlcRsrc r_pri = small_m_make_slc_rsrc(d_meta.primary);
@@ -1303,16 +1306,60 @@ void gemv_native_quantised_small_m_q6k_64x1_fused_kb_kernel_t(
     const uint32_t step_w = N * 24u;
     const uint32_t step_sc = N * 2u;
 
-    __shared__ uint32_t s_w[4 * 384];
-    const unsigned wbase = wid * 384u;
-    __shared__ uint32_t s_qh_lut[256];
-    for (unsigned i = tid; i < 256u; i += blockDim.x)
-        s_qh_lut[i] = small_m_q6_expand_qh(i);
-    __syncthreads();
+    const unsigned col0 = tile << 6;
+    const unsigned n_base = col0 + lane;
+    const unsigned n = (n_base < N) ? n_base : (N - 1u);
+    const bool full = (col0 + 64u <= N);
+    const uint32_t c_base = col0 * 24u;
+    const uint32_t cv_lo = full ? (c_base + (lane << 4)) : (n * 24u);
+    const uint32_t cv_hi = full ? (c_base + 1024u + (lane << 3)) : (n * 24u + 16u);
+    const uint32_t voff_sc = n * 2u;
 
-    auto rowWork = llaminar2::projectionCursorFor<HasWork>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    // Stage `ProjectionRowWork` spans in LDS before entering the K-loop so ZERO cursor
+    // SGPRs stay live across decoder lifetimes (eliminates 90+ SGPR spills on HasWork=true).
+    __shared__ int s_hw_first[HasWork ? 16 : 1];
+    __shared__ int s_hw_end[HasWork ? 16 : 1];
+    int hw_span_count = 0;
+    if constexpr (HasWork)
+    {
+        auto rowWork = llaminar2::projectionCursorFor<true>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+        int rf, am;
+        while (rowWork.next(rf, am))
+        {
+            if (hw_span_count >= 16)
+                __builtin_trap();
+            if (lane == 0u)
+            {
+                s_hw_first[hw_span_count] = rf;
+                s_hw_end[hw_span_count] = am;
+            }
+            ++hw_span_count;
+        }
+        if (hw_span_count == 0)
+            return;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    }
+
+    auto legacyWork = llaminar2::projectionCursorFor<false>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int hw_span_idx = 0;
     int row_first, active_m_i;
-    while (rowWork.next(row_first, active_m_i))
+    auto nextSpan = [&]() __attribute__((always_inline)) -> bool {
+        if constexpr (HasWork)
+        {
+            if (hw_span_idx >= hw_span_count)
+                return false;
+            row_first = __builtin_amdgcn_readfirstlane(s_hw_first[hw_span_idx]);
+            active_m_i = __builtin_amdgcn_readfirstlane(s_hw_end[hw_span_idx]);
+            ++hw_span_idx;
+            return true;
+        }
+        else
+        {
+            return legacyWork.next(row_first, active_m_i);
+        }
+    };
+
+    while (nextSpan())
     {
         const unsigned row_base = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(row_first));
         const unsigned active_m = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(active_m_i));
@@ -1321,211 +1368,189 @@ void gemv_native_quantised_small_m_q6k_64x1_fused_kb_kernel_t(
         if (tile_rows_live == 0u)
             continue;
         const unsigned max_live_offset = tile_rows_live - 1u;
+        // Bit r is 1 iff advancing from row r to row r+1 stays within tile_rows_live (1 SGPR total).
+        const uint32_t row_step_mask = (1u << max_live_offset) - 1u;
+        const size_t base_row_blk = static_cast<size_t>(row_base) * static_cast<size_t>(blocks_per_row);
+        const int8_t* const a_tile_base = d_A_int8 + (base_row_blk << 5);
+        const float* const as_tile_base = d_scale_A_blockwise + base_row_blk;
 
-        #pragma unroll 1
-        for (unsigned tile = wave_global; tile < total_tiles64; tile += total_waves)
+        float part[ROWS_PER_TILE];
+        float total[SingleKB ? 1 : ROWS_PER_TILE];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_TILE; ++r)
         {
-            const unsigned col0 = tile << 6;
-            const unsigned n_base = col0 + lane;
-            const unsigned n = (n_base < N) ? n_base : (N - 1u);
-            const bool full = (col0 + 64u <= N);
-            const uint32_t c_base = col0 * 24u;
-            const uint32_t cv_lo = full ? (c_base + (lane << 4)) : (n * 24u);
-            const uint32_t cv_hi = full ? (c_base + 1024u + (lane << 3)) : (n * 24u + 16u);
-            const uint32_t voff_sc = n * 2u;
+            part[r] = 0.0f;
+            if constexpr (!SingleKB)
+                total[r] = 0.0f;
+        }
 
-            float part[ROWS_PER_TILE];
-            float total[SingleKB ? 1 : ROWS_PER_TILE];
+        uint32_t pw = 0u;
+        uint32_t ps = 0u;
+        uint32_t sb_cached = 0xFFFFFFFFu;
+        uint16_t d_cached = 0u;
+        unsigned in_part = 0u;
+        unsigned completed_parts = 0u;
+
+        struct Q6Raw64 { uint4 w0; uint2 w1; uint16_t pri; uint16_t sec; };
+        auto fetchW = [&](unsigned b) __attribute__((always_inline)) -> Q6Raw64 {
+            Q6Raw64 q;
+            q.w0 = small_m_nt_load4(r_pay, cv_lo, pw);
+            q.w1 = small_m_nt_load2(r_pay, cv_hi, pw);
+            if constexpr (Coded)
+            {
+                q.sec = small_m_slc_load16(r_pri, voff_sc, ps);
+                const uint32_t sb = static_cast<uint32_t>(
+                    __builtin_amdgcn_readfirstlane(static_cast<int>((b + sb_phase) >> 3)));
+                if (sb != sb_cached)
+                {
+                    sb_cached = sb;
+                    d_cached = small_m_slc_load16(r_sec, voff_sc, sb * step_sc);
+                }
+                q.pri = d_cached;
+            }
+            else
+            {
+                q.pri = small_m_slc_load16(r_pri, voff_sc, ps);
+                q.sec = small_m_slc_load16(r_sec, voff_sc, ps);
+            }
+            pw += step_w;
+            ps += step_sc;
+            return q;
+        };
+
+        auto consumeW = [&](unsigned b, const Q6Raw64& raw) __attribute__((always_inline)) {
+            uint32_t ql0, ql1, ql2, ql3, qh0, qh1;
+            if (full)
+            {
+                using RawU32x4 = uint32_t __attribute__((ext_vector_type(4)));
+                using RawU32x2 = uint32_t __attribute__((ext_vector_type(2)));
+                reinterpret_cast<RawU32x4*>(s_w)[lane] = {raw.w0.x, raw.w0.y, raw.w0.z, raw.w0.w};
+                reinterpret_cast<RawU32x2*>(s_w + 256u)[lane] = {raw.w1.x, raw.w1.y};
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                const RawU32x2* rp2 = reinterpret_cast<const RawU32x2*>(s_w) + lane * 3u;
+                const RawU32x2 t0 = rp2[0];
+                const RawU32x2 t1 = rp2[1];
+                const RawU32x2 t2 = rp2[2];
+                ql0 = t0[0]; ql1 = t0[1]; ql2 = t1[0]; ql3 = t1[1]; qh0 = t2[0]; qh1 = t2[1];
+            }
+            else
+            {
+                ql0 = raw.w0.x; ql1 = raw.w0.y; ql2 = raw.w0.z; ql3 = raw.w0.w;
+                qh0 = raw.w1.x; qh1 = raw.w1.y;
+            }
+
+            const int32_t w0 = static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | s_qh_lut[qh0 & 0xFFu]);
+            const int32_t w1 = static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 8) & 0xFFu]);
+            const int32_t w2 = static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 16) & 0xFFu]);
+            const int32_t w3 = static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | s_qh_lut[qh0 >> 24]);
+            const int32_t w4 = static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 & 0xFFu]);
+            const int32_t w5 = static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 8) & 0xFFu]);
+            const int32_t w6 = static_cast<int32_t>(((ql2 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 16) & 0xFFu]);
+            const int32_t w7 = static_cast<int32_t>(((ql3 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 >> 24]);
+            const auto ws = rocm_native_quantised_load_dual_weight_scales<NATIVE_QUANTISED_Q6_K>(raw.pri, raw.sec);
+
+            // 1-row-ahead software-pipelined SMEM-A via direct advancing row pointers: hides row r+1's
+            // s_load_dwordx8 latency behind row r's 8x v_dot4 + dual-scale FP32 commit. Opaque `m`
+            // keeps LLVM from LICM-hoisting 30 per-row stride SGPRs out of the K-loop (SS=0).
+            const int8_t* a_ptr = a_tile_base + (static_cast<size_t>(b) << 5);
+            const float* as_ptr = as_tile_base + static_cast<size_t>(b);
+            uint32_t m = row_step_mask;
+            asm volatile("" : "+s"(m));
+            SmallMSmemI8 a_cur = small_m_smem_load_a8_ptr(a_ptr);
+            float as_cur = small_m_smem_load_f32_ptr(as_ptr);
             #pragma unroll
             for (int r = 0; r < ROWS_PER_TILE; ++r)
             {
-                part[r] = 0.0f;
-                if constexpr (!SingleKB)
-                    total[r] = 0.0f;
-            }
-
-            uint32_t pw = 0u;
-            uint32_t ps = 0u;
-            uint32_t sb_cached = 0xFFFFFFFFu;
-            uint16_t d_cached = 0u;
-            unsigned in_part = 0u;
-            unsigned completed_parts = 0u;
-
-            struct Q6Raw64 { uint4 w0; uint2 w1; uint16_t pri; uint16_t sec; };
-            auto fetchW = [&](unsigned b) __attribute__((always_inline)) -> Q6Raw64 {
-                Q6Raw64 q;
-                q.w0 = small_m_nt_load4(r_pay, cv_lo, pw);
-                q.w1 = small_m_nt_load2(r_pay, cv_hi, pw);
-                if constexpr (Coded)
+                SmallMSmemI8 a_nxt;
+                float as_nxt = 0.0f;
+                if (r + 1 < ROWS_PER_TILE)
                 {
-                    q.sec = small_m_slc_load16(r_pri, voff_sc, ps);
-                    const uint32_t sb = static_cast<uint32_t>(
-                        __builtin_amdgcn_readfirstlane(static_cast<int>((b + sb_phase) >> 3)));
-                    if (sb != sb_cached)
-                    {
-                        sb_cached = sb;
-                        d_cached = small_m_slc_load16(r_sec, voff_sc, sb * step_sc);
-                    }
-                    q.pri = d_cached;
-                }
-                else
-                {
-                    q.pri = small_m_slc_load16(r_pri, voff_sc, ps);
-                    q.sec = small_m_slc_load16(r_sec, voff_sc, ps);
-                }
-                pw += step_w;
-                ps += step_sc;
-                return q;
-            };
-
-            auto consumeW = [&](unsigned b, const Q6Raw64& raw) __attribute__((always_inline)) {
-                uint32_t ql0, ql1, ql2, ql3, qh0, qh1;
-                if (full)
-                {
-                    const unsigned wo0 = wbase + (lane << 2);
-                    s_w[wo0 + 0u] = raw.w0.x;
-                    s_w[wo0 + 1u] = raw.w0.y;
-                    s_w[wo0 + 2u] = raw.w0.z;
-                    s_w[wo0 + 3u] = raw.w0.w;
-                    const unsigned wo1 = wbase + 256u + (lane << 1);
-                    s_w[wo1 + 0u] = raw.w1.x;
-                    s_w[wo1 + 1u] = raw.w1.y;
-                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-                    const unsigned o = wbase + lane * 6u;
-                    ql0 = s_w[o + 0u];
-                    ql1 = s_w[o + 1u];
-                    ql2 = s_w[o + 2u];
-                    ql3 = s_w[o + 3u];
-                    qh0 = s_w[o + 4u];
-                    qh1 = s_w[o + 5u];
-                }
-                else
-                {
-                    ql0 = raw.w0.x;
-                    ql1 = raw.w0.y;
-                    ql2 = raw.w0.z;
-                    ql3 = raw.w0.w;
-                    qh0 = raw.w1.x;
-                    qh1 = raw.w1.y;
+                    const bool adv = (m & 1u) != 0u;
+                    m >>= 1;
+                    a_ptr += adv ? K : 0u;
+                    as_ptr += adv ? blocks_per_row : 0u;
+                    a_nxt = small_m_smem_load_a8_ptr(a_ptr);
+                    as_nxt = small_m_smem_load_f32_ptr(as_ptr);
                 }
 
-                const int32_t w0 = static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | s_qh_lut[qh0 & 0xFFu]);
-                const int32_t w1 = static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 8) & 0xFFu]);
-                const int32_t w2 = static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 16) & 0xFFu]);
-                const int32_t w3 = static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | s_qh_lut[qh0 >> 24]);
-                const int32_t w4 = static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 & 0xFFu]);
-                const int32_t w5 = static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 8) & 0xFFu]);
-                const int32_t w6 = static_cast<int32_t>(((ql2 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 16) & 0xFFu]);
-                const int32_t w7 = static_cast<int32_t>(((ql3 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 >> 24]);
-                const auto ws = rocm_native_quantised_load_dual_weight_scales<NATIVE_QUANTISED_Q6_K>(raw.pri, raw.sec);
+                // Interleave dlo/dhi accumulators to hide 4-cycle Vega20 v_dot4 RAW latency (bit-exact).
+                int32_t dlo = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.lo.x, w0, 0);
+                int32_t dhi = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.hi.x, w4, 0);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.lo.y, w1, dlo);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.hi.y, w5, dhi);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.lo.z, w2, dlo);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.hi.z, w6, dhi);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.lo.w, w3, dlo);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.hi.w, w7, dhi);
+                part[r] = rocm_native_quantised_commit_dual_scale_block(
+                    part[r], dlo, dhi, ws.low, ws.high, as_cur);
 
-                // Pair two rows per SMEM fetch window so row r+1's s_load_dwordx8/s_load_dword
-                // hides behind row r's 8x v_dot4 while capping live SMEM SGPRs at 18.
-                static_assert((ROWS_PER_TILE % 2) == 0, "64x1 small-M requires even ROWS_PER_TILE");
-                #pragma unroll
-                for (int r = 0; r < ROWS_PER_TILE; r += 2)
+                asm volatile("" : "+v"(part[r]) :: "memory");
+                if (r + 1 < ROWS_PER_TILE)
                 {
-                    const int blk0 = static_cast<int>(
-                        (row_base + min(static_cast<unsigned>(r), max_live_offset)) * blocks_per_row + b);
-                    const int blk1 = static_cast<int>(
-                        (row_base + min(static_cast<unsigned>(r + 1), max_live_offset)) * blocks_per_row + b);
-                    const SmallMSmemI8 a0 = small_m_smem_load_a8(d_A_int8, blk0);
-                    const float as0 = small_m_smem_load_f32(d_scale_A_blockwise, blk0);
-                    const SmallMSmemI8 a1 = small_m_smem_load_a8(d_A_int8, blk1);
-                    const float as1 = small_m_smem_load_f32(d_scale_A_blockwise, blk1);
-
-                    int32_t dlo0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.x, w0, 0);
-                    dlo0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.y, w1, dlo0);
-                    dlo0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.z, w2, dlo0);
-                    dlo0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.w, w3, dlo0);
-                    int32_t dhi0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.x, w4, 0);
-                    dhi0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.y, w5, dhi0);
-                    dhi0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.z, w6, dhi0);
-                    dhi0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.w, w7, dhi0);
-                    part[r] = rocm_native_quantised_commit_dual_scale_block(
-                        part[r], dlo0, dhi0, ws.low, ws.high, as0);
-
-                    int32_t dlo1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.x, w0, 0);
-                    dlo1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.y, w1, dlo1);
-                    dlo1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.z, w2, dlo1);
-                    dlo1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.w, w3, dlo1);
-                    int32_t dhi1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.x, w4, 0);
-                    dhi1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.y, w5, dhi1);
-                    dhi1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.z, w6, dhi1);
-                    dhi1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.w, w7, dhi1);
-                    part[r + 1] = rocm_native_quantised_commit_dual_scale_block(
-                        part[r + 1], dlo1, dhi1, ws.low, ws.high, as1);
-
-                    asm volatile("" : "+v"(part[r]), "+v"(part[r + 1]) :: "memory");
+                    a_cur = a_nxt;
+                    as_cur = as_nxt;
                 }
-
-                if constexpr (!SingleKB)
-                {
-                    ++in_part;
-                    if (in_part == b_per || b + 1u == blocks_per_row)
-                    {
-                        if (kblocks == 1u)
-                        {
-                            #pragma unroll
-                            for (int r = 0; r < ROWS_PER_TILE; ++r)
-                                total[r] = part[r];
-                        }
-                        else
-                        {
-                            #pragma unroll
-                            for (int r = 0; r < ROWS_PER_TILE; ++r)
-                                total[r] = rocm_native_quantised_accumulate_rn(total[r], part[r]);
-                        }
-                        #pragma unroll
-                        for (int r = 0; r < ROWS_PER_TILE; ++r)
-                            part[r] = 0.0f;
-                        in_part = 0u;
-                        ++completed_parts;
-                    }
-                }
-            };
-
-            if (blocks_per_row > 0u)
-            {
-                Q6Raw64 cur = fetchW(0u);
-                #pragma unroll 1
-                for (unsigned b = 0u; b + 1u < blocks_per_row; ++b)
-                {
-                    const Q6Raw64 nxt = fetchW(b + 1u);
-                    consumeW(b, cur);
-                    cur = nxt;
-                }
-                consumeW(blocks_per_row - 1u, cur);
             }
 
             if constexpr (!SingleKB)
             {
-                if (kblocks > 1u && completed_parts < kblocks)
+                // SingleKB == false is dispatched exclusively for kblocks > 1.
+                ++in_part;
+                if (in_part == b_per || b + 1u == blocks_per_row)
                 {
                     #pragma unroll
                     for (int r = 0; r < ROWS_PER_TILE; ++r)
-                        total[r] = rocm_native_quantised_accumulate_rn(total[r], 0.0f);
+                    {
+                        total[r] = rocm_native_quantised_accumulate_rn(total[r], part[r]);
+                        part[r] = 0.0f;
+                    }
+                    in_part = 0u;
+                    ++completed_parts;
                 }
             }
+        };
 
-            if (n_base < N)
+        if (blocks_per_row > 0u)
+        {
+            Q6Raw64 cur = fetchW(0u);
+            #pragma unroll 1
+            for (unsigned b = 0u; b + 1u < blocks_per_row; ++b)
+            {
+                const Q6Raw64 nxt = fetchW(b + 1u);
+                consumeW(b, cur);
+                cur = nxt;
+            }
+            consumeW(blocks_per_row - 1u, cur);
+        }
+
+        if constexpr (!SingleKB)
+        {
+            if (kblocks > 1u && completed_parts < kblocks)
             {
                 #pragma unroll
                 for (int r = 0; r < ROWS_PER_TILE; ++r)
-                {
-                    if (static_cast<unsigned>(r) >= tile_rows_live)
-                        break;
-                    const unsigned row = row_base + static_cast<unsigned>(r);
-                    const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
-                    float value;
-                    if constexpr (SingleKB)
-                        value = part[r];
-                    else
-                        value = total[r];
-                    if constexpr (Fold)
-                        value = destination_fold.applyUpdate(value, d_C_fp32, out_idx, static_cast<int>(n_base));
-                    d_C_fp32[out_idx] = value;
-                }
+                    total[r] = rocm_native_quantised_accumulate_rn(total[r], 0.0f);
+            }
+        }
+
+        if (n_base < N)
+        {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_TILE; ++r)
+            {
+                if (static_cast<unsigned>(r) >= tile_rows_live)
+                    break;
+                const unsigned row = row_base + static_cast<unsigned>(r);
+                const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+                float value;
+                if constexpr (SingleKB)
+                    value = part[r];
+                else
+                    value = total[r];
+                if constexpr (Fold)
+                    value = destination_fold.applyUpdate(value, d_C_fp32, out_idx, static_cast<int>(n_base));
+                d_C_fp32[out_idx] = value;
             }
         }
     }
@@ -1538,17 +1563,16 @@ void gemv_native_quantised_small_m_q6k_64x1_fused_kb_kernel_t(
 }
 
 /**
- * @brief Persistent balanced-wave `64x1` coalesced-LDS SMEM-A Q8_0 fused-KB kernel (`M = 2..16`).
+ * @brief Hardware-SPI single-wave `64x1` coalesced-LDS SMEM-A Q8_0 fused-KB kernel (`M = 2..16`).
  *
- * Each wave64 owns 64 contiguous columns (`64 x 32 B = 2,048 B`): full tiles issue two 100%-coalesced
- * 64B-aligned `buffer_load_dwordx4` (`2 x 1,024 B`) into a 2 KB wave-local LDS scratch (zero barriers
- * in the K-loop, zero DPP dot exchanges), reading activations via `s_load_dwordx8` (Scalar K-Cache)
- * with single-pass weight reuse all the way up to `ROWS_PER_TILE == 16` (`513 -> ~304 us` on MI50,
- * `0B` spills, and 0-ULP parity with canonical serial M=1).
+ * Launches one wave64 (`64` threads) per live 64-column tile (`grid.x = ceil(N / 64)`), letting the
+ * hardware SPI keep all CUs 100% fed with zero tail-wave cliffs and zero SGPR spills across arbitrary
+ * `N`, TP widths, and CU counts. Uses two 100%-coalesced `buffer_load_dwordx4` (`2 x 1,024 B`) into
+ * a 16B-aligned 2 KB LDS scratch via `2x ds_write_b128` + `2x ds_read_b128` (zero barriers), paired
+ * with 2-row SMEM-A Scalar K-Cache windows (`0B` spills/private, `0-ULP` parity with serial M=1).
  */
 template <int ROWS_PER_TILE, bool SingleKB, bool HasWork, bool Fold>
-__global__ __launch_bounds__((ROWS_PER_TILE <= 8) ? 576 : 256,
-                             (ROWS_PER_TILE <= 8) ? 1 : ((!SingleKB && HasWork) ? 2 : 3))
+__global__ __launch_bounds__(64)
 void gemv_native_quantised_small_m_q8_64x1_fused_kb_kernel_t(
     const int8_t* __restrict__ d_A_int8,
     const uint8_t* __restrict__ d_payload,
@@ -1568,29 +1592,75 @@ void gemv_native_quantised_small_m_q8_64x1_fused_kb_kernel_t(
     const unsigned blocks_per_row = K >> 5;
     const unsigned b_per = (blocks_per_row + kblocks - 1u) / kblocks;
 
-    const unsigned tid = threadIdx.x;
-    const unsigned wid = tid >> 6;
-    const unsigned lane = tid & 63u;
-    const unsigned waves_per_cta = blockDim.x >> 6;
-    const unsigned total_waves = gridDim.x * waves_per_cta;
-    const unsigned wave_global = blockIdx.x * waves_per_cta + wid;
+    const unsigned lane = threadIdx.x & 63u;
+    const unsigned tile = blockIdx.x;
     const unsigned total_tiles64 = (N + 63u) >> 6;
+    if (tile >= total_tiles64)
+        return;
 
     const SmallMSlcRsrc r_pay = small_m_make_slc_rsrc(d_payload);
     const SmallMSlcRsrc r_pri = small_m_make_slc_rsrc(d_meta.primary);
     const uint32_t step_w = N * 32u;
     const uint32_t step_sc = N * 2u;
 
-    constexpr unsigned kMaxWaves = (ROWS_PER_TILE <= 8) ? 9u : 4u;
-    // Use plain uint32_t LDS + scalar fields (never HIP_vector_type uint4 across
-    // control-flow/lgkmcnt boundaries) so LLVM promotes all temporaries into VGPRs
-    // with 0B private memory (`private_segment_fixed_size == 0`) and 0 flat loads.
-    __shared__ uint32_t s_w[kMaxWaves * 512u];
-    const unsigned wbase = wid * 512u;
+    constexpr bool TotalInLds = (!SingleKB && ROWS_PER_TILE == 16);
+    __shared__ __align__(16) uint32_t s_w[512];
+    __shared__ float s_total[TotalInLds ? (ROWS_PER_TILE * 64) : 1];
 
-    auto rowWork = llaminar2::projectionCursorFor<HasWork>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    const unsigned col0 = tile << 6;
+    const unsigned n_base = col0 + lane;
+    const unsigned n = (n_base < N) ? n_base : (N - 1u);
+    const unsigned c_lo = min(col0 + (lane >> 1), N - 1u);
+    const unsigned c_hi = min(col0 + 32u + (lane >> 1), N - 1u);
+    const uint32_t cv0 = c_lo * 32u + ((lane & 1u) << 4);
+    const uint32_t cv1 = c_hi * 32u + ((lane & 1u) << 4);
+    const uint32_t voff_sc = n * 2u;
+
+    // Stage `ProjectionRowWork` spans in LDS before entering the K-loop so ZERO cursor
+    // SGPRs stay live across decoder lifetimes (eliminates 90+ SGPR spills on HasWork=true).
+    __shared__ int s_hw_first[HasWork ? 16 : 1];
+    __shared__ int s_hw_end[HasWork ? 16 : 1];
+    int hw_span_count = 0;
+    if constexpr (HasWork)
+    {
+        auto rowWork = llaminar2::projectionCursorFor<true>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+        int rf, am;
+        while (rowWork.next(rf, am))
+        {
+            if (hw_span_count >= 16)
+                __builtin_trap();
+            if (lane == 0u)
+            {
+                s_hw_first[hw_span_count] = rf;
+                s_hw_end[hw_span_count] = am;
+            }
+            ++hw_span_count;
+        }
+        if (hw_span_count == 0)
+            return;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    }
+
+    auto legacyWork = llaminar2::projectionCursorFor<false>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int hw_span_idx = 0;
     int row_first, active_m_i;
-    while (rowWork.next(row_first, active_m_i))
+    auto nextSpan = [&]() __attribute__((always_inline)) -> bool {
+        if constexpr (HasWork)
+        {
+            if (hw_span_idx >= hw_span_count)
+                return false;
+            row_first = __builtin_amdgcn_readfirstlane(s_hw_first[hw_span_idx]);
+            active_m_i = __builtin_amdgcn_readfirstlane(s_hw_end[hw_span_idx]);
+            ++hw_span_idx;
+            return true;
+        }
+        else
+        {
+            return legacyWork.next(row_first, active_m_i);
+        }
+    };
+
+    while (nextSpan())
     {
         const unsigned row_base = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(row_first));
         const unsigned active_m = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(active_m_i));
@@ -1599,176 +1669,179 @@ void gemv_native_quantised_small_m_q8_64x1_fused_kb_kernel_t(
         if (tile_rows_live == 0u)
             continue;
         const unsigned max_live_offset = tile_rows_live - 1u;
+        // Bit r is 1 iff advancing from row r to row r+1 stays within tile_rows_live (1 SGPR total).
+        const uint32_t row_step_mask = (1u << max_live_offset) - 1u;
+        const size_t base_row_blk = static_cast<size_t>(row_base) * static_cast<size_t>(blocks_per_row);
+        const int8_t* const a_tile_base = d_A_int8 + (base_row_blk << 5);
+        const float* const as_tile_base = d_scale_A_blockwise + base_row_blk;
 
-        #pragma unroll 1
-        for (unsigned tile = wave_global; tile < total_tiles64; tile += total_waves)
+        float part[ROWS_PER_TILE];
+        float total[(!SingleKB && !TotalInLds) ? ROWS_PER_TILE : 1];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_TILE; ++r)
         {
-            const unsigned col0 = tile << 6;
-            const unsigned n_base = col0 + lane;
-            const unsigned n = (n_base < N) ? n_base : (N - 1u);
-            // Clamp column indices to N - 1 so even partial tail tiles (col0 + 64 > N) execute the
-            // exact same branch-free coalesced LDS path with zero OOB reads and half the code size.
-            const unsigned c_lo = min(col0 + (lane >> 1), N - 1u);
-            const unsigned c_hi = min(col0 + 32u + (lane >> 1), N - 1u);
-            const uint32_t cv0 = c_lo * 32u + ((lane & 1u) << 4);
-            const uint32_t cv1 = c_hi * 32u + ((lane & 1u) << 4);
-            const uint32_t voff_sc = n * 2u;
+            part[r] = 0.0f;
+            if constexpr (!SingleKB && !TotalInLds)
+                total[r] = 0.0f;
+            if constexpr (TotalInLds)
+                s_total[static_cast<unsigned>(r) * 64u + lane] = 0.0f;
+        }
+        unsigned in_part = 0u;
+        unsigned completed_parts = 0u;
+        uint32_t pw = 0u;
+        uint32_t ps = 0u;
 
-            float part[ROWS_PER_TILE];
-            float total[SingleKB ? 1 : ROWS_PER_TILE];
+        struct Q8Raw64
+        {
+            uint32_t a0, a1, a2, a3;
+            uint32_t b0, b1, b2, b3;
+            uint16_t sc;
+        };
+        auto fetchW = [&]() __attribute__((always_inline)) -> Q8Raw64 {
+            const uint4 w0 = small_m_nt_load4(r_pay, cv0, pw);
+            const uint4 w1 = small_m_nt_load4(r_pay, cv1, pw);
+            const uint16_t sc = small_m_slc_load16(r_pri, voff_sc, ps);
+            pw += step_w;
+            ps += step_sc;
+            return Q8Raw64{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, sc};
+        };
+
+        auto consumeW = [&](unsigned b, const Q8Raw64& raw) __attribute__((always_inline)) {
+            using RawU32x4 = uint32_t __attribute__((ext_vector_type(4)));
+            reinterpret_cast<RawU32x4*>(s_w)[lane] = {raw.a0, raw.a1, raw.a2, raw.a3};
+            reinterpret_cast<RawU32x4*>(s_w + 256u)[lane] = {raw.b0, raw.b1, raw.b2, raw.b3};
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            const RawU32x4* r4 = reinterpret_cast<const RawU32x4*>(s_w) + (lane << 1);
+            const RawU32x4 wl = r4[0];
+            const RawU32x4 wh = r4[1];
+            const float ws = rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(raw.sc, 0);
+            // Pair two rows per SMEM fetch window via direct advancing row pointers to overlap
+            // K-cache latency with v_dot4. Opaque `m` prevents LLVM from LICM-hoisting 30 per-row
+            // stride SGPRs out of the K-loop (keeps S<=60, SS=0 across M=2..16).
+            static_assert((ROWS_PER_TILE % 2) == 0, "64x1 small-M requires even ROWS_PER_TILE");
+            const int8_t* a_ptr = a_tile_base + (static_cast<size_t>(b) << 5);
+            const float* as_ptr = as_tile_base + static_cast<size_t>(b);
+            uint32_t m = row_step_mask;
+            asm volatile("" : "+s"(m));
             #pragma unroll
-            for (int r = 0; r < ROWS_PER_TILE; ++r)
+            for (int r = 0; r < ROWS_PER_TILE; r += 2)
             {
-                part[r] = 0.0f;
-                if constexpr (!SingleKB)
-                    total[r] = 0.0f;
+                const SmallMSmemI8 a0 = small_m_smem_load_a8_ptr(a_ptr);
+                const float as0 = small_m_smem_load_f32_ptr(as_ptr);
+                const bool adv0 = (m & 1u) != 0u;
+                m >>= 1;
+                a_ptr += adv0 ? K : 0u;
+                as_ptr += adv0 ? blocks_per_row : 0u;
+                const SmallMSmemI8 a1 = small_m_smem_load_a8_ptr(a_ptr);
+                const float as1 = small_m_smem_load_f32_ptr(as_ptr);
+                if (r + 2 < ROWS_PER_TILE)
+                {
+                    const bool adv1 = (m & 1u) != 0u;
+                    m >>= 1;
+                    a_ptr += adv1 ? K : 0u;
+                    as_ptr += adv1 ? blocks_per_row : 0u;
+                }
+
+                // Interleave row pair d0/d1 dot4 chains to hide 4-cycle Vega20 v_dot4 RAW latency.
+                int32_t d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.x, static_cast<int32_t>(wl[0]), 0);
+                int32_t d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.x, static_cast<int32_t>(wl[0]), 0);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.y, static_cast<int32_t>(wl[1]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.y, static_cast<int32_t>(wl[1]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.z, static_cast<int32_t>(wl[2]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.z, static_cast<int32_t>(wl[2]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.w, static_cast<int32_t>(wl[3]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.w, static_cast<int32_t>(wl[3]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.x, static_cast<int32_t>(wh[0]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.x, static_cast<int32_t>(wh[0]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.y, static_cast<int32_t>(wh[1]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.y, static_cast<int32_t>(wh[1]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.z, static_cast<int32_t>(wh[2]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.z, static_cast<int32_t>(wh[2]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.w, static_cast<int32_t>(wh[3]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.w, static_cast<int32_t>(wh[3]), d1);
+                part[r] = rocm_native_quantised_commit_single_scale_block(part[r], d0, ws, as0);
+                part[r + 1] = rocm_native_quantised_commit_single_scale_block(part[r + 1], d1, ws, as1);
+
+                asm volatile("" : "+v"(part[r]), "+v"(part[r + 1]) :: "memory");
             }
-            unsigned in_part = 0u;
-            unsigned completed_parts = 0u;
-            uint32_t pw = 0u;
-            uint32_t ps = 0u;
-
-            struct Q8Raw64
-            {
-                uint32_t a0, a1, a2, a3;
-                uint32_t b0, b1, b2, b3;
-                uint16_t sc;
-            };
-            auto fetchW = [&]() __attribute__((always_inline)) -> Q8Raw64 {
-                const uint4 w0 = small_m_nt_load4(r_pay, cv0, pw);
-                const uint4 w1 = small_m_nt_load4(r_pay, cv1, pw);
-                const uint16_t sc = small_m_slc_load16(r_pri, voff_sc, ps);
-                pw += step_w;
-                ps += step_sc;
-                return Q8Raw64{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, sc};
-            };
-
-            auto consumeW = [&](unsigned b, const Q8Raw64& raw) __attribute__((always_inline)) {
-                const unsigned wo0 = wbase + (lane << 2);
-                s_w[wo0 + 0u] = raw.a0;
-                s_w[wo0 + 1u] = raw.a1;
-                s_w[wo0 + 2u] = raw.a2;
-                s_w[wo0 + 3u] = raw.a3;
-                const unsigned wo1 = wbase + 256u + (lane << 2);
-                s_w[wo1 + 0u] = raw.b0;
-                s_w[wo1 + 1u] = raw.b1;
-                s_w[wo1 + 2u] = raw.b2;
-                s_w[wo1 + 3u] = raw.b3;
-                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-                const unsigned ro = wbase + (lane << 3);
-                const uint32_t wl0 = s_w[ro + 0u];
-                const uint32_t wl1 = s_w[ro + 1u];
-                const uint32_t wl2 = s_w[ro + 2u];
-                const uint32_t wl3 = s_w[ro + 3u];
-                const uint32_t wh0 = s_w[ro + 4u];
-                const uint32_t wh1 = s_w[ro + 5u];
-                const uint32_t wh2 = s_w[ro + 6u];
-                const uint32_t wh3 = s_w[ro + 7u];
-                const float ws = rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(raw.sc, 0);
-                // Pair two rows per SMEM fetch window to overlap K-cache latency with v_dot4
-                // while capping live SMEM SGPRs at 18 (zero SGPR spills).
-                static_assert((ROWS_PER_TILE % 2) == 0, "64x1 small-M requires even ROWS_PER_TILE");
-                #pragma unroll
-                for (int r = 0; r < ROWS_PER_TILE; r += 2)
-                {
-                    const int blk0 = static_cast<int>(
-                        (row_base + min(static_cast<unsigned>(r), max_live_offset)) * blocks_per_row + b);
-                    const int blk1 = static_cast<int>(
-                        (row_base + min(static_cast<unsigned>(r + 1), max_live_offset)) * blocks_per_row + b);
-                    const SmallMSmemI8 a0 = small_m_smem_load_a8(d_A_int8, blk0);
-                    const float as0 = small_m_smem_load_f32(d_scale_A_blockwise, blk0);
-                    const SmallMSmemI8 a1 = small_m_smem_load_a8(d_A_int8, blk1);
-                    const float as1 = small_m_smem_load_f32(d_scale_A_blockwise, blk1);
-
-                    int32_t d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.x, static_cast<int32_t>(wl0), 0);
-                    d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.y, static_cast<int32_t>(wl1), d0);
-                    d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.z, static_cast<int32_t>(wl2), d0);
-                    d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.w, static_cast<int32_t>(wl3), d0);
-                    d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.x, static_cast<int32_t>(wh0), d0);
-                    d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.y, static_cast<int32_t>(wh1), d0);
-                    d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.z, static_cast<int32_t>(wh2), d0);
-                    d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.w, static_cast<int32_t>(wh3), d0);
-                    part[r] = rocm_native_quantised_commit_single_scale_block(part[r], d0, ws, as0);
-
-                    int32_t d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.x, static_cast<int32_t>(wl0), 0);
-                    d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.y, static_cast<int32_t>(wl1), d1);
-                    d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.z, static_cast<int32_t>(wl2), d1);
-                    d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.w, static_cast<int32_t>(wl3), d1);
-                    d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.x, static_cast<int32_t>(wh0), d1);
-                    d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.y, static_cast<int32_t>(wh1), d1);
-                    d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.z, static_cast<int32_t>(wh2), d1);
-                    d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.w, static_cast<int32_t>(wh3), d1);
-                    part[r + 1] = rocm_native_quantised_commit_single_scale_block(part[r + 1], d1, ws, as1);
-
-                    asm volatile("" : "+v"(part[r]), "+v"(part[r + 1]) :: "memory");
-                }
-                if constexpr (!SingleKB)
-                {
-                    ++in_part;
-                    if (in_part == b_per || b + 1u == blocks_per_row)
-                    {
-                        if (kblocks == 1u)
-                        {
-                            #pragma unroll
-                            for (int r = 0; r < ROWS_PER_TILE; ++r)
-                                total[r] = part[r];
-                        }
-                        else
-                        {
-                            #pragma unroll
-                            for (int r = 0; r < ROWS_PER_TILE; ++r)
-                                total[r] = rocm_native_quantised_accumulate_rn(total[r], part[r]);
-                        }
-                        #pragma unroll
-                        for (int r = 0; r < ROWS_PER_TILE; ++r)
-                            part[r] = 0.0f;
-                        in_part = 0u;
-                        ++completed_parts;
-                    }
-                }
-            };
-
-            if (blocks_per_row > 0u)
-            {
-                Q8Raw64 cur = fetchW();
-                #pragma unroll 1
-                for (unsigned b = 0u; b + 1u < blocks_per_row; ++b)
-                {
-                    const Q8Raw64 nxt = fetchW();
-                    consumeW(b, cur);
-                    cur = nxt;
-                }
-                consumeW(blocks_per_row - 1u, cur);
-            }
-
             if constexpr (!SingleKB)
             {
-                if (kblocks > 1u && completed_parts < kblocks)
+                // SingleKB == false is dispatched exclusively for kblocks > 1.
+                ++in_part;
+                if (in_part == b_per || b + 1u == blocks_per_row)
                 {
                     #pragma unroll
                     for (int r = 0; r < ROWS_PER_TILE; ++r)
-                        total[r] = rocm_native_quantised_accumulate_rn(total[r], 0.0f);
+                    {
+                        if constexpr (TotalInLds)
+                        {
+                            const unsigned idx = static_cast<unsigned>(r) * 64u + lane;
+                            s_total[idx] = rocm_native_quantised_accumulate_rn(s_total[idx], part[r]);
+                        }
+                        else
+                        {
+                            total[r] = rocm_native_quantised_accumulate_rn(total[r], part[r]);
+                        }
+                        part[r] = 0.0f;
+                    }
+                    in_part = 0u;
+                    ++completed_parts;
                 }
             }
+        };
 
-            if (n_base < N)
+        if (blocks_per_row > 0u)
+        {
+            Q8Raw64 cur = fetchW();
+            #pragma unroll 1
+            for (unsigned b = 0u; b + 1u < blocks_per_row; ++b)
+            {
+                const Q8Raw64 nxt = fetchW();
+                consumeW(b, cur);
+                cur = nxt;
+            }
+            consumeW(blocks_per_row - 1u, cur);
+        }
+
+        if constexpr (!SingleKB)
+        {
+            if (kblocks > 1u && completed_parts < kblocks)
             {
                 #pragma unroll
                 for (int r = 0; r < ROWS_PER_TILE; ++r)
                 {
-                    if (static_cast<unsigned>(r) >= tile_rows_live)
-                        break;
-                    const unsigned row = row_base + static_cast<unsigned>(r);
-                    const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
-                    float value;
-                    if constexpr (SingleKB)
-                        value = part[r];
+                    if constexpr (TotalInLds)
+                    {
+                        const unsigned idx = static_cast<unsigned>(r) * 64u + lane;
+                        s_total[idx] = rocm_native_quantised_accumulate_rn(s_total[idx], 0.0f);
+                    }
                     else
-                        value = total[r];
-                    if constexpr (Fold)
-                        value = destination_fold.applyUpdate(value, d_C_fp32, out_idx, static_cast<int>(n_base));
-                    d_C_fp32[out_idx] = value;
+                    {
+                        total[r] = rocm_native_quantised_accumulate_rn(total[r], 0.0f);
+                    }
                 }
+            }
+        }
+
+        if (n_base < N)
+        {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_TILE; ++r)
+            {
+                if (static_cast<unsigned>(r) >= tile_rows_live)
+                    break;
+                const unsigned row = row_base + static_cast<unsigned>(r);
+                const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+                float value;
+                if constexpr (SingleKB)
+                    value = part[r];
+                else if constexpr (TotalInLds)
+                    value = s_total[static_cast<unsigned>(r) * 64u + lane];
+                else
+                    value = total[r];
+                if constexpr (Fold)
+                    value = destination_fold.applyUpdate(value, d_C_fp32, out_idx, static_cast<int>(n_base));
+                d_C_fp32[out_idx] = value;
             }
         }
     }
@@ -1778,74 +1851,6 @@ void gemv_native_quantised_small_m_q8_64x1_fused_kb_kernel_t(
     (void)N_in; (void)K_in; (void)kblocks_in; (void)rows; (void)work; (void)destination_fold;
     __builtin_trap();
 #endif
-}
-
-struct BalancedSmallM64x1Grid
-{
-    int grid_ctas = 0;
-    int waves_per_cta = 0;
-};
-
-/**
- * @brief Select a topology-flexible balanced persistent wave64 grid for `64x1` small-M kernels.
- *
- * Avoids orphan tail-wave cliffs (such as `485 = 2*240 + 5` on 60-CU MI50) while strictly clamping
- * both CTA count and wave count to live 64-column tile demand so small-N calls launch zero idle waves.
- */
-inline BalancedSmallM64x1Grid pickBalancedSmallM64x1Grid(
-    int total_tiles64, int cu_count, int max_waves_per_cta, int max_threads) noexcept
-{
-    const int capped_w = std::min(max_waves_per_cta, max_threads / 64);
-    if (total_tiles64 <= capped_w)
-        return {1, std::max(1, total_tiles64)};
-
-    struct Cand { int ctas_per_cu; int waves_per_cta; };
-    static constexpr Cand kWide9Cands[] = {
-        {2, 9}, {1, 9}, {3, 4}, {2, 6}, {1, 8}, {1, 6}, {1, 4}
-    };
-    static constexpr Cand kCompact4Cands[] = {
-        {3, 4}, {4, 3}, {2, 4}, {4, 4}, {1, 4}, {3, 3}, {2, 3}
-    };
-    const bool wide = (capped_w >= 9);
-    const Cand* cands = wide ? kWide9Cands : kCompact4Cands;
-    const int count = wide
-        ? static_cast<int>(sizeof(kWide9Cands) / sizeof(kWide9Cands[0]))
-        : static_cast<int>(sizeof(kCompact4Cands) / sizeof(kCompact4Cands[0]));
-
-    BalancedSmallM64x1Grid best{};
-    double best_fill = -1.0;
-    for (int i = 0; i < count; ++i)
-    {
-        const int w = cands[i].waves_per_cta;
-        if (w > capped_w)
-            continue;
-        const int live_ctas = (total_tiles64 + w - 1) / w;
-        const int target_ctas = cu_count * cands[i].ctas_per_cu;
-        // Avoid partial second-wave CU imbalance (e.g. 108 CTAs on 60 CUs giving 48 CUs 2x work):
-        // multi-CTA/CU candidates require full CU saturation; sub-CU workloads clamp to live_ctas.
-        if (cands[i].ctas_per_cu > 1 && live_ctas < target_ctas)
-            continue;
-        const int g = std::min(target_ctas, live_ctas);
-        if (g <= 0)
-            continue;
-        const int total_waves = g * w;
-        const int rounds = (total_tiles64 + total_waves - 1) / total_waves;
-        const double fill = static_cast<double>(total_tiles64) / static_cast<double>(rounds * total_waves);
-        if (fill >= (wide ? 0.85 : 0.65))
-            return {g, w};
-        if (fill > best_fill)
-        {
-            best_fill = fill;
-            best = {g, w};
-        }
-    }
-    if (best.grid_ctas <= 0)
-    {
-        const int w = std::max(1, std::min(4, capped_w));
-        const int live_ctas = (total_tiles64 + w - 1) / w;
-        best = {std::min(cu_count * 3, live_ctas), w};
-    }
-    return best;
 }
 
 template <int TILE_N, int ROWS_PER_TILE, NativeQuantisedFormat FMT, bool HasWork>
@@ -2167,18 +2172,15 @@ bool rocmLaunch_native_quantised_small_m_fp32(
                 {
                     const int total_tiles64 = (N + 63) / 64;
                     const auto launch_q8_64x1 = [&]<int Q8Rows>() {
-                        const int max_waves = (Q8Rows <= 8) ? 9 : 4;
-                        const auto sched = pickBalancedSmallM64x1Grid(
-                            total_tiles64, hardware.compute_units, max_waves, hardware.maximum_threads_per_block);
                         const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
-                            rows, Q8Rows, sched.grid_ctas * sched.waves_per_cta, target_total_waves);
+                            rows, Q8Rows, total_tiles64, target_total_waves);
                         llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
                             const auto submit = [&]<bool SingleKB, bool Fold>() {
                                 hipLaunchKernelGGL(
                                     HIP_KERNEL_NAME(gemv_native_quantised_small_m_q8_64x1_fused_kb_kernel_t<
                                         Q8Rows, SingleKB, HasWork, Fold>),
-                                    dim3(sched.grid_ctas, 1, fused_row_groups),
-                                    dim3(sched.waves_per_cta * 64, 1, 1), 0,
+                                    dim3(total_tiles64, 1, fused_row_groups),
+                                    dim3(64, 1, 1), 0,
                                     static_cast<hipStream_t>(stream),
                                     d_A_int8, d_payload, d_meta, d_C_fp32,
                                     d_scale_A_blockwise, d_sum_A_blockwise,
@@ -2221,18 +2223,16 @@ bool rocmLaunch_native_quantised_small_m_fp32(
                     d_meta.primary && d_meta.secondary && hardware.compute_units > 0)
                 {
                     const int total_tiles64 = (N + 63) / 64;
-                    const auto sched = pickBalancedSmallM64x1Grid(
-                        total_tiles64, hardware.compute_units, 4, hardware.maximum_threads_per_block);
                     const auto launch_q6k_64x1 = [&]<int Q6Rows>() {
                         const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
-                            rows, Q6Rows, sched.grid_ctas * sched.waves_per_cta, target_total_waves);
+                            rows, Q6Rows, total_tiles64, target_total_waves);
                         llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
                             const auto submit = [&]<bool Coded, bool SingleKB, bool Fold>() {
                                 hipLaunchKernelGGL(
                                     HIP_KERNEL_NAME(gemv_native_quantised_small_m_q6k_64x1_fused_kb_kernel_t<
                                         Q6Rows, Coded, SingleKB, HasWork, Fold>),
-                                    dim3(sched.grid_ctas, 1, fused_row_groups),
-                                    dim3(sched.waves_per_cta * 64, 1, 1), 0,
+                                    dim3(total_tiles64, 1, fused_row_groups),
+                                    dim3(64, 1, 1), 0,
                                     static_cast<hipStream_t>(stream),
                                     d_A_int8, d_payload, d_meta, d_C_fp32,
                                     d_scale_A_blockwise, d_sum_A_blockwise,

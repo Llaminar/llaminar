@@ -18,6 +18,7 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
+#include "kernels/common/ProjectionRowWork.h"
 #include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 #include "kernels/rocm/gemm/ROCmNativeQuantisedSerialGeometry.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
@@ -759,7 +760,8 @@ TEST(NativeQ8SerialGeometry, FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTies
                              bool expect_fused_q8_slab,
                              int replays,
                              const std::string &label,
-                             bool all_negative_input = false)
+                             bool all_negative_input = false,
+                             std::size_t expected_fused_nodes = 2u)
         {
             SCOPED_TRACE(::testing::Message() << label << " N=" << n << " K=" << k
                                               << " offset=" << vocab_offset
@@ -899,8 +901,9 @@ TEST(NativeQ8SerialGeometry, FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTies
             ASSERT_TRUE(graph.inspectKernelNodes(nodes, &inspect_error)) << inspect_error;
             if (expect_fused_q8_slab)
             {
-                // Exactly 2 compute nodes: quantizeActivationsBlockwise + fused slab GEMV+argmax.
-                EXPECT_EQ(nodes.size(), 2u);
+                // Q8_0: 2 nodes (quantizeActivationsBlockwise + fused slab GEMV+argmax).
+                // Q6_K: 1 node  (single-launch LEADER-Q quantize + fused slab GEMV+argmax).
+                EXPECT_EQ(nodes.size(), expected_fused_nodes);
                 EXPECT_EQ(routeCount("fused_q8_slab"), before_fused + 1.0);
                 EXPECT_EQ(routeCount("general_two_stage"), before_general);
             }
@@ -978,13 +981,15 @@ TEST(NativeQ8SerialGeometry, FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTies
             ASSERT_NO_FATAL_FAILURE(proveCase(q8_neg.get(), single_slab_tail, 2560, 31040, true, 5, "q8_all_negative_tail", true));
         }
 
-        // 4. Q6_K wide-N fused slab + shard-local argmax (UD-IQ4_XS / Q6_K output.weight mixes):
-        //    even 62080 shard width, multiple vocab offsets, 100x captured replay, odd N tail, and exact ties.
+        // 4. Q6_K wide-N single-launch LEADER-Q fused slab + shard-local argmax (UD-IQ4_XS / Q6_K mixes):
+        //    proves 1 single captured compute node (0 separate QuantQ8 launch!), 100x captured replay,
+        //    multiple vocab offsets, odd N tail, exact ties, and all-negative logits.
         {
             auto q6_wide = TestTensorFactory::createQ6_KRandom({std::size_t(wide_even), 2560}, 6060);
-            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 0, true, 100, "q6k_wide_off0_100x"));
-            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 62080, true, 5, "q6k_wide_off62080"));
-            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 186240, true, 5, "q6k_wide_off186240"));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 0, true, 100, "q6k_wide_off0_100x", false, 1u));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 62080, true, 5, "q6k_wide_off62080", false, 1u));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 186240, true, 5, "q6k_wide_off186240", false, 1u));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 62080, true, 5, "q6k_wide_all_negative", true, 1u));
         }
         {
             auto q6_odd = TestTensorFactory::createQ6_KRandom({std::size_t(wide_odd), 2560}, 6161);
@@ -993,7 +998,7 @@ TEST(NativeQ8SerialGeometry, FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTies
             // Replicate col 31 across slab/CTA/tail boundaries to prove lowest-global-ID tie-breaking.
             for (const int col : {1024, min_slab_n, wide_odd - 1})
                 std::memcpy(raw + std::size_t(col) * row_bytes, raw + std::size_t(31) * row_bytes, row_bytes);
-            ASSERT_NO_FATAL_FAILURE(proveCase(q6_odd.get(), wide_odd, 2560, 124160, true, 10, "q6k_odd_exact_ties"));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_odd.get(), wide_odd, 2560, 124160, true, 10, "q6k_odd_exact_ties", false, 1u));
         }
 
         // 5. Complete codebook coverage: Q4_0 routes cleanly through general_two_stage with bit-exact parity.
@@ -1106,8 +1111,21 @@ TEST(NativeQ8SerialGeometry, WideNQ6KSlabAndSmallMVerifierBitExactReplay)
                 std::vector<GPUGraphKernelNodeInfo> nodes;
                 std::string err;
                 ASSERT_TRUE(graph.inspectKernelNodes(nodes, &err)) << err;
+                const bool is_gfx906 =
+                    (hw.isa_target == "gfx906" || hw.isa_target.starts_with("gfx906:")) &&
+                    hw.native_wave_width == 64;
+                bool saw_spi_1w_gemv = false;
                 for (const auto &node : nodes)
+                {
                     EXPECT_EQ(node.local_memory_bytes_per_thread, 0u);
+                    if (is_gfx906 && node.block_x == 64u &&
+                        node.grid_x == static_cast<uint32_t>((n + 63) / 64))
+                    {
+                        saw_spi_1w_gemv = true;
+                    }
+                }
+                if (is_gfx906)
+                    EXPECT_TRUE(saw_spi_1w_gemv) << "Expected 1-wave SPI 64x1 grid=(" << ((n + 63) / 64) << ",64) for M=" << m;
 
                 ASSERT_TRUE(graph.instantiate());
                 ASSERT_TRUE(graph.launch());
@@ -1123,6 +1141,72 @@ TEST(NativeQ8SerialGeometry, WideNQ6KSlabAndSmallMVerifierBitExactReplay)
                     ASSERT_EQ(got_bits[idx], serial_bits[idx])
                         << "M=" << m << " row=" << (idx / std::size_t(n))
                         << " col=" << (idx % std::size_t(n));
+                }
+            }
+
+            // Prove counted HasWork=true dynamic live-row replays (M=8 & M=16 captured graphs) match
+            // serial M=1 at 0 diff bits on live rows and leave poisoned inactive tail rows untouched.
+            for (const int cap_m : {8, 16})
+            {
+                if (cap_m > max_m)
+                    continue;
+                SCOPED_TRACE(::testing::Message() << "counted_haswork cap_m=" << cap_m);
+                auto in_m = TestTensorFactory::createFP32({std::size_t(cap_m), std::size_t(k)});
+                std::memcpy(in_m->mutable_data(), input_all->data(), std::size_t(cap_m) * k * sizeof(float));
+                auto out_m = TestTensorFactory::createFP32({std::size_t(cap_m), std::size_t(n)});
+                auto live_count_t = TestTensorFactory::createINT32({1});
+                TransferEngine::prepareDeviceInput(in_m.get(), device, stream);
+                TransferEngine::requireDeviceInput(in_m.get(), device, stream);
+                TransferEngine::prepareDeviceInput(out_m.get(), device, stream);
+                TransferEngine::requireDeviceInput(out_m.get(), device, stream);
+                TransferEngine::prepareDeviceInput(live_count_t.get(), device, stream);
+                TransferEngine::requireDeviceInput(live_count_t.get(), device, stream);
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+
+                const auto *d_live_ptr = static_cast<const std::int32_t *>(live_count_t->gpu_data_ptr());
+                const auto counted_range = DeviceRowRange::deviceCounted(cap_m, d_live_ptr);
+
+                HIPGraphCapture graph(static_cast<hipStream_t>(stream), device.ordinal);
+                ScopedBackendGraphCapture capture(graph, "wide_small_m_counted_haswork");
+                ASSERT_TRUE(capture.begin());
+                auto verifier_scope = rocm_gemm->beginVerifierDecodeEquivalentScope(counted_range);
+                ProjectionRowWorkScope work_scope(ProjectionRowWork::fromPrefix(counted_range));
+                const bool ok = rocm_gemm->multiply_tensor(in_m.get(), out_m.get(), cap_m, n, k);
+                capture.finish();
+                ASSERT_TRUE(ok);
+                ASSERT_TRUE(graph.instantiate());
+
+                const std::vector<int> live_sweep = (cap_m == 8)
+                    ? std::vector<int>{1, 3, 5, 7, 8}
+                    : std::vector<int>{1, 7, 9, 13, 16};
+                std::vector<std::uint32_t> got_bits(std::size_t(cap_m) * std::size_t(n));
+                for (const int live : live_sweep)
+                {
+                    const std::int32_t live_i32 = live;
+                    ASSERT_TRUE(backend->hostToDevice(live_count_t->gpu_data_ptr(), &live_i32,
+                                                      sizeof(live_i32), device.ordinal, stream));
+                    ASSERT_EQ(hipMemsetAsync(out_m->gpu_data_ptr(), 0xA5,
+                                             std::size_t(cap_m) * n * sizeof(float),
+                                             static_cast<hipStream_t>(stream)), hipSuccess);
+                    ASSERT_TRUE(graph.launch());
+                    ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                    ASSERT_TRUE(backend->deviceToHost(
+                        got_bits.data(), out_m->gpu_data_ptr(),
+                        got_bits.size() * sizeof(std::uint32_t), device.ordinal, stream));
+                    ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                    for (int r = 0; r < cap_m; ++r)
+                    {
+                        for (int c = 0; c < n; ++c)
+                        {
+                            const std::size_t idx = std::size_t(r) * std::size_t(n) + std::size_t(c);
+                            if (r < live)
+                                ASSERT_EQ(got_bits[idx], serial_bits[idx])
+                                    << "live=" << live << " r=" << r << " c=" << c;
+                            else
+                                ASSERT_EQ(got_bits[idx], 0xA5A5A5A5u)
+                                    << "inactive tail overwritten live=" << live << " r=" << r << " c=" << c;
+                        }
+                    }
                 }
             }
             rocm_gemm->unbindWorkspace();

@@ -457,7 +457,7 @@ namespace llaminar2
                 const float *d_scale_A_blockwise = nullptr);
 
             /**
-             * @brief Single-launch bit-exact fused wide-N Q8_0 M=1 GEMV + shard-local argmax.
+             * @brief Single-launch bit-exact fused wide-N Q8_0/Q6_K M=1 GEMV + shard-local argmax.
              * @return 1 when fused kernel launched, 0 when shape/policy requires general two-stage route, -1 on launch error.
              */
             int rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
@@ -469,6 +469,32 @@ namespace llaminar2
                 int N, int K,
                 int vocab_offset,
                 uint8_t codebook_id,
+                uint8_t arithmetic_policy_codebook_id,
+                float *d_partial_vals,
+                int32_t *d_partial_idxs,
+                int partial_capacity,
+                uint32_t *d_completion_counter,
+                float *d_out_pairs,
+                int device_id, void *stream);
+
+            /**
+             * @brief True single-launch wide-N Q6_K M=1 FP32->Q8_0 quantize + GEMV + shard-local argmax.
+             *
+             * Uses deadlock-free single-CTA `float4` leader quantization packed into bits 30..31 of
+             * `d_completion_counter` (0 extra workspace bytes) to eliminate the separate activation
+             * quantization kernel launch while publishing bit-identical `d_A_int8` and
+             * `d_scale_A_blockwise` planes for Scalar K-Cache consumption.
+             *
+             * @return 1 when fused kernel launched, 0 when shape/alignment requires separate quant or general route, -1 on launch error.
+             */
+            int rocmGemv_native_quantised_q6k_wide_slab_argmax_from_fp32(
+                const float *d_input_fp32,
+                int8_t *d_A_int8,
+                float *d_scale_A_blockwise,
+                const uint8_t *d_payload,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+                int N, int K,
+                int vocab_offset,
                 uint8_t arithmetic_policy_codebook_id,
                 float *d_partial_vals,
                 int32_t *d_partial_idxs,
