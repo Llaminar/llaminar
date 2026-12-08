@@ -28,6 +28,12 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             : reinterpret_cast<const void *>(groupedVerifierGDNCompact8FastKernel<19, false>);
     }
 
+    const void *getGDNVerifierCompact8Q8FastQ8ABKernel() noexcept
+    {
+        return reinterpret_cast<const void *>(
+            groupedVerifierGDNCompact8FastKernel<19, false, 19, 19, GDNFastABMode::Q8_0>);
+    }
+
     const void *getGDNVerifierCompact8Q6KFastKernel(bool ab_is_fp16) noexcept
     {
         return ab_is_fp16
