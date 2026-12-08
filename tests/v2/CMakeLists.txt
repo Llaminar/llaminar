@@ -23237,6 +23237,29 @@ add_v2_test(V2_Perf_DSV4DenseSkinnyCandidates
     TIMEOUT 1200
 )
 
+# D4 test-only benchmark: byte-exact faster forms of the CPU indexer top-k
+# for CPUDeepSeekV4Kernels::indexerTopK (ds-4 ROADMAP D4). Not in any default
+# or preflight run: LABELS carry no Regression/Preflight marker, and the perf
+# register takes the same place as the other v2_perf_* targets. The default
+# run is the equality set plus the two smallest decode timings (a few
+# minutes); the long benchmark cases are DISABLED_ tests run explicitly.
+add_executable(v2_perf_dsv4_indexer_topk_candidates
+    performance/kernels/cpu/deepseek4/Perf__DSV4IndexerTopKByteExactCandidates.cpp)
+target_link_libraries(v2_perf_dsv4_indexer_topk_candidates
+    llaminar2_core
+    GTest::gtest
+    GTest::gtest_main
+)
+target_include_directories(v2_perf_dsv4_indexer_topk_candidates PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+add_v2_test(V2_Perf_DSV4IndexerTopKCandidates
+    COMMAND $<TARGET_FILE:v2_perf_dsv4_indexer_topk_candidates>
+    LABELS "V2;Performance;DeepSeekV4;CPU;Indexer;ByteExact;D4"
+    MPI_PROCS 1
+    TIMEOUT 1200
+)
+
 # Performance Test: KVCache
 add_executable(v2_perf_kvcache performance/tensors/kvcache/Perf__KVCache.cpp)
 target_link_libraries(v2_perf_kvcache 
