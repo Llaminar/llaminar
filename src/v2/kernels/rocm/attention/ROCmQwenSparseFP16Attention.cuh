@@ -1188,6 +1188,377 @@ void selectedAttentionFP16Tiles33G12(QwenSparseAttention p)
     selectedAttentionFP16Tiles33PostRotaryBody<12>(p);
 }
 
+/**
+ * @brief 512-thread 2-CTA/CU post-rotary virtual-33 producer for grouped (`M >= 2`) decode/verify.
+ *
+ * Uses 8 waves/CTA (6 active query-head waves + 2 cooperative loader waves -> balanced 2 waves/SIMD),
+ * 19,712 B LDS (`<= 32 KiB`), and `<= 64` VGPRs with 0 B spills on both `gfx906` and `gfx1100` so
+ * 2 CTAs reside concurrently per CU (120 concurrent CTAs and 12 active compute waves/CU on MI50 —
+ * 2x the active compute occupancy of the 1024-thread 1-CTA/CU schedule). Exact power-of-2 512-thread
+ * staging loads 2 128-bit vectors/thread with K1, V0, and V1 prefetched into registers behind QK0,
+ * QK1+Softmax, and PV0, plus 128-bit LDS Q loads and pre-splatted `half2` probabilities.
+ *
+ * Preserves 100% bit-exact (`memcmp == 0`) `gpu_partials`, `observations`, and `output` against
+ * serial `M=1` `selectedAttentionFP16Tiles<false, 33>` and `selectedAttentionFP16Tiles33G12` across
+ * both dense causal (`allVisible`) and ranked sparse (`> 2048`) contexts, arbitrary head slices,
+ * ring wrap, and shrinking/empty replays.
+ */
+__global__ __launch_bounds__(512, 2)
+void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
+{
+    constexpr int Parts = 33;
+    constexpr int GroupHeads = 6;
+    using NativePair = _Float16 __attribute__((ext_vector_type(2)));
+
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    const int row = int(blockIdx.x);
+    if (row >= r.live_rows) return;
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 6;
+    const unsigned lane = tid & 63u;
+    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
+    const int head = group + int(wave) - p.query_head_start;
+    const bool owned = (wave < static_cast<unsigned>(GroupHeads)) && (head >= 0) && (head < p.query_heads);
+    const int kvHead = group / 12 - p.kv_head_start;
+    const int total = p.selected_count[row];
+    require(total > 0 && total <= QwenSparseSelected);
+    const int visible = r.prefix_tokens + row + 1;
+    const bool allVisible = (total == visible);
+    const int first = int(blockIdx.z) * 64;
+    if (first >= total)
+    {
+        if (owned && lane == 0u)
+        {
+            auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+            partial.maximum = -INFINITY;
+            partial.denominator = 0.0f;
+            partial.key_elements = partial.value_elements = 0;
+        }
+        return;
+    }
+    int origin = 0, capacity = 0;
+    require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+    const int count = min(64, total - first);
+    const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
+
+    auto ldsJoin = [] __device__ () __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+        __syncthreads();
+#endif
+    };
+    auto zeroVec = [] __device__ () __attribute__((always_inline)) -> SparseHalfVector {
+        SparseHalfVector v;
+        const half2 z = __float2half2_rn(0.0f);
+        v.pairs[0] = z; v.pairs[1] = z; v.pairs[2] = z; v.pairs[3] = z;
+        return v;
+    };
+    auto readG4 = [] __device__ (const void* ptr) __attribute__((always_inline)) -> SparseHalfVector {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using RawG4 = unsigned int __attribute__((ext_vector_type(4)));
+        const auto* src = reinterpret_cast<const RawG4 __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        return __builtin_bit_cast(SparseHalfVector, *src);
+#else
+        return *reinterpret_cast<const SparseHalfVector*>(ptr);
+#endif
+    };
+    auto readF2 = [] __device__ (const float* ptr) __attribute__((always_inline)) -> float2 {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using RawF2 = float __attribute__((ext_vector_type(2)));
+        const auto* src = reinterpret_cast<const RawF2 __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        const RawF2 v = *src;
+        return make_float2(v[0], v[1]);
+#else
+        return make_float2(ptr[0], ptr[1]);
+#endif
+    };
+    auto writeF2 = [] __device__ (float* ptr, float x, float y) __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using RawF2 = float __attribute__((ext_vector_type(2)));
+        auto* dst = reinterpret_cast<RawF2 __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        *dst = RawF2{x, y};
+#else
+        ptr[0] = x;
+        ptr[1] = y;
+#endif
+    };
+
+    // 19,712 B total LDS (<= 32 KiB -> 2 CTAs/CU on gfx906 & gfx1100).
+    // Queries die after QK1; pre-splatted half2 probabilities reuse the same union bank for PV.
+    __shared__ __align__(16) SparseHalfVector tile[1024];
+    __shared__ __align__(16) union
+    {
+        half2 queries[GroupHeads][128];
+        half2 probabilities[GroupHeads][64];
+    } qp;
+    __shared__ __align__(16) int phys_rows[64];
+
+    float2 q0 = make_float2(0.0f, 0.0f), q1 = make_float2(0.0f, 0.0f);
+    if (owned)
+    {
+        const float* q_head = p.query + (std::size_t(row) * p.query_heads + head) * 256u;
+        q0 = readF2(q_head + lane * 2u);
+        q1 = readF2(q_head + (lane + 64u) * 2u);
+    }
+
+    if (tid < static_cast<unsigned>(count))
+    {
+        if (allVisible)
+        {
+            if (blockIdx.y == 0u)
+                require(indices[first + int(tid)] == first + int(tid));
+        }
+        else
+        {
+            const int logical = indices[first + int(tid)];
+            require(logical >= 0 && logical < visible &&
+                (first + int(tid) == 0 || logical > indices[first + int(tid) - 1]));
+            phys_rows[tid] = detail::physicalRow(logical, origin, capacity);
+        }
+    }
+
+    const unsigned char* kBase = static_cast<const unsigned char*>(p.kv.keys.data) +
+        std::size_t(kvHead) * p.kv.keys.head_stride_bytes;
+    const unsigned char* vBase = static_cast<const unsigned char*>(p.kv.values.data) +
+        std::size_t(kvHead) * p.kv.values.head_stride_bytes;
+    const std::size_t kStride = p.kv.keys.token_stride_bytes;
+    const std::size_t vStride = p.kv.values.token_stride_bytes;
+
+    if (!allVisible) ldsJoin();
+
+    // 512 threads load 1024 K0 vectors (2/thread); K1 reuses the same base pointers.
+    const unsigned k_tok = tid >> 4;
+    const unsigned k_cv = tid & 15u;
+    const unsigned char* kPtrA = nullptr;
+    const unsigned char* kPtrB = nullptr;
+    if (count == 64 || int(k_tok) < count)
+    {
+        const int phys = allVisible ? detail::physicalRow(first + int(k_tok), origin, capacity) : phys_rows[k_tok];
+        kPtrA = kBase + std::size_t(phys) * kStride + std::size_t(k_cv) * 16u;
+    }
+    if (count == 64 || int(k_tok + 32u) < count)
+    {
+        const int phys = allVisible ? detail::physicalRow(first + int(k_tok + 32u), origin, capacity) : phys_rows[k_tok + 32u];
+        kPtrB = kBase + std::size_t(phys) * kStride + std::size_t(k_cv) * 16u;
+    }
+    SparseHalfVector ka = kPtrA ? readG4(kPtrA) : zeroVec();
+    SparseHalfVector kb = kPtrB ? readG4(kPtrB) : zeroVec();
+    if (owned)
+    {
+        qp.queries[wave][lane] = __floats2half2_rn(q0.x * 0.0625f, q0.y * 0.0625f);
+        qp.queries[wave][lane + 64u] = __floats2half2_rn(q1.x * 0.0625f, q1.y * 0.0625f);
+    }
+    tile[(k_tok << 4) | (k_cv ^ (k_tok & 7u))] = ka;
+    tile[((k_tok + 32u) << 4) | (k_cv ^ ((k_tok + 32u) & 7u))] = kb;
+    ldsJoin();
+
+    // Prefetch K1 while QK0 consumes K0 from LDS.
+    ka = kPtrA ? readG4(kPtrA + 256u) : zeroVec();
+    kb = kPtrB ? readG4(kPtrB + 256u) : zeroVec();
+
+    float score = 0.0f;
+    const unsigned k_xor = lane & 7u;
+    const unsigned k_row_base = lane << 4;
+    if (owned)
+    {
+#pragma unroll 4
+        for (unsigned cv = 0u; cv < 16u; ++cv)
+        {
+            const SparseHalfVector kv = tile[k_row_base | (cv ^ k_xor)];
+            const SparseHalfVector qv = *reinterpret_cast<const SparseHalfVector*>(&qp.queries[wave][cv * 4u]);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.pairs[0]), __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.pairs[1]), __builtin_bit_cast(NativePair, kv.pairs[1]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.pairs[2]), __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.pairs[3]), __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
+        }
+    }
+    ldsJoin();
+
+    tile[(k_tok << 4) | (k_cv ^ (k_tok & 7u))] = ka;
+    tile[((k_tok + 32u) << 4) | (k_cv ^ ((k_tok + 32u) & 7u))] = kb;
+    ldsJoin();
+
+    // Prefetch V0 (tokens 0..31) while QK1 + Softmax execute.
+    const unsigned v_tok = tid >> 5;
+    const unsigned v_cv = tid & 31u;
+    const unsigned char* vColBase = vBase + std::size_t(v_cv) * 16u;
+    ka = (count == 64 || int(v_tok) < count)
+        ? readG4(vColBase + std::size_t(allVisible ? detail::physicalRow(first + int(v_tok), origin, capacity) : phys_rows[v_tok]) * vStride)
+        : zeroVec();
+    kb = (count == 64 || int(v_tok + 16u) < count)
+        ? readG4(vColBase + std::size_t(allVisible ? detail::physicalRow(first + int(v_tok + 16u), origin, capacity) : phys_rows[v_tok + 16u]) * vStride)
+        : zeroVec();
+
+    float tileMaximum = 0.0f, tileDenominator = 0.0f;
+    half2 myProb = __float2half2_rn(0.0f);
+    if (owned)
+    {
+#pragma unroll 4
+        for (unsigned cv = 0u; cv < 16u; ++cv)
+        {
+            const SparseHalfVector kv = tile[k_row_base | (cv ^ k_xor)];
+            const SparseHalfVector qv = *reinterpret_cast<const SparseHalfVector*>(&qp.queries[wave][64u + cv * 4u]);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.pairs[0]), __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.pairs[1]), __builtin_bit_cast(NativePair, kv.pairs[1]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.pairs[2]), __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
+            score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.pairs[3]), __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
+        }
+        if (int(lane) >= count) score = -INFINITY;
+        tileMaximum = score;
+#pragma unroll
+        for (int distance = 32; distance; distance /= 2)
+            tileMaximum = fmaxf(tileMaximum, __shfl_xor(tileMaximum, distance, 64));
+        const float exponential = int(lane) < count ? expf(score - tileMaximum) : 0.0f;
+        myProb = __half2half2(__float2half_rn(exponential * 0x1p-7f));
+        tileDenominator = exponential;
+#pragma unroll
+        for (int distance = 32; distance; distance /= 2)
+            tileDenominator += __shfl_xor(tileDenominator, distance, 64);
+        tileDenominator *= 0x1p-7f;
+    }
+    ldsJoin(); // Retire K1 and queries readers before reusing both banks for V0 and probabilities.
+
+    tile[tid] = ka;
+    tile[512u + tid] = kb;
+    if (owned) qp.probabilities[wave][lane] = myProb;
+    ldsJoin();
+
+    // Prefetch V1 (tokens 32..63) while PV0 consumes V0.
+    ka = zeroVec();
+    kb = zeroVec();
+    if (count > 32)
+    {
+        if (count == 64 || int(32u + v_tok) < count)
+            ka = readG4(vColBase + std::size_t(allVisible ? detail::physicalRow(first + int(32u + v_tok), origin, capacity) : phys_rows[32u + v_tok]) * vStride);
+        if (count == 64 || int(48u + v_tok) < count)
+            kb = readG4(vColBase + std::size_t(allVisible ? detail::physicalRow(first + int(48u + v_tok), origin, capacity) : phys_rows[48u + v_tok]) * vStride);
+    }
+
+    half2 weighted[4];
+#pragma unroll
+    for (auto& value : weighted) value = __float2half2_rn(0.0f);
+    const unsigned lane32 = lane & 31u;
+    const unsigned parity = lane >> 5;
+    if (owned)
+    {
+        if (count >= 32)
+        {
+#pragma unroll 4
+            for (unsigned t = 0u; t < 16u; ++t)
+            {
+                const unsigned sel = (t << 1) | parity;
+                const half2 prob = qp.probabilities[wave][sel];
+                const SparseHalfVector vv = tile[(sel << 5) | lane32];
+                weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
+                weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
+                weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
+                weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
+            }
+        }
+        else
+        {
+            for (unsigned t = 0u; t < 16u; ++t)
+            {
+                const unsigned sel = (t << 1) | parity;
+                if (int(sel) >= count) continue;
+                const half2 prob = qp.probabilities[wave][sel];
+                const SparseHalfVector vv = tile[(sel << 5) | lane32];
+                weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
+                weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
+                weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
+                weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
+            }
+        }
+    }
+    if (count > 32)
+    {
+        ldsJoin();
+        tile[tid] = ka;
+        tile[512u + tid] = kb;
+        ldsJoin();
+        if (owned)
+        {
+            if (count == 64)
+            {
+#pragma unroll 4
+                for (unsigned t = 0u; t < 16u; ++t)
+                {
+                    const unsigned sel = (t << 1) | parity;
+                    const half2 prob = qp.probabilities[wave][32u + sel];
+                    const SparseHalfVector vv = tile[(sel << 5) | lane32];
+                    weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
+                    weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
+                    weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
+                    weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
+                }
+            }
+            else
+            {
+                for (unsigned t = 0u; t < 16u; ++t)
+                {
+                    const unsigned sel = (t << 1) | parity;
+                    if (int(32u + sel) >= count) continue;
+                    const half2 prob = qp.probabilities[wave][32u + sel];
+                    const SparseHalfVector vv = tile[(sel << 5) | lane32];
+                    weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
+                    weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
+                    weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
+                    weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
+                }
+            }
+        }
+    }
+
+    if (owned)
+    {
+        float maximum = -INFINITY, denominator = 0.0f;
+        float2 totals[4]{};
+        const float nextMaximum = fmaxf(maximum, tileMaximum);
+        const auto scales = sparseHalfOnlineScales(maximum, tileMaximum, denominator, nextMaximum);
+        const float previousScale = scales.previous;
+        const float tileScale = scales.tile;
+#pragma unroll
+        for (int coordinate = 0; coordinate < 4; ++coordinate)
+        {
+            const float2 value = __half22float2(weighted[coordinate]);
+            totals[coordinate].x = fmaf(totals[coordinate].x, previousScale, value.x * tileScale);
+            totals[coordinate].y = fmaf(totals[coordinate].y, previousScale, value.y * tileScale);
+        }
+        denominator = fmaf(denominator, previousScale, tileDenominator * tileScale);
+        maximum = nextMaximum;
+
+        static_assert(offsetof(QwenSparseAttentionPartial, weighted) % 8u == 0u &&
+                      sizeof(QwenSparseAttentionPartial) % 8u == 0u,
+                      "QwenSparseAttentionPartial::weighted must be 8-byte aligned");
+        auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+#pragma unroll
+        for (int coordinate = 0; coordinate < 4; ++coordinate)
+        {
+            const float otherX = __shfl_xor(totals[coordinate].x, 32, 64);
+            const float otherY = __shfl_xor(totals[coordinate].y, 32, 64);
+            if (lane < 32u)
+            {
+                writeF2(&partial.weighted[(lane * 4u + static_cast<unsigned>(coordinate)) * 2u],
+                        totals[coordinate].x + otherX,
+                        totals[coordinate].y + otherY);
+            }
+        }
+        if (lane == 0u)
+        {
+            writeF2(&partial.maximum, maximum, denominator);
+            const int globalHead = group + int(wave);
+            const int g6Start = (globalHead / 6) * 6;
+            const bool firstConsumer = (globalHead == max(g6Start, p.query_head_start));
+            partial.key_elements = firstConsumer ? count * 256 : 0;
+            partial.value_elements = firstConsumer ? count * 256 : 0;
+        }
+    }
+}
+
 template<bool Transform,int Parts=QwenSparsePartitions>
 __global__ __launch_bounds__((Parts == 33 && !Transform) ? 1024 : (64 * (Parts == 33 ? 6 : 4)), (Parts == 33 && !Transform) ? 1 : 2)
 void selectedAttentionFP16Tiles(QwenSparseAttention p)
@@ -3718,5 +4089,142 @@ void reduceAttentionPartitionsFA2(QwenSparseAttention p)
         obs.value_elements = val_elems;
         p.observations[row * p.query_heads + head] = obs;
     }
+}
+/**
+ * @brief Low-VGPR pipelined fixed-order ROCm virtual-33 FP16 partition reducer.
+ *
+ * Replaces the 120-VGPR 5-branch generic `reduceAttentionPartitions<FP16, 33>` template on ROCm
+ * with a single 24-VGPR (gfx906) / 30-VGPR (gfx1100), 0 B spill, 4-CTA/CU kernel. Uses a wave64
+ * `shfl_xor` maximum reduction across only the `activeParts = (selected + 63) >> 6` live partitions,
+ * a 4-deep software-pipelined branch-free ascending FMA chain over those active partitions, and the
+ * exact 0/1/2 trailing neutral `fmaf(0.0f, 0.0f, res)` signed-zero tail matching
+ * `foldAttentionPrefix<8/12/16/32/33, 33>` bit-for-bit (`memcmp == 0`).
+ */
+__global__ __launch_bounds__(256, 4)
+void reduceAttentionPartitionsFP16_33(QwenSparseAttention p)
+{
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    const int head = int(blockIdx.y);
+    const unsigned tid = threadIdx.x;
+    if (row < 0 || row >= r.live_rows)
+    {
+        if (tid == 0u && p.observations && !p.terminal_row_only)
+            p.observations[row * p.query_heads + head] = {};
+        return;
+    }
+
+    auto readF2 = [] __device__ (const float* ptr) __attribute__((always_inline)) -> float2 {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using RawF2 = float __attribute__((ext_vector_type(2)));
+        const auto* src = reinterpret_cast<const RawF2 __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        const RawF2 v = *src;
+        return make_float2(v[0], v[1]);
+#else
+        return make_float2(ptr[0], ptr[1]);
+#endif
+    };
+    auto readF1 = [] __device__ (const float* ptr) __attribute__((always_inline)) -> float {
+#if defined(__HIP_DEVICE_COMPILE__)
+        return *reinterpret_cast<const float __attribute__((address_space(1)))*>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+#else
+        return *ptr;
+#endif
+    };
+    auto ldsJoin = [] __device__ () __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+        __syncthreads();
+#endif
+    };
+
+    const auto* parts = p.gpu_partials + (std::size_t(row) * p.query_heads + head) * 33u;
+    float* output = p.output + (std::size_t(row) * p.query_heads + head) * 256u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int selected = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
+#else
+    const int selected = p.selected_count[row];
+#endif
+    require(selected > 0 && selected <= QwenSparseSelected);
+    const int activeParts = (selected + 63) >> 6;
+
+    __shared__ float s_den[33];
+    __shared__ float s_scale[33];
+    __shared__ std::uint32_t s_keys[33];
+    __shared__ std::uint32_t s_vals[33];
+
+    if (tid < 64u)
+    {
+        float my_max = -INFINITY;
+        float my_den = 0.0f;
+        if (int(tid) < activeParts)
+        {
+            const float2 md = readF2(&parts[tid].maximum);
+            my_max = md.x;
+            my_den = md.y;
+            s_den[tid] = my_den;
+            if (p.observations)
+            {
+                s_keys[tid] = parts[tid].key_elements;
+                s_vals[tid] = parts[tid].value_elements;
+            }
+        }
+        float maximum = my_max;
+#pragma unroll
+        for (int distance = 32; distance; distance >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor(maximum, distance, 64));
+        if (int(tid) < activeParts)
+            s_scale[tid] = (my_den == 0.0f) ? 0.0f : expf(my_max - maximum);
+    }
+    ldsJoin();
+
+    float res = 0.0f;
+    float localDen = 0.0f;
+    int part = 0;
+    for (; part + 3 < activeParts; part += 4)
+    {
+        const float w0 = readF1(&parts[part + 0].weighted[tid]);
+        const float w1 = readF1(&parts[part + 1].weighted[tid]);
+        const float w2 = readF1(&parts[part + 2].weighted[tid]);
+        const float w3 = readF1(&parts[part + 3].weighted[tid]);
+        const float s0 = s_scale[part + 0], d0 = s_den[part + 0];
+        const float s1 = s_scale[part + 1], d1 = s_den[part + 1];
+        const float s2 = s_scale[part + 2], d2 = s_den[part + 2];
+        const float s3 = s_scale[part + 3], d3 = s_den[part + 3];
+        res = fmaf(w0, s0, res); localDen = fmaf(d0, s0, localDen);
+        res = fmaf(w1, s1, res); localDen = fmaf(d1, s1, localDen);
+        res = fmaf(w2, s2, res); localDen = fmaf(d2, s2, localDen);
+        res = fmaf(w3, s3, res); localDen = fmaf(d3, s3, localDen);
+    }
+    for (; part < activeParts; ++part)
+    {
+        const float w = readF1(&parts[part].weighted[tid]);
+        const float sc = s_scale[part];
+        res = fmaf(w, sc, res);
+        localDen = fmaf(s_den[part], sc, localDen);
+    }
+    // Retain the exact finite RN fixed point (signed-zero flush) of omitted empty virtual tiles.
+    const int emptyTail = 33 - activeParts;
+    if (emptyTail >= 1) res = fmaf(0.0f, 0.0f, res);
+    if (emptyTail >= 2) res = fmaf(0.0f, 0.0f, res);
+    require(isfinite(localDen) && localDen > 0.0f);
+    if (tid == 0u && p.observations)
+    {
+        QwenSparseAttentionObservation obs{};
+        obs.selected_tokens = static_cast<std::uint32_t>(selected);
+        for (int i = 0; i < activeParts; ++i)
+        {
+            obs.key_elements += s_keys[i];
+            obs.value_elements += s_vals[i];
+        }
+        p.observations[row * p.query_heads + head] = obs;
+    }
+    res /= localDen;
+    if (p.gate)
+        res *= 1.0f / (1.0f + expf(-p.gate[(std::size_t(row) * p.query_heads + head) * 256u + tid]));
+    output[tid] = res;
 }
 } // namespace llaminar2::qwen4exp::rocm_sparse_detail

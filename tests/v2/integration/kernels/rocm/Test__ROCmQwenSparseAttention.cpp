@@ -1711,6 +1711,165 @@ TEST(ROCmQwenSparseAttention, FP16Virtual33G12BitExactReplay)
 }
 
 /**
+ * @test 512-thread 2-CTA/CU virtual-33 grouped producer (`selectedAttentionFP16Tiles33_512T`) and
+ * low-VGPR pipelined reducer (`reduceAttentionPartitionsFP16_33`) preserve strict 0-DIFF-BIT
+ * (`memcmp == 0`) equivalence against serial `M=1` replay on `gpu_partials`, `observations`, and
+ * `output` across TP4/TP2/TP1/unaligned slices, gated & ungated, dense (`1..2051`) & ranked sparse
+ * (`> 2051`), ring wrap, dirty `0x5A` poison, and shrinking/empty captured-graph replays.
+ */
+TEST(ROCmQwenSparseAttention, FP16Virtual33Grouped512TBitExactSerialReplay)
+{
+    using namespace fp16_attention;
+    struct SliceSpec { int first; int heads; int rows; int cap; bool gated; };
+    const SliceSpec specs[] = {
+        {0,  6,  8, 4096, true},
+        {0,  6, 16, 4096, true},
+        {0,  6,  8, 4096, false},
+        {0, 12,  8, 4096, true},
+        {0, 24,  8, 4096, true},
+        {5,  7,  2, 4096, true},
+    };
+    for (const auto &sp : specs)
+    {
+        SCOPED_TRACE(::testing::Message() << "first=" << sp.first << " heads=" << sp.heads
+                                          << " rows=" << sp.rows << " gated=" << sp.gated);
+        const int firstKV = sp.first / 12;
+        const int kvCount = (sp.first + sp.heads - 1) / 12 - firstKV + 1;
+        Fixture f(sp.rows, 2050, sp.cap, QwenSparseScalar::FP16);
+        Inputs input(f, sp.first, sp.heads, firstKV, kvCount);
+        auto base = input.base();
+        base.kv.addressing = QwenSparseKVAddressing::FixedLogicalView;
+        base.kv.logical_view = {.logical_row_origin = 4095, .physical_row_capacity = f.capacity};
+        base.kv.row_parameters = nullptr;
+        base.arithmetic = QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33;
+        if (!sp.gated) base.gate = nullptr;
+
+        Buffer<QwenSparseAttentionPartial> grpParts(std::size_t(sp.rows) * sp.heads * 33);
+        Buffer<QwenSparseAttentionObservation> grpObs(std::size_t(sp.rows) * sp.heads);
+        Buffer<float> grpOut(std::size_t(sp.rows) * sp.heads * 256);
+
+        Buffer<QwenSparseAttentionPartial> serPart(std::size_t(sp.heads) * 33);
+        Buffer<QwenSparseAttentionObservation> serObs(std::size_t(sp.heads));
+        Buffer<float> serOut(std::size_t(sp.heads) * 256);
+        Buffer<QwenSparseReplay> serReplay(1);
+
+        auto grpArgs = base;
+        grpArgs.gpu_partials = grpParts.data;
+        grpArgs.observations = grpObs.data;
+        grpArgs.output = grpOut.data;
+
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        check(hipStreamBeginCapture(f.stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseAttention(grpArgs, f.stream);
+        check(hipStreamEndCapture(f.stream, &graph));
+        check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+        std::vector<QwenSparseAttentionPartial> partPoison(grpParts.size);
+        std::memset(partPoison.data(), 0x5A, partPoison.size() * sizeof(QwenSparseAttentionPartial));
+        std::vector<QwenSparseAttentionObservation> obsZero(grpObs.size);
+        std::memset(obsZero.data(), 0, obsZero.size() * sizeof(QwenSparseAttentionObservation));
+        const std::vector<float> outPoison(grpOut.size, -37.25f);
+
+        for (const auto [prefix, live] : {
+                 std::pair{0, sp.rows},
+                 std::pair{63, sp.rows},
+                 std::pair{595, sp.rows},
+                 std::pair{720, sp.rows},
+                 std::pair{1024, sp.rows},
+                 std::pair{2047, sp.rows},
+                 std::pair{2048, sp.rows},
+                 std::pair{2050, sp.rows},
+                 std::pair{3000, sp.rows},
+                 std::pair{3000, std::min(sp.rows, 3)},
+                 std::pair{595, 1},
+                 std::pair{0, 0}})
+        {
+            SCOPED_TRACE(::testing::Message() << "prefix=" << prefix << " live=" << live);
+            grpParts.upload(partPoison.data(), f.stream);
+            grpObs.upload(obsZero.data(), f.stream);
+            grpOut.upload(outPoison.data(), f.stream);
+            (void)publishReplayPosition(f, prefix, live, 65536);
+
+            check(hipGraphLaunch(exec, f.stream));
+            check(hipStreamSynchronize(f.stream));
+
+            const auto hgParts = grpParts.download(f.stream);
+            const auto hgObs = grpObs.download(f.stream);
+            const auto hgOut = grpOut.download(f.stream);
+
+            // Compare every live row against serial M=1 (1024T) execution, and verify inactive rows untouched/cleared.
+            for (int row = 0; row < live; ++row)
+            {
+                QwenSparseReplay sr{prefix + row, 1, 65536};
+                serReplay.upload(&sr, f.stream);
+                serPart.upload(partPoison.data(), f.stream);
+                serObs.upload(obsZero.data(), f.stream);
+                serOut.upload(outPoison.data(), f.stream);
+
+                auto sa = base;
+                sa.replay = serReplay.data;
+                sa.query = base.query + std::size_t(row) * sp.heads * 256;
+                sa.gate = base.gate ? (base.gate + std::size_t(row) * sp.heads * 256) : nullptr;
+                sa.selected = base.selected + std::size_t(row) * QwenSparseSelected;
+                sa.selected_count = base.selected_count + row;
+                sa.gpu_partials = serPart.data;
+                sa.observations = serObs.data;
+                sa.output = serOut.data;
+                sa.row_capacity = 1;
+                rocmQwenSparseAttention(sa, f.stream);
+                check(hipStreamSynchronize(f.stream));
+
+                const auto hsPart = serPart.download(f.stream);
+                const auto hsObs = serObs.download(f.stream);
+                const auto hsOut = serOut.download(f.stream);
+
+                ASSERT_EQ(std::memcmp(
+                              hgParts.data() + std::size_t(row) * sp.heads * 33,
+                              hsPart.data(),
+                              hsPart.size() * sizeof(QwenSparseAttentionPartial)),
+                          0) << "gpu_partials mismatch at row=" << row;
+                for (int h = 0; h < sp.heads; ++h)
+                {
+                    const auto &go = hgObs[std::size_t(row) * sp.heads + h];
+                    const auto &so = hsObs[h];
+                    ASSERT_EQ(go.key_elements, so.key_elements) << "row=" << row << " h=" << h;
+                    ASSERT_EQ(go.value_elements, so.value_elements) << "row=" << row << " h=" << h;
+                    ASSERT_EQ(go.selected_tokens, so.selected_tokens) << "row=" << row << " h=" << h;
+                }
+                ASSERT_EQ(std::memcmp(
+                              hgOut.data() + std::size_t(row) * sp.heads * 256,
+                              hsOut.data(),
+                              hsOut.size() * sizeof(float)),
+                          0) << "output mismatch at row=" << row;
+            }
+            for (int row = live; row < sp.rows; ++row)
+            {
+                ASSERT_EQ(std::memcmp(
+                              hgParts.data() + std::size_t(row) * sp.heads * 33,
+                              partPoison.data() + std::size_t(row) * sp.heads * 33,
+                              std::size_t(sp.heads) * 33 * sizeof(QwenSparseAttentionPartial)),
+                          0) << "inactive row partials clobbered at row=" << row;
+                ASSERT_EQ(std::memcmp(
+                              hgOut.data() + std::size_t(row) * sp.heads * 256,
+                              outPoison.data() + std::size_t(row) * sp.heads * 256,
+                              std::size_t(sp.heads) * 256 * sizeof(float)),
+                          0) << "inactive row output clobbered at row=" << row;
+                for (int h = 0; h < sp.heads; ++h)
+                {
+                    const auto &go = hgObs[std::size_t(row) * sp.heads + h];
+                    ASSERT_EQ(go.key_elements, 0u);
+                    ASSERT_EQ(go.value_elements, 0u);
+                    ASSERT_EQ(go.selected_tokens, 0u);
+                }
+            }
+        }
+        check(hipGraphExecDestroy(exec));
+        check(hipGraphDestroy(graph));
+    }
+}
+
+/**
  * @test Phase 2A per-pool symmetric INT8 (`sdot4`) exact QSA indexer screening (`memcmp == 0`).
  * @details Certifies strict bit-identity of `selected` and `selected_count` against unscreened
  * FP32 `scorePools` + `selectPools` across:

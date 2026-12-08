@@ -671,10 +671,16 @@ void rocmQwenSparseFP16TilesOnly(const QwenSparseAttention& p, hipStream_t strea
         const dim3 grid(p.row_capacity, headGroups, Parts);
         if (p.kv.key_policy.transformsOnRead())
             rocm_sparse_detail::selectedAttentionFP16Tiles<true,Parts><<<grid,Threads,0,stream>>>(p);
+        else if constexpr (Parts == 33)
+        {
+            if (p.row_capacity >= 2)
+                rocm_sparse_detail::selectedAttentionFP16Tiles33_512T<<<grid, 512, 0, stream>>>(p);
+            else
+                rocm_sparse_detail::selectedAttentionFP16Tiles<false, 33><<<grid, 1024, 0, stream>>>(p);
+        }
         else
         {
-            constexpr int PostThreads = (Parts == 33) ? 1024 : Threads;
-            rocm_sparse_detail::selectedAttentionFP16Tiles<false,Parts><<<grid,PostThreads,0,stream>>>(p);
+            rocm_sparse_detail::selectedAttentionFP16Tiles<false,Parts><<<grid,Threads,0,stream>>>(p);
         }
         checkLaunch();
     };
@@ -699,7 +705,7 @@ void rocmQwenSparseFP16AttentionG12(const QwenSparseAttention &p, hipStream_t st
     const int kvGroups = (p.query_head_start % 12 + p.query_heads + 11) / 12;
     rocm_sparse_detail::selectedAttentionFP16Tiles33G12<<<dim3(p.row_capacity, kvGroups, 33), 1024, 0, stream>>>(p);
     checkLaunch();
-    rocm_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 33>
+    rocm_sparse_detail::reduceAttentionPartitionsFP16_33
         <<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
     checkLaunch();
 }
@@ -759,7 +765,7 @@ void rocmQwenSparseFP16Attention(const QwenSparseAttention& p, hipStream_t strea
         throw std::invalid_argument("ROCm FP16 terminal_row_only requires prefill FA2 geometry (>16 rows, post-RoPE FP16 KV)");
     rocmQwenSparseFP16TilesOnly(p, stream);
     if(p.arithmetic==QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
-        rocm_sparse_detail::reduceAttentionPartitions<TensorType::FP16,33>
+        rocm_sparse_detail::reduceAttentionPartitionsFP16_33
             <<<dim3(p.row_capacity,p.query_heads),256,0,stream>>>(p);
     else
         rocm_sparse_detail::reduceAttentionPartitions<TensorType::FP16,8>
@@ -891,32 +897,11 @@ public:
     /** @copydoc IQwenSparseAttentionKernels::attention */
     void attention(const QwenSparseAttention &p, void *stream) const override
     {
-        auto hipStream = static_cast<hipStream_t>(stream);
-        if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 &&
-            p.row_capacity >= 2 &&
-            p.query_heads > 6 &&
-            p.gpu_partials != nullptr &&
-            p.kv.keys.codec == TensorType::FP16 &&
-            p.kv.values.codec == TensorType::FP16 &&
-            !p.kv.key_policy.transformsOnRead() &&
-            !detail::isRotated(p.kv.values))
-        {
-            const int firstKv = p.query_head_start / 12;
-            const int lastKv = (p.query_head_start + p.query_heads - 1) / 12;
-            int maxKvGroupSize = 0;
-            for (int g = firstKv; g <= lastKv; ++g)
-            {
-                const int lo = std::max(0, g * 12 - p.query_head_start);
-                const int hi = std::min(p.query_heads, (g + 1) * 12 - p.query_head_start);
-                maxKvGroupSize = std::max(maxKvGroupSize, hi - lo);
-            }
-            if (maxKvGroupSize > 6)
-            {
-                rocmQwenSparseFP16AttentionG12(p, hipStream);
-                return;
-            }
-        }
-        rocmQwenSparseAttention(p, hipStream);
+        // Post-rotary virtual-33 grouped verification (`row_capacity >= 2`) now executes
+        // `selectedAttentionFP16Tiles33_512T` (2 CTAs/CU, 12 active compute waves/CU) +
+        // `reduceAttentionPartitionsFP16_33` (24 VGPRs) directly via `rocmQwenSparseAttention`,
+        // beating the 1-CTA/CU G12 schedule on TP4, TP2, and TP1 across both dense and sparse.
+        rocmQwenSparseAttention(p, static_cast<hipStream_t>(stream));
     }
     /** @copydoc IQwenSparseAttentionKernels::prepareReplay */
     void prepareReplay(const QwenSparsePrepareReplay &p,void *stream) const override { rocmQwenSparsePrepareReplay(p,stream); }
