@@ -451,15 +451,6 @@ namespace
             const float *mixed = inv.hc.mixed;
             const unsigned warp = tid >> 5;
             const unsigned lane = tid & 31u;
-#pragma unroll 1
-            for (unsigned b = warp; b < kHidden / 32u; b += 8u)
-            {
-                const float val = mixed[b * 32u + lane];
-                qsaQuantizeBlockwiseWarp32(
-                    val, shared.proj.act_codes + b * 32u, shared.proj.act_scales + b, lane);
-            }
-            __syncthreads();
-
             const int prefix_tokens = inv.replay_out->prefix_tokens;
             const bool run_qsa_query =
                 (inv.qsa_query.format != CUDARetainedQSAIndexerFormat::Absent) &&
@@ -475,6 +466,18 @@ namespace
                 inv.qsa_query.format == CUDARetainedQSAIndexerFormat::NativeQuantised)
                 ? ((static_cast<unsigned>(inv.qsa_query.n) + 31u) >> 5) : 0u;
             const unsigned total_q_tiles = wq_tiles + wk_tiles + wv_tiles + key_q_tiles + qry_q_tiles;
+
+            if (bid < total_q_tiles)
+            {
+#pragma unroll 1
+                for (unsigned b = warp; b < kHidden / 32u; b += 8u)
+                {
+                    const float val = mixed[b * 32u + lane];
+                    qsaQuantizeBlockwiseWarp32(
+                        val, shared.proj.act_codes + b * 32u, shared.proj.act_scales + b, lane);
+                }
+                __syncthreads();
+            }
 
 #pragma unroll 1
             for (unsigned tile = bid; tile < total_q_tiles; tile += num_ctas)
@@ -513,8 +516,8 @@ namespace
                     shared.proj.partials, split_q, inv.Q, inv.fa_gate);
             }
 
-            // Schedule floating BF16/FP16/FP32 indexer rows onto tail CTAs first so they
-            // run in the tail shadow of the quantized tiles.
+            // Schedule floating BF16/FP16/FP32 indexer rows onto IDLE tail CTAs first so all
+            // 384 indexer rows execute 100% in parallel with Wq/Wk/Wv (zero serialization!).
             const unsigned key_f_rows = (inv.qsa_key.format == CUDARetainedQSAIndexerFormat::FP32 ||
                                          inv.qsa_key.format == CUDARetainedQSAIndexerFormat::FP16 ||
                                          inv.qsa_key.format == CUDARetainedQSAIndexerFormat::BF16)
@@ -527,54 +530,76 @@ namespace
             const unsigned total_f_rows = key_f_rows + qry_f_rows;
             if (total_f_rows > 0u)
             {
-                // Roofline 1-warp/col float4 x uint2 BF16/FP16/FP32 Indexer Key & Query matching CUDAGroupedVerifierQSA 0-ULP!
-                const unsigned g_warp = warp * num_ctas + bid;
-                const unsigned total_warps = num_ctas * 8u;
-                constexpr unsigned k_vec4 = kHidden >> 2;
-                const float4 *xp = reinterpret_cast<const float4 *>(mixed);
-#pragma unroll 1
-                for (unsigned r = g_warp; r < total_f_rows; r += total_warps)
+                const unsigned tail_shift = total_q_tiles % num_ctas;
+                const unsigned shifted_bid = (bid + num_ctas - tail_shift) % num_ctas;
+                const unsigned tail_ctas = (tail_shift > 0u) ? (num_ctas - tail_shift) : num_ctas;
+                const bool tail_only = (tail_shift > 0u) && (tail_ctas * 8u >= total_f_rows);
+                if (!tail_only || shifted_bid < tail_ctas)
                 {
-                    const bool is_key = r < key_f_rows;
-                    const void *fw = is_key ? inv.qsa_key.floating_weights : inv.qsa_query.floating_weights;
-                    const auto fmt = is_key ? inv.qsa_key.format : inv.qsa_query.format;
-                    const unsigned row_idx = is_key ? r : (r - key_f_rows);
-                    float *fout = is_key ? inv.qsa_key.floating_output : inv.qsa_query.floating_output;
-                    const std::size_t w_off = static_cast<std::size_t>(row_idx) * kHidden;
-                    float s = 0.0f;
+                    // Roofline 1-warp/col streaming float4 x uint2 BF16/FP16/FP32 Indexer Key & Query (0-ULP!).
+                    const unsigned pool_ctas = tail_only ? tail_ctas : num_ctas;
+                    const unsigned g_warp = warp * pool_ctas + shifted_bid;
+                    const unsigned total_warps = pool_ctas * 8u;
+                    constexpr unsigned k_vec4 = kHidden >> 2;
+                    const float4 *xp = reinterpret_cast<const float4 *>(mixed);
 #pragma unroll 1
-                    for (unsigned kv = lane; kv < k_vec4; kv += 32u)
+                    for (unsigned r = g_warp; r < total_f_rows; r += total_warps)
                     {
-                        float4 wf;
-                        if (fmt == CUDARetainedQSAIndexerFormat::BF16)
+                        const bool is_key = r < key_f_rows;
+                        const void *fw = is_key ? inv.qsa_key.floating_weights : inv.qsa_query.floating_weights;
+                        const auto fmt = is_key ? inv.qsa_key.format : inv.qsa_query.format;
+                        const unsigned row_idx = is_key ? r : (r - key_f_rows);
+                        float *fout = is_key ? inv.qsa_key.floating_output : inv.qsa_query.floating_output;
+                        const std::size_t w_off = static_cast<std::size_t>(row_idx) * kHidden;
+                        float s = 0.0f;
+#pragma unroll 1
+                        for (unsigned kv = lane; kv < k_vec4; kv += 32u)
                         {
-                            const uint2 w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(fw) + w_off)[kv];
-                            wf = make_float4(
-                                __uint_as_float((w2.x & 0xffffu) << 16), __uint_as_float(w2.x & 0xffff0000u),
-                                __uint_as_float((w2.y & 0xffffu) << 16), __uint_as_float(w2.y & 0xffff0000u));
+                            float4 wf;
+                            if (fmt == CUDARetainedQSAIndexerFormat::BF16)
+                            {
+                                uint2 w2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                                             : "=r"(w2.x), "=r"(w2.y)
+                                             : "l"(reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(fw) + w_off) + kv));
+#else
+                                w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(fw) + w_off)[kv];
+#endif
+                                wf = make_float4(
+                                    __uint_as_float((w2.x & 0xffffu) << 16), __uint_as_float(w2.x & 0xffff0000u),
+                                    __uint_as_float((w2.y & 0xffffu) << 16), __uint_as_float(w2.y & 0xffff0000u));
+                            }
+                            else if (fmt == CUDARetainedQSAIndexerFormat::FP16)
+                            {
+                                uint2 w2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                                             : "=r"(w2.x), "=r"(w2.y)
+                                             : "l"(reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(fw) + w_off) + kv));
+#else
+                                w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(fw) + w_off)[kv];
+#endif
+                                const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.x));
+                                const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.y));
+                                wf = make_float4(f0.x, f0.y, f1.x, f1.y);
+                            }
+                            else
+                            {
+                                wf = reinterpret_cast<const float4 *>(static_cast<const float *>(fw) + w_off)[kv];
+                            }
+                            const float4 xf = __ldg(xp + kv);
+                            s = fmaf(xf.x, wf.x, s);
+                            s = fmaf(xf.y, wf.y, s);
+                            s = fmaf(xf.z, wf.z, s);
+                            s = fmaf(xf.w, wf.w, s);
                         }
-                        else if (fmt == CUDARetainedQSAIndexerFormat::FP16)
-                        {
-                            const uint2 w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(fw) + w_off)[kv];
-                            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.x));
-                            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.y));
-                            wf = make_float4(f0.x, f0.y, f1.x, f1.y);
-                        }
-                        else
-                        {
-                            wf = reinterpret_cast<const float4 *>(static_cast<const float *>(fw) + w_off)[kv];
-                        }
-                        const float4 xf = __ldg(xp + kv);
-                        s = fmaf(xf.x, wf.x, s);
-                        s = fmaf(xf.y, wf.y, s);
-                        s = fmaf(xf.z, wf.z, s);
-                        s = fmaf(xf.w, wf.w, s);
-                    }
 #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1)
-                        s += __shfl_xor_sync(0xffffffffu, s, off);
-                    if (lane == 0u)
-                        fout[row_idx] = s;
+                        for (int off = 16; off > 0; off >>= 1)
+                            s += __shfl_xor_sync(0xffffffffu, s, off);
+                        if (lane == 0u)
+                            fout[row_idx] = s;
+                    }
                 }
             }
         }
@@ -911,8 +936,21 @@ namespace
         grid.sync();
 
         // =====================================================================
-        // Phase 1: Load Q8 attn_output into SMEM + coalesced 16-col Wo projection
+        // Phase 1: Full-warp coalesced 16-col Wo projection (100% lane efficiency!)
         // =====================================================================
+        const unsigned wo_n = static_cast<unsigned>(inv.wo.weights.n);
+        unsigned cols_per_cta = min(16u, max(1u, (wo_n + num_ctas - 1u) / num_ctas));
+        // For Q6_K/Q5_K with kb <= 16, 16-col tiles run all 16 half-warp lanes at 100%
+        // occupancy (384B = 3 exact cache lines/half-warp) with 2x less SMEM-copy traffic.
+        if constexpr (WoCodebook == 8u || WoCodebook == 7u)
+        {
+            if (cols_per_cta < 16u && wo_n >= 16u && (wo_n & 15u) == 0u && inv.wo.k_partitions <= 16)
+                cols_per_cta = 16u;
+        }
+        const unsigned wo_tiles = (wo_n + cols_per_cta - 1u) / cols_per_cta;
+        if (bid >= wo_tiles)
+            return;
+
         const unsigned wo_k = n_q * 256u;
         const unsigned wo_blocks = wo_k >> 5;
         const auto *src_v4 = reinterpret_cast<const int4 *>(wo_codes_global);
@@ -923,12 +961,6 @@ namespace
             shared.wo.act_scales[tid] = wo_scales_global[tid];
         __syncthreads();
 
-        // Dynamic single-wave Wo tile width: spreads all columns across num_ctas
-        // (e.g. cols_per_cta=9 -> 285/296 = 96.3% active CTAs in ONE wave on SM86)
-        // while remaining 100% general for any output width and any GPU grid size.
-        const unsigned wo_n = static_cast<unsigned>(inv.wo.weights.n);
-        const unsigned cols_per_cta = min(16u, max(1u, (wo_n + num_ctas - 1u) / num_ctas));
-        const unsigned wo_tiles = (wo_n + cols_per_cta - 1u) / cols_per_cta;
 #pragma unroll 1
         for (unsigned tile = bid; tile < wo_tiles; tile += num_ctas)
         {

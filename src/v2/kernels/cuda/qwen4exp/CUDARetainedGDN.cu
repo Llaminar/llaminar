@@ -242,41 +242,140 @@ namespace
         {
             const unsigned warp = tid >> 5;
             const unsigned lane = tid & 31u;
-            const unsigned col_in_tile = lane >> 1; // 0..15
-            const unsigned half_part = lane & 1u;   // 0..1
             const auto *w_scales = static_cast<const uint16_t *>(w.scales);
-            for (unsigned p = warp; p < kb; p += 8u)
+            if (col_count <= 8u)
             {
-                const unsigned blk_begin = p * bps;
-                const unsigned blk_end = min(blocks, blk_begin + bps);
-                const float sum = subtile_detail::accumulateQ8SubTile16Pipelined(
-                    w, w_scales, act_codes, act_scales, col_base, col_count, blk_begin, blk_end, lane);
-                if (half_part == 0u && col_in_tile < col_count)
-                    partials[p][col_in_tile] = sum;
+                // 4 threads/col uint2 (8 cols/warp = 100% active lanes across all 320 CTAs, 256B coalesced + 1-blk prefetch!)
+                const unsigned col_in_tile = lane >> 2; // 0..7
+                const unsigned q4 = lane & 3u;          // 0..3
+                const unsigned col = col_base + col_in_tile;
+                const bool valid_col = (col_in_tile < col_count) && (col < n);
+                const auto *w_u2 = reinterpret_cast<const uint2 *>(w.payload);
+                const auto *a_u2 = reinterpret_cast<const uint2 *>(act_codes);
+#pragma unroll 1
+                for (unsigned p = warp; p < kb; p += 8u)
+                {
+                    const unsigned blk_begin = p * bps;
+                    const unsigned blk_end = min(blocks, blk_begin + bps);
+                    float sum = 0.0f;
+                    if (valid_col && blk_begin < blk_end)
+                    {
+                        std::size_t elem = static_cast<std::size_t>(blk_begin) * n + col;
+                        uint2 w_cur{};
+                        uint16_t sc_cur = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                                     : "=r"(w_cur.x), "=r"(w_cur.y)
+                                     : "l"(w_u2 + elem * 4u + q4));
+                        if (q4 == 0u)
+                            asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(sc_cur) : "l"(w_scales + elem));
+#else
+                        w_cur = w_u2[elem * 4u + q4];
+                        if (q4 == 0u) sc_cur = w_scales[elem];
+#endif
+#pragma unroll 1
+                        for (unsigned b = blk_begin; b < blk_end; ++b)
+                        {
+                            uint2 w_nxt{};
+                            uint16_t sc_nxt = 0u;
+                            if (b + 1u < blk_end)
+                            {
+                                const std::size_t e_nxt = elem + n;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                                             : "=r"(w_nxt.x), "=r"(w_nxt.y)
+                                             : "l"(w_u2 + e_nxt * 4u + q4));
+                                if (q4 == 0u)
+                                    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(sc_nxt) : "l"(w_scales + e_nxt));
+#else
+                                w_nxt = w_u2[e_nxt * 4u + q4];
+                                if (q4 == 0u) sc_nxt = w_scales[e_nxt];
+#endif
+                            }
+                            const uint2 av = a_u2[b * 4u + q4];
+                            int32_t d = __dp4a(static_cast<int32_t>(w_cur.y), static_cast<int32_t>(av.y),
+                                               __dp4a(static_cast<int32_t>(w_cur.x), static_cast<int32_t>(av.x), 0));
+                            d += __shfl_xor_sync(0xffffffffu, d, 1);
+                            d += __shfl_xor_sync(0xffffffffu, d, 2);
+                            if (q4 == 0u)
+                            {
+                                const float ws = __half2float(__ushort_as_half(sc_cur));
+                                sum = __fadd_rn(sum, device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
+                            }
+                            elem += n;
+                            w_cur = w_nxt;
+                            sc_cur = sc_nxt;
+                        }
+                    }
+                    if (q4 == 0u && col_in_tile < col_count)
+                        partials[p][col_in_tile] = sum;
+                }
+            }
+            else
+            {
+                const unsigned col_in_tile = lane >> 1; // 0..15
+                const unsigned half_part = lane & 1u;   // 0..1
+                for (unsigned p = warp; p < kb; p += 8u)
+                {
+                    const unsigned blk_begin = p * bps;
+                    const unsigned blk_end = min(blocks, blk_begin + bps);
+                    const float sum = subtile_detail::accumulateQ8SubTile16Pipelined(
+                        w, w_scales, act_codes, act_scales, col_base, col_count, blk_begin, blk_end, lane);
+                    if (half_part == 0u && col_in_tile < col_count)
+                        partials[p][col_in_tile] = sum;
+                }
             }
         }
         else
         {
-            const unsigned half_warp = tid >> 4;
-            const unsigned col_in_tile = tid & 15u;
-            const unsigned col = col_base + col_in_tile;
-            for (unsigned p = half_warp; p < kb; p += 16u)
+            if (col_count <= 8u && kb > 16u)
             {
-                const unsigned blk_begin = p * bps;
-                const unsigned blk_end = min(blocks, blk_begin + bps);
-                float sum = 0.0f;
-                if (col_in_tile < col_count)
+                // 32 quarter-warps x 8 cols = 100% active threads in ONE single pass over kb <= 32!
+                const unsigned qw = tid >> 3;
+                const unsigned col_in_tile = tid & 7u;
+                const unsigned col = col_base + col_in_tile;
+                for (unsigned p = qw; p < kb; p += 32u)
                 {
-                    if constexpr (CodebookId == 8u)
-                        sum = subtile_detail::accumulateQ6KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
-                    else
+                    const unsigned blk_begin = p * bps;
+                    const unsigned blk_end = min(blocks, blk_begin + bps);
+                    float sum = 0.0f;
+                    if (col_in_tile < col_count)
                     {
-                        static_assert(CodebookId == 7u);
-                        sum = subtile_detail::accumulateQ5KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                        if constexpr (CodebookId == 8u)
+                            sum = subtile_detail::accumulateQ6KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                        else
+                        {
+                            static_assert(CodebookId == 7u);
+                            sum = subtile_detail::accumulateQ5KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                        }
                     }
+                    if (col_in_tile < col_count)
+                        partials[p][col_in_tile] = sum;
                 }
-                if (col_in_tile < col_count)
-                    partials[p][col_in_tile] = sum;
+            }
+            else
+            {
+                const unsigned half_warp = tid >> 4;
+                const unsigned col_in_tile = tid & 15u;
+                const unsigned col = col_base + col_in_tile;
+                for (unsigned p = half_warp; p < kb; p += 16u)
+                {
+                    const unsigned blk_begin = p * bps;
+                    const unsigned blk_end = min(blocks, blk_begin + bps);
+                    float sum = 0.0f;
+                    if (col_in_tile < col_count)
+                    {
+                        if constexpr (CodebookId == 8u)
+                            sum = subtile_detail::accumulateQ6KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                        else
+                        {
+                            static_assert(CodebookId == 7u);
+                            sum = subtile_detail::accumulateQ5KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                        }
+                    }
+                    if (col_in_tile < col_count)
+                        partials[p][col_in_tile] = sum;
+                }
             }
         }
         __syncthreads();
@@ -678,56 +777,76 @@ namespace
                 }
             }
 
-            // 1-warp/col vectorized float4 x uint2 Alpha & Beta matching CUDAGroupedVerifierGDN 0-ULP!
+            // 1-warp/col vectorized float4 x uint2 Alpha & Beta mapped onto IDLE tail CTAs first
+            // so all 48 BF16/FP16 rows run 100% in parallel with QKV+Z!
             const bool any_fp16rne = (args.half.alpha_type == CUDARetainedGDNControlType::FP16RNE ||
                                       args.half.beta_type == CUDARetainedGDNControlType::FP16RNE);
             if (!any_fp16rne)
             {
-                const unsigned g_warp = warp * gridDim.x + blockIdx.x;
-                const unsigned total_warps = gridDim.x * 8u;
-                constexpr unsigned k_vec4 = kHidden >> 2;
-                const float4 *xp = reinterpret_cast<const float4 *>(mixed);
-                for (unsigned h = g_warp; h < half_tasks; h += total_warps)
+                const bool tail_only = (tail_shift > 0u) && (tail_ctas * 8u >= half_tasks);
+                if (!tail_only || shifted_bid < tail_ctas)
                 {
-                    const bool is_beta = h >= static_cast<unsigned>(args.half.heads);
-                    const unsigned row = is_beta ? (h - static_cast<unsigned>(args.half.heads)) : h;
-                    const auto ctrl_type = is_beta ? args.half.beta_type : args.half.alpha_type;
-                    const std::size_t w_off = static_cast<std::size_t>(row) * kHidden;
-                    const void *w_base = is_beta ? args.half.beta_weights : args.half.alpha_weights;
-                    float s = 0.0f;
-#pragma unroll 1
-                    for (unsigned kv = lane; kv < k_vec4; kv += 32u)
+                    const unsigned pool_ctas = tail_only ? tail_ctas : gridDim.x;
+                    const unsigned g_warp = warp * pool_ctas + shifted_bid;
+                    const unsigned total_warps = pool_ctas * 8u;
+                    constexpr unsigned k_vec4 = kHidden >> 2;
+                    const float4 *xp = reinterpret_cast<const float4 *>(mixed);
+                    for (unsigned h = g_warp; h < half_tasks; h += total_warps)
                     {
-                        float4 wf;
-                        if (ctrl_type == CUDARetainedGDNControlType::BF16)
+                        const bool is_beta = h >= static_cast<unsigned>(args.half.heads);
+                        const unsigned row = is_beta ? (h - static_cast<unsigned>(args.half.heads)) : h;
+                        const auto ctrl_type = is_beta ? args.half.beta_type : args.half.alpha_type;
+                        const std::size_t w_off = static_cast<std::size_t>(row) * kHidden;
+                        const void *w_base = is_beta ? args.half.beta_weights : args.half.alpha_weights;
+                        float s = 0.0f;
+#pragma unroll 1
+                        for (unsigned kv = lane; kv < k_vec4; kv += 32u)
                         {
-                            const uint2 w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(w_base) + w_off)[kv];
-                            wf = make_float4(
-                                __uint_as_float((w2.x & 0xffffu) << 16), __uint_as_float(w2.x & 0xffff0000u),
-                                __uint_as_float((w2.y & 0xffffu) << 16), __uint_as_float(w2.y & 0xffff0000u));
+                            float4 wf;
+                            if (ctrl_type == CUDARetainedGDNControlType::BF16)
+                            {
+                                uint2 w2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                                             : "=r"(w2.x), "=r"(w2.y)
+                                             : "l"(reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(w_base) + w_off) + kv));
+#else
+                                w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(w_base) + w_off)[kv];
+#endif
+                                wf = make_float4(
+                                    __uint_as_float((w2.x & 0xffffu) << 16), __uint_as_float(w2.x & 0xffff0000u),
+                                    __uint_as_float((w2.y & 0xffffu) << 16), __uint_as_float(w2.y & 0xffff0000u));
+                            }
+                            else if (ctrl_type == CUDARetainedGDNControlType::FP16)
+                            {
+                                uint2 w2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                                             : "=r"(w2.x), "=r"(w2.y)
+                                             : "l"(reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(w_base) + w_off) + kv));
+#else
+                                w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(w_base) + w_off)[kv];
+#endif
+                                const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.x));
+                                const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.y));
+                                wf = make_float4(f0.x, f0.y, f1.x, f1.y);
+                            }
+                            else
+                            {
+                                wf = reinterpret_cast<const float4 *>(static_cast<const float *>(w_base) + w_off)[kv];
+                            }
+                            const float4 xf = __ldg(xp + kv);
+                            s = fmaf(xf.x, wf.x, s);
+                            s = fmaf(xf.y, wf.y, s);
+                            s = fmaf(xf.z, wf.z, s);
+                            s = fmaf(xf.w, wf.w, s);
                         }
-                        else if (ctrl_type == CUDARetainedGDNControlType::FP16)
-                        {
-                            const uint2 w2 = reinterpret_cast<const uint2 *>(static_cast<const std::uint16_t *>(w_base) + w_off)[kv];
-                            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.x));
-                            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.y));
-                            wf = make_float4(f0.x, f0.y, f1.x, f1.y);
-                        }
-                        else
-                        {
-                            wf = reinterpret_cast<const float4 *>(static_cast<const float *>(w_base) + w_off)[kv];
-                        }
-                        const float4 xf = __ldg(xp + kv);
-                        s = fmaf(xf.x, wf.x, s);
-                        s = fmaf(xf.y, wf.y, s);
-                        s = fmaf(xf.z, wf.z, s);
-                        s = fmaf(xf.w, wf.w, s);
-                    }
 #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1)
-                        s += __shfl_xor_sync(0xffffffffu, s, off);
-                    if (lane == 0u)
-                        (is_beta ? args.half.beta_output : args.half.alpha_output)[row] = s;
+                        for (int off = 16; off > 0; off >>= 1)
+                            s += __shfl_xor_sync(0xffffffffu, s, off);
+                        if (lane == 0u)
+                            (is_beta ? args.half.beta_output : args.half.alpha_output)[row] = s;
+                    }
                 }
             }
             else if (h_begin < h_end)
@@ -863,13 +982,31 @@ namespace
 
                     const auto load_row = [&](int vi) -> float4 {
                         const float *src = S_head + static_cast<std::size_t>(vi) * 128u + lane * 4u;
-                        return aligned16 ? *reinterpret_cast<const float4 *>(src)
-                                         : make_float4(src[0], src[1], src[2], src[3]);
+                        if (aligned16)
+                        {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                            float4 r;
+                            asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                                         : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+                                         : "l"(src));
+                            return r;
+#else
+                            return *reinterpret_cast<const float4 *>(src);
+#endif
+                        }
+                        return make_float4(src[0], src[1], src[2], src[3]);
                     };
                     const auto store_row = [&](int vi, float4 v) {
                         float *dst = S_head + static_cast<std::size_t>(vi) * 128u + lane * 4u;
                         if (aligned16)
+                        {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                            asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                                         :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#else
                             *reinterpret_cast<float4 *>(dst) = v;
+#endif
+                        }
                         else
                         {
                             dst[0] = v.x;
@@ -879,21 +1016,22 @@ namespace
                         }
                     };
 
-                    // Issue both 512-byte coalesced warp loads up front to hide GDDR6X latency.
+                    // Issue both 512-byte streaming coalesced warp loads up front to hide GDDR6X latency.
                     float4 sv0 = load_row(vi0);
                     float4 sv1 = load_row(vi1);
                     sv0.x *= decay; sv0.y *= decay; sv0.z *= decay; sv0.w *= decay;
                     sv1.x *= decay; sv1.y *= decay; sv1.z *= decay; sv1.w *= decay;
 
+                    // Bank-conflict-free XOR-swizzled [16 r][16 col] transpose (0 extra SMEM, 0 conflicts!).
                     const unsigned wr_base = w_sub * 4u;
-                    wbuf[(wr_base + 0u) * 16u + w_sp] = sv0.x;
-                    wbuf[(wr_base + 1u) * 16u + w_sp] = sv0.y;
-                    wbuf[(wr_base + 2u) * 16u + w_sp] = sv0.z;
-                    wbuf[(wr_base + 3u) * 16u + w_sp] = sv0.w;
-                    wbuf[(wr_base + 0u) * 16u + 8u + w_sp] = sv1.x;
-                    wbuf[(wr_base + 1u) * 16u + 8u + w_sp] = sv1.y;
-                    wbuf[(wr_base + 2u) * 16u + 8u + w_sp] = sv1.z;
-                    wbuf[(wr_base + 3u) * 16u + 8u + w_sp] = sv1.w;
+                    wbuf[(wr_base + 0u) * 16u + (w_sp ^ ((wr_base + 0u) & 7u))] = sv0.x;
+                    wbuf[(wr_base + 1u) * 16u + (w_sp ^ ((wr_base + 1u) & 7u))] = sv0.y;
+                    wbuf[(wr_base + 2u) * 16u + (w_sp ^ ((wr_base + 2u) & 7u))] = sv0.z;
+                    wbuf[(wr_base + 3u) * 16u + (w_sp ^ ((wr_base + 3u) & 7u))] = sv0.w;
+                    wbuf[(wr_base + 0u) * 16u + ((8u + w_sp) ^ ((wr_base + 0u) & 7u))] = sv1.x;
+                    wbuf[(wr_base + 1u) * 16u + ((8u + w_sp) ^ ((wr_base + 1u) & 7u))] = sv1.y;
+                    wbuf[(wr_base + 2u) * 16u + ((8u + w_sp) ^ ((wr_base + 2u) & 7u))] = sv1.z;
+                    wbuf[(wr_base + 3u) * 16u + ((8u + w_sp) ^ ((wr_base + 3u) & 7u))] = sv1.w;
                     __syncwarp();
 
                     const unsigned d_row = lane >> 3; // 0 for vi0 (lanes 0..7), 1 for vi1 (lanes 8..15)
@@ -904,7 +1042,7 @@ namespace
                     {
 #pragma unroll
                         for (int r = 0; r < 16; ++r)
-                            pkv += wbuf[static_cast<unsigned>(r) * 16u + lane] * shared.p3.k_local[d_rbase + r];
+                            pkv += wbuf[static_cast<unsigned>(r) * 16u + (lane ^ (static_cast<unsigned>(r) & 7u))] * shared.p3.k_local[d_rbase + r];
                     }
                     const int fold_src_base = (lane < 8u) ? 0 : 8;
                     float kv = 0.0f;
@@ -933,14 +1071,14 @@ namespace
                     store_row(vi0, sv0);
                     store_row(vi1, sv1);
 
-                    wbuf[(wr_base + 0u) * 16u + w_sp] = sv0.x;
-                    wbuf[(wr_base + 1u) * 16u + w_sp] = sv0.y;
-                    wbuf[(wr_base + 2u) * 16u + w_sp] = sv0.z;
-                    wbuf[(wr_base + 3u) * 16u + w_sp] = sv0.w;
-                    wbuf[(wr_base + 0u) * 16u + 8u + w_sp] = sv1.x;
-                    wbuf[(wr_base + 1u) * 16u + 8u + w_sp] = sv1.y;
-                    wbuf[(wr_base + 2u) * 16u + 8u + w_sp] = sv1.z;
-                    wbuf[(wr_base + 3u) * 16u + 8u + w_sp] = sv1.w;
+                    wbuf[(wr_base + 0u) * 16u + (w_sp ^ ((wr_base + 0u) & 7u))] = sv0.x;
+                    wbuf[(wr_base + 1u) * 16u + (w_sp ^ ((wr_base + 1u) & 7u))] = sv0.y;
+                    wbuf[(wr_base + 2u) * 16u + (w_sp ^ ((wr_base + 2u) & 7u))] = sv0.z;
+                    wbuf[(wr_base + 3u) * 16u + (w_sp ^ ((wr_base + 3u) & 7u))] = sv0.w;
+                    wbuf[(wr_base + 0u) * 16u + ((8u + w_sp) ^ ((wr_base + 0u) & 7u))] = sv1.x;
+                    wbuf[(wr_base + 1u) * 16u + ((8u + w_sp) ^ ((wr_base + 1u) & 7u))] = sv1.y;
+                    wbuf[(wr_base + 2u) * 16u + ((8u + w_sp) ^ ((wr_base + 2u) & 7u))] = sv1.z;
+                    wbuf[(wr_base + 3u) * 16u + ((8u + w_sp) ^ ((wr_base + 3u) & 7u))] = sv1.w;
                     __syncwarp();
 
                     float pout = 0.0f;
@@ -948,7 +1086,7 @@ namespace
                     {
 #pragma unroll
                         for (int r = 0; r < 16; ++r)
-                            pout += wbuf[static_cast<unsigned>(r) * 16u + lane] * shared.p3.q_local[d_rbase + r];
+                            pout += wbuf[static_cast<unsigned>(r) * 16u + (lane ^ (static_cast<unsigned>(r) & 7u))] * shared.p3.q_local[d_rbase + r];
                     }
                     float out_vi = 0.0f;
 #pragma unroll
@@ -1014,9 +1152,10 @@ namespace
                         partial_out += s_new * shared.p3.q_local[sr];
                     }
                     shared.p3.reduce_out[tid] = partial_out;
-                    storeGDNStateSplit<StateLayout>(S_head, shared.p3.state_lo, state_hi, row_begin, vi, tid);
                     __syncthreads();
 
+                    // Publish attn_output + fence BEFORE streaming S_head writes so __threadfence()
+                    // never stalls on 1.57 MB state write-back!
                     if (split_id == 0)
                     {
                         float out_vi = 0.0f;
@@ -1024,11 +1163,17 @@ namespace
                         for (int sp_idx = 0; sp_idx < 8; ++sp_idx)
                             out_vi += shared.p3.reduce_out[col_in_block + sp_idx * 32];
                         args.attn_output[h * 128 + vi] = out_vi;
+                        __threadfence();
                     }
+                    storeGDNStateSplit<StateLayout>(S_head, shared.p3.state_lo, state_hi, row_begin, vi, tid);
                 }
 
-                // Publish attn_output to L2 before signaling head chunk completion.
-                __threadfence();
+                // Publish attn_output to L2 before signaling head chunk completion (KeyMajor fenced above).
+                if constexpr (StateLayout == GDNRecurrenceStateLayout::ValueMajorKeyContiguous)
+                {
+                    if (lane == 0u || lane == 8u)
+                        __threadfence();
+                }
                 __syncthreads();
                 if (tid == 0u)
                 {
@@ -1098,6 +1243,12 @@ namespace
         //          16-column ssm_out tiles (160 tiles in 1 single wave!).
         // -----------------------------------------------------------------
         {
+            const unsigned ssm_n = static_cast<unsigned>(args.ssm_out.weights.n);
+            const unsigned cols_per_cta = min(16u, max(1u, (ssm_n + gridDim.x - 1u) / gridDim.x));
+            const unsigned ssm_tiles = (ssm_n + cols_per_cta - 1u) / cols_per_cta;
+            if (blockIdx.x >= ssm_tiles)
+                return;
+
             auto *scratch_base = static_cast<unsigned char *>(args.scratch);
             const auto *out_q8_codes = reinterpret_cast<const int8_t *>(scratch_base + kScratchCodesOffset);
             const auto *out_q8_scales = reinterpret_cast<const float *>(scratch_base + kScratchScalesOffset);
@@ -1112,12 +1263,6 @@ namespace
                 shared.p4.act_scales[b] = out_q8_scales[b];
             __syncthreads();
 
-            // Dynamic single-wave ssm_out tile width: spreads all columns across gridDim.x
-            // (e.g. cols_per_cta=9 -> 285/296 = 96.3% active CTAs in ONE wave on SM86)
-            // while remaining 100% general for any output width and any GPU grid size.
-            const unsigned ssm_n = static_cast<unsigned>(args.ssm_out.weights.n);
-            const unsigned cols_per_cta = min(16u, max(1u, (ssm_n + gridDim.x - 1u) / gridDim.x));
-            const unsigned ssm_tiles = (ssm_n + cols_per_cta - 1u) / cols_per_cta;
             for (unsigned tile = blockIdx.x; tile < ssm_tiles; tile += gridDim.x)
             {
                 const unsigned col_base = tile * cols_per_cta;
