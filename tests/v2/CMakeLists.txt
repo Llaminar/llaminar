@@ -41277,12 +41277,25 @@ add_v2_test(V2_Unit_MoEPrefillMeasuredOperation
     LABELS "V2;Unit;MoE;NativeQuantised;Dispatch;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 add_v2_test(V2_Integration_MoEPrefillMeasuredOperation
-    COMMAND $<TARGET_FILE:v2_test_moe_prefill_measured_operation>
-            --gtest_filter=MoEPrefillMeasuredOperation.*
+    COMMAND $<TARGET_FILE:v2_test_moe_prefill_measured_operation>            --gtest_filter=MoEPrefillMeasuredOperation.*
     LABELS "V2;Integration;ProductionTestPreflight;MoE;NativeQuantised;Dispatch;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_MoEPrefillMeasuredOperation)
+
+# Device-free audit oracle for the B1 grouped-IMMA Down tile extent comparison:
+# live vs capacity directory entries, partial owner-tail tiles, padded rows,
+# and wholly inactive compute CTAs of the fixed capacity grid.
+add_executable(v2_test_grouped_imma_down_tile_extent_audit
+    unit/kernels/Test__GroupedImmaDownTileExtentAudit.cpp)
+target_compile_features(v2_test_grouped_imma_down_tile_extent_audit PRIVATE cxx_std_20)
+target_include_directories(v2_test_grouped_imma_down_tile_extent_audit PRIVATE
+    ${CMAKE_SOURCE_DIR})
+target_link_libraries(v2_test_grouped_imma_down_tile_extent_audit PRIVATE GTest::gtest_main)
+add_v2_test(V2_Unit_GroupedImmaDownTileExtentAudit
+    COMMAND $<TARGET_FILE:v2_test_grouped_imma_down_tile_extent_audit>
+    LABELS "V2;Unit;MoE;NativeQuantised;Dispatch;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 
 add_v2_test(V2_Integration_MoESharedVerifierGroupingOriginReplay
     COMMAND $<TARGET_FILE:v2_test_moe_prefill_measured_operation>

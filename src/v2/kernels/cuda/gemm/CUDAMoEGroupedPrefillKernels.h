@@ -320,6 +320,110 @@ namespace llaminar2::cuda::moe
     }
 
     /**
+     * @brief Exact live directory entries for one route count vector.
+     * @details This is the arithmetic the device directory builder executes
+     * per expert (`ceil(count/tile_rows)`), summed over owners with work.
+     * Device-free oracle for the submitted live extent.
+     * @param per_expert_counts Exact route count per expert (host).
+     * @param tile_rows Rows per compiled tile.
+     * @return Live directory entries, zero only when every expert is empty.
+     */
+    [[nodiscard]] inline constexpr std::size_t groupedImmaLiveDirectoryEntries(
+        const int *per_expert_counts, std::size_t num_experts,
+        int tile_rows = kGroupedImmaTileRows) noexcept
+    {
+        if (per_expert_counts == nullptr || tile_rows <= 0 ||
+            num_experts == 0)
+            return 0;
+        std::size_t live = 0;
+        for (std::size_t i = 0; i < num_experts; ++i)
+        {
+            const int count = per_expert_counts[i];
+            if (count > 0)
+                live += (static_cast<std::size_t>(count) +
+                         static_cast<std::size_t>(tile_rows) - 1u) /
+                    static_cast<std::size_t>(tile_rows);
+        }
+        return live;
+    }
+
+    /**
+     * @brief Exact count of partial (owner tail) live tiles.
+     * @details One partial tile per owner whose live count is not an exact
+     * multiple of the tile row width; it executes fewer live rows and pads
+     * the remainder with zeros in the staged activation tile.
+     */
+    [[nodiscard]] inline constexpr std::size_t groupedImmaPartialLiveTiles(
+        const int *per_expert_counts, std::size_t num_experts,
+        int tile_rows = kGroupedImmaTileRows) noexcept
+    {
+        if (per_expert_counts == nullptr || tile_rows <= 0 ||
+            num_experts == 0)
+            return 0;
+        std::size_t partial = 0;
+        for (std::size_t i = 0; i < num_experts; ++i)
+        {
+            const int count = per_expert_counts[i];
+            if (count > 0 && (count % tile_rows) != 0)
+                ++partial;
+        }
+        return partial;
+    }
+
+    /**
+     * @brief Exact zero-padded rows executed inside live tiles.
+     * @details Sum of `ceil(count/tile_rows)*tile_rows - count` over owners
+     * with work. This is extra MMA row capacity inside live tiles (staged
+     * zero rows), distinct from wholly inactive CTAs.
+     */
+    [[nodiscard]] inline constexpr std::size_t groupedImmaPaddedRows(
+        const int *per_expert_counts, std::size_t num_experts,
+        int tile_rows = kGroupedImmaTileRows) noexcept
+    {
+        if (per_expert_counts == nullptr || tile_rows <= 0 ||
+            num_experts == 0)
+            return 0;
+        std::size_t padded = 0;
+        for (std::size_t i = 0; i < num_experts; ++i)
+        {
+            const int count = per_expert_counts[i];
+            if (count > 0)
+            {
+                const std::size_t tiles =
+                    (static_cast<std::size_t>(count) +
+                     static_cast<std::size_t>(tile_rows) - 1u) /
+                    static_cast<std::size_t>(tile_rows);
+                padded += tiles * static_cast<std::size_t>(tile_rows) -
+                    static_cast<std::size_t>(count);
+            }
+        }
+        return padded;
+    }
+
+    /**
+     * @brief Wholly inactive compute CTAs in a submitted capacity grid.
+     * @details Every directory slot beyond the live tile count launches
+     * one CTA per column tile (grid.x) that exits on the unused-entry
+     * sentinel before any arithmetic. It is an early-exit capacity artefact,
+     * NOT required protocol: the launch state and correctness do not depend
+     * on those CTAs completing.
+     * @param grid_x Column tile count (grid.x).
+     * @param grid_y Directory slots (grid.y).
+     * @param grid_z Directory slot partitions (grid.z).
+     * @param live_tiles Exact live directory entries.
+     * @return Wholly inactive compute CTAs = idle slots x grid.x.
+     */
+    [[nodiscard]] inline constexpr std::size_t groupedImmaInactiveComputeCtAs(
+        std::size_t grid_x, std::size_t grid_y, std::size_t grid_z,
+        std::size_t live_tiles) noexcept
+    {
+        if (grid_x == 0 || grid_y == 0 || grid_z == 0)
+            return 0;
+        const std::size_t slots = grid_y * grid_z;
+        return slots > live_tiles ? (slots - live_tiles) * grid_x : 0;
+    }
+
+    /**
      * @brief Physical layout of the original graph-owned grouped IMMA directory bank.
      * @details The first word belongs to the in-grid extent publisher. The
      * standalone directory owns the same tile plane but never reads that
