@@ -99,6 +99,7 @@
 #include <omp.h>
 #include <immintrin.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -369,16 +370,19 @@ namespace
                 static_cast<int>(entry[kKeyFormat.scaleOffset() + j]) - 127);
     }
 
+    /** Total order of the production top-k: score desc, block id asc (one implementation). */
+    bool indexerTotalOrder(const std::pair<float, int> &x, const std::pair<float, int> &y)
+    {
+        return x.first > y.first || (x.first == y.first && x.second < y.second);
+    }
+
     /** Sort + republish one row exactly as production does. */
     void sortPublishRow(const Ctx &c, int r, const std::pair<float, int> *scored)
     {
         const int visible = c.visible(r);
         const int keep = std::min(kTopK, visible);
         std::vector<std::pair<float, int>> sorted(scored, scored + visible);
-        std::partial_sort(sorted.begin(), sorted.begin() + keep, sorted.end(),
-                          [](const auto &x, const auto &y) {
-                              return x.first > y.first || (x.first == y.first && x.second < y.second);
-                          });
+        std::partial_sort(sorted.begin(), sorted.begin() + keep, sorted.end(), indexerTotalOrder);
         std::int32_t *out = c.selected + static_cast<std::size_t>(r) * kTopK;
         for (int i = 0; i < kTopK; ++i) out[i] = i < keep ? sorted[i].second : -1;
         std::sort(out, out + keep);
@@ -395,13 +399,66 @@ namespace
     }
 
     /**
+     * The ONE T1 rows<threads body (D4d: no second scoring or sorting
+     * implementation anywhere): distribute the visible pool blocks of each row
+     * over the current OpenMP team with an omp for, then ONE thread sorts and
+     * republishes the row inside an omp single. The pair buffer is
+     * CALLER-OWNED -- one entry per pool block, shared by every team member --
+     * and the per-thread key/scale scratch is caller-owned and tid-indexed
+     * (each block b is written by exactly one thread of the omp for partition,
+     * so there is no write/write race). Valid both inside an
+     * OMP_WORKSHARE_REGION (standalone, one fork) and inside an already-live
+     * team, where every team member must call it (or the entry wrapper).
+     */
+    void indexerT1BlockSharedBody(const Ctx &c, std::pair<float, int> *pairs, float *key, float *scale)
+    {
+        for (int r = 0; r < c.rows; ++r)
+        {
+            const int visible = c.visible(r);
+#pragma omp for schedule(static)
+            for (int b = 0; b < visible; ++b)
+            {
+                const int tid = omp_get_thread_num();
+                float *k = key + static_cast<std::size_t>(tid) * kHeadDim;
+                float *s = scale + static_cast<std::size_t>(tid) * kBlocks;
+                decodeKey(c.pool + static_cast<std::size_t>(b) * kEntryBytes, k, s);
+                const float score = scoreAndPublishBlock(c, r, b, k, s);
+                pairs[static_cast<std::size_t>(b)] = {score, b};
+            }
+            // omp single: its own barrier ends only after the sort, so no
+            // thread may start writing the NEXT row's pairs (same buffer)
+            // while one thread still reads this row's pairs.
+#pragma omp single
+            {
+                sortPublishRow(c, r, pairs);
+            }
+        }
+    }
+
+    /**
+     * The T1 one-row ENTRY (D4d): runs @ref indexerT1BlockSharedBody through
+     * OMP_WORKSHARE_REGION. Standalone this is exactly one fork
+     * (noteOpenMPTeamFork + one omp parallel), candidateT1's behaviour today;
+     * inside an already-live team every member calls it and the macro executes
+     * the body directly on the enclosing team (inLexicalWorkshare() true, no
+     * inner region, ZERO added forks). The caller owns pairs/key/scale -- never
+     * per-thread copies: a private buffer would hold only the blocks of one
+     * thread, and the single would sort an incomplete copy.
+     */
+    void indexerT1OneRowEntry(const Ctx &c, std::pair<float, int> *pairs, float *key, float *scale)
+    {
+        auto work = [&]() { indexerT1BlockSharedBody(c, pairs, key, scale); };
+        OMP_WORKSHARE_REGION(work);
+    }
+
+    /**
      * T1: share the pool-block loop over the team when there are fewer rows
      * than threads (block scores are independent; the per-row sort then sees
      * the same vector). When rows >= threads, distribute rows instead like
-     * production. The rows<threads branch shares ONE per-row pair array (each
-     * block b written by exactly one thread of the omp for partition) and
-     * sorts inside an omp single; the rows>=threads branch uses per-thread
-     * key/scale/pair scratch.
+     * production. The rows<threads branch calls the ONE factored body
+     * (@ref indexerT1BlockSharedBody) through @ref indexerT1OneRowEntry:
+     * shared caller-owned pair array, sort inside an omp single; the
+     * rows>=threads branch uses per-thread key/scale/pair scratch.
      */
     void candidateT1(const Ctx &c)
     {
@@ -413,31 +470,7 @@ namespace
             // One shared pair array per row: every block b is written by exactly
             // one thread (the omp for partition), so there is no write/write race.
             std::vector<std::pair<float, int>> pairs(static_cast<std::size_t>(c.poolRows));
-            auto work = [&]()
-            {
-                for (int r = 0; r < c.rows; ++r)
-                {
-                    const int visible = c.visible(r);
-#pragma omp for schedule(static)
-                    for (int b = 0; b < visible; ++b)
-                    {
-                        const int tid = omp_get_thread_num();
-                        float *k = key.data() + static_cast<std::size_t>(tid) * kHeadDim;
-                        float *s = scale.data() + static_cast<std::size_t>(tid) * kBlocks;
-                        decodeKey(c.pool + static_cast<std::size_t>(b) * kEntryBytes, k, s);
-                        const float score = scoreAndPublishBlock(c, r, b, k, s);
-                        pairs[static_cast<std::size_t>(b)] = {score, b};
-                    }
-                    // omp single: its own barrier ends only after the sort, so
-                    // no thread may start writing the NEXT row's pairs (same
-                    // buffer) while thread 0 still reads this row's pairs.
-#pragma omp single
-                    {
-                        sortPublishRow(c, r, pairs.data());
-                    }
-                }
-            };
-            OMP_WORKSHARE_REGION(work);
+            indexerT1OneRowEntry(c, pairs.data(), key.data(), scale.data());
         }
         else
         {
@@ -880,6 +913,309 @@ namespace
         compare("T2", bestOfFive([&]() { candidateT2(c); }), [&]() { candidateT2(c); });
         compare("T3", bestOfFive([&]() { candidateT3(c); }), [&]() { candidateT3(c); });
     }
+
+    // -----------------------------------------------------------------------
+    // D4d: in-team equality of the T1 one-row form. ONE caller-owned pair
+    // buffer; every member of an already-live team calls the SAME entry
+    // (indexerT1OneRowEntry -> indexerT1BlockSharedBody), no inner region.
+    // -----------------------------------------------------------------------
+
+    /** rows == 1 context for an output bundle (D4d one-row runner). */
+    Ctx makeCtxOneRow(const IndexerBuffers &b, float *scores, std::int32_t *selected)
+    {
+        return Ctx{.rows = 1, .poolRows = b.poolRows, .scoreRows = 1,
+                   .positions = b.positions.data(), .query = b.query.data(),
+                   .weights = b.weights.data(), .weightScale = kWeightScale,
+                   .pool = b.pool.data(), .scores = scores, .selected = selected};
+    }
+
+    /** One pool block's score on row 0 (production's exact operation sequence). */
+    float scoreEntry(const Ctx &c, const std::uint8_t *entry)
+    {
+        float key[kHeadDim];
+        float scale[kBlocks];
+        decodeKey(entry, key, scale);
+        return scoreBlockDecoded(c.query, c.weights, c.weightScale, key, scale);
+    }
+
+    /**
+     * One D4d in-team width run: EVERY member of a num_threads(width) team
+     * calls indexerT1OneRowEntry with ONE caller-owned pair buffer and
+     * caller-owned tid-indexed key/scale scratch; scores == nullptr. Records
+     * and prints the ACTUAL omp_get_num_threads() seen inside the region and
+     * the distinct thread ids that entered, FAILING if the actual width
+     * differs from width or if not every requested id entered. Asserts the
+     * in-team call adds ZERO OpenMP team forks. The complete selected array
+     * (topK int32 + guards) is memcmp-compared against the standalone
+     * production reference and the score-buffer interior is asserted
+     * untouched.
+     */
+    void runInTeamWidth(const char *caseName, const CaseSpec &spec, IndexerBuffers &b,
+                        const std::vector<std::int32_t> &refSelected, int width)
+    {
+        SCOPED_TRACE(::testing::Message{} << caseName << " visible=" << spec.visibleTarget
+                    << " W=" << width);
+        std::vector<std::pair<float, int>> pairs(static_cast<std::size_t>(b.poolRows));
+        std::vector<float> key(static_cast<std::size_t>(width) * kHeadDim);
+        std::vector<float> scale(static_cast<std::size_t>(width) * kBlocks);
+        std::vector<std::int32_t> widthsSeen(static_cast<std::size_t>(width), -1);
+        bool tidsEntered[64] = {};
+        fillGuards(b, 1);
+        const std::uint64_t forksBefore = ::llaminar::v2::openMPTeamForkSnapshot();
+#pragma omp parallel num_threads(width)
+        {
+            const int tid = omp_get_thread_num();
+            tidsEntered[tid] = true;                 // one distinct slot per thread
+            widthsSeen[tid] = omp_get_num_threads(); // actual width, recorded in-team
+            Ctx cn = makeCtxOneRow(b, nullptr, b.selected.get() + kGuardWords);
+            indexerT1OneRowEntry(cn, pairs.data(), key.data(), scale.data());
+        }
+        const std::uint64_t forksAfter = ::llaminar::v2::openMPTeamForkSnapshot();
+
+        int actual = -1;
+        int distinct = 0;
+        char tidBuf[160];
+        int tidPos = 0;
+        for (int t = 0; t < width; ++t)
+        {
+            if (tidsEntered[t])
+            {
+                ++distinct;
+                tidPos += std::snprintf(tidBuf + tidPos, sizeof(tidBuf) - static_cast<std::size_t>(tidPos),
+                                        "%s%d", distinct == 1 ? "" : ",", t);
+            }
+            if (widthsSeen[t] >= 0)
+                actual = widthsSeen[t];
+        }
+        EXPECT_EQ(actual, width)
+            << caseName << ": actual team width " << actual << " != requested " << width;
+        EXPECT_EQ(distinct, width)
+            << caseName << ": distinct threads that entered " << distinct << " != " << width;
+        const bool equal = byteEqualFull("T1-inteam", spec, 1, b.poolRows, nullptr,
+                                         refSelected.data(), b, /*check_scores=*/false);
+        EXPECT_TRUE(equal) << caseName << " visible=" << spec.visibleTarget << " W=" << width;
+        EXPECT_TRUE(scoresInteriorUntouched(b, 1))
+            << caseName << ": scores interior written with scores == nullptr (visible="
+            << spec.visibleTarget << " W=" << width << ")";
+        EXPECT_EQ(forksAfter - forksBefore, 0u)
+            << caseName << ": the in-team call added " << (forksAfter - forksBefore)
+            << " OpenMP team forks (visible=" << spec.visibleTarget << " W=" << width << ")";
+        std::printf("INTEAM_ROW case=%s visible=%d W=%d actual=%d tids=%s forks_delta=%llu equal=%s\n",
+                    caseName, spec.visibleTarget, width, actual, tidBuf,
+                    static_cast<unsigned long long>(forksAfter - forksBefore), equal ? "yes" : "no");
+    }
+
+    /** D4d one-row in-team equality: finite data census, production reference, width run. */
+    void runInTeamCase(const char *caseName, int visible, int width)
+    {
+        SCOPED_TRACE(::testing::Message{} << caseName << " visible=" << visible << " W=" << width);
+        const CaseSpec spec{caseName, 1, visible, width, false};
+        IndexerBuffers b = makeBuffers(spec, 0xd44d0100u + static_cast<std::uint32_t>(visible), true);
+        ASSERT_EQ(b.poolRows, visible);
+        // Census: one production run WITH score publication (diagnostic proof of finite data).
+        {
+            Ctx cw = makeCtxOneRow(b, b.scores.get() + kGuardWords, b.selected.get() + kGuardWords);
+            fillGuards(b, 1);
+            productionIndexerTopK(cw);
+            ASSERT_EQ(cw.visible(0), visible);
+            censusProduction("prod-inteam", spec, cw, cw.scores);
+        }
+        // Reference: production in the real CPU configuration (scores == nullptr).
+        std::vector<std::int32_t> refSelected(static_cast<std::size_t>(kTopK));
+        fillGuards(b, 1);
+        {
+            Ctx cn = makeCtxOneRow(b, nullptr, b.selected.get() + kGuardWords);
+            productionIndexerTopK(cn);
+        }
+        std::memcpy(refSelected.data(), b.selected.get() + kGuardWords, kTopK * sizeof(std::int32_t));
+        EXPECT_TRUE(scoresInteriorUntouched(b, 1));
+        runInTeamWidth(caseName, spec, b, refSelected, width);
+    }
+
+    /**
+     * D4d one-row in-team TIE sub-case at visible = 600. (a) allEqual: every
+     * pool record is byte-identical, so every visible block has the SAME score
+     * (tie-break score desc, block asc; blocks 0..511 kept, 512..599 dropped;
+     * n_strictly_greater 0 < 512 < 600 = n_greater_or_equal). (b) mixed:
+     * 400 natural records + 200 byte-copies of the record at descending rank
+     * 350 (index 349 of the total-order sort), chosen without any search: the
+     * tie run spans ranks [nsg, nsg + 200 + pre-existing ties], and since the
+     * source has exactly-rank-strictly-greater <= 349 strictly-above entries
+     * and >= 349 + 1 + 200 = 550 entries >= s, the cut at rank 512 always
+     * falls inside the run (nsg < 512 < nge) for ANY finite data. Tie scores
+     * are asserted finite and bitwise equal and the helper score is asserted
+     * bitwise equal to production's published score for every block; the
+     * independent expected selection (ids > s plus the lowest ids == s) is
+     * memcmp-compared against the production reference; non-tie data passes
+     * the existing finite non-zero census.
+     */
+    void runInTeamTieCase(const char *caseName, int width, bool allEqual)
+    {
+        const int visible = 600;
+        SCOPED_TRACE(::testing::Message{} << caseName << " visible=" << visible << " W=" << width);
+        const CaseSpec spec{caseName, 1, visible, width, false};
+        IndexerBuffers b = makeBuffers(spec, 0xd44d0200u + static_cast<std::uint32_t>(visible), true);
+        ASSERT_EQ(visible, 600); // position mask: the cut needs visible == poolRows == 600
+        ASSERT_EQ(b.poolRows, visible);
+        const int tieFirst = allEqual ? 0 : 400;
+        int sourceBlk = -1;
+        if (allEqual)
+        {
+            for (int p = 1; p < b.poolRows; ++p)
+                std::memcpy(b.pool.data() + static_cast<std::size_t>(p) * kEntryBytes,
+                            b.pool.data(), kEntryBytes);
+        }
+        else
+        {
+            // Score blocks 0..399 serially with production's exact sequence.
+            // They are finite by construction: every operand is a QAT value
+            // (|E2M1| <= 6, E8M0 exponents bounded by the fill-pattern amax,
+            // |key| <= 6 * 2^3, |head weight| <= 0.5), so no partial, dot or
+            // accumulated score can reach inf or NaN; assert all 400 anyway.
+            Ctx c0 = makeCtxOneRow(b, nullptr, b.selected.get() + kGuardWords);
+            std::vector<std::pair<float, int>> nat(static_cast<std::size_t>(400));
+            for (int blk = 0; blk < 400; ++blk)
+            {
+                const float s = scoreEntry(c0, b.pool.data() + static_cast<std::size_t>(blk) * kEntryBytes);
+                ASSERT_TRUE(std::isfinite(s))
+                    << caseName << ": natural block " << blk << " score not finite";
+                nat[static_cast<std::size_t>(blk)] = {s, blk};
+            }
+            std::sort(nat.begin(), nat.end(), indexerTotalOrder);
+            sourceBlk = nat[349].second; // descending rank 350, no stepping
+            // Duplicate ALL score inputs: the source record (nibbles AND the
+            // four scale bytes) into blocks 400..599; identical inputs give
+            // bitwise-identical scores.
+            const std::uint8_t *src = b.pool.data() + static_cast<std::size_t>(sourceBlk) * kEntryBytes;
+            for (int blk = 400; blk < visible; ++blk)
+            {
+                std::memcpy(b.pool.data() + static_cast<std::size_t>(blk) * kEntryBytes, src, kEntryBytes);
+                ASSERT_EQ(std::memcmp(b.pool.data() + static_cast<std::size_t>(blk) * kEntryBytes,
+                                      src, kEntryBytes), 0)
+                    << caseName << ": tie record " << blk << " differs from the source record";
+            }
+        }
+        // Census: production WITH score publication; the helper score is
+        // asserted bitwise equal to the production-published score for every
+        // block, and the tie scores are finite and bitwise equal (extended to
+        // the source block in the mixed case).
+        Ctx cw = makeCtxOneRow(b, b.scores.get() + kGuardWords, b.selected.get() + kGuardWords);
+        fillGuards(b, 1);
+        productionIndexerTopK(cw);
+        ASSERT_EQ(cw.visible(0), visible);
+        std::vector<float> blkScore(static_cast<std::size_t>(visible));
+        float tieScore = 0.0f;
+        int nsg = 0, nge = 0;
+        {
+            Ctx ch = makeCtxOneRow(b, nullptr, b.selected.get() + kGuardWords);
+            for (int blk = 0; blk < visible; ++blk)
+            {
+                blkScore[static_cast<std::size_t>(blk)] =
+                    scoreEntry(ch, b.pool.data() + static_cast<std::size_t>(blk) * kEntryBytes);
+                ASSERT_EQ(blkScore[static_cast<std::size_t>(blk)],
+                          cw.scores[static_cast<std::size_t>(blk)])
+                    << caseName << ": helper score != production-published score at block " << blk;
+            }
+            tieScore = blkScore[static_cast<std::size_t>(tieFirst)];
+            ASSERT_TRUE(std::isfinite(tieScore) && tieScore != 0.0f)
+                << caseName << ": tie score not finite non-zero (" << tieScore << ")";
+            for (int blk = tieFirst + 1; blk < visible; ++blk)
+                ASSERT_EQ(blkScore[static_cast<std::size_t>(blk)], tieScore)
+                    << caseName << ": tie scores not bitwise equal at block " << blk;
+            if (!allEqual)
+                ASSERT_EQ(blkScore[static_cast<std::size_t>(sourceBlk)], tieScore)
+                    << caseName << ": source block score not equal to the tie score";
+            if (allEqual)
+            {
+                // Deliberately all-equal: the census "not all equal" clause
+                // cannot hold; verify finite non-zero for every word instead.
+                for (int blk = 0; blk < visible; ++blk)
+                    ASSERT_TRUE(std::isfinite(blkScore[static_cast<std::size_t>(blk)]) &&
+                                blkScore[static_cast<std::size_t>(blk)] != 0.0f)
+                        << caseName << ": uniform-tie score not finite non-zero at block " << blk;
+            }
+            else
+            {
+                censusProduction("prod-inteam-tie", spec, cw, cw.scores);
+            }
+            // Cut proof: the tie run spans [nsg, nsg + 200 + pre-existing
+            // ties]; nsg <= 349 (the source sits at index 349 of the descending
+            // order, so at most 349 scores are strictly above) and nge >= 550
+            // (indices 0..349 plus the 200 copies), so the rank-512 cut always
+            // falls inside the run: nsg < 512 < nge for any finite data.
+            for (int blk = 0; blk < visible; ++blk)
+            {
+                if (blkScore[static_cast<std::size_t>(blk)] > tieScore) ++nsg;
+                if (blkScore[static_cast<std::size_t>(blk)] >= tieScore) ++nge;
+            }
+            ASSERT_LT(nsg, kTopK)
+                << caseName << ": cut not inside the tie run (nsg=" << nsg << ")";
+            ASSERT_GT(nge, kTopK)
+                << caseName << ": cut not inside the tie run (nge=" << nge << ")";
+            std::printf("INTEAM_TIE case=%s W=%d tie=%d source=%d s=%g nsg=%d nge=%d\n",
+                        caseName, width, tieFirst, sourceBlk, static_cast<double>(tieScore), nsg, nge);
+        }
+        // Reference: production, scores == nullptr.
+        std::vector<std::int32_t> refSelected(static_cast<std::size_t>(kTopK));
+        fillGuards(b, 1);
+        {
+            Ctx cn = makeCtxOneRow(b, nullptr, b.selected.get() + kGuardWords);
+            productionIndexerTopK(cn);
+        }
+        std::memcpy(refSelected.data(), b.selected.get() + kGuardWords, kTopK * sizeof(std::int32_t));
+        EXPECT_TRUE(scoresInteriorUntouched(b, 1));
+        // Independent expected selection: every id with score > s, plus the
+        // (kTopK - nsg) LOWEST block ids among score == s, published ascending;
+        // memcmp against the production reference (0..511 in the all-equal
+        // case, where nsg = 0 and nge = 600).
+        {
+            std::vector<std::int32_t> expected;
+            expected.reserve(static_cast<std::size_t>(kTopK));
+            std::vector<int> tied;
+            for (int blk = 0; blk < visible; ++blk)
+            {
+                const float sc = blkScore[static_cast<std::size_t>(blk)];
+                if (sc > tieScore)
+                    expected.push_back(blk);
+                else if (sc == tieScore)
+                    tied.push_back(blk);
+            }
+            std::sort(tied.begin(), tied.end());
+            const int take = kTopK - static_cast<int>(expected.size());
+            ASSERT_GE(take, 0) << caseName << ": more than topK scores above the tie";
+            ASSERT_LE(take, static_cast<int>(tied.size())) << caseName << ": too few tie ids";
+            expected.insert(expected.end(), tied.begin(), tied.begin() + take);
+            std::sort(expected.begin(), expected.end());
+            ASSERT_EQ(expected.size(), static_cast<std::size_t>(kTopK));
+            EXPECT_EQ(std::memcmp(expected.data(), refSelected.data(), kTopK * sizeof(std::int32_t)), 0)
+                << caseName << ": production reference != independent expected selection";
+        }
+        // The equal-score run must straddle rank 512: some of its blocks in the
+        // kept set, some outside (verified on the production reference).
+        bool tieKept = false, tieDropped = false;
+        for (int i = 0; i < kTopK; ++i)
+            if (refSelected[static_cast<std::size_t>(i)] >= tieFirst)
+                tieKept = true;
+        for (int blk = tieFirst; blk < visible; ++blk)
+        {
+            bool inKeep = false;
+            for (int i = 0; i < kTopK; ++i)
+                if (refSelected[static_cast<std::size_t>(i)] == blk)
+                {
+                    inKeep = true;
+                    break;
+                }
+            if (!inKeep)
+            {
+                tieDropped = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(tieKept && tieDropped)
+            << caseName << ": tie run does not straddle rank 512 (kept=" << tieKept
+            << " dropped=" << tieDropped << ")";
+        runInTeamWidth(caseName, spec, b, refSelected, width);
+    }
 } // namespace
 
 /**
@@ -1033,6 +1369,212 @@ TEST(DSV4IndexerTopK, TieBreakEqualScores)
                         << " threads=" << threads;
                 }
             }
+}
+
+/**
+ * D4d: in-team equality of the T1 one-row form. Inside
+ * `omp parallel num_threads(W)` EVERY member calls the SAME entry
+ * (indexerT1OneRowEntry -> OMP_WORKSHARE_REGION -> the ONE factored body)
+ * with ONE caller-owned pair buffer and scores == nullptr; the complete
+ * selected array is memcmp-compared to the standalone production reference.
+ * Cases: rows == 1 with visible 511, 512, 513, 600, 1617 at W = 1, 3, 7, 32;
+ * the actual team width and the distinct thread ids that entered are printed
+ * and asserted == W, and the in-team call must add ZERO OpenMP forks.
+ */
+TEST(DSV4IndexerTopK, InTeamEqualityOneRow)
+{
+    for (int visible : {511, 512, 513, 600, 1617})
+        for (int width : {1, 3, 7, 32})
+            runInTeamCase("onerow", visible, width);
+}
+
+/**
+ * D4d: in-team tie case (a) -- every pool record byte-identical, so every
+ * visible block has the SAME score at 600 visible blocks (the equal-score run
+ * 0..599 straddles rank 512: 0..511 kept, 512..599 dropped). Tie scores are
+ * asserted finite non-zero and bitwise equal; W = 1, 3, 7, 32.
+ */
+TEST(DSV4IndexerTopK, InTeamEqualityTieAllEqual)
+{
+    for (int width : {1, 3, 7, 32})
+        runInTeamTieCase("tieallequal", width, /*allEqual=*/true);
+}
+
+/**
+ * D4d: in-team tie case (b) -- 400 natural distinct records + 200 identical
+ * records at 600 visible blocks, chosen so the equal-score run straddles rank
+ * 512 (some inside, some outside the kept set), verified on the production
+ * reference itself; non-tie data passes the finite non-zero census;
+ * W = 1, 3, 7, 32.
+ */
+TEST(DSV4IndexerTopK, InTeamEqualityTieStraddle)
+{
+    for (int width : {1, 3, 7, 32})
+        runInTeamTieCase("tiestraddle", width, /*allEqual=*/false);
+}
+
+/**
+ * D4d DETERMINISTIC NEGATIVE CONTROL: a per-thread (private) pair buffer
+ * would make the omp single sort ONE thread's incomplete copy, so a strictly
+ * highest-scoring block owned (by the recorded static partition) by a thread
+ * other than thread 0 would be lost. Owner is recorded in a real team; the
+ * private view is built SERIALLY (sentinel lowest finite score with the true
+ * block id; only thread 0's blocks real); the same sortPublishRow runs on it;
+ * the result must NOT be memcmp-equal to production AND the winner's id must
+ * be absent. Fails by construction: no race, no undefined behaviour, no crash.
+ */
+TEST(DSV4IndexerTopK, InTeamNegativePrivatePartitionMissesWinner)
+{
+    const int visible = 600;
+    const int width = 32;
+    const CaseSpec spec{"negctl", 1, visible, width, false};
+    IndexerBuffers b = makeBuffers(spec, 0xd44d0300u + static_cast<std::uint32_t>(visible), true);
+    ASSERT_EQ(b.poolRows, visible);
+
+    // Accepted winning-block construction (orchestrator): (i) all 64 head
+    // weights of row 0 are +0.5, so every block score is a sum of NON-NEGATIVE
+    // terms (relu(dot) >= 0, weights > 0); (ii) head 0's query row is +1.0 in
+    // all 128 elements; (iii) the winner record: every element +6 (E2M1 code
+    // 7 in both nibbles), all four scale bytes 127 + e, so head 0's dot is
+    // exactly 4 * 32 * (1 * 6) * 2^e = 768 * 2^e (every partial exact, the
+    // fmaRn chain keeps the power-of-two factor) and the winner score is
+    // >= fl(768 * 2^e * 0.5 * weightScale) > 0 because the other heads add
+    // only non-negative terms and rounding is monotone; (iv) maxOther computed
+    // serially over the other 599 blocks AFTER (i)+(ii), assert it finite, and
+    // e = the SMALLEST integer in [0, 60] with winner score > maxOther -- the
+    // doubling per step terminates by the bound in (iii); this is not a search
+    // over candidates. Placed at block 599 (static-schedule owner recorded in
+    // a real 32-thread team, asserted != 0 and width asserted == 32).
+    std::fill(b.weights.begin(), b.weights.end(), 0.5f);
+    std::fill(b.query.begin(), b.query.begin() + kHeadDim, 1.0f);
+    Ctx c0 = makeCtxOneRow(b, nullptr, b.selected.get() + kGuardWords);
+    const int winnerBlock = visible - 1;
+    float maxOther = -std::numeric_limits<float>::infinity();
+    for (int blk = 0; blk < visible; ++blk)
+    {
+        if (blk == winnerBlock)
+            continue;
+        maxOther = std::max(maxOther,
+                            scoreEntry(c0, b.pool.data() + static_cast<std::size_t>(blk) * kEntryBytes));
+    }
+    ASSERT_TRUE(std::isfinite(maxOther))
+        << "negative control: other-block scores are not finite (maxOther=" << maxOther << ")";
+    std::uint8_t winnerEntry[kEntryBytes] = {};
+    float winnerScore = 0.0f;
+    int winnerExp = -1;
+    for (int e = 0; e <= 60; ++e)
+    {
+        for (int i = 0; i < kHeadDim; i += 2)
+            winnerEntry[i / 2] = static_cast<std::uint8_t>(0x77); // both nibbles 7 = 6.0
+        for (int j = 0; j < kBlocks; ++j)
+            winnerEntry[kKeyFormat.scaleOffset() + j] = static_cast<std::uint8_t>(127 + e);
+        winnerScore = scoreEntry(c0, winnerEntry);
+        if (std::isfinite(winnerScore) && winnerScore > maxOther)
+        {
+            winnerExp = e;
+            break;
+        }
+    }
+    ASSERT_GE(winnerExp, 0)
+        << "negative control: no exponent in [0, 60] beats maxOther=" << maxOther;
+    std::memcpy(b.pool.data() + static_cast<std::size_t>(winnerBlock) * kEntryBytes,
+                winnerEntry, kEntryBytes);
+    // Winner finite and strictly greater than every other block (checked
+    // explicitly for all 599 others).
+    ASSERT_TRUE(std::isfinite(winnerScore)) << "negative control: winner score not finite";
+    float secondMax = -std::numeric_limits<float>::infinity();
+    for (int blk = 0; blk < visible; ++blk)
+    {
+        const float s = scoreEntry(c0, b.pool.data() + static_cast<std::size_t>(blk) * kEntryBytes);
+        ASSERT_TRUE(s < winnerScore || (blk == winnerBlock && s == winnerScore))
+            << "negative control: block " << blk << " scores " << s
+            << " >= winner score " << winnerScore;
+        if (blk != winnerBlock)
+            secondMax = std::max(secondMax, s);
+    }
+
+    // (i) Record the static-schedule owner (thread id per block) in a real team.
+    std::vector<int> owner(static_cast<std::size_t>(visible));
+    std::vector<std::int32_t> widthsSeen(static_cast<std::size_t>(width), -1);
+#pragma omp parallel num_threads(width)
+    {
+        widthsSeen[omp_get_thread_num()] = omp_get_num_threads();
+#pragma omp for schedule(static)
+        for (int blk = 0; blk < visible; ++blk)
+            owner[static_cast<std::size_t>(blk)] = omp_get_thread_num();
+    }
+    EXPECT_EQ(widthsSeen[0], width)
+        << "negative control: actual team width " << widthsSeen[0] << " != " << width;
+    ASSERT_NE(owner[static_cast<std::size_t>(winnerBlock)], 0)
+        << "negative control: the static schedule must not give block " << winnerBlock
+        << " to thread 0 (actual owner " << owner[static_cast<std::size_t>(winnerBlock)] << ")";
+
+    // Production reference (real CPU configuration: no score publication).
+    std::vector<std::int32_t> refSelected(static_cast<std::size_t>(kTopK));
+    fillGuards(b, 1);
+    {
+        Ctx cn = makeCtxOneRow(b, nullptr, b.selected.get() + kGuardWords);
+        productionIndexerTopK(cn);
+    }
+    std::memcpy(refSelected.data(), b.selected.get() + kGuardWords, kTopK * sizeof(std::int32_t));
+    bool prodHasWinner = false;
+    for (int i = 0; i < kTopK; ++i)
+        if (refSelected[static_cast<std::size_t>(i)] == winnerBlock)
+            prodHasWinner = true;
+    EXPECT_TRUE(prodHasWinner)
+        << "negative control: production does not select the planted winner";
+
+    // (ii) SERIALLY build the buffer a private per-thread pair array would
+    // hold: every entry a sentinel (lowest finite score, TRUE block id), then
+    // only the blocks the static schedule gives to thread 0 with their real
+    // scores. No concurrent write to a private buffer anywhere.
+    const float sentinel = -std::numeric_limits<float>::max();
+    std::vector<std::pair<float, int>> emu(static_cast<std::size_t>(visible));
+    for (int blk = 0; blk < visible; ++blk)
+        emu[static_cast<std::size_t>(blk)] = {sentinel, blk};
+    for (int blk = 0; blk < visible; ++blk)
+        if (owner[static_cast<std::size_t>(blk)] == 0)
+            emu[static_cast<std::size_t>(blk)] = {
+                scoreEntry(c0, b.pool.data() + static_cast<std::size_t>(blk) * kEntryBytes), blk};
+
+    // (iii) run the same sortPublishRow on the private view (own buffer, guards).
+    // The production reference bytes are already captured in refSelected, so
+    // b.selected is free to reuse for the private view's published row.
+    Ctx ce = makeCtxOneRow(b, nullptr, b.selected.get() + kGuardWords);
+    fillGuards(b, 1);
+    sortPublishRow(ce, 0, emu.data());
+
+    // (iv) the private view must NOT equal production AND must lose the winner.
+    // Guard words are checked FIRST so a "not equal" provably comes from the
+    // selected ids; the memcmp result is printed.
+    const std::size_t scoreWords = static_cast<std::size_t>(1) * b.poolRows;
+    const std::size_t selWords = static_cast<std::size_t>(1) * kTopK;
+    bool guardsIntact = true;
+    for (int i = 0; i < kGuardWords; ++i)
+        if (b.scores[i] != kGuardFloat || b.selected[i] != kGuardInt ||
+            b.scores[kGuardWords + scoreWords + i] != kGuardFloat ||
+            b.selected[kGuardWords + selWords + i] != kGuardInt)
+        {
+            guardsIntact = false;
+            break;
+        }
+    EXPECT_TRUE(guardsIntact) << "negative control: guard words clobbered";
+    const int selCmp = std::memcmp(refSelected.data(), ce.selected, kTopK * sizeof(std::int32_t));
+    bool emuHasWinner = false;
+    for (int i = 0; i < kTopK; ++i)
+        if (ce.selected[i] == winnerBlock)
+            emuHasWinner = true;
+    EXPECT_FALSE(emuHasWinner)
+        << "negative control: the private-buffer view kept the winner";
+    EXPECT_NE(selCmp, 0)
+        << "negative control: private-buffer view is memcmp-equal to production";
+    std::printf("NEGCTL visible=%d W=%d actual=%d winner=%d owner=%d e=%d winner_score=%g "
+                "second_max=%g max_other=%g guards=%s prod_has_winner=%s emu_has_winner=%s "
+                "sel_memcmp=%d\n",
+                visible, width, widthsSeen[0], winnerBlock, owner[static_cast<std::size_t>(winnerBlock)],
+                winnerExp, static_cast<double>(winnerScore), static_cast<double>(secondMax),
+                static_cast<double>(maxOther), guardsIntact ? "ok" : "CLOBBERED",
+                prodHasWinner ? "yes" : "no", emuHasWinner ? "yes" : "no", selCmp);
 }
 
 /** Default-run decode timings (the two smallest, non-disabled). */
