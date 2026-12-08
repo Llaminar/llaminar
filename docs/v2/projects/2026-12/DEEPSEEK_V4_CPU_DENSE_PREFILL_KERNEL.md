@@ -139,7 +139,7 @@ memcmp-verified against production — all "yes"):
 | | head | 8 | 1 | 114.8 | 35.8 (3.2x) | 89.9 (1.3x) | 12.9 (8.9x) |
 
 Decode-shape caveat: q_b/wo_b M=1 read 64 MiB of weights, which stays in the last-level cache across
-repetitions; only the head M=1 (1.06 GiB weights, 1010 MiB pack) is a memory-realistic one-row figure.
+repetitions; only the head M=1 (1,010 MiB (0.99 GiB) weights, same 1,010 MiB pack) is a memory-realistic one-row figure.
 
 C3 pack time (one pack per weight matrix, separate from kernel time): q_b 3.0 ms, wo_b 3.2 ms at
 32 threads; 10.4-10.6 ms at 1 thread; head 13.9 ms (32T) / 25.0 ms (8T) for 1010 MiB; footprint =
@@ -329,9 +329,18 @@ steady = 2.17 GiB (identical to today's bytes for these matrices); coexist-mode 
 per-matrix pack peak while the source [N][K] is still live (coexist mode, or a pack-by-whole-matrix
 copy) = 2.17 + max(1010 MiB head) = 3.16 GiB. The M10 audit (section 8.6, B6) refines the replace
 mode: the pack is a direct per-element scatter into the final packed tensor (the analogue of the
-writer's `destinationIndex`, `CPUPreparedWeightWriter.cpp:182-184`), so the replace-mode peak is
-the final tensor alone (2.17 GiB test) plus the load's admitted bounded window/staging budget —
-NOT 3.16 GiB; the 3.16 GiB figure now applies only to
+writer's `destinationIndex`, `CPUPreparedWeightWriter.cpp:182-184`), so two quantities are kept
+separate: (1) the **final resident PACK PAYLOAD** (= the packed tensor, same N*K*2 bytes):
+2,227 MiB = 2.17 GiB on the test model, 10,020.5 MiB = 9.79 GiB on the real model; (2) the
+loading **TRANSACTION PEAK** = the pack payload PLUS the source windows the load admits while
+packing (the file-backed windows the load admits — `ModelLoader.cpp:2146-2152`
+  (`readNativeWeightSourceWindow`, the window read), `:928-929` (mmap policy: demand-paged, NUMA
+  node); a multi-row window must start at column 0 and span the full stripe width,
+  `CPUPreparedWeightWriter.cpp:186-196,:195`, while a single-row window may be a partial-width
+  column range; the loader's bounded window/staging budget in
+bytes: NOT DETERMINED — no source line states its value). The pack PAYLOAD is below both old
+  figures (2.17 < 3.16 GiB, 9.79 < 10.77 GiB); the TRANSACTION PEAK relative to them is NOT
+  DETERMINED. The 3.16/10.77 GiB figures now apply only to
 the rejected pack-by-copy variant and to coexist mode. 43-layer arithmetic (exact, from the released
 file's tensor tables read header-only
 across the five shards — not scaled from the slice): in-scope layer sum 9,010.5 MiB with the
@@ -339,11 +348,12 @@ distribution **188.0 MiB x 2 layers (0,1, no compressor), 196.0 MiB x 20 layers 
 compressors), 224.5 MiB x 21 layers (ratio-4 indexer layers: +16 MiB compressor, +16.0 idx_q,
 +0.5 idx_w, +4 idx_comp)**; total = 9,010.5 + 1,010.0 = **10,020.5 MiB = 9.79 GiB** (replace mode;
 the slice's 2/6 indexer mix is NOT representative — the real model has 21 indexer layers of 43).
-Coexist: 19.57 GiB; per-matrix peak holding both source and packed copies: 10.77 GiB (the
-replace-mode peak stays final-only 10.02 GiB plus the admitted window budget, section 8.6 B6). Both
+Coexist: 19.57 GiB; per-matrix peak holding both source and packed copies: 10.77 GiB (in replace
+mode the TRANSACTION PEAK stays the resident 9.79 GiB pack payload plus the admitted source-window
+budget, section 8.6 B6). Both
 cases: replace = today's bytes for these
 matrices (2.17 GiB test / 9.79 GiB at 43 layers), coexist 2x (4.35 / 19.57 GiB), sequential-pack peak
-+1.01 GiB. Context: the real model needs ~157 GiB vs ~146 GiB admitted on this pod (D1) — the plan
++1,010 MiB (0.99 GiB). Context: the real model needs ~157 GiB vs ~146 GiB admitted on this pod (D1) — the plan
 is memory-neutral in replace mode and +9.79 GiB in coexist mode; not the binding constraint, but the
 decision must be stated before admission.
 
@@ -371,7 +381,7 @@ Reuse break-even (arithmetic on the measured leaf times; pack at the 32-thread l
 - wo_b: 32T M=6467 (6,576.5 ms) → ≈3.1 rows; 8T (16,461.8) → ≈1.3 rows; 32T M=882 (931.3) → ≈3.0 rows.
 - M=1 (cache-hot caveat; 64 MiB stays in LLC across repetitions — the M=1 ratio is NOT a decode promise):
   q_b 2.289 ms saving per invocation vs 3.0 ms pack → 2 invocations; wo_b 2.689 vs 3.2 → 2 invocations.
-- head (memory-realistic, 1.01 GiB per token): 32T saving 40.259-5.015 = 35.244 ms vs pack 13.9 ms →
+- head (memory-realistic, 1,010 MiB (0.99 GiB) per token): 32T saving 40.259-5.015 = 35.244 ms vs pack 13.9 ms →
   1 invocation/token; 8T 101.9 vs 25.0 → 1. So the head pays for itself on the FIRST decode token.
 - Conclusion: every prefill call with ≥4 rows pays per use for q_b/wo_b; decode pays for the head every
   token and for q_b/wo_b after ~2 tokens (cache-hot lower bound; real decode reads are slower, so the
@@ -601,8 +611,8 @@ For every dense BF16 GEMM binding of the 6-layer test model the live load path i
    BF16 case `placement.allocate<uint16_t>(elements)` → `BF16Tensor` (`CPUPreparedWeightWriter.cpp:163`;
    shape `[final_rows, final_columns]` `:151-160`), filled from GGUF source windows
    (`readDirect` `:331-342` via `loader_.readNativeWeightSourceWindow`, `ModelLoader.cpp:2146-2152`;
-   source pages are file-backed — mmap demand-paged or read-fd windows, `ModelLoader.cpp:723`,
-   `:928-929` — never the execution bytes).
+   source pages are file-backed — mmap demand-paged or read-fd windows
+   (`ModelLoader.cpp:928-929`, the mmap demand-paged NUMA policy) — never the execution bytes).
 2. `finish()` publishes `result.final_tensor` and `FloatingPointGemmKernel::fromFinalCPUStorage(final_tensor,
    BackendNative, operand)` (`CPUPreparedWeightWriter.cpp:355-357`): the RetainedFinal constructor keeps
    the SAME tensor (`weight_tensor_lifetime_` alias, `FloatingPointGemmKernel.h:3674-3684`, `weight_tensor_`
@@ -995,16 +1005,25 @@ audit only names the options and their consequences:
   boundaries (L1 writer `CPUPreparedWeightStore.inc:22-98`, L2 `PreparedWeightStore.cpp:218-301`) so
   that a binding can never be prepared unpacked through one path and packed through the other; a
   per-binding declaration consumed only at the store boundary guarantees this.
-- **B6** — pack order vs source windows (re-derived): the loader's BF16 windows are full-K
-  row-stripes (`check()` requires multi-row windows to span the full columns, any row count,
-  `CPUPreparedWeightWriter.cpp:186-196`, the multi-row rule `:195`; nothing constrains a window to
+- **B6** — pack order vs source windows (re-derived): the loader's BF16 windows follow the writer
+  rule — a multi-row window must start at column 0 and span the full stripe width
+  (`CPUPreparedWeightWriter.cpp:186-196`, `:195`), while a single-row
+  window may be a partial-width column range; nothing constrains a window to
 a multiple of 16 rows), so the pack cannot assume aligned windows. The pack is therefore a direct
   PER-ELEMENT SCATTER into the final packed tensor, the exact analogue of the writer's
   `destinationIndex` (`:182-184`): each source element `(row, col)` maps to packed slot
   `((row/16)*K + col)*16 + (row%16)` regardless of window alignment — no 16-row alignment, no
-  window scratch, no whole-matrix [N][K] staging. Replace-mode peak = the final tensor (2.17 GiB
-test / 10.02 GiB real) plus the source windows the load transaction already admits (file-backed
-  pages and the bounded window/staging budget) — NOT 3.16/10.77 GiB; those figures now apply only
+  window scratch, no whole-matrix [N][K] staging. Two quantities are stated separately: the final
+  resident PACK PAYLOAD (the final packed tensor, N*K*2 bytes: 2,227 MiB = 2.17 GiB test,
+  10,020.5 MiB = 9.79 GiB real) and the loading TRANSACTION PEAK (the pack payload plus the
+  source windows the load admits while packing — the file-backed windows admitted by
+  the load (`ModelLoader.cpp:2146-2152`, `readNativeWeightSourceWindow`, the window read;
+  `:928-929`, mmap demand-paged NUMA policy; a multi-row window must start at column 0 and span
+  the full stripe width, `CPUPreparedWeightWriter.cpp:186-196,:195`, while a single-row window
+  may be a partial-width column range; the loader's window/staging budget IN BYTES: NOT
+  DETERMINED — no source line states its value). The pack PAYLOAD is below the old figures
+  (2.17 < 3.16 GiB, 9.79 < 10.77 GiB); the TRANSACTION PEAK relative to them is NOT DETERMINED.
+  The old 3.16/10.77 GiB figures now apply only
 to the rejected pack-by-whole-matrix-copy variant and to coexist mode. Who zero-fills the padded
   slots of the last group when N is not a multiple of 16: the PACK itself — the scatter writes only
   the rows it has, so the pack must zero `N%16` slots of the last group before/after scattering
@@ -1014,3 +1033,40 @@ to the rejected pack-by-whole-matrix-copy variant and to coexist mode. Who zero-
   remains an OWNER question stated in part 1; direction (a) narrows the architecture answer to "one
   shared body, one authority" but does NOT decide the leaf-vs-megakernel placement — the audit only
   confirms the body is the shared seam (8.2 G8) and does not decide it either.
+
+### 9. M11: attempted, not delivered
+
+Milestone M11 (a test-only byte contract extending the M7 harness, same source file) was
+attempted and is NOT DELIVERED. The attempt was closed as not delivered under the orchestrator's
+launch rule (an invalid final launch closes the attempt; no further launch). The attempted test code
+and all receipts stay host-local under `~/ds-perf-findings/prefill-lane/ds-3/m11/`
+(`attempted-Perf__DSV4DenseSkinnyByteExactCandidates.cpp`, its patch
+`attempted-test-file.patch`, `RECEIPTS.txt`, the launch logs and evidence records).
+
+Launches (all recorded; builds: 2 — attempt 1 was a compile error in a test fixture, fixed;
+attempt 2 built the target clean):
+
+1. `08:02:41Z` — rc 125, **0 tests executed**: the launch omitted
+   `LLAMINAR_MPI_PROCESS_IDENTITY=proc-directory` (the M7 receipts' convention), so the binary's
+   MPI session-ownership handshake aborted before any test ran. Not a test failure.
+2. `08:05:03Z` — rc 0, **0 tests executed**: the `--gtest_filter='-*Timing*'` argument carried
+   literal single quotes (the command was built as one string and word-split), so the filter
+   matched no test. Not a test failure.
+3. `08:06:23Z` (the approved final launch, correct environment, filter as one argv) — `exit 134`
+   (SIGABRT): of the seven selected tests, four passed (`ByteEqualityFullTestSet`,
+   `OverflowDataCensusSuperseded`, `M11PackedTailByteEquality`, `M11ShapeAndEpilogueFamilies`);
+   two failed BEFORE ANY comparison ran (`M11RetainedCPUMegakernelBF16AgainstProductionSkinny` —
+   its fixture prepared a `PreparedWeightStore` without an admitted `PhysicalMemoryAuthority`
+   (`PreparedWeightStore.cpp:251` threw); `M11SharedExpertSwiGLUEpilogue` — its workspace
+   allocation requested memory node 1, which this pod's cpuset does not allow
+   (`CPUBackend.cpp:194`, `DeviceWorkspaceManager.cpp:1424`)), and `M11SpecialValuesObservational`
+   aborted: the allocator detected heap corruption (`malloc(): invalid size (unsorted)`); the
+   origin and the time of the corruption are UNKNOWN.
+
+CONSEQUENCE: no arithmetic, tail-safety or parity qualification follows from that process,
+including for the cases that printed "equal" within it. The retained-implementation comparison
+(the milestone's first priority, `dotFP32xBF16SerialFMA` through the retained CPU megakernel)
+produced NO evidence. The historical M7 run and its results are not relabelled or changed by
+this. If M11 is revisited: a new decision is required, fixture ownership reviewed before any
+build, and memory-safety diagnostics first; nothing is authorized now (no further launch, build,
+sanitizer job, replacement goal or production change).
