@@ -113,7 +113,7 @@ Approved for this pull request as an explicitly labelled diagnostic, not release
 
 **Still not in the repository.**
 - The host driver scripts that start the observer on the two topologies.
-- A registered native test of the DeepSeek-V4 observer. Its rejection behaviour was checked by hand on the host.
+- Still open for the DeepSeek-V4 observer: a real observation through the changed tool and a registered success-path test. The three rejection paths are registered as a device-free regression, `V2_Integration_ModelKLDCanaryDeepSeek4Rejection` (`tests/v2/integration/tools/test_model_kld_canary_deepseek4_rejection.py`); before that registration, its rejection behaviour was checked by hand on the host.
 - A synthetic DeepSeek-V4 GGUF for tests. The unit test drives `collect` against a stand-in model and does not
   exercise the reference arithmetic.
 

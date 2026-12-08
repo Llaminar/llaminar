@@ -40270,6 +40270,18 @@ if(TARGET llaminar_model_kld_canary)
             PASS_REGULAR_EXPRESSION "llaminar.model-kld-described-config.v1")
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ModelKLDQFNDescribeConfigCLI)
     endif()
+    # The DeepSeek-V4 observer's three rejection directory states: absent,
+    # existing-empty and already-published; one pre-runtime trigger only.
+    add_v2_test(V2_Integration_ModelKLDCanaryDeepSeek4Rejection
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/integration/tools/test_model_kld_canary_deepseek4_rejection.py
+            --binary $<TARGET_FILE:llaminar_model_kld_canary>
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;DeepSeekV4;Numerics;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+        ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    if(TEST V2_Integration_ModelKLDCanaryDeepSeek4Rejection)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ModelKLDCanaryDeepSeek4Rejection)
+    endif()
 endif()
 
 add_v2_test(V2_Integration_ModelKLDDiagnosticTelemetryBoundary
