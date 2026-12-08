@@ -23,14 +23,14 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "/home/vscode/.gemini/antigravity-cli/worktrees/28e9799a-06d2-42c3-b7c6-70f522a2bdf9/swarm-rocm-prefix-gdn-5e28768a/src/v2/kernels/rocm/gemm/ROCmFastFullNativeHCFFN.h"
-#include "/home/vscode/.gemini/antigravity-cli/worktrees/28e9799a-06d2-42c3-b7c6-70f522a2bdf9/swarm-rocm-prefix-gdn-5e28768a/src/v2/kernels/rocm/gemm/ROCmMappedRetainedHCFFN.h"
-#include "/home/vscode/.gemini/antigravity-cli/worktrees/28e9799a-06d2-42c3-b7c6-70f522a2bdf9/swarm-rocm-prefix-gdn-5e28768a/src/v2/kernels/rocm/gemm/ROCmFullNativeHCFFNPrefix.h"
-#include "/home/vscode/.gemini/antigravity-cli/worktrees/28e9799a-06d2-42c3-b7c6-70f522a2bdf9/swarm-rocm-prefix-gdn-5e28768a/src/v2/kernels/rocm/gemm/ROCmNativeLayoutDownGeometry.h"
-#include "/home/vscode/.gemini/antigravity-cli/worktrees/28e9799a-06d2-42c3-b7c6-70f522a2bdf9/swarm-rocm-prefix-gdn-5e28768a/src/v2/kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
-#include "/home/vscode/.gemini/antigravity-cli/worktrees/28e9799a-06d2-42c3-b7c6-70f522a2bdf9/swarm-rocm-prefix-gdn-5e28768a/src/v2/kernels/rocm/gemm/ROCmNativeQuantisedDecodeEquivalentMath.h"
-#include "/home/vscode/.gemini/antigravity-cli/worktrees/28e9799a-06d2-42c3-b7c6-70f522a2bdf9/swarm-rocm-prefix-gdn-5e28768a/src/v2/kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
-#include "/home/vscode/.gemini/antigravity-cli/worktrees/28e9799a-06d2-42c3-b7c6-70f522a2bdf9/swarm-rocm-prefix-gdn-5e28768a/src/v2/kernels/rocm/gemm/ROCmFullNativeHCFFNPrefixBody.hip.inc"
+#include "ROCmFastFullNativeHCFFN.h"
+#include "ROCmMappedRetainedHCFFN.h"
+#include "ROCmFullNativeHCFFNPrefix.h"
+#include "ROCmNativeLayoutDownGeometry.h"
+#include "ROCmNativeQuantisedBlockMetadata.h"
+#include "ROCmNativeQuantisedDecodeEquivalentMath.h"
+#include "ROCmQ8ResidualNativeDecode.cuh"
+#include "ROCmFullNativeHCFFNPrefixBody.hip.inc"
 #include "kernels/rocm/common/ROCmSignedDot4.h"
 #include "kernels/rocm/common/ROCmQ4PairedDot.h"
 #include "kernels/rocm/common/ROCmWorkgroupJoin.h"
