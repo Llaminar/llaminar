@@ -8,10 +8,10 @@
  */
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
 #include <bit>
-#include <tuple>
+#include <cstdio>
+#include <utility>
 
-/** @test W, HCA and CSA ingress retain FP32 and compact publications across one changing device count. */
-TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
+template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngress()
 {
     namespace backend = llaminar2::deepseek4::cuda;
     namespace projection = llaminar2::cuda;
@@ -20,12 +20,16 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
     const auto device = llaminar2::DeviceId::cuda(ordinal);
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
-    constexpr int hidden = 256, hc = 4, mixWidth = (2 + hc) * hc, heads = 3, dim = 128;
-    constexpr int rank = 160, idxHeads = 2, idxDim = 128, wide = 2 * dim;
+    // The BF16 fixture deliberately crosses both K256 and N8 tails, as well
+    // as M8 tails. Full model-shaped weights are covered by the body A/B.
+    constexpr int hidden = ExactQueryA ? 544 : 256;
+    constexpr int rank = ExactQueryA ? 163 : 160;
+    constexpr int hc = 4, mixWidth = (2 + hc) * hc, heads = 3, dim = 128;
+    constexpr int idxHeads = 2, idxDim = 128, wide = 2 * dim;
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     const bool hopper = hardware.major == 9 && hardware.minor == 0;
-    constexpr int capacity = 19;
+    constexpr int capacity = ExactQueryA ? 512 : 19;
     DeviceBuffer<std::int32_t> count(3);
     const RowExtent row{capacity, count.data + 1};
     const auto live = llaminar2::DeviceRowRange::deviceCounted(capacity, count.data + 1);
@@ -42,7 +46,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
     upload(reducedFFN, randomVector(reducedFFN.count, 1114, 0.125f));
     DeviceBuffer<std::int32_t> positions(capacity);
     DeviceBuffer<float> matrix(heads * dim * hc * hidden), partials(capacity * 2u * dim * hidden / 32u);
-    DeviceBuffer<std::uint16_t> halfMatrix(heads * dim * rank);
+    DeviceBuffer<std::uint16_t> halfMatrix(heads * dim * rank), queryAMatrix(ExactQueryA ? rank * hidden : 0);
     DeviceBuffer<std::int8_t> codes(capacity * hidden);
     DeviceBuffer<float> scales(capacity * hidden / 32);
     DeviceBuffer<std::int32_t> sums(scales.count);
@@ -65,13 +69,35 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
         return backend::DecodeProjectionOutput{projection::FloatingDecodeProjection{
             projection::FloatingDecodeProjection::Encoding::FP32, matrix.data, widths[r], width}, ptr(r), widths[r]};
     };
-    const auto nativeA = llaminar2::test::quantizedVerifierFormat("Q8_0").create({rank, hidden}, 207);
-    auto preparedA = llaminar2::test::makeGpuPreparedGemm(nativeA.get(), device, "dsv4.qfn.ingress.queryA");
-    const auto nativeKV = llaminar2::test::quantizedVerifierFormat("Q4_K").create({dim, hidden}, 208);
-    auto preparedKV = llaminar2::test::makeGpuPreparedGemm(nativeKV.get(), device, "dsv4.qfn.ingress.rawKV");
-    llaminar2::DeviceNativeQuantisedMatrixDesc aDesc, kvDesc;
-    ASSERT_TRUE(preparedA.kernel->inspectPreparedNativeQuantisedMatrixDesc(aDesc));
-    ASSERT_TRUE(preparedKV.kernel->inspectPreparedNativeQuantisedMatrixDesc(kvDesc));
+    // Keep the original packed fixture alive when exercising the quantized
+    // path. The exact q_a test uses BF16 and a K tail, not a K256 quant block.
+    using Enc = projection::FloatingDecodeProjection::Encoding;
+    auto queryA = projected(QueryA, hidden), rawKV = projected(RawKV, hidden);
+    std::vector<std::uint16_t> queryAWeights;
+    decltype(llaminar2::test::quantizedVerifierFormat("Q8_0").create({rank, hidden}, 207)) nativeA, nativeKV;
+    std::optional<llaminar2::test::GpuPreparedGemm> preparedA, preparedKV;
+    if constexpr (ExactQueryA)
+    {
+        const auto weights = randomVector(queryAMatrix.count, 920, 0.03f);
+        queryAWeights.resize(weights.size());
+        std::transform(weights.begin(), weights.end(), queryAWeights.begin(), [](float w) {
+            return static_cast<std::uint16_t>(qat::bitsOf(w) >> 16);
+        });
+        upload(queryAMatrix, queryAWeights);
+        queryA.weights = projection::FloatingDecodeProjection{Enc::BF16, queryAMatrix.data, rank, hidden};
+    }
+    else
+    {
+        nativeA = llaminar2::test::quantizedVerifierFormat("Q8_0").create({rank, hidden}, 207);
+        preparedA.emplace(llaminar2::test::makeGpuPreparedGemm(nativeA.get(), device, "dsv4.qfn.ingress.queryA"));
+        nativeKV = llaminar2::test::quantizedVerifierFormat("Q4_K").create({dim, hidden}, 208);
+        preparedKV.emplace(llaminar2::test::makeGpuPreparedGemm(nativeKV.get(), device, "dsv4.qfn.ingress.rawKV"));
+        llaminar2::DeviceNativeQuantisedMatrixDesc aDesc, kvDesc;
+        ASSERT_TRUE(preparedA->kernel->inspectPreparedNativeQuantisedMatrixDesc(aDesc));
+        ASSERT_TRUE(preparedKV->kernel->inspectPreparedNativeQuantisedMatrixDesc(kvDesc));
+        queryA.weights = projection::NativeDecodeProjection{aDesc};
+        rawKV.weights = projection::NativeDecodeProjection{kvDesc};
+    }
     const std::unique_ptr<CUDAPrefillContext, decltype(&cudaPrefillContext_destroy)> context(
         cudaPrefillContext_create(ordinal), cudaPrefillContext_destroy);
     ASSERT_TRUE(context);
@@ -120,28 +146,32 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
               initialKV(randomVector(kv.count, 1104, 0.125f)), initialScore(randomVector(score.count, 1105, 0.25f)),
               initialPool(pooled.count, 0xD5u) {}
     };
-    for (const int ratio : {0, 128, 4})
+    // W L0, W with prior FFN HC, ratio 128 and ratio 4 with indexer.
+    using Family = std::pair<int, bool>;
+    const auto families = ExactQueryA ? std::vector<Family>{{0, false}, {0, true}, {128, true}, {4, true}}
+                                      : std::vector<Family>{{0, false}, {128, false}, {4, true}};
+    for (const auto [ratio, prior] : families)
     {
-        SCOPED_TRACE(ratio);
+        SCOPED_TRACE(::testing::Message() << "ratio=" << ratio << " priorFFN=" << prior);
         backend::DecodeIngressBinding inv{
             .mixes = projected(Mixes, hc * hidden),
             .read = {.extent = row, .hc = hc, .hidden = hidden, .trunk = trunk.data, .mixes = ptr(Mixes),
                      .scale = scale.data, .base = base.data, .gain = gain.data, .output = ptr(Normalized),
                      .post = ptr(Post), .comb = ptr(Comb)},
-            .queryA = {projection::NativeDecodeProjection{aDesc}, ptr(QueryA), rank},
+            .queryA = queryA,
             .queryBottleneck = {row, 1, rank, true, 1e-6f, queryGain.data, noRope, false, ActivationQuant::None,
                                 positions.data, ptr(QueryA)},
             .queryB = {projection::FloatingDecodeProjection{projection::FloatingDecodeProjection::Encoding::BF16,
                         halfMatrix.data, heads * dim, rank}, ptr(QueryB), heads * dim},
             .queryFinish = {row, heads, dim, true, 1e-6f, nullptr, positiveRope, false, ActivationQuant::None,
                             positions.data, ptr(QueryB)},
-            .rawKV = {projection::NativeDecodeProjection{kvDesc}, ptr(RawKV), dim},
+            .rawKV = rawKV,
             .rawFinish = {row, 1, dim, true, 1e-6f, rawGain.data, positiveRope, false, ActivationQuant::FP8NopeBF16Rope,
                           positions.data, ptr(RawKV)},
             .codes = {codes.data, codes.count}, .scales = {scales.data, scales.count}};
         // FP32 keeps the same original entry; HCA/CSA exercise Hopper BF16.
-        if (!ratio) inv.queryB = projected(QueryB, rank);
-        const bool fp64QueryB = hopper && ratio != 0;
+        if (!ExactQueryA && !ratio) inv.queryB = projected(QueryB, rank);
+        const bool fp64QueryB = hopper && (ExactQueryA || ratio != 0);
         if (ratio != 0)
         {
             auto a = projected(CompKV, hidden);
@@ -172,15 +202,30 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
         backend::PrefillIngressBinding binding{live, inv};
         // Replay the device-only counted policy (the graph owner's selection for non-hosted forwards).
         binding.queryArithmetic = ::llaminar2::deepseek4::PrefillQueryArithmetic::CountedHopperFixedKDouble;
-        if (ratio == 4)
+        if (prior)
         {
             binding.priorFFN = HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
             auto foreignPrior = binding;
             foreignPrior.priorFFN->extent.liveRows = count.data;
             EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreignPrior, 9u), std::invalid_argument);
         }
+        std::optional<CompactArchive> compressedReference, indexerReference;
         if (compressed) binding.compressedAttention = bindArchive(*compressed, *inv.compressor);
         if (indexer) binding.compressedIndexer = bindArchive(*indexer, inv.indexer->compressor);
+        auto reference = binding;
+        if constexpr (ExactQueryA)
+        {
+            if (compressed)
+            {
+                compressedReference.emplace(compressed->geometry);
+                reference.compressedAttention = bindArchive(*compressedReference, *inv.compressor);
+            }
+            if (indexer)
+            {
+                indexerReference.emplace(indexer->geometry);
+                reference.compressedIndexer = bindArchive(*indexerReference, inv.indexer->compressor);
+            }
+        }
         auto foreign = binding;
         foreign.operators.rawFinish.extent.liveRows = count.data;
         EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
@@ -207,20 +252,33 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
         ASSERT_TRUE(candidate.instantiate());
         EXPECT_EQ(candidate.loweredLiveLaunchSiteCount(), 1u);
 
-        // The fixed-format operators are the arithmetic oracle, not the legacy
-        // shape-selected cuBLAS FP32 path. Every positive frame borrows a true
-        // recorded row prefix at its original positions; empty is no work.
-        // Cover native floating row-tile tails (1, 2, 3, 7) and a full eight-row tile,
-        // following a deliberately poisoned/reused large activation bank.
-        for (const auto [rows, seed, start] : {std::tuple{19, 349, 3}, {7, 351, 2052}, {0, 0, 0},
-                                               {1, 352, 2176}, {19, 349, 3}, {2, 355, 4103},
-                                               {0, 0, 0}, {8, 353, 4092}})
+        // The fixed-format operators are the independent arithmetic oracle,
+        // not shape-selected cuBLAS. Keep both carry histories on device; the
+        // second chunk consumes the preceding chunk's actual publication.
+        struct Frame { int rows, seed, start, pass, chunk; };
+        using Image = std::vector<std::vector<std::uint8_t>>;
+        std::array<Image, 2> firstPass;
+        std::vector<Frame> frames;
+        if constexpr (ExactQueryA)
         {
-            SCOPED_TRACE(rows);
+            for (const auto rows : {512, 7, 1})
+                for (int pass = 0; pass < 2; ++pass)
+                    for (int chunk = 0; chunk < 2; ++chunk)
+                        frames.push_back({rows, 701 + chunk, rows * chunk, pass, chunk});
+        }
+        else
+        {
+            frames = {{19, 349, 3, 0, 0}, {7, 351, 2052, 0, 0}, {0, 0, 0, 0, 0},
+                      {1, 352, 2176, 0, 0}, {19, 349, 3, 0, 0}, {2, 355, 4103, 0, 0},
+                      {0, 0, 0, 0, 0}, {8, 353, 4092, 0, 0}};
+        }
+        for (const auto [rows, seed, start, pass, chunk] : frames)
+        {
+            SCOPED_TRACE(::testing::Message() << "M=" << rows << " start=" << start << " pass=" << pass);
             const auto record = randomVector(trunk.count, seed, 0.23f);
             constexpr float sentinel = -911.125f;
             constexpr std::int32_t guard = 2039832847;
-            const auto reset = [&] {
+            const auto poisonOutputs = [&] {
                 for (auto &bank : banks) upload(*bank, std::vector<float>(bank->count, sentinel));
                 if (binding.priorFFN)
                 {
@@ -231,7 +289,9 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                         upload(*banks[region], data);
                     }
                 }
-                for (auto *archive : {compressed ? &*compressed : nullptr, indexer ? &*indexer : nullptr})
+            };
+            const auto resetArchives = [&](auto &attention, auto &index) {
+                for (auto *archive : {attention ? &*attention : nullptr, index ? &*index : nullptr})
                     if (archive)
                     {
                         upload(archive->kv, archive->initialKV);
@@ -239,16 +299,16 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                         upload(archive->pooled, archive->initialPool);
                     }
             };
-            const auto snapshot = [&] {
-                std::vector<std::vector<std::uint8_t>> bytes;
-                const auto append = [&](const auto &buffer) {
-                    const auto copy = download(buffer);
-                    const auto *const begin = reinterpret_cast<const std::uint8_t *>(copy.data());
-                    bytes.emplace_back(begin, begin + copy.size() * sizeof(copy[0]));
-                };
-                for (auto *archive : {compressed ? &*compressed : nullptr, indexer ? &*indexer : nullptr})
+            const auto snapshot = [&](const auto &attention, const auto &index) {
+                Image bytes;
+                for (const auto *archive : {attention ? &*attention : nullptr, index ? &*index : nullptr})
                     if (archive)
                     {
+                        const auto append = [&](const auto &buffer) {
+                            const auto copy = download(buffer);
+                            const auto *const begin = reinterpret_cast<const std::uint8_t *>(copy.data());
+                            bytes.emplace_back(begin, begin + copy.size() * sizeof(copy[0]));
+                        };
                         append(archive->kv); append(archive->score); append(archive->pooled);
                     }
                 return bytes;
@@ -260,7 +320,12 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
             }();
             upload(trunk, record);
             upload(positions, replayPosition);
-            reset();
+            poisonOutputs();
+            if (chunk == 0)
+            {
+                resetArchives(compressed, indexer);
+                resetArchives(compressedReference, indexerReference);
+            }
             if (rows != 0)
             {
                 auto oracle = inv;
@@ -277,7 +342,41 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                 }
                 ASSERT_NO_FATAL_FAILURE(project(oracle.mixes, trunk.data, hc * hidden, rows));
                 gpu_->hcRead(oracle.read, stream_);
+                // Tiny BF16 projection uses its original stride-256 tree and
+                // never executes the resident ingress's vector staging helper.
                 ASSERT_NO_FATAL_FAILURE(project(oracle.queryA, ptr(Normalized), hidden, rows));
+                if constexpr (ExactQueryA)
+                {
+                    if (rows == capacity && pass == 0 && chunk == 0)
+                    {
+                        auto x = download(*banks[Normalized]);
+                        const auto originalQA = download(*banks[QueryA]);
+                        auto swappedWeights = queryAWeights;
+                        // Exchange terms at k and k+256 in every original
+                        // chain. The real products are identical, but the
+                        // FP32 FMA order in each of the 256 chains is not.
+                        const auto swapSteps = [](auto *data, int count) {
+                            for (int r = 0; r < count; ++r, data += hidden)
+                                std::swap_ranges(data, data + 256, data + 256);
+                        };
+                        swapSteps(x.data() + 1, rows);
+                        swapSteps(swappedWeights.data(), rank);
+                        upload(*banks[Normalized], x);
+                        upload(queryAMatrix, swappedWeights);
+                        ASSERT_NO_FATAL_FAILURE(project(oracle.queryA, ptr(Normalized), hidden, rows));
+                        const auto reordered = download(*banks[QueryA]);
+                        std::size_t changed = 0;
+                        for (int i = 1; i <= rows * rank; ++i)
+                            changed += qat::bitsOf(reordered[i]) != qat::bitsOf(originalQA[i]);
+                        EXPECT_GT(changed, 0u);
+                        std::printf("q_a order negative: ratio=%d prior=%d differing=%zu/%d\n", ratio, int(prior), changed, rows * rank);
+                        swapSteps(x.data() + 1, rows);
+                        upload(*banks[Normalized], x);
+                        upload(queryAMatrix, queryAWeights);
+                        upload(*banks[QueryA], originalQA);
+                        CUDA_OK(cudaStreamSynchronize(stream_));
+                    }
+                }
                 ASSERT_NO_FATAL_FAILURE(project(oracle.rawKV, ptr(Normalized), hidden, rows));
                 gpu_->headNormRope(oracle.queryBottleneck, stream_);
                 gpu_->headNormRope(oracle.rawFinish, stream_);
@@ -301,24 +400,27 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                 // produced by the prior block, but cannot write durable carry.
                 std::array<std::vector<float>, RegionCount> projections;
                 for (unsigned i = 0; i < RegionCount; ++i) projections[i] = download(*banks[i]);
-                const auto projectedTrunk = download(trunk);
-                reset();
-                upload(trunk, projectedTrunk);
-                const auto untouched = snapshot();
-                const auto verifier = backend::PrefillIngressProgram::prepareExactProjections(device, oracle, 9u);
-                llaminar2::CUDAGraphCapture exact(stream_, ordinal);
-                ASSERT_TRUE(exact.beginCapture());
-                verifier.record(stream_, 9u);
-                ASSERT_TRUE(exact.endCapture());
-                EXPECT_EQ(exact.computeNodeCount(), 1u);
-                ASSERT_TRUE(exact.instantiate());
-                ASSERT_TRUE(exact.launch());
-                EXPECT_EQ(snapshot(), untouched);
-                EXPECT_EQ(download(trunk), projectedTrunk);
-                for (unsigned i = 0; i < RegionCount; ++i)
+                if constexpr (!ExactQueryA)
                 {
-                    const auto actual = download(*banks[i]);
-                    EXPECT_EQ(std::memcmp(projections[i].data(), actual.data(), actual.size() * sizeof(float)), 0) << i;
+                    const auto projectedTrunk = download(trunk);
+                    poisonOutputs();
+                    upload(trunk, projectedTrunk);
+                    const auto untouched = snapshot(compressed, indexer);
+                    const auto verifier = backend::PrefillIngressProgram::prepareExactProjections(device, oracle, 9u);
+                    llaminar2::CUDAGraphCapture exact(stream_, ordinal);
+                    ASSERT_TRUE(exact.beginCapture());
+                    verifier.record(stream_, 9u);
+                    ASSERT_TRUE(exact.endCapture());
+                    EXPECT_EQ(exact.computeNodeCount(), 1u);
+                    ASSERT_TRUE(exact.instantiate());
+                    ASSERT_TRUE(exact.launch());
+                    EXPECT_EQ(snapshot(compressed, indexer), untouched);
+                    EXPECT_EQ(download(trunk), projectedTrunk);
+                    for (unsigned i = 0; i < RegionCount; ++i)
+                    {
+                        const auto actual = download(*banks[i]);
+                        EXPECT_EQ(std::memcmp(projections[i].data(), actual.data(), actual.size() * sizeof(float)), 0) << i;
+                    }
                 }
                 if (fp64QueryB)
                 {
@@ -349,7 +451,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                     upload(*banks[QueryB], ref);
                     gpu_->headNormRope(oracle.queryFinish, stream_);
                 }
-                for (const auto *state : {&binding.compressedAttention, &binding.compressedIndexer})
+                for (const auto *state : {&reference.compressedAttention, &reference.compressedIndexer})
                     if (*state)
                     {
                         const auto &s = **state;
@@ -360,18 +462,26 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                             pool.ape, s.stateKV, s.stateScore}, stream_);
                     }
             }
-            const auto archiveOracle = snapshot();
+            const auto archiveOracle = ExactQueryA ? snapshot(compressedReference, indexerReference) : snapshot(compressed, indexer);
             std::array<std::vector<float>, RegionCount> original;
             for (unsigned i = 0u; i < RegionCount; ++i) original[i] = download(*banks[i]);
             const auto trunkOracle = download(trunk);
-            reset();
+            poisonOutputs();
+            if constexpr (!ExactQueryA) resetArchives(compressed, indexer);
             upload(trunk, record);
             upload(count, std::vector<std::int32_t>{guard, rows, guard});
             ASSERT_TRUE(candidate.launch());
-            EXPECT_EQ(download(trunk), trunkOracle);
+            const auto actualTrunk = download(trunk);
+            EXPECT_EQ(std::memcmp(actualTrunk.data(), trunkOracle.data(), actualTrunk.size() * sizeof(float)), 0);
             EXPECT_EQ(download(count), (std::vector<std::int32_t>{guard, rows, guard}));
             EXPECT_EQ(download(positions), replayPosition);
-            EXPECT_EQ(snapshot(), archiveOracle) << "compact banks including old carry, interval bytes and guards";
+            auto replayImage = snapshot(compressed, indexer);
+            EXPECT_TRUE(replayImage == archiveOracle) << "compact banks including old carry, interval bytes and guards";
+            const auto append = [&](const auto &array) {
+                const auto *const begin = reinterpret_cast<const std::uint8_t *>(array.data());
+                replayImage.emplace_back(begin, begin + array.size() * sizeof(array[0]));
+            };
+            if constexpr (ExactQueryA) append(actualTrunk);
             for (unsigned i = 0u; i < RegionCount; ++i)
             {
                 const auto actual = download(*banks[i]);
@@ -379,7 +489,38 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                 EXPECT_EQ(actual.front(), sentinel) << i;
                 EXPECT_TRUE(std::all_of(actual.begin() + 1u + rows * widths[i], actual.end(),
                     [](float value) { return value == sentinel; })) << i;
+                if constexpr (ExactQueryA)
+                {
+                    append(actual);
+                    if (i == QueryA)
+                    {
+                        const auto first = actual.begin() + 1, end = first + rows * rank;
+                        const auto finiteNonzero = std::count_if(first, end, [](float x) { return std::isfinite(x) && x != 0.0f; });
+                        const auto distinctFromFirst = std::count_if(first, end, [word = *first](float x) { return x != word; });
+                        EXPECT_GE(100 * finiteNonzero, 99 * rows * rank);
+                        EXPECT_GT(distinctFromFirst, 0);
+                        std::printf("q_a census: ratio=%d prior=%d M=%d N=%d K=%d start=%d pass=%d finite_nonzero=%td/%d different_from_first=%td\n",
+                            ratio, int(prior), rows, rank, hidden, start, pass, finiteNonzero, rows * rank, distinctFromFirst);
+                    }
+                }
+            }
+            if constexpr (ExactQueryA)
+            {
+                if (pass == 0) firstPass[chunk] = std::move(replayImage);
+                else EXPECT_TRUE(firstPass[chunk] == replayImage) << "request reset changed published words";
             }
         }
     }
+}
+
+/** @test W, HCA and CSA ingress retain FP32 and compact publications across one changing device count. */
+TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayResidentPrefillIngress<false>());
+}
+
+/** @test Independent BF16 q_a order, tail extents and retained compact state at a chunk seam and after reset. */
+TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillQueryAStagingReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayResidentPrefillIngress<true>());
 }

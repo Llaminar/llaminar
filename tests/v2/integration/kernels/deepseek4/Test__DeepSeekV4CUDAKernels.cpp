@@ -85,6 +85,9 @@ protected:
      */
     void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles);
 
+    /** @brief Compare fixed-format ingress replays, optionally with the BF16 q_a seam/reset matrix. */
+    template<bool ExactQueryA> void replayResidentPrefillIngress();
+
     void SetUp() override
     {
         int devices = 0;

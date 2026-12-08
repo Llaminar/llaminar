@@ -111,12 +111,15 @@ namespace
     }
 
     /** @brief Finish the original shared Q/KV wave after the caller's completed HC mixer. */
+    template<wave::FloatingStageOwner Stage = wave::FloatingStageOwner::ScalarRows>
     __device__ __forceinline__ void publishIngressAfterMix(const PrefillIngressArgs &a, unsigned rows,
         PrefillIngressScratch &scratch, cooperative_groups::grid_group grid)
     {
         hc_warp::publishRows(a.read, rows, scratch.hcWarp);
         grid.sync();
-        wave::publishResidentProjectionWave(a.normalized, a.bank, rows, scratch.projection, grid);
+        // The normalized wave binds q_a first, before any raw KV or compact role.
+        wave::publishResidentProjectionWave<wave::bk::ResidentBK64TileDomain::AllCodebooks, Stage>(
+            a.normalized, a.bank, rows, scratch.projection, grid);
         for (auto task = blockIdx.x; task < 2u * rows; task += gridDim.x)
         {
             const bool raw = task >= rows;
@@ -209,7 +212,7 @@ namespace
             grid.sync();
         }
         wave::publishResidentProjectionWave(a.mix, a.bank, rows, scratch.projection, grid);
-        publishIngressAfterMix(a, rows, scratch, grid);
+        publishIngressAfterMix<wave::FloatingStageOwner::LeadingQueryBottleneck>(a, rows, scratch, grid);
         // Compressor operands were published by earlier completed projection
         // waves. Head transforms and both compact streams are disjoint.
         commitPrefillCompactState(a.compressedAttention, rows, grid);

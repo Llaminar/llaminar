@@ -39,15 +39,57 @@ namespace llaminar2::cuda::resident_projection
     /** @brief Borrowed arena bank for the active wave; lifetime is bounded by the surrounding grid joins. */
     struct ResidentDenseK32Bank { std::int8_t *codes; float *scales; };
 
+    /**
+     * @brief CTA-owned FP32 activation stage for the resident ingress query bottleneck.
+     *
+     * Four row words for the same K index are adjacent in each of two aligned
+     * planes. Global reads still coalesce along K; each lane now issues two
+     * shared vector stores and reads two vectors per original weight partition.
+     * Vector memory operations only move FP32 bits: each lane consumes the same
+     * (row, K) word in the same increasing-K chain and ordered FP32 fold.
+     * The caller's existing two CTA joins delimit every write/read epoch;
+     * this stage owns neither a new buffer nor a synchronization edge.
+     */
+    struct ResidentRowVectorStage
+    {
+        static_assert(kResidentFloatingRows == 8u);
+        float4 words[2][kResidentProjectionThreads];
+
+        __device__ __forceinline__ void store(unsigned k, const float (&row)[kResidentFloatingRows])
+        {
+#pragma unroll
+            for (unsigned plane = 0; plane < 2; ++plane)
+            {
+                const auto addr = static_cast<unsigned>(__cvta_generic_to_shared(&words[plane][k]));
+                const auto *v = row + 4u * plane;
+                asm volatile("st.shared.v4.f32 [%0], {%1,%2,%3,%4};"
+                    :: "r"(addr), "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]) : "memory");
+            }
+        }
+
+        __device__ __forceinline__ float4 load(unsigned plane, unsigned k) const
+        {
+            const auto addr = static_cast<unsigned>(__cvta_generic_to_shared(&words[plane][k]));
+            float4 v;
+            asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
+                : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(addr) : "memory");
+            return v;
+        }
+    };
+    static_assert(alignof(ResidentRowVectorStage) == 16u);
+    static_assert(sizeof(ResidentRowVectorStage) == kResidentFloatingRows * kResidentProjectionThreads * sizeof(float));
+
     /** @brief Exclusive scratch reused only after all threads finish the preceding tile. */
     union ResidentProjectionScratch
     {
         bk::ResidentBK64Scratch packed;
         float floating[kResidentFloatingRows][kResidentProjectionThreads];
+        ResidentRowVectorStage rowVectors;
         fixed_double::wide::Scratch doubleWide;
     };
     // The FP64 cp.async ring is the largest member; the packed and floating tiles reuse its prefix.
     static_assert(sizeof(ResidentProjectionScratch) == sizeof(fixed_double::wide::Scratch));
+    static_assert(alignof(ResidentProjectionScratch) == alignof(fixed_double::wide::Scratch));
 
     /** @brief Four legal representations of an original prepared output. */
     enum class ResidentProjectionEncoding : std::uint8_t { Packed, F32, F16, BF16 };
@@ -209,8 +251,114 @@ namespace llaminar2::cuda::resident_projection
         }
     }
 
+    /**
+     * @brief Publish the resident ingress's BF16 q_a tile from the original FP32 row bank.
+     * @tparam Interior The CTA owns all eight rows and columns; edge tiles use the same vector stage with live bounds.
+     * @details Each thread carries the same 8 × 8 FP32 chains as the original
+     * floating tile. Full K steps admit all their terms once at the CTA level;
+     * only the final incomplete step can omit a term. This keeps K predicates
+     * out of the vector-load/FMA group of the complete steps. In all steps the
+     * same BF16 word expands into the same original lane partition, with the
+     * same FP32 fused update and ordered fold. The two K-step CTA joins bound
+     * the shared vector stage before reuse, including on an edge tile.
+     */
+    template<bool Interior>
+    __device__ __forceinline__ void publishResidentQueryBottleneckTile(const ResidentProjection &p, const float *input,
+        unsigned reduction, unsigned firstRow, unsigned liveRows, unsigned firstColumn, ResidentRowVectorStage &tile)
+    {
+        constexpr unsigned step = kResidentProjectionThreads;
+        constexpr unsigned parts = kResidentFloatingLaneParts;
+        const unsigned thread = threadIdx.x, lane = thread & 31u;
+        const unsigned column = firstColumn + thread / 32u;
+        const bool owns = Interior || column < p.columns;
+        const auto *x = input + static_cast<std::size_t>(firstRow) * reduction;
+        const auto *w = static_cast<const std::uint16_t *>(p.floating);
+        const auto weightOffset = static_cast<std::size_t>(column) * reduction;
+        float chains[kResidentFloatingRows][parts] = {};
+        float act[kResidentFloatingRows], weights[parts];
+
+        const auto fetch = [&]<bool Tail>(unsigned start, unsigned remaining) {
+#pragma unroll
+            for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
+                act[r] = (Interior || r < liveRows) && (!Tail || thread < remaining)
+                    ? x[static_cast<std::size_t>(r) * reduction + start + thread] : 0.0f;
+#pragma unroll
+            for (unsigned part = 0u; part < parts; ++part)
+            {
+                const unsigned k = lane + part * 32u;
+                weights[part] = owns && (!Tail || k < remaining)
+                    ? fp::readWeight<fp::NativeWeight::BF16>(w, weightOffset + start + k) : 0.0f;
+            }
+        };
+        const auto accumulate = [&]<bool Tail>(const float (&current)[parts], unsigned remaining) {
+            if (owns)
+            {
+#pragma unroll
+                for (unsigned part = 0u; part < parts; ++part)
+                {
+                    const unsigned k = lane + part * 32u;
+                    if (!Tail || k < remaining)
+                    {
+#pragma unroll
+                        for (unsigned plane = 0u; plane < 2u; ++plane)
+                        {
+                            const auto v = tile.load(plane, k);
+                            const auto r = 4u * plane;
+                            const auto b = current[part];
+                            chains[r][part] = __fmaf_rn(v.x, b, chains[r][part]);
+                            chains[r + 1u][part] = __fmaf_rn(v.y, b, chains[r + 1u][part]);
+                            chains[r + 2u][part] = __fmaf_rn(v.z, b, chains[r + 2u][part]);
+                            chains[r + 3u][part] = __fmaf_rn(v.w, b, chains[r + 3u][part]);
+                        }
+                    }
+                }
+            }
+        };
+        const auto stepTile = [&]<bool Tail>(unsigned start, unsigned fullEnd, unsigned remaining) {
+            tile.store(thread, act);
+            float current[parts];
+#pragma unroll
+            for (unsigned part = 0u; part < parts; ++part) current[part] = weights[part];
+            __syncthreads();
+            if constexpr (!Tail)
+                if (start + step < fullEnd) fetch.template operator()<false>(start + step, step);
+            accumulate.template operator()<Tail>(current, remaining);
+            __syncthreads();
+        };
+        const unsigned tail = reduction % step, fullEnd = reduction - tail;
+        if (fullEnd)
+        {
+            fetch.template operator()<false>(0u, step);
+#pragma unroll 1
+            for (unsigned start = 0u; start < fullEnd; start += step)
+                stepTile.template operator()<false>(start, fullEnd, step);
+        }
+        if (tail)
+        {
+            fetch.template operator()<true>(fullEnd, tail);
+            stepTile.template operator()<true>(fullEnd, fullEnd, tail);
+        }
+        if (!owns) return;
+#pragma unroll
+        for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
+        {
+            if (!Interior && r >= liveRows) break;
+            const float low = (chains[r][0] + chains[r][4]) + (chains[r][2] + chains[r][6]);
+            const float high = (chains[r][1] + chains[r][5]) + (chains[r][3] + chains[r][7]);
+            float result = low + high;
+#pragma unroll
+            for (int stride = 16; stride > 0; stride >>= 1)
+                result += __shfl_down_sync(0xffffffffu, result, stride);
+            if (!lane) p.output[static_cast<std::size_t>(firstRow + r) * p.columns + column] = result;
+        }
+    }
+
+    /** @brief The normalized ingress wave binds the BF16 query bottleneck in slot zero. */
+    enum class FloatingStageOwner : std::uint8_t { ScalarRows, LeadingQueryBottleneck };
+
     /** @brief Publish original dense projections with an already joined K32 bank when packed. */
-    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, unsigned Slots, class Input>
+    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks,
+        FloatingStageOwner Stage = FloatingStageOwner::ScalarRows, unsigned Slots, class Input>
     __device__ __forceinline__ void publishResidentProjectionWaveTiles(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
         Input input, const float *matrixInput = nullptr)
@@ -263,7 +411,23 @@ namespace llaminar2::cuda::resident_projection
                     {
                     case ResidentProjectionEncoding::F32: publishResidentFloatingTile<fp::NativeWeight::FP32>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
                     case ResidentProjectionEncoding::F16: publishResidentFloatingTile<fp::NativeWeight::FP16>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
-                    case ResidentProjectionEncoding::BF16: publishResidentFloatingTile<fp::NativeWeight::BF16>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
+                    case ResidentProjectionEncoding::BF16:
+                        if constexpr (Stage == FloatingStageOwner::LeadingQueryBottleneck)
+                            if (i == 0u)
+                            {
+                                // Both interior and edge CTAs use the q_a vector stage.
+                                // Only the edge instantiation keeps row/column masks.
+                                if (liveRows == kResidentFloatingRows && p.columns - firstColumn >= kResidentFloatingColumns)
+                                    publishResidentQueryBottleneckTile<true>(p, matrixInput, wave.reduction, firstRow,
+                                        liveRows, firstColumn, scratch.rowVectors);
+                                else
+                                    publishResidentQueryBottleneckTile<false>(p, matrixInput, wave.reduction, firstRow,
+                                        liveRows, firstColumn, scratch.rowVectors);
+                                break;
+                            }
+                        publishResidentFloatingTile<fp::NativeWeight::BF16>(p, input, wave.reduction, firstRow,
+                            liveRows, firstColumn, scratch.floating);
+                        break;
                     default: __trap();
                     }
                 }
@@ -274,7 +438,8 @@ namespace llaminar2::cuda::resident_projection
     }
 
     /** @brief Publish the original common K32 bank and disjoint output tiles of one regular dense wave. */
-    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, unsigned Slots>
+    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks,
+        FloatingStageOwner Stage = FloatingStageOwner::ScalarRows, unsigned Slots>
     __device__ __forceinline__ void publishResidentProjectionWave(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid)
     {
@@ -290,7 +455,7 @@ namespace llaminar2::cuda::resident_projection
             }
             grid.sync();
         }
-        publishResidentProjectionWaveTiles<Domain>(wave, bank, rows, scratch, grid,
+        publishResidentProjectionWaveTiles<Domain, Stage>(wave, bank, rows, scratch, grid,
             [&](unsigned r, unsigned k) { return wave.input[static_cast<std::size_t>(r) * wave.reduction + k]; },
             wave.input);
     }
