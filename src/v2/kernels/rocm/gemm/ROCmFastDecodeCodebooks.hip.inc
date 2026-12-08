@@ -67,6 +67,107 @@ __device__ __forceinline__ std::uint32_t fastIQApplySigns4NonZero(
 #endif
 }
 
+
+/** @brief 1-byte L1-cached L2-bypass raw buffer load on GFX9; AS1 memcpy elsewhere. */
+__device__ __forceinline__ std::uint8_t fastSlcBufLoadU8(
+    full_hc_native::SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    return __builtin_amdgcn_raw_buffer_load_b8(
+        v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+#else
+    return full_hc_native::weightRead<std::uint8_t>(v.base + std::size_t(voff) + std::size_t(soff));
+#endif
+}
+
+/** @brief Alignment-1 safe 8-byte L1-cached L2-bypass load (for 9B IQ2_XS / IQ2_S payloads). */
+__device__ __forceinline__ std::uint64_t fastSlcBufLoadU64Unaligned(
+    full_hc_native::SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    return full_hc_native::slcBufLoadU64(v, voff, soff);
+#else
+    return full_hc_native::weightRead<std::uint64_t>(v.base + std::size_t(voff) + std::size_t(soff));
+#endif
+}
+
+/** @brief Alignment-1 safe 12-byte L1-cached L2-bypass load (for 13B IQ3_S payloads). */
+__device__ __forceinline__ uint3 fastSlcBufLoadUint3Unaligned(
+    full_hc_native::SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    return full_hc_native::slcBufLoadUint3(v, voff, soff);
+#else
+    const std::uint8_t* p = v.base + std::size_t(voff) + std::size_t(soff);
+    return make_uint3(full_hc_native::weightRead<std::uint32_t>(p),
+                      full_hc_native::weightRead<std::uint32_t>(p + 4u),
+                      full_hc_native::weightRead<std::uint32_t>(p + 8u));
+#endif
+}
+
+/**
+ * @brief 3-instruction extraction of 4 packed scale-code bits from sign byte bit-7 lanes
+ *        (IQ3_XXS/IQ2_XS/IQ2_XXS): `b0 | (b1<<1) | (b2<<2) | (b3<<3)` via native dot4.
+ */
+__device__ __forceinline__ std::uint32_t fastCode4FromSigns(std::uint32_t sgn) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    const std::int32_t hi = static_cast<std::int32_t>((sgn >> 7u) & 0x01010101u);
+    return static_cast<std::uint32_t>(rocm_integer_contract::signedDot4(hi, 0x08040201, 0));
+#else
+    return ((sgn >> 7) & 1u) | (((sgn >> 15) & 1u) << 1) |
+           (((sgn >> 23) & 1u) << 2) | (((sgn >> 31) & 1u) << 3);
+#endif
+}
+
+/**
+ * @brief 2-instruction canonical preparedHalfBits for inputs proved non-NaN by caller
+ *        (`(sb_d & 0x7FFFu) <= 0x7C00u` checked once per wave outside the hot loop).
+ */
+__device__ __forceinline__ std::uint16_t fastPreparedHalfBitsNonNaN(float value) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    const std::uint16_t bits = __half_as_ushort(__float2half_rn(value));
+    return (bits == 0x8000u) ? std::uint16_t{0} : bits;
+#else
+    return ::llaminar2::native_quantised_superblock::preparedHalfBits(value);
+#endif
+}
+
+/**
+ * @brief 19-instruction 4-byte-parallel v_perm_b32 unpack for 16 Q2_0 weights (4 bytes -> 4 int8x4 words).
+ *
+ * Maps each 2-bit code {0,1,2,3} -> {-1,0,1,2} ({0xFF,0x00,0x01,0x02}) and performs a 4x4 byte transpose,
+ * bit-identical to the scalar per-byte shift/mask/add/xor sequence for all 2^32 inputs.
+ */
+__device__ __forceinline__ void fastDecodeQ2_0Word(
+    std::uint32_t w,
+    std::int32_t& q0, std::int32_t& q1, std::int32_t& q2, std::int32_t& q3) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr std::uint32_t kMap = 0x020100FFu;
+    const std::uint32_t p0 = __builtin_amdgcn_perm(0u, kMap, w & 0x03030303u);
+    const std::uint32_t p1 = __builtin_amdgcn_perm(0u, kMap, (w >> 2u) & 0x03030303u);
+    const std::uint32_t p2 = __builtin_amdgcn_perm(0u, kMap, (w >> 4u) & 0x03030303u);
+    const std::uint32_t p3 = __builtin_amdgcn_perm(0u, kMap, (w >> 6u) & 0x03030303u);
+    const std::uint32_t t01_lo = __builtin_amdgcn_perm(p1, p0, 0x05010400u);
+    const std::uint32_t t01_hi = __builtin_amdgcn_perm(p1, p0, 0x07030602u);
+    const std::uint32_t t23_lo = __builtin_amdgcn_perm(p3, p2, 0x05010400u);
+    const std::uint32_t t23_hi = __builtin_amdgcn_perm(p3, p2, 0x07030602u);
+    q0 = static_cast<std::int32_t>(__builtin_amdgcn_perm(t23_lo, t01_lo, 0x05040100u));
+    q1 = static_cast<std::int32_t>(__builtin_amdgcn_perm(t23_lo, t01_lo, 0x07060302u));
+    q2 = static_cast<std::int32_t>(__builtin_amdgcn_perm(t23_hi, t01_hi, 0x05040100u));
+    q3 = static_cast<std::int32_t>(__builtin_amdgcn_perm(t23_hi, t01_hi, 0x07060302u));
+#else
+    auto dec = [&](unsigned g) -> std::int32_t {
+        const std::uint32_t bv = (w >> (g * 8u)) & 0xFFu;
+        const std::uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+        return static_cast<std::int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+    };
+    q0 = dec(0u); q1 = dec(1u); q2 = dec(2u); q3 = dec(3u);
+#endif
+}
+
 /** @brief Exact byte footprint of codebook CB's IQ lookup grid (0 for non-IQ-grid codebooks). */
 template<std::uint8_t CB>
 __device__ __host__ constexpr unsigned fastIQGridBytes() noexcept
@@ -109,6 +210,59 @@ __device__ __forceinline__ void fastStageIQGridToLds(
         (void)decoder; (void)dst_lds; (void)tid;
     }
 }
+
+
+/** @brief 512-thread split global-load / LDS-store packet to overlap IQ-grid staging inside TopK512. */
+template<std::uint8_t CB>
+struct FastIQGridPreload512 {
+    int4 v0{}, v1{};
+    std::uint64_t u64 = 0ull;
+    std::uint32_t u32 = 0u;
+
+    __device__ __forceinline__ void issue(const rocm_q8_residual::NativeDecoder& decoder, unsigned t512) {
+        if constexpr (CB == 11u) {
+            u32 = globalWeight<std::uint32_t>(decoder.d_iq3s_grid + t512);
+        } else if constexpr (CB == 12u) {
+            if (t512 < 256u) u32 = globalWeight<std::uint32_t>(decoder.d_iq3xxs_grid + t512);
+        } else if constexpr (CB == 13u) {
+            v0 = globalWeight<int4>(reinterpret_cast<const int4*>(decoder.d_iq2s_grid) + t512);
+        } else if constexpr (CB == 14u) {
+            u64 = globalWeight<std::uint64_t>(decoder.d_iq2xs_grid + t512);
+        } else if constexpr (CB == 15u) {
+            if (t512 < 256u) u64 = globalWeight<std::uint64_t>(decoder.d_iq2xxs_grid + t512);
+        } else if constexpr (CB == 16u || CB == 17u) {
+            const auto* src4 = reinterpret_cast<const int4*>(decoder.d_iq1s_grid);
+            v0 = globalWeight<int4>(src4 + t512);
+            v1 = globalWeight<int4>(src4 + t512 + 512u);
+        } else {
+            (void)decoder; (void)t512;
+        }
+    }
+
+    __device__ __forceinline__ void store(LdsPtr<unsigned char> dst_lds, unsigned t512) const {
+        if constexpr (CB == 11u) {
+            reinterpret_cast<LdsPtr<std::uint32_t>>(dst_lds)[t512] = u32;
+        } else if constexpr (CB == 12u) {
+            if (t512 < 256u) reinterpret_cast<LdsPtr<std::uint32_t>>(dst_lds)[t512] = u32;
+        } else if constexpr (CB == 13u) {
+            auto* dst4 = reinterpret_cast<LdsPtr<RawInt4>>(dst_lds);
+            RawInt4 r; r[0] = v0.x; r[1] = v0.y; r[2] = v0.z; r[3] = v0.w;
+            dst4[t512] = r;
+        } else if constexpr (CB == 14u) {
+            reinterpret_cast<LdsPtr<std::uint64_t>>(dst_lds)[t512] = u64;
+        } else if constexpr (CB == 15u) {
+            if (t512 < 256u) reinterpret_cast<LdsPtr<std::uint64_t>>(dst_lds)[t512] = u64;
+        } else if constexpr (CB == 16u || CB == 17u) {
+            auto* dst4 = reinterpret_cast<LdsPtr<RawInt4>>(dst_lds);
+            RawInt4 r0; r0[0] = v0.x; r0[1] = v0.y; r0[2] = v0.z; r0[3] = v0.w;
+            RawInt4 r1; r1[0] = v1.x; r1[1] = v1.y; r1[2] = v1.z; r1[3] = v1.w;
+            dst4[t512] = r0;
+            dst4[t512 + 512u] = r1;
+        } else {
+            (void)dst_lds; (void)t512;
+        }
+    }
+};
 
 /**
  * @brief Exact block contribution using AS3 LDS IQ-grid table (when non-null), 6-op v_perm_b32
@@ -166,7 +320,7 @@ __device__ __forceinline__ float fastBlockContributionOptimized(
                 ? lds_grid32[idx]
                 : decoder.template iq3_grid_lookup<CB>(idx);
             const std::uint32_t nibble = (signs32 >> (g * 4u)) & 0x0Fu;
-            const std::uint32_t signed4 = (CB == 12u)
+            const std::uint32_t signed4 = (CB == 12u || CB == 11u)
                 ? fastIQApplySigns4NonZero(grid4, nibble)
                 : decoder.iq_apply_signs_4(grid4, static_cast<std::uint8_t>(nibble));
             dot_lo = rocm_integer_contract::signedDot4(a32[g], static_cast<std::int32_t>(signed4), dot_lo);
@@ -193,11 +347,11 @@ __device__ __forceinline__ float fastBlockContributionOptimized(
                 : decoder.template iq2_grid_lookup<CB>(idx);
             const std::uint32_t signs = (signs32 >> (l * 8u)) & 0xFFu;
             const std::int32_t w0 = static_cast<std::int32_t>(
-                (CB == 13u)
+                (CB == 13u || CB == 14u || CB == 15u)
                     ? fastIQApplySigns4NonZero(static_cast<std::uint32_t>(grid8), signs & 0x0Fu)
                     : decoder.iq_apply_signs_4(static_cast<std::uint32_t>(grid8), static_cast<std::uint8_t>(signs & 0x0Fu)));
             const std::int32_t w1 = static_cast<std::int32_t>(
-                (CB == 13u)
+                (CB == 13u || CB == 14u || CB == 15u)
                     ? fastIQApplySigns4NonZero(static_cast<std::uint32_t>(grid8 >> 32), signs >> 4)
                     : decoder.iq_apply_signs_4(static_cast<std::uint32_t>(grid8 >> 32), static_cast<std::uint8_t>(signs >> 4)));
             if constexpr (Traits::is_dual_scale) {
@@ -289,6 +443,75 @@ __device__ __forceinline__ float fastBlockContributionOptimized(
  * Keeps two block operands in flight for payload sizes <= 24 B (every quantized codebook except
  * Q8_0, where 1-in-flight already saturates HBM2 at 2048 B/wave and preserves <= 60 VGPRs).
  */
+
+/** @brief Compact single-copy cold fallback loop when dynamic LDS IQ-grid staging does not fit. */
+template<std::uint8_t CB>
+__device__ __forceinline__ float fastCompactPartitionColdGlobalGrid(
+    rocm_q8_residual::NativeDecoder& decoder,
+    const std::uint8_t* payload,
+    const std::uint16_t* scales,
+    const std::uint16_t* mins,
+    const std::uint32_t* emins,
+    std::uint8_t metadata_layout,
+    unsigned col,
+    unsigned N,
+    unsigned b_first,
+    unsigned b_last,
+    LdsPtr<const FastQ8Block48> q8_lds)
+{
+    float acc = 0.0f;
+    const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
+                                   NativeQuantisedMetadataRepresentation::SuperblockCoded);
+    const unsigned sb_phase = waveUniform(coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
+    const unsigned bit_shift = waveUniform(coded ? nativeQuantisedLayoutCodeBitShift(metadata_layout) : 0u);
+    const auto pay_v = full_hc_native::makeSlcBufferView(payload);
+    const auto sc_v = full_hc_native::makeSlcBufferView(scales);
+    const auto mn_v = full_hc_native::makeSlcBufferView(mins);
+#pragma unroll 1
+    for (unsigned b = b_first; b < b_last; ++b) {
+        if constexpr (CB == 13u) {
+            const std::uint32_t lin = b * N + col;
+            const std::uint64_t r64 = fastSlcBufLoadU64Unaligned(pay_v, lin * 9u);
+            const std::uint8_t b8 = fastSlcBufLoadU8(pay_v, lin * 9u + 8u);
+            const std::uint16_t p = coded
+                ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t((b + sb_phase) >> 3) * N + col)
+                : full_hc_native::slcBufLoadU16(sc_v, lin << 1);
+            const std::uint16_t s = coded
+                ? (bit_shift == 0u
+                    ? static_cast<std::uint16_t>(fastSlcBufLoadU8(sc_v, lin))
+                    : static_cast<std::uint16_t>((full_hc_native::slcBufLoadU16(sc_v, lin) >> bit_shift) & 0xFFu))
+                : full_hc_native::slcBufLoadU16(mn_v, lin << 1);
+            FastBlockOperand<13u> op{};
+            op.words[0] = static_cast<std::uint32_t>(r64);
+            op.words[1] = static_cast<std::uint32_t>(r64 >> 32);
+            op.words[2] = static_cast<std::uint32_t>(b8);
+            op.scale_pair = std::uint32_t(p) | (std::uint32_t(s) << 16);
+            acc = rocm_native_quantised_accumulate_rn(acc, fastBlockContributionOptimized<13u, false>(decoder, op, q8_lds + b, nullptr));
+        } else if constexpr (CB == 15u) {
+            const std::uint32_t lin = b * N + col;
+            const std::uint64_t r64 = full_hc_native::slcBufLoadU64(pay_v, lin * 8u);
+            const std::uint32_t sgn = static_cast<std::uint32_t>(r64 >> 32);
+            const std::uint16_t p = coded
+                ? ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<15u>(
+                      fastCode4FromSigns(sgn),
+                      full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t((b + sb_phase) >> 3) * N + col)).primary
+                : full_hc_native::slcBufLoadU16(sc_v, lin << 1);
+            FastBlockOperand<15u> op{};
+            op.words[0] = static_cast<std::uint32_t>(r64);
+            op.words[1] = sgn;
+            op.scale_pair = std::uint32_t(p);
+            acc = rocm_native_quantised_accumulate_rn(acc, fastBlockContributionOptimized<15u, false>(decoder, op, q8_lds + b, nullptr));
+        } else {
+            (void)coded; (void)sb_phase; (void)bit_shift; (void)pay_v; (void)sc_v; (void)mn_v;
+            const auto cur = fastPreloadBlockPtr<CB, false>(
+                payload, scales, mins, emins, metadata_layout, b, col, N, 0u);
+            acc = rocm_native_quantised_accumulate_rn(
+                acc, fastBlockContributionOptimized<CB, false>(decoder, cur, q8_lds + b, nullptr));
+        }
+    }
+    return acc;
+}
+
 template<std::uint8_t CB, bool UseLdsIQGrid = false>
 __device__ __forceinline__ float fastCompactPartitionPipelined(
     rocm_q8_residual::NativeDecoder& decoder,
@@ -318,17 +541,18 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
         // Hoisted superblock + NT 16B payload + branch-free 2-in-flight ping-pong for IQ4_XS (vmcnt(2)).
         const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
                                        NativeQuantisedMetadataRepresentation::SuperblockCoded);
-        if (__builtin_expect(coded && (b_last - b_first) <= 8u, 1)) {
+        if (__builtin_expect(coded && waveUniform((b_last - b_first) == 5u), 1)) {
             const auto pay_view = full_hc_native::makeSlcBufferView(payload);
             const auto sc_view = full_hc_native::makeSlcBufferView(scales);
             const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
             const unsigned bit_shift = waveUniform(nativeQuantisedLayoutCodeBitShift(metadata_layout));
             const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
-            const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
+            const unsigned sb_idx_end = (b_first + 4u + sb_phase) >> 3;
             const std::uint16_t sb_d0 = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
             const std::uint16_t sb_d1 = (sb_idx_end != sb_idx0)
                 ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col)
                 : sb_d0;
+            const std::uint32_t sb_d01 = std::uint32_t(sb_d0) | (std::uint32_t(sb_d1) << 16);
             const auto load_iq4xs = [&](unsigned bk, int4& w, std::uint16_t& c16) {
                 const std::uint32_t lin = bk * N + col;
                 w = full_hc_native::slcBufLoadInt4(pay_view, lin * 16u);
@@ -336,40 +560,57 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
                 c16 = full_hc_native::slcBufLoadU16(sc_view, bit >> 3);
             };
             const auto consume_iq4xs = [&](unsigned bk, int4 w, std::uint16_t c16) -> float {
-                const std::size_t lin = std::size_t(bk) * N + col;
-                const unsigned b_sh = static_cast<unsigned>((std::size_t(bit_shift) + lin * 6u) & 7u);
-                const std::uint16_t code6 = static_cast<std::uint16_t>((c16 >> b_sh) & 0x3Fu);
-                const std::uint16_t sb_d = (((bk + sb_phase) >> 3) == sb_idx0) ? sb_d0 : sb_d1;
+                const std::uint32_t lin = bk * N + col;
+                const unsigned b_sh = (bit_shift + lin * 6u) & 7u;
+                const std::uint32_t code6 = (std::uint32_t(c16) >> b_sh) & 0x3Fu;
+                const std::uint32_t sb_d = ((((bk + sb_phase) >> 3) == sb_idx0) ? sb_d01 : (sb_d01 >> 16)) & 0xFFFFu;
                 FastBlockOperand<24u> op{};
                 op.words[0] = static_cast<std::uint32_t>(w.x);
                 op.words[1] = static_cast<std::uint32_t>(w.y);
                 op.words[2] = static_cast<std::uint32_t>(w.z);
                 op.words[3] = static_cast<std::uint32_t>(w.w);
-                op.scale_pair = std::uint32_t(sb_d) | (std::uint32_t(code6) << 16);
+                op.scale_pair = sb_d | (code6 << 16);
                 return fastBlockContributionOptimized<24u, false>(decoder, op, q8_lds + bk, nullptr);
             };
             int4 w0{}, w1{};
             std::uint16_t c0 = 0u, c1 = 0u;
-            load_iq4xs(b_first, w0, c0);
-            unsigned b = b_first;
-#pragma unroll 1
-            for (; b + 2u < b_last; b += 2u) {
-                load_iq4xs(b + 1u, w1, c1);
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b, w0, c0));
-                load_iq4xs(b + 2u, w0, c0);
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b + 1u, w1, c1));
-            }
-            const bool has1 = (b + 1u < b_last);
-            if (has1) load_iq4xs(b + 1u, w1, c1);
-            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b, w0, c0));
-            if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b + 1u, w1, c1));
+            load_iq4xs(b_first + 0u, w0, c0);
+            load_iq4xs(b_first + 1u, w1, c1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 0u, w0, c0));
+            load_iq4xs(b_first + 2u, w0, c0);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 1u, w1, c1));
+            load_iq4xs(b_first + 3u, w1, c1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 2u, w0, c0));
+            load_iq4xs(b_first + 4u, w0, c0);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 3u, w1, c1));
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 4u, w0, c0));
         } else {
+            const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+            const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+            const auto mn_view = full_hc_native::makeSlcBufferView(mins);
+            const unsigned sb_phase = waveUniform(coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
+            const unsigned bit_shift = waveUniform(coded ? nativeQuantisedLayoutCodeBitShift(metadata_layout) : 0u);
 #pragma unroll 1
             for (unsigned b = b_first; b < b_last; ++b) {
-                const auto cur = fastPreloadBlockPtr<24u, false, true>(
-                    payload, scales, mins, emins, metadata_layout, b, col, N, 0u);
+                const std::uint32_t lin = b * N + col;
+                const int4 w = full_hc_native::slcBufLoadInt4(pay_view, lin * 16u);
+                std::uint16_t p = 0u, s = 0u;
+                if (coded) {
+                    p = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t((b + sb_phase) >> 3) * N + col);
+                    const std::uint32_t bit = bit_shift + lin * 6u;
+                    s = static_cast<std::uint16_t>((full_hc_native::slcBufLoadU16(sc_view, bit >> 3) >> (bit & 7u)) & 0x3Fu);
+                } else {
+                    p = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+                    s = full_hc_native::slcBufLoadU16(mn_view, lin << 1);
+                }
+                FastBlockOperand<24u> op{};
+                op.words[0] = static_cast<std::uint32_t>(w.x);
+                op.words[1] = static_cast<std::uint32_t>(w.y);
+                op.words[2] = static_cast<std::uint32_t>(w.z);
+                op.words[3] = static_cast<std::uint32_t>(w.w);
+                op.scale_pair = std::uint32_t(p) | (std::uint32_t(s) << 16);
                 acc = rocm_native_quantised_accumulate_rn(
-                    acc, fastBlockContributionOptimized<24u, false>(decoder, cur, q8_lds + b, nullptr));
+                    acc, fastBlockContributionOptimized<24u, false>(decoder, op, q8_lds + b, nullptr));
             }
         }
     } else if constexpr (CB == 8u) {
@@ -418,11 +659,13 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
         acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b, ql0, qh0, pr0, sc0));
         if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b + 1u, ql1, qh1, pr1, sc1));
     } else if constexpr (CB == 12u) {
-        // Hoisted superblock + zero-code-plane + branch-free 2-in-flight ping-pong for IQ3_XXS (vmcnt(2)).
+        // IQ3_XXS (12 B/blk, code4 in sign parity bits): hoisted superblock d + wave-uniform no_nan
+        // check OUTSIDE the hot loop + 3-insn dot4 code4 + branch-free 2-in-flight slcBufLoad.
         const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
                                        NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        bool done_fast = false;
         if (__builtin_expect(coded && (b_last - b_first) <= 8u, 1)) {
-            const auto pay_view = full_hc_native::makeSlcBufferView(payload);
             const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
             const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
             const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
@@ -430,46 +673,544 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
             const std::uint16_t sb_d1 = (sb_idx_end != sb_idx0)
                 ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col)
                 : sb_d0;
-            const auto load_iq3xxs = [&](unsigned bk, uint2& idx, std::uint32_t& sgn) {
-                const uint3 raw = full_hc_native::slcBufLoadUint3(pay_view, (bk * N + col) * 12u);
-                idx.x = raw.x;
-                idx.y = raw.y;
-                sgn = raw.z;
-            };
-            const auto consume_iq3xxs = [&](unsigned bk, uint2 idx, std::uint32_t sgn) -> float {
-                const std::uint32_t code4 = ((sgn >> 7) & 1u) | (((sgn >> 15) & 1u) << 1) |
-                                            (((sgn >> 23) & 1u) << 2) | (((sgn >> 31) & 1u) << 3);
-                const std::uint16_t sb_d = (((bk + sb_phase) >> 3) == sb_idx0) ? sb_d0 : sb_d1;
-                const auto meta = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<12u>(code4, sb_d);
+            uint3 r0 = full_hc_native::slcBufLoadUint3(pay_view, (b_first * N + col) * 12u);
+            const bool no_nan = waveUniform(
+                __ballot(((sb_d0 & 0x7FFFu) > 0x7C00u) || ((sb_d1 & 0x7FFFu) > 0x7C00u)) == 0ull);
+            if (__builtin_expect(no_nan, 1)) {
+                const float d0_f = ::llaminar2::native_quantised_superblock::halfBitsToFloat(sb_d0);
+                const float d1_f = ::llaminar2::native_quantised_superblock::halfBitsToFloat(sb_d1);
+                const auto consume_iq3xxs = [&](unsigned bk, uint3 raw) -> float {
+                    const std::uint32_t code4 = fastCode4FromSigns(raw.z);
+                    const float d_f = (((bk + sb_phase) >> 3) == sb_idx0) ? d0_f : d1_f;
+                    const std::uint16_t pri = fastPreparedHalfBitsNonNaN((d_f * (0.5f + static_cast<float>(code4))) * 0.5f);
+                    FastBlockOperand<12u> op{};
+                    op.words[0] = raw.x; op.words[1] = raw.y; op.words[2] = raw.z;
+                    op.scale_pair = std::uint32_t(pri);
+                    return fastBlockContributionOptimized<12u, UseLdsIQGrid>(decoder, op, q8_lds + bk, iq_grid_lds);
+                };
+                if (__builtin_expect(waveUniform((b_last - b_first) == 5u), 1)) {
+                    const std::uint32_t st = N * 12u;
+                    const std::uint32_t o0 = (b_first * N + col) * 12u;
+                    const uint3 r1 = full_hc_native::slcBufLoadUint3(pay_view, o0 + st);
+                    const uint3 r2 = full_hc_native::slcBufLoadUint3(pay_view, o0 + 2u * st);
+                    const uint3 r3 = full_hc_native::slcBufLoadUint3(pay_view, o0 + 3u * st);
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b_first + 0u, r0));
+                    r0 = full_hc_native::slcBufLoadUint3(pay_view, o0 + 4u * st);
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b_first + 1u, r1));
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b_first + 2u, r2));
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b_first + 3u, r3));
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b_first + 4u, r0));
+                    done_fast = true;
+                }
+            }
+        }
+        if (__builtin_expect(!done_fast, 0)) {
+            const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+            const unsigned sb_phase = waveUniform(coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
+#pragma unroll 1
+            for (unsigned b = b_first; b < b_last; ++b) {
+                const std::uint32_t lin = b * N + col;
+                const uint3 raw = full_hc_native::slcBufLoadUint3(pay_view, lin * 12u);
+                std::uint16_t pri = 0u;
+                if (coded) {
+                    const unsigned sb_idx = (b + sb_phase) >> 3;
+                    const std::uint16_t sb_d = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx) * N + col);
+                    pri = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<12u>(fastCode4FromSigns(raw.z), sb_d).primary;
+                } else {
+                    pri = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+                }
                 FastBlockOperand<12u> op{};
-                op.words[0] = idx.x;
-                op.words[1] = idx.y;
-                op.words[2] = sgn;
-                op.scale_pair = std::uint32_t(meta.primary);
-                return fastBlockContributionOptimized<12u, UseLdsIQGrid>(decoder, op, q8_lds + bk, iq_grid_lds);
+                op.words[0] = raw.x; op.words[1] = raw.y; op.words[2] = raw.z;
+                op.scale_pair = std::uint32_t(pri);
+                acc = rocm_native_quantised_accumulate_rn(
+                    acc, fastBlockContributionOptimized<12u, UseLdsIQGrid>(decoder, op, q8_lds + b, iq_grid_lds));
+            }
+        }
+    } else if constexpr (CB == 15u) {
+        // IQ2_XXS (8 B/blk, code4 in sign parity bits): hoisted superblock d + wave-uniform no_nan
+        // outside loop + 3-insn dot4 code4 + all-5-in-flight batch preload for len==5 (1 HBM2 RTT!).
+        // Compact: len != 5 shares the single general fallback loop (saves ~2.5 KB .text for L1I!).
+        const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
+                                       NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        bool done_fast = false;
+        if (__builtin_expect(coded && (b_last - b_first) <= 8u, 1)) {
+            const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
+            const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
+            const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
+            const std::uint16_t sb_d0 = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
+            const std::uint16_t sb_d1 = (sb_idx_end != sb_idx0)
+                ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col)
+                : sb_d0;
+            if (__builtin_expect(waveUniform((b_last - b_first) == 5u), 1)) {
+                const std::uint32_t st = N * 8u;
+                const std::uint32_t o0 = (b_first * N + col) * 8u;
+                const std::uint64_t r0 = full_hc_native::slcBufLoadU64(pay_view, o0);
+                const std::uint64_t r1 = full_hc_native::slcBufLoadU64(pay_view, o0 + st);
+                const std::uint64_t r2 = full_hc_native::slcBufLoadU64(pay_view, o0 + 2u * st);
+                const std::uint64_t r3 = full_hc_native::slcBufLoadU64(pay_view, o0 + 3u * st);
+                const std::uint64_t r4 = full_hc_native::slcBufLoadU64(pay_view, o0 + 4u * st);
+                const bool no_nan = waveUniform(
+                    __ballot(((sb_d0 & 0x7FFFu) > 0x7C00u) || ((sb_d1 & 0x7FFFu) > 0x7C00u)) == 0ull);
+                if (__builtin_expect(no_nan, 1)) {
+                    const float d0_f = ::llaminar2::native_quantised_superblock::halfBitsToFloat(sb_d0);
+                    const float d1_f = ::llaminar2::native_quantised_superblock::halfBitsToFloat(sb_d1);
+                    const auto cons = [&](unsigned bk, std::uint64_t raw) -> float {
+                        const std::uint32_t w0 = static_cast<std::uint32_t>(raw);
+                        const std::uint32_t sgn = static_cast<std::uint32_t>(raw >> 32);
+                        const std::uint32_t code4 = fastCode4FromSigns(sgn);
+                        const float d_f = (((bk + sb_phase) >> 3) == sb_idx0) ? d0_f : d1_f;
+                        const std::uint16_t pri = fastPreparedHalfBitsNonNaN((d_f * (0.5f + static_cast<float>(code4))) * 0.25f);
+                        FastBlockOperand<15u> op{};
+                        op.words[0] = w0; op.words[1] = sgn;
+                        op.scale_pair = std::uint32_t(pri);
+                        return fastBlockContributionOptimized<15u, UseLdsIQGrid>(decoder, op, q8_lds + bk, iq_grid_lds);
+                    };
+                    acc = rocm_native_quantised_accumulate_rn(acc, cons(b_first + 0u, r0));
+                    acc = rocm_native_quantised_accumulate_rn(acc, cons(b_first + 1u, r1));
+                    acc = rocm_native_quantised_accumulate_rn(acc, cons(b_first + 2u, r2));
+                    acc = rocm_native_quantised_accumulate_rn(acc, cons(b_first + 3u, r3));
+                    acc = rocm_native_quantised_accumulate_rn(acc, cons(b_first + 4u, r4));
+                    done_fast = true;
+                }
+            }
+        }
+        if (__builtin_expect(!done_fast, 0)) {
+            const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+            const unsigned sb_phase = waveUniform(coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
+#pragma unroll 1
+            for (unsigned b = b_first; b < b_last; ++b) {
+                const std::uint32_t lin = b * N + col;
+                const std::uint64_t raw = full_hc_native::slcBufLoadU64(pay_view, lin * 8u);
+                const std::uint32_t w0 = static_cast<std::uint32_t>(raw);
+                const std::uint32_t sgn = static_cast<std::uint32_t>(raw >> 32);
+                std::uint16_t pri = 0u;
+                if (coded) {
+                    const unsigned sb_idx = (b + sb_phase) >> 3;
+                    const std::uint16_t sb_d = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx) * N + col);
+                    pri = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<15u>(fastCode4FromSigns(sgn), sb_d).primary;
+                } else {
+                    pri = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+                }
+                FastBlockOperand<15u> op{};
+                op.words[0] = w0; op.words[1] = sgn;
+                op.scale_pair = std::uint32_t(pri);
+                acc = rocm_native_quantised_accumulate_rn(
+                    acc, fastBlockContributionOptimized<15u, UseLdsIQGrid>(decoder, op, q8_lds + b, iq_grid_lds));
+            }
+        }
+    } else if constexpr (CB == 14u) {
+        // IQ2_XS (9 B/blk, code8 in parity bits + byte[4] upper nibble): hoisted d + wave-uniform no_nan
+        // outside loop + 3-insn dot4 code4 + 3-in-flight slcBufLoad for len>=3 (1-RTT tail!).
+        const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
+                                       NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        bool done_fast = false;
+        if (__builtin_expect(coded && (b_last - b_first) <= 8u, 1)) {
+            const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
+            const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
+            const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
+            const std::uint16_t sb_d0 = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
+            const std::uint16_t sb_d1 = (sb_idx_end != sb_idx0)
+                ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col)
+                : sb_d0;
+            const auto load_iq2xs = [&](unsigned bk, std::uint64_t& r64, std::uint8_t& b8) {
+                const std::uint32_t off = (bk * N + col) * 9u;
+                r64 = fastSlcBufLoadU64Unaligned(pay_view, off);
+                b8 = fastSlcBufLoadU8(pay_view, off + 8u);
             };
-            uint2 idx0{}, idx1{};
-            std::uint32_t sgn0 = 0u, sgn1 = 0u;
-            load_iq3xxs(b_first, idx0, sgn0);
+            std::uint64_t r0 = 0ull, r1 = 0ull, r2 = 0ull;
+            std::uint8_t t0 = 0u, t1 = 0u, t2 = 0u;
+            load_iq2xs(b_first, r0, t0);
+            const bool no_nan = waveUniform(
+                __ballot(((sb_d0 & 0x7FFFu) > 0x7C00u) || ((sb_d1 & 0x7FFFu) > 0x7C00u)) == 0ull);
+            if (__builtin_expect(no_nan, 1)) {
+                const float d0_f = ::llaminar2::native_quantised_superblock::halfBitsToFloat(sb_d0);
+                const float d1_f = ::llaminar2::native_quantised_superblock::halfBitsToFloat(sb_d1);
+                const auto consume_iq2xs = [&](unsigned bk, std::uint64_t r64, std::uint8_t b8) -> float {
+                    const std::uint32_t w0 = static_cast<std::uint32_t>(r64);
+                    const std::uint32_t w1 = static_cast<std::uint32_t>(r64 >> 32);
+                    const std::uint32_t w2 = static_cast<std::uint32_t>(b8);
+                    const std::uint32_t sgn = (w1 >> 8) | (w2 << 24);
+                    const std::uint32_t c_lo = fastCode4FromSigns(sgn);
+                    const std::uint32_t c_hi = (w1 >> 4) & 0xFu;
+                    const float d_f = (((bk + sb_phase) >> 3) == sb_idx0) ? d0_f : d1_f;
+                    const std::uint16_t pri = fastPreparedHalfBitsNonNaN((d_f * (0.5f + static_cast<float>(c_lo))) * 0.25f);
+                    const std::uint16_t sec = fastPreparedHalfBitsNonNaN((d_f * (0.5f + static_cast<float>(c_hi))) * 0.25f);
+                    FastBlockOperand<14u> op{};
+                    op.words[0] = w0; op.words[1] = w1; op.words[2] = w2;
+                    op.scale_pair = std::uint32_t(pri) | (std::uint32_t(sec) << 16);
+                    return fastBlockContributionOptimized<14u, UseLdsIQGrid>(decoder, op, q8_lds + bk, iq_grid_lds);
+                };
+                if (__builtin_expect(waveUniform((b_last - b_first) == 5u), 1)) {
+                    std::uint64_t r3 = 0ull, r4 = 0ull;
+                    std::uint8_t t3 = 0u, t4 = 0u;
+                    load_iq2xs(b_first + 1u, r1, t1);
+                    load_iq2xs(b_first + 2u, r2, t2);
+                    load_iq2xs(b_first + 3u, r3, t3);
+                    load_iq2xs(b_first + 4u, r4, t4);
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2xs(b_first + 0u, r0, t0));
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2xs(b_first + 1u, r1, t1));
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2xs(b_first + 2u, r2, t2));
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2xs(b_first + 3u, r3, t3));
+                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2xs(b_first + 4u, r4, t4));
+                    done_fast = true;
+                }
+            }
+        }
+        if (__builtin_expect(!done_fast, 0)) {
+            const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+            const auto mn_view = full_hc_native::makeSlcBufferView(mins);
+            const unsigned sb_phase = waveUniform(coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
+#pragma unroll 1
+            for (unsigned b = b_first; b < b_last; ++b) {
+                const std::uint32_t lin = b * N + col;
+                const std::uint32_t off = lin * 9u;
+                const std::uint64_t r64 = fastSlcBufLoadU64Unaligned(pay_view, off);
+                const std::uint8_t b8 = fastSlcBufLoadU8(pay_view, off + 8u);
+                const std::uint32_t w0 = static_cast<std::uint32_t>(r64);
+                const std::uint32_t w1 = static_cast<std::uint32_t>(r64 >> 32);
+                const std::uint32_t w2 = static_cast<std::uint32_t>(b8);
+                std::uint32_t sp = 0u;
+                if (coded) {
+                    const unsigned sb_idx = (b + sb_phase) >> 3;
+                    const std::uint16_t sb_d = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx) * N + col);
+                    const std::uint32_t sgn = (w1 >> 8) | (w2 << 24);
+                    const std::uint32_t code8 = fastCode4FromSigns(sgn) | (w1 & 0xF0u);
+                    const auto meta = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<14u>(code8, sb_d);
+                    sp = std::uint32_t(meta.primary) | (std::uint32_t(meta.secondary) << 16);
+                } else {
+                    const std::uint16_t p = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+                    const std::uint16_t s = full_hc_native::slcBufLoadU16(mn_view, lin << 1);
+                    sp = std::uint32_t(p) | (std::uint32_t(s) << 16);
+                }
+                FastBlockOperand<14u> op{};
+                op.words[0] = w0; op.words[1] = w1; op.words[2] = w2;
+                op.scale_pair = sp;
+                acc = rocm_native_quantised_accumulate_rn(
+                    acc, fastBlockContributionOptimized<14u, UseLdsIQGrid>(decoder, op, q8_lds + b, iq_grid_lds));
+            }
+        }
+    } else if constexpr (CB == 13u) {
+        // IQ2_S (9 B/blk + 8-bit source-scale code plane): hoisted superblock d + 3-in-flight slcBufLoad,
+        // byte load when bit_shift==0 (eliminates cross-line U16 touch at lane 31), ZERO flat_load.
+        const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
+                                       NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+        if (__builtin_expect(coded && waveUniform((b_last - b_first) == 5u) &&
+                             waveUniform(nativeQuantisedLayoutCodeBitShift(metadata_layout) == 0u), 1)) {
+            const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
+            const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
+            const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
+            const std::uint16_t sb_d0 = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
+            const std::uint16_t sb_d1 = (sb_idx_end != sb_idx0)
+                ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col)
+                : sb_d0;
+            const auto load_iq2s = [&](unsigned bk, std::uint64_t& r64, std::uint8_t& b8, std::uint8_t& c8) {
+                const std::uint32_t lin = bk * N + col;
+                const std::uint32_t off = lin * 9u;
+                r64 = fastSlcBufLoadU64Unaligned(pay_view, off);
+                b8 = fastSlcBufLoadU8(pay_view, off + 8u);
+                c8 = fastSlcBufLoadU8(sc_view, lin);
+            };
+            const auto consume_iq2s = [&](unsigned bk, std::uint64_t r64, std::uint8_t b8, std::uint8_t c8) -> float {
+                const std::uint16_t sb_d = (((bk + sb_phase) >> 3) == sb_idx0) ? sb_d0 : sb_d1;
+                FastBlockOperand<13u> op{};
+                op.words[0] = static_cast<std::uint32_t>(r64);
+                op.words[1] = static_cast<std::uint32_t>(r64 >> 32);
+                op.words[2] = static_cast<std::uint32_t>(b8);
+                op.scale_pair = std::uint32_t(sb_d) | (std::uint32_t(c8) << 16);
+                return fastBlockContributionOptimized<13u, UseLdsIQGrid>(decoder, op, q8_lds + bk, iq_grid_lds);
+            };
+            std::uint64_t r0 = 0ull, r1 = 0ull;
+            std::uint8_t t0 = 0u, t1 = 0u, c0 = 0u, c1 = 0u;
+            load_iq2s(b_first + 0u, r0, t0, c0);
+            load_iq2s(b_first + 1u, r1, t1, c1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2s(b_first + 0u, r0, t0, c0));
+            load_iq2s(b_first + 2u, r0, t0, c0);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2s(b_first + 1u, r1, t1, c1));
+            load_iq2s(b_first + 3u, r1, t1, c1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2s(b_first + 2u, r0, t0, c0));
+            load_iq2s(b_first + 4u, r0, t0, c0);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2s(b_first + 3u, r1, t1, c1));
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq2s(b_first + 4u, r0, t0, c0));
+        } else {
+            const auto mn_view = full_hc_native::makeSlcBufferView(mins);
+            const unsigned sb_phase = waveUniform(coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
+            const unsigned bit_shift = waveUniform(coded ? nativeQuantisedLayoutCodeBitShift(metadata_layout) : 0u);
+#pragma unroll 1
+            for (unsigned b = b_first; b < b_last; ++b) {
+                const std::uint32_t lin = b * N + col;
+                const std::uint32_t off = lin * 9u;
+                const std::uint64_t r64 = fastSlcBufLoadU64Unaligned(pay_view, off);
+                const std::uint8_t b8 = fastSlcBufLoadU8(pay_view, off + 8u);
+                std::uint16_t p = 0u, s = 0u;
+                if (coded) {
+                    const unsigned sb_idx = (b + sb_phase) >> 3;
+                    p = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx) * N + col);
+                    s = (bit_shift == 0u ? static_cast<std::uint16_t>(fastSlcBufLoadU8(sc_view, lin)) : static_cast<std::uint16_t>((full_hc_native::slcBufLoadU16(sc_view, lin) >> bit_shift) & 0xFFu));
+                } else {
+                    p = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+                    s = full_hc_native::slcBufLoadU16(mn_view, lin << 1);
+                }
+                FastBlockOperand<13u> op{};
+                op.words[0] = static_cast<std::uint32_t>(r64);
+                op.words[1] = static_cast<std::uint32_t>(r64 >> 32);
+                op.words[2] = static_cast<std::uint32_t>(b8);
+                op.scale_pair = std::uint32_t(p) | (std::uint32_t(s) << 16);
+                acc = rocm_native_quantised_accumulate_rn(
+                    acc, fastBlockContributionOptimized<13u, UseLdsIQGrid>(decoder, op, q8_lds + b, iq_grid_lds));
+            }
+        }
+    } else if constexpr (CB == 11u) {
+        // IQ3_S (13 B/blk + 4-bit source-scale code plane): hoisted superblock d + slcBufLoad b+=2, ZERO flat_load.
+        const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
+                                       NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+        if (__builtin_expect(coded && (b_last - b_first) <= 8u, 1)) {
+            const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
+            const unsigned bit_shift = waveUniform(nativeQuantisedLayoutCodeBitShift(metadata_layout));
+            const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
+            const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
+            const std::uint16_t sb_d0 = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
+            const std::uint16_t sb_d1 = (sb_idx_end != sb_idx0)
+                ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col)
+                : sb_d0;
+            const auto load_iq3s = [&](unsigned bk, uint3& r3, std::uint8_t& b12, std::uint16_t& c16) {
+                const std::uint32_t lin = bk * N + col;
+                const std::uint32_t off = lin * 13u;
+                r3 = fastSlcBufLoadUint3Unaligned(pay_view, off);
+                b12 = fastSlcBufLoadU8(pay_view, off + 12u);
+                c16 = full_hc_native::slcBufLoadU16(sc_view, (bit_shift + lin * 4u) >> 3);
+            };
+            const auto consume_iq3s = [&](unsigned bk, uint3 r3, std::uint8_t b12, std::uint16_t c16) -> float {
+                const std::uint32_t lin = bk * N + col;
+                const unsigned b_sh = (bit_shift + lin * 4u) & 7u;
+                const std::uint32_t code4 = (static_cast<std::uint32_t>(c16) >> b_sh) & 0xFu;
+                const std::uint16_t sb_d = (((bk + sb_phase) >> 3) == sb_idx0) ? sb_d0 : sb_d1;
+                FastBlockOperand<11u> op{};
+                op.words[0] = r3.x; op.words[1] = r3.y; op.words[2] = r3.z; op.words[3] = static_cast<std::uint32_t>(b12);
+                op.scale_pair = std::uint32_t(sb_d) | (code4 << 16);
+                return fastBlockContributionOptimized<11u, UseLdsIQGrid>(decoder, op, q8_lds + bk, iq_grid_lds);
+            };
+            uint3 r0{}, r1{};
+            std::uint8_t t0 = 0u, t1 = 0u;
+            std::uint16_t c0 = 0u, c1 = 0u;
+            load_iq3s(b_first, r0, t0, c0);
             unsigned b = b_first;
 #pragma unroll 1
             for (; b + 2u < b_last; b += 2u) {
-                load_iq3xxs(b + 1u, idx1, sgn1);
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b, idx0, sgn0));
-                load_iq3xxs(b + 2u, idx0, sgn0);
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b + 1u, idx1, sgn1));
+                load_iq3s(b + 1u, r1, t1, c1);
+                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3s(b, r0, t0, c0));
+                load_iq3s(b + 2u, r0, t0, c0);
+                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3s(b + 1u, r1, t1, c1));
             }
             const bool has1 = (b + 1u < b_last);
-            if (has1) load_iq3xxs(b + 1u, idx1, sgn1);
-            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b, idx0, sgn0));
-            if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3xxs(b + 1u, idx1, sgn1));
+            if (has1) load_iq3s(b + 1u, r1, t1, c1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3s(b, r0, t0, c0));
+            if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_iq3s(b + 1u, r1, t1, c1));
         } else {
+            const auto mn_view = full_hc_native::makeSlcBufferView(mins);
+            const unsigned sb_phase = waveUniform(coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
+            const unsigned bit_shift = waveUniform(coded ? nativeQuantisedLayoutCodeBitShift(metadata_layout) : 0u);
 #pragma unroll 1
             for (unsigned b = b_first; b < b_last; ++b) {
-                const auto cur = fastPreloadBlockPtr<12u, false>(
-                    payload, scales, mins, emins, metadata_layout, b, col, N, 0u);
+                const std::uint32_t lin = b * N + col;
+                const std::uint32_t off = lin * 13u;
+                const uint3 r3 = fastSlcBufLoadUint3Unaligned(pay_view, off);
+                const std::uint8_t b12 = fastSlcBufLoadU8(pay_view, off + 12u);
+                std::uint16_t p = 0u, s = 0u;
+                if (coded) {
+                    const unsigned sb_idx = (b + sb_phase) >> 3;
+                    const std::uint32_t bit = bit_shift + lin * 4u;
+                    p = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx) * N + col);
+                    s = static_cast<std::uint16_t>((full_hc_native::slcBufLoadU16(sc_view, bit >> 3) >> (bit & 7u)) & 0xFu);
+                } else {
+                    p = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+                    s = full_hc_native::slcBufLoadU16(mn_view, lin << 1);
+                }
+                FastBlockOperand<11u> op{};
+                op.words[0] = r3.x; op.words[1] = r3.y; op.words[2] = r3.z; op.words[3] = static_cast<std::uint32_t>(b12);
+                op.scale_pair = std::uint32_t(p) | (std::uint32_t(s) << 16);
                 acc = rocm_native_quantised_accumulate_rn(
-                    acc, fastBlockContributionOptimized<12u, UseLdsIQGrid>(decoder, cur, q8_lds + b, iq_grid_lds));
+                    acc, fastBlockContributionOptimized<11u, UseLdsIQGrid>(decoder, op, q8_lds + b, iq_grid_lds));
+            }
+        }
+    } else if constexpr (CB == 4u || CB == kNativeQuantisedMXFP4Codebook) {
+        // Direct per-block IQ4_NL (16B + FP16) / MXFP4 (16B + E8M0): compact 2-in-flight slcBufLoad
+        // (avoids L1I bloat vs peeled/b+=2 unrolling while keeping L1-cached L2-bypass loads).
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+        using ScT = std::conditional_t<CB == kNativeQuantisedMXFP4Codebook, std::uint8_t, std::uint16_t>;
+        const auto load_iq4 = [&](unsigned bk, int4& w, ScT& s) {
+            const std::uint32_t lin = bk * N + col;
+            w = full_hc_native::slcBufLoadInt4(pay_view, lin * 16u);
+            if constexpr (CB == kNativeQuantisedMXFP4Codebook)
+                s = fastSlcBufLoadU8(sc_view, lin);
+            else
+                s = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+        };
+        const auto consume_iq4 = [&](unsigned bk, int4 w, ScT s) -> float {
+            FastBlockOperand<CB> op{};
+            op.words[0] = static_cast<std::uint32_t>(w.x);
+            op.words[1] = static_cast<std::uint32_t>(w.y);
+            op.words[2] = static_cast<std::uint32_t>(w.z);
+            op.words[3] = static_cast<std::uint32_t>(w.w);
+            if constexpr (CB == kNativeQuantisedMXFP4Codebook) {
+                op.scale_pair = std::uint32_t(::llaminar2::mxfp4::powerOfTwoBF16Word(s));
+            } else {
+                unsigned su = s;
+#if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(su));
+#endif
+                op.scale_pair = su;
+            }
+            return fastBlockContributionOptimized<CB, false>(decoder, op, q8_lds + bk, nullptr);
+        };
+        int4 w_cur{}, w_nxt{};
+        ScT s_cur = 0u, s_nxt = 0u;
+        load_iq4(b_first, w_cur, s_cur);
+        unsigned b = b_first;
+#pragma unroll 1
+        for (; b + 1u < b_last; ++b) {
+            load_iq4(b + 1u, w_nxt, s_nxt);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4(b, w_cur, s_cur));
+            w_cur = w_nxt;
+            s_cur = s_nxt;
+        }
+        acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4(b, w_cur, s_cur));
+    } else if constexpr (CB == kNativeQuantisedQ2_0Codebook) {
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+        const auto load_q2 = [&](unsigned bk, std::uint64_t& r64, std::uint16_t& s16) {
+            const std::uint32_t lin = bk * N + col;
+            r64 = full_hc_native::slcBufLoadU64(pay_view, lin * 8u);
+            s16 = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+        };
+        const auto consume_q2 = [&](unsigned bk, std::uint64_t r64, std::uint16_t s16) -> float {
+            const auto* q8_blk = q8_lds + bk;
+            const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
+            const int4 a0 = ldsLoadInt4(a128, 0u);
+            const int4 a1 = ldsLoadInt4(a128, 1u);
+            std::int32_t q0, q1, q2, q3, q4, q5, q6, q7;
+            fastDecodeQ2_0Word(static_cast<std::uint32_t>(r64), q0, q1, q2, q3);
+            int d = 0;
+            d = rocm_integer_contract::signedDot4(a0.x, q0, d);
+            d = rocm_integer_contract::signedDot4(a0.y, q1, d);
+            d = rocm_integer_contract::signedDot4(a0.z, q2, d);
+            d = rocm_integer_contract::signedDot4(a0.w, q3, d);
+            fastDecodeQ2_0Word(static_cast<std::uint32_t>(r64 >> 32), q4, q5, q6, q7);
+            d = rocm_integer_contract::signedDot4(a1.x, q4, d);
+            d = rocm_integer_contract::signedDot4(a1.y, q5, d);
+            d = rocm_integer_contract::signedDot4(a1.z, q6, d);
+            d = rocm_integer_contract::signedDot4(a1.w, q7, d);
+            unsigned su = s16;
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(su));
+#endif
+            return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<kNativeQuantisedQ2_0Codebook>(
+                d, 0, q8_blk->scale, static_cast<std::uint16_t>(su), 0u, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
+        };
+        std::uint64_t r0 = 0ull, r1 = 0ull;
+        std::uint16_t s0 = 0u, s1 = 0u;
+        load_q2(b_first, r0, s0);
+        unsigned b = b_first;
+#pragma unroll 1
+        for (; b + 2u < b_last; b += 2u) {
+            load_q2(b + 1u, r1, s1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_q2(b, r0, s0));
+            load_q2(b + 2u, r0, s0);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_q2(b + 1u, r1, s1));
+        }
+        const bool has1 = (b + 1u < b_last);
+        if (has1) load_q2(b + 1u, r1, s1);
+        acc = rocm_native_quantised_accumulate_rn(acc, consume_q2(b, r0, s0));
+        if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_q2(b + 1u, r1, s1));
+    } else if constexpr (CB == 7u) {
+        // Q5_K / Q5_1 (20B): hoisted superblock d|dmin + slcBufLoad b+=2 ping-pong, ZERO flat_load.
+        const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
+                                       NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        const auto sc_view = full_hc_native::makeSlcBufferView(scales);
+        if (__builtin_expect(coded && (b_last - b_first) <= 8u, 1)) {
+            const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
+            const unsigned bit_shift = waveUniform(nativeQuantisedLayoutCodeBitShift(metadata_layout));
+            const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
+            const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
+            const auto* mn32 = reinterpret_cast<const std::uint32_t*>(mins);
+            const std::uint32_t sb_w0 = full_hc_native::ntWeightRead<std::uint32_t>(mn32 + std::size_t(sb_idx0) * N + col);
+            const std::uint32_t sb_w1 = (sb_idx_end != sb_idx0)
+                ? full_hc_native::ntWeightRead<std::uint32_t>(mn32 + std::size_t(sb_idx_end) * N + col)
+                : sb_w0;
+            const auto load_q5k = [&](unsigned bk, int4& w, std::uint32_t& qh, std::uint32_t& c32) {
+                const std::uint32_t lin = bk * N + col;
+                w = full_hc_native::slcBufLoadInt4(pay_view, lin * 20u);
+                qh = full_hc_native::slcBufLoadU32(pay_view, lin * 20u + 16u);
+                c32 = full_hc_native::slcBufLoadU32(sc_view, (bit_shift + lin * 12u) >> 3);
+            };
+            const auto consume_q5k = [&](unsigned bk, int4 w, std::uint32_t qh, std::uint32_t c32) -> float {
+                const std::uint32_t lin = bk * N + col;
+                const unsigned m_sh = (bit_shift + lin * 12u) & 7u;
+                const std::uint32_t sb_w = (((bk + sb_phase) >> 3) == sb_idx0) ? sb_w0 : sb_w1;
+                const auto meta = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<7u>((c32 >> m_sh) & 0xFFFu, sb_w);
+                FastBlockOperand<7u> op{};
+                op.words[0] = static_cast<std::uint32_t>(w.x);
+                op.words[1] = static_cast<std::uint32_t>(w.y);
+                op.words[2] = static_cast<std::uint32_t>(w.z);
+                op.words[3] = static_cast<std::uint32_t>(w.w);
+                op.words[4] = qh;
+                op.scale_pair = std::uint32_t(meta.primary) | (std::uint32_t(meta.secondary) << 16);
+                return fastBlockContributionOptimized<7u, false>(decoder, op, q8_lds + bk, nullptr);
+            };
+            int4 w0{}, w1{};
+            std::uint32_t q0 = 0u, q1 = 0u, c0 = 0u, c1 = 0u;
+            load_q5k(b_first, w0, q0, c0);
+            unsigned b = b_first;
+#pragma unroll 1
+            for (; b + 2u < b_last; b += 2u) {
+                load_q5k(b + 1u, w1, q1, c1);
+                acc = rocm_native_quantised_accumulate_rn(acc, consume_q5k(b, w0, q0, c0));
+                load_q5k(b + 2u, w0, q0, c0);
+                acc = rocm_native_quantised_accumulate_rn(acc, consume_q5k(b + 1u, w1, q1, c1));
+            }
+            const bool has1 = (b + 1u < b_last);
+            if (has1) load_q5k(b + 1u, w1, q1, c1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_q5k(b, w0, q0, c0));
+            if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_q5k(b + 1u, w1, q1, c1));
+        } else {
+            const auto mn_view = full_hc_native::makeSlcBufferView(mins);
+            const unsigned sb_phase = waveUniform(coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
+            const unsigned bit_shift = waveUniform(coded ? nativeQuantisedLayoutCodeBitShift(metadata_layout) : 0u);
+#pragma unroll 1
+            for (unsigned b = b_first; b < b_last; ++b) {
+                const std::uint32_t lin = b * N + col;
+                const int4 w = full_hc_native::slcBufLoadInt4(pay_view, lin * 20u);
+                const std::uint32_t qh = full_hc_native::slcBufLoadU32(pay_view, lin * 20u + 16u);
+                std::uint32_t sp = 0u;
+                if (coded) {
+                    const unsigned sb_idx = (b + sb_phase) >> 3;
+                    const std::uint32_t sb_w = full_hc_native::ntWeightRead<std::uint32_t>(
+                        reinterpret_cast<const std::uint32_t*>(mins) + std::size_t(sb_idx) * N + col);
+                    const std::uint32_t bit = bit_shift + lin * 12u;
+                    const std::uint32_t c32 = full_hc_native::slcBufLoadU32(sc_view, bit >> 3);
+                    const auto meta = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<7u>((c32 >> (bit & 7u)) & 0xFFFu, sb_w);
+                    sp = std::uint32_t(meta.primary) | (std::uint32_t(meta.secondary) << 16);
+                } else {
+                    const std::uint16_t p = full_hc_native::slcBufLoadU16(sc_view, lin << 1);
+                    const std::uint16_t s = full_hc_native::slcBufLoadU16(mn_view, lin << 1);
+                    sp = std::uint32_t(p) | (std::uint32_t(s) << 16);
+                }
+                FastBlockOperand<7u> op{};
+                op.words[0] = static_cast<std::uint32_t>(w.x);
+                op.words[1] = static_cast<std::uint32_t>(w.y);
+                op.words[2] = static_cast<std::uint32_t>(w.z);
+                op.words[3] = static_cast<std::uint32_t>(w.w);
+                op.words[4] = qh;
+                op.scale_pair = sp;
+                acc = rocm_native_quantised_accumulate_rn(
+                    acc, fastBlockContributionOptimized<7u, false>(decoder, op, q8_lds + b, nullptr));
             }
         }
     } else {
