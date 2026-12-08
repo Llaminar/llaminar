@@ -19,7 +19,10 @@ full-vocabulary banks. If the rows differ, it reports the first differing row
 (role and consumed-token position) and the first differing word (vocabulary
 index) with both float bit patterns. If a requested chunk cap was not admitted,
 ``verify`` reports the actual admitted maximum instead of pretending the run
-executed at the requested size.
+executed at the requested size. When no requested arm is complete, ``verify``
+returns a verdict with ``identical`` null, a top-level ``reason`` of
+"no complete arm", every requested arm in ``rejected_arms`` with its original
+per-arm reason, and the gate exits 5.
 
 Ownership: this module owns receipt validation and the byte comparison. It owns
 no arithmetic, no graph plan (the observer's production planner does) and no
@@ -275,6 +278,16 @@ def verify(arms: list[tuple[int, Path]], boundary_keys: list | None = None,
         rows_by_arm[bucket] = [row for row, _ in records]
         banks_by_arm[bucket] = [payload for _, payload in records]
         byte_hashes[bucket] = sha256(b''.join(banks_by_arm[bucket]))
+    if not complete_arms:
+        # Every requested arm failed to publish a complete observation: no pair
+        # may be compared and no prompt-ID claim can be made. Record each arm's
+        # rejection verbatim (the per-arm reason as recorded) and let the gate
+        # fail with a distinct exit status instead of misleadingly reporting a
+        # prompt-ID mismatch between zero complete arms.
+        return {'schema': 'llaminar.deepseek4-chunk-invariance-result.v1',
+                'identical': None, 'reason': 'no complete arm',
+                'requested_chunk_sizes': list(chunk_sizes),
+                'rejected_arms': rejected, 'arms': {}}
     prompt_hashes = {bucket: receipt(output)['prompt_ids_sha256'] for bucket, output in complete_arms}
     if len(set(prompt_hashes.values())) != 1:
         raise ValueError('chunk-invariance arms used different prompt token IDs')
@@ -564,6 +577,10 @@ def boundary_comparison(receipts: dict, arm_dirs: dict, geometry_by_arm: dict,
 def gate(receipt_path: Path, verdict: dict) -> int:
     """Write the verdict and return the process exit status."""
     receipt_path.write_text(json.dumps(verdict, indent=2) + '\n')
+    if verdict.get('reason') == 'no complete arm':
+        print('CHUNK INVARIANCE NOT VERIFIED: no complete arm; rejected arms and reasons:',
+              json.dumps(verdict['rejected_arms'], indent=2))
+        return 5
     if verdict.get('boundary') and verdict['boundary'].get('status') == 'not_comparable':
         print('BOUNDARY NOT COMPARABLE:', json.dumps(verdict['boundary'], indent=2))
         return 3

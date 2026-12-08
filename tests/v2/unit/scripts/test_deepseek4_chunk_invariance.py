@@ -16,6 +16,7 @@ banks and synthetic geometry receipts prove:
 from pathlib import Path
 import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -221,6 +222,42 @@ class VerifyTests(unittest.TestCase):
                        (1024, arm(1024, prompt_digest(), BANK_A)),
                        (4096, arm(4096, prompt_digest(), BANK_A))])
 
+    def test_no_complete_arm_records_rejections_and_fails_gate(self):
+        """When every requested arm is rejected, the verdict states it plainly.
+
+        The verdict keeps identical null, lists every requested arm in
+        rejected_arms with its original per-arm reason, carries the top-level
+        reason "no complete arm" and the gate exits non-zero; the written file
+        preserves the null identical and the rejections.
+        """
+        directories = {}
+        for bucket in (512, 1024, 4096):
+            directory = Path(tempfile.mkdtemp(prefix=f'ci-all-rejected-{bucket}-'))
+            (directory / 'logits.json').write_text(json.dumps({
+                'complete': True, 'diagnostic_only': True, 'passed': False,
+                'error': 'Chunk invariance lost its native continuation chunk evidence',
+                'cases': []}))
+            directories[bucket] = directory
+        arms = [(512, directories[512]), (1024, directories[1024]),
+                (4096, directories[4096])]
+        verdict = ci.verify(arms)
+        self.assertIsNone(verdict['identical'])
+        self.assertEqual(verdict['reason'], 'no complete arm')
+        self.assertEqual([r['arm'] for r in verdict['rejected_arms']], [512, 1024, 4096])
+        self.assertEqual(
+            {r['arm']: r['reason'] for r in verdict['rejected_arms']},
+            {bucket: 'Chunk invariance lost its native continuation chunk evidence'
+             for bucket in (512, 1024, 4096)})
+        self.assertEqual(verdict['requested_chunk_sizes'], list(ci.CHUNK_SIZES))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'verdict.json'
+            with patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(ci.gate(output, verdict), 5)
+            written = json.loads(output.read_text())
+            self.assertIsNone(written['identical'])
+            self.assertEqual(written['reason'], 'no complete arm')
+            self.assertEqual([r['arm'] for r in written['rejected_arms']], [512, 1024, 4096])
+
     def test_changed_row_coordinates_rejected(self):
         digest = prompt_digest()
         rows = [dict(ROWS[0], consumed_tokens=11), ROWS[1]]
@@ -299,7 +336,11 @@ class RunOneTests(unittest.TestCase):
             root = Path(tmp)
             output = root / 'arms' / 'bucket-1024'
             echo = root / 'echo-args.py'
-            echo.write_text('#!/usr/bin/env python3\nimport sys\nprint(" ".join(sys.argv[1:]))\nsys.exit(1)\n')
+            # The helper is executed directly as a subprocess by run_one, so its
+            # interpreter must not depend on `python3` being on PATH: embed the
+            # running interpreter in the shebang.
+            echo.write_text(f'#!{sys.executable}\n'
+                            'import sys\nprint(" ".join(sys.argv[1:]))\nsys.exit(1)\n')
             echo.chmod(0o755)
             code = ci.run_one(echo, authored, output, 1024, ['-m', '/models/x.gguf'])
             self.assertEqual(code, 1)
@@ -310,6 +351,30 @@ class RunOneTests(unittest.TestCase):
             workload = parent / 'workload-bucket-1024.json'
             self.assertTrue(workload.exists())
             self.assertEqual(json.loads(workload.read_text())['prefill_max_bucket_size'], 1024)
+            self.assertFalse(output.exists(), 'observer owns a fresh output directory')
+
+    def test_helper_runs_with_python3_absent_from_path(self):
+        """The helper script must not need `python3` on PATH."""
+        authored = {'schema': 'llaminar.deepseek4-chunk-invariance.v1', 'vocabulary': 129280,
+                    'prefill_max_bucket_size': 512,
+                    'case': {'id': 'long-a1', 'context_group': 'a1', 'prompt_text': 'x',
+                             'continue_text': 'y', 'decode_rows': 2}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / 'arms' / 'bucket-1024'
+            echo = root / 'echo-args.py'
+            echo.write_text(f'#!{sys.executable}\n'
+                            'import sys\nprint(" ".join(sys.argv[1:]))\nsys.exit(1)\n')
+            echo.chmod(0o755)
+            empty_bin = root / 'empty-bin'
+            empty_bin.mkdir()
+            with patch.dict(os.environ, {'PATH': str(empty_bin)}):
+                code = ci.run_one(echo, authored, output, 1024, ['-m', '/models/x.gguf'])
+            self.assertEqual(code, 1)
+            parent = output.parent
+            self.assertTrue((parent / 'bucket-1024.tail.txt').exists())
+            self.assertIn('--prefill-max-bucket-size', (parent / 'bucket-1024.log').read_text())
+            self.assertIn('-m /models/x.gguf', (parent / 'bucket-1024.log').read_text())
             self.assertFalse(output.exists(), 'observer owns a fresh output directory')
 
 
