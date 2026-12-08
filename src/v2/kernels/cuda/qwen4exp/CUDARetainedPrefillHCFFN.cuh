@@ -1618,7 +1618,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     }
                 }
                 const std::size_t out_off = static_cast<std::size_t>(row) * inv.hidden + col;
-                if (inv.routed_out != nullptr)
+                // Skip unread internal `routed_out` DRAM store on specialized shards when `combined_out` is populated
+                // (mirrors ROCm `MoEIntermediateShardROCmPrefillHCFFNStage.inc:491`, saving 5.24 MB/L at M=512).
+                if (inv.routed_out != nullptr && (kCompat || inv.combined_out == nullptr))
                 {
                     asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
                         :: "l"(inv.routed_out + out_off), "f"(s0), "f"(s1), "f"(s2), "f"(s3));
