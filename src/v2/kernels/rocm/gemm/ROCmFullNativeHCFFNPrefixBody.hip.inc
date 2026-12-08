@@ -1323,6 +1323,8 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      const unsigned pair=tid>>1,hp=tid&1u;
      const std::uint8_t* wp=prefixWaveUniform(a.down_weights.payload);
      const std::uint8_t* ws_bytes=reinterpret_cast<const std::uint8_t*>(prefixWaveUniform(a.down_weights.scales));
+     const auto wp_view=makeSlcBufferView(wp);
+     const auto ws_view=makeSlcBufferView(ws_bytes);
      const PrefixFastDiv32 pc_div=PrefixFastDiv32::make(d_cols_all);
      const PrefixFastDiv32 r_div=PrefixFastDiv32::make(R);
      unsigned dummy_c=0u;
@@ -1337,8 +1339,8 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
        lblk_out=(p-d_p_min)*down_per+k_off;
        const unsigned blk=p*down_per+k_off;
        const unsigned lin=blk*R+col;
-       wv=ntWeightRead<int4>(wp+((lin<<5)|(hp<<4)));
-       sv=ntWeightRead<unsigned short>(ws_bytes+(lin<<1));
+       wv=slcBufLoadInt4(wp_view,(lin<<5)|(hp<<4));
+       sv=slcBufLoadU16(ws_view,lin<<1);
       }
      };
      ld(pair,d_w0,d_s0,lb0);
@@ -1762,16 +1764,18 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
    unsigned up_b01=0u;
    const std::uint8_t* w_pay=prefixWaveUniform(a.up.weights.payload);
    const std::uint8_t* w_sc_bytes=reinterpret_cast<const std::uint8_t*>(prefixWaveUniform(a.up.weights.scales));
+   const auto w_pay_view=makeSlcBufferView(w_pay);
+   const auto w_sc_view=makeSlcBufferView(w_sc_bytes);
    unsigned b0=0u,b1=0u;
    const auto ld_pair_u=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
     unsigned q=0u,ch=0u;
     div_n.divmod(t,q,ch);
     blk_out=q>>2;
     const unsigned lin=blk_out*up_n_tot+(q&3u)*H+up_first+ch;
-    wv=ntWeightRead<int4>(w_pay+((lin<<5)|(hp<<4)));
-    // Unconditional scale read: adjacent even/odd lanes share the exact same uint16_t address,
-    // coalescing to 1 transaction in hardware while eliminating exec divergence that breaks vmcnt(N).
-    sv=ntWeightRead<unsigned short>(w_sc_bytes+(lin<<1));
+    wv=slcBufLoadInt4(w_pay_view,(lin<<5)|(hp<<4));
+    // L1-cached slc-only scale read: adjacent even/odd lanes share the exact same uint16_t address
+    // and 32 pairs coalesce into 1 single 64B L1 cache line while bypassing L2!
+    sv=slcBufLoadU16(w_sc_view,lin<<1);
    };
    const auto ld_pair_clamped=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
     ld_pair_u((t<up_tasks)?t:0u,wv,sv,blk_out);

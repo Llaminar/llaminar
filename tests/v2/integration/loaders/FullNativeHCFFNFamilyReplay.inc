@@ -150,11 +150,14 @@ TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeReplay) {
         FullNativeHCFFNFamilyCase recipe;
         int routed_width;
     };
-    const std::array<CompactCase, 4> cases{{
+    const std::array<CompactCase, 7> cases{{
         {{0, "Compact_IQ3_XXS_DownQ5_0_SharedQ6_K_DownQ8_0", "IQ3_XXS", "Q5_0", "Q6_K", "Q8_0"}, 160},
         {{0, "Compact_IQ4_XS_DownIQ4_NL_SharedQ6_K_DownQ8_0", "IQ4_XS", "IQ4_NL", "Q6_K", "Q8_0"}, 160},
         {{0, "Compact_IQ2_S_DownQ2_0_SharedQ6_K_DownQ8_0", "IQ2_S", "Q2_0", "Q6_K", "Q8_0"}, 128},
         {{0, "Compact_Q5_K_DownQ8_0_SharedQ8_0", "Q5_K", "Q8_0", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ5_1_SharedQ8_0", "Q4_K", "Q5_1", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ8_0_SharedQ8_0", "Q4_K", "Q8_0", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ4_1_SharedQ8_0", "Q4_K", "Q4_1", "Q8_0", nullptr}, 160},
     }};
     for (const auto& entry : cases) {
         const auto& recipe = entry.recipe;

@@ -802,6 +802,80 @@ __device__ __forceinline__ void fastDownExpertPerWave(
                     if (has1) load_coded_b(b + 1u, w1, qh1, s1, sh1);
                     commit_blk(b, cons_coded_b(b, w0, qh0, s0, sh0));
                     if (has1) commit_blk(b + 1u, cons_coded_b(b + 1u, w1, qh1, s1, sh1));
+                } else if (__builtin_expect(!is_coded && f_blocks > 0u, 1)) {
+                    // Direct per-block FP16 scale/min (Q4_1 / Q5_1 — 43/48 layers of UD-Q4_K_XL!):
+                    // 2-in-flight slc-only (L1-cached, L2-bypass) ping-pong with zero superblock unpack.
+                    const auto pay_view = full_hc_native::makeSlcBufferView(pay);
+                    const auto sc_view = full_hc_native::makeSlcBufferView(sc);
+                    const auto mn_view = full_hc_native::makeSlcBufferView(mn);
+                    const auto load_direct_b = [&](unsigned b, int4& wv, std::uint32_t& qhv,
+                                                   std::uint16_t& sv, std::uint16_t& mv) {
+                        const std::uint32_t idx = b * H + safe_col;
+                        const std::uint32_t off = idx * static_cast<std::uint32_t>(kDownPayBytes);
+                        wv = full_hc_native::slcBufLoadInt4(pay_view, off);
+                        if constexpr (DownCB == 7u)
+                            qhv = full_hc_native::slcBufLoadU32(pay_view, off + 16u);
+                        else
+                            qhv = 0u;
+                        sv = full_hc_native::slcBufLoadU16(sc_view, idx << 1);
+                        mv = full_hc_native::slcBufLoadU16(mn_view, idx << 1);
+                    };
+                    const auto cons_direct_b = [&](unsigned b, int4 w, std::uint32_t qh_bits,
+                                                   std::uint16_t sv, std::uint16_t mv) -> float {
+                        const auto* q8_blk = q8_lds + base_q8 + b;
+                        const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
+                        const int4 a0 = ldsLoadInt4(a128, 0u);
+                        const int4 a1 = ldsLoadInt4(a128, 1u);
+                        const uint2 act_meta = ldsLoadUint2(reinterpret_cast<LdsPtr<const RawUint2>>(&q8_blk->scale));
+                        int d = 0;
+                        if constexpr (DownCB == 5u) {
+                            d = rocm_integer_contract::signedDot4(a0.x, int(static_cast<std::uint32_t>(w.x) & 0x0F0F0F0Fu), d);
+                            d = rocm_integer_contract::signedDot4(a0.y, int(static_cast<std::uint32_t>(w.y) & 0x0F0F0F0Fu), d);
+                            d = rocm_integer_contract::signedDot4(a0.z, int(static_cast<std::uint32_t>(w.z) & 0x0F0F0F0Fu), d);
+                            d = rocm_integer_contract::signedDot4(a0.w, int(static_cast<std::uint32_t>(w.w) & 0x0F0F0F0Fu), d);
+                            d = rocm_integer_contract::signedDot4(a1.x, int((static_cast<std::uint32_t>(w.x) >> 4) & 0x0F0F0F0Fu), d);
+                            d = rocm_integer_contract::signedDot4(a1.y, int((static_cast<std::uint32_t>(w.y) >> 4) & 0x0F0F0F0Fu), d);
+                            d = rocm_integer_contract::signedDot4(a1.z, int((static_cast<std::uint32_t>(w.z) >> 4) & 0x0F0F0F0Fu), d);
+                            d = rocm_integer_contract::signedDot4(a1.w, int((static_cast<std::uint32_t>(w.w) >> 4) & 0x0F0F0F0Fu), d);
+                        } else {
+                            const std::uint32_t rw4[4]{
+                                static_cast<std::uint32_t>(w.x), static_cast<std::uint32_t>(w.y),
+                                static_cast<std::uint32_t>(w.z), static_cast<std::uint32_t>(w.w)};
+                            const std::int32_t aa[8]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+                            for (unsigned g = 0u; g < 4u; ++g) {
+                                const std::uint32_t hb_lo = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
+                                const std::uint32_t hb_hi = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
+                                d = rocm_integer_contract::signedDot4(aa[g], static_cast<std::int32_t>((rw4[g] & 0x0F0F0F0Fu) | hb_lo), d);
+                                d = rocm_integer_contract::signedDot4(aa[g + 4u], static_cast<std::int32_t>(((rw4[g] >> 4) & 0x0F0F0F0Fu) | hb_hi), d);
+                            }
+                        }
+                        unsigned sv_u = sv, mv_u = mv;
+#if defined(__HIP_DEVICE_COMPILE__)
+                        asm volatile("" : "+v"(sv_u), "+v"(mv_u));
+#endif
+                        const float sc_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sv_u)));
+                        const float mn_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(mv_u)));
+                        return rocm_native_quantised_commit_corrected_single_scale_block(
+                            0.0f, d, sc_f, static_cast<std::int32_t>(act_meta.y), mn_f, __builtin_bit_cast(float, act_meta.x));
+                    };
+
+                    int4 w0{}, w1{};
+                    std::uint32_t qh0 = 0u, qh1 = 0u;
+                    std::uint16_t s0 = 0u, s1 = 0u, m0 = 0u, m1 = 0u;
+                    load_direct_b(0u, w0, qh0, s0, m0);
+                    unsigned b = 0u;
+#pragma unroll 1
+                    for (; b + 2u < f_blocks; b += 2u) {
+                        load_direct_b(b + 1u, w1, qh1, s1, m1);
+                        commit_blk(b, cons_direct_b(b, w0, qh0, s0, m0));
+                        load_direct_b(b + 2u, w0, qh0, s0, m0);
+                        commit_blk(b + 1u, cons_direct_b(b + 1u, w1, qh1, s1, m1));
+                    }
+                    const bool has1 = (b + 1u < f_blocks);
+                    if (has1) load_direct_b(b + 1u, w1, qh1, s1, m1);
+                    commit_blk(b, cons_direct_b(b, w0, qh0, s0, m0));
+                    if (has1) commit_blk(b + 1u, cons_direct_b(b + 1u, w1, qh1, s1, m1));
                 } else {
 #pragma unroll 1
                     for (unsigned b = 0u; b < f_blocks; ++b) {
@@ -811,14 +885,15 @@ __device__ __forceinline__ void fastDownExpertPerWave(
                     }
                 }
             } else if constexpr (DownCB == 19u) {
-                // Q8_0: 1-in-flight slc-only 2x dwordx4 (2048 B/wave, <= 52 VGPRs, 0 spills across all GateCB pairs).
+                // Q8_0: 1-in-flight slc-only 2x dwordx4 + slc scale (2048 B/wave, <= 52 VGPRs, 0 spills).
                 const auto pay_view = full_hc_native::makeSlcBufferView(pay);
+                const auto sc_view = full_hc_native::makeSlcBufferView(sc);
 #pragma unroll 1
                 for (unsigned b = 0u; b < f_blocks; ++b) {
                     const std::uint32_t idx = b * H + safe_col;
                     const int4 wl = full_hc_native::slcBufLoadInt4(pay_view, idx * 32u);
                     const int4 wh = full_hc_native::slcBufLoadInt4(pay_view, idx * 32u + 16u);
-                    const std::uint16_t sv = full_hc_native::ntWeightRead<std::uint16_t>(sc + idx);
+                    const std::uint16_t sv = full_hc_native::slcBufLoadU16(sc_view, idx << 1);
                     const auto* q8_blk = q8_lds + base_q8 + b;
                     const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
                     const int4 a0 = ldsLoadInt4(a128, 0u);
@@ -887,6 +962,7 @@ __device__ __forceinline__ void fastDownExpertPerWave(
         const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
         if constexpr (SharedCB == 19u) {
             const auto sh_pay_view = full_hc_native::makeSlcBufferView(sh_pay);
+            const auto sh_sc_view = full_hc_native::makeSlcBufferView(sh_sc);
 #pragma unroll 1
             for (unsigned sb = sh_w; sb < s_blocks; sb += sh_waves) {
                 float contrib = 0.0f;
@@ -894,7 +970,7 @@ __device__ __forceinline__ void fastDownExpertPerWave(
                     const std::uint32_t idx = sb * H + safe_col;
                     const int4 wl = full_hc_native::slcBufLoadInt4(sh_pay_view, idx * 32u);
                     const int4 wh = full_hc_native::slcBufLoadInt4(sh_pay_view, idx * 32u + 16u);
-                    const std::uint16_t sv = full_hc_native::ntWeightRead<std::uint16_t>(sh_sc + idx);
+                    const std::uint16_t sv = full_hc_native::slcBufLoadU16(sh_sc_view, idx << 1);
                     const auto* q8_blk = q8_lds + routed_items + sb;
                     const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
                     const int4 a0 = ldsLoadInt4(a128, 0u);

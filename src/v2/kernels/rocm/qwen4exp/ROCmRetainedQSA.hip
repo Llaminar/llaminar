@@ -494,24 +494,39 @@ namespace
                     {
                         const unsigned bf = p * step;
                         const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
-                        unsigned b = bf;
-#pragma unroll 1
-                        for (; b + 4u <= bl; b += 4u)
+                        if (__builtin_expect(bl - bf == 3u, 0))
                         {
-                            float f0 = terms_lds[(b + 0u) * cols + lc];
-                            float f1 = terms_lds[(b + 1u) * cols + lc];
-                            float f2 = terms_lds[(b + 2u) * cols + lc];
-                            float f3 = terms_lds[(b + 3u) * cols + lc];
+                            float f0 = terms_lds[(bf + 0u) * cols + lc];
+                            float f1 = terms_lds[(bf + 1u) * cols + lc];
+                            float f2 = terms_lds[(bf + 2u) * cols + lc];
 #if defined(__HIP_DEVICE_COMPILE__)
-                            asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
+                            asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2));
 #endif
                             part_acc = numeric::add(part_acc, f0);
                             part_acc = numeric::add(part_acc, f1);
                             part_acc = numeric::add(part_acc, f2);
-                            part_acc = numeric::add(part_acc, f3);
                         }
-                        for (; b < bl; ++b)
-                            part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
+                        else
+                        {
+                            unsigned b = bf;
+#pragma unroll 1
+                            for (; b + 4u <= bl; b += 4u)
+                            {
+                                float f0 = terms_lds[(b + 0u) * cols + lc];
+                                float f1 = terms_lds[(b + 1u) * cols + lc];
+                                float f2 = terms_lds[(b + 2u) * cols + lc];
+                                float f3 = terms_lds[(b + 3u) * cols + lc];
+#if defined(__HIP_DEVICE_COMPILE__)
+                                asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
+#endif
+                                part_acc = numeric::add(part_acc, f0);
+                                part_acc = numeric::add(part_acc, f1);
+                                part_acc = numeric::add(part_acc, f2);
+                                part_acc = numeric::add(part_acc, f3);
+                            }
+                            for (; b < bl; ++b)
+                                part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
+                        }
                     }
                     float total = 0.0f;
                     if (__builtin_expect(is_kb16, 1))
@@ -1264,8 +1279,101 @@ namespace
     }
 
     /**
-     * @brief Exact stride-256 wave64 floating projection row with copy-free NT 2-step ping-pong
-     *        and optional AS3 LDS-staged `mixed` input (bit-exact with fp32x16_scoped_projection_columns_kernel).
+     * @brief Branch-free 2-step ping-pong wave64 BF16 projection body with pre-fetched b0/b1.
+     *
+     * Separating the peeled steady-state loop (`step = 0, 2, 4, 6`) from the final two steps
+     * (`step = 8, 9`) eliminates CFG merges inside the loop so `SIInsertWaitcnts` maintains
+     * `s_waitcnt vmcnt(1)` throughout (zero `vmcnt(0)` stalls!). Optionally prefetches the next
+     * row's `b0, b1` before consuming steps 8..9 + wave reduction.
+     */
+    template <bool MixedInLds = true>
+    __device__ __forceinline__ void qsaCompleteROCmBF16Wave64Prefetched(
+        const float *mixed,
+        const full_hc_native::SlcBufferView &w_view,
+        std::uint32_t lane_off,
+        std::uint64_t b0,
+        std::uint64_t b1,
+        unsigned row,
+        float *output,
+        bool has_next_row = false,
+        const full_hc_native::SlcBufferView *next_w_view = nullptr,
+        std::uint64_t *next_b0 = nullptr,
+        std::uint64_t *next_b1 = nullptr)
+    {
+        const unsigned lane = threadIdx.x & 63u;
+        float partial[4]{};
+        constexpr unsigned kSteps = kHidden / 256u; // 10 (even)
+        static_assert((kSteps & 1u) == 0u && kSteps >= 4u);
+        using RawLdsFloat4 = float __attribute__((ext_vector_type(4)));
+        const auto *mixed_lds4 = (const RawLdsFloat4 __attribute__((opencl_local)) *)(
+            (const unsigned char __attribute__((opencl_local)) *)mixed);
+        const auto read_mixed4 = [&](unsigned step) -> float4
+        {
+            if constexpr (MixedInLds)
+            {
+                const RawLdsFloat4 v = mixed_lds4[step * 64u + lane];
+                return make_float4(v[0], v[1], v[2], v[3]);
+            }
+            else
+            {
+                return qsaGlobalRead<float4>(mixed + step * 256u + (lane << 2));
+            }
+        };
+        const auto accum_bf16_4 = [&](unsigned step, std::uint64_t b)
+        {
+            const float4 m4 = read_mixed4(step);
+            const std::uint32_t lo = static_cast<std::uint32_t>(b);
+            const std::uint32_t hi = static_cast<std::uint32_t>(b >> 32);
+            partial[0] += m4.x * __uint_as_float((lo & 0xFFFFu) << 16);
+            partial[1] += m4.y * __uint_as_float(lo & 0xFFFF0000u);
+            partial[2] += m4.z * __uint_as_float((hi & 0xFFFFu) << 16);
+            partial[3] += m4.w * __uint_as_float(hi & 0xFFFF0000u);
+        };
+#pragma unroll 1
+        for (unsigned step = 0u; step + 2u < kSteps; step += 2u)
+        {
+            accum_bf16_4(step, b0);
+            b0 = full_hc_native::slcBufLoadU64(w_view, ((step + 2u) << 9) + lane_off);
+            accum_bf16_4(step + 1u, b1);
+            b1 = full_hc_native::slcBufLoadU64(w_view, ((step + 3u) << 9) + lane_off);
+        }
+        accum_bf16_4(kSteps - 2u, b0);
+        if (has_next_row)
+            *next_b0 = full_hc_native::slcBufLoadU64(*next_w_view, lane_off);
+        accum_bf16_4(kSteps - 1u, b1);
+        if (has_next_row)
+            *next_b1 = full_hc_native::slcBufLoadU64(*next_w_view, 512u + lane_off);
+
+        // Exact 256-lane binary reduction tree matching reduceFloating256 (0-ULP bit-identical on lane 0).
+#pragma unroll
+        for (unsigned c = 0u; c < 4u; ++c)
+        {
+            float v = partial[c];
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            v += __shfl_down(v, 32, 64);
+            v += __shfl_down(v, 16, 64);
+            v += qsaDppMove<0x108>(v);
+            v += qsaDppMove<0x104>(v);
+            v += qsaDppMove<0x102>(v);
+            v += qsaDppMove<0x101>(v);
+#else
+            for (unsigned stride = 32u; stride > 0u; stride >>= 1)
+                v += __shfl_down(v, stride, 64);
+#endif
+            partial[c] = v;
+        }
+        if (lane == 0u)
+            output[row] = (partial[0] + partial[2]) + (partial[1] + partial[3]);
+    }
+
+    /**
+     * @brief Exact stride-256 wave64 floating projection row with vectorized 4-contiguous
+     *        `slcBufLoad` 2-step ping-pong and 128-bit AS3 LDS `mixed` reads.
+     *
+     * Lane `l in [0..63]` accumulates `partial[c] = sum_{step=0..9} a[step*256 + 4*l + c] * w[...]`
+     * for `c in [0..3]`, then runs the exact 256-lane binary reduction tree (`stride 128, 64, 32,
+     * 16, 8, 4` across lanes followed by `(p0+p2)+(p1+p3)` on lane 0) — 0-ULP bit-identical to
+     * `reduceFloating256` with 4x fewer VMEM and LDS instructions!
      */
     template <bool MixedInLds = false, bool BF16Only = false>
     __device__ __forceinline__ void qsaCompleteROCmFloatingWave64(
@@ -1278,6 +1386,19 @@ namespace
         const unsigned lane = threadIdx.x & 63u;
         float partial[4]{};
         const std::size_t row_base = static_cast<std::size_t>(row) * kHidden;
+        constexpr unsigned kSteps = kHidden / 256u; // 10 (even)
+        static_assert((kSteps & 1u) == 0u);
+        if constexpr (BF16Only)
+        {
+            (void)format;
+            const auto *w = static_cast<const std::uint16_t *>(weights) + row_base;
+            const auto w_view = full_hc_native::makeSlcBufferView(w);
+            const std::uint32_t lane_off = lane << 3;
+            const std::uint64_t b0 = full_hc_native::slcBufLoadU64(w_view, lane_off);
+            const std::uint64_t b1 = full_hc_native::slcBufLoadU64(w_view, 512u + lane_off);
+            qsaCompleteROCmBF16Wave64Prefetched<MixedInLds>(mixed, w_view, lane_off, b0, b1, row, output);
+            return;
+        }
         const auto *mixed_lds = (const float __attribute__((opencl_local)) *)(
             (const unsigned char __attribute__((opencl_local)) *)mixed);
         const auto read_mixed = [&](unsigned idx) -> float
@@ -1287,9 +1408,7 @@ namespace
             else
                 return qsaGlobalRead<float>(mixed + idx);
         };
-        constexpr unsigned kSteps = kHidden / 256u; // 10 (even)
-        static_assert((kSteps & 1u) == 0u);
-        if (BF16Only || format == ROCmRetainedQSAIndexerFormat::BF16)
+        if (format == ROCmRetainedQSAIndexerFormat::BF16)
         {
             const auto *w = static_cast<const std::uint16_t *>(weights) + row_base;
             std::uint16_t b0[4], b1[4];
@@ -1328,86 +1447,83 @@ namespace
                 }
             }
         }
-        else if constexpr (!BF16Only)
+        else if (format == ROCmRetainedQSAIndexerFormat::FP16)
         {
-            if (format == ROCmRetainedQSAIndexerFormat::FP16)
-            {
-                const auto *w = static_cast<const std::uint16_t *>(weights) + row_base;
-                std::uint16_t b0[4], b1[4];
+            const auto *w = static_cast<const std::uint16_t *>(weights) + row_base;
+            std::uint16_t b0[4], b1[4];
 #pragma unroll
-                for (unsigned g = 0u; g < 4u; ++g)
-                    b0[g] = qsaNtWeightRead<std::uint16_t>(w + g * 64u + lane);
+            for (unsigned g = 0u; g < 4u; ++g)
+                b0[g] = qsaNtWeightRead<std::uint16_t>(w + g * 64u + lane);
 #pragma unroll
-                for (unsigned g = 0u; g < 4u; ++g)
-                    b1[g] = qsaNtWeightRead<std::uint16_t>(w + 256u + g * 64u + lane);
+            for (unsigned g = 0u; g < 4u; ++g)
+                b1[g] = qsaNtWeightRead<std::uint16_t>(w + 256u + g * 64u + lane);
 #pragma unroll 1
-                for (unsigned step = 0u; step < kSteps; step += 2u)
+            for (unsigned step = 0u; step < kSteps; step += 2u)
+            {
+#pragma unroll
+                for (unsigned g = 0u; g < 4u; ++g)
+                {
+                    const unsigned idx = step * 256u + g * 64u + lane;
+                    unsigned u = b0[g];
+#if defined(__HIP_DEVICE_COMPILE__)
+                    asm volatile("" : "+v"(u));
+#endif
+                    partial[g] += read_mixed(idx) * __half2float(__ushort_as_half(static_cast<unsigned short>(u)));
+                }
+                if (step + 2u < kSteps)
                 {
 #pragma unroll
                     for (unsigned g = 0u; g < 4u; ++g)
-                    {
-                        const unsigned idx = step * 256u + g * 64u + lane;
-                        unsigned u = b0[g];
-#if defined(__HIP_DEVICE_COMPILE__)
-                        asm volatile("" : "+v"(u));
-#endif
-                        partial[g] += read_mixed(idx) * __half2float(__ushort_as_half(static_cast<unsigned short>(u)));
-                    }
-                    if (step + 2u < kSteps)
-                    {
+                        b0[g] = qsaNtWeightRead<std::uint16_t>(w + (step + 2u) * 256u + g * 64u + lane);
+                }
 #pragma unroll
-                        for (unsigned g = 0u; g < 4u; ++g)
-                            b0[g] = qsaNtWeightRead<std::uint16_t>(w + (step + 2u) * 256u + g * 64u + lane);
-                    }
+                for (unsigned g = 0u; g < 4u; ++g)
+                {
+                    const unsigned idx = (step + 1u) * 256u + g * 64u + lane;
+                    unsigned u = b1[g];
+#if defined(__HIP_DEVICE_COMPILE__)
+                    asm volatile("" : "+v"(u));
+#endif
+                    partial[g] += read_mixed(idx) * __half2float(__ushort_as_half(static_cast<unsigned short>(u)));
+                }
+                if (step + 3u < kSteps)
+                {
 #pragma unroll
                     for (unsigned g = 0u; g < 4u; ++g)
-                    {
-                        const unsigned idx = (step + 1u) * 256u + g * 64u + lane;
-                        unsigned u = b1[g];
-#if defined(__HIP_DEVICE_COMPILE__)
-                        asm volatile("" : "+v"(u));
-#endif
-                        partial[g] += read_mixed(idx) * __half2float(__ushort_as_half(static_cast<unsigned short>(u)));
-                    }
-                    if (step + 3u < kSteps)
-                    {
-#pragma unroll
-                        for (unsigned g = 0u; g < 4u; ++g)
-                            b1[g] = qsaNtWeightRead<std::uint16_t>(w + (step + 3u) * 256u + g * 64u + lane);
-                    }
+                        b1[g] = qsaNtWeightRead<std::uint16_t>(w + (step + 3u) * 256u + g * 64u + lane);
                 }
             }
-            else
-            {
-                const auto *w = static_cast<const float *>(weights) + row_base;
-                float b0[4], b1[4];
+        }
+        else
+        {
+            const auto *w = static_cast<const float *>(weights) + row_base;
+            float b0[4], b1[4];
 #pragma unroll
-                for (unsigned g = 0u; g < 4u; ++g)
-                    b0[g] = qsaNtWeightRead<float>(w + g * 64u + lane);
+            for (unsigned g = 0u; g < 4u; ++g)
+                b0[g] = qsaNtWeightRead<float>(w + g * 64u + lane);
 #pragma unroll
-                for (unsigned g = 0u; g < 4u; ++g)
-                    b1[g] = qsaNtWeightRead<float>(w + 256u + g * 64u + lane);
+            for (unsigned g = 0u; g < 4u; ++g)
+                b1[g] = qsaNtWeightRead<float>(w + 256u + g * 64u + lane);
 #pragma unroll 1
-                for (unsigned step = 0u; step < kSteps; step += 2u)
+            for (unsigned step = 0u; step < kSteps; step += 2u)
+            {
+#pragma unroll
+                for (unsigned g = 0u; g < 4u; ++g)
+                    partial[g] += read_mixed(step * 256u + g * 64u + lane) * b0[g];
+                if (step + 2u < kSteps)
                 {
 #pragma unroll
                     for (unsigned g = 0u; g < 4u; ++g)
-                        partial[g] += read_mixed(step * 256u + g * 64u + lane) * b0[g];
-                    if (step + 2u < kSteps)
-                    {
+                        b0[g] = qsaNtWeightRead<float>(w + (step + 2u) * 256u + g * 64u + lane);
+                }
 #pragma unroll
-                        for (unsigned g = 0u; g < 4u; ++g)
-                            b0[g] = qsaNtWeightRead<float>(w + (step + 2u) * 256u + g * 64u + lane);
-                    }
+                for (unsigned g = 0u; g < 4u; ++g)
+                    partial[g] += read_mixed((step + 1u) * 256u + g * 64u + lane) * b1[g];
+                if (step + 3u < kSteps)
+                {
 #pragma unroll
                     for (unsigned g = 0u; g < 4u; ++g)
-                        partial[g] += read_mixed((step + 1u) * 256u + g * 64u + lane) * b1[g];
-                    if (step + 3u < kSteps)
-                    {
-#pragma unroll
-                        for (unsigned g = 0u; g < 4u; ++g)
-                            b1[g] = qsaNtWeightRead<float>(w + (step + 3u) * 256u + g * 64u + lane);
-                    }
+                        b1[g] = qsaNtWeightRead<float>(w + (step + 3u) * 256u + g * 64u + lane);
                 }
             }
         }
@@ -1911,7 +2027,14 @@ namespace
         return h;
     }
 
-    /** @brief Exact 0-ULP 2-barrier bursted ProvenNoRanking pool block preparation (bit-exact with preparePools). */
+    /**
+     * @brief Exact 0-ULP ProvenNoRanking pool block preparation (bit-exact with preparePools).
+     *
+     * When `p.rotary_dim == 64` (100% of Qwen4Exp production), collapses all 128 elements onto
+     * Wave 0 (`tid < 64`, 2 elements/lane: `tid` and `tid + 64`), eliminating ALL 8 CTA-wide
+     * `workgroupJoin` barriers and all LDS traffic while preserving the exact binary reduction
+     * order (`x[tid] + x[tid+64]`, then `shfl 32, 16` + DPP `8, 4, 2, 1`).
+     */
     __device__ __forceinline__ void qsaROCmPreparePoolBlockIn1024(
         const llaminar2::qwen4exp::QwenSparseIndexer &p,
         const llaminar2::qwen4exp::QwenSparseReplay &r,
@@ -1928,6 +2051,147 @@ namespace
                        (p.rotary_source != llaminar2::qwen4exp::QwenSparseRotarySource::TablePlanes ||
                         position < p.position_capacity) &&
                        block < p.block_capacity);
+
+        if (__builtin_expect(p.rotary_dim == 64, 1))
+        {
+            // Zero-barrier single-Wave64 exact path: waves 1..15 exit immediately!
+            if (tid >= 64u)
+                return;
+            const int part_base = (r.prefix_tokens / 4) * 4;
+            auto load_elem = [&](int member, unsigned idx) -> float
+            {
+                const int token = block * 4 + member;
+                return token < r.prefix_tokens
+                    ? p.partial_keys[static_cast<std::size_t>(token - part_base) * 128u + idx]
+                    : p.raw_keys[static_cast<std::size_t>(token - r.prefix_tokens) * 128u + idx];
+            };
+            auto wave64_sum_exact = [](float acc) -> float
+            {
+                acc += __shfl_down(acc, 32, 64);
+                acc += __shfl_down(acc, 16, 64);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                acc += qsaDppMove<0x108>(acc);
+                acc += qsaDppMove<0x104>(acc);
+                acc += qsaDppMove<0x102>(acc);
+                acc += qsaDppMove<0x101>(acc);
+                return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, acc), 0));
+#else
+                acc += __shfl_down(acc, 8, 64);
+                acc += __shfl_down(acc, 4, 64);
+                acc += __shfl_down(acc, 2, 64);
+                acc += __shfl_down(acc, 1, 64);
+                return __shfl(acc, 0, 64);
+#endif
+            };
+            auto pool_avg = [&](unsigned idx) -> float
+            {
+                const float r0 = load_elem(0, idx);
+                const float r1 = load_elem(1, idx);
+                const float r2 = load_elem(2, idx);
+                const float r3 = load_elem(3, idx);
+                float pooled = qsa_detail::roundRepresentation(r0, p.representation);
+                pooled = pooled + qsa_detail::roundRepresentation(r1, p.representation);
+                pooled = pooled + qsa_detail::roundRepresentation(r2, p.representation);
+                pooled = pooled + qsa_detail::roundRepresentation(r3, p.representation);
+                return qsa_detail::roundRepresentation(
+                    qsa_detail::roundRepresentation(pooled * 0.25f, p.representation), p.representation);
+            };
+            const float v0 = pool_avg(tid);
+            const float v1 = pool_avg(tid + 64u);
+            const float kn0 = p.key_norm[tid];
+            const float kn1 = p.key_norm[tid + 64u];
+            const float sum_sq = wave64_sum_exact(v0 * v0 + v1 * v1);
+            const float inverse = 1.0f / sqrtf(sum_sq / 128.0f + p.norm_epsilon);
+            const float norm0 = qsa_detail::roundRepresentation((v0 * inverse) * kn0, p.representation);
+            const float norm1 = qsa_detail::roundRepresentation((v1 * inverse) * kn1, p.representation);
+
+            const float shfl_p = __shfl_xor(norm0, 32, 64);
+            const int pair = static_cast<int>(tid & 31u);
+            float nativeCosine, nativeSine;
+            qsa_detail::rotaryFactors(
+                p.rotary_source, p.cosine, p.sine, position, pair,
+                64, p.rope_theta, nativeCosine, nativeSine,
+                reinterpret_cast<const float *>(&p.inverse_frequencies));
+            const float cosine = qsa_detail::roundRepresentation(nativeCosine, p.representation);
+            const float sine = qsa_detail::roundRepresentation(nativeSine, p.representation);
+            const float partner = (tid < 32u) ? -shfl_p : shfl_p;
+            const float first = qsa_detail::roundRepresentation(norm0 * cosine, p.representation);
+            const float second = qsa_detail::roundRepresentation(partner * sine, p.representation);
+            const float res0 = qsa_detail::roundRepresentation(first + second, p.representation);
+            const float res1 = norm1;
+            qsaROCmRequire(isfinite(res0) && isfinite(res1));
+            const std::size_t out_base = static_cast<std::size_t>(block) * 128u;
+            p.pooled_keys[out_base + tid] = res0;
+            p.pooled_keys[out_base + tid + 64u] = res1;
+
+            if (p.pooled_keys_q8 != nullptr)
+            {
+                float max_abs = fmaxf(fabsf(res0), fabsf(res1));
+                max_abs = fmaxf(max_abs, __shfl_down(max_abs, 32, 64));
+                max_abs = fmaxf(max_abs, __shfl_down(max_abs, 16, 64));
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                max_abs = fmaxf(max_abs, qsaDppMove<0x108>(max_abs));
+                max_abs = fmaxf(max_abs, qsaDppMove<0x104>(max_abs));
+                max_abs = fmaxf(max_abs, qsaDppMove<0x102>(max_abs));
+                max_abs = fmaxf(max_abs, qsaDppMove<0x101>(max_abs));
+                max_abs = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, max_abs), 0));
+#else
+                max_abs = fmaxf(max_abs, __shfl_down(max_abs, 8, 64));
+                max_abs = fmaxf(max_abs, __shfl_down(max_abs, 4, 64));
+                max_abs = fmaxf(max_abs, __shfl_down(max_abs, 2, 64));
+                max_abs = fmaxf(max_abs, __shfl_down(max_abs, 1, 64));
+                max_abs = __shfl(max_abs, 0, 64);
+#endif
+                const float scale = max_abs * (1.0f / 127.0f);
+                const bool bad = !isfinite(max_abs) || !isfinite(scale) ||
+                                 (max_abs != 0.0f && (scale < 1.0e-34f || scale > 1.0e34f));
+                auto *rec = p.pooled_keys_q8 + block;
+                if (bad || max_abs == 0.0f)
+                {
+                    rec->codes[tid] = 0;
+                    rec->codes[tid + 64u] = 0;
+                    if (tid == 0u)
+                    {
+                        rec->scale = 0.0f;
+                        const std::uint16_t sentinel = bad ? 0x7c00u : 0u;
+                        rec->residual_l2_hi = sentinel;
+                        rec->proxy_l2_hi = sentinel;
+                    }
+                }
+                else
+                {
+                    const float inv = 1.0f / scale;
+                    auto quant_one = [&](float pv, unsigned idx, float &e2_out, float &q2_out)
+                    {
+                        const float scaled = fminf(127.0f, fmaxf(-127.0f, pv * inv));
+                        const int qi = static_cast<int>(rintf(scaled));
+                        rec->codes[idx] = static_cast<std::int8_t>(qi);
+                        const float qval = static_cast<float>(qi) * scale;
+                        const float err = fmaf(-static_cast<float>(qi), scale, pv);
+                        float e2 = err * err;
+                        if (err != 0.0f && !(e2 > 0.0f))
+                            e2 = 1.0e-30f;
+                        float q2 = qval * qval;
+                        if (qval != 0.0f && !(q2 > 0.0f))
+                            q2 = 1.0e-30f;
+                        e2_out = e2;
+                        q2_out = q2;
+                    };
+                    float e2_0 = 0.0f, q2_0 = 0.0f, e2_1 = 0.0f, q2_1 = 0.0f;
+                    quant_one(res0, tid, e2_0, q2_0);
+                    quant_one(res1, tid + 64u, e2_1, q2_1);
+                    const float sum_e2 = wave64_sum_exact(e2_0 + e2_1);
+                    const float sum_q2 = wave64_sum_exact(q2_0 + q2_1);
+                    if (tid == 0u)
+                    {
+                        rec->scale = scale;
+                        rec->residual_l2_hi = qsaROCmEncodeFP16RoundUp(sqrtf(sum_e2) * 1.00001f);
+                        rec->proxy_l2_hi = qsaROCmEncodeFP16RoundUp(sqrtf(sum_q2) * 1.00001f);
+                    }
+                }
+            }
+            return;
+        }
         float value = 0.0f;
         float kn = 0.0f;
         if (tid < 128u)
@@ -2270,6 +2534,242 @@ namespace
             const bool is_floating_cta = (f_ctas > 0u && bid >= q_ctas);
             const bool stage_mixed = CompactPath ? true : (lds_floats >= kHidden);
 
+            if constexpr (Mode == QSACodebookMode::AllQ8 && CompactPath)
+            {
+                // Pre-barrier cold HBM2 weight overlap on BOTH q_ctas (Wq/Wk/Wv Pass 0+1) and
+                // f_ctas (BF16 row 0 steps 0+1): issue L2-hot mixed read FIRST (VMEM slot 0),
+                // then launch cold HBM2 weight loads (slots 1..4), then quantize/stage mixed
+                // (vmcnt waits ONLY for slot 0!) + workgroupJoin completely overlapped with HBM2!
+                float4 mv4{};
+                const bool has_mixed = (tid < (kHidden >> 2));
+                if (has_mixed)
+                    mv4 = qsaGlobalRead<float4>(mixed + 4u * tid);
+
+                if (!is_floating_cta)
+                {
+                    unsigned wq_ctas = max(1u, min(q_ctas - 2u, (q_ctas * wq_n + (q_total >> 1)) / q_total));
+                    const unsigned kv_ctas = q_ctas - wq_ctas;
+                    unsigned wk_ctas = max(1u, min(kv_ctas - 1u, (kv_ctas * wk_n + ((wk_n + wv_n) >> 1)) / (wk_n + wv_n)));
+                    unsigned wv_ctas = kv_ctas - wk_ctas;
+                    if ((kv_ctas & 1u) != 0u && wk_n == wv_n && wq_ctas > 1u &&
+                        wq_n * wv_ctas < wv_n * (wq_ctas - 1u))
+                    {
+                        --wq_ctas;
+                        ++wv_ctas;
+                    }
+                    ROCmRetainedQSAProjection proj = inv.wq;
+                    unsigned sb = bid, sc = wq_ctas, sn = wq_n;
+                    bool split_q = true;
+                    if (bid >= wq_ctas + wk_ctas)
+                    {
+                        proj = inv.wv;
+                        sb = bid - wq_ctas - wk_ctas;
+                        sc = wv_ctas;
+                        sn = wv_n;
+                        split_q = false;
+                    }
+                    else if (bid >= wq_ctas)
+                    {
+                        proj = inv.wk;
+                        sb = bid - wq_ctas;
+                        sc = wk_ctas;
+                        sn = wk_n;
+                        split_q = false;
+                    }
+                    const auto sc_div = full_hc_native::PrefixFastDiv32::make(sc);
+                    unsigned s0 = 0u, s1 = 0u, rem = 0u;
+                    sc_div.divmod(sb * sn, s0, rem);
+                    sc_div.divmod((sb + 1u) * sn, s1, rem);
+
+                    constexpr unsigned kHalfNT = kThreads >> 1;
+                    const unsigned pair_id = tid >> 1;
+                    const unsigned half_part = tid & 1u;
+                    const unsigned blocks = kHidden >> 5;
+                    const unsigned total_c = (s1 > s0) ? (s1 - s0) : 0u;
+                    const unsigned lds_col_cap = max(1u, lds_floats / blocks);
+                    const unsigned chunks = (total_c > 0u) ? ((total_c + lds_col_cap - 1u) / lds_col_cap) : 0u;
+                    const unsigned max_chunk_cols = (chunks > 0u) ? ((total_c + chunks - 1u) / chunks) : 0u;
+                    const unsigned cols0 = min(max_chunk_cols, total_c);
+                    const unsigned tasks0 = blocks * cols0;
+                    const unsigned n_cols = static_cast<unsigned>(proj.weights.n);
+                    const auto pay_view = full_hc_native::makeSlcBufferView(proj.weights.payload);
+                    const auto sc_view = full_hc_native::makeSlcBufferView(proj.weights.scales);
+                    const auto col_div0 = full_hc_native::PrefixFastDiv32::make(max(1u, cols0));
+                    const unsigned q_step0 = (cols0 > 0u) ? (kHalfNT / cols0) : 0u;
+                    const unsigned r_step0 = (cols0 > 0u) ? (kHalfNT - q_step0 * cols0) : 0u;
+
+                    int4 w0{}, w1{};
+                    unsigned short sc0 = 0u, sc1 = 0u;
+                    unsigned blk0 = 0u, lc0 = 0u, blk1 = 0u, lc1 = 0u;
+                    const bool has_t0 = (pair_id < tasks0);
+                    const bool has_t1 = (pair_id + kHalfNT < tasks0);
+                    if (has_t0)
+                    {
+                        col_div0.divmod(pair_id, blk0, lc0);
+                        const std::uint32_t e0 = blk0 * n_cols + (s0 + lc0);
+                        w0 = full_hc_native::slcBufLoadInt4(pay_view, (e0 << 5) | (half_part << 4));
+                        sc0 = full_hc_native::slcBufLoadU16(sc_view, e0 << 1);
+                        if (has_t1)
+                        {
+                            blk1 = blk0 + q_step0;
+                            lc1 = lc0 + r_step0;
+                            if (lc1 >= cols0)
+                            {
+                                lc1 -= cols0;
+                                ++blk1;
+                            }
+                            const std::uint32_t e1 = blk1 * n_cols + (s0 + lc1);
+                            w1 = full_hc_native::slcBufLoadInt4(pay_view, (e1 << 5) | (half_part << 4));
+                            sc1 = full_hc_native::slcBufLoadU16(sc_view, e1 << 1);
+                        }
+                    }
+                    if (has_mixed)
+                        qsaPublishSingleQ8FourLds(mv4, tid, shared.activation);
+                    llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+
+                    if (total_c > 0u)
+                    {
+                        using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
+                        const auto *act_lds = (const QSAQ8Block48 __attribute__((opencl_local)) *)(
+                            (const unsigned char __attribute__((opencl_local)) *)shared.activation);
+                        auto *terms_lds = (float __attribute__((opencl_local)) *)(
+                            (unsigned char __attribute__((opencl_local)) *)tile_lds);
+                        const unsigned kb = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(proj.k_partitions));
+                        const auto consume_task = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv)
+                        {
+                            const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local)) *>(
+                                act_lds[blk].qs)[half_part];
+                            int d = 0;
+                            d = rocm_integer_contract::signedDot4(aq[0], wv.x, d);
+                            d = rocm_integer_contract::signedDot4(aq[1], wv.y, d);
+                            d = rocm_integer_contract::signedDot4(aq[2], wv.z, d);
+                            d = rocm_integer_contract::signedDot4(aq[3], wv.w, d);
+                            const int full = full_hc_native::prefixPairSumXor1(d);
+                            if (half_part == 0u)
+                            {
+                                unsigned sv_u = sv;
+#if defined(__HIP_DEVICE_COMPILE__)
+                                asm volatile("" : "+v"(sv_u));
+#endif
+                                const float ws = __half2float(__ushort_as_half(static_cast<unsigned short>(sv_u)));
+                                terms_lds[t] =
+                                    device_native_quantised_contract::singleScaleBlock(full, ws, act_lds[blk].scale);
+                            }
+                        };
+                        const auto load_at0 = [&](unsigned blk, unsigned lc, int4 &wv, unsigned short &sv)
+                        {
+                            const std::uint32_t e = blk * n_cols + (s0 + lc);
+                            wv = full_hc_native::slcBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
+                            sv = full_hc_native::slcBufLoadU16(sc_view, e << 1);
+                        };
+                        const auto step0 = [&](unsigned b, unsigned l, unsigned &bo, unsigned &lo)
+                        {
+                            bo = b + q_step0;
+                            lo = l + r_step0;
+                            if (lo >= cols0)
+                            {
+                                lo -= cols0;
+                                ++bo;
+                            }
+                        };
+                        if (has_t0)
+                        {
+                            if (!has_t1)
+                            {
+                                consume_task(pair_id, blk0, w0, sc0);
+                            }
+                            else
+                            {
+                                unsigned t = pair_id;
+#pragma unroll 1
+                                for (; t + 3u * kHalfNT < tasks0; t += 2u * kHalfNT)
+                                {
+                                    unsigned blk2 = 0u, lc2 = 0u;
+                                    step0(blk1, lc1, blk2, lc2);
+                                    consume_task(t, blk0, w0, sc0);
+                                    load_at0(blk2, lc2, w0, sc0);
+                                    blk0 = blk2;
+                                    lc0 = lc2;
+                                    unsigned blk3 = 0u, lc3 = 0u;
+                                    step0(blk0, lc0, blk3, lc3);
+                                    consume_task(t + kHalfNT, blk1, w1, sc1);
+                                    load_at0(blk3, lc3, w1, sc1);
+                                    blk1 = blk3;
+                                    lc1 = lc3;
+                                }
+                                const bool has_t2 = (t + 2u * kHalfNT < tasks0);
+                                unsigned blk2 = 0u, lc2 = 0u;
+                                if (has_t2)
+                                    step0(blk1, lc1, blk2, lc2);
+                                consume_task(t, blk0, w0, sc0);
+                                if (has_t2)
+                                    load_at0(blk2, lc2, w0, sc0);
+                                consume_task(t + kHalfNT, blk1, w1, sc1);
+                                if (has_t2)
+                                    consume_task(t + 2u * kHalfNT, blk2, w0, sc0);
+                            }
+                        }
+                        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                        qsaFoldAndPublishChunk<kThreads, true>(
+                            terms_lds, blocks, kb, cols0, s0, lds_floats, col_div0,
+                            split_q, proj.output, inv.Q, inv.fa_gate);
+                        if (s0 + max_chunk_cols < s1)
+                        {
+                            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                            qsaCompleteFlatQ8<kThreads, true>(
+                                proj, s0 + max_chunk_cols, s1, shared.activation, kHidden,
+                                tile_lds, lds_floats, split_q, inv.Q, inv.fa_gate);
+                        }
+                    }
+                }
+                else
+                {
+                    const unsigned f_bid = bid - q_ctas;
+                    const unsigned global_wave = f_bid * 16u + (tid >> 6);
+                    const unsigned wave_stride = f_ctas * 16u;
+                    const std::uint32_t lane_off = (tid & 63u) << 3;
+                    auto make_row_view = [&](unsigned r) -> full_hc_native::SlcBufferView
+                    {
+                        const bool is_key = r < key_f_rows;
+                        const void *fw = is_key ? inv.qsa_key.floating_weights : inv.qsa_query.floating_weights;
+                        const unsigned row_idx = is_key ? r : (r - key_f_rows);
+                        const auto *w = static_cast<const std::uint16_t *>(fw) + static_cast<std::size_t>(row_idx) * kHidden;
+                        return full_hc_native::makeSlcBufferView(w);
+                    };
+                    std::uint64_t b0 = 0ull, b1 = 0ull;
+                    full_hc_native::SlcBufferView cur_view{};
+                    if (global_wave < total_f_rows)
+                    {
+                        cur_view = make_row_view(global_wave);
+                        b0 = full_hc_native::slcBufLoadU64(cur_view, lane_off);
+                        b1 = full_hc_native::slcBufLoadU64(cur_view, 512u + lane_off);
+                    }
+                    if (has_mixed)
+                        reinterpret_cast<float4 *>(tile_lds)[tid] = mv4;
+                    llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+#pragma unroll 1
+                    for (unsigned r = global_wave; r < total_f_rows; r += wave_stride)
+                    {
+                        const bool is_key = r < key_f_rows;
+                        const unsigned row_idx = is_key ? r : (r - key_f_rows);
+                        float *fout = is_key ? inv.qsa_key.floating_output : inv.qsa_query.floating_output;
+                        const unsigned nr = r + wave_stride;
+                        const bool has_next = (nr < total_f_rows);
+                        full_hc_native::SlcBufferView next_view{};
+                        if (has_next)
+                            next_view = make_row_view(nr);
+                        std::uint64_t nb0 = 0ull, nb1 = 0ull;
+                        qsaCompleteROCmBF16Wave64Prefetched<true>(
+                            tile_lds, cur_view, lane_off, b0, b1, row_idx, fout,
+                            has_next, &next_view, &nb0, &nb1);
+                        cur_view = next_view;
+                        b0 = nb0;
+                        b1 = nb1;
+                    }
+                }
+            }
+            else
+            {
             // Single coalesced float4 read of mixed: floating CTAs stage FP32 into tile_lds
             // while quantised CTAs publish Q8 directly into shared.activation (zero duplicate loads!).
             if (tid < (kHidden >> 2))
@@ -2351,6 +2851,7 @@ namespace
                             qsaCompleteROCmFloatingWave64<false, false>(mixed, fw, fmt, row_idx, fout);
                     }
                 }
+            }
             }
         }
         else if constexpr (!CompactPath)
@@ -2903,20 +3404,144 @@ namespace
             return;
 
         // =====================================================================
-        // Phase 1: Load Q8 attn_output into LDS + coalesced Wo projection
+        // Phase 1: Load Q8 attn_output into LDS overlapped with Wo prefetch!
         // =====================================================================
+        float *wo_lds = reinterpret_cast<float *>(dynamic_storage);
+        constexpr unsigned kPostLdsFloats = static_cast<unsigned>(kPostDynamicBytes >> 2);
         const auto *src_v4 = reinterpret_cast<const int4 *>(wo_q8_global);
         auto *dst_v4 = reinterpret_cast<int4 *>(shared.wo_act);
         const unsigned total_v4 = wo_blocks * (sizeof(QSAQ8Block48) / sizeof(int4));
-        for (unsigned v = tid; v < total_v4; v += kThreads)
-            dst_v4[v] = src_v4[v];
-        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
-
-        float *wo_lds = reinterpret_cast<float *>(dynamic_storage);
-        constexpr unsigned kPostLdsFloats = static_cast<unsigned>(kPostDynamicBytes >> 2);
+        const bool stage_p1_q8_overlap = kIsQ8 && !prefetch_wo && wo_cols > 0u && wo_tasks <= kPostLdsFloats;
+        if (!stage_p1_q8_overlap)
+        {
+            for (unsigned v = tid; v < total_v4; v += kThreads)
+                dst_v4[v] = src_v4[v];
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+        }
         if constexpr (kIsQ8)
         {
-            if (prefetch_wo)
+            if (stage_p1_q8_overlap)
+            {
+                // Stage L2-hot wo_q8_global on upper waves (tid >= 768 when <= 256 int4s, disjoint from
+                // Pass-4 tail wave 0) while ALL waves launch cold HBM2 Wo Pass 0 & Pass 1 BEFORE workgroupJoin!
+                if (__builtin_expect(total_v4 <= 256u, 1))
+                {
+                    if (tid >= 768u && (tid - 768u) < total_v4)
+                        dst_v4[tid - 768u] = src_v4[tid - 768u];
+                }
+                else
+                {
+                    for (unsigned v = tid; v < total_v4; v += kThreads)
+                        dst_v4[v] = src_v4[v];
+                }
+                const unsigned pair_id = tid >> 1;
+                const unsigned half_part = tid & 1u;
+                const unsigned kb = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(inv.wo.k_partitions));
+                const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
+                const unsigned q_step = kHalfPostThreads / wo_cols;
+                const unsigned r_step = kHalfPostThreads - q_step * wo_cols;
+                const auto step_blk_lc = [&](unsigned b, unsigned l, unsigned &bo, unsigned &lo)
+                {
+                    bo = b + q_step;
+                    lo = l + r_step;
+                    if (lo >= wo_cols)
+                    {
+                        lo -= wo_cols;
+                        ++bo;
+                    }
+                };
+                const auto w_pay_view = full_hc_native::makeSlcBufferView(inv.wo.weights.payload);
+                const auto w_sc_view = full_hc_native::makeSlcBufferView(inv.wo.weights.scales);
+                const auto ld_wo_at = [&](unsigned blk, unsigned lc, int4 &wv, unsigned short &sv)
+                {
+                    const std::uint32_t e = blk * wo_n + (wo_c_begin + lc);
+                    wv = full_hc_native::slcBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
+                    sv = full_hc_native::slcBufLoadU16(w_sc_view, e << 1);
+                };
+                unsigned blk0 = 0u, lc0 = 0u, blk1 = 0u, lc1 = 0u;
+                const bool has0 = (pair_id < wo_tasks);
+                const bool has1 = (pair_id + kHalfPostThreads < wo_tasks);
+                if (has0)
+                {
+                    col_div.divmod(pair_id, blk0, lc0);
+                    ld_wo_at(blk0, lc0, wo_w0, wo_s0);
+                    if (has1)
+                    {
+                        step_blk_lc(blk0, lc0, blk1, lc1);
+                        ld_wo_at(blk1, lc1, wo_w1, wo_s1);
+                    }
+                }
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
+                const auto *act_lds = (const QSAQ8Block48 __attribute__((opencl_local)) *)(
+                    (const unsigned char __attribute__((opencl_local)) *)shared.wo_act);
+                auto *terms_lds = (float __attribute__((opencl_local)) *)(
+                    (unsigned char __attribute__((opencl_local)) *)wo_lds);
+                const auto cons_wo_at = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv)
+                {
+                    const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local)) *>(
+                        act_lds[blk].qs)[half_part];
+                    int d = 0;
+                    d = rocm_integer_contract::signedDot4(aq[0], wv.x, d);
+                    d = rocm_integer_contract::signedDot4(aq[1], wv.y, d);
+                    d = rocm_integer_contract::signedDot4(aq[2], wv.z, d);
+                    d = rocm_integer_contract::signedDot4(aq[3], wv.w, d);
+                    const int full = full_hc_native::prefixPairSumXor1(d);
+                    if (half_part == 0u)
+                    {
+                        unsigned sv_u = sv;
+#if defined(__HIP_DEVICE_COMPILE__)
+                        asm volatile("" : "+v"(sv_u));
+#endif
+                        const float ws = __half2float(__ushort_as_half(static_cast<unsigned short>(sv_u)));
+                        terms_lds[t] =
+                            device_native_quantised_contract::singleScaleBlock(full, ws, act_lds[blk].scale);
+                    }
+                };
+                if (has0)
+                {
+                    if (!has1)
+                    {
+                        cons_wo_at(pair_id, blk0, wo_w0, wo_s0);
+                    }
+                    else
+                    {
+                        unsigned t = pair_id;
+                        // Both Pass 0 (wo_w0) and Pass 1 (wo_w1) are ALREADY in flight across workgroupJoin!
+#pragma unroll 1
+                        for (; t + 3u * kHalfPostThreads < wo_tasks; t += 2u * kHalfPostThreads)
+                        {
+                            unsigned nb0, nl0, nb1, nl1;
+                            step_blk_lc(blk1, lc1, nb0, nl0);
+                            step_blk_lc(nb0, nl0, nb1, nl1);
+                            int4 nw0{}, nw1{};
+                            unsigned short ns0 = 0u, ns1 = 0u;
+                            ld_wo_at(nb0, nl0, nw0, ns0);
+                            cons_wo_at(t, blk0, wo_w0, wo_s0);
+                            ld_wo_at(nb1, nl1, nw1, ns1);
+                            cons_wo_at(t + kHalfPostThreads, blk1, wo_w1, wo_s1);
+                            wo_w0 = nw0; wo_s0 = ns0; blk0 = nb0; lc0 = nl0;
+                            wo_w1 = nw1; wo_s1 = ns1; blk1 = nb1; lc1 = nl1;
+                        }
+                        const bool has2 = (t + 2u * kHalfPostThreads < wo_tasks);
+                        unsigned blk2 = 0u, lc2 = 0u;
+                        if (has2)
+                        {
+                            step_blk_lc(blk1, lc1, blk2, lc2);
+                            ld_wo_at(blk2, lc2, wo_w2, wo_s2);
+                        }
+                        cons_wo_at(t, blk0, wo_w0, wo_s0);
+                        cons_wo_at(t + kHalfPostThreads, blk1, wo_w1, wo_s1);
+                        if (has2)
+                            cons_wo_at(t + 2u * kHalfPostThreads, blk2, wo_w2, wo_s2);
+                    }
+                }
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                qsaFoldAndPublishChunk<kThreads, false>(
+                    terms_lds, wo_blocks, kb, wo_cols, wo_c_begin, kPostLdsFloats,
+                    col_div, false, inv.wo.output, nullptr, nullptr);
+            }
+            else if (prefetch_wo)
             {
                 const unsigned pair_id = tid >> 1;
                 const unsigned half_part = tid & 1u;
