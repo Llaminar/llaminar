@@ -60,6 +60,15 @@ namespace
 #endif
     }
 
+    __device__ __forceinline__ void prefetchGlobalL2(const void *p)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#else
+        (void)p;
+#endif
+    }
+
     /** @brief Exact optional ResidualWrite + 256-lane BranchRMSNorm + SingleQ8 across `4 * live` branches. */
     __device__ __forceinline__ void runWriteNormQ8(
         const GroupedVerifierHCHeadInvocation &inv,
@@ -217,8 +226,24 @@ namespace
         auto *down_r_scales = reinterpret_cast<float *>(sb + inv.scratch_off[5]);
         auto *down_partials = reinterpret_cast<float *>(sb + inv.scratch_off[6]);
 
-        // Phase 1: Optional ResidualWrite + BranchRMSNorm + SingleQ8.
-        runWriteNormQ8(inv, 1, norm_codes, norm_scales, sh.norm256);
+        // Phase 1: Optional ResidualWrite + BranchRMSNorm + SingleQ8 (4 CTAs);
+        // idle CTAs warm hc_down (3.48 MB <= 6 MB L2) via non-blocking prefetch.global.L2.
+        if (bid < 4u)
+        {
+            runWriteNormQ8(inv, 1, norm_codes, norm_scales, sh.norm256);
+        }
+        else if (gdim > 4u)
+        {
+            const std::size_t p_lines =
+                (static_cast<std::size_t>(inv.hc_down.weights.blocks_per_row) * kR * 32u) >> 7;
+            const std::size_t s_lines =
+                (static_cast<std::size_t>(inv.hc_down.weights.blocks_per_row) * kR * 2u) >> 7;
+            const std::size_t cl = static_cast<std::size_t>(bid - 4u) * kThreads + tid;
+            if (cl < p_lines)
+                prefetchGlobalL2(inv.hc_down.weights.payload + (cl << 7));
+            else if (cl - p_lines < s_lines)
+                prefetchGlobalL2(static_cast<const unsigned char *>(inv.hc_down.weights.scales) + ((cl - p_lines) << 7));
+        }
         grid.sync();
 
         // Phase 2: Flat warp-level 8-col (4 lanes/col x int2 = 256B coalesced) pipelined hc_down.
@@ -286,51 +311,65 @@ namespace
         grid.sync();
 
         // Phase 2b: 10-CTA parallel fold of down_partials (58.88 KB read ONCE, NOT 400x = 23.5 MB L2 thrash!)
-        // -> /4-SiLU -> Q8 into compact 360B/720B scratch! Exact ascending __fadd_rn order (0-ULP).
-        if (warp == 0u)
+        // -> /4-SiLU -> Q8 into compact 360B/720B scratch; idle CTAs warm hc_up (3.48 MB) into 6 MB L2!
+        if (bid < kRBlocks)
         {
-            for (unsigned blk = bid; blk < kRBlocks; blk += gdim)
+            if (warp == 0u)
             {
-                const unsigned col = (blk << 5) | lane;
-                float raw = 0.0f;
-                const float *dp = down_partials + col;
-                unsigned p = 0u;
+                for (unsigned blk = bid; blk < kRBlocks; blk += gdim)
+                {
+                    const unsigned col = (blk << 5) | lane;
+                    float raw = 0.0f;
+                    const float *dp = down_partials + col;
+                    unsigned p = 0u;
 #pragma unroll 1
-                for (; p + 3u < down_kb; p += 4u)
-                {
-                    const float v0 = dp[(p + 0u) * kR];
-                    const float v1 = dp[(p + 1u) * kR];
-                    const float v2 = dp[(p + 2u) * kR];
-                    const float v3 = dp[(p + 3u) * kR];
-                    raw = __fadd_rn(raw, v0);
-                    raw = __fadd_rn(raw, v1);
-                    raw = __fadd_rn(raw, v2);
-                    raw = __fadd_rn(raw, v3);
-                }
-                for (; p < down_kb; ++p)
-                    raw = __fadd_rn(raw, dp[p * kR]);
-                if (inv.hc_down.output != nullptr)
-                    inv.hc_down.output[col] = raw;
-                const float scaled = raw * 0.25f;
-                const float val = scaled * (1.0f / (1.0f + expf(-scaled)));
-                if (!isfinite(val))
-                    __trap();
-                if (inv.activated_down_out != nullptr)
-                    inv.activated_down_out[col] = val;
-                if constexpr (TwoTermUp)
-                {
-                    quantizeTwoTermBlock32(
-                        val,
-                        down_p_codes + (blk << 5), down_p_scales + blk,
-                        down_r_codes + (blk << 5), down_r_scales + blk,
-                        lane);
-                }
-                else
-                {
-                    original_single_q8::publish(
-                        val, true, down_p_codes + (blk << 5), down_p_scales + blk, nullptr, lane);
+                    for (; p + 3u < down_kb; p += 4u)
+                    {
+                        const float v0 = dp[(p + 0u) * kR];
+                        const float v1 = dp[(p + 1u) * kR];
+                        const float v2 = dp[(p + 2u) * kR];
+                        const float v3 = dp[(p + 3u) * kR];
+                        raw = __fadd_rn(raw, v0);
+                        raw = __fadd_rn(raw, v1);
+                        raw = __fadd_rn(raw, v2);
+                        raw = __fadd_rn(raw, v3);
+                    }
+                    for (; p < down_kb; ++p)
+                        raw = __fadd_rn(raw, dp[p * kR]);
+                    if (inv.hc_down.output != nullptr)
+                        inv.hc_down.output[col] = raw;
+                    const float scaled = raw * 0.25f;
+                    const float val = scaled * (1.0f / (1.0f + expf(-scaled)));
+                    if (!isfinite(val))
+                        __trap();
+                    if (inv.activated_down_out != nullptr)
+                        inv.activated_down_out[col] = val;
+                    if constexpr (TwoTermUp)
+                    {
+                        quantizeTwoTermBlock32(
+                            val,
+                            down_p_codes + (blk << 5), down_p_scales + blk,
+                            down_r_codes + (blk << 5), down_r_scales + blk,
+                            lane);
+                    }
+                    else
+                    {
+                        original_single_q8::publish(
+                            val, true, down_p_codes + (blk << 5), down_p_scales + blk, nullptr, lane);
+                    }
                 }
             }
+        }
+        else if (gdim > kRBlocks)
+        {
+            const std::size_t up_elems = static_cast<std::size_t>(kRBlocks) * static_cast<std::size_t>(inv.hidden) * 4u;
+            const std::size_t p_lines = (up_elems * 32u) >> 7;
+            const std::size_t s_lines = (up_elems * 2u) >> 7;
+            const std::size_t cl = static_cast<std::size_t>(bid - kRBlocks) * kThreads + tid;
+            if (cl < p_lines)
+                prefetchGlobalL2(inv.hc_up.weights.payload + (cl << 7));
+            else if (cl - p_lines < s_lines)
+                prefetchGlobalL2(static_cast<const unsigned char *>(inv.hc_up.weights.scales) + ((cl - p_lines) << 7));
         }
         grid.sync();
 
