@@ -61,22 +61,88 @@
     "default_forbid_private_memory": false,
     "rules": [
       {
-        "pattern": "CUDARetainedPrefillHCFFNShard[1-4].cu",
-        "max_text_bytes": 655360,
+        "pattern": "CUDAPeerPushReductionKernels.cu",
+        "max_text_bytes": 32768,
         "forbid_private_memory": true,
-        "reason": "Specialized sm_86 persistent prefill HC+Router+Shared+MoE megakernel shards (128-bit SASS instructions; measured max 626.00 KB, 0 B local memory; Wave 3 target <= 512 KB)."
+        "reason": "Hot cross-rank P2P PeerPush reduction kernels must stay L1I-compact with zero local/stack memory (measured sm_86 max 20.25 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDAQwenSparseAttention.cu",
+        "max_text_bytes": 131072,
+        "forbid_private_memory": true,
+        "reason": "QSA indexer, Phase 2A int8x4 (__dp4a) screening, Track 56 sparse refinement, and Sparse1Row TC FA2 kernels must stay compact with zero local/stack memory (measured sm_86 max 103.25 KB across 153 kernels, 0 B private)."
+      },
+      {
+        "pattern": "CUDARetainedHCFFNSuffixShard[0-1].cu",
+        "max_text_bytes": 212992,
+        "forbid_private_memory": true,
+        "reason": "M1 ordinary decode HC+MoE suffix shards must stay compact with zero local/stack memory (measured sm_86 max 184.25 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDARetainedPrefillQSAShard1.cu",
+        "max_text_bytes": 245760,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 Q8_0 IMMA persistent prefill QSA megakernel shard (measured sm_86 max 205.38 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDAGroupedVerifierQSAShard1.cu",
+        "max_text_bytes": 360448,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 persistent grouped-verifier QSA shard (measured sm_86 max 329.25 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDAGroupedVerifierGDNShard1.cu",
+        "max_text_bytes": 409600,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 persistent grouped-verifier GDN shard (measured sm_86 max 366.12 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDARetainedPrefillGDNShard[1-2].cu",
+        "max_text_bytes": 425984,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 Q8_0 IMMA persistent prefill GDN shards (measured sm_86 max 392.62 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDAGroupedVerifierHCFFNShard[1-4].cu",
+        "max_text_bytes": 491520,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 persistent grouped-verifier HC+Router+Shared+MoE megakernel shards (measured sm_86 max 459.00 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDARetainedPrefillHCFFNShard[1-4].cu",
+        "max_text_bytes": 638976,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 persistent prefill HC+Router+Shared+MoE megakernel shards (128-bit SASS; Wave 3 ratcheted from 640 KB to 624 KB, measured sm_86 max 597.00 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDARetainedPrefillQSAShardCompat.cu",
+        "max_text_bytes": 983040,
+        "forbid_private_memory": true,
+        "reason": "Universal 23-codebook persistent prefill QSA fallback shard (measured sm_86 max 928.25 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDARetainedPrefillGDNShardCompat.cu",
+        "max_text_bytes": 1081344,
+        "forbid_private_memory": true,
+        "reason": "Universal 23-codebook persistent prefill GDN fallback shard (measured sm_86 max 1019.50 KB, 0 B private)."
       },
       {
         "pattern": "CUDARetainedPrefill*ShardCompat.cu",
         "max_text_bytes": 1376256,
         "forbid_private_memory": true,
-        "reason": "Universal 23-codebook persistent prefill fallback shards (128-bit SASS; measured max 1310.75 KB, 0 B local memory; Wave 3 target <= 1024 KB)."
+        "reason": "Universal 23-codebook persistent prefill HC/FFN fallback shard (128-bit SASS; measured sm_86 max 1307.50 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDAGroupedVerifierGDNShardCompat.cu",
+        "max_text_bytes": 1294336,
+        "forbid_private_memory": true,
+        "reason": "Universal 23-codebook persistent grouped-verifier GDN fallback shard (measured sm_86 max 1230.00 KB, 0 B private)."
       },
       {
         "pattern": "CUDAGroupedVerifier*ShardCompat.cu",
-        "max_text_bytes": 1703936,
+        "max_text_bytes": 1638400,
         "forbid_private_memory": true,
-        "reason": "Universal 23-codebook persistent grouped-verifier fallback shards (128-bit SASS; measured max 1595.38 KB, 0 B local memory; Wave 3 target <= 1024 KB)."
+        "reason": "Universal 23-codebook persistent grouped-verifier fallback shards (128-bit SASS; Wave 3 ratcheted from 1664 KB to 1600 KB, measured sm_86 max 1567.12 KB, 0 B private)."
       }
     ]
   }
