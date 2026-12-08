@@ -414,26 +414,177 @@ __global__ __launch_bounds__(256, 4) void scorePoolsSingleRow(QwenSparseIndexer 
         p.scores[std::size_t(row) * p.block_capacity + (k_start + tid)] = sOut[tid];
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+/** @brief Exact binary-tree wave64 sum reduction matching shared-memory width 32..1 order. */
+__device__ __forceinline__ float wave64TreeSumExact(float v)
+{
+    v += __shfl_down(v, 32, 64);
+    v += __shfl_down(v, 16, 64);
+    v += __shfl_down(v, 8, 64);
+    v += __shfl_down(v, 4, 64);
+    v += __shfl_down(v, 2, 64);
+    v += __shfl_down(v, 1, 64);
+    return v;
+}
+
+/** @brief Exact binary-tree wave64 max reduction matching shared-memory width 32..1 order. */
+__device__ __forceinline__ float wave64TreeMaxExact(float v)
+{
+    v = fmaxf(v, __shfl_down(v, 32, 64));
+    v = fmaxf(v, __shfl_down(v, 16, 64));
+    v = fmaxf(v, __shfl_down(v, 8, 64));
+    v = fmaxf(v, __shfl_down(v, 4, 64));
+    v = fmaxf(v, __shfl_down(v, 2, 64));
+    v = fmaxf(v, __shfl_down(v, 1, 64));
+    return v;
+}
+
+/**
+ * @brief Wave64 ROCm Q8 pool record emitter bit-identical to `emitPoolQ8Record`.
+ * @details Uses `shared256[128..192]` for `max_abs` to avoid a leading barrier after
+ * `prepareHead`, merges `sum_e2` and `sum_q2` across one cross-wave barrier, and executes
+ * exact binary-tree `__shfl_down(32..1)` reductions (3 barriers total vs 27 in `emitPoolQ8Record`).
+ */
+__device__ __forceinline__ void emitPoolQ8RecordROCmW64(
+    float value, float *shared256, QwenSparsePoolQ8Record *dst)
+{
+    const int d = int(threadIdx.x);
+    if (d >= 64)
+        shared256[128 + (d - 64)] = fabsf(value);
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    if (d < 64)
+    {
+        const float m = wave64TreeMaxExact(fmaxf(fabsf(value), shared256[128 + d]));
+        if (d == 0)
+            shared256[192] = m;
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    const float max_abs = shared256[192];
+    if (max_abs == 0.0f)
+    {
+        dst->codes[d] = 0;
+        if (d == 0)
+        {
+            dst->scale = 0.0f;
+            dst->residual_l2_hi = 0u;
+            dst->proxy_l2_hi = 0u;
+        }
+        return;
+    }
+    const float scale = max_abs * (1.0f / 127.0f);
+    if (!isfinite(max_abs) || !isfinite(scale) || scale < 1.0e-34f || scale > 1.0e34f)
+    {
+        dst->codes[d] = 0;
+        if (d == 0)
+        {
+            dst->scale = 0.0f;
+            dst->residual_l2_hi = 0x7c00u;
+            dst->proxy_l2_hi = 0x7c00u;
+        }
+        return;
+    }
+    const float inv_scale = 1.0f / scale;
+    const float scaled = fminf(127.0f, fmaxf(-127.0f, value * inv_scale));
+    const int qi = static_cast<int>(rintf(scaled));
+    dst->codes[d] = static_cast<std::int8_t>(qi);
+    const float err = fmaf(-static_cast<float>(qi), scale, value);
+    float e2 = err * err;
+    if (err != 0.0f && !(e2 > 0.0f))
+        e2 = 1.0e-30f;
+    const float q2 = static_cast<float>(qi * qi);
+    if (d >= 64)
+    {
+        shared256[d - 64] = e2;
+        shared256[64 + (d - 64)] = q2;
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    if (d < 64)
+    {
+        const float sum_e2 = wave64TreeSumExact(e2 + shared256[d]);
+        const float sum_q2 = wave64TreeSumExact(q2 + shared256[64 + d]);
+        if (d == 0)
+        {
+            dst->scale = scale;
+            dst->residual_l2_hi = isfinite(sum_e2)
+                ? rocm_sparse_detail::qsaEncodeFP16RoundUp(sqrtf(sum_e2) * 1.00001f)
+                : std::uint16_t{0x7c00u};
+            const float proxy_l2 = isfinite(sum_q2) ? (sqrtf(sum_q2) * scale * 1.00001f) : 0.0f;
+            dst->proxy_l2_hi = isfinite(sum_q2)
+                ? rocm_sparse_detail::qsaEncodeFP16RoundUp((sum_q2 > 0.0f && proxy_l2 < 0x1.0p-24f) ? 0x1.0p-24f : proxy_l2)
+                : std::uint16_t{0x7c00u};
+        }
+    }
+}
+#endif
+
 /**
  * @brief Single-launch fused ProvenNoRanking (`v <= 2051`) pool preparation + identity selection.
- * @details First `pool_blocks` CTAs execute `preparePoolBlock` (bit-exact with `preparePools`);
- * remaining `select_rows` CTAs execute identity selection (`output[t] = t`, `selected_count = visible`)
- * with 512 B total LDS (zero 42 KiB bounded-storage reservation, zero inter-kernel launch gap).
+ * @details First `pool_blocks` CTAs prepare completed pool blocks (single `prepareHead` call site
+ * and wave64 exact Q8 reduction: bit-exact with `preparePoolBlock`, shrinking `gfx906` `.text` to
+ * `11,744 B` from `~20.7 KB` and `s_barrier` count to `7` from `62`); remaining `select_rows` CTAs execute
+ * identity selection (`output[t] = t`, `selected_count = visible`) with 1 KiB LDS.
  */
 __global__ __launch_bounds__(128, 4) void preparePoolsAndNoRankingSelect(
     const QwenSparseIndexer p)
 {
     const int pool_blocks = (p.row_capacity + 6) / 4;
     const int physical_block = int(blockIdx.x);
-    __shared__ float shared[128];
-    if (physical_block < pool_blocks)
-    {
-        rocm_sparse_detail::preparePoolBlock(p, physical_block, shared);
-        return;
-    }
+    __shared__ float shared[256];
     const auto r = rocm_sparse_detail::indexerReplay(p);
     rocm_sparse_detail::require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
     const int tid = int(threadIdx.x);
+    if (physical_block < pool_blocks)
+    {
+        const int block = r.prefix_tokens / 4 + physical_block;
+        if (block >= (r.prefix_tokens + r.live_rows) / 4)
+            return;
+        const int position = r.position_origin + block * 4;
+        rocm_sparse_detail::require(
+            position >= 0 &&
+            (p.rotary_source != QwenSparseRotarySource::TablePlanes || position < p.position_capacity) &&
+            block < p.block_capacity);
+        float pool_input = 0.0f;
+        bool used_prepooled = false;
+        if (p.prepooled_raw_keys)
+        {
+            const int p_rem = r.prefix_tokens & 3;
+            const int lead = min(r.live_rows, (4 - p_rem) & 3);
+            const int first_full_block = (r.prefix_tokens + lead) >> 2;
+            if (block >= first_full_block)
+            {
+                const float raw = p.raw_keys[std::size_t(lead + (block - first_full_block)) * 128 + tid];
+                pool_input = detail::roundRepresentation(raw, p.representation);
+                used_prepooled = true;
+            }
+        }
+        if (!used_prepooled)
+        {
+            float pooled = 0.0f;
+            #pragma unroll
+            for (int member = 0; member < 4; ++member)
+            {
+                const int token = block * 4 + member;
+                const float raw = token < r.prefix_tokens
+                    ? p.partial_keys[std::size_t(token - (r.prefix_tokens / 4) * 4) * 128 + tid]
+                    : p.raw_keys[std::size_t(token - r.prefix_tokens) * 128 + tid];
+                const float value = detail::roundRepresentation(raw, p.representation);
+                pooled = member == 0 ? value : pooled + value;
+            }
+            pool_input = detail::roundRepresentation(pooled * 0.25f, p.representation);
+        }
+        const float prepared = rocm_sparse_detail::prepareHead(
+            pool_input, p.key_norm, position, p, p.pooled_keys + std::size_t(block) * 128, shared);
+        if (p.pooled_keys_q8)
+        {
+#if defined(__HIP_DEVICE_COMPILE__)
+            if (__builtin_amdgcn_wavefrontsize() == 64u)
+                emitPoolQ8RecordROCmW64(prepared, shared, p.pooled_keys_q8 + block);
+            else
+#endif
+                rocm_sparse_detail::emitPoolQ8Record(prepared, shared, p.pooled_keys_q8 + block);
+        }
+        return;
+    }
     const int row = p.terminal_row_only ? (r.live_rows - 1) : (physical_block - pool_blocks);
     if (row < 0 || row >= p.row_capacity)
         return;
@@ -450,8 +601,19 @@ __global__ __launch_bounds__(128, 4) void preparePoolsAndNoRankingSelect(
     const int visible = r.prefix_tokens + row + 1;
     rocm_sparse_detail::require(visible <= QwenSparseSelected);
     auto *output = p.selected + std::size_t(row) * QwenSparseSelected;
-    for (int token = tid; token < visible; token += 128)
-        output[token] = token;
+    if ((reinterpret_cast<std::uintptr_t>(output) & 15u) == 0u)
+    {
+        const int vec_end = visible & ~3;
+        for (int base = tid * 4; base < vec_end; base += 512)
+            *reinterpret_cast<int4 *>(output + base) = make_int4(base, base + 1, base + 2, base + 3);
+        if (vec_end + tid < visible)
+            output[vec_end + tid] = vec_end + tid;
+    }
+    else
+    {
+        for (int token = tid; token < visible; token += 128)
+            output[token] = token;
+    }
     if (tid == 0)
     {
         p.selected_count[row] = visible;
