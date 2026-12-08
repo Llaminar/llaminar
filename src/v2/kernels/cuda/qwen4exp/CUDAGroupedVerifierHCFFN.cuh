@@ -1387,13 +1387,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     {
                         if (inv.router_weights_fp16 != nullptr)
                         {
-                            grouped_verifier::verifierHalfRouterProjection4Col<false>(
+                            grouped_verifier::verifierHalfRouterProjection4Col<false, true>(
                                 ffn_fp16, inv.router_weights_fp16, router_logits, lr_p2,
                                 inv.num_experts, inv.hidden, cta_id, rtr_ctas);
                         }
                         else
                         {
-                            grouped_verifier::verifierFloatRouterProjection4Col<kRtrUnroll2>(
+                            grouped_verifier::verifierFloatRouterProjection4Col<kRtrUnroll2, true>(
                                 ffn_in, inv.router_weights_alt.floating_weights,
                                 static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
                                 router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rtr_ctas);
@@ -1468,7 +1468,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                         grouped_verifier::VerifierProjection sh_p = is_up ? inv.shared_up : inv.shared_gate;
                                         sh_p.output = reinterpret_cast<float *>(sb + inv.scratch_off[0]) +
                                             (is_up ? (static_cast<unsigned>(lr_s) * static_cast<unsigned>(inv.shared_intermediate)) : 0u);
-                                        grouped_verifier::verifierDenseTile32LdmTmma<19>(
+                                        grouped_verifier::verifierDenseTile32LdmTmma<19, false, true>(
                                             sh_p, t << 5, lr_s,
                                             reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
                                             reinterpret_cast<const float *>(sb + inv.scratch_off[7]),

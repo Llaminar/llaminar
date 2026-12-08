@@ -551,23 +551,70 @@ namespace llaminar2::cuda::grouped_verifier
                     : 0.0f;
 
                 float sq_sum = 0.0f;
-#pragma unroll 2
-                for (int ch = static_cast<int>(tid); ch < hidden; ch += 256)
+                const bool vec4_ok = use_smem_post && ((hidden & 3) == 0) &&
+                    ((reinterpret_cast<uintptr_t>(trunk_out + br_base) & 15u) == 0u) &&
+                    (!has_previous_write ||
+                     (((reinterpret_cast<uintptr_t>(prev_residual + br_base) & 15u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(prev_block + r1) & 15u) == 0u)));
+                if (vec4_ok)
                 {
-                    float v;
+                    auto *to4 = reinterpret_cast<float4 *>(trunk_out + br_base);
+                    auto *po4 = reinterpret_cast<float4 *>(sh.hc_norm.post);
+                    const int quads = hidden >> 2;
                     if (has_previous_write)
                     {
-                        v = qwen4exp::branch_norm_native::residualValue(
-                            prev_residual[br_base + ch], gb, prev_block[r1 + ch]);
-                        trunk_out[br_base + ch] = v;
+                        const auto *pr4 = reinterpret_cast<const float4 *>(prev_residual + br_base);
+                        const auto *pb4 = reinterpret_cast<const float4 *>(prev_block + r1);
+                        auto mk = [&](float4 rv, float4 bv) __attribute__((always_inline)) -> float4 {
+                            return make_float4(
+                                qwen4exp::branch_norm_native::residualValue(rv.x, gb, bv.x),
+                                qwen4exp::branch_norm_native::residualValue(rv.y, gb, bv.y),
+                                qwen4exp::branch_norm_native::residualValue(rv.z, gb, bv.z),
+                                qwen4exp::branch_norm_native::residualValue(rv.w, gb, bv.w));
+                        };
+#pragma unroll 2
+                        for (int q = static_cast<int>(tid); q < quads; q += 256)
+                        {
+                            const float4 v = mk(pr4[q], pb4[q]);
+                            po4[q] = v;
+                            to4[q] = v;
+                        }
                     }
                     else
                     {
-                        v = trunk_out[br_base + ch];
+#pragma unroll 1
+                        for (int q = static_cast<int>(tid); q < quads; q += 256)
+                            po4[q] = to4[q];
                     }
-                    if (use_smem_post)
-                        sh.hc_norm.post[ch] = v;
-                    sq_sum = fmaf(v, v, sq_sum);
+                    __syncthreads();
+                    // Exact ascending ch += 256 sq_sum order from SMEM -> strict 0-ULP byte equivalence!
+#pragma unroll 2
+                    for (int ch = static_cast<int>(tid); ch < hidden; ch += 256)
+                    {
+                        const float v = sh.hc_norm.post[ch];
+                        sq_sum = fmaf(v, v, sq_sum);
+                    }
+                }
+                else
+                {
+#pragma unroll 1
+                    for (int ch = static_cast<int>(tid); ch < hidden; ch += 256)
+                    {
+                        float v;
+                        if (has_previous_write)
+                        {
+                            v = qwen4exp::branch_norm_native::residualValue(
+                                prev_residual[br_base + ch], gb, prev_block[r1 + ch]);
+                            trunk_out[br_base + ch] = v;
+                        }
+                        else
+                        {
+                            v = trunk_out[br_base + ch];
+                        }
+                        if (use_smem_post)
+                            sh.hc_norm.post[ch] = v;
+                        sq_sum = fmaf(v, v, sq_sum);
+                    }
                 }
                 const float total_sq = qwen4exp::branch_norm_native::squareSum(sq_sum, sh.hc_norm.norm256);
                 const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total_sq, hidden, hc_eps);
@@ -1276,11 +1323,16 @@ namespace llaminar2::cuda::grouped_verifier
 #pragma unroll 1
                         for (unsigned b = b_begin; b < b_end; ++b)
                         {
-                            // Store v0 to SMEM first, then prefetch b+1 IN-PLACE (-5 live regs!).
+                            // True non-stalling 1-ahead prefetch: issue b+1 BEFORE consuming v0 into SMEM
+                            // so DRAM loads for b and b+1 overlap completely (2 blocks in flight!).
+                            uint4 vn = make_uint4(0u, 0u, 0u, 0u);
+                            uint16_t sn = 0u;
+                            if (b + 1u < b_end)
+                                load_q8_16(b + 1u, vn, sn);
                             sh_opt->ldm32.s.w_u4[warp][hl][hp ^ (hl & 1u)] = v0;
                             const uint16_t s_cur = s0;
-                            if (b + 1u < b_end)
-                                load_q8_16(b + 1u, v0, s0);
+                            v0 = vn;
+                            s0 = sn;
                             __syncwarp(0xffffffffu);
                             uint32_t wf[4];
                             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -4599,7 +4651,7 @@ namespace llaminar2::cuda::grouped_verifier
      * `x` `uint4` ONCE across 4 columns (`4x` less L1/L2 activation traffic!) in strict ascending
      * `kv = lane, lane+32, ...` + `fmaf` + butterfly order matching `verifierHalfRouterProjectionWarp` bit-for-bit!
      */
-    template <bool Unroll2 = true>
+    template <bool Unroll2 = true, bool CompactFallback = false>
     __device__ __forceinline__ void verifierHalfRouterProjection4Col(
         const __half *__restrict__ x_fp16,
         const uint16_t *__restrict__ w_fp16,
@@ -4612,6 +4664,11 @@ namespace llaminar2::cuda::grouped_verifier
     {
         if (live_rows < 4 || (N & 3) != 0 || (K & 7) != 0 || (Unroll2 && ((K >> 3) & 63) != 0))
         {
+            if constexpr (!CompactFallback)
+            {
+                verifierHalfRouterProjectionWarp(x_fp16, w_fp16, out, live_rows, N, K, cta_id, num_ctas);
+                return;
+            }
             // Compact 0-ULP warp fallback (avoids inlining 16-row unrolled duplicate -> saves ~25 KB .text/shard!).
             const unsigned w_id = threadIdx.x >> 5;
             const unsigned ln = threadIdx.x & 31u;
@@ -4777,7 +4834,7 @@ namespace llaminar2::cuda::grouped_verifier
      * with ZERO SMEM, ZERO barriers, 128-CTA 1-wave coverage (freeing CTAs 128..159 for concurrent Shared Gate+Up!),
      * and strict ascending `kv = lane, lane+32, ...` `fmaf` + butterfly order (0-ULP exact vs `M=1`!).
      */
-    template <bool Unroll2 = true>
+    template <bool Unroll2 = true, bool CompactFallback = false>
     __device__ __forceinline__ void verifierFloatRouterProjection4Col(
         const float *__restrict__ x_fp32,
         const void *__restrict__ w_ptr,
@@ -4792,6 +4849,11 @@ namespace llaminar2::cuda::grouped_verifier
         if (live_rows < 4 || (N & 3) != 0 || (K & 3) != 0 ||
             (Unroll2 && encoding_u8 == 4u && ((K >> 2) & 63) != 0))
         {
+            if constexpr (!CompactFallback)
+            {
+                verifierFloatRouterProjectionWarp<8>(x_fp32, w_ptr, encoding_u8, out, live_rows, N, K, cta_id, num_ctas);
+                return;
+            }
             // Compact 0-ULP warp fallback (avoids inlining 3-encoding x 8-row unrolled duplicate -> saves ~55 KB .text!).
             const unsigned w_id = threadIdx.x >> 5;
             const unsigned ln = threadIdx.x & 31u;
@@ -5118,14 +5180,73 @@ namespace llaminar2::cuda::grouped_verifier
                     }
                 }
             }
+            else if (encoding_u8 == 4u)
+            {
+                // PreparedWeightRepresentationContract materializes ALL hc_{attn,ffn}_inject.weight as FP32 (4u)!
+                // Keep a dedicated, branchless 8-in-flight (r_cnt == 1: covers M=1 draft QSA_E0 AND overlapped
+                // M=2..16 GDN/QSA/HCFFN!) / 2-in-flight (r_cnt >= 2) loop in strict ascending k += 256 fmaf order (0-ULP!).
+                const auto *wf = static_cast<const float *>(w_ptr) + w_row_off;
+                int k = static_cast<int>(tid);
+                if (r_cnt == 1)
+                {
+#pragma unroll 1
+                    for (; k + 1792 < K; k += 2048)
+                    {
+                        const float v0 = __ldg(x0 + k),        w0 = __ldg(wf + k);
+                        const float v1 = __ldg(x0 + k + 256),  w1 = __ldg(wf + k + 256);
+                        const float v2 = __ldg(x0 + k + 512),  w2 = __ldg(wf + k + 512);
+                        const float v3 = __ldg(x0 + k + 768),  w3 = __ldg(wf + k + 768);
+                        const float v4 = __ldg(x0 + k + 1024), w4 = __ldg(wf + k + 1024);
+                        const float v5 = __ldg(x0 + k + 1280), w5 = __ldg(wf + k + 1280);
+                        const float v6 = __ldg(x0 + k + 1536), w6 = __ldg(wf + k + 1536);
+                        const float v7 = __ldg(x0 + k + 1792), w7 = __ldg(wf + k + 1792);
+                        a0 = fmaf(v0, w0, a0);
+                        a0 = fmaf(v1, w1, a0);
+                        a0 = fmaf(v2, w2, a0);
+                        a0 = fmaf(v3, w3, a0);
+                        a0 = fmaf(v4, w4, a0);
+                        a0 = fmaf(v5, w5, a0);
+                        a0 = fmaf(v6, w6, a0);
+                        a0 = fmaf(v7, w7, a0);
+                    }
+#pragma unroll 1
+                    for (; k < K; k += 256)
+                        a0 = fmaf(__ldg(x0 + k), __ldg(wf + k), a0);
+                }
+                else
+                {
+                    const float *x1 = x0 + K;
+                    const float *x2 = x1 + K;
+                    const float *x3 = x2 + K;
+#pragma unroll 1
+                    for (; k + 256 < K; k += 512)
+                    {
+                        const float w0 = __ldg(wf + k);
+                        const float w1 = __ldg(wf + k + 256);
+                        a0 = fmaf(__ldg(x0 + k + 256), w1, fmaf(__ldg(x0 + k), w0, a0));
+                        a1 = fmaf(__ldg(x1 + k + 256), w1, fmaf(__ldg(x1 + k), w0, a1));
+                        if (r_cnt > 2) a2 = fmaf(__ldg(x2 + k + 256), w1, fmaf(__ldg(x2 + k), w0, a2));
+                        if (r_cnt > 3) a3 = fmaf(__ldg(x3 + k + 256), w1, fmaf(__ldg(x3 + k), w0, a3));
+                    }
+#pragma unroll 1
+                    for (; k < K; k += 256)
+                    {
+                        const float wv = __ldg(wf + k);
+                        a0 = fmaf(__ldg(x0 + k), wv, a0);
+                        a1 = fmaf(__ldg(x1 + k), wv, a1);
+                        if (r_cnt > 2) a2 = fmaf(__ldg(x2 + k), wv, a2);
+                        if (r_cnt > 3) a3 = fmaf(__ldg(x3 + k), wv, a3);
+                    }
+                }
+            }
             else
             {
+                // Cold FP16 (2u) branch kept compact (#pragma unroll 1) to preserve GDN/HCFFN .text headroom.
+                const auto *wh = static_cast<const std::uint16_t *>(w_ptr) + w_row_off;
 #pragma unroll 1
                 for (int k = static_cast<int>(tid); k < K; k += 256)
                 {
-                    const float wv = (encoding_u8 == 2u)
-                        ? __half2float(__ushort_as_half(__ldg(static_cast<const std::uint16_t *>(w_ptr) + w_row_off + k)))
-                        : __ldg(static_cast<const float *>(w_ptr) + w_row_off + k);
+                    const float wv = __half2float(__ushort_as_half(__ldg(wh + k)));
                     a0 = fmaf(__ldg(x0 + k), wv, a0);
                     if (r_cnt > 1) a1 = fmaf(__ldg(x0 + K + k), wv, a1);
                     if (r_cnt > 2) a2 = fmaf(__ldg(x0 + 2 * K + k), wv, a2);
