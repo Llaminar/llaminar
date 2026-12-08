@@ -337,7 +337,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         // the unchanged real KLD gates with this policy). Mixed packed/BF16
         // waves keep packs for Q8.
         const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
-        a.query.fixedKDouble = hardware.sm_major == 9 && hardware.sm_minor == 0;
+        a.query.fixedKDouble = deepseek4::deepSeekV4QueryFixedKSelected(
+            inv.queryArithmetic, hardware.sm_major, hardware.sm_minor);
     }
     const auto bindState = [&](const std::optional<IngressCompactStateBinding> &state,
         const DecodeCompressorInputs *original, CompressedStream kind)

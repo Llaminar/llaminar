@@ -22,10 +22,14 @@
 #include "DeepSeekV4BufferLayout.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "../../kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "../../kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "memory/GraphArenaStorageLayout.h"
 
+#include <array>
 #include <optional>
+#include <string_view>
 #include <variant>
+#include <vector>
 
 namespace llaminar2
 {
@@ -181,6 +185,17 @@ private:
     void postLayerComposition(ComputeGraph &graph, const LayerComposition &composition) override;
     /** @copydoc Qwen35MoEGraph::declaresResidentLocalWholeExperts */
     bool declaresResidentLocalWholeExperts(DeviceId device) const override;
+    /** @brief M15: ordered prefill-arithmetic roster facts (empty when not CUDA). */
+    [[nodiscard]] std::vector<deepseek4::DeepSeekV4PrefillFacts> deepSeekV4PrefillArithmeticRosterFacts() const;
+    /** @brief Config-only resident family predicate (no forward input; M15 R1). */
+    [[nodiscard]] bool declaresResidentLocalWholeExpertsFamily(DeviceId device) const;
+    /**
+     * @brief ONE family -> PostAttentionBoundary mapping (M15 C2).
+     * @return Dense TP -> LocalIntermediateShard; hosted family -> ColocatedCPU;
+     * resident family -> DeviceOnly; otherwise std::nullopt (base-FFN family).
+     * @throws std::logic_error if two family predicates hold.
+     */
+    [[nodiscard]] std::optional<deepseek4::PostAttentionBoundary> postAttentionBoundaryFamily(DeviceId device) const;
     /** @return Whole-group attention geometry from the same participant assignment as the arena and prepared source. */
     [[nodiscard]] DeepSeekV4AttentionShard attentionShard(DeviceId device) const;
     /** @return Whether this graph retains a declared multi-participant dense attention domain. */

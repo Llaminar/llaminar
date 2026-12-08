@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DeepSeekV4DecodeIngressLowering.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 
 namespace llaminar2::deepseek4
 {
@@ -56,9 +57,6 @@ namespace llaminar2::deepseek4
      */
     void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRows rows,
         const AttentionProjectionFrontier &frontier);
-
-    /** @brief The original layer owns either all experts locally or a real colocated CPU ticket. */
-    enum class PostAttentionBoundary { DeviceOnly, ColocatedCPU, LocalIntermediateShard };
 
     /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
     void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,

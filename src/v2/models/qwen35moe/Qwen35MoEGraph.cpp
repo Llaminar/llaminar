@@ -1578,18 +1578,42 @@ namespace llaminar2
     }
 
     std::optional<MoEOverlayHostedDispatchTopology>
-    Qwen35MoEGraph::hostedDispatchTopologyForForward(DeviceId device) const
+    Qwen35MoEGraph::hostedDispatchFamilyTopology(DeviceId device) const
     {
-        if (!config_.deepseek_v4 || !device.is_cuda() || !forward_input_construction_ ||
+        // Family part (M15 R1): every condition that is evaluable BEFORE any
+        // forward input exists (config/plan/MPI rank+world/DebugEnv). This is
+        // the SAME predicate the fingerprint resolver consumes; the forward
+        // gate (input presence + OrdinaryResidentRequest::admits) is added
+        // only by hostedDispatchTopologyForForward below. hostedTopology can
+        // throw for an inconsistent placement; reachable here before any
+        // forward exists, but the same config reaches it at graph
+        // construction of the family's own admitted forward, so it is a
+        // config-time fatal either way.
+        if (!config_.deepseek_v4 || !device.is_cuda() ||
             !config_.moe.routed_expert_plan || !config_.moe.overlay_mpi_ctx)
             return std::nullopt;
         const auto request = deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp);
-        if (!request || !request->admits(modelForwardInput())) return std::nullopt;
+        if (!request) return std::nullopt;
         auto topology = request->hostedTopology(*config_.moe.routed_expert_plan, config_.moe.overlay_mpi_ctx->rank(),
             config_.moe.overlay_mpi_ctx->world_size(), debugEnv().moe_expert_overlay.dense_transfer ? MoEExpertTransferMode::DenseFullSequence
                                                        : MoEExpertTransferMode::SparseTokenRows);
         if (topology && topology->source != device) return std::nullopt;
         return topology;
+    }
+
+    std::optional<MoEOverlayHostedDispatchTopology>
+    Qwen35MoEGraph::hostedDispatchTopologyForForward(DeviceId device) const
+    {
+        // Forward part (M15 R1): keep the original evaluation order - the
+        // construction-only input and admits() still precede hostedTopology.
+        // The plan/ctx null checks now run inside the family function AFTER
+        // admits(): pure pointer checks with no side effects or throws, so the
+        // boolean and the observable order (hostedTopology last) are unchanged.
+        if (!config_.deepseek_v4 || !device.is_cuda() || !forward_input_construction_)
+            return std::nullopt;
+        const auto request = deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp);
+        if (!request || !request->admits(modelForwardInput())) return std::nullopt;
+        return hostedDispatchFamilyTopology(device); // idempotent config-only re-check.
     }
 
     std::shared_ptr<const MoEOverlayHostedDispatchArena>

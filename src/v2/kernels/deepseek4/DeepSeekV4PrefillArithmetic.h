@@ -6,10 +6,24 @@
  * certified by the real frozen-history KLD panel only for the topologies that
  * select it. The graph owner chooses it from the admitted forward topology;
  * kernels never infer it from hardware or capacity alone.
+ *
+ * ONE authority for selection and durable identity (M15): the pure functions
+ * below are the rules the selector sites call (OutputTiles.cuh:101,
+ * PostAttentionProgram.inc:335/558, Ingress.inc:333-341, DeepSeekV4Graph.cpp:875)
+ * AND the rules the prefix fingerprint resolver composes. No second decision
+ * table exists; per-launch facts (live row counts, packs, weight kind, row
+ * authority, draft mixing) stay at the sites and enter only as family-level
+ * contracts (M15 round-2 conditions C1-C3).
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace llaminar2::deepseek4
 {
@@ -19,4 +33,242 @@ namespace llaminar2::deepseek4
         OriginalFP32,             ///< Original resident FP32 chain (hosted lane, draft, verifier, decode).
         CountedHopperFixedKDouble ///< FP64 fixed-K wide tile; device-only counted sm_90 prefill only.
     };
+
+    /** @brief Participant-local post-attention boundary kind of one DeepSeek-V4 layer. */
+    enum class PostAttentionBoundary : std::uint8_t
+    {
+        DeviceOnly,             ///< Resident complete-replica post program on the CUDA participant.
+        ColocatedCPU,           ///< Serial colocated-CPU ticket: post program with hosted dispatch.
+        LocalIntermediateShard  ///< Dense TP: local intermediate shard with explicit NCCL sums outside.
+    };
+
+    /** @brief Row authority of the forward whose arithmetic is certified. */
+    enum class DeepSeekV4PrefillRowAuthority : std::uint8_t
+    {
+        CountedMainPrefill,  ///< Counted main-inference prefill rows (owner.count present).
+        ExactVerifier        ///< Exact-verifier rows (fully active, no counted row owner).
+    };
+    // NOTE (M15 S6): no builder-config field identifies a draft-only config
+    // (the draft forward role is the per-launch `!draftMixer` gate at
+    // Ingress.inc:333; the DSpark builder fields are the verifier sidecar
+    // `cuda_prefill_tape_` and `config_.deepseek_v4_verifier`, both verifier
+    // family), so there is NO Draft enumerator: draft lanes are covered by the
+    // config-level family contract and never claimed counted (7.2 iv residual;
+    // 7.9 states NOT DETERMINED + consequence).
+
+    /** @brief One resolved member of a prefill arithmetic role. */
+    enum class DeepSeekV4PrefillMember : std::uint8_t
+    {
+        OriginalFP32,
+        CountedHopperFixedKDouble,
+        PreparedGeneralChain,  ///< Base-FFN prepared GEMM chain (no packed DSV4 post program).
+        ExactVerifierTriplet   ///< Exact-verifier native triplet (FP32 kept).
+    };
+
+    /** @brief The one SM predicate of the counted fixed-K Hopper family. */
+    constexpr bool deepSeekV4CountedHopperFixedKSelected(int sm_major, int sm_minor)
+    {
+        return sm_major == 9 && sm_minor == 0;
+    }
+
+    /** @brief Output role rule as evaluated at OutputTiles.cuh:101. */
+    constexpr bool deepSeekV4OutputFixedKSelected(bool count_present, int sm_major, int sm_minor)
+    {
+        return count_present && deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
+    }
+
+    /** @brief Shared role rule as evaluated at PostAttentionProgram.inc:335 with the :558 boundary fact. */
+    constexpr bool deepSeekV4SharedFixedKSelected(bool device_only_boundary, int sm_major, int sm_minor)
+    {
+        return device_only_boundary && deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
+    }
+
+    /** @brief Query role rule as evaluated at Ingress.inc:340 (inside the enum+row gate). */
+    constexpr bool deepSeekV4QueryFixedKSelected(
+        PrefillQueryArithmetic arithmetic, int sm_major, int sm_minor)
+    {
+        return arithmetic == PrefillQueryArithmetic::CountedHopperFixedKDouble &&
+            deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
+    }
+
+    /**
+     * @brief Hosted-boundary policy for the graph-owner enum (C1a).
+     * @param hosted_boundary Colocated-CPU ticket of this forward.
+     * @return OriginalFP32 for the hosted lane; CountedHopperFixedKDouble otherwise.
+     * The SM decision is deliberately absent: DeepSeekV4Graph.cpp:875 reads no
+     * hardware metadata (round-2 condition h); the SM gate stays at Ingress.inc:340,
+     * which calls @ref deepSeekV4QueryFixedKSelected with the enum.
+     */
+    constexpr PrefillQueryArithmetic deepSeekV4QueryPrefillPolicy(bool hosted_boundary)
+    {
+        return hosted_boundary ? PrefillQueryArithmetic::OriginalFP32
+                               : PrefillQueryArithmetic::CountedHopperFixedKDouble;
+    }
+
+    /** @brief Typed facts the resolver needs; every field is available before the first lookup. */
+    struct DeepSeekV4PrefillFacts
+    {
+        bool cuda = false;
+        int sm_major = 0;
+        int sm_minor = 0;
+        PostAttentionBoundary boundary = PostAttentionBoundary::DeviceOnly;
+        DeepSeekV4PrefillRowAuthority row_authority = DeepSeekV4PrefillRowAuthority::CountedMainPrefill;
+        bool base_ffn = false; ///< No packed DSV4 post program (early-return family).
+    };
+
+    /** @brief Output member from the same rule the site calls (count present per row authority). */
+    constexpr DeepSeekV4PrefillMember deepSeekV4OutputPrefillMember(const DeepSeekV4PrefillFacts &f)
+    {
+        if (!f.cuda || f.row_authority != DeepSeekV4PrefillRowAuthority::CountedMainPrefill)
+            return DeepSeekV4PrefillMember::OriginalFP32; // no CUDA and ExactVerifier rows carry no counted owner.
+        // The counted row authority supplies count_present = true; at the site
+        // the per-launch owner.count pointer supplies it (OutputTiles.cuh:101).
+        return deepSeekV4OutputFixedKSelected(true, f.sm_major, f.sm_minor)
+            ? DeepSeekV4PrefillMember::CountedHopperFixedKDouble
+            : DeepSeekV4PrefillMember::OriginalFP32;
+    }
+
+    /** @brief Shared member: verifier triplet / base-FFN prepared chain / counted or original. */
+    constexpr DeepSeekV4PrefillMember deepSeekV4SharedPrefillMember(const DeepSeekV4PrefillFacts &f)
+    {
+        if (f.row_authority == DeepSeekV4PrefillRowAuthority::ExactVerifier)
+            return DeepSeekV4PrefillMember::ExactVerifierTriplet;
+        if (f.base_ffn)
+            return DeepSeekV4PrefillMember::PreparedGeneralChain;
+        return deepSeekV4SharedFixedKSelected(
+                   f.boundary != PostAttentionBoundary::ColocatedCPU, f.sm_major, f.sm_minor)
+            ? DeepSeekV4PrefillMember::CountedHopperFixedKDouble
+            : DeepSeekV4PrefillMember::OriginalFP32;
+    }
+
+    /** @brief Query member: same policy + rule functions the selector sites call. */
+    constexpr DeepSeekV4PrefillMember deepSeekV4QueryPrefillMember(const DeepSeekV4PrefillFacts &f)
+    {
+        if (f.row_authority != DeepSeekV4PrefillRowAuthority::CountedMainPrefill)
+            return DeepSeekV4PrefillMember::OriginalFP32;
+        return deepSeekV4QueryFixedKSelected(
+                   deepSeekV4QueryPrefillPolicy(f.boundary == PostAttentionBoundary::ColocatedCPU),
+                   f.sm_major, f.sm_minor)
+            ? DeepSeekV4PrefillMember::CountedHopperFixedKDouble
+            : DeepSeekV4PrefillMember::OriginalFP32;
+    }
+
+    /** @brief Field value name of one resolved role member (item i: arithmetic, never topology). */
+    constexpr std::string_view deepSeekV4PrefillOutputValue(const DeepSeekV4PrefillMember member)
+    {
+        return member == DeepSeekV4PrefillMember::CountedHopperFixedKDouble
+            ? std::string_view{"counted-hopper-bf16-fixed-k64-fp64-partitions-v2"}
+            : std::string_view{"original-fp32-family-v2"};
+    }
+
+    constexpr std::string_view deepSeekV4PrefillSharedValue(
+        const DeepSeekV4PrefillMember member, bool hosted_boundary)
+    {
+        switch (member)
+        {
+        case DeepSeekV4PrefillMember::CountedHopperFixedKDouble:
+            return {"counted-hopper-bf16-fixed-k64-fp64-device-only-v2"};
+        case DeepSeekV4PrefillMember::PreparedGeneralChain:
+            return {"prepared-general-family-v2"};
+        case DeepSeekV4PrefillMember::ExactVerifierTriplet:
+            return {"exact-verifier-native-triplet-family-v2"};
+        default:
+            return hosted_boundary ? std::string_view{"original-fp32-colocated-cpu-family-v2"}
+                                   : std::string_view{"original-fp32-family-v2"};
+        }
+    }
+
+    constexpr std::string_view deepSeekV4PrefillQueryValue(
+        const DeepSeekV4PrefillMember member, bool hosted_boundary)
+    {
+        if (member == DeepSeekV4PrefillMember::CountedHopperFixedKDouble)
+            return {"counted-hopper-bf16-fixed-k64-fp64-v2"};
+        return hosted_boundary ? std::string_view{"original-fp32-colocated-cpu-family-v2"}
+                               : std::string_view{"original-fp32-family-v2"};
+    }
+
+    /** @brief ONE spelling of every valid family value (S8; used by the append authority). */
+    constexpr bool deepSeekV4KnownPrefillArithmeticFamilyValue(std::string_view value)
+    {
+        return value == deepSeekV4PrefillOutputValue(DeepSeekV4PrefillMember::CountedHopperFixedKDouble) ||
+            value == deepSeekV4PrefillOutputValue(DeepSeekV4PrefillMember::OriginalFP32) ||
+            value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::CountedHopperFixedKDouble, false) ||
+            value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::PreparedGeneralChain, false) ||
+            value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::ExactVerifierTriplet, false) ||
+            value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::OriginalFP32, true) ||
+            value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::OriginalFP32, false) ||
+            value == deepSeekV4PrefillQueryValue(DeepSeekV4PrefillMember::CountedHopperFixedKDouble, false) ||
+            value == deepSeekV4PrefillQueryValue(DeepSeekV4PrefillMember::OriginalFP32, true) ||
+            value == deepSeekV4PrefillQueryValue(DeepSeekV4PrefillMember::OriginalFP32, false) ||
+            value.rfind("mixed-v2:", 0) == 0;
+    }
+
+
+    /**
+     * @brief Ordered-roster arithmetic contract (R4/i): unanimous one value,
+     * otherwise ``mixed-v2:`` + the per-participant values in roster order.
+     * Symmetric across participants; device ordinals never enter the bytes.
+     */
+    inline std::string deepSeekV4RosterArithmeticContract(
+        std::span<const std::string_view> ordered_values)
+    {
+        std::string result;
+        if (ordered_values.empty())
+            return result;
+        bool unanimous = true;
+        for (const auto value : ordered_values)
+            unanimous = unanimous && value == ordered_values.front();
+        if (unanimous)
+            return std::string(ordered_values.front());
+        result = "mixed-v2:";
+        for (std::size_t index = 0; index < ordered_values.size(); ++index)
+        {
+            if (index)
+                result.push_back(',');
+            result.append(ordered_values[index]);
+        }
+        return result;
+    }
+    /**
+     * @brief Compose the THREE field values for one admission family (S3).
+     * @param ordered_roster Facts in TP participant order (forRank(0..world-1));
+     *        one entry for a single participant.
+     * @return std::nullopt when the roster is empty or any participant is not
+     * CUDA (the hook then appends nothing - CPU byte-identical behavior); else
+     * the per-role field values: unanimous member name, or the ordered
+     * ``mixed-v2:`` contract. The hosted flag is derived inside from the
+     * boundary; the roster contract runs per role. This function is what the
+     * fingerprint hook AND the device-free tests call.
+     */
+    inline std::optional<std::array<std::string, 3>> deepSeekV4PrefillArithmeticFieldValues(
+        std::span<const DeepSeekV4PrefillFacts> ordered_roster)
+    {
+        if (ordered_roster.empty())
+            return std::nullopt;
+        for (const auto &facts : ordered_roster)
+            if (!facts.cuda)
+                return std::nullopt;
+        const bool hosted =
+            ordered_roster.front().boundary == PostAttentionBoundary::ColocatedCPU;
+        const auto per_role = [&](auto member_of) -> std::string {
+            std::vector<std::string_view> ordered;
+            ordered.reserve(ordered_roster.size());
+            for (const auto &facts : ordered_roster)
+                ordered.push_back(member_of(facts));
+            return deepSeekV4RosterArithmeticContract(ordered);
+        };
+        std::array<std::string, 3> values;
+        values[0] = per_role([](const DeepSeekV4PrefillFacts &facts) {
+            return deepSeekV4PrefillOutputValue(deepSeekV4OutputPrefillMember(facts));
+        });
+        values[1] = per_role([hosted](const DeepSeekV4PrefillFacts &facts) {
+            return deepSeekV4PrefillSharedValue(deepSeekV4SharedPrefillMember(facts), hosted);
+        });
+        values[2] = per_role([hosted](const DeepSeekV4PrefillFacts &facts) {
+            return deepSeekV4PrefillQueryValue(deepSeekV4QueryPrefillMember(facts), hosted);
+        });
+        return values;
+    }
+
+
 }

@@ -641,6 +641,60 @@ hardware metadata) — not device-free today. Key-side device-free tests from 7.
 Unknowns: whether A6 plan bytes equal A7's; whether A3b/A4/A5 base-path runs ever wrote
 archives (no execution records); which engine serves BF16 shared weights on CUDA here, and its
 accumulation order/precision (kernel class resolved by `PhaseCGemmDeviceEngine::resolveKernel`, KernelFactory.cpp:3081-3114; NOT DETERMINED).
+### 7.9 Identity repair (M15)
+
+What the identity IS: the three values are resolved from pre-lookup
+builder facts (boundary family, SM, row authority, ordered TP roster) through
+the SAME pure rule functions the selector sites call; no hardware run has
+observed the selected member. ONE authority: the resolver calls the same pure
+rule functions
+(`kernels/deepseek4/DeepSeekV4PrefillArithmetic.h`: counted-Hopper predicate,
+output/shared/query rules, query policy function) composed over three mutually
+exclusive config-level family predicates (dense TP / hosted / resident, split
+out of `hostedDispatchTopologyForForward` and
+`declaresResidentLocalWholeExperts`). The resolver header is compiled by CUDADeepSeekV4Kernels.cu and pulls
+<span>/<string>/<vector>/<optional> + inline std::string functions: host-only,
+no device-instantiation change expected (six targets, unchanged spill guard). The three constant strings are gone; the builder hook gathers roster facts and
+composes the resolved values. Old -> new (every CUDA DSV4 family; no
+grandfathering):
+
+| Role | Old | New value (family) |
+|---|---|---|
+| output | ...partitions-v1 | counted-...-partitions-v2 (sm90); original-fp32-family-v2 (else) |
+| shared | ...device-only-v1 | counted-...-device-only-v2 (S0 sm90); original-fp32-colocated-cpu-family-v2 (S1); original-fp32-family-v2 (S0 non-sm90); prepared-general-family-v2 (S2); exact-verifier-native-triplet-family-v2 (S3b) |
+| query | ...device-only-v1 | counted-...-fp64-v2 (S0/S2 sm90, arithmetic name); original-fp32-colocated-cpu-family-v2 (S1); original-fp32-family-v2 (else; S3b) |
+
+S3a (main MTP config) resolves like S2; MTP-ness/verifier-ness stay hashed in
+`material.mtp`. Draft lanes NOT DETERMINED as a separate family: no builder
+config field identifies a draft-only config (the draft role is the per-launch
+`!draftMixer` gate, Ingress.inc:333; `cuda_prefill_tape_`/
+`config_.deepseek_v4_verifier` are verifier family), so a draft-capable config
+emits its main-lane contract and never claims the draft lane counted; draft
+rows are continuation rows, never archived (7.2 iv). The class comment
+`DeepSeekV4Graph.h:16-17` is NOT edited (not provably stale); a draft family
+must be added if the draft lane ever writes archives (NOT DETERMINED). A
+dense-TP roster hashes the ORDERED contract: unanimous name, or `mixed-v2:` +
+per-participant values in roster order (never ordinals; `tp_participant`
+retained). Weight kind stays archive-scope. Tests: `DeepSeekV4Prefill*` in the three existing prefix fixtures (truth
+tables; T1 one-legacy-key vs distinct families; T2/T3 miss/hit/miss;
+roster/order/stability; CPU+QFN no-op).
+
+OMISSIONS: native cross-family restore + actual-path proof on H100/non-Hopper
+(PENDING; no hardware run); the four POSSIBLE/UNPROVED
+admission rows stay unqualified (7.8); BF16 shared engine NOT DETERMINED
+(native vs floating; 7.8); draft lanes only via the config-level
+contract (7.2 iv); CTest not run here; compile-checked for six targets with the
+unchanged spill guard; no native run. The fact-gathering hook (roster facts, three family predicates, SM read,
+forRank roster) is executed by NO device-free test - only the pure composition.
+A mixed-SM TP roster is HASHED, not rejected. Legacy v1 entries stay unreachable
+(no purge) until eviction. Unanimous-sm90 dense TP == single resident sm90 in
+these values (separated by topology fields). The predicate can throw from the
+fingerprint path before a forward exists. The hook is called only from the generic prefix-key path
+(PrefixCache.cpp:4673, guarded by `graph_builder_`), via
+PrefixRestore.cpp:318/:419/:634; a verifier-config graph
+(makeCUDAExactVerifier, Graph.cpp:355-366) therefore computes the verifier
+contract through that path. Admitted-with-prefix-caching: NOT DETERMINED.
+
 ## 8. References
 
 - Follow-up with kernel-level proposals: [`DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md`](DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md)

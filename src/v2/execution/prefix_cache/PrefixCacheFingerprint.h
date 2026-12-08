@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace llaminar2
@@ -114,6 +115,26 @@ namespace llaminar2
     void appendDeepSeekV4HeadMixArithmeticFingerprintField(
         std::vector<PrefixFingerprintField> &fields,
         PrefillProjectionArithmetic policy);
+
+    /**
+     * @brief Record the DeepSeek-V4 prefill-arithmetic family identity (M15).
+     * @param fields Runtime compatibility fields owned by the prefix builder.
+     * @param output_value,shared_value,query_value Resolved member family names
+     *        produced by the graph builder from the SAME predicate/rule
+     *        functions the selector sites call (no second decision table).
+     * @throws std::invalid_argument If one of the three authority fields is
+     * already present or a value is unknown.
+     *
+     * The field names stay; every CUDA DeepSeek-V4 family resolves new value
+     * bytes (no grandfathering), so every legacy key misses once. CPU
+     * DeepSeek-V4 and other architectures never call this function and keep
+     * byte-identical material. `prefix-cache-v19` is unchanged.
+     */
+    void appendDeepSeekV4PrefillArithmeticFingerprintFields(
+        std::vector<PrefixFingerprintField> &fields,
+        std::string_view output_value,
+        std::string_view shared_value,
+        std::string_view query_value);
 
     /**
      * @brief Distinguish Flash Next activation policies before prefix payload I/O.

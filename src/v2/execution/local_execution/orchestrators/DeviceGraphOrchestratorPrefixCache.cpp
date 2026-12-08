@@ -4466,11 +4466,10 @@ namespace llaminar2
             appendQwen4ExpArithmeticFingerprintFields(material.runtime, config.qfn_hc_up_activation, config.qfn_gdn_output_activation, config.qfn_fa_output_activation, config.qfn_gdn_qkv_activation, config.attention_phase_schedule);
         if (graph_builder_->architectureName() == "deepseek4" && state_.device_id.is_cuda())
         {
-            material.runtime.push_back({"deepseek4_prefill_output_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
-            // Device-only counted prefill runs the FP64 shared expert; hosted keeps FP32.
-            material.runtime.push_back({"deepseek4_prefill_shared_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
-            // Device-only counted prefill also runs the FP64 ingress query (Q_B) wave.
-            material.runtime.push_back({"deepseek4_prefill_query_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+            // M15: the prefill-arithmetic fields are emitted by the graph
+            // builder hook (DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial)
+            // from the SAME family predicates and role rule functions the
+            // selector sites consume; the old constant strings are removed.
             // Durable terminal payload identity: the terminal head mix is the
             // op whose arithmetic produces the archived FINAL_NORM/LM_HEAD row
             // (via hc_head_mixes). The graph owner froze the family contract

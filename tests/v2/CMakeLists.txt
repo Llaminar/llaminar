@@ -17660,6 +17660,18 @@ add_v2_test(V2_Integration_PrefixCacheDeepSeekV4HeadMixArithmeticIdentity
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_PrefixCacheDeepSeekV4HeadMixArithmeticIdentity)
 
+# M15: the durable prefill-arithmetic identity is resolved by the SAME family
+# predicates and role rule functions the selector sites call; legacy v1 keys
+# miss for every CUDA DeepSeek-V4 family and never key on a bucket M.
+add_v2_test(V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticFamily
+    COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint>
+        --gtest_filter=Test__PrefixCacheFingerprint.DeepSeekV4Prefill*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;PrefixCache;Arithmetic;Identity;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticFamily)
+
 # Fence persisted state from chunk-dependent vendor-BLAS half-operand prefill.
 add_v2_test(V2_Integration_PrefixCacheFixedKHalfPrefillGeneration
     COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint>
@@ -18123,6 +18135,17 @@ add_v2_test(V2_Integration_PrefixCacheHeadMixContractTerminalAdmission
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_PrefixCacheHeadMixContractTerminalAdmission)
 
+# M15: legacy v1 prefill-arithmetic terminal archive misses for every resolved
+# family key; same-family byte-exact hit; cross-family miss both directions.
+add_v2_test(V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticDisk
+    COMMAND $<TARGET_FILE:v2_test_disk_prefix_storage_backend>
+        --gtest_filter=Test__DiskPrefixStorageBackend.DeepSeekV4PrefillArithmetic*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;PrefixCache;RAM;Disk;Admission;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticDisk)
+
 add_v2_test(V2_Integration_DeepSeekV4DSparkPrefixHarvestContract
     COMMAND $<TARGET_FILE:v2_test_prefix_state_cache_lru>
         --gtest_filter=Test__PrefixStateCacheLRU.DSparkHarvestChargesExactDraftEndpoint
@@ -18130,6 +18153,16 @@ add_v2_test(V2_Integration_DeepSeekV4DSparkPrefixHarvestContract
     MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkPrefixHarvestContract)
+
+# M15: the production LRU coordinator misses legacy v1 and hits the resolved
+# family key byte-exact after a full disk reopen.
+add_v2_test(V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticLRU
+    COMMAND $<TARGET_FILE:v2_test_prefix_state_cache_lru>
+        --gtest_filter=Test__PrefixStateCacheLRU.DeepSeekV4PrefillArithmetic*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;PrefixCache;RAM;Disk;Admission;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticLRU)
 
 
 # Request-thread archive rewrites previously stalled a live ExpertOverlay

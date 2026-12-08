@@ -10,11 +10,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <string_view>
 #include <cstdint>
 #include <set>
 #include <vector>
 
 #include "execution/moe/MoERuntimeTable.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 
 using namespace llaminar2;
@@ -1039,4 +1042,291 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4HeadMixContractNamesAreStable)
     EXPECT_EQ(std::string(prefillProjectionArithmeticName(
                   PrefillProjectionArithmetic::MInvariantFixedOrder)),
         "m-invariant-fixed-order-stride256-v1");
+}
+
+// ---------------------------------------------------------------------------
+// M15: prefill-arithmetic family identity (one authority, rounds 1+2)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+    using deepseek4::DeepSeekV4PrefillFacts;
+    using deepseek4::DeepSeekV4PrefillRowAuthority;
+    using deepseek4::PostAttentionBoundary;
+    using deepseek4::PrefillQueryArithmetic;
+    using DSV4Facts = DeepSeekV4PrefillFacts;
+    using DSV4Boundary = PostAttentionBoundary;
+    using DSV4Row = DeepSeekV4PrefillRowAuthority;
+
+    DSV4Facts cudaFact(int sm_major, int sm_minor, DSV4Boundary boundary, DSV4Row row, bool base_ffn = false)
+    {
+        DSV4Facts facts;
+        facts.cuda = true;
+        facts.sm_major = sm_major;
+        facts.sm_minor = sm_minor;
+        facts.boundary = boundary;
+        facts.row_authority = row;
+        facts.base_ffn = base_ffn;
+        return facts;
+    }
+
+    // Named admission families (S4a): the SAME fact sets the reviewer listed.
+    struct M15Case
+    {
+        const char *name;
+        std::vector<DSV4Facts> roster;
+    };
+    const std::vector<M15Case> &m15Cases()
+    {
+        static const std::vector<M15Case> cases{{
+            {"S0-hopper-resident", {cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill)}},
+            {"S0-nonhopper", {cudaFact(8, 6, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill)}},
+            {"S0-equal-nonhopper-twelve", {cudaFact(12, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill)}},
+            {"S1-hosted", {cudaFact(9, 0, DSV4Boundary::ColocatedCPU, DSV4Row::CountedMainPrefill)}},
+            {"S2-base-ffn", {cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill, true)}},
+            {"S3a-main-mtp", {cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill, true)}},
+            {"S3b-verifier", {cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::ExactVerifier)}},
+            {"TP-unanimous", {cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill),
+                              cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill)}},
+            {"TP-mixed-90-86", {cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill),
+                                cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill)}},
+            {"TP-mixed-86-90", {cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill),
+                                cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill)}},
+        }};
+        return cases;
+    }
+
+    std::array<std::string, 3> resolvedValues(const std::vector<DSV4Facts> &roster)
+    {
+        const auto values = deepseek4::deepSeekV4PrefillArithmeticFieldValues(roster);
+        EXPECT_TRUE(values.has_value());
+        return values ? *values : std::array<std::string, 3>{};
+    }
+
+    // ONE material helper that differs ONLY in the three arithmetic values
+    // (S10): base fields + projection fields + head-mix are identical; legacy
+    // = the three v1 literals exactly as 768580b41's producer emitted them
+    // (DeviceGraphOrchestratorPrefixCache.cpp:4467-4473), current = the
+    // resolved values.
+    std::vector<PrefixFingerprintField> m15Material(bool legacy,
+        std::string_view output, std::string_view shared, std::string_view query)
+    {
+        std::vector<PrefixFingerprintField> fields{
+            {"activation_precision", "fp32"},
+            {"kv_cache_precision", "fp16"},
+            {"k_precision", "fp16"},
+            {"v_precision", "fp16"},
+            {"kv_layout", "0"},
+            {"block_size", "64"},
+            {"terminal_state", "mtp"},
+        };
+        appendProjectionArithmeticFingerprintFields(fields,
+            GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+        if (legacy)
+        {
+            fields.push_back({"deepseek4_prefill_output_arithmetic",
+                "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
+            fields.push_back({"deepseek4_prefill_shared_arithmetic",
+                "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+            fields.push_back({"deepseek4_prefill_query_arithmetic",
+                "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        }
+        else
+        {
+            appendDeepSeekV4PrefillArithmeticFingerprintFields(fields, output, shared, query);
+        }
+        appendDeepSeekV4HeadMixArithmeticFingerprintField(fields,
+            PrefillProjectionArithmetic::MInvariantFixedOrder);
+        return fields;
+    }
+} // namespace
+
+/** @test One authority truth table: the role rule functions the selector sites
+ * call give the same members for every family/row-authority/SM combination. */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillDecisionFunctions)
+{
+    using deepseek4::DeepSeekV4PrefillMember;
+    // Query policy (C1a): no SM, no metadata.
+    EXPECT_EQ(deepseek4::deepSeekV4QueryPrefillPolicy(true), PrefillQueryArithmetic::OriginalFP32);
+    EXPECT_EQ(deepseek4::deepSeekV4QueryPrefillPolicy(false), PrefillQueryArithmetic::CountedHopperFixedKDouble);
+    // Query rule (C1b): enum && sm90.
+    EXPECT_TRUE(deepseek4::deepSeekV4QueryFixedKSelected(
+        PrefillQueryArithmetic::CountedHopperFixedKDouble, 9, 0));
+    EXPECT_FALSE(deepseek4::deepSeekV4QueryFixedKSelected(
+        PrefillQueryArithmetic::CountedHopperFixedKDouble, 8, 6));
+    EXPECT_FALSE(deepseek4::deepSeekV4QueryFixedKSelected(
+        PrefillQueryArithmetic::OriginalFP32, 9, 0));
+    // Output rule: count && sm90; shared rule: boundary && sm90.
+    EXPECT_TRUE(deepseek4::deepSeekV4OutputFixedKSelected(true, 9, 0));
+    EXPECT_FALSE(deepseek4::deepSeekV4OutputFixedKSelected(false, 9, 0));
+    EXPECT_FALSE(deepseek4::deepSeekV4OutputFixedKSelected(true, 8, 6));
+    EXPECT_TRUE(deepseek4::deepSeekV4SharedFixedKSelected(true, 9, 0));
+    EXPECT_FALSE(deepseek4::deepSeekV4SharedFixedKSelected(false, 9, 0));
+    EXPECT_FALSE(deepseek4::deepSeekV4SharedFixedKSelected(true, 8, 0));
+
+    // Per-role member table, incl. the S4d cells.
+    const auto member_of = [](const DSV4Facts &facts) {
+        return std::array<deepseek4::DeepSeekV4PrefillMember, 3>{
+            deepseek4::deepSeekV4OutputPrefillMember(facts),
+            deepseek4::deepSeekV4SharedPrefillMember(facts),
+            deepseek4::deepSeekV4QueryPrefillMember(facts)};
+    };
+    using DSV4Member = deepseek4::DeepSeekV4PrefillMember;
+    // S0 Hopper resident: all counted.
+    EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill)),
+        (std::array<DSV4Member, 3>{DSV4Member::CountedHopperFixedKDouble,
+            DSV4Member::CountedHopperFixedKDouble, DSV4Member::CountedHopperFixedKDouble}));
+    // DeviceOnly + LocalIntermediateShard on 9.0 (S4d shared cell): counted.
+    EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill))[1],
+        DSV4Member::CountedHopperFixedKDouble);
+    // ColocatedCPU on non-Hopper (S4d): shared/query original, output original.
+    EXPECT_EQ(member_of(cudaFact(8, 6, DSV4Boundary::ColocatedCPU, DSV4Row::CountedMainPrefill)),
+        (std::array<DSV4Member, 3>{DSV4Member::OriginalFP32, DSV4Member::OriginalFP32,
+            DSV4Member::OriginalFP32}));
+    // S1 hosted on 9.0: output counted, shared/query original.
+    EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::ColocatedCPU, DSV4Row::CountedMainPrefill)),
+        (std::array<DSV4Member, 3>{DSV4Member::CountedHopperFixedKDouble,
+            DSV4Member::OriginalFP32, DSV4Member::OriginalFP32}));
+    // S2 base FFN 9.0: shared prepared, query counted; non-Hopper query original.
+    EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill, true)),
+        (std::array<DSV4Member, 3>{DSV4Member::CountedHopperFixedKDouble,
+            DSV4Member::PreparedGeneralChain, DSV4Member::CountedHopperFixedKDouble}));
+    EXPECT_EQ(member_of(cudaFact(8, 6, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill, true)),
+        (std::array<DSV4Member, 3>{DSV4Member::OriginalFP32, DSV4Member::PreparedGeneralChain,
+            DSV4Member::OriginalFP32}));
+    // S3b verifier on 9.0 AND non-Hopper (S4d): everything original or the
+    // verifier triplet; NEVER counted.
+    for (const int major : {9, 8})
+    {
+        EXPECT_EQ(member_of(cudaFact(major, major == 9 ? 0 : 6, DSV4Boundary::DeviceOnly, DSV4Row::ExactVerifier)),
+            (std::array<DSV4Member, 3>{DSV4Member::OriginalFP32,
+                DSV4Member::ExactVerifierTriplet, DSV4Member::OriginalFP32}));
+    }
+    // Output with cuda=false (S4d): original.
+    DSV4Facts non_cuda;
+    non_cuda.cuda = false;
+    non_cuda.sm_major = 9;
+    non_cuda.sm_minor = 0;
+    non_cuda.boundary = DSV4Boundary::DeviceOnly;
+    non_cuda.row_authority = DSV4Row::CountedMainPrefill;
+    EXPECT_EQ(deepseek4::deepSeekV4OutputPrefillMember(non_cuda), DSV4Member::OriginalFP32);
+    // Composition: non-CUDA facts give nullopt (no fields appended).
+    EXPECT_FALSE(deepseek4::deepSeekV4PrefillArithmeticFieldValues(
+        std::span<const DSV4Facts>{&non_cuda, 1}).has_value());
+    EXPECT_FALSE(deepseek4::deepSeekV4PrefillArithmeticFieldValues(
+        std::span<const DSV4Facts>{}).has_value());
+}
+
+/** @test T1 + R4 + S4a/b: legacy v1 material gives ONE key for every family
+ * (the defect); the composed current material gives distinct keys wherever a
+ * role member differs and EQUAL keys for equivalent devices/rosters. */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillMembersSeparateFamiliesAndLegacyIsOneKey)
+{
+    // The legacy producer (768580b41, DeviceGraphOrchestratorPrefixCache.cpp:
+    // 4467-4473) pushed the three v1 literals for EVERY CUDA DeepSeek-V4 graph,
+    // ignoring the facts entirely - hence one key for all families.
+    const uint64_t legacy_key =
+        hashPrefixFingerprintFields("runtime", m15Material(true, "", "", ""));
+    for (const auto &test : m15Cases())
+    {
+        SCOPED_TRACE(test.name);
+        EXPECT_EQ(hashPrefixFingerprintFields("runtime", m15Material(true, "", "", "")),
+                  legacy_key) << "legacy producer ignored " << test.name;
+    }
+
+    // Current material from the SAME pure composition function the hook calls.
+    const auto key_of = [&](const std::vector<DSV4Facts> &roster) {
+        const auto values = resolvedValues(roster);
+        return hashPrefixFingerprintFields("runtime",
+            m15Material(false, values[0], values[1], values[2]));
+    };
+    for (const auto &test : m15Cases())
+        EXPECT_NE(key_of(test.roster), legacy_key) << test.name << " must miss the legacy key";
+
+    // Pairwise: equivalent member sets <-> equal keys (S4a).
+    for (const auto &a : m15Cases())
+        for (const auto &b : m15Cases())
+        {
+            const auto va = resolvedValues(a.roster);
+            const auto vb = resolvedValues(b.roster);
+            SCOPED_TRACE(std::string(a.name) + " vs " + b.name);
+            EXPECT_EQ(va == vb, key_of(a.roster) == key_of(b.roster));
+        }
+    // Explicit equivalent-device cases (the facts carry no ordinal; two
+    // different physical ordinals with identical SM facts give equal values).
+    EXPECT_EQ(resolvedValues(m15Cases()[1].roster), resolvedValues(m15Cases()[2].roster));
+    // Roster (8.6, 12.0) is unanimous original == single non-Hopper device.
+    const auto roster_86_120 = std::vector<DSV4Facts>{
+        cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill),
+        cudaFact(12, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill)};
+    for (const auto &value : resolvedValues(roster_86_120))
+        EXPECT_EQ(value, "original-fp32-family-v2");
+    EXPECT_EQ(key_of(roster_86_120), key_of(m15Cases()[1].roster));
+    // Roster ordering (S4b): (9.0,8.6) != (8.6,9.0) != (9.0,9.0), both
+    // participants see the same ordered contract (symmetric by construction).
+    const auto v_mix1 = resolvedValues(m15Cases()[8].roster);
+    const auto v_mix2 = resolvedValues(m15Cases()[9].roster);
+    const auto v_un = resolvedValues(m15Cases()[7].roster);
+    EXPECT_EQ(v_mix1[1], "mixed-v2:counted-hopper-bf16-fixed-k64-fp64-device-only-v2,original-fp32-family-v2");
+    EXPECT_EQ(v_mix2[1], "mixed-v2:original-fp32-family-v2,counted-hopper-bf16-fixed-k64-fp64-device-only-v2");
+    EXPECT_NE(v_mix1, v_mix2);
+    EXPECT_NE(v_mix1, v_un);
+    EXPECT_NE(v_mix2, v_un);
+
+    // Restart stability + no field keys on M; duplicate/unknown throws.
+    auto fields = m15Material(false, resolvedValues(m15Cases()[0].roster)[0],
+        resolvedValues(m15Cases()[0].roster)[1], resolvedValues(m15Cases()[0].roster)[2]);
+    for (const auto &field : fields)
+        EXPECT_NE(field.name, "m") << "family identity must not key on bucket M";
+    const auto first = hashPrefixFingerprintFields("runtime", fields);
+    std::reverse(fields.begin(), fields.end());
+    EXPECT_EQ(first, hashPrefixFingerprintFields("runtime", fields));
+    const auto values0 = resolvedValues(m15Cases()[0].roster);
+    EXPECT_THROW(appendDeepSeekV4PrefillArithmeticFingerprintFields(fields,
+        values0[0], values0[1], values0[2]), std::invalid_argument);
+    std::vector<PrefixFingerprintField> empty;
+    EXPECT_THROW(appendDeepSeekV4PrefillArithmeticFingerprintFields(empty,
+        "not-a-family", "x", "y"), std::invalid_argument);
+}
+
+/** @test T5: non-CUDA facts resolve to nullopt and therefore append nothing;
+ * QFN material stays byte-identical. */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillArithmeticDoesNotTouchOtherFamilies)
+{
+    DSV4Facts non_cuda;
+    non_cuda.cuda = false;
+    non_cuda.sm_major = 9;
+    non_cuda.sm_minor = 0;
+    non_cuda.boundary = DSV4Boundary::DeviceOnly;
+    non_cuda.row_authority = DSV4Row::CountedMainPrefill;
+    EXPECT_FALSE(deepseek4::deepSeekV4PrefillArithmeticFieldValues(
+        std::span<const DSV4Facts>{&non_cuda, 1}).has_value());
+    // Hook-equivalent step: a nullopt means the append is never invoked, so
+    // the field vector is byte-identical before and after.
+    std::vector<PrefixFingerprintField> fields{
+        {"activation_precision", "fp16"},
+        {"kv_cache_precision", "fp16"},
+        {"k_precision", "fp16"},
+        {"v_precision", "fp16"},
+        {"kv_layout", "0"},
+        {"block_size", "64"},
+    };
+    appendProjectionArithmeticFingerprintFields(fields,
+        GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+    const auto before = fields;
+    const auto values = deepseek4::deepSeekV4PrefillArithmeticFieldValues(
+        std::span<const DSV4Facts>{&non_cuda, 1});
+    if (values)
+        appendDeepSeekV4PrefillArithmeticFingerprintFields(fields,
+            (*values)[0], (*values)[1], (*values)[2]);
+    // PrefixFingerprintField has no operator== (T2): compare by hand.
+    ASSERT_EQ(fields.size(), before.size());
+    for (std::size_t index = 0; index < fields.size(); ++index)
+    {
+        EXPECT_EQ(fields[index].name, before[index].name);
+        EXPECT_EQ(fields[index].value, before[index].value);
+    }
+    // QFN material check: zero deepseek4_prefill_* fields.
+    EXPECT_EQ(std::count_if(fields.begin(), fields.end(), [](const auto &field) {
+        return field.name.rfind("deepseek4_prefill_", 0) == 0; }), 0);
 }

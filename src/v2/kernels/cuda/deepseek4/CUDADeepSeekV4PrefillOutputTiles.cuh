@@ -7,6 +7,7 @@
  * each producer. No child graph or device launch is recorded by these leaves.
  */
 #pragma once
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 
 #include "CUDADeepSeekV4DecodeOutput.h"
 #include "CUDADeepSeekV4PrefillQ8OutputTile.cuh"
@@ -98,7 +99,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // prefill role only. Never change the retained fixed draft or verifier
         // schedule, or convert an original non-BF16 source to enter it.
         const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
-        const bool countedHopper = owner.count && hardware.sm_major == 9 && hardware.sm_minor == 0;
+        const bool countedHopper = deepseek4::deepSeekV4OutputFixedKSelected(
+            owner.count != nullptr, hardware.sm_major, hardware.sm_minor);
         if (countedHopper && a.format == WeightFormat::BF16)
         {
             result.stripeReader = PrefillOutputStripeReader::CountedFixedKDouble;

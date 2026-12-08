@@ -332,9 +332,12 @@ namespace llaminar2::deepseek4::cuda
                 // Certified by the real KLD panel on device-only topologies only:
                 // the colocated-CPU hosted lane failed the unchanged hosted gates.
                 const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
-                const bool hopper = hardware.sm_major == 9 && hardware.sm_minor == 0;
-                shared.gateUp.fixedKDouble = hopper && !shared.gateUp.packs;
-                shared.down.fixedKDouble = hopper && !shared.down.packs;
+                shared.gateUp.fixedKDouble =
+                    deepseek4::deepSeekV4SharedFixedKSelected(fixedKDouble,
+                        hardware.sm_major, hardware.sm_minor) && !shared.gateUp.packs;
+                shared.down.fixedKDouble =
+                    deepseek4::deepSeekV4SharedFixedKSelected(fixedKDouble,
+                        hardware.sm_major, hardware.sm_minor) && !shared.down.packs;
             }
             if (shared.gateUp.packs || shared.down.packs)
             {
