@@ -944,6 +944,15 @@ __device__ __forceinline__ uint3 gemvSlcLoadUint3(
     return make_uint3(r[0], r[1], r[2]);
 }
 
+/** @brief Streaming glc|slc (aux=3: L1+L2 bypass) 12B load for 100%-coalesced Q6_K 32x2 payloads. */
+__device__ __forceinline__ uint3 gemvNtBufLoadUint3(
+    GemvSlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept
+{
+    const GemvSlcRawU3 r = __builtin_amdgcn_raw_buffer_load_b96(
+        v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 3);
+    return make_uint3(r[0], r[1], r[2]);
+}
+
 __device__ __forceinline__ std::uint64_t gemvSlcLoadU64(
     GemvSlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept
 {
@@ -994,6 +1003,12 @@ __device__ __forceinline__ uint3 gemvSlcLoadUint3(
 {
     const auto* p = reinterpret_cast<const std::uint32_t*>(v.base + std::size_t(voff) + std::size_t(soff));
     return make_uint3(p[0], p[1], p[2]);
+}
+
+__device__ __forceinline__ uint3 gemvNtBufLoadUint3(
+    GemvSlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept
+{
+    return gemvSlcLoadUint3(v, voff, soff);
 }
 
 __device__ __forceinline__ std::uint64_t gemvSlcLoadU64(
@@ -2377,6 +2392,341 @@ __global__ __launch_bounds__(1024, 1) void gemv_native_q8_wide_slab_argmax_kerne
 }
 
 /**
+ * @brief Persistent wave-lockstep wide-N Q6_K M=1 slab kernel (`cu_count*2 x 512`, 2-deep `b96`).
+ *
+ * Uses 32 contiguous columns x 2 halves per wave64 (`half=0`: bytes `[0..11]`, `half=1`: bytes
+ * `[12..23]` via single non-divergent `buffer_load_dwordx3` = 768 B/wave, 100% sector efficiency,
+ * zero over-read), 3-DPP `quad_perm:0xB1` (`rocm_q8_xor1_peer`) exchange, pure-VALU 4-op signed
+ * qh expansion, scalar K-cache activations, and continuous 2-deep prefetch across all blocks
+ * `0..blocks-1` folding each K-partition `p = 0..partitions-1` in exact ascending FP32 order.
+ * Remainder tail tiles split K-partitions across the 8 resident waves per CTA (`s_tail[16][32]`)
+ * for 0-ULP bit-identity against canonical serial `TN128/CPT1` across `Coded in {false, true}`,
+ * `partitions in [1, 16]`, even/odd `N`, and `block_scales`/`row_scale`.
+ */
+template<bool Coded, bool HasWork, bool FusedArgmax>
+__device__ __forceinline__ void gemv_native_q6k_wide_slab_body(
+    const int8_t* __restrict__ A, const uint8_t* __restrict__ payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes meta,
+    float* __restrict__ output, const float* __restrict__ row_scale,
+    const float* __restrict__ block_scales, int N, int K, int partitions,
+    int vocab_offset, float* __restrict__ partial_vals, int32_t* __restrict__ partial_idxs,
+    std::uint32_t* __restrict__ retire_ctr, float* __restrict__ out_pairs,
+    llaminar2::ProjectionRowWork work)
+{
+    if constexpr (HasWork)
+        if (!llaminar2::projectionWorkRowIsActiveUniform(work, 0)) return;
+
+    constexpr int kGroupsPerCTA = 8; // 512 threads = 8 wave64 groups/CTA (2 CTAs/CU = 16 waves/CU)
+    constexpr float kArgmaxNegMax = -3.402823466e+38f;
+    constexpr int32_t kArgmaxMaxIdx = 2147483647;
+
+    const int total_groups = static_cast<int>(gridDim.x) * kGroupsPerCTA;
+    const unsigned tid = threadIdx.x;
+    const unsigned gid_local = tid >> 6;
+    const int group_global = static_cast<int>(blockIdx.x) * kGroupsPerCTA + static_cast<int>(gid_local);
+    const unsigned lane = tid & 63u;
+    const unsigned col_local = lane >> 1;
+    const unsigned half = lane & 1u;
+
+    const int blocks = K >> 5;
+    const int per = (blocks + partitions - 1) / partitions;
+    const float rscale = block_scales ? 1.0f : row_scale[0];
+    const int total_tiles = (N + 31) >> 5;
+
+    const auto* a4_src = reinterpret_cast<const int4*>(A);
+    const auto pay_view = makeGemvSlcBufferView(payload);
+    const auto pri_view = makeGemvSlcBufferView(meta.primary);
+    const auto sec_view = makeGemvSlcBufferView(meta.secondary);
+    const std::uint32_t stride_w = static_cast<std::uint32_t>(N) * 24u;
+    const std::uint32_t stride_s = static_cast<std::uint32_t>(N) << 1;
+    const std::uint32_t sb_phase = meta.superblock_phase;
+
+    float best_v = kArgmaxNegMax;
+    int32_t best_i = kArgmaxMaxIdx;
+
+    auto publish_col = [&](float val, int col) __attribute__((always_inline)) {
+        if constexpr (FusedArgmax) {
+            const int32_t gid = static_cast<int32_t>(vocab_offset + col);
+            if (val > best_v || (val == best_v && gid < best_i)) {
+                best_v = val;
+                best_i = gid;
+            }
+        } else {
+            output[col] = val;
+        }
+    };
+
+    auto commit_block = [&](int b, uint3 w, std::uint16_t pri, std::uint16_t sec, float& pacc) __attribute__((always_inline)) {
+        const std::uint32_t p0 = static_cast<std::uint32_t>(rocm_q8_xor1_peer(static_cast<int32_t>(w.x)));
+        const std::uint32_t p1 = static_cast<std::uint32_t>(rocm_q8_xor1_peer(static_cast<int32_t>(w.y)));
+        const std::uint32_t p2 = static_cast<std::uint32_t>(rocm_q8_xor1_peer(static_cast<int32_t>(w.z)));
+        const std::uint32_t ql0 = (half == 0u) ? w.x : (p0 >> 4);
+        const std::uint32_t ql1 = (half == 0u) ? w.y : (p1 >> 4);
+        const std::uint32_t ql2 = (half == 0u) ? w.z : (p2 >> 4);
+        const std::uint32_t ql3 = (half == 0u) ? p0  : (w.x >> 4);
+        const std::uint32_t qhh = (half == 0u) ? p1  : w.z;
+
+        const int4 a4 = rocm_q8_load_a_half_scalar(a4_src, b, half);
+        const float as = rocm_load_block_scale_scalar(block_scales, b);
+
+        int32_t dm = ::llaminar2::rocm_integer_contract::signedDot4(
+            a4.x, static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | rocm_q6_expand_signed_qh_valu(qhh & 0xFFu)), 0);
+        dm = ::llaminar2::rocm_integer_contract::signedDot4(
+            a4.y, static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | rocm_q6_expand_signed_qh_valu((qhh >> 8) & 0xFFu)), dm);
+        dm = ::llaminar2::rocm_integer_contract::signedDot4(
+            a4.z, static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | rocm_q6_expand_signed_qh_valu((qhh >> 16) & 0xFFu)), dm);
+        dm = ::llaminar2::rocm_integer_contract::signedDot4(
+            a4.w, static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | rocm_q6_expand_signed_qh_valu(qhh >> 24)), dm);
+
+        const int32_t dp = rocm_q8_xor1_peer(dm);
+        if (half == 0u) {
+            const auto ws = rocm_native_quantised_load_dual_weight_scales<NATIVE_QUANTISED_Q6_K>(pri, sec);
+            pacc = rocm_native_quantised_commit_dual_scale_block(pacc, dm, dp, ws.low, ws.high, as);
+        }
+    };
+
+    const int full_slabs = total_tiles / total_groups;
+    const int main_tiles = full_slabs * total_groups;
+    const int tail_tiles = total_tiles - main_tiles;
+
+#pragma unroll 1
+    for (int slab = 0; slab < full_slabs; ++slab) {
+        const int tile = slab * total_groups + group_global;
+        const int col = (tile << 5) + static_cast<int>(col_local);
+        const int col_safe = (col < N) ? col : (N - 1);
+        const std::uint32_t pv0 = static_cast<std::uint32_t>(col_safe) * 24u + (half ? 12u : 0u);
+        const std::uint32_t sv0 = static_cast<std::uint32_t>(col_safe) << 1;
+        std::uint32_t pw = 0u;
+        std::uint32_t ps = 0u;
+        std::uint32_t sb_cached = 0xFFFFFFFFu;
+        std::uint16_t d_cached = 0u;
+        float tot = 0.0f;
+        float pacc = 0.0f;
+        int in_part = 0;
+        int completed_parts = 0;
+
+        auto load_blk = [&](int b, uint3& w_out, std::uint16_t& pri_out, std::uint16_t& sec_out) __attribute__((always_inline)) {
+            w_out = gemvNtBufLoadUint3(pay_view, pv0, pw);
+            if constexpr (Coded) {
+                sec_out = gemvSlcLoadU16(pri_view, sv0, ps);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+                const std::uint32_t sb = static_cast<std::uint32_t>(
+                    __builtin_amdgcn_readfirstlane(static_cast<int>((static_cast<std::uint32_t>(b) + sb_phase) >> 3)));
+#else
+                const std::uint32_t sb = (static_cast<std::uint32_t>(b) + sb_phase) >> 3;
+#endif
+                if (sb != sb_cached) {
+                    sb_cached = sb;
+                    d_cached = gemvSlcLoadU16(sec_view, sv0, sb * stride_s);
+                }
+                pri_out = d_cached;
+            } else {
+                pri_out = gemvSlcLoadU16(pri_view, sv0, ps);
+                sec_out = gemvSlcLoadU16(sec_view, sv0, ps);
+            }
+            pw += stride_w;
+            ps += stride_s;
+        };
+
+        auto step_and_fold = [&](int b, uint3 w, std::uint16_t pri, std::uint16_t sec) __attribute__((always_inline)) {
+            commit_block(b, w, pri, sec, pacc);
+            ++in_part;
+            if (in_part == per || b + 1 == blocks) {
+                const float pv = llaminar2::device_fp32_contract::multiply(pacc, rscale);
+                tot = (partitions == 1) ? pv : rocm_native_quantised_accumulate_rn(tot, pv);
+                pacc = 0.0f;
+                in_part = 0;
+                ++completed_parts;
+            }
+        };
+
+        if (blocks > 0) {
+            uint3 w0;
+            std::uint16_t p0_s = 0u, s0_s = 0u;
+            load_blk(0, w0, p0_s, s0_s);
+#pragma unroll 1
+            for (int b = 0; b + 1 < blocks; ++b) {
+                uint3 w1;
+                std::uint16_t p1_s = 0u, s1_s = 0u;
+                load_blk(b + 1, w1, p1_s, s1_s);
+                step_and_fold(b, w0, p0_s, s0_s);
+                w0 = w1;
+                p0_s = p1_s;
+                s0_s = s1_s;
+            }
+            step_and_fold(blocks - 1, w0, p0_s, s0_s);
+        }
+        if (partitions > 1 && completed_parts < partitions)
+            tot = rocm_native_quantised_accumulate_rn(tot, 0.0f);
+        if (half == 0u && col < N)
+            publish_col(tot, col);
+    }
+
+    if (tail_tiles > 0) {
+        __shared__ float s_tail[16][32];
+        for (int tt = static_cast<int>(blockIdx.x); tt < tail_tiles; tt += static_cast<int>(gridDim.x)) {
+            const int tile = main_tiles + tt;
+            const int col = (tile << 5) + static_cast<int>(col_local);
+            const int col_safe = (col < N) ? col : (N - 1);
+            const std::uint32_t pv0 = static_cast<std::uint32_t>(col_safe) * 24u + (half ? 12u : 0u);
+            const std::uint32_t sv0 = static_cast<std::uint32_t>(col_safe) << 1;
+
+            for (int p = static_cast<int>(gid_local); p < partitions; p += kGroupsPerCTA) {
+                const int b0 = p * per;
+                const int b1 = min(b0 + per, blocks);
+                float pacc = 0.0f;
+                if (b0 < b1) {
+                    std::uint32_t pw = static_cast<std::uint32_t>(b0) * stride_w;
+                    std::uint32_t ps = static_cast<std::uint32_t>(b0) * stride_s;
+                    std::uint32_t sb_cached = 0xFFFFFFFFu;
+                    std::uint16_t d_cached = 0u;
+#pragma unroll 1
+                    for (int b = b0; b < b1; ++b) {
+                        const uint3 w = gemvNtBufLoadUint3(pay_view, pv0, pw);
+                        std::uint16_t pri = 0u, sec = 0u;
+                        if constexpr (Coded) {
+                            sec = gemvSlcLoadU16(pri_view, sv0, ps);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+                            const std::uint32_t sb = static_cast<std::uint32_t>(
+                                __builtin_amdgcn_readfirstlane(static_cast<int>((static_cast<std::uint32_t>(b) + sb_phase) >> 3)));
+#else
+                            const std::uint32_t sb = (static_cast<std::uint32_t>(b) + sb_phase) >> 3;
+#endif
+                            if (sb != sb_cached) {
+                                sb_cached = sb;
+                                d_cached = gemvSlcLoadU16(sec_view, sv0, sb * stride_s);
+                            }
+                            pri = d_cached;
+                        } else {
+                            pri = gemvSlcLoadU16(pri_view, sv0, ps);
+                            sec = gemvSlcLoadU16(sec_view, sv0, ps);
+                        }
+                        pw += stride_w;
+                        ps += stride_s;
+                        commit_block(b, w, pri, sec, pacc);
+                    }
+                }
+                if (half == 0u)
+                    s_tail[p][col_local] = llaminar2::device_fp32_contract::multiply(pacc, rscale);
+            }
+            __syncthreads();
+            if (gid_local == 0u && half == 0u && col < N) {
+                float tot = 0.0f;
+                if (partitions == 1) {
+                    tot = s_tail[0][col_local];
+                } else {
+                    for (int pp = 0; pp < partitions; ++pp)
+                        tot = rocm_native_quantised_accumulate_rn(tot, s_tail[pp][col_local]);
+                }
+                publish_col(tot, col);
+            }
+            __syncthreads();
+        }
+    }
+
+    if constexpr (FusedArgmax) {
+        // Wave-width-portable CTA reduction (wave64 on gfx906, wave32 on gfx1100).
+        const int wsize = warpSize;
+        const int wlane = static_cast<int>(tid) & (wsize - 1);
+        const int widx = static_cast<int>(tid) / wsize;
+        const int wcount = 512 / wsize;
+
+        for (int off = wsize >> 1; off > 0; off >>= 1) {
+            const float cv = __shfl_down(best_v, off);
+            const int32_t ci = __shfl_down(best_i, off);
+            if (cv > best_v || (cv == best_v && ci < best_i)) {
+                best_v = cv;
+                best_i = ci;
+            }
+        }
+        __shared__ float sv_r[32];
+        __shared__ int32_t si_r[32];
+        __shared__ llaminar2::NativeTileCompletionDecision s_decision;
+        if (wlane == 0) {
+            sv_r[widx] = best_v;
+            si_r[widx] = best_i;
+        }
+        __syncthreads();
+
+        if (widx == 0) {
+            float v = (wlane < wcount) ? sv_r[wlane] : kArgmaxNegMax;
+            int32_t id = (wlane < wcount) ? si_r[wlane] : kArgmaxMaxIdx;
+            for (int off = wsize >> 1; off > 0; off >>= 1) {
+                const float cv = __shfl_down(v, off);
+                const int32_t ci = __shfl_down(id, off);
+                if (cv > v || (cv == v && ci < id)) {
+                    v = cv;
+                    id = ci;
+                }
+            }
+            if (wlane == 0) {
+                partial_vals[blockIdx.x] = v;
+                partial_idxs[blockIdx.x] = id;
+                s_decision = llaminar2::native_tile_completion::arriveForPublication(
+                    retire_ctr, static_cast<std::uint32_t>(gridDim.x));
+                if (s_decision == llaminar2::NativeTileCompletionDecision::Invalid)
+                    __builtin_trap();
+            }
+        }
+        __syncthreads();
+
+        if (s_decision == llaminar2::NativeTileCompletionDecision::Publish && widx == 0) {
+            float fv = kArgmaxNegMax;
+            int32_t fi = kArgmaxMaxIdx;
+            for (unsigned i = static_cast<unsigned>(wlane); i < gridDim.x; i += static_cast<unsigned>(wsize)) {
+                const float cv = partial_vals[i];
+                const int32_t ci = partial_idxs[i];
+                if (cv > fv || (cv == fv && ci < fi)) {
+                    fv = cv;
+                    fi = ci;
+                }
+            }
+            for (int off = wsize >> 1; off > 0; off >>= 1) {
+                const float cv = __shfl_down(fv, off);
+                const int32_t ci = __shfl_down(fi, off);
+                if (cv > fv || (cv == fv && ci < fi)) {
+                    fv = cv;
+                    fi = ci;
+                }
+            }
+            if (wlane == 0) {
+                out_pairs[0] = fv;
+                out_pairs[1] = __int_as_float(fi);
+                llaminar2::native_tile_completion::reset(retire_ctr);
+            }
+        }
+    }
+}
+
+template<bool Coded, bool HasWork>
+__global__ __launch_bounds__(512, 2) void gemv_native_q6k_wide_slab_kernel_t(
+    const int8_t* __restrict__ A, const uint8_t* __restrict__ payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes meta,
+    float* __restrict__ output, const float* __restrict__ row_scale,
+    const float* __restrict__ block_scales, int N, int K, int partitions,
+    llaminar2::ProjectionRowWork work)
+{
+    gemv_native_q6k_wide_slab_body<Coded, HasWork, false>(
+        A, payload, meta, output, row_scale, block_scales, N, K, partitions,
+        0, nullptr, nullptr, nullptr, nullptr, work);
+}
+
+template<bool Coded, bool HasWork>
+__global__ __launch_bounds__(512, 2) void gemv_native_q6k_wide_slab_argmax_kernel_t(
+    const int8_t* __restrict__ A, const uint8_t* __restrict__ payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes meta,
+    const float* __restrict__ row_scale, const float* __restrict__ block_scales,
+    int N, int K, int partitions, int vocab_offset,
+    float* __restrict__ partial_vals, int32_t* __restrict__ partial_idxs,
+    std::uint32_t* __restrict__ retire_ctr, float* __restrict__ out_pairs,
+    llaminar2::ProjectionRowWork work)
+{
+    gemv_native_q6k_wide_slab_body<Coded, HasWork, true>(
+        A, payload, meta, nullptr, row_scale, block_scales, N, K, partitions,
+        vocab_offset, partial_vals, partial_idxs, retire_ctr, out_pairs, work);
+}
+
+/**
  * @brief High-occupancy zero-LDS 64-thread SlcBufferView Q8_0 M=1 partials producer for narrow-N HC-down.
  *
  * Launches `dim3(N / 32, partitions, 1)` single-wave64 CTAs (e.g. `10 x 16 = 160` CTAs across
@@ -3100,7 +3450,25 @@ void launchNativeQuantisedSerialGeometry(
                ((reinterpret_cast<std::uintptr_t>(payload)&3u)==0u))
             {
                 auto launchQ6K = [&]<bool Coded>() {
-                    if(kb==1)
+                    bool launched_wide_slab = false;
+                    if (N >= 16384 && kb >= 1 && kb <= 16)
+                    {
+                        const auto &hw = llaminar2::rocmHardwareMetadata().at(device);
+                        const int cu_count = hw.compute_units;
+                        const int total_tiles = (N + 31) / 32;
+                        if (cu_count > 0 && hw.maximum_threads_per_block >= 512 &&
+                            total_tiles >= cu_count * 16)
+                        {
+                            hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q6k_wide_slab_kernel_t<Coded,HasWork>),
+                                dim3(cu_count * 2, 1, 1), dim3(512, 1, 1), 0, static_cast<hipStream_t>(stream),
+                                A, payload, meta, output, scale_a, block_scales, N, K, kb, work);
+                            launched_wide_slab = true;
+                        }
+                    }
+                    if (launched_wide_slab)
+                    {
+                    }
+                    else if(kb==1)
                     {
                         const int grid_ctas = (N + 127) / 128;
                         hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q6k_kb1_kernel_t<Coded,HasWork>),
@@ -4013,7 +4381,10 @@ int rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
         return -1;
     }
 
-    if (codebook_id != NATIVE_QUANTISED_Q8_0 ||
+    const bool is_q8 = (codebook_id == NATIVE_QUANTISED_Q8_0);
+    const bool is_q6 = (codebook_id == NATIVE_QUANTISED_Q6_K);
+    if ((!is_q8 && !is_q6) ||
+        (is_q6 && !d_meta.secondary) ||
         g_native_q8_serial_scope != nullptr ||
         N < 16384 || (K & 31) != 0 ||
         (!d_scale_A_blockwise && !d_scale_A))
@@ -4022,12 +4393,14 @@ int rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
     }
 
     const std::size_t blocks_per_row_sz = static_cast<std::size_t>(K >> 5);
+    const std::uintptr_t pay_align_mask = is_q8 ? 15u : 3u;
+    const std::uint64_t pay_stride_bytes = is_q8 ? 32ull : 24ull;
     const bool aligned_nt =
         ((reinterpret_cast<std::uintptr_t>(d_A_int8) & 15u) == 0u) &&
-        ((reinterpret_cast<std::uintptr_t>(d_payload) & 15u) == 0u);
+        ((reinterpret_cast<std::uintptr_t>(d_payload) & pay_align_mask) == 0u);
     const bool slc_32bit_ok =
         (static_cast<std::uint64_t>(blocks_per_row_sz) *
-         static_cast<std::uint64_t>(N) * 32ull) <= 0x7FFFFF00ULL;
+         static_cast<std::uint64_t>(N) * pay_stride_bytes) <= 0x7FFFFF00ULL;
     if (!aligned_nt || !slc_32bit_ok)
         return 0;
 
@@ -4065,9 +4438,11 @@ int rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
 
     constexpr int TN = 128;
     const int grid_n = 1 + (N - 1) / TN;
+    constexpr int DEFAULT_TARGET_WAVES_PER_CU = 24;
     constexpr int Q8_0_TARGET_WAVES_PER_CU = 4;
+    const int default_waves = is_q8 ? Q8_0_TARGET_WAVES_PER_CU : DEFAULT_TARGET_WAVES_PER_CU;
     const int TARGET_WAVES_PER_CU =
-        (policy_target_waves > 0) ? policy_target_waves : Q8_0_TARGET_WAVES_PER_CU;
+        (policy_target_waves > 0) ? policy_target_waves : default_waves;
     const int target_total_waves = TARGET_WAVES_PER_CU * NUM_CUS;
     int kb_raw = std::max(1, (target_total_waves + grid_n - 1) / grid_n);
     int kb_max = std::min(std::max(1, blocks_per_row / MIN_BLOCKS_PER_WAVE), KB_CAP);
@@ -4095,7 +4470,8 @@ int rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
     const auto &hw = llaminar2::rocmHardwareMetadata().at(device_id);
     const int cu_count = hw.compute_units;
     const int total_tiles = (N + 31) / 32;
-    if (cu_count <= 0 || hw.maximum_threads_per_block < 1024 ||
+    const int min_threads = is_q8 ? 1024 : 512;
+    if (cu_count <= 0 || hw.maximum_threads_per_block < min_threads ||
         total_tiles < cu_count * 16 || partial_capacity < cu_count)
     {
         return 0;
@@ -4104,26 +4480,60 @@ int rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
     llaminar2::HipDeviceGuard::setDevice(device_id);
     const auto work = llaminar2::projectionWorkForLaunch(1);
     llaminar2::dispatchProjectionWorkMode(1, [&]<bool HasWork>() {
-        hipLaunchKernelGGL(
-            HIP_KERNEL_NAME(gemv_native_q8_wide_slab_argmax_kernel_t<HasWork>),
-            dim3(cu_count, 1, 1),
-            dim3(1024, 1, 1),
-            0,
-            static_cast<hipStream_t>(stream),
-            d_A_int8,
-            d_payload,
-            static_cast<const uint16_t *>(d_meta.primary),
-            d_scale_A,
-            d_scale_A_blockwise,
-            N,
-            K,
-            kb,
-            vocab_offset,
-            d_partial_vals,
-            d_partial_idxs,
-            d_completion_counter,
-            d_out_pairs,
-            work);
+        if (is_q8)
+        {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(gemv_native_q8_wide_slab_argmax_kernel_t<HasWork>),
+                dim3(cu_count, 1, 1),
+                dim3(1024, 1, 1),
+                0,
+                static_cast<hipStream_t>(stream),
+                d_A_int8,
+                d_payload,
+                static_cast<const uint16_t *>(d_meta.primary),
+                d_scale_A,
+                d_scale_A_blockwise,
+                N,
+                K,
+                kb,
+                vocab_offset,
+                d_partial_vals,
+                d_partial_idxs,
+                d_completion_counter,
+                d_out_pairs,
+                work);
+        }
+        else
+        {
+            const int q6_grid_ctas =
+                (partial_capacity >= cu_count * 2) ? (cu_count * 2) : cu_count;
+            auto launchQ6Argmax = [&]<bool Coded>() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemv_native_q6k_wide_slab_argmax_kernel_t<Coded, HasWork>),
+                    dim3(q6_grid_ctas, 1, 1),
+                    dim3(512, 1, 1),
+                    0,
+                    static_cast<hipStream_t>(stream),
+                    d_A_int8,
+                    d_payload,
+                    d_meta,
+                    d_scale_A,
+                    d_scale_A_blockwise,
+                    N,
+                    K,
+                    kb,
+                    vocab_offset,
+                    d_partial_vals,
+                    d_partial_idxs,
+                    d_completion_counter,
+                    d_out_pairs,
+                    work);
+            };
+            if (d_meta.coded())
+                launchQ6Argmax.template operator()<true>();
+            else
+                launchQ6Argmax.template operator()<false>();
+        }
     });
 
     const hipError_t err = hipGetLastError();

@@ -39945,9 +39945,9 @@ if(NOT V2_PERF_TESTS_ONLY AND TARGET v2_integration_rocm_native_quantised_gemv)
         ${CMAKE_CURRENT_SOURCE_DIR})
     add_v2_test(V2_Integration_ROCmNativeQ8SerialGeometry
         COMMAND $<TARGET_FILE:v2_integration_rocm_native_quantised_gemv>
-            --gtest_filter=NativeQ8SerialGeometry.CapturedTailsAndEmptyPartitionsAreByteExact:NativeQ8SerialGeometry.WideSlabCapturedReplayMatchesSerialAcrossPartitionsAndOddN
-        LABELS "V2;Integration;ProductionTestPreflight;ROCm;NativeQuantised;Q8_0;SerialM1;GraphCapture;CompilerResources;ByteExact;Regression"
-        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+            --gtest_filter=NativeQ8SerialGeometry.CapturedTailsAndEmptyPartitionsAreByteExact:NativeQ8SerialGeometry.WideSlabCapturedReplayMatchesSerialAcrossPartitionsAndOddN:NativeQ8SerialGeometry.FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTiesAndCodebooks:NativeQ8SerialGeometry.WideNQ6KSlabAndSmallMVerifierBitExactReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;NativeQuantised;Q8_0;Q6_K;SerialM1;GraphCapture;CompilerResources;ByteExact;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 240)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
         V2_Integration_ROCmNativeQ8SerialGeometry)
 endif()

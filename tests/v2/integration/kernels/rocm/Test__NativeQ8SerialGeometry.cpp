@@ -878,13 +878,14 @@ TEST(NativeQ8SerialGeometry, FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTies
             HIPGraphCapture graph(static_cast<hipStream_t>(stream), device.ordinal);
             ScopedBackendGraphCapture capture(graph, "fused lm_head shard argmax capture");
             ASSERT_TRUE(capture.begin());
+            const int poison_entries = std::min(kArgmaxPartialCapacity, cu_count * 2);
             ASSERT_EQ(hipMemsetAsync(fused_pairs->gpu_data_ptr(), 0xff, 2u * sizeof(float),
                                      static_cast<hipStream_t>(stream)), hipSuccess);
             ASSERT_EQ(hipMemsetAsync(partial_vals->gpu_data_ptr(), 0xff,
-                                     static_cast<std::size_t>(cu_count) * sizeof(float),
+                                     static_cast<std::size_t>(poison_entries) * sizeof(float),
                                      static_cast<hipStream_t>(stream)), hipSuccess);
             ASSERT_EQ(hipMemsetAsync(partial_idxs->gpu_data_ptr(), 0x7f,
-                                     static_cast<std::size_t>(cu_count) * sizeof(int32_t),
+                                     static_cast<std::size_t>(poison_entries) * sizeof(int32_t),
                                      static_cast<hipStream_t>(stream)), hipSuccess);
             const bool captured_ok = fused_lm.execute(device_ctx.get());
             capture.finish();
@@ -974,11 +975,157 @@ TEST(NativeQ8SerialGeometry, FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTies
             ASSERT_NO_FATAL_FAILURE(proveCase(q8_neg.get(), single_slab_tail, 2560, 31040, true, 5, "q8_all_negative_tail", true));
         }
 
-        // 4. Complete codebook coverage: Q4_0 routes cleanly through general_two_stage with bit-exact parity.
+        // 4. Q6_K wide-N fused slab + shard-local argmax (UD-IQ4_XS / Q6_K output.weight mixes):
+        //    even 62080 shard width, multiple vocab offsets, 100x captured replay, odd N tail, and exact ties.
+        {
+            auto q6_wide = TestTensorFactory::createQ6_KRandom({std::size_t(wide_even), 2560}, 6060);
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 0, true, 100, "q6k_wide_off0_100x"));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 62080, true, 5, "q6k_wide_off62080"));
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_wide.get(), wide_even, 2560, 186240, true, 5, "q6k_wide_off186240"));
+        }
+        {
+            auto q6_odd = TestTensorFactory::createQ6_KRandom({std::size_t(wide_odd), 2560}, 6161);
+            const std::size_t row_bytes = (2560u / Q6_KBlock::BLOCK_SIZE) * sizeof(Q6_KBlock);
+            auto *raw = static_cast<uint8_t *>(q6_odd->raw_mutable_data());
+            // Replicate col 31 across slab/CTA/tail boundaries to prove lowest-global-ID tie-breaking.
+            for (const int col : {1024, min_slab_n, wide_odd - 1})
+                std::memcpy(raw + std::size_t(col) * row_bytes, raw + std::size_t(31) * row_bytes, row_bytes);
+            ASSERT_NO_FATAL_FAILURE(proveCase(q6_odd.get(), wide_odd, 2560, 124160, true, 10, "q6k_odd_exact_ties"));
+        }
+
+        // 5. Complete codebook coverage: Q4_0 routes cleanly through general_two_stage with bit-exact parity.
         {
             auto q4_wide = TestTensorFactory::createQ4_0Random({std::size_t(single_slab_tail), 2560}, 9999);
             ASSERT_NO_FATAL_FAILURE(proveCase(q4_wide.get(), single_slab_tail, 2560, 62080, false, 3, "q4_general_two_stage"));
         }
+    });
+}
+
+/** @test Wide-N Q6_K M=1 slab and M=2..16 small-M 32x2 (including 16-row single-pass and partial/odd rows) match serial M=1 at 0 diff bits. */
+TEST(NativeQ8SerialGeometry, WideNQ6KSlabAndSmallMVerifierBitExactReplay)
+{
+    GPUDeviceContextPool::instance().getAMDContext(0).submitAndWait([]
+    {
+        const auto device = DeviceId::rocm(0);
+        auto &context = GPUDeviceContextPool::instance().getContext(device);
+        void *stream = context.defaultStream();
+        auto *backend = getBackendFor(device);
+        ASSERT_NE(backend, nullptr);
+        ASSERT_NE(stream, nullptr);
+        ObservationJoin join{backend, device, stream};
+
+        const auto &hw = rocmHardwareMetadata().at(device.ordinal);
+        const int cu_count = hw.compute_units;
+        ASSERT_GT(cu_count, 0);
+        const int min_slab_n = cu_count * 16 * 32;
+        const int wide_even = std::max(62080, min_slab_n + 640);
+        const int wide_odd = wide_even + 1;
+
+        auto proveSmallM = [&](int n, int k, int max_m, const std::vector<int> &m_sweep,
+                               int forced_kb, const std::string &label)
+        {
+            SCOPED_TRACE(::testing::Message() << label << " N=" << n << " K=" << k << " kb=" << forced_kb);
+            struct OverrideGuard
+            {
+                OverrideGuard(int kb) { rocmGemv_native_quantised_set_tuning_overrides(kb, -1); }
+                ~OverrideGuard() { rocmGemv_native_quantised_set_tuning_overrides(-1, -1); }
+            } kb_guard(forced_kb);
+
+            auto q6_w = TestTensorFactory::createQ6_KRandom({std::size_t(n), std::size_t(k)}, 7070u + n + forced_kb);
+            auto prepared = makeGpuPreparedGemm(q6_w.get(), device, "wide_q6k_small_m." + label);
+            auto *rocm_gemm = dynamic_cast<ROCmQuantisedGemmKernel *>(prepared.kernel);
+            ASSERT_NE(rocm_gemm, nullptr);
+
+            const auto reqs = rocm_gemm->getWorkspaceRequirements(max_m, n, k);
+            DeviceWorkspaceManager workspace(device, reqs.total_bytes_with_alignment());
+            ASSERT_TRUE(workspace.allocate(reqs));
+            rocm_gemm->bindWorkspace(&workspace);
+            rocm_gemm->setGPUStream(stream);
+
+            auto input_all = TestTensorFactory::createFP32Random({std::size_t(max_m), std::size_t(k)}, -0.4f, 0.4f, 8080u + n);
+            TransferEngine::prepareDeviceInput(input_all.get(), device, stream);
+            TransferEngine::requireDeviceInput(input_all.get(), device, stream);
+
+            // Compute serial M=1 reference logits for every row 0..max_m-1 (exercises wide-N Q6_K M=1 slab).
+            std::vector<std::uint32_t> serial_bits(std::size_t(max_m) * std::size_t(n));
+            auto row_in = TestTensorFactory::createFP32({1, std::size_t(k)});
+            auto row_out = TestTensorFactory::createFP32({1, std::size_t(n)});
+            TransferEngine::prepareDeviceInput(row_in.get(), device, stream);
+            TransferEngine::requireDeviceInput(row_in.get(), device, stream);
+            TransferEngine::prepareDeviceInput(row_out.get(), device, stream);
+            TransferEngine::requireDeviceInput(row_out.get(), device, stream);
+            for (int r = 0; r < max_m; ++r)
+            {
+                ASSERT_EQ(hipMemcpyAsync(
+                    row_in->gpu_data_ptr(),
+                    static_cast<const float *>(input_all->gpu_data_ptr()) + std::size_t(r) * k,
+                    std::size_t(k) * sizeof(float),
+                    hipMemcpyDeviceToDevice,
+                    static_cast<hipStream_t>(stream)), hipSuccess);
+                ASSERT_TRUE(rocm_gemm->multiply_tensor(row_in.get(), row_out.get(), 1, n, k));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                ASSERT_TRUE(backend->deviceToHost(
+                    serial_bits.data() + std::size_t(r) * n,
+                    row_out->gpu_data_ptr(),
+                    std::size_t(n) * sizeof(std::uint32_t),
+                    device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+            }
+
+            // Prove grouped small-M (2, 3, 4, 7, 8, 9, 13, 16) matches serial M=1 at 0 diff bits.
+            for (const int m : m_sweep)
+            {
+                SCOPED_TRACE(::testing::Message() << "M=" << m);
+                auto in_m = TestTensorFactory::createFP32({std::size_t(m), std::size_t(k)});
+                std::memcpy(in_m->mutable_data(), input_all->data(), std::size_t(m) * k * sizeof(float));
+                auto out_m = TestTensorFactory::createFP32({std::size_t(m), std::size_t(n)});
+                TransferEngine::prepareDeviceInput(in_m.get(), device, stream);
+                TransferEngine::requireDeviceInput(in_m.get(), device, stream);
+                TransferEngine::prepareDeviceInput(out_m.get(), device, stream);
+                TransferEngine::requireDeviceInput(out_m.get(), device, stream);
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                ASSERT_EQ(hipMemsetAsync(out_m->gpu_data_ptr(), 0xff,
+                                         std::size_t(m) * n * sizeof(float),
+                                         static_cast<hipStream_t>(stream)), hipSuccess);
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+
+                HIPGraphCapture graph(static_cast<hipStream_t>(stream), device.ordinal);
+                ScopedBackendGraphCapture capture(graph, "wide_q6k_small_m_capture");
+                ASSERT_TRUE(capture.begin());
+                auto verifier_scope = rocm_gemm->beginVerifierDecodeEquivalentScope();
+                const bool ok = rocm_gemm->multiply_tensor(in_m.get(), out_m.get(), m, n, k);
+                verifier_scope.reset();
+                capture.finish();
+                ASSERT_TRUE(ok);
+
+                std::vector<GPUGraphKernelNodeInfo> nodes;
+                std::string err;
+                ASSERT_TRUE(graph.inspectKernelNodes(nodes, &err)) << err;
+                for (const auto &node : nodes)
+                    EXPECT_EQ(node.local_memory_bytes_per_thread, 0u);
+
+                ASSERT_TRUE(graph.instantiate());
+                ASSERT_TRUE(graph.launch());
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+
+                std::vector<std::uint32_t> got_bits(std::size_t(m) * std::size_t(n));
+                ASSERT_TRUE(backend->deviceToHost(
+                    got_bits.data(), out_m->gpu_data_ptr(),
+                    got_bits.size() * sizeof(std::uint32_t), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                for (std::size_t idx = 0; idx < got_bits.size(); ++idx)
+                {
+                    ASSERT_EQ(got_bits[idx], serial_bits[idx])
+                        << "M=" << m << " row=" << (idx / std::size_t(n))
+                        << " col=" << (idx % std::size_t(n));
+                }
+            }
+            rocm_gemm->unbindWorkspace();
+        };
+
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(wide_even, 2560, 16, {2, 3, 4, 7, 8, 9, 13, 16}, 16, "even_kb16"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(wide_even, 2560, 16, {2, 4, 8, 16}, 1, "even_kb1"));
+        ASSERT_NO_FATAL_FAILURE(proveSmallM(wide_odd, 2560, 16, {3, 8, 13, 16}, 16, "odd_kb16"));
     });
 }
 } // namespace llaminar2::test

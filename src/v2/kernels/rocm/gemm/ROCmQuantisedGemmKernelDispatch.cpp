@@ -2965,12 +2965,15 @@ namespace llaminar2
 
             // Reject ineligible policies/shapes/codebooks before touching activation scratch.
             ensureWeightsConverted();
+            const bool is_q8 = impl_ && impl_->native_quantised_codebook_id == 19;
+            const bool is_q6 = impl_ && impl_->native_quantised_codebook_id == 8;
             if (bias != nullptr || pairs_fp32->isMapped() ||
                 countedVerifierRows(1) ||
                 llaminar2::rocm::currentNativeQ8SerialGeometry().has_value() ||
                 !impl_ || !impl_->has_native_quantised ||
-                impl_->native_quantised_codebook_id != 19 ||
+                (!is_q8 && !is_q6) ||
                 !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                (is_q6 && !impl_->d_weights_native_mins) ||
                 n < 16384 || (k & 31) != 0)
             {
                 return FusedShardLocalArgmaxStatus::GeneralRequired;
@@ -2978,19 +2981,22 @@ namespace llaminar2
 
             const auto &hw = llaminar2::rocmHardwareMetadata().at(rocm_device_id_);
             const int total_tiles = (n + 31) / 32;
-            if (hw.compute_units <= 0 || hw.maximum_threads_per_block < 1024 ||
+            const int min_threads = is_q8 ? 1024 : 512;
+            if (hw.compute_units <= 0 || hw.maximum_threads_per_block < min_threads ||
                 total_tiles < hw.compute_units * 16 || partial_capacity < hw.compute_units)
             {
                 return FusedShardLocalArgmaxStatus::GeneralRequired;
             }
 
             validateWorkspace();
+            const std::uintptr_t pay_align_mask = is_q8 ? 15u : 3u;
+            const std::uint64_t pay_stride_bytes = is_q8 ? 32ull : 24ull;
             const bool aligned_nt =
                 ((reinterpret_cast<std::uintptr_t>(impl_->d_A_int8) & 15u) == 0u) &&
-                ((reinterpret_cast<std::uintptr_t>(impl_->d_weights_native_quantised) & 15u) == 0u);
+                ((reinterpret_cast<std::uintptr_t>(impl_->d_weights_native_quantised) & pay_align_mask) == 0u);
             const bool slc_32bit_ok =
                 (static_cast<std::uint64_t>(static_cast<std::size_t>(k >> 5)) *
-                 static_cast<std::uint64_t>(n) * 32ull) <= 0x7FFFFF00ULL;
+                 static_cast<std::uint64_t>(n) * pay_stride_bytes) <= 0x7FFFFF00ULL;
             if (!aligned_nt || !slc_32bit_ok)
                 return FusedShardLocalArgmaxStatus::GeneralRequired;
 
