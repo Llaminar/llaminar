@@ -214,6 +214,24 @@ namespace llaminar2
                 int *uses_ordered_reducer,
                 int *k_partitions);
 
+            int cudaNativeQuantisedGemv_m1_q6k_fused_shard_local_argmax_fp32(
+                const int8_t *d_A_int8,
+                const uint8_t *d_payload,
+                ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
+                const float *d_scales_A,
+                int N,
+                int K,
+                int vocab_offset,
+                uint8_t codebook_id,
+                uint8_t arithmetic_policy_codebook_id,
+                float *partial_vals,
+                int32_t *partial_idxs,
+                int partial_capacity,
+                uint32_t *completion_counter,
+                float *out_pairs,
+                int cuda_device_id,
+                void *raw_stream);
+
             bool cudaNativeQuantisedInitIQGridTables_tuned();
 
             // Unified prefill dispatch for all formats
@@ -4473,6 +4491,143 @@ namespace llaminar2
             }
 
             return true;
+        }
+
+        CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus
+        CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax(
+            const TensorBase *hidden_states,
+            TensorBase *pairs_output,
+            int n,
+            int k,
+            int activation_row_offset,
+            int vocab_offset,
+            const TensorBase *bias,
+            float *partial_vals_device,
+            int32_t *partial_idxs_device,
+            int partial_capacity,
+            uint32_t *completion_counter_device,
+            DeviceWorkspaceManager *workspace)
+        {
+            void *execution_stream = gpu_stream_;
+            if (!execution_stream)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Requires an explicit non-null CUDA stream");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            DeviceWorkspaceManager *ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (ws && ws != workspace_)
+                workspace_ = ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (ws && ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (ws && ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!hidden_states || !pairs_output ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                activation_row_offset < 0 || vocab_offset < 0 ||
+                !partial_vals_device || !partial_idxs_device ||
+                partial_capacity < 1 || !completion_counter_device)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Invalid arguments");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            if (hidden_states->native_type() != TensorType::FP32 ||
+                pairs_output->native_type() != TensorType::FP32)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Requires FP32 hidden and pairs tensors");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+            const size_t need_input_bytes =
+                (static_cast<size_t>(activation_row_offset) + 1u) * static_cast<size_t>(k) * sizeof(float);
+            if (hidden_states->size_bytes() < need_input_bytes || pairs_output->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Tensor storage smaller than declared geometry");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            ensureWeightsConverted();
+            if (bias != nullptr ||
+                countedVerifierRows(1) ||
+                explicitSmallMVerifierScopeActive() ||
+                !impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                impl_->native_codebook_id != 8u ||
+                !canUseNativeQuantisedBlockwise(impl_.get(), 1, k) ||
+                n < 32768 || k < 2048 || (k & 31) != 0)
+            {
+                return FusedShardLocalArgmaxStatus::GeneralRequired;
+            }
+
+            validateWorkspace();
+            auto *d_A_int8 = static_cast<int8_t *>(workspace_->getBuffer(GemmWorkspaceBuffers::QUANT_A));
+            auto *d_scales_A_blockwise =
+                static_cast<float *>(workspace_->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
+            if (!d_A_int8 || !d_scales_A_blockwise)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Missing workspace QUANT_A / SCALES_A_BLOCKWISE");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            const DeviceId target_device = DeviceId::cuda(cuda_device_id_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(hidden_states), target_device, execution_stream);
+            TransferEngine::requireDeviceOutput(pairs_output, target_device, execution_stream);
+
+            const float *d_input = static_cast<const float *>(hidden_states->gpu_data_ptr());
+            float *d_pairs = static_cast<float *>(pairs_output->gpu_data_ptr());
+            if (!d_input || !d_pairs)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Missing device storage for hidden or pairs tensor");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+            if (activation_row_offset > 0)
+                d_input += static_cast<size_t>(activation_row_offset) * static_cast<size_t>(k);
+
+            if (!cudaQuantGemm_quantizeActivationsBlockwiseScoped(
+                    d_input, d_A_int8, d_scales_A_blockwise, 1, k,
+                    cuda_device_id_, execution_stream))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Activation quantization failed");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            const uint8_t arithmetic_policy_codebook_id =
+                impl_->native_source_identity.present
+                    ? canonicalDeviceVnniCodebookId(impl_->native_source_identity.codebook_id)
+                    : impl_->native_codebook_id;
+            const int launch_rc = cudaNativeQuantisedGemv_m1_q6k_fused_shard_local_argmax_fp32(
+                d_A_int8,
+                impl_->d_weights_native_quantised,
+                impl_->nativeMetadataPlanes(),
+                d_scales_A_blockwise,
+                n,
+                k,
+                vocab_offset,
+                impl_->native_codebook_id,
+                arithmetic_policy_codebook_id,
+                partial_vals_device,
+                partial_idxs_device,
+                partial_capacity,
+                completion_counter_device,
+                d_pairs,
+                cuda_device_id_,
+                execution_stream);
+            if (launch_rc == 1)
+            {
+                publishCUDATensorWrite(*pairs_output, cuda_device_id_, execution_stream);
+                return FusedShardLocalArgmaxStatus::FusedLaunched;
+            }
+            if (launch_rc == 0)
+                return FusedShardLocalArgmaxStatus::GeneralRequired;
+
+            LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Fused Q6_K argmax launch failed");
+            return FusedShardLocalArgmaxStatus::Error;
         }
 
         bool CUDAQuantisedGemmKernel::multiply_fp32_to_fp32(

@@ -289,6 +289,31 @@ namespace llaminar2
                 const IMPIContext *mpi_ctx = nullptr,
                 DeviceWorkspaceManager *workspace = nullptr) override;
 
+            /** @brief Outcome of M=1 fused LM-head + shard-local argmax dispatch. */
+            enum class FusedShardLocalArgmaxStatus
+            {
+                FusedLaunched,   ///< 1-launch fused Q6_K kernel wrote compact `(value, global_idx)` pair.
+                GeneralRequired, ///< Shape, codebook, or policy requires general two-stage GEMM + argmax.
+                Error            ///< Contract violation or CUDA launch failure (fatal).
+            };
+
+            /**
+             * @brief Launch 1-kernel fused wide Q6_K M=1 LM-head + shard-local argmax directly into `pairs_output`.
+             */
+            FusedShardLocalArgmaxStatus multiply_m1_fused_shard_local_argmax(
+                const TensorBase *hidden_states,
+                TensorBase *pairs_output,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                float *partial_vals_device,
+                int32_t *partial_idxs_device,
+                int partial_capacity,
+                uint32_t *completion_counter_device,
+                DeviceWorkspaceManager *workspace);
+
             bool supports_fused_projection() const override { return true; }
 
             /**

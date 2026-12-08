@@ -13,10 +13,15 @@
  */
 
 #include "CUDANativeQuantisedGemvShard.h"
+#include "CUDANativeQuantisedDirectPublishFast.cuh"
 #include "CUDAGroupedVerifierLaunch.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "backends/cuda/CUDADriverApi.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 
+#include <algorithm>
+#include <cfloat>
+#include <climits>
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -99,6 +104,318 @@ constexpr int shardIndexForCodebook(uint8_t codebook_id)
     LLAMINAR_CUDA_NATIVE_QUANTISED_SHARD_SYMBOL(SYMBOL, 15)(__VA_ARGS__); \
     LLAMINAR_CUDA_NATIVE_QUANTISED_SHARD_SYMBOL(SYMBOL, 16)(__VA_ARGS__); \
     LLAMINAR_CUDA_NATIVE_QUANTISED_SHARD_SYMBOL(SYMBOL, 17)(__VA_ARGS__);
+
+/**
+ * @brief 1-launch fused Q6_K (`CB = 8`) M=1 coalesced LMHead + shard-local argmax -> `(best_val, __int_as_float(global_idx))`.
+ *
+ * Eliminates the full-vocab FP32 logit DRAM write+read and both separate argmax kernel launches
+ * while preserving 100% bit-exact Q6_K arithmetic (`nativeQuantisedGemvDirectPublishQ6M1Coalesced`)
+ * and exact serial tie-break (`val > best || (val == best && idx < best_idx)`). Self-resets the
+ * `completion_counter` on the last arriving CTA for capture-safe infinite graph replay.
+ */
+__global__ __launch_bounds__(128, 6) void nativeQuantisedGemvDirectPublishQ6M1CoalescedFusedArgmax(
+    const int8_t *__restrict__ d_A_int8,
+    const uint8_t *__restrict__ d_payload,
+    ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
+    const float *__restrict__ d_scales_A,
+    int N,
+    int K,
+    int kb,
+    int vocab_offset,
+    float *__restrict__ partial_vals,
+    int32_t *__restrict__ partial_idxs,
+    uint32_t *__restrict__ completion_counter,
+    float *__restrict__ out_pairs)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace ::llaminar2::cuda_native_quantised;
+    using namespace ::llaminar2::native_quantised_scale;
+    using ::llaminar2::cuda_native_quantised_dp_fast::dpExpandQ6HighByte;
+    namespace sb = ::llaminar2::native_quantised_superblock;
+
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned n = static_cast<unsigned>(N);
+    const unsigned num_tiles = (n + 127u) >> 7;
+    const unsigned blocks_per_row = static_cast<unsigned>(K >> 5);
+    const unsigned blocks_per_split =
+        (blocks_per_row + static_cast<unsigned>(kb) - 1u) / static_cast<unsigned>(kb);
+    const bool pay_aligned16 = ((n & 1u) == 0u) && ((reinterpret_cast<uintptr_t>(d_payload) & 15u) == 0u);
+
+    __shared__ alignas(16) uint32_t s_pay[4][192]; // 3,072 B (4 warps x 768 B, 0 bank conflicts)
+    __shared__ float s_warp_v[4];
+    __shared__ int32_t s_warp_i[4];
+    __shared__ uint32_t s_is_last;
+
+    uint32_t *const w_pay = s_pay[warp];
+    uint4 *const w_pay4 = reinterpret_cast<uint4 *>(w_pay);
+
+    auto ld_cs_v4 = [](const uint4 *ptr) __attribute__((always_inline)) -> uint4 {
+        uint4 v;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(ptr));
+        return v;
+    };
+
+    float best_val = -FLT_MAX;
+    int32_t best_idx = INT_MAX;
+
+    auto update_best = [&](float v, int32_t idx) __attribute__((always_inline)) {
+        if (v > best_val || (v == best_val && idx < best_idx))
+        {
+            best_val = v;
+            best_idx = idx;
+        }
+    };
+
+    auto run_form = [&](auto form_tag) __attribute__((always_inline)) {
+        constexpr auto kForm = form_tag.value;
+#pragma unroll 1
+        for (unsigned tile = blockIdx.x; tile < num_tiles; tile += gridDim.x)
+        {
+            const unsigned col_base32 = tile * 128u + warp * 32u;
+            const unsigned col = col_base32 + lane;
+            const bool valid_col = col < n;
+            const bool full_warp_coalesced = pay_aligned16 && (col_base32 + 32u <= n);
+            float total_acc = 0.0f;
+
+            if (full_warp_coalesced)
+            {
+                [[maybe_unused]] std::size_t cached_sb_idx = ~std::size_t{0};
+                [[maybe_unused]] uint16_t cached_sb_raw = 0u;
+
+                auto load_meta_fast = [&](unsigned blk) __attribute__((always_inline)) -> StagedBlockMetadata {
+                    const BlockAddress addr = blockMajorAddress(d_meta, blk, col, n);
+                    if constexpr (kForm == NativeQuantisedMetadataReadForm::CodedByteAligned)
+                    {
+                        uint16_t code_u16;
+                        const uint16_t *code_ptr =
+                            static_cast<const uint16_t *>(static_cast<const void *>(d_meta.primary)) + addr.linear;
+                        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(code_u16) : "l"(code_ptr));
+                        if (addr.superblock != cached_sb_idx)
+                        {
+                            cached_sb_idx = addr.superblock;
+                            cached_sb_raw = static_cast<const uint16_t *>(d_meta.secondary)[addr.superblock];
+                        }
+                        return sb::decodeSuperblockMetadata<8>(static_cast<uint32_t>(code_u16), cached_sb_raw);
+                    }
+                    else
+                    {
+                        return loadBlockMetadataAs<8, kForm>(d_meta, addr);
+                    }
+                };
+
+                auto prefetch_pay = [&](unsigned blk, uint4 &p0, uint4 &p1) __attribute__((always_inline)) {
+                    const std::size_t elem0 = static_cast<std::size_t>(blk) * n + col_base32;
+                    const uint4 *base4 = reinterpret_cast<const uint4 *>(d_payload + elem0 * 24u);
+                    p0 = ld_cs_v4(base4 + lane);
+                    if (lane < 16u)
+                        p1 = ld_cs_v4(base4 + 32u + lane);
+                };
+
+                unsigned b = 0u;
+                uint4 cur_p0{}, cur_p1{};
+                StagedBlockMetadata cur_meta{};
+                if (blocks_per_row > 0u)
+                {
+                    prefetch_pay(0u, cur_p0, cur_p1);
+                    cur_meta = load_meta_fast(0u);
+                }
+
+#pragma unroll 1
+                for (int split_index = 0; split_index < kb; ++split_index)
+                {
+                    const unsigned b_end = min(blocks_per_row, static_cast<unsigned>(split_index + 1) * blocks_per_split);
+                    float acc = 0.0f;
+#pragma unroll 1
+                    for (; b < b_end; ++b)
+                    {
+                        w_pay4[lane] = cur_p0;
+                        if (lane < 16u)
+                            w_pay4[32u + lane] = cur_p1;
+                        const StagedBlockMetadata meta = cur_meta;
+                        __syncwarp();
+
+                        const uint2 q0 = *reinterpret_cast<const uint2 *>(w_pay + lane * 6u + 0u);
+                        const uint2 q1 = *reinterpret_cast<const uint2 *>(w_pay + lane * 6u + 2u);
+                        const uint2 qh = *reinterpret_cast<const uint2 *>(w_pay + lane * 6u + 4u);
+
+                        const unsigned b_next = b + 1u;
+                        if (b_next < blocks_per_row)
+                        {
+                            prefetch_pay(b_next, cur_p0, cur_p1);
+                            cur_meta = load_meta_fast(b_next);
+                        }
+
+                        const int4 *a_ptr128 = reinterpret_cast<const int4 *>(d_A_int8 + b * 32u);
+                        const int4 al = __ldg(a_ptr128);
+                        const int4 ah = __ldg(a_ptr128 + 1);
+                        const float scale_a = __ldg(d_scales_A + b);
+
+                        const auto ds = native_quantised_dual_scales_rn<8>(meta.primary, meta.secondary);
+                        const uint32_t raw[4] = {q0.x, q0.y, q1.x, q1.y};
+                        int32_t ww[8];
+#pragma unroll
+                        for (int g = 0; g < 4; ++g)
+                        {
+                            const uint32_t qhl = (qh.x >> (g * 8)) & 0xFFu;
+                            const uint32_t qhh = (qh.y >> (g * 8)) & 0xFFu;
+                            ww[g]     = static_cast<int32_t>(__vsub4((raw[g] & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhl), 0x20202020u));
+                            ww[g + 4] = static_cast<int32_t>(__vsub4(((raw[g] >> 4) & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhh), 0x20202020u));
+                        }
+                        const int32_t dl = __dp4a(ww[3], al.w, __dp4a(ww[2], al.z, __dp4a(ww[1], al.y, __dp4a(ww[0], al.x, 0))));
+                        const int32_t dh = __dp4a(ww[7], ah.w, __dp4a(ww[6], ah.z, __dp4a(ww[5], ah.y, __dp4a(ww[4], ah.x, 0))));
+                        acc = __fadd_rn(acc,
+                            ::llaminar2::device_native_quantised_contract::dualScaleBlock(dl, dh, ds.low, ds.high, scale_a));
+                        __syncwarp();
+                    }
+                    total_acc = __fadd_rn(total_acc, __fmul_rn(1.0f, acc));
+                }
+            }
+            else if (valid_col)
+            {
+                unsigned b = 0u;
+#pragma unroll 1
+                for (int split_index = 0; split_index < kb; ++split_index)
+                {
+                    const unsigned b_end = min(blocks_per_row, static_cast<unsigned>(split_index + 1) * blocks_per_split);
+                    float acc = 0.0f;
+#pragma unroll 1
+                    for (; b < b_end; ++b)
+                    {
+                        const std::size_t elem = static_cast<std::size_t>(b) * n + col;
+                        const uint2 *p2 = reinterpret_cast<const uint2 *>(d_payload + elem * 24u);
+                        uint2 q0, q1, qh;
+                        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(q0.x), "=r"(q0.y) : "l"(p2));
+                        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(q1.x), "=r"(q1.y) : "l"(p2 + 1));
+                        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(qh.x), "=r"(qh.y) : "l"(p2 + 2));
+                        const StagedBlockMetadata meta =
+                            loadBlockMetadataAs<8, kForm>(d_meta, blockMajorAddress(d_meta, b, col, n));
+                        const auto ds = native_quantised_dual_scales_rn<8>(meta.primary, meta.secondary);
+                        const int4 *a_ptr128 = reinterpret_cast<const int4 *>(d_A_int8 + b * 32u);
+                        const int4 al = __ldg(a_ptr128);
+                        const int4 ah = __ldg(a_ptr128 + 1);
+                        const float scale_a = __ldg(d_scales_A + b);
+                        const uint32_t raw[4] = {q0.x, q0.y, q1.x, q1.y};
+                        int32_t ww[8];
+#pragma unroll
+                        for (int g = 0; g < 4; ++g)
+                        {
+                            const uint32_t qhl = (qh.x >> (g * 8)) & 0xFFu;
+                            const uint32_t qhh = (qh.y >> (g * 8)) & 0xFFu;
+                            ww[g]     = static_cast<int32_t>(__vsub4((raw[g] & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhl), 0x20202020u));
+                            ww[g + 4] = static_cast<int32_t>(__vsub4(((raw[g] >> 4) & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhh), 0x20202020u));
+                        }
+                        const int32_t dl = __dp4a(ww[3], al.w, __dp4a(ww[2], al.z, __dp4a(ww[1], al.y, __dp4a(ww[0], al.x, 0))));
+                        const int32_t dh = __dp4a(ww[7], ah.w, __dp4a(ww[6], ah.z, __dp4a(ww[5], ah.y, __dp4a(ww[4], ah.x, 0))));
+                        acc = __fadd_rn(acc,
+                            ::llaminar2::device_native_quantised_contract::dualScaleBlock(dl, dh, ds.low, ds.high, scale_a));
+                    }
+                    total_acc = __fadd_rn(total_acc, __fmul_rn(1.0f, acc));
+                }
+            }
+
+            if (valid_col)
+                update_best(total_acc, vocab_offset + static_cast<int32_t>(col));
+        }
+    };
+
+    if (d_meta.coded())
+    {
+        if (d_meta.code_bit_shift == 0u)
+            run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::CodedByteAligned>{});
+        else
+            run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::Coded>{});
+    }
+    else
+    {
+        run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::PerBlock>{});
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+    {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_val, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_idx, off);
+        if (ov > best_val || (ov == best_val && oi < best_idx))
+        {
+            best_val = ov;
+            best_idx = oi;
+        }
+    }
+    if (lane == 0u)
+    {
+        s_warp_v[warp] = best_val;
+        s_warp_i[warp] = best_idx;
+    }
+    __syncthreads();
+
+    if (tid == 0u)
+    {
+        float bv = s_warp_v[0];
+        int32_t bi = s_warp_i[0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w)
+        {
+            const float ov = s_warp_v[w];
+            const int32_t oi = s_warp_i[w];
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        partial_vals[blockIdx.x] = bv;
+        partial_idxs[blockIdx.x] = bi;
+        __threadfence();
+        const uint32_t arrived = atomicAdd(completion_counter, 1u) + 1u;
+        s_is_last = (arrived == gridDim.x) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (s_is_last != 0u)
+    {
+        float fv = -FLT_MAX;
+        int32_t fi = INT_MAX;
+        for (unsigned i = tid; i < gridDim.x; i += 128u)
+        {
+            const float v = __ldcg(partial_vals + i);
+            const int32_t idx = __ldcg(partial_idxs + i);
+            if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            const float ov = __shfl_xor_sync(0xffffffffu, fv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, fi, off);
+            if (ov > fv || (ov == fv && oi < fi)) { fv = ov; fi = oi; }
+        }
+        if (lane == 0u)
+        {
+            s_warp_v[warp] = fv;
+            s_warp_i[warp] = fi;
+        }
+        __syncthreads();
+        if (tid == 0u)
+        {
+            float gv = s_warp_v[0];
+            int32_t gi = s_warp_i[0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w)
+            {
+                const float ov = s_warp_v[w];
+                const int32_t oi = s_warp_i[w];
+                if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+            }
+            out_pairs[0] = gv;
+            out_pairs[1] = __int_as_float(gi);
+            *completion_counter = 0u;
+        }
+    }
+#else
+    (void)d_A_int8; (void)d_payload; (void)d_meta; (void)d_scales_A;
+    (void)N; (void)K; (void)kb; (void)vocab_offset;
+    (void)partial_vals; (void)partial_idxs; (void)completion_counter; (void)out_pairs;
+#endif
+}
 } // namespace
 
 extern "C"
@@ -602,6 +919,69 @@ void cudaNativeQuantisedGemvTuned_setSerialPartitionN(int n)
 int cudaNativeQuantisedGemvTuned_getSerialPartitionN()
 {
     return cudaNativeQuantisedGemvTuned_getSerialPartitionN_shard_0();
+}
+
+/**
+ * @brief Launch 1-kernel fused wide Q6_K M=1 LMHead + shard-local argmax -> `(best_val, __int_as_float(global_idx))`.
+ * @return 1 if fused kernel launched, 0 if shape/codebook requires general two-stage path, -1 on CUDA error.
+ */
+int cudaNativeQuantisedGemv_m1_q6k_fused_shard_local_argmax_fp32(
+    const int8_t *d_A_int8,
+    const uint8_t *d_payload,
+    ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
+    const float *d_scales_A,
+    int N,
+    int K,
+    int vocab_offset,
+    uint8_t codebook_id,
+    uint8_t arithmetic_policy_codebook_id,
+    float *partial_vals,
+    int32_t *partial_idxs,
+    int partial_capacity,
+    uint32_t *completion_counter,
+    float *out_pairs,
+    int cuda_device_id,
+    void *raw_stream)
+{
+    const auto stream = static_cast<cudaStream_t>(raw_stream);
+    if (!stream || stream == cudaStreamLegacy || stream == cudaStreamPerThread ||
+        !d_A_int8 || !d_payload || !d_meta.primary || !d_scales_A ||
+        !partial_vals || !partial_idxs || !completion_counter || !out_pairs ||
+        N <= 0 || K <= 0 || vocab_offset < 0 || partial_capacity < 1 || cuda_device_id < 0)
+    {
+        return -1;
+    }
+    if (codebook_id != 8u || N < 32768 || K < 2048 || (K & 31) != 0 ||
+        cudaNativeQuantisedGemvSweep_isActive() ||
+        cudaNativeQuantisedGemvTuned_getSerialPartitionN() != 0)
+    {
+        return 0;
+    }
+
+    const auto &hw = llaminar2::cudaHardwareMetadata().at(cuda_device_id);
+    const int num_sms = std::max(1, hw.sm_count);
+    int kb_capped = 0;
+    int ordered_kpar = 0;
+    if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+            arithmetic_policy_codebook_id, N, K, num_sms, &ordered_kpar, &kb_capped) ||
+        kb_capped <= 0 || ordered_kpar == 0)
+    {
+        return 0;
+    }
+
+    const int num_tiles = (N + 127) / 128;
+    if (static_cast<size_t>(num_tiles) < static_cast<size_t>(num_sms) * 4u)
+        return 0;
+
+    const int grid_x = std::min(num_tiles, partial_capacity);
+    if (cudaSetDevice(cuda_device_id) != cudaSuccess)
+        return -1;
+    nativeQuantisedGemvDirectPublishQ6M1CoalescedFusedArgmax<<<
+        static_cast<unsigned>(grid_x), 128u, 0u, stream>>>(
+        d_A_int8, d_payload, d_meta, d_scales_A,
+        N, K, kb_capped, vocab_offset,
+        partial_vals, partial_idxs, completion_counter, out_pairs);
+    return (cudaGetLastError() == cudaSuccess) ? 1 : -1;
 }
 } // extern "C"
 
