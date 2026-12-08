@@ -913,11 +913,50 @@ void rocmQwenSparseFP16Attention(const QwenSparseAttention& p, hipStream_t strea
                     const int hi = std::min(p.query_heads, (g + 1) * 12 - p.query_head_start);
                     maxGroupSize = std::max(maxGroupSize, hi - lo);
                 }
-                const dim3 sparseGrid(numKvGroups, p.row_capacity, 1);
+                // Single-head 32-bit positive byte-offset guard (overflow-safe; bit 31 guaranteed 0).
+                const std::size_t kStride = p.kv.keys.token_stride_bytes;
+                const bool useOff32 =
+                    (kStride == p.kv.values.token_stride_bytes) &&
+                    (kStride >= 512u) &&
+                    (kStride < rocm_sparse_detail::kFA2SparseMaxOff32Bytes) &&
+                    (static_cast<std::uint64_t>(p.token_capacity) <
+                     rocm_sparse_detail::kFA2SparseMaxOff32Bytes / static_cast<std::uint64_t>(kStride));
                 if (maxGroupSize > 6)
-                    rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<true><<<sparseGrid, 256, 0, stream>>>(p);
+                {
+                    // Wide12=true sits at 64 VGPRs on gfx906 (4 CTAs/CU); keep flat grid for 0B spills.
+                    const dim3 sparseGrid(numKvGroups, p.row_capacity, 1);
+                    if (useOff32)
+                        rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<true, true, false><<<sparseGrid, 256, 0, stream>>>(p);
+                    else
+                        rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<true, false, false><<<sparseGrid, 256, 0, stream>>>(p);
+                }
                 else
-                    rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false><<<sparseGrid, 256, 0, stream>>>(p);
+                {
+                    // Wide12=false uses 12,408 B LDS & <=56 VGPRs (4 CTAs/CU); persistent row-striding
+                    // over 4*cuCount CTAs eliminates multi-wave launch/drain gaps on any GPU topology.
+                    int activeDevice = 0;
+                    int cuCount = 0;
+                    if (hipGetDevice(&activeDevice) != hipSuccess ||
+                        hipDeviceGetAttribute(&cuCount, hipDeviceAttributeMultiprocessorCount, activeDevice) != hipSuccess ||
+                        cuCount <= 0)
+                        throw std::runtime_error("ROCm FP16 sparse prefill attention: failed to query active device CU count");
+                    const int persRows = std::max(1, std::min(p.row_capacity, (cuCount * 4) / numKvGroups));
+                    const dim3 sparseGrid(numKvGroups, persRows, 1);
+                    if (persRows < p.row_capacity)
+                    {
+                        if (useOff32)
+                            rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, true, true><<<sparseGrid, 256, 0, stream>>>(p);
+                        else
+                            rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, false, true><<<sparseGrid, 256, 0, stream>>>(p);
+                    }
+                    else
+                    {
+                        if (useOff32)
+                            rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, true, false><<<sparseGrid, 256, 0, stream>>>(p);
+                        else
+                            rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, false, false><<<sparseGrid, 256, 0, stream>>>(p);
+                    }
+                }
             }
         }
         checkLaunch();

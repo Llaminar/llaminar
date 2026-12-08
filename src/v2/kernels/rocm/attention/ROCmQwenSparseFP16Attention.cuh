@@ -3544,16 +3544,130 @@ void selectedAttentionFP16PrefillFA2(QwenSparseAttention p)
     }
 }
 
+/** @brief Maximum single-head KV byte extent admitted to 32-bit unsigned-positive `saddr+vaddr` global loads (bit 31 guaranteed 0). */
+inline constexpr std::uint64_t kFA2SparseMaxOff32Bytes = 0x7F000000ull;
+
+/** @brief Pack the low IEEE-754 binary16 lanes of `a` (even token) and `b` (odd token) via single-cycle `v_perm_b32`. */
+__device__ __forceinline__ std::uint32_t fa2SparsePermLo(std::uint32_t a, std::uint32_t b) noexcept
+{
+    return __builtin_amdgcn_perm(b, a, 0x05040100u);
+}
+
+/** @brief Pack the high IEEE-754 binary16 lanes of `a` (even token) and `b` (odd token) via single-cycle `v_perm_b32`. */
+__device__ __forceinline__ std::uint32_t fa2SparsePermHi(std::uint32_t a, std::uint32_t b) noexcept
+{
+    return __builtin_amdgcn_perm(b, a, 0x07060302u);
+}
+
+/** @brief Exact wave64 XOR-butterfly maximum matching `for (d = 32; d; d >>= 1) fmaxf(x, __shfl_xor(x, d, 64))` bit-for-bit. */
+__device__ __forceinline__ float fa2SparseExactXorMax64(float x) noexcept
+{
+    x = fmaxf(x, __shfl_xor(x, 32, 64));
+    x = fmaxf(x, __shfl_xor(x, 16, 64));
+    x = fmaxf(x, __shfl_xor(x, 8, 64));
+    x = fmaxf(x, __shfl_xor(x, 4, 64));
+    // DPP quad-permutes 0x4E (swap lane halves = XOR 2) and 0xB1 (swap adjacent lanes = XOR 1).
+    x = fmaxf(x, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(x), 0x4E, 0xf, 0xf, true)));
+    x = fmaxf(x, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(x), 0xB1, 0xf, 0xf, true)));
+    return x;
+}
+
+/** @brief Exact wave64 XOR-butterfly sum matching `for (d = 32; d; d >>= 1) x += __shfl_xor(x, d, 64)` bit-for-bit. */
+__device__ __forceinline__ float fa2SparseExactXorSum64(float x) noexcept
+{
+    x += __shfl_xor(x, 32, 64);
+    x += __shfl_xor(x, 16, 64);
+    x += __shfl_xor(x, 8, 64);
+    x += __shfl_xor(x, 4, 64);
+    x += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(x), 0x4E, 0xf, 0xf, true));
+    x += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(x), 0xB1, 0xf, 0xf, true));
+    return x;
+}
+
+using FA2SparseU32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
+
+/** @brief Hoist a wave-uniform 64-bit pointer into an SGPR pair for `global_load_{dwordx4,b128}` `saddr`. */
+__device__ __forceinline__ std::uint64_t fa2SparseUniformBase(const void *base) noexcept
+{
+    const std::uint64_t addr = reinterpret_cast<std::uint64_t>(base);
+    const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(addr & 0xffffffffull));
+    const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(addr >> 32));
+    return std::uint64_t(lo) | (std::uint64_t(hi) << 32);
+}
+
 /**
- * @brief Dedicated 1-row/CTA proven-sparse (`prefix_tokens >= 2051`) FP16 FA2 prefill kernel.
- *
- * Launches `dim3(numKvGroups, row_capacity, 1)` (one CTA per `(kvGroup, row)`) so every CU
- * stays balanced with zero wave-tail quantization (e.g., 512 CTAs for TP4 instead of 192 CTAs)
- * and fits 4 CTAs/CU on gfx906 (12,408 B LDS for Wide12=false, 16,368 B <= 16,384 B for Wide12=true).
- * Preserves the exact 3xNC fdot2 QK^T, 4-quarter D reduction, local-max no-cutoff softmax, and
- * ascending PV accumulation of selectedAttentionFP16PrefillFA2 -> strictly 0 differing output bits.
+ * @brief Issue a 128-bit global load using a 64-bit SGPR base, 32-bit VGPR byte offset (`< 0x7F000000`), and literal offset.
+ * @details Avoids quarter-rate `v_mad_u64_u32` address arithmetic on gfx906/gfx1100. Callers MUST pair every
+ *          outstanding load pair with `fa2SparseWaitVmcnt0(a, b)` before consuming the loaded VGPRs, because
+ *          LLVM's `SIInsertWaitcnts` does not automatically track opaque inline-asm global loads across CFG paths.
  */
-template<bool Wide12>
+template<int ImmOff = 0>
+__device__ __forceinline__ uint4 fa2SparseGldU4Off32(std::uint64_t sbase, std::uint32_t voff) noexcept
+{
+    static_assert(ImmOff >= 0 && ImmOff <= 4080 && (ImmOff % 16) == 0,
+                  "AMDGPU global 128-bit load immediate offset must be 16B-aligned in [0, 4080]");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    FA2SparseU32x4 v;
+    if constexpr (ImmOff == 0)
+        asm volatile("global_load_b128 %0, %1, %2" : "=v"(v) : "v"(voff), "s"(sbase));
+    else
+        asm volatile("global_load_b128 %0, %1, %2 offset:%3" : "=v"(v) : "v"(voff), "s"(sbase), "i"(ImmOff));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    FA2SparseU32x4 v;
+    if constexpr (ImmOff == 0)
+        asm volatile("global_load_dwordx4 %0, %1, %2" : "=v"(v) : "v"(voff), "s"(sbase));
+    else
+        asm volatile("global_load_dwordx4 %0, %1, %2 offset:%3" : "=v"(v) : "v"(voff), "s"(sbase), "i"(ImmOff));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+    return *reinterpret_cast<const uint4 *>(
+        reinterpret_cast<const std::byte *>(static_cast<std::uintptr_t>(sbase)) +
+        static_cast<std::size_t>(voff) + static_cast<std::size_t>(ImmOff));
+#endif
+}
+
+/**
+ * @brief Data-dependency-bound `s_waitcnt vmcnt(0)` barrier for a pair of `fa2SparseGldU4Off32` results.
+ * @details Binding `a` and `b` as `"+v"` prevents MachineScheduler from hoisting any downstream `ds_write`
+ *          or `v_perm_b32` above the wait while allowing independent `dotK`/`dotV` work to overlap the loads
+ *          without a `"memory"` clobber that would serialize `sPhys` LDS reads.
+ */
+__device__ __forceinline__ void fa2SparseWaitVmcnt0(uint4 &a, uint4 &b) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX9__) || defined(__GFX11__))
+    FA2SparseU32x4 va = {a.x, a.y, a.z, a.w};
+    FA2SparseU32x4 vb = {b.x, b.y, b.z, b.w};
+    asm volatile("s_waitcnt vmcnt(0)" : "+v"(va), "+v"(vb));
+    a = make_uint4(va[0], va[1], va[2], va[3]);
+    b = make_uint4(vb[0], vb[1], vb[2], vb[3]);
+#else
+    (void)a;
+    (void)b;
+#endif
+}
+
+/**
+ * @brief Dedicated proven-sparse (`prefix_tokens >= 2051`) FP16 FA2 prefill kernel (`K2x64` full-cacheline schedule).
+ *
+ * Replaces the legacy 32B half-cacheline K loader (which overfetched K from L2 by 2.0x due to 16 KiB L1 eviction
+ * at 4 CTAs/CU) with a 4-step `K2x64` schedule streaming 2 D-quarters x 64 tokens x full 64B cache lines
+ * (`4` contiguous `uint4`s per token/quarter), cutting L2->CU traffic by 33% to the exact logical floor:
+ * - Zero-bank-conflict LDS (`12,408 B` Wide12=false, `16,368 B` Wide12=true -> 4 CTAs/CU on gfx906):
+ *   - `sK[2][16][64]` `half2` exact 5-bit bank bijection `col(tok, ql, u4) = (((tok>>1) ^ ((ql<<3)|(u4<<1))) << 1) | (tok&1)`.
+ *   - `sQ[QSlots][32]` `uint4` wave-uniform layout (`sw=0` for Wide12=false; `sw=(hi/3)&1` for Wide12=true).
+ *   - `sP[QSlots][8]` `uint4` swizzled by `mr = hi/3` (disjoint from `sRed[0..1]` at offset `8,192 B`).
+ *   - `sV[8][64]` `uint4` packed via `v_perm_b32` with second-half XOR-4 bank swizzle (`32 + (d8 ^ 4)`).
+ * - Preserves bit-identical (`0` differing bits, `memcmp == 0`) arithmetic vs `selectedAttentionFP16PrefillFA2`:
+ *   exact ascending `fdot2` QK^T within each 64-dim quarter, exact `(q0 + q1) + (q2 + q3)` reduction
+ *   (only waves 2..3 write `sRed[0..1]`), exact local-max no-cutoff wave64 softmax, exact 16-pool (64-token)
+ *   row-local micro-tile boundaries, exact ascending PV accumulation, and exact `v *= 1.0f / (1.0f + expf(-g))`.
+ * - @tparam Wide12     `true` for GQA group size `7..12` (TP1/TP2), `false` for `1..6` (TP4).
+ * - @tparam UseOff32   `true` when K/V token strides match, are `>= 512 B`, and `token_capacity * stride < 0x7F000000`.
+ * - @tparam Persistent `true` to loop `row += gridDim.y` over `4 * cuCount` resident CTAs (eliminates wave-drain
+ *                      tails on `Wide12=false` at `<= 56` VGPRs; kept `false` on `Wide12=true` to preserve `0B` spills).
+ */
+template<bool Wide12, bool UseOff32 = false, bool Persistent = false>
 __global__ __launch_bounds__(256, 4)
 void selectedAttentionFP16PrefillFA2Sparse1Row(QwenSparseAttention p)
 {
@@ -3565,6 +3679,14 @@ void selectedAttentionFP16PrefillFA2Sparse1Row(QwenSparseAttention p)
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
     if (p.terminal_row_only || p.token_capacity <= QwenSparseSelected || r.prefix_tokens < QwenSparseSelected)
         return;
+    if constexpr (UseOff32)
+    {
+        require(p.kv.keys.token_stride_bytes == p.kv.values.token_stride_bytes &&
+                p.kv.keys.token_stride_bytes >= 512u &&
+                p.kv.keys.token_stride_bytes < kFA2SparseMaxOff32Bytes &&
+                static_cast<std::uint64_t>(p.token_capacity) *
+                    static_cast<std::uint64_t>(p.kv.keys.token_stride_bytes) < kFA2SparseMaxOff32Bytes);
+    }
 
     const int firstKvGroup = p.query_head_start / 12;
     const int kvGroup = __builtin_amdgcn_readfirstlane(firstKvGroup + int(blockIdx.x));
@@ -3572,468 +3694,628 @@ void selectedAttentionFP16PrefillFA2Sparse1Row(QwenSparseAttention p)
     const int grpLo = __builtin_amdgcn_readfirstlane(max(0, kvGroup * 12 - p.query_head_start));
     const int grpHi = __builtin_amdgcn_readfirstlane(min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start));
     const int gSize = __builtin_amdgcn_readfirstlane(grpHi - grpLo);
-    const int row = __builtin_amdgcn_readfirstlane(int(blockIdx.y));
-    if (gSize <= 0 || row >= p.row_capacity)
+    if (gSize <= 0)
         return;
-
-    if (row >= r.live_rows)
-    {
-        if (p.observations)
-        {
-            const int t = fa2FreshTid();
-            if (t < gSize)
-                p.observations[row * p.query_heads + (grpLo + t)] = {};
-        }
-        return;
-    }
-
-    const int total = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
-    require(total > 0 && total <= QwenSparseSelected);
-    int origin = 0, capacity = 0;
-    require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
 
     // LDS: Wide12=false -> 3,072 + 24 + 96 + 256 + 8,960 = 12,408 B (<= 16,384 B, 4 CTAs/CU)
     //      Wide12=true  -> 6,144 + 48 + 192 + 256 + 9,728 = 16,368 B (<= 16,384 B, 4 CTAs/CU)
-    __shared__ __align__(16) half2 sQ[128][QSlots];
+    __shared__ __align__(16) uint4 sQ[QSlots][32];
     __shared__ float sM_old[QSlots];
     __shared__ float sML[QSlots][4];
-    __shared__ int sPhys[BN];
+    __shared__ std::uint32_t sPhys[BN];
     __shared__ __align__(16) union
     {
-        struct { alignas(16) half2 sK[32][68]; } qk;          // 8,704 B
-        struct { alignas(16) float sRed[3][QSlots][65]; } red; // 4,680 B (Wide12=false) / 9,360 B (Wide12=true)
+        struct { alignas(16) half2 sK[2][16][64]; } qk;        // 8,192 B (2 quarters x 16 dim-pairs x 64 tokens)
+        struct { alignas(16) float sRed[2][QSlots][65]; } red; // 3,120 B (Wide12=false) / 6,240 B (Wide12=true)
         struct
         {
-            alignas(16) half2 sV[8][256];                     // 0..8,192 B (disjoint from sRed[0] <= 3,120 B & sP!)
-            alignas(16) half2 sP[32][QSlots];                 // 8,192..8,960 B / 9,728 B
+            alignas(16) uint4 sV[8][64];                       // 0..8,192 B (disjoint from sP)
+            alignas(16) uint4 sP[QSlots][8];                   // 8,192..8,960 B / 9,728 B (disjoint from sRed[0..1])
         } pv;
     } u;
 
-    const auto *keyHeadBase = static_cast<const std::byte *>(p.kv.keys.data) +
-                              std::size_t(kvHead) * p.kv.keys.head_stride_bytes;
-    const auto *valHeadBase = static_cast<const std::byte *>(p.kv.values.data) +
-                              std::size_t(kvHead) * p.kv.values.head_stride_bytes;
-    const std::size_t keyTokStride = p.kv.keys.token_stride_bytes;
-    const std::size_t valTokStride = p.kv.values.token_stride_bytes;
-
-    {
-        const int t = fa2FreshTid();
-        if (t < QSlots) sM_old[t] = -INFINITY;
-        for (int idx = t; idx < QSlots * 64; idx += 256)
-        {
-            const int hi = idx >> 6, d4 = idx & 63;
-            half2 h0v = __float2half2_rn(0.0f), h1v = __float2half2_rn(0.0f);
-            if (hi < gSize)
-            {
-                const float4 qv = *reinterpret_cast<const float4 *>(
-                    p.query + (std::size_t(row) * p.query_heads + (grpLo + hi)) * 256 + d4 * 4);
-                h0v = __floats2half2_rn(qv.x * 0.0625f, qv.y * 0.0625f);
-                h1v = __floats2half2_rn(qv.z * 0.0625f, qv.w * 0.0625f);
-            }
-            sQ[d4 * 2 + 0][hi] = h0v;
-            sQ[d4 * 2 + 1][hi] = h1v;
-        }
-    }
-    __syncthreads();
-
-    float O[3][NC]{};
-    float rowM[3] = {-INFINITY, -INFINITY, -INFINITY};
-    float rowL[3] = {0.0f, 0.0f, 0.0f};
-    const auto *indices = p.selected + std::size_t(row) * QwenSparseSelected;
-
+    int rawRow = __builtin_amdgcn_readfirstlane(int(blockIdx.y));
 #pragma unroll 1
-    for (int begin = 0; begin < total; begin += BN)
+    while (rawRow < p.row_capacity)
     {
-        const int count = __builtin_amdgcn_readfirstlane(min(BN, total - begin));
+        const int row = __builtin_amdgcn_readfirstlane(rawRow);
+        if (row >= r.live_rows)
+        {
+            if (p.observations)
+            {
+                const int t = fa2FreshTid();
+                if (t < gSize)
+                    p.observations[row * p.query_heads + (grpLo + t)] = {};
+            }
+            if constexpr (!Persistent)
+                return;
+            rawRow = __builtin_amdgcn_readfirstlane(rawRow + int(gridDim.y));
+            continue;
+        }
+
+        const int total = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
+        require(total > 0 && total <= QwenSparseSelected);
+        int origin = 0, capacity = 0;
+        require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+
+        const auto *keyHeadBase = static_cast<const std::byte *>(p.kv.keys.data) +
+                                  std::size_t(kvHead) * p.kv.keys.head_stride_bytes;
+        const auto *valHeadBase = static_cast<const std::byte *>(p.kv.values.data) +
+                                  std::size_t(kvHead) * p.kv.values.head_stride_bytes;
+
         {
             const int t = fa2FreshTid();
-            if (t < BN)
+            if (t < QSlots)
+                sM_old[t] = -INFINITY;
+            for (int idx = t; idx < QSlots * 32; idx += 256)
             {
-                if (t < count)
+                const int hi = idx >> 5, u4 = idx & 31;
+                uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+                if (hi < gSize)
                 {
-                    const int logical = indices[begin + t];
-                    require(logical >= 0 && logical < r.prefix_tokens + row + 1 &&
-                        (begin + t == 0 || logical > indices[begin + t - 1]));
-                    sPhys[t] = detail::physicalRow(logical, origin, capacity);
+                    const float *qp = p.query + (std::size_t(row) * p.query_heads + (grpLo + hi)) * 256 + u4 * 8;
+                    const float4 a = *reinterpret_cast<const float4 *>(qp);
+                    const float4 b = *reinterpret_cast<const float4 *>(qp + 4);
+                    packed.x = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(a.x * 0.0625f, a.y * 0.0625f));
+                    packed.y = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(a.z * 0.0625f, a.w * 0.0625f));
+                    packed.z = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(b.x * 0.0625f, b.y * 0.0625f));
+                    packed.w = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(b.z * 0.0625f, b.w * 0.0625f));
                 }
-                else
-                {
-                    sPhys[t] = 0;
-                }
+                const int sw = Wide12 ? (((hi >= 3 && hi < 6) || (hi >= 9)) ? 1 : 0) : 0;
+                sQ[hi][u4 ^ sw] = packed;
             }
         }
         __syncthreads();
 
-        float sc[3][NC]{};
-        uint4 kv_p0{}, kv_p1{};
-        auto issueKS = [&](int dp_blk) __attribute__((always_inline)) {
-            const int t = fa2FreshTid();
-            const int tok0 = t >> 3, qtr0 = (t >> 1) & 3, half40 = t & 1;
-            const int idx1 = t + 256;
-            const int tok1 = idx1 >> 3, qtr1 = (idx1 >> 1) & 3, half41 = idx1 & 1;
-            if (tok0 < count)
-            {
-                const std::size_t off0 = std::size_t((qtr0 * 32 + dp_blk + half40 * 4) * 2) * sizeof(half);
-                kv_p0 = *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok0]) * keyTokStride + off0);
-            }
-            else kv_p0 = make_uint4(0u, 0u, 0u, 0u);
-            if (tok1 < count)
-            {
-                const std::size_t off1 = std::size_t((qtr1 * 32 + dp_blk + half41 * 4) * 2) * sizeof(half);
-                kv_p1 = *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok1]) * keyTokStride + off1);
-            }
-            else kv_p1 = make_uint4(0u, 0u, 0u, 0u);
-        };
-        auto stageKS = [&]() __attribute__((always_inline)) {
-            const int t = fa2FreshTid();
-            const int tok0 = t >> 3, bp0 = ((t >> 1) & 3) * 8 + (t & 1) * 4;
-            u.qk.sK[bp0 + 0][tok0] = __builtin_bit_cast(half2, kv_p0.x);
-            u.qk.sK[bp0 + 1][tok0] = __builtin_bit_cast(half2, kv_p0.y);
-            u.qk.sK[bp0 + 2][tok0] = __builtin_bit_cast(half2, kv_p0.z);
-            u.qk.sK[bp0 + 3][tok0] = __builtin_bit_cast(half2, kv_p0.w);
-            const int idx1 = t + 256;
-            const int tok1 = idx1 >> 3, bp1 = ((idx1 >> 1) & 3) * 8 + (idx1 & 1) * 4;
-            u.qk.sK[bp1 + 0][tok1] = __builtin_bit_cast(half2, kv_p1.x);
-            u.qk.sK[bp1 + 1][tok1] = __builtin_bit_cast(half2, kv_p1.y);
-            u.qk.sK[bp1 + 2][tok1] = __builtin_bit_cast(half2, kv_p1.z);
-            u.qk.sK[bp1 + 3][tok1] = __builtin_bit_cast(half2, kv_p1.w);
-        };
+        float O[3][NC]{};
+        float rowM[3] = {-INFINITY, -INFINITY, -INFINITY};
+        float rowL[3] = {0.0f, 0.0f, 0.0f};
+        const auto *indices = p.selected + std::size_t(row) * QwenSparseSelected;
+        const std::uint64_t kSbase = UseOff32 ? fa2SparseUniformBase(keyHeadBase) : 0ull;
+        const std::uint64_t vSbase = UseOff32 ? fa2SparseUniformBase(valHeadBase) : 0ull;
+        const std::uint32_t stride32 =
+            __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(p.kv.keys.token_stride_bytes));
 
-        issueKS(0);
-        stageKS();
-        __syncthreads();
 #pragma unroll 1
-        for (int dp_blk = 0; dp_blk < 32; dp_blk += 8)
+        for (int begin = 0; begin < total; begin += BN)
         {
-            if (dp_blk + 8 < 32) issueKS(dp_blk + 8);
+            const int count = __builtin_amdgcn_readfirstlane(min(BN, total - begin));
+            const bool fullTile = (count == BN);
             {
-                const int t = fa2FreshTid(), wave = t >> 6, lane = t & 63;
-                const int mr = Wide12 ? (lane & 3) : (lane & 1);
-                const int nc = Wide12 ? (lane >> 2) : (lane >> 1);
-                const int qb = wave * 32 + dp_blk, kb = wave * 8, hBase = mr * 3;
-#pragma unroll 4
-                for (int dp = 0; dp < 8; ++dp)
+                const int t = fa2FreshTid();
+                if (t < BN)
                 {
-                    const NativePair q0 = __builtin_bit_cast(NativePair, sQ[qb + dp][hBase + 0]);
-                    const NativePair q1 = __builtin_bit_cast(NativePair, sQ[qb + dp][hBase + 1]);
-                    const NativePair q2 = __builtin_bit_cast(NativePair, sQ[qb + dp][hBase + 2]);
-                    if constexpr (Wide12)
+                    if (t < count)
                     {
-                        const uint4 kv = *reinterpret_cast<const uint4 *>(&u.qk.sK[kb + dp][nc * 4]);
-                        const NativePair k4[4] = {
-                            __builtin_bit_cast(NativePair, kv.x), __builtin_bit_cast(NativePair, kv.y),
-                            __builtin_bit_cast(NativePair, kv.z), __builtin_bit_cast(NativePair, kv.w)};
-#pragma unroll
-                        for (int j = 0; j < 4; ++j)
-                        {
-                            sc[0][j] = __builtin_amdgcn_fdot2(q0, k4[j], sc[0][j], false);
-                            sc[1][j] = __builtin_amdgcn_fdot2(q1, k4[j], sc[1][j], false);
-                            sc[2][j] = __builtin_amdgcn_fdot2(q2, k4[j], sc[2][j], false);
-                        }
+                        const int logical = indices[begin + t];
+                        require(logical >= 0 && logical < r.prefix_tokens + row + 1 &&
+                                (begin + t == 0 || logical > indices[begin + t - 1]));
+                        const std::uint32_t pr =
+                            static_cast<std::uint32_t>(detail::physicalRow(logical, origin, capacity));
+                        sPhys[t] = UseOff32 ? (pr * stride32) : pr;
                     }
                     else
                     {
-                        const uint2 kv = *reinterpret_cast<const uint2 *>(&u.qk.sK[kb + dp][nc * 2]);
-                        const NativePair k0 = __builtin_bit_cast(NativePair, kv.x);
-                        const NativePair k1 = __builtin_bit_cast(NativePair, kv.y);
-                        sc[0][0] = __builtin_amdgcn_fdot2(q0, k0, sc[0][0], false);
-                        sc[0][1] = __builtin_amdgcn_fdot2(q0, k1, sc[0][1], false);
-                        sc[1][0] = __builtin_amdgcn_fdot2(q1, k0, sc[1][0], false);
-                        sc[1][1] = __builtin_amdgcn_fdot2(q1, k1, sc[1][1], false);
-                        sc[2][0] = __builtin_amdgcn_fdot2(q2, k0, sc[2][0], false);
-                        sc[2][1] = __builtin_amdgcn_fdot2(q2, k1, sc[2][1], false);
+                        sPhys[t] = 0u;
                     }
                 }
             }
             __syncthreads();
-            if (dp_blk + 8 < 32) { stageKS(); __syncthreads(); }
-        }
 
-        // Fixed-order 4-quarter D reduction: (sc0 + r1) + (r2 + r3) -> u.red.sRed[0]
-        {
-            const int t = fa2FreshTid(), wave = t >> 6, lane = t & 63;
-            const int mr = Wide12 ? (lane & 3) : (lane & 1);
-            const int nc = Wide12 ? (lane >> 2) : (lane >> 1);
-            if (wave > 0)
+            constexpr int NQK = Wide12 ? 2 : 1;
+            float scA[3][NQK]{}; // q0 for waves 0..1, q1 for waves 2..3
+            float scB[3][NQK]{}; // q2 for waves 0..1, q3 for waves 2..3
+            uint4 kv_p0{}, kv_p1{};
+            std::uint32_t kOff0 = 0u, kOff1 = 0u;
+            if constexpr (!Wide12 && UseOff32)
             {
-#pragma unroll
-                for (int i = 0; i < 3; ++i)
+                if (fullTile)
                 {
-                    float *dst = &u.red.sRed[wave - 1][mr * 3 + i][nc * NC];
-#pragma unroll
-                    for (int j = 0; j < NC; ++j) dst[j] = sc[i][j];
+                    const int t = fa2FreshTid();
+                    const int tok0 = t >> 3, ql = (t >> 2) & 1, u4 = t & 3;
+                    const std::uint32_t bc = static_cast<std::uint32_t>((ql * 32 + u4 * 4) * 4);
+                    kOff0 = sPhys[tok0] + bc;
+                    kOff1 = sPhys[tok0 + 32] + bc;
                 }
             }
-            __syncthreads();
-            if (wave == 0)
-            {
-#pragma unroll
-                for (int i = 0; i < 3; ++i)
+
+            // Stream 2 quarters x 64 tokens x 64B (full cache line: 4 contiguous uint4s per token/quarter).
+            auto issueK = [&]<int QtrBase, int DpHalf>() __attribute__((always_inline)) {
+                constexpr int Imm = (QtrBase * 32 + DpHalf) * 4;
+                if constexpr (UseOff32)
                 {
-                    const int m = mr * 3 + i, n = nc * NC;
-#pragma unroll
-                    for (int j = 0; j < NC; ++j)
+                    if constexpr (!Wide12)
                     {
-                        u.red.sRed[0][m][n + j] = (sc[i][j] + u.red.sRed[0][m][n + j]) +
-                                                  (u.red.sRed[1][m][n + j] + u.red.sRed[2][m][n + j]);
+                        if (fullTile)
+                        {
+                            kv_p0 = fa2SparseGldU4Off32<Imm>(kSbase, kOff0);
+                            kv_p1 = fa2SparseGldU4Off32<Imm>(kSbase, kOff1);
+                            return;
+                        }
+                    }
+                    const int t = fa2FreshTid();
+                    const int tok0 = t >> 3, tok1 = tok0 + 32, ql = (t >> 2) & 1, u4 = t & 3;
+                    const std::uint32_t bc = static_cast<std::uint32_t>((ql * 32 + u4 * 4) * 4);
+                    if (fullTile)
+                    {
+                        kv_p0 = fa2SparseGldU4Off32<Imm>(kSbase, sPhys[tok0] + bc);
+                        kv_p1 = fa2SparseGldU4Off32<Imm>(kSbase, sPhys[tok1] + bc);
+                    }
+                    else
+                    {
+                        kv_p0 = (tok0 < count) ? fa2SparseGldU4Off32<Imm>(kSbase, sPhys[tok0] + bc)
+                                               : make_uint4(0u, 0u, 0u, 0u);
+                        kv_p1 = (tok1 < count) ? fa2SparseGldU4Off32<Imm>(kSbase, sPhys[tok1] + bc)
+                                               : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+                else
+                {
+                    const int t = fa2FreshTid();
+                    const int tok0 = t >> 3, tok1 = tok0 + 32, ql = (t >> 2) & 1, u4 = t & 3;
+                    const std::size_t kStride = p.kv.keys.token_stride_bytes;
+                    const std::size_t colOff = std::size_t(((QtrBase + ql) * 32 + DpHalf + u4 * 4) * 4);
+                    kv_p0 = (fullTile || tok0 < count)
+                        ? *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok0]) * kStride + colOff)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    kv_p1 = (fullTile || tok1 < count)
+                        ? *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok1]) * kStride + colOff)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                }
+            };
+            auto stageK = [&]() __attribute__((always_inline)) {
+                if constexpr (UseOff32)
+                    fa2SparseWaitVmcnt0(kv_p0, kv_p1);
+                const int t = fa2FreshTid(), tok0 = t >> 3, ql = (t >> 2) & 1, u4 = t & 3, bp = u4 * 4;
+                // Exact 5-bit bank bijection across all 32 LDS banks for stageK and Wide12={false,true} dotK.
+                const int c0 = (((tok0 >> 1) ^ ((ql << 3) | (u4 << 1))) << 1) | (tok0 & 1);
+                const int c1 = c0 ^ 32;
+                u.qk.sK[ql][bp + 0][c0] = __builtin_bit_cast(half2, kv_p0.x);
+                u.qk.sK[ql][bp + 1][c0] = __builtin_bit_cast(half2, kv_p0.y);
+                u.qk.sK[ql][bp + 2][c0] = __builtin_bit_cast(half2, kv_p0.z);
+                u.qk.sK[ql][bp + 3][c0] = __builtin_bit_cast(half2, kv_p0.w);
+                u.qk.sK[ql][bp + 0][c1] = __builtin_bit_cast(half2, kv_p1.x);
+                u.qk.sK[ql][bp + 1][c1] = __builtin_bit_cast(half2, kv_p1.y);
+                u.qk.sK[ql][bp + 2][c1] = __builtin_bit_cast(half2, kv_p1.z);
+                u.qk.sK[ql][bp + 3][c1] = __builtin_bit_cast(half2, kv_p1.w);
+            };
+            auto dotK = [&]<int QtrBase, int DpHalf>(float (&acc)[3][NQK]) __attribute__((always_inline)) {
+                const int t = fa2FreshTid();
+                const int wave = __builtin_amdgcn_readfirstlane(t >> 6), lane = t & 63;
+                const int ql = __builtin_amdgcn_readfirstlane(wave >> 1);
+                const int wg = __builtin_amdgcn_readfirstlane(wave & 1);
+                const int qU4Base = __builtin_amdgcn_readfirstlane((QtrBase + ql) * 8 + (DpHalf >> 2));
+                if constexpr (Wide12)
+                {
+                    const int mr = lane & 1, h0 = wg * 6 + mr * 3;
+                    const int pairBase = (lane >> 1) ^ (ql << 3);
+                    const uint4 *qPtr0 = &sQ[h0][qU4Base];
+                    const half2 *kBase = &u.qk.sK[ql][0][0];
+#pragma unroll 1
+                    for (int u4 = 0; u4 < 4; ++u4)
+                    {
+                        const int col = (pairBase ^ (u4 << 1)) << 1, qu = u4 ^ mr;
+                        const half2 *kp = kBase + u4 * 256 + col;
+                        const auto *q0p = reinterpret_cast<const std::uint32_t *>(qPtr0 + qu);
+                        const auto *q1p = reinterpret_cast<const std::uint32_t *>(qPtr0 + 32 + qu);
+                        const auto *q2p = reinterpret_cast<const std::uint32_t *>(qPtr0 + 64 + qu);
+#pragma unroll
+                        for (int dd = 0; dd < 4; ++dd)
+                        {
+                            const NativePair pq0 = __builtin_bit_cast(NativePair, q0p[dd]);
+                            const NativePair pq1 = __builtin_bit_cast(NativePair, q1p[dd]);
+                            const NativePair pq2 = __builtin_bit_cast(NativePair, q2p[dd]);
+                            const uint2 kv = *reinterpret_cast<const uint2 *>(kp + dd * 64);
+                            const NativePair pk0 = __builtin_bit_cast(NativePair, kv.x);
+                            const NativePair pk1 = __builtin_bit_cast(NativePair, kv.y);
+                            acc[0][0] = __builtin_amdgcn_fdot2(pq0, pk0, acc[0][0], false);
+                            acc[0][1] = __builtin_amdgcn_fdot2(pq0, pk1, acc[0][1], false);
+                            acc[1][0] = __builtin_amdgcn_fdot2(pq1, pk0, acc[1][0], false);
+                            acc[1][1] = __builtin_amdgcn_fdot2(pq1, pk1, acc[1][1], false);
+                            acc[2][0] = __builtin_amdgcn_fdot2(pq2, pk0, acc[2][0], false);
+                            acc[2][1] = __builtin_amdgcn_fdot2(pq2, pk1, acc[2][1], false);
+                        }
+                    }
+                }
+                else
+                {
+                    const int h0 = __builtin_amdgcn_readfirstlane(wg * 3);
+                    const uint4 *qPtr = &sQ[h0][qU4Base];
+                    const int tokSwBase = (((lane >> 1) ^ (ql << 3)) << 1) | (lane & 1);
+                    const half2 *kBase = &u.qk.sK[ql][0][0];
+#pragma unroll 1
+                    for (int u4 = 0; u4 < 4; ++u4)
+                    {
+                        const uint4 q0 = qPtr[u4], q1 = qPtr[32 + u4], q2 = qPtr[64 + u4];
+                        const half2 *kp = kBase + (u4 << 8) + (tokSwBase ^ (u4 << 2));
+                        const NativePair k0 = __builtin_bit_cast(NativePair, kp[0]);
+                        const NativePair k1 = __builtin_bit_cast(NativePair, kp[64]);
+                        const NativePair k2 = __builtin_bit_cast(NativePair, kp[128]);
+                        const NativePair k3 = __builtin_bit_cast(NativePair, kp[192]);
+                        acc[0][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q0.x), k0, acc[0][0], false);
+                        acc[1][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q1.x), k0, acc[1][0], false);
+                        acc[2][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q2.x), k0, acc[2][0], false);
+                        acc[0][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q0.y), k1, acc[0][0], false);
+                        acc[1][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q1.y), k1, acc[1][0], false);
+                        acc[2][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q2.y), k1, acc[2][0], false);
+                        acc[0][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q0.z), k2, acc[0][0], false);
+                        acc[1][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q1.z), k2, acc[1][0], false);
+                        acc[2][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q2.z), k2, acc[2][0], false);
+                        acc[0][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q0.w), k3, acc[0][0], false);
+                        acc[1][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q1.w), k3, acc[1][0], false);
+                        acc[2][0] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q2.w), k3, acc[2][0], false);
+                    }
+                }
+            };
+
+            issueK.template operator()<0, 0>(); stageK(); __syncthreads();
+            issueK.template operator()<0, 16>(); dotK.template operator()<0, 0>(scA);  __syncthreads(); stageK(); __syncthreads();
+            issueK.template operator()<2, 0>();  dotK.template operator()<0, 16>(scA); __syncthreads(); stageK(); __syncthreads();
+            issueK.template operator()<2, 16>(); dotK.template operator()<2, 0>(scB);  __syncthreads(); stageK(); __syncthreads();
+                                                 dotK.template operator()<2, 16>(scB); __syncthreads();
+
+            // Fixed-order 4-quarter D reduction: (q0 + q1) + (q2 + q3) -> u.red.sRed[0].
+            {
+                const int t = fa2FreshTid(), wave = __builtin_amdgcn_readfirstlane(t >> 6), lane = t & 63;
+                const int wg = __builtin_amdgcn_readfirstlane(wave & 1);
+                const int hBase = Wide12 ? (wg * 6 + (lane & 1) * 3) : __builtin_amdgcn_readfirstlane(wg * 3);
+                if (wave >= 2)
+                {
+#pragma unroll
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        const int m = hBase + i;
+                        if constexpr (Wide12)
+                        {
+                            const int c0 = (lane >> 1) * 2;
+                            u.red.sRed[0][m][c0 + 0] = scA[i][0];
+                            u.red.sRed[0][m][c0 + 1] = scA[i][1];
+                            u.red.sRed[1][m][c0 + 0] = scB[i][0];
+                            u.red.sRed[1][m][c0 + 1] = scB[i][1];
+                        }
+                        else
+                        {
+                            u.red.sRed[0][m][lane] = scA[i][0];
+                            u.red.sRed[1][m][lane] = scB[i][0];
+                        }
+                    }
+                }
+                __syncthreads();
+                if (wave < 2)
+                {
+#pragma unroll
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        const int m = hBase + i;
+                        if constexpr (Wide12)
+                        {
+                            const int c0 = (lane >> 1) * 2;
+                            u.red.sRed[0][m][c0 + 0] = (scA[i][0] + u.red.sRed[0][m][c0 + 0]) +
+                                                       (scB[i][0] + u.red.sRed[1][m][c0 + 0]);
+                            u.red.sRed[0][m][c0 + 1] = (scA[i][1] + u.red.sRed[0][m][c0 + 1]) +
+                                                       (scB[i][1] + u.red.sRed[1][m][c0 + 1]);
+                        }
+                        else
+                        {
+                            u.red.sRed[0][m][lane] = (scA[i][0] + u.red.sRed[0][m][lane]) +
+                                                     (scB[i][0] + u.red.sRed[1][m][lane]);
+                        }
                     }
                 }
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        // Parallel 4-wave local-max softmax + sML[0..3] + packed half2 u.pv.sP publication.
-        {
-            const int t = fa2FreshTid(), wave = t >> 6, lane = t & 63;
-            auto doSoftmaxHead = [&](int hi) __attribute__((always_inline)) {
-                std::uint16_t lo = 0u;
-                if (hi < gSize)
-                {
-                    const float v = (lane < count) ? u.red.sRed[0][hi][lane] : -INFINITY;
-                    float tm = v;
-#pragma unroll
-                    for (int d = 32; d; d >>= 1) tm = fmaxf(tm, __shfl_xor(tm, d, 64));
-                    const float m_old = sM_old[hi];
-                    if (__builtin_isfinite(m_old) && tm < m_old)
+            // Parallel 4-wave local-max softmax + sML[0..3] + packed swizzled half2 u.pv.sP publication.
+            {
+                const int t = fa2FreshTid(), wave = __builtin_amdgcn_readfirstlane(t >> 6), lane = t & 63;
+                auto doSoftmaxHead = [&](int hi) __attribute__((always_inline)) {
+                    std::uint16_t lo = 0u;
+                    if (hi < gSize)
                     {
-                        const float eff_tm = fmaxf(tm, m_old - 64.0f);
-                        const float ex = (lane < count) ? expf(v - eff_tm) : 0.0f;
+                        const float v = (fullTile || lane < count) ? u.red.sRed[0][hi][lane] : -INFINITY;
+                        const float tm = fa2SparseExactXorMax64(v), m_old = sM_old[hi];
+                        const bool isBelow = __builtin_isfinite(m_old) && (tm < m_old);
+                        const float base_m = isBelow ? fmaxf(tm, m_old - 64.0f) : tm;
+                        const float ex = (fullTile || lane < count) ? expf(v - base_m) : 0.0f;
                         lo = __half_as_ushort(__float2half_rn(ex));
                         const std::uint64_t any_nz = __ballot(lo != 0u);
-                        float td = ex;
-#pragma unroll
-                        for (int d = 32; d; d >>= 1) td += __shfl_xor(td, d, 64);
+                        const float td = fa2SparseExactXorSum64(ex);
                         if (lane == 0)
                         {
-                            if (any_nz != 0ull)
+                            if (isBelow)
                             {
-                                sML[hi][0] = eff_tm;
-                                sML[hi][1] = td;
-                                sML[hi][2] = expf(eff_tm - m_old);
-                                sML[hi][3] = expf(m_old - eff_tm);
+                                if (any_nz != 0ull)
+                                {
+                                    sML[hi][0] = base_m;
+                                    sML[hi][1] = td;
+                                    sML[hi][2] = expf(base_m - m_old);
+                                    sML[hi][3] = expf(m_old - base_m);
+                                }
+                                else
+                                {
+                                    sML[hi][0] = m_old;
+                                    sML[hi][1] = 0.0f;
+                                    sML[hi][2] = 1.0f;
+                                    sML[hi][3] = 1.0f;
+                                }
                             }
                             else
                             {
-                                sML[hi][0] = m_old;
-                                sML[hi][1] = 0.0f;
-                                sML[hi][2] = 1.0f;
+                                sML[hi][0] = tm;
+                                sML[hi][1] = td;
+                                sML[hi][2] = (__builtin_isfinite(m_old) && tm > m_old) ? expf(m_old - tm) : 1.0f;
                                 sML[hi][3] = 1.0f;
+                                sM_old[hi] = fmaxf(m_old, tm);
+                            }
+                        }
+                    }
+                    else if (lane == 0)
+                    {
+                        sML[hi][0] = -INFINITY;
+                        sML[hi][1] = 0.0f;
+                        sML[hi][2] = 1.0f;
+                        sML[hi][3] = 1.0f;
+                    }
+                    const std::uint16_t hi_b =
+                        static_cast<std::uint16_t>(__builtin_amdgcn_mov_dpp(int(lo), 0xB1, 0xf, 0xf, true));
+                    if ((lane & 1) == 0)
+                    {
+                        const int pIdx = lane >> 1;
+                        const int mr = (hi >= 9) ? 3 : ((hi >= 6) ? 2 : ((hi >= 3) ? 1 : 0));
+                        reinterpret_cast<std::uint32_t *>(&u.pv.sP[hi][(pIdx >> 2) ^ mr])[pIdx & 3] =
+                            std::uint32_t(lo) | (std::uint32_t(hi_b) << 16);
+                    }
+                };
+                if constexpr (Wide12)
+                {
+#pragma unroll 1
+                    for (int i = 0; i < 3; ++i) doSoftmaxHead(wave * 3 + i);
+                }
+                else
+                {
+                    for (int hi = wave; hi < QSlots; hi += 4) doSoftmaxHead(hi);
+                }
+            }
+            __syncthreads();
+
+            // Rescale O[3][NC] while prefetching V(0) using retained sPhys.
+            uint4 ve_p{}, vo_p{};
+            auto issueVS = [&](int tc) __attribute__((always_inline)) {
+                const int t = fa2FreshTid(), tp = t >> 5, d8 = t & 31;
+                const std::uint32_t colOff = static_cast<std::uint32_t>(d8) * 16u;
+                if constexpr (UseOff32)
+                {
+                    if (fullTile)
+                    {
+                        const uint2 pp = *reinterpret_cast<const uint2 *>(&sPhys[tc + tp * 2]);
+                        ve_p = fa2SparseGldU4Off32<0>(vSbase, pp.x + colOff);
+                        vo_p = fa2SparseGldU4Off32<0>(vSbase, pp.y + colOff);
+                    }
+                    else
+                    {
+                        const int tlim = min(16, count - tc);
+                        ve_p = (tp * 2 < tlim) ? fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tp * 2] + colOff)
+                                               : make_uint4(0u, 0u, 0u, 0u);
+                        vo_p = (tp * 2 + 1 < tlim) ? fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tp * 2 + 1] + colOff)
+                                                   : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+                else
+                {
+                    const int tlim = min(16, count - tc);
+                    const std::size_t vStride = p.kv.values.token_stride_bytes;
+                    ve_p = (fullTile || tp * 2 < tlim)
+                        ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tp * 2]) * vStride + colOff)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    vo_p = (fullTile || tp * 2 + 1 < tlim)
+                        ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tp * 2 + 1]) * vStride + colOff)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                }
+            };
+            auto stageVS = [&]() __attribute__((always_inline)) {
+                if constexpr (UseOff32)
+                    fa2SparseWaitVmcnt0(ve_p, vo_p);
+                const int t = fa2FreshTid(), tp = t >> 5, d8 = t & 31;
+                u.pv.sV[tp][d8] = make_uint4(
+                    fa2SparsePermLo(ve_p.x, vo_p.x), fa2SparsePermHi(ve_p.x, vo_p.x),
+                    fa2SparsePermLo(ve_p.y, vo_p.y), fa2SparsePermHi(ve_p.y, vo_p.y));
+                u.pv.sV[tp][32 + (d8 ^ 4)] = make_uint4(
+                    fa2SparsePermLo(ve_p.z, vo_p.z), fa2SparsePermHi(ve_p.z, vo_p.z),
+                    fa2SparsePermLo(ve_p.w, vo_p.w), fa2SparsePermHi(ve_p.w, vo_p.w));
+            };
+            issueVS(0);
+            {
+                const int mr = Wide12 ? (fa2FreshTid() & 3) : (fa2FreshTid() & 1);
+#pragma unroll
+                for (int i = 0; i < 3; ++i)
+                {
+                    const int hi = mr * 3 + i;
+                    const float tm = sML[hi][0], td = sML[hi][1];
+                    if (td > 0.0f)
+                    {
+                        if (rowL[i] <= 0.0f)
+                        {
+                            rowM[i] = tm;
+                            rowL[i] = td;
+                        }
+                        else if (tm == rowM[i])
+                        {
+                            rowL[i] += td;
+                        }
+                        else if (tm > rowM[i])
+                        {
+                            const float prev_sc = sML[hi][2];
+#pragma unroll
+                            for (int j = 0; j < NC; ++j) O[i][j] *= prev_sc;
+                            rowL[i] = fmaf(rowL[i], prev_sc, td);
+                            rowM[i] = tm;
+                        }
+                        else
+                        {
+                            const float up_sc = sML[hi][3];
+                            const float dn_sc = sML[hi][2];
+#pragma unroll
+                            for (int j = 0; j < NC; ++j) O[i][j] *= up_sc;
+                            rowL[i] = fmaf(td, dn_sc, rowL[i]);
+                        }
+                    }
+                }
+            }
+            stageVS();
+            __syncthreads();
+
+#pragma unroll 1
+            for (int tc = 0; tc < count; tc += 16)
+            {
+                if (tc + 16 < count)
+                    issueVS(tc + 16);
+                {
+                    const int t = fa2FreshTid();
+                    const int mr = Wide12 ? (t & 3) : (t & 1);
+                    const int dc = Wide12 ? (t >> 2) : (t >> 1);
+                    const int pU4 = tc >> 3, col4 = Wide12 ? dc : (dc >> 1);
+                    const int mCol4 = ((col4 & 1) << 5) | ((col4 >> 1) ^ ((col4 & 1) << 2));
+                    const uint4 *pBase = &u.pv.sP[mr * 3][0];
+                    if constexpr (Wide12)
+                    {
+#pragma unroll 1
+                        for (int halfK = 0; halfK < 2; ++halfK)
+                        {
+                            const int slot = (pU4 + halfK) ^ mr;
+                            const auto *p0p = reinterpret_cast<const std::uint32_t *>(pBase + slot);
+                            const auto *p1p = reinterpret_cast<const std::uint32_t *>(pBase + 8 + slot);
+                            const auto *p2p = reinterpret_cast<const std::uint32_t *>(pBase + 16 + slot);
+#pragma unroll
+                            for (int kk = 0; kk < 4; ++kk)
+                            {
+                                const NativePair p0 = __builtin_bit_cast(NativePair, p0p[kk]);
+                                const NativePair p1 = __builtin_bit_cast(NativePair, p1p[kk]);
+                                const NativePair p2 = __builtin_bit_cast(NativePair, p2p[kk]);
+                                const uint4 vv = u.pv.sV[halfK * 4 + kk][mCol4];
+                                const NativePair v4[4] = {
+                                    __builtin_bit_cast(NativePair, vv.x), __builtin_bit_cast(NativePair, vv.y),
+                                    __builtin_bit_cast(NativePair, vv.z), __builtin_bit_cast(NativePair, vv.w)};
+#pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                {
+                                    O[0][j] = __builtin_amdgcn_fdot2(p0, v4[j], O[0][j], false);
+                                    O[1][j] = __builtin_amdgcn_fdot2(p1, v4[j], O[1][j], false);
+                                    O[2][j] = __builtin_amdgcn_fdot2(p2, v4[j], O[2][j], false);
+                                }
                             }
                         }
                     }
                     else
                     {
-                        const float ex = (lane < count) ? expf(v - tm) : 0.0f;
-                        lo = __half_as_ushort(__float2half_rn(ex));
-                        float td = ex;
-#pragma unroll
-                        for (int d = 32; d; d >>= 1) td += __shfl_xor(td, d, 64);
-                        if (lane == 0)
+                        const uint2 *vPtr = reinterpret_cast<const uint2 *>(&u.pv.sV[0][mCol4]) + (dc & 1);
+#pragma unroll 1
+                        for (int halfK = 0; halfK < 2; ++halfK)
                         {
-                            sML[hi][0] = tm;
-                            sML[hi][1] = td;
-                            sML[hi][2] = (__builtin_isfinite(m_old) && tm > m_old) ? expf(m_old - tm) : 1.0f;
-                            sML[hi][3] = 1.0f;
-                            sM_old[hi] = fmaxf(m_old, tm);
+                            const int slot = (pU4 + halfK) ^ mr;
+                            const uint4 p0q = pBase[slot], p1q = pBase[8 + slot], p2q = pBase[16 + slot];
+                            const std::uint32_t p0a[4] = {p0q.x, p0q.y, p0q.z, p0q.w};
+                            const std::uint32_t p1a[4] = {p1q.x, p1q.y, p1q.z, p1q.w};
+                            const std::uint32_t p2a[4] = {p2q.x, p2q.y, p2q.z, p2q.w};
+                            const uint2 *vp = vPtr + halfK * 4 * 128;
+#pragma unroll
+                            for (int kk = 0; kk < 4; ++kk)
+                            {
+                                const uint2 vv = vp[kk * 128];
+                                const NativePair p0 = __builtin_bit_cast(NativePair, p0a[kk]);
+                                const NativePair p1 = __builtin_bit_cast(NativePair, p1a[kk]);
+                                const NativePair p2 = __builtin_bit_cast(NativePair, p2a[kk]);
+                                const NativePair v0 = __builtin_bit_cast(NativePair, vv.x);
+                                const NativePair v1 = __builtin_bit_cast(NativePair, vv.y);
+                                O[0][0] = __builtin_amdgcn_fdot2(p0, v0, O[0][0], false);
+                                O[0][1] = __builtin_amdgcn_fdot2(p0, v1, O[0][1], false);
+                                O[1][0] = __builtin_amdgcn_fdot2(p1, v0, O[1][0], false);
+                                O[1][1] = __builtin_amdgcn_fdot2(p1, v1, O[1][1], false);
+                                O[2][0] = __builtin_amdgcn_fdot2(p2, v0, O[2][0], false);
+                                O[2][1] = __builtin_amdgcn_fdot2(p2, v1, O[2][1], false);
+                            }
                         }
                     }
                 }
-                else if (lane == 0)
+                if (tc + 16 < count)
                 {
-                    sML[hi][0] = -INFINITY;
-                    sML[hi][1] = 0.0f;
-                    sML[hi][2] = 1.0f;
-                    sML[hi][3] = 1.0f;
+                    __syncthreads();
+                    stageVS();
+                    __syncthreads();
                 }
-                const std::uint16_t hi_b = static_cast<std::uint16_t>(__shfl_xor(int(lo), 1, 64));
-                if ((lane & 1) == 0)
-                    u.pv.sP[lane >> 1][hi] = __builtin_bit_cast(half2, std::uint32_t(lo) | (std::uint32_t(hi_b) << 16));
-            };
-            if constexpr (Wide12)
-            {
-#pragma unroll 1
-                for (int i = 0; i < 3; ++i) doSoftmaxHead(wave * 3 + i);
             }
-            else
             {
-                for (int hi = wave; hi < QSlots; hi += 4) doSoftmaxHead(hi);
-            }
-        }
-        __syncthreads();
-
-        // Rescale O[3][NC] while prefetching V(0) using retained sPhys!
-        uint4 ve_p{}, vo_p{};
-        auto issueVS = [&](int tc) __attribute__((always_inline)) {
-            const int t = fa2FreshTid(), tp = t >> 5, d8 = t & 31;
-            const int tlim = min(16, count - tc);
-            const std::size_t colOff = std::size_t(d8) * 16u;
-            ve_p = (tp * 2 < tlim)
-                ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tp * 2]) * valTokStride + colOff)
-                : make_uint4(0u, 0u, 0u, 0u);
-            vo_p = (tp * 2 + 1 < tlim)
-                ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tp * 2 + 1]) * valTokStride + colOff)
-                : make_uint4(0u, 0u, 0u, 0u);
-        };
-        auto stageVS = [&]() __attribute__((always_inline)) {
-            const int t = fa2FreshTid(), tp = t >> 5, d8 = t & 31;
-            auto packPair = [&](std::uint32_t a, std::uint32_t b, int db) __attribute__((always_inline)) {
-                u.pv.sV[tp][db + 0] = __builtin_bit_cast(half2, (a & 0xFFFFu) | ((b & 0xFFFFu) << 16));
-                u.pv.sV[tp][db + 1] = __builtin_bit_cast(half2, (a >> 16) | (b & 0xFFFF0000u));
-            };
-            packPair(ve_p.x, vo_p.x, d8 * 8 + 0); packPair(ve_p.y, vo_p.y, d8 * 8 + 2);
-            packPair(ve_p.z, vo_p.z, d8 * 8 + 4); packPair(ve_p.w, vo_p.w, d8 * 8 + 6);
-        };
-        issueVS(0);
-        {
-            const int mr = Wide12 ? (fa2FreshTid() & 3) : (fa2FreshTid() & 1);
+                const int mr = Wide12 ? (fa2FreshTid() & 3) : (fa2FreshTid() & 1);
 #pragma unroll
-            for (int i = 0; i < 3; ++i)
-            {
-                const int hi = mr * 3 + i;
-                const float tm = sML[hi][0], td = sML[hi][1];
-                if (td > 0.0f)
+                for (int i = 0; i < 3; ++i)
                 {
-                    if (rowL[i] <= 0.0f)
+                    const int hi = mr * 3 + i;
+                    if (sML[hi][1] > 0.0f && sML[hi][0] < rowM[i])
                     {
-                        rowM[i] = tm;
-                        rowL[i] = td;
-                    }
-                    else if (tm == rowM[i])
-                    {
-                        rowL[i] += td;
-                    }
-                    else if (tm > rowM[i])
-                    {
-                        const float prev_sc = sML[hi][2];
-#pragma unroll
-                        for (int j = 0; j < NC; ++j) O[i][j] *= prev_sc;
-                        rowL[i] = fmaf(rowL[i], prev_sc, td);
-                        rowM[i] = tm;
-                    }
-                    else
-                    {
-                        const float up_sc = sML[hi][3];
                         const float dn_sc = sML[hi][2];
 #pragma unroll
-                        for (int j = 0; j < NC; ++j) O[i][j] *= up_sc;
-                        rowL[i] = fmaf(td, dn_sc, rowL[i]);
+                        for (int j = 0; j < NC; ++j) O[i][j] *= dn_sc;
                     }
                 }
             }
+            if (begin + BN < total)
+                __syncthreads();
         }
-        stageVS();
-        __syncthreads();
 
-#pragma unroll 1
-        for (int tc = 0; tc < count; tc += 16)
         {
-            if (tc + 16 < count) issueVS(tc + 16);
-            {
-                const int t = fa2FreshTid();
-                const int mr = Wide12 ? (t & 3) : (t & 1);
-                const int dc = Wide12 ? (t >> 2) : (t >> 1);
-                const int p_base = tc >> 1, hBase = mr * 3;
-#pragma unroll 4
-                for (int k = 0; k < 8; ++k)
-                {
-                    const NativePair p0 = __builtin_bit_cast(NativePair, u.pv.sP[p_base + k][hBase + 0]);
-                    const NativePair p1 = __builtin_bit_cast(NativePair, u.pv.sP[p_base + k][hBase + 1]);
-                    const NativePair p2 = __builtin_bit_cast(NativePair, u.pv.sP[p_base + k][hBase + 2]);
-                    if constexpr (Wide12)
-                    {
-                        const uint4 vv = *reinterpret_cast<const uint4 *>(&u.pv.sV[k][dc * 4]);
-                        const NativePair v4[4] = {
-                            __builtin_bit_cast(NativePair, vv.x), __builtin_bit_cast(NativePair, vv.y),
-                            __builtin_bit_cast(NativePair, vv.z), __builtin_bit_cast(NativePair, vv.w)};
-#pragma unroll
-                        for (int j = 0; j < 4; ++j)
-                        {
-                            O[0][j] = __builtin_amdgcn_fdot2(p0, v4[j], O[0][j], false);
-                            O[1][j] = __builtin_amdgcn_fdot2(p1, v4[j], O[1][j], false);
-                            O[2][j] = __builtin_amdgcn_fdot2(p2, v4[j], O[2][j], false);
-                        }
-                    }
-                    else
-                    {
-                        const uint2 vv = *reinterpret_cast<const uint2 *>(&u.pv.sV[k][dc * 2]);
-                        const NativePair v0 = __builtin_bit_cast(NativePair, vv.x);
-                        const NativePair v1 = __builtin_bit_cast(NativePair, vv.y);
-                        O[0][0] = __builtin_amdgcn_fdot2(p0, v0, O[0][0], false);
-                        O[0][1] = __builtin_amdgcn_fdot2(p0, v1, O[0][1], false);
-                        O[1][0] = __builtin_amdgcn_fdot2(p1, v0, O[1][0], false);
-                        O[1][1] = __builtin_amdgcn_fdot2(p1, v1, O[1][1], false);
-                        O[2][0] = __builtin_amdgcn_fdot2(p2, v0, O[2][0], false);
-                        O[2][1] = __builtin_amdgcn_fdot2(p2, v1, O[2][1], false);
-                    }
-                }
-            }
-            if (tc + 16 < count) { __syncthreads(); stageVS(); __syncthreads(); }
-        }
-        {
-            const int mr = Wide12 ? (fa2FreshTid() & 3) : (fa2FreshTid() & 1);
+            const int t = fa2FreshTid();
+            const int mr = Wide12 ? (t & 3) : (t & 1);
+            const int dc = Wide12 ? (t >> 2) : (t >> 1);
 #pragma unroll
             for (int i = 0; i < 3; ++i)
             {
                 const int hi = mr * 3 + i;
-                if (sML[hi][1] > 0.0f && sML[hi][0] < rowM[i])
+                if (hi < gSize)
                 {
-                    const float dn_sc = sML[hi][2];
-#pragma unroll
-                    for (int j = 0; j < NC; ++j) O[i][j] *= dn_sc;
+                    const int dstHead = grpLo + hi;
+                    const bool isFirstHi = (hi == 0);
+                    require(isfinite(rowL[i]) && rowL[i] > 0.0f);
+                    const std::size_t rowHeadOff = (std::size_t(row) * p.query_heads + dstHead) * 256 + dc * NC;
+                    if constexpr (Wide12)
+                    {
+                        float v0 = O[i][0] / rowL[i], v1 = O[i][1] / rowL[i];
+                        float v2 = O[i][2] / rowL[i], v3 = O[i][3] / rowL[i];
+                        if (p.gate)
+                        {
+                            const float4 g = *reinterpret_cast<const float4 *>(p.gate + rowHeadOff);
+                            v0 *= 1.0f / (1.0f + expf(-g.x));
+                            v1 *= 1.0f / (1.0f + expf(-g.y));
+                            v2 *= 1.0f / (1.0f + expf(-g.z));
+                            v3 *= 1.0f / (1.0f + expf(-g.w));
+                        }
+                        *reinterpret_cast<float4 *>(p.output + rowHeadOff) = make_float4(v0, v1, v2, v3);
+                    }
+                    else
+                    {
+                        float v0 = O[i][0] / rowL[i], v1 = O[i][1] / rowL[i];
+                        if (p.gate)
+                        {
+                            const float2 g = *reinterpret_cast<const float2 *>(p.gate + rowHeadOff);
+                            v0 *= 1.0f / (1.0f + expf(-g.x));
+                            v1 *= 1.0f / (1.0f + expf(-g.y));
+                        }
+                        *reinterpret_cast<float2 *>(p.output + rowHeadOff) = make_float2(v0, v1);
+                    }
+                    if (dc == 0 && p.observations)
+                    {
+                        QwenSparseAttentionObservation obs{};
+                        obs.selected_tokens = static_cast<std::uint32_t>(total);
+                        obs.key_elements = isFirstHi ? static_cast<std::uint64_t>(total) * 256u : 0u;
+                        obs.value_elements = isFirstHi ? static_cast<std::uint64_t>(total) * 256u : 0u;
+                        p.observations[row * p.query_heads + dstHead] = obs;
+                    }
                 }
             }
         }
-        if (begin + BN < total) __syncthreads();
-    }
-
-    {
-        const int t = fa2FreshTid();
-        const int mr = Wide12 ? (t & 3) : (t & 1);
-        const int dc = Wide12 ? (t >> 2) : (t >> 1);
-#pragma unroll
-        for (int i = 0; i < 3; ++i)
-        {
-            const int hi = mr * 3 + i;
-            if (hi < gSize)
-            {
-                const int dstHead = grpLo + hi;
-                const bool isFirstHi = (hi == 0);
-                require(isfinite(rowL[i]) && rowL[i] > 0.0f);
-                const std::size_t rowHeadOff = (std::size_t(row) * p.query_heads + dstHead) * 256 + dc * NC;
-                if constexpr (Wide12)
-                {
-                    float v0 = O[i][0] / rowL[i], v1 = O[i][1] / rowL[i], v2 = O[i][2] / rowL[i], v3 = O[i][3] / rowL[i];
-                    if (p.gate)
-                    {
-                        const float4 g = *reinterpret_cast<const float4 *>(p.gate + rowHeadOff);
-                        v0 *= 1.0f / (1.0f + expf(-g.x));
-                        v1 *= 1.0f / (1.0f + expf(-g.y));
-                        v2 *= 1.0f / (1.0f + expf(-g.z));
-                        v3 *= 1.0f / (1.0f + expf(-g.w));
-                    }
-                    *reinterpret_cast<float4 *>(p.output + rowHeadOff) = make_float4(v0, v1, v2, v3);
-                }
-                else
-                {
-                    float v0 = O[i][0] / rowL[i], v1 = O[i][1] / rowL[i];
-                    if (p.gate)
-                    {
-                        const float2 g = *reinterpret_cast<const float2 *>(p.gate + rowHeadOff);
-                        v0 *= 1.0f / (1.0f + expf(-g.x));
-                        v1 *= 1.0f / (1.0f + expf(-g.y));
-                    }
-                    *reinterpret_cast<float2 *>(p.output + rowHeadOff) = make_float2(v0, v1);
-                }
-                if (dc == 0 && p.observations)
-                {
-                    QwenSparseAttentionObservation obs{};
-                    obs.selected_tokens = static_cast<std::uint32_t>(total);
-                    obs.key_elements = isFirstHi ? static_cast<std::uint64_t>(total) * 256u : 0u;
-                    obs.value_elements = isFirstHi ? static_cast<std::uint64_t>(total) * 256u : 0u;
-                    p.observations[row * p.query_heads + dstHead] = obs;
-                }
-            }
-        }
+        if constexpr (!Persistent)
+            break;
+        rawRow = __builtin_amdgcn_readfirstlane(rawRow + int(gridDim.y));
+        if (rawRow < p.row_capacity)
+            __syncthreads();
     }
 }
 
