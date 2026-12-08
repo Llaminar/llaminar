@@ -21,6 +21,7 @@ namespace detail
     const void *getHCFFNVerifierKernelShardQ6(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardIQa(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardIQb(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
+    const void *getHCFFNVerifierKernelShardIQ4NL(int hc_cb, int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierM1Q8KernelFast() noexcept;
     const void *getHCFFNVerifierKernelShardGen() noexcept;
@@ -55,11 +56,19 @@ namespace
         const int sh_g = inv.shared_gate.quantised.codebook_id;
         const int sh_u = inv.shared_up.quantised.codebook_id;
         const int sh_d = inv.shared_down.quantised.codebook_id;
-        const int r_gu = singleCodebookFromMask(inv.routed_gate_up_codebook_mask);
+        constexpr int kMixedIQ2S_IQ2XXS = 1013;
+        constexpr std::uint64_t kMaskIQ2S_IQ2XXS = (std::uint64_t{1} << 13) | (std::uint64_t{1} << 15);
+        const int r_gu = (inv.routed_gate_up_codebook_mask == kMaskIQ2S_IQ2XXS)
+            ? kMixedIQ2S_IQ2XXS
+            : singleCodebookFromMask(inv.routed_gate_up_codebook_mask);
         const int r_dn = singleCodebookFromMask(inv.routed_down_codebook_mask);
 
         const std::size_t iq_bytes = (r_gu == 12) ? (256u * sizeof(std::uint32_t))
-                                   : (r_gu == 13) ? (1024u * sizeof(std::uint64_t)) : 0u;
+                                   : (r_gu == 13) ? (1024u * sizeof(std::uint64_t))
+                                   : (r_gu == 14) ? (512u * sizeof(std::uint64_t))
+                                   : (r_gu == 15) ? (256u * sizeof(std::uint64_t))
+                                   : (r_gu == kMixedIQ2S_IQ2XXS) ? (1024u * sizeof(std::uint64_t))
+                                   : 0u;
         const std::size_t lds_mixed_bytes =
             align64(static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.hc.hidden)) +
             align64(static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.hc.hidden >> 5) * sizeof(float2)) +
@@ -119,28 +128,38 @@ namespace
             (inv.routed_down_k_partitions >= (inv.routed_intermediate >> 5)) &&
             (inv.shared_down.k_partitions >= (inv.shared_intermediate >> 5));
 
-        if (inj_ok && lds_fits && hcd == 19 && hcu == 19 && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
+        if (inj_ok && lds_fits && (hcd == 19 || hcd == 4) && hcd == hcu && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
         {
-            if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn, compact8))
-                return fn;
-            if (const void *fn = detail::getHCFFNVerifierKernelShardQ45b(sh_g, sh_d, r_gu, r_dn, compact8))
-                return fn;
-            if (const void *fn = detail::getHCFFNVerifierKernelShardQ6(sh_g, sh_d, r_gu, r_dn, compact8))
-                return fn;
-            if (const void *fn = detail::getHCFFNVerifierKernelShardIQa(sh_g, sh_d, r_gu, r_dn, compact8))
+            if (hcd == 4)
             {
-                needs_iq = true;
-                return fn;
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQ4NL(hcd, sh_g, sh_d, r_gu, r_dn, compact8))
+                    return fn;
             }
-            if (const void *fn = detail::getHCFFNVerifierKernelShardIQb(sh_g, sh_d, r_gu, r_dn, compact8))
+            else
             {
-                needs_iq = true;
-                return fn;
-            }
-            if (const void *fn = detail::getHCFFNVerifierKernelShardIQc(sh_g, sh_d, r_gu, r_dn, compact8))
-            {
-                needs_iq = true;
-                return fn;
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn, compact8))
+                    return fn;
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ45b(sh_g, sh_d, r_gu, r_dn, compact8))
+                    return fn;
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ6(sh_g, sh_d, r_gu, r_dn, compact8))
+                    return fn;
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQ4NL(hcd, sh_g, sh_d, r_gu, r_dn, compact8))
+                    return fn;
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQa(sh_g, sh_d, r_gu, r_dn, compact8))
+                {
+                    needs_iq = true;
+                    return fn;
+                }
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQb(sh_g, sh_d, r_gu, r_dn, compact8))
+                {
+                    needs_iq = true;
+                    return fn;
+                }
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQc(sh_g, sh_d, r_gu, r_dn, compact8))
+                {
+                    needs_iq = true;
+                    return fn;
+                }
             }
         }
         needs_iq = true;
@@ -239,7 +258,8 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
 
     GroupedVerifierHCFFNInvocation bound = invocation;
     if (bound.hc.optional_read_logits_omittable && !uses_compat &&
-        bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
+        (bound.hc.hc_up.quantised.codebook_id == 19 || bound.hc.hc_up.quantised.codebook_id == 4) &&
+        (bound.hc.low_rank >> 5) <= 10)
     {
         bound.hc.read_logits_out = nullptr;
     }

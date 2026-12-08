@@ -490,12 +490,13 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
     template <int CB>
     inline constexpr bool kHasFastPath =
         (CB == 0 || CB == 4 || CB == 5 || CB == 6 || CB == 7 || CB == 8 ||
-         CB == 12 || CB == 13 || CB == 19 || CB == 24 || CB == 25 || CB == 26);
+         CB == 12 || CB == 13 || CB == 14 || CB == 15 || CB == 19 ||
+         CB == 24 || CB == 25 || CB == 26);
 
     /** @brief Whether codebook CB can use SuperblockCoded metadata layout. */
     template <int CB>
     inline constexpr bool kHasSuperblockLayout =
-        (CB == 5 || CB == 7 || CB == 8 || CB == 12 || CB == 13 || CB == 24);
+        (CB == 5 || CB == 7 || CB == 8 || CB == 12 || CB == 13 || CB == 14 || CB == 15 || CB == 24);
 
     /** @brief Hoisted superblock scale words for any partition span `b1 - b0 <= 8` (eliminates per-block `mins` loads!). */
     struct HoistedSuperblock
@@ -584,6 +585,14 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
     {
         uint4 p0{};
         std::uint32_t qh = 0u;
+        std::uint32_t sc_raw = 0u;
+        std::uint32_t aux = 0u;
+    };
+
+    template <>
+    struct FastBlockRaw<15>
+    {
+        uint2 p0{};
         std::uint32_t sc_raw = 0u;
         std::uint32_t aux = 0u;
     };
@@ -931,6 +940,65 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                 }
             }
         }
+        else if constexpr (CB == 14)
+        {
+            const std::uint8_t *src = p.payload + lin * 9u;
+            r.p0 = make_uint4(
+                loadG32Unaligned<false>(src),
+                loadG32Unaligned<false>(src + 4u),
+                static_cast<std::uint32_t>(loadG8<false>(src + 8u)), 0u);
+            if (isSb())
+            {
+                if constexpr (SbMode != 2 && SbMode != 3 && SbMode != 4)
+                {
+                    const std::size_t sb =
+                        static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
+                    r.aux = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + sb);
+                }
+            }
+            else
+            {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                if constexpr (NT)
+                {
+                    r.sc_raw = loadBufL1D16(makeSlcBufferRsrc(p.scales), lin32 * 2u);
+                    r.aux = loadBufL1D16(makeSlcBufferRsrc(p.mins), lin32 * 2u);
+                }
+                else
+#endif
+                {
+                    r.sc_raw = loadG16<false>(static_cast<const std::uint16_t *>(p.scales) + lin);
+                    r.aux = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + lin);
+                }
+            }
+        }
+        else if constexpr (CB == 15)
+        {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+                r.p0 = loadBufSlc2(makeSlcBufferRsrc(p.payload), lin32 * 8u);
+            else
+#endif
+                r.p0 = loadG2<false>(p.payload + lin * 8u);
+            if (isSb())
+            {
+                if constexpr (SbMode != 2 && SbMode != 3 && SbMode != 4)
+                {
+                    const std::size_t sb =
+                        static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
+                    r.aux = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + sb);
+                }
+            }
+            else
+            {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                if constexpr (NT)
+                    r.sc_raw = loadBufL1D16(makeSlcBufferRsrc(p.scales), lin32 * 2u);
+                else
+#endif
+                    r.sc_raw = loadG16<false>(static_cast<const std::uint16_t *>(p.scales) + lin);
+            }
+        }
         else if constexpr (CB == 26)
         {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
@@ -1200,6 +1268,76 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                 device_fp32_contract::multiply(d, 0.5f + static_cast<float>(code & 15u)), 0.25f);
             s_hi_or_min = device_fp32_contract::multiply(
                 device_fp32_contract::multiply(d, 0.5f + static_cast<float>((code >> 4u) & 15u)), 0.25f);
+        }
+        else if constexpr (CB == 14)
+        {
+            const std::uint32_t idx_w = raw.p0.x;
+            const std::uint32_t qh_byte = raw.p0.y & 0xFFu;
+            const std::uint32_t raw_signs = (raw.p0.y >> 8u) | ((raw.p0.z & 0xFFu) << 24u);
+            const std::uint32_t signs32 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<14u>(raw_signs);
+            const std::uint64_t *grid64 = iq2_lds_grid ? iq2_lds_grid : decoder.d_iq2xs_grid;
+#pragma unroll
+            for (int l = 0; l < 4; ++l)
+            {
+                const int idx = static_cast<int>((idx_w >> (l * 8)) & 0xFFu) |
+                                (static_cast<int>((qh_byte >> l) & 0x1u) << 8);
+                const std::uint64_t grid8 = grid64[idx];
+                const std::uint32_t signs = (signs32 >> (l * 8)) & 0xFFu;
+                w[l * 2] = static_cast<std::int32_t>(
+                    applySigns4NonZero(static_cast<std::uint32_t>(grid8), signs & 0x0Fu));
+                w[l * 2 + 1] = static_cast<std::int32_t>(
+                    applySigns4NonZero(static_cast<std::uint32_t>(grid8 >> 32u), signs >> 4u));
+            }
+            if (isSb())
+            {
+                const std::uint32_t code_lo = ((raw_signs & 0x80808080u) * 0x00204081u) >> 28u;
+                const std::uint32_t code_hi = (qh_byte >> 4u) & 15u;
+                const float d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sbWord())));
+                const float raw_lo = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(d, 0.5f + static_cast<float>(code_lo)), 0.25f);
+                const float raw_hi = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(d, 0.5f + static_cast<float>(code_hi)), 0.25f);
+                s_lo = __half2float(__ushort_as_half(
+                    ::llaminar2::native_quantised_superblock::preparedHalfBits(raw_lo)));
+                s_hi_or_min = __half2float(__ushort_as_half(
+                    ::llaminar2::native_quantised_superblock::preparedHalfBits(raw_hi)));
+            }
+            else
+            {
+                s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+                s_hi_or_min = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.aux)));
+            }
+        }
+        else if constexpr (CB == 15)
+        {
+            const std::uint32_t idx_w = raw.p0.x;
+            const std::uint32_t raw_signs = raw.p0.y;
+            const std::uint32_t signs32 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<15u>(raw_signs);
+            const std::uint64_t *grid64 = iq2_lds_grid ? iq2_lds_grid : decoder.d_iq2xxs_grid;
+#pragma unroll
+            for (int l = 0; l < 4; ++l)
+            {
+                const int idx = static_cast<int>((idx_w >> (l * 8)) & 0xFFu);
+                const std::uint64_t grid8 = grid64[idx];
+                const std::uint32_t signs = (signs32 >> (l * 8)) & 0xFFu;
+                w[l * 2] = static_cast<std::int32_t>(
+                    applySigns4NonZero(static_cast<std::uint32_t>(grid8), signs & 0x0Fu));
+                w[l * 2 + 1] = static_cast<std::int32_t>(
+                    applySigns4NonZero(static_cast<std::uint32_t>(grid8 >> 32u), signs >> 4u));
+            }
+            if (isSb())
+            {
+                const std::uint32_t code = ((raw_signs & 0x80808080u) * 0x00204081u) >> 28u;
+                const float d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sbWord())));
+                const float raw_sc = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(d, 0.5f + static_cast<float>(code)), 0.25f);
+                s_lo = __half2float(__ushort_as_half(
+                    ::llaminar2::native_quantised_superblock::preparedHalfBits(raw_sc)));
+            }
+            else
+            {
+                s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+            }
         }
         else if constexpr (CB == 26)
         {
@@ -1554,6 +1692,49 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
                 const float raw_sc = device_fp32_contract::multiply(
                     device_fp32_contract::multiply(df, 0.5f + static_cast<float>(code)), 0.5f);
                 s_lo = __fadd_rn(__half2float(__float2half_rn(raw_sc)), 0.0f);
+            }
+            else
+            {
+                s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+            }
+            const float2 meta = loadMeta();
+            return device_fp32_contract::add(
+                acc, device_native_quantised_contract::singleScaleBlock(d, s_lo, meta.x));
+        }
+        else if constexpr (CB == 15)
+        {
+            const std::uint32_t idx_w = raw.p0.x;
+            const std::uint32_t raw_signs = raw.p0.y;
+            const std::uint32_t signs32 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<15u>(raw_signs);
+            const std::uint64_t *grid64 = iq2_lds_grid ? iq2_lds_grid : decoder.d_iq2xxs_grid;
+            std::int32_t d = 0;
+            {
+                const int4 a0 = loadA0();
+                const std::uint64_t g0 = grid64[idx_w & 0xFFu];
+                const std::uint64_t g1 = grid64[(idx_w >> 8u) & 0xFFu];
+                d = rocm_integer_contract::signedDot4(a0.x, static_cast<std::int32_t>(applySigns4NonZero(static_cast<std::uint32_t>(g0), signs32 & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a0.y, static_cast<std::int32_t>(applySigns4NonZero(static_cast<std::uint32_t>(g0 >> 32u), (signs32 >> 4u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a0.z, static_cast<std::int32_t>(applySigns4NonZero(static_cast<std::uint32_t>(g1), (signs32 >> 8u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a0.w, static_cast<std::int32_t>(applySigns4NonZero(static_cast<std::uint32_t>(g1 >> 32u), (signs32 >> 12u) & 0x0Fu)), d);
+            }
+            {
+                const int4 a1 = loadA1();
+                const std::uint64_t g2 = grid64[(idx_w >> 16u) & 0xFFu];
+                const std::uint64_t g3 = grid64[(idx_w >> 24u) & 0xFFu];
+                d = rocm_integer_contract::signedDot4(a1.x, static_cast<std::int32_t>(applySigns4NonZero(static_cast<std::uint32_t>(g2), (signs32 >> 16u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a1.y, static_cast<std::int32_t>(applySigns4NonZero(static_cast<std::uint32_t>(g2 >> 32u), (signs32 >> 20u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a1.z, static_cast<std::int32_t>(applySigns4NonZero(static_cast<std::uint32_t>(g3), (signs32 >> 24u) & 0x0Fu)), d);
+                d = rocm_integer_contract::signedDot4(a1.w, static_cast<std::int32_t>(applySigns4NonZero(static_cast<std::uint32_t>(g3 >> 32u), (signs32 >> 28u) & 0x0Fu)), d);
+            }
+            float s_lo;
+            if (isSb())
+            {
+                const std::uint32_t code = ((raw_signs & 0x80808080u) * 0x00204081u) >> 28u;
+                const float df = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sbWord())));
+                const float raw_sc = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(df, 0.5f + static_cast<float>(code)), 0.25f);
+                s_lo = __half2float(__ushort_as_half(
+                    ::llaminar2::native_quantised_superblock::preparedHalfBits(raw_sc)));
             }
             else
             {
