@@ -262,6 +262,10 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
         const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(w);
         auto run_form = [&](auto form_tag) __attribute__((always_inline)) -> float {
             constexpr auto kForm = form_tag.value;
+            using namespace ::llaminar2::native_quantised_scale;
+            namespace sb = ::llaminar2::native_quantised_superblock;
+            [[maybe_unused]] std::size_t cached_sb_idx = ~std::size_t{0};
+            [[maybe_unused]] uint16_t cached_sb_raw = 0u;
             float sum = 0.0f;
 #pragma unroll 1
             for (unsigned b = blk_begin; b < blk_end; ++b)
@@ -276,6 +280,31 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
 #else
                 ql01 = p2[0]; ql23 = p2[1]; qh01 = p2[2];
 #endif
+                // Issue metadata loads IN PARALLEL with payload loads (before dp4a!) and cache superblock d!
+                const BlockAddress addr = blockMajorAddress(meta, b, col, n);
+                StagedBlockMetadata words{};
+                if constexpr (kForm == NativeQuantisedMetadataReadForm::CodedByteAligned)
+                {
+                    uint16_t code_u16;
+                    const uint16_t *code_ptr =
+                        static_cast<const uint16_t *>(static_cast<const void *>(meta.primary)) + addr.linear;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(code_u16) : "l"(code_ptr));
+#else
+                    code_u16 = *code_ptr;
+#endif
+                    if (addr.superblock != cached_sb_idx)
+                    {
+                        cached_sb_idx = addr.superblock;
+                        cached_sb_raw = sb::loadSuperblock<kQ6K>(meta.secondary, addr.superblock);
+                    }
+                    words = sb::decodeSuperblockMetadata<kQ6K>(static_cast<uint32_t>(code_u16), cached_sb_raw);
+                }
+                else
+                {
+                    words = loadBlockMetadataAs<kQ6K, kForm>(meta, addr);
+                }
+
                 const int4 a_lo = reinterpret_cast<const int4 *>(act_codes + b * 32u)[0];
                 const int4 a_hi = reinterpret_cast<const int4 *>(act_codes + b * 32u)[1];
 
@@ -292,8 +321,6 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
                 d_hi = __dp4a(static_cast<int32_t>(q6k_decode_4_signed((ql23.x >> 4) & 0x0F0F0F0Fu, (qhh >> 16) & 0xFFu)), a_hi.z, d_hi);
                 d_hi = __dp4a(static_cast<int32_t>(q6k_decode_4_signed((ql23.y >> 4) & 0x0F0F0F0Fu, qhh >> 24)), a_hi.w, d_hi);
 
-                const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(meta, b, col, n);
-                const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadataAs<kQ6K, kForm>(meta, addr);
                 sum = __fadd_rn(sum,
                     ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kQ6K>(
                         d_lo, d_hi, act_scales[b], words.primary, words.secondary,
@@ -335,6 +362,10 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
         const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(w);
         auto run_form = [&](auto form_tag) __attribute__((always_inline)) -> float {
             constexpr auto kForm = form_tag.value;
+            using namespace ::llaminar2::native_quantised_scale;
+            namespace sb = ::llaminar2::native_quantised_superblock;
+            [[maybe_unused]] std::size_t cached_sb_idx = ~std::size_t{0};
+            [[maybe_unused]] uint32_t cached_sb_raw = 0u;
             float sum = 0.0f;
 #pragma unroll 1
             for (unsigned b = blk_begin; b < blk_end; ++b)
@@ -351,6 +382,24 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
 #else
                 r0 = p32[0]; r1 = p32[1]; r2 = p32[2]; r3 = p32[3]; qh = p32[4];
 #endif
+                // Issue metadata loads IN PARALLEL with payload loads and cache superblock (d, dmin)!
+                const BlockAddress addr = blockMajorAddress(meta, b, col, n);
+                StagedBlockMetadata words{};
+                if constexpr (kForm == NativeQuantisedMetadataReadForm::Coded)
+                {
+                    const uint32_t code = sb::loadCode<kQ5K>(meta.primary, addr.linear, meta.code_bit_shift);
+                    if (addr.superblock != cached_sb_idx)
+                    {
+                        cached_sb_idx = addr.superblock;
+                        cached_sb_raw = sb::loadSuperblock<kQ5K>(meta.secondary, addr.superblock);
+                    }
+                    words = sb::decodeSuperblockMetadata<kQ5K>(code, cached_sb_raw);
+                }
+                else
+                {
+                    words = loadBlockMetadataAs<kQ5K, kForm>(meta, addr);
+                }
+
                 const int4 a_lo = reinterpret_cast<const int4 *>(act_codes + b * 32u)[0];
                 const int4 a_hi = reinterpret_cast<const int4 *>(act_codes + b * 32u)[1];
 
@@ -373,8 +422,6 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
                 sum_a = __dp4a(a_hi.z, 0x01010101, sum_a);
                 sum_a = __dp4a(a_hi.w, 0x01010101, sum_a);
 
-                const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(meta, b, col, n);
-                const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadataAs<kQ5K, kForm>(meta, addr);
                 sum = __fadd_rn(sum,
                     ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kQ5K>(
                         d, 0, act_scales[b], words.primary, words.secondary,

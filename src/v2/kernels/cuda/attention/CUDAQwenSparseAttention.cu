@@ -602,6 +602,13 @@ void launchFP16TilesOnly(
     const int maxGroup = maxKvGroupHeads(p);
     const auto launchGroup = [&]<bool Transform, int Parts, bool TreeMask, int GroupHeads>() {
         constexpr int Threads = GroupHeads * 32;
+        if constexpr (Parts == 33 && !Transform && GroupHeads == 6)
+        {
+            (void)cudaFuncSetAttribute(
+                cuda_sparse_detail::selectedAttentionFP16Tiles<Transform, Parts, TreeMask, GroupHeads>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxShared);
+        }
         const dim3 grid(
             tile_rows,
             (p.query_head_start % GroupHeads + p.query_heads + GroupHeads - 1) / GroupHeads,

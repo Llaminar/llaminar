@@ -553,127 +553,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             }
         }
 
-        /**
-         * @brief M=1 160-CTA (1-wave on 240 CTAs!) Q8_0 HC Up (`4` thr/col `uint2` 256B coalesced + 1-blk prefetch, 0-ULP!).
-         */
-        __device__ __forceinline__ void m1HCUpQ8Pipelined160(
-            const DeviceNativeQuantisedMatrixDesc &w,
-            int hidden,
-            const int8_t *__restrict__ prim_codes,
-            const float *__restrict__ prim_scales,
-            const int8_t *__restrict__ res_codes,
-            const float *__restrict__ res_scales,
-            float *__restrict__ read_logits_out,
-            int cta_id,
-            int num_ctas)
-        {
-            const unsigned tid = threadIdx.x;
-            const unsigned warp = tid >> 5;
-            const unsigned lane = tid & 31u;
-            const unsigned br_sub = warp >> 2;  // 0..1
-            const unsigned col_w = warp & 3u;   // 0..3 (4 warps × 8 cols = 32 cols)
-            const unsigned col_l = lane >> 2;   // 0..7
-            const unsigned q4 = lane & 3u;      // 0..3 (4 threads × 8B = 32B/block)
-            const unsigned n = static_cast<unsigned>(w.n);
-            const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
-            const auto *w_scales = static_cast<const uint16_t *>(w.scales);
-            const auto *w_u2 = reinterpret_cast<const uint2 *>(w.payload);
-            const auto *ap_u2 = reinterpret_cast<const uint2 *>(prim_codes);
-            const auto *ar_u2 = reinterpret_cast<const uint2 *>(res_codes);
-            const unsigned ch_tiles32 = static_cast<unsigned>(hidden) >> 5;
-            const unsigned total_tasks = ch_tiles32 * 2u;
-
-            for (unsigned task = static_cast<unsigned>(cta_id); task < total_tasks; task += static_cast<unsigned>(num_ctas))
-            {
-                const unsigned br_pair = task / ch_tiles32;
-                const unsigned tile32 = task - br_pair * ch_tiles32;
-                const unsigned br = br_pair * 2u + br_sub;
-                const unsigned ch = tile32 * 32u + col_w * 8u + col_l;
-                const unsigned col = br * static_cast<unsigned>(hidden) + ch;
-
-                float acc_p = 0.0f;
-                float acc_r = 0.0f;
-                if (blocks > 0u)
-                {
-                    std::size_t elem = static_cast<std::size_t>(col);
-                    uint2 w_cur = grouped_verifier::ldGlobalCsU2(w_u2 + elem * 4u + q4);
-                    uint16_t sc_cur = (q4 == 0u) ? grouped_verifier::ldGlobalCsU16(w_scales + elem) : 0u;
-#pragma unroll 1
-                    for (unsigned b = 0u; b < blocks; ++b)
-                    {
-                        uint2 w_nxt{};
-                        uint16_t sc_nxt = 0u;
-                        if (b + 1u < blocks)
-                        {
-                            const std::size_t e_nxt = elem + n;
-                            w_nxt = grouped_verifier::ldGlobalCsU2(w_u2 + e_nxt * 4u + q4);
-                            if (q4 == 0u)
-                                sc_nxt = grouped_verifier::ldGlobalCsU16(w_scales + e_nxt);
-                        }
-                        const uint2 ap = __ldg(ap_u2 + b * 4u + q4);
-                        const uint2 ar = __ldg(ar_u2 + b * 4u + q4);
-                        int32_t dp = __dp4a(static_cast<int32_t>(w_cur.y), static_cast<int32_t>(ap.y),
-                                            __dp4a(static_cast<int32_t>(w_cur.x), static_cast<int32_t>(ap.x), 0));
-                        int32_t dr = __dp4a(static_cast<int32_t>(w_cur.y), static_cast<int32_t>(ar.y),
-                                            __dp4a(static_cast<int32_t>(w_cur.x), static_cast<int32_t>(ar.x), 0));
-                        dp += __shfl_xor_sync(0xffffffffu, dp, 1);
-                        dp += __shfl_xor_sync(0xffffffffu, dp, 2);
-                        dr += __shfl_xor_sync(0xffffffffu, dr, 1);
-                        dr += __shfl_xor_sync(0xffffffffu, dr, 2);
-                        if (q4 == 0u)
-                        {
-                            const float ws = __half2float(__ushort_as_half(sc_cur));
-                            acc_p = __fadd_rn(acc_p, device_native_quantised_contract::singleScaleBlock(dp, ws, __ldg(prim_scales + b)));
-                            acc_r = __fadd_rn(acc_r, device_native_quantised_contract::singleScaleBlock(dr, ws, __ldg(res_scales + b)));
-                        }
-                        elem += n;
-                        w_cur = w_nxt;
-                        sc_cur = sc_nxt;
-                    }
-                }
-                if (q4 == 0u)
-                    read_logits_out[col] = device_fp32_contract::add(acc_p, acc_r);
-            }
-        }
-
-        /** @brief M=1 80-CTA HC Read + Q8 + optional FP16 (zero __threadfence, ~0.3 us work!). */
-        __device__ __forceinline__ void m1HCReadQ8Parallel(
-            int hidden,
-            const float *__restrict__ hc_normalized,
-            const float *__restrict__ read_logits_out,
-            float *__restrict__ mixed_out,
-            int8_t *__restrict__ ffn_codes,
-            float *__restrict__ ffn_scales,
-            __half *__restrict__ ffn_fp16,
-            int cta_id,
-            int num_ctas)
-        {
-            const unsigned warp = threadIdx.x >> 5;
-            const unsigned lane = threadIdx.x & 31u;
-            const unsigned ch_tiles32 = static_cast<unsigned>(hidden) >> 5;
-            const unsigned g_warp = warp * static_cast<unsigned>(num_ctas) + static_cast<unsigned>(cta_id);
-            const unsigned total_warps = static_cast<unsigned>(num_ctas) * 8u;
-            for (unsigned tile32 = g_warp; tile32 < ch_tiles32; tile32 += total_warps)
-            {
-                const unsigned c = tile32 * 32u + lane;
-                float sum = 0.0f;
-#pragma unroll
-                for (unsigned b_idx = 0u; b_idx < 4u; ++b_idx)
-                {
-                    const std::size_t idx = static_cast<std::size_t>(b_idx) * static_cast<unsigned>(hidden) + c;
-                    sum = qwen4exp::branch_norm_native::appendReadBranch(
-                        sum, __ldg(read_logits_out + idx), __ldg(hc_normalized + idx));
-                }
-                sum = __fmul_rn(sum, 0.25f);
-                if (mixed_out != nullptr)
-                    mixed_out[c] = sum;
-                if (ffn_fp16 != nullptr)
-                    ffn_fp16[c] = __float2half_rn(sum);
-                grouped_verifier::verifierQuantizeBlock32(
-                    sum, ffn_codes + tile32 * 32u, ffn_scales + tile32, lane);
-            }
-        }
-
         /** @brief M=1 standalone Q8_0 HC Up (used only when apply_ffn_norm == true). */
         __device__ __forceinline__ void m1HCUpQ8Only(
             const DeviceNativeQuantisedMatrixDesc &w,
@@ -1604,7 +1483,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             unsigned row_base,
             int inter_dim,
             VerifierHCFFNM1Shared &sh,
-            float *__restrict__ dst_row_out)
+            float *__restrict__ dst_row_out,
+            bool fence_out = false)
         {
             const unsigned tid = threadIdx.x;
             const unsigned warp = tid >> 5;
@@ -1668,7 +1548,11 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     sc_cur = sc_nxt;
                 }
                 if (half == 0u)
+                {
                     dst_row_out[col] = a0;
+                    if (fence_out)
+                        __threadfence();
+                }
             }
             __syncthreads();
         }
@@ -2327,6 +2211,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     }
                     inv.routing_indices_out[tid] = static_cast<float>(eid);
                     inv.routing_weights_out[tid] = wv;
+                    sh.router.cand_idx[tid] = (local_mask == nullptr || __ldg(local_mask + eid) != 0u) ? 1 : 0;
+                }
+                {
+                    const int max_dn_tiles = min(inv.num_experts, static_cast<int>((static_cast<unsigned>(inv.hidden) + 127u) >> 7));
+                    auto *dn_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]);
+                    for (int t = static_cast<int>(tid); t < max_dn_tiles; t += 256)
+                        dn_done[t] = 0u;
                 }
                 __syncthreads();
                 if (tid == 0u)
@@ -2334,10 +2225,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     int n_active = 0;
                     for (int slot = 0; slot < inv.top_k; ++slot)
                     {
-                        const int32_t eid = sh.router.top_idx[slot];
-                        if (local_mask == nullptr || local_mask[eid] != 0u)
+                        if (sh.router.cand_idx[slot] != 0)
                         {
-                            active_experts[n_active] = eid;
+                            active_experts[n_active] = sh.router.top_idx[slot];
                             packed_src[n_active] = slot;
                             ++n_active;
                         }
@@ -2470,12 +2360,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         // ---------------------------------------------------------------------
-        // Phase 3b + 4: Pure 200-CTA 128-col Q2_0 Routed Down (Shared Down finished in Phase 3a tail!) -> grid.sync -> Fold
+        // Phase 3b + 4: Pure 200-CTA 128-col Q2_0 Routed Down + Atomic Last-CTA Fold (ELIMINATES grid.sync() #7!)
         // ---------------------------------------------------------------------
         {
-            auto *sb = static_cast<unsigned char *>(inv.scratch);
-            const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
-            const auto *sh_gate_fac = reinterpret_cast<const float *>(sb + inv.scratch_off[9]);
             const int n_act = sh.loop_meta[3];
             const int d256 = static_cast<int>((static_cast<unsigned>(inv.hidden) + 255u) >> 8);
             const int d128 = static_cast<int>((static_cast<unsigned>(inv.hidden) + 127u) >> 7);
@@ -2486,23 +2373,24 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 (inv.routed_down_codebook_mask == (1ULL << 26)) &&
                 (n_act > 0) && ((inv.hidden & 127) == 0);
             const int col_tiles = use_q2_128 ? d128 : d256;
+            const bool use_atomic_fold = (n_act > 0) && (col_tiles <= inv.num_experts);
             const int total_dn_tasks = n_act * col_tiles;
             const int gd = static_cast<int>(gridDim.x);
-            const std::size_t rt_half_floats =
-                static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate);
-            const auto *rt_exp = inv.runtime_layer
-                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
 
-            const int c_fresh = detail::readCtaIdFresh();
 #pragma unroll 1
-            for (int task = c_fresh; task < total_dn_tasks; task += gd)
+            for (int task = detail::readCtaIdFresh(); task < total_dn_tasks; task += gd)
             {
+                auto *sb = static_cast<unsigned char *>(inv.scratch);
                 const int ae = task / col_tiles;
                 const int col_tile = task - ae * col_tiles;
                 const unsigned col_b = static_cast<unsigned>(col_tile * (use_q2_128 ? 128 : 256));
                 const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
                 const int32_t slot = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[8 + ae];
+                const auto *rt_exp = inv.runtime_layer
+                    ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
                 const DeviceNativeQuantisedMatrixDesc *d_ptr = rt_exp ? &rt_exp[eid].down : &inv.direct_down_descs[eid];
+                const std::size_t rt_half_floats =
+                    static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate);
                 const float *g_v = reinterpret_cast<const float *>(sb + inv.scratch_off[17]);
                 const float *u_v = g_v + rt_half_floats;
                 float *dst_row_out = inv.route_partials + static_cast<std::size_t>(slot) * inv.hidden;
@@ -2514,31 +2402,81 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                   Shard == PrefillHCFFNCodebookShard::ShardHomA2)
                     {
                         m1_detail::m1DirectDownQ2_0_128(
-                            *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out);
+                            *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out,
+                            use_atomic_fold);
                     }
                 }
                 else
                 {
                     m1_detail::m1DispatchDirectDown<Shard>(
                         *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out);
+                    if (use_atomic_fold)
+                    {
+                        __threadfence();
+                        __syncthreads();
+                    }
+                }
+
+                if (use_atomic_fold)
+                {
+                    auto *dn_done = reinterpret_cast<std::uint32_t *>(static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[11]);
+                    if (tid == 0u)
+                        sh.dn1.col_finished = atomicAdd(dn_done + col_tile, 1u) + 1u;
+                    __syncthreads();
+                    if (sh.dn1.col_finished == static_cast<unsigned>(n_act))
+                    {
+                        const int tile_w = use_q2_128 ? 128 : 256;
+                        if (static_cast<int>(tid) < tile_w)
+                        {
+                            const int col = static_cast<int>(col_b) + static_cast<int>(tid);
+                            if (col < inv.hidden)
+                            {
+                                float sum = 0.0f;
+                                for (int s = 0; s < inv.top_k; ++s)
+                                {
+                                    const float wv = inv.routing_weights_out[s];
+                                    const float pv = __ldcg(inv.route_partials + static_cast<std::size_t>(s) * inv.hidden + col);
+                                    sum = __fadd_rn(sum, __fmul_rn(wv, pv));
+                                }
+                                if (inv.routed_out != nullptr)
+                                    inv.routed_out[col] = sum;
+                                if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
+                                {
+                                    const auto *sh_gate_fac = reinterpret_cast<const float *>(
+                                        static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[9]);
+                                    sum = __fadd_rn(sum, __fmul_rn(sh_gate_fac[0], __ldcg(inv.shared_output + col)));
+                                }
+                                inv.combined_out[col] = sum;
+                            }
+                        }
+                    }
+                    if (task + gd < total_dn_tasks)
+                        __syncthreads();
                 }
             }
 
-            grid.sync();
-            for (int col = c_fresh * 256 + static_cast<int>(tid); col < inv.hidden; col += gd * 256)
+            if (!use_atomic_fold)
             {
-                float sum = 0.0f;
-                for (int slot = 0; slot < inv.top_k; ++slot)
+                if (n_act > 0)
+                    grid.sync();
+                const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
+                const auto *sh_gate_fac = reinterpret_cast<const float *>(
+                    static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[9]);
+                for (int col = detail::readCtaIdFresh() * 256 + static_cast<int>(tid); col < inv.hidden; col += gd * 256)
                 {
-                    const float wv = inv.routing_weights_out[slot];
-                    const float pv = inv.route_partials[static_cast<std::size_t>(slot) * inv.hidden + col];
-                    sum = __fadd_rn(sum, __fmul_rn(wv, pv));
+                    float sum = 0.0f;
+                    for (int slot = 0; slot < inv.top_k; ++slot)
+                    {
+                        const float wv = inv.routing_weights_out[slot];
+                        const float pv = inv.route_partials[static_cast<std::size_t>(slot) * inv.hidden + col];
+                        sum = __fadd_rn(sum, __fmul_rn(wv, pv));
+                    }
+                    if (inv.routed_out != nullptr)
+                        inv.routed_out[col] = sum;
+                    if (has_shared)
+                        sum = __fadd_rn(sum, __fmul_rn(sh_gate_fac[0], inv.shared_output[col]));
+                    inv.combined_out[col] = sum;
                 }
-                if (inv.routed_out != nullptr)
-                    inv.routed_out[col] = sum;
-                if (has_shared)
-                    sum = __fadd_rn(sum, __fmul_rn(sh_gate_fac[0], inv.shared_output[col]));
-                inv.combined_out[col] = sum;
             }
         }
     }

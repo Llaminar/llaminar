@@ -132,6 +132,9 @@ __device__ __forceinline__ void sparseCpAsyncWaitAll()
 /** @brief Padded half2 stride for 64-coordinate (32 half2) K panels: 36 half2 = 144 B (16B-aligned, bank-conflict free). */
 constexpr int SparseKeyPanelStrideHalf2 = 36;
 
+/** @brief Padded half2 stride for 128-coordinate (64 half2) K panels: 68 half2 = 272 B (16B-aligned, bank-conflict free). */
+constexpr int SparseKeyPanel128StrideHalf2 = 68;
+
 /**
  * @brief Cooperatively load and rotate the 64-coordinate (0..63) key panel when Transform == true.
  * @tparam FullPanel True only when the caller proved count == 64.
@@ -342,6 +345,125 @@ __device__ __forceinline__ void loadSparseHalfValues16Async(
 }
 
 /**
+ * @brief Cooperatively issue cp.async for one 64-token x 128-coordinate unrotated FP16 key panel.
+ * @tparam Coordinate 0 or 128.
+ * @tparam FullPanel True only when count == 64.
+ * @tparam IdentityAddressing True only when sorted identity [begin, begin+count) is proven.
+ * @tparam Threads CTA thread count (192 for G6 or 384 for G12).
+ */
+template<int Coordinate, bool FullPanel, bool IdentityAddressing, int Threads>
+__device__ __forceinline__ void copySparseHalfKeysPanel128Async(
+    const QwenSparseAttention& p,
+    const int* s_phys, int count, int logicalBegin,
+    int kvHead, int origin, int capacity, half2* tile)
+{
+    static_assert(Threads == 128 || Threads == 192 || Threads == 384, "Closed CUDA cooperative tile-copy geometry");
+    const unsigned char* base_ptr = static_cast<const unsigned char*>(p.kv.keys.data) +
+        std::size_t(kvHead) * p.kv.keys.head_stride_bytes +
+        std::size_t(Coordinate) * sizeof(half);
+    const std::size_t stride = p.kv.keys.token_stride_bytes;
+    for (int vector = int(threadIdx.x); vector < 64 * 16; vector += Threads)
+    {
+        const int token = vector >> 4;
+        const int pair = (vector & 15) << 2;
+        half2* dst = tile + token * SparseKeyPanel128StrideHalf2 + pair;
+        if (FullPanel || token < count)
+        {
+            const int physical = IdentityAddressing
+                ? detail::physicalRow(logicalBegin + token, origin, capacity)
+                : s_phys[token];
+            sparseCpAsync16(dst, base_ptr + std::size_t(physical) * stride + std::size_t(pair) * sizeof(half2));
+        }
+        else
+        {
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+template<int Coordinate, int Threads>
+__device__ __forceinline__ void loadSparseHalfKeys128Async(
+    const QwenSparseAttention& p, const int* s_phys, int count, int logicalBegin,
+    bool allVisible, int kvHead, int origin, int capacity, half2* tile)
+{
+    if (allVisible)
+    {
+        if (count == 64)
+            copySparseHalfKeysPanel128Async<Coordinate, true, true, Threads>(
+                p, s_phys, count, logicalBegin, kvHead, origin, capacity, tile);
+        else
+            copySparseHalfKeysPanel128Async<Coordinate, false, true, Threads>(
+                p, s_phys, count, logicalBegin, kvHead, origin, capacity, tile);
+        return;
+    }
+    if (count == 64)
+        copySparseHalfKeysPanel128Async<Coordinate, true, false, Threads>(
+            p, s_phys, count, logicalBegin, kvHead, origin, capacity, tile);
+    else
+        copySparseHalfKeysPanel128Async<Coordinate, false, false, Threads>(
+            p, s_phys, count, logicalBegin, kvHead, origin, capacity, tile);
+}
+
+/**
+ * @brief Cooperatively issue cp.async for one 32-token x 256-coordinate native FP16 value panel into SMEM.
+ */
+template<bool FullPanel, bool IdentityAddressing, int Threads>
+__device__ __forceinline__ void copySparseHalfValuesPanel32Async(
+    const QwenSparseAttention& p, const int* s_phys_panel, int panel_count,
+    int logicalBegin, int kvHead, int origin, int capacity, half2* tile)
+{
+    static_assert(Threads == 128 || Threads == 192 || Threads == 384, "Closed CUDA cooperative tile-copy geometry");
+    if constexpr (!FullPanel)
+    {
+        if (panel_count <= 0)
+            return;
+    }
+    const unsigned char* base_ptr = static_cast<const unsigned char*>(p.kv.values.data) +
+        std::size_t(kvHead) * p.kv.values.head_stride_bytes;
+    const std::size_t stride = p.kv.values.token_stride_bytes;
+    for (int vector = int(threadIdx.x); vector < 32 * 32; vector += Threads)
+    {
+        const int token = vector >> 5;
+        const int pair = (vector & 31) << 2;
+        half2* dst = tile + token * 128 + pair;
+        if (FullPanel || token < panel_count)
+        {
+            const int physical = IdentityAddressing
+                ? detail::physicalRow(logicalBegin + token, origin, capacity)
+                : s_phys_panel[token];
+            sparseCpAsync16(dst, base_ptr + std::size_t(physical) * stride + std::size_t(pair) * sizeof(half2));
+        }
+        else
+        {
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+template<int Threads>
+__device__ __forceinline__ void loadSparseHalfValues32Async(
+    const QwenSparseAttention& p, const int* s_phys_panel, int panel_count,
+    int logicalBegin, bool allVisible, int kvHead, int origin, int capacity, half2* tile)
+{
+    if (allVisible)
+    {
+        if (panel_count == 32)
+            copySparseHalfValuesPanel32Async<true, true, Threads>(
+                p, s_phys_panel, panel_count, logicalBegin, kvHead, origin, capacity, tile);
+        else
+            copySparseHalfValuesPanel32Async<false, true, Threads>(
+                p, s_phys_panel, panel_count, logicalBegin, kvHead, origin, capacity, tile);
+        return;
+    }
+    if (panel_count == 32)
+        copySparseHalfValuesPanel32Async<true, false, Threads>(
+            p, s_phys_panel, panel_count, logicalBegin, kvHead, origin, capacity, tile);
+    else
+        copySparseHalfValuesPanel32Async<false, false, Threads>(
+            p, s_phys_panel, panel_count, logicalBegin, kvHead, origin, capacity, tile);
+}
+
+/**
  * @brief Accumulate 64-coordinate QK dot product for two tokens reusing 128-bit query vectors.
  * Preserves exact ascending coordinate FP32 FMA order (0-ULP identical to 128-coord panel).
  */
@@ -428,7 +550,7 @@ __device__ __forceinline__ void accumulateSparseHalfValuePanel16(
  */
 template<bool Transform, int Parts = QwenSparsePartitions, bool TreeMask = false,
          int GroupHeads = (Parts == 33 ? 6 : 4)>
-__global__ __launch_bounds__(32 * GroupHeads, (GroupHeads == 12) ? 2 : 4)
+__global__ __launch_bounds__(32 * GroupHeads, (GroupHeads == 12 || (Parts == 33 && !Transform && GroupHeads == 6)) ? 2 : 4)
 void selectedAttentionFP16Tiles(
     const __grid_constant__ QwenSparseAttention p,
     const std::uint16_t* spec_ancestor_mask = nullptr,
@@ -438,6 +560,8 @@ void selectedAttentionFP16Tiles(
     static_assert(GroupHeads == 4 || GroupHeads == 6 || GroupHeads == 12,
                   "Closed CUDA KV-sharing head group width");
     constexpr int Threads = 32 * GroupHeads;
+    constexpr bool kWide2Panel = (Parts == 33 && !Transform && GroupHeads == 6);
+    constexpr int kTileBufHalf2 = kWide2Panel ? (64 * SparseKeyPanel128StrideHalf2) : (64 * SparseKeyPanelStrideHalf2);
     static_assert(12 % GroupHeads == 0, "Attention groups must not cross a KV head");
     static_assert(Parts != 33 || QwenSparseSelected <= Parts * 64,
                   "The single-pass 33 schedule requires at most 33 selected tiles");
@@ -483,11 +607,12 @@ void selectedAttentionFP16Tiles(
             require(static_cast<long long>(r.position_origin) + r.prefix_tokens + row < p.kv.key_position_capacity);
 
     __shared__ __align__(16) half2 queries[GroupHeads][128];
-    // Double-buffered SMEM tile (18,432 B): each half holds either a 64-token x 64-coord K panel
-    // (64 * 36 half2 = 9,216 B, 16B-aligned per row) or a 16-token x 256-coord V panel (8,192 B).
-    // Total CTA SMEM = 22.27 KB for G6 -> preserves 4 CTAs/SM on SM86 while overlapping 7/8 KV DMAs.
-    __shared__ __align__(16) half2 tile_buf[2][64 * SparseKeyPanelStrideHalf2];
+    // Double-buffered SMEM tile:
+    // - kWide2Panel (Parts==33 && !Transform): 2 x 17,408 B = 34,816 B (2x 128-coord K + 2x 32-tok V -> 4 barriers instead of 8!)
+    // - Parts==8 / Transform: 2 x 9,216 B = 18,432 B (4 CTAs/SM).
+    __shared__ __align__(16) half2 tile_buf[2][kTileBufHalf2];
     __shared__ half probabilities[GroupHeads][64];
+    __shared__ int s_phys[kWide2Panel ? 64 : 1];
 
 #pragma unroll
     for (int part = 0; part < 4; ++part)
@@ -512,6 +637,204 @@ void selectedAttentionFP16Tiles(
     const int t0 = lane;
     const int t1 = lane + 32;
 
+    if constexpr (kWide2Panel)
+    {
+        const int begin = first;
+        const int count = min(64, total - begin);
+        if (allVisible)
+        {
+            // Issue K0 (coords 0..127, 256B contiguous/tok) FIRST, overlapping indices[] contract check!
+            loadSparseHalfKeys128Async<0, Threads>(
+                p, s_phys, count, begin, true, kvHead, origin, capacity, tile_buf[0]);
+            sparseCpAsyncCommit();
+            if (wave == 0)
+            {
+                if (t0 < count)
+                    require(indices[begin + t0] == begin + t0);
+                if (t1 < count)
+                    require(indices[begin + t1] == begin + t1);
+            }
+        }
+        else
+        {
+            if (wave == 0)
+            {
+                if (t0 < count)
+                {
+                    const int logical = indices[begin + t0];
+                    require(logical >= 0 && logical < visible &&
+                            (begin + t0 == 0 || logical > indices[begin + t0 - 1]));
+                    s_phys[t0] = detail::physicalRow(logical, origin, capacity);
+                }
+                if (t1 < count)
+                {
+                    const int logical = indices[begin + t1];
+                    require(logical >= 0 && logical < visible &&
+                            (begin + t1 == 0 || logical > indices[begin + t1 - 1]));
+                    s_phys[t1] = detail::physicalRow(logical, origin, capacity);
+                }
+            }
+            __syncthreads();
+            loadSparseHalfKeys128Async<0, Threads>(
+                p, s_phys, count, begin, false, kvHead, origin, capacity, tile_buf[0]);
+            sparseCpAsyncCommit();
+        }
+        sparseCpAsyncWaitAll();
+        __syncthreads();
+
+        // Overlap K1 (coords 128..255) DMA -> tile_buf[1] with QK0 (coords 0..127) on tile_buf[0].
+        loadSparseHalfKeys128Async<128, Threads>(
+            p, s_phys, count, begin, allVisible, kvHead, origin, capacity, tile_buf[1]);
+        sparseCpAsyncCommit();
+
+        float score0 = 0.0f;
+        float score1 = 0.0f;
+        if (owned)
+        {
+            const half2* k0_base = tile_buf[0] + t0 * SparseKeyPanel128StrideHalf2;
+            const half2* k1_base = tile_buf[0] + t1 * SparseKeyPanel128StrideHalf2;
+            accumulateSparseHalfQKPanel64(queries[wave], k0_base, k1_base, score0, score1);
+            accumulateSparseHalfQKPanel64(queries[wave] + 32, k0_base + 32, k1_base + 32, score0, score1);
+        }
+        sparseCpAsyncWaitAll();
+        __syncthreads();
+
+        // Overlap V0 (tokens 0..min(32,count)-1) DMA -> tile_buf[0] with QK1 (coords 128..255) + Softmax!
+        const int v0_count = min(32, count);
+        loadSparseHalfValues32Async<Threads>(
+            p, s_phys, v0_count, begin, allVisible, kvHead, origin, capacity, tile_buf[0]);
+        sparseCpAsyncCommit();
+
+        float tileMaximum = 0.0f;
+        float tileDenominator = 0.0f;
+        if (owned)
+        {
+            const half2* k0_base = tile_buf[1] + t0 * SparseKeyPanel128StrideHalf2;
+            const half2* k1_base = tile_buf[1] + t1 * SparseKeyPanel128StrideHalf2;
+            accumulateSparseHalfQKPanel64(queries[wave] + 64, k0_base, k1_base, score0, score1);
+            accumulateSparseHalfQKPanel64(queries[wave] + 96, k0_base + 32, k1_base + 32, score0, score1);
+            if (t0 >= count) score0 = -INFINITY;
+            if (t1 >= count) score1 = -INFINITY;
+            if constexpr (TreeMask)
+            {
+                const std::uint16_t anc_mask = __ldg(spec_ancestor_mask + row);
+                if (t0 < count)
+                {
+                    const int logical0 = indices[begin + t0];
+                    if (logical0 >= r.prefix_tokens)
+                    {
+                        const int spec_idx = logical0 - r.prefix_tokens;
+                        if (spec_idx >= 16 || ((anc_mask >> spec_idx) & 1u) == 0u)
+                            score0 = -INFINITY;
+                    }
+                }
+                if (t1 < count)
+                {
+                    const int logical1 = indices[begin + t1];
+                    if (logical1 >= r.prefix_tokens)
+                    {
+                        const int spec_idx = logical1 - r.prefix_tokens;
+                        if (spec_idx >= 16 || ((anc_mask >> spec_idx) & 1u) == 0u)
+                            score1 = -INFINITY;
+                    }
+                }
+            }
+            tileMaximum = fmaxf(score0, score1);
+#pragma unroll
+            for (int distance = 16; distance > 0; distance >>= 1)
+                tileMaximum = fmaxf(tileMaximum, __shfl_xor_sync(0xffffffffu, tileMaximum, distance, 32));
+            const float exp0 = (TreeMask ? (t0 < count && isfinite(score0)) : (t0 < count)) ? expf(score0 - tileMaximum) : 0.0f;
+            const float exp1 = (TreeMask ? (t1 < count && isfinite(score1)) : (t1 < count)) ? expf(score1 - tileMaximum) : 0.0f;
+            probabilities[wave][t0] = __float2half_rn(exp0 * 0x1p-7f);
+            probabilities[wave][t1] = __float2half_rn(exp1 * 0x1p-7f);
+            tileDenominator = exp0 + exp1;
+#pragma unroll
+            for (int distance = 16; distance > 0; distance >>= 1)
+                tileDenominator += __shfl_xor_sync(0xffffffffu, tileDenominator, distance, 32);
+            tileDenominator *= 0x1p-7f;
+        }
+        sparseCpAsyncWaitAll();
+        __syncthreads();
+
+        // Overlap V1 (tokens 32..count-1) DMA -> tile_buf[1] with PV0 (tokens 0..31) on tile_buf[0]!
+        const int v1_count = count - 32;
+        if (v1_count > 0)
+        {
+            loadSparseHalfValues32Async<Threads>(
+                p, s_phys + 32, v1_count, begin + 32, allVisible, kvHead, origin, capacity, tile_buf[1]);
+            sparseCpAsyncCommit();
+        }
+
+        half2 weighted_even[4];
+        half2 weighted_odd[4];
+        if (owned)
+        {
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+            {
+                weighted_even[c] = __float2half2_rn(0.0f);
+                weighted_odd[c] = __float2half2_rn(0.0f);
+            }
+            if (count == 64)
+            {
+                accumulateSparseHalfValuePanel16<true>(
+                    probabilities[wave], tile_buf[0], 0, lane, 64, weighted_even, weighted_odd);
+                accumulateSparseHalfValuePanel16<true>(
+                    probabilities[wave], tile_buf[0] + 16 * 128, 1, lane, 64, weighted_even, weighted_odd);
+            }
+            else
+            {
+                accumulateSparseHalfValuePanel16<false>(
+                    probabilities[wave], tile_buf[0], 0, lane, count, weighted_even, weighted_odd);
+                accumulateSparseHalfValuePanel16<false>(
+                    probabilities[wave], tile_buf[0] + 16 * 128, 1, lane, count, weighted_even, weighted_odd);
+            }
+        }
+        if (v1_count > 0)
+        {
+            sparseCpAsyncWaitAll();
+            __syncthreads();
+            if (owned)
+            {
+                if (count == 64)
+                {
+                    accumulateSparseHalfValuePanel16<true>(
+                        probabilities[wave], tile_buf[1], 2, lane, 64, weighted_even, weighted_odd);
+                    accumulateSparseHalfValuePanel16<true>(
+                        probabilities[wave], tile_buf[1] + 16 * 128, 3, lane, 64, weighted_even, weighted_odd);
+                }
+                else
+                {
+                    accumulateSparseHalfValuePanel16<false>(
+                        probabilities[wave], tile_buf[1], 2, lane, count, weighted_even, weighted_odd);
+                    accumulateSparseHalfValuePanel16<false>(
+                        probabilities[wave], tile_buf[1] + 16 * 128, 3, lane, count, weighted_even, weighted_odd);
+                }
+            }
+        }
+        if (owned)
+        {
+            const float nextMaximum = fmaxf(maximum, tileMaximum);
+            const auto scales = sparseHalfOnlineScales(maximum, tileMaximum, denominator, nextMaximum);
+            const float previousScale = scales.previous;
+            const float tileScale = scales.tile;
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+            {
+                const float2 ve = __half22float2(weighted_even[c]);
+                const float2 vo = __half22float2(weighted_odd[c]);
+                totals_even[c].x = fmaf(totals_even[c].x, previousScale, ve.x * tileScale);
+                totals_even[c].y = fmaf(totals_even[c].y, previousScale, ve.y * tileScale);
+                totals_odd[c].x = fmaf(totals_odd[c].x, previousScale, vo.x * tileScale);
+                totals_odd[c].y = fmaf(totals_odd[c].y, previousScale, vo.y * tileScale);
+            }
+            denominator = fmaf(denominator, previousScale, tileDenominator * tileScale);
+            maximum = nextMaximum;
+            consumed += count;
+        }
+    }
+    else
+    {
     for (int begin = first, iteration = 0; (Parts == 33) ? (iteration == 0) : (begin < total);
          begin += Parts * 64, ++iteration)
     {
@@ -719,6 +1042,7 @@ void selectedAttentionFP16Tiles(
             if (begin + Parts * 64 < total)
                 __syncthreads();
         }
+    }
     }
 
     if (owned)
