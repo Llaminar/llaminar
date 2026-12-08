@@ -980,7 +980,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
      *
      * Requires `lds_scratch >= 144` uint32s (`576 B`).
      */
-    template <typename AuxWavesFn>
+    template <typename AuxWavesIssueFn, typename AuxWavesCommitFn>
     __device__ __forceinline__ void selectExact512Wave4PerRow(
         const float *row_logits,
         int row,
@@ -993,7 +993,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         float *slot_wt,
         std::uint8_t *slot_loc,
         std::uint32_t *lds_scratch,
-        AuxWavesFn &&aux_waves_fn) noexcept
+        AuxWavesIssueFn &&aux_issue_fn,
+        AuxWavesCommitFn &&aux_commit_fn) noexcept
     {
         const unsigned tid = static_cast<unsigned>(threadIdx.x);
         const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6u));
@@ -1015,7 +1016,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         }
         else
         {
-            aux_waves_fn();
+            // Issue non-blocking global loads into caller registers before barrier #1:
+            // `LDSOnly` workgroupJoin on gfx906 waits only on `lgkmcnt(0)`, so waves 4..15
+            // arrive immediately without stalling waves 0..3 while loads fly in parallel.
+            aux_issue_fn();
         }
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
@@ -1177,6 +1181,11 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 slot_wt[slot] = my_wt;
                 slot_loc[slot] = (local_mask_ptr[my_eid] != 0u) ? std::uint8_t{1} : std::uint8_t{0};
             }
+        }
+        else if (wave >= 4)
+        {
+            // Commit prefetched staging registers into LDS while wave 0 runs the 10-round merge.
+            aux_commit_fn();
         }
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
     }
