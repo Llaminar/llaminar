@@ -2374,7 +2374,11 @@ namespace
      * Both row modes select the same compiled specialization for a given width.
      */
     template <KVTypeTag KV_TYPE = KVTypeTag::FP32, int HEAD_DIM = 0>
+#if defined(__GFX9__)
+    __global__ __launch_bounds__(256, (KV_TYPE == KVTypeTag::Q8_1 && HEAD_DIM == 256) ? 4 : 7)
+#else
     __global__ __launch_bounds__(256, 4)
+#endif
     void flash_decoding_mi50_kernel(
         const float *__restrict__ Q,
         const void *__restrict__ K_cache,
@@ -2397,7 +2401,13 @@ namespace
         bool forced_tpb_present,
         int forced_tpb,
         int head_start = 0,
-        int gqa_n_rep = 0)
+        int gqa_n_rep = 0,
+        const int *__restrict__ direct_post_append_cached_tokens = nullptr,
+        const int *__restrict__ direct_ring_head = nullptr,
+        int direct_ring_capacity = 0,
+        int direct_kv_stride = 0,
+        float *__restrict__ fused_O_out = nullptr,
+        unsigned *__restrict__ fused_split_done_counters = nullptr)
     {
         const int head_dim = HEAD_DIM > 0 ? HEAD_DIM : runtime_head_dim;
         /*
@@ -2422,6 +2432,30 @@ namespace
             kv_batch_stride = device_params[param_row].kv_stride;
             ring_row_origin = device_params[param_row].ring_row_origin;
             ring_row_capacity = device_params[param_row].ring_row_capacity;
+        }
+        else if (direct_post_append_cached_tokens && !row_local_params)
+        {
+            // Inline equivalent of `hip_derive_attention_params_from_cached_tokens_kernel`
+            // for ordinary M=1 decode/draft (eliminates a separate graph node!).
+            const int raw_kv_len = *direct_post_append_cached_tokens;
+            kv_len_runtime = raw_kv_len > 1 ? raw_kv_len : 1;
+            kv_batch_stride =
+                direct_kv_stride > kv_len_runtime ? direct_kv_stride : kv_len_runtime;
+            if (direct_ring_head && direct_ring_capacity > 0)
+            {
+                const int diff = *direct_ring_head - kv_len_runtime;
+                if ((direct_ring_capacity & (direct_ring_capacity - 1)) == 0)
+                {
+                    ring_row_origin = diff & (direct_ring_capacity - 1);
+                }
+                else
+                {
+                    ring_row_origin = diff % direct_ring_capacity;
+                    if (ring_row_origin < 0)
+                        ring_row_origin += direct_ring_capacity;
+                }
+                ring_row_capacity = direct_ring_capacity;
+            }
         }
 
         const int head_idx = blockIdx.x;
@@ -2477,7 +2511,9 @@ namespace
 
         const int partial_idx = (batch_idx * n_heads + head_idx) * num_splits + split_idx;
 
-        // Handle empty splits (Split-Major coalesced O_partial layout: [partial_idx * head_dim + d])
+        // Handle empty splits (Split-Major coalesced O_partial layout: [partial_idx * head_dim + d]).
+        // Do NOT return early when fused last-block-reduce is active: every active split
+        // (`split_idx < row_num_splits`) must still arrive at the per-head completion counter.
         if (kv_start >= kv_len_runtime)
         {
             if (tid == 0)
@@ -2499,9 +2535,9 @@ namespace
             {
                 O_split_out[d] = 0.0f;
             }
-            return;
         }
-
+        else
+        {
         // Load Q into LDS (all threads cooperate)
         // FP16 + HEAD_DIM == 256 loads Q directly into lane registers (zero LDS, zero barrier!).
         // Other FP16 shapes store Q as half in LDS; FP32/BF16/Q8_1 store Q as float in LDS.
@@ -2654,11 +2690,19 @@ namespace
         // even when a tiny ring is narrower than the logical wavefront count.
         // Unsigned addition admits the complete positive int-capacity range.
         const unsigned ring_capacity = static_cast<unsigned>(ring_row_capacity);
+        const bool ring_pow2 =
+            ring_row_capacity > 0 && ((ring_capacity & (ring_capacity - 1u)) == 0u);
         const unsigned physical_stride = ring_row_capacity > 0
-            ? static_cast<unsigned>(num_wavefronts) % ring_capacity
+            ? (ring_pow2
+                   ? (static_cast<unsigned>(num_wavefronts) & (ring_capacity - 1u))
+                   : (static_cast<unsigned>(num_wavefronts) % ring_capacity))
             : static_cast<unsigned>(num_wavefronts);
         unsigned physical_kv_pos = ring_row_capacity > 0
-            ? (static_cast<unsigned>(ring_row_origin) + kv_start + wavefront_id) % ring_capacity
+            ? (ring_pow2
+                   ? ((static_cast<unsigned>(ring_row_origin) + kv_start + wavefront_id) &
+                      (ring_capacity - 1u))
+                   : ((static_cast<unsigned>(ring_row_origin) + kv_start + wavefront_id) %
+                      ring_capacity))
             : static_cast<unsigned>(kv_start + wavefront_id);
         for (int kv_pos = kv_start + wavefront_id;
              active_thread && kv_pos < kv_end;
@@ -2981,6 +3025,118 @@ namespace
                 }
             }
         }
+        } // end else (kv_start < kv_len_runtime)
+
+        // =====================================================================
+        // Optional Single-Launch Fused Last-Block-Reduce (0-ULP bit-exact with
+        // `flash_decoding_reduce_mi50_kernel<true>`!).
+        // Every active split (`split_idx < row_num_splits`, including empty splits)
+        // publishes its partial writes via an agent-scope release atomic without
+        // flushing L1 on non-winning blocks. The last arriving split resets the
+        // counter to 0 for graph replay, issues a single agent-scope acquire fence
+        // (L1/GL0+GL1 invalidate only on the winning CTA), and runs the exact
+        // ascending merge.
+        // =====================================================================
+        if (fused_O_out && fused_split_done_counters)
+        {
+            static_assert(FD_MAX_SPLITS_SUPPORTED == 32,
+                          "Fused LBR uses 32-lane warp shuffle for split softmax max");
+            const int lbr_num_splits =
+                row_num_splits <= FD_MAX_SPLITS_SUPPORTED
+                    ? row_num_splits
+                    : FD_MAX_SPLITS_SUPPORTED;
+            __shared__ int lbr_is_last;
+            __shared__ float lbr_global_l;
+            __shared__ float lbr_split_scales[FD_MAX_SPLITS_SUPPORTED];
+            __shared__ float lbr_split_l[FD_MAX_SPLITS_SUPPORTED];
+
+            __syncthreads();
+            if (tid == 0)
+            {
+                const int bh = batch_idx * n_heads + head_idx;
+                const unsigned prev = __hip_atomic_fetch_add(
+                    &fused_split_done_counters[bh],
+                    1u,
+                    __ATOMIC_RELEASE,
+                    __HIP_MEMORY_SCOPE_AGENT);
+                const bool last = (static_cast<int>(prev + 1u) == lbr_num_splits);
+                lbr_is_last = last ? 1 : 0;
+                if (last)
+                {
+                    __hip_atomic_store(
+                        &fused_split_done_counters[bh],
+                        0u,
+                        __ATOMIC_RELAXED,
+                        __HIP_MEMORY_SCOPE_AGENT);
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                }
+            }
+            __syncthreads();
+
+            if (lbr_is_last)
+            {
+                const int base_idx = (batch_idx * n_heads + head_idx) * num_splits;
+                if (tid < 32)
+                {
+                    const bool active_s = (tid < lbr_num_splits);
+                    const float m_val = active_s ? m_partial[base_idx + tid] : -FLT_MAX;
+                    const float l_val = active_s ? l_partial[base_idx + tid] : 0.0f;
+                    float m_max = m_val;
+                    m_max = fmaxf(m_max, __shfl_xor(m_max, 16, 32));
+                    m_max = fmaxf(m_max, __shfl_xor(m_max, 8, 32));
+                    m_max = fmaxf(m_max, __shfl_xor(m_max, 4, 32));
+                    m_max = fmaxf(m_max, __shfl_xor(m_max, 2, 32));
+                    m_max = fmaxf(m_max, __shfl_xor(m_max, 1, 32));
+                    if (active_s)
+                    {
+                        lbr_split_scales[tid] = expf(m_val - m_max);
+                        lbr_split_l[tid] = l_val;
+                    }
+                }
+                __syncthreads();
+                if (tid == 0)
+                {
+                    float l_sum = 0.0f;
+                    for (int s = 0; s < lbr_num_splits; ++s)
+                    {
+                        l_sum += lbr_split_scales[s] * lbr_split_l[s];
+                    }
+                    lbr_global_l = l_sum;
+                }
+                __syncthreads();
+
+                const float inv_l = (lbr_global_l > 0.0f) ? (1.0f / lbr_global_l) : 0.0f;
+                float *O_out = fused_O_out +
+                    static_cast<size_t>(batch_idx * n_heads + head_idx) *
+                        static_cast<size_t>(head_dim);
+                if constexpr (HEAD_DIM == 256)
+                {
+                    const float *O_split =
+                        O_partial + static_cast<size_t>(base_idx) * 256u + tid;
+                    float O_sum = 0.0f;
+                    for (int s = 0; s < lbr_num_splits; ++s)
+                    {
+                        O_sum += lbr_split_scales[s] * O_split[static_cast<size_t>(s) * 256u];
+                    }
+                    O_out[tid] = O_sum * inv_l;
+                }
+                else
+                {
+                    const size_t hd_stride = static_cast<size_t>(head_dim);
+                    for (int d = tid; d < head_dim; d += static_cast<int>(blockDim.x))
+                    {
+                        const float *O_split =
+                            O_partial + static_cast<size_t>(base_idx) * hd_stride + d;
+                        float O_sum = 0.0f;
+                        for (int s = 0; s < lbr_num_splits; ++s)
+                        {
+                            O_sum += lbr_split_scales[s] * O_split[static_cast<size_t>(s) * hd_stride];
+                        }
+                        O_out[d] = O_sum * inv_l;
+                    }
+                }
+            }
+        }
     }
 
 #include "ROCmVerifierAttentionWmma.hip.inc"
@@ -3009,7 +3165,8 @@ namespace
         bool forced_splits_present,
         int forced_splits,
         bool forced_tpb_present,
-        int forced_tpb)
+        int forced_tpb,
+        const int *__restrict__ direct_post_append_cached_tokens = nullptr)
     {
         const int head_idx = blockIdx.x;
         const int batch_idx = blockIdx.y;
@@ -3019,8 +3176,17 @@ namespace
         const int tid = threadIdx.x;
         const int param_row =
             row_mode != FlashDecodeRowMode::OrdinaryBatch ? batch_idx : 0;
-        const int row_kv_len =
-            device_params ? device_params[param_row].kv_len : kv_len;
+        int row_kv_len = kv_len;
+        if (device_params)
+        {
+            row_kv_len = device_params[param_row].kv_len;
+        }
+        else if (direct_post_append_cached_tokens &&
+                 row_mode == FlashDecodeRowMode::OrdinaryBatch)
+        {
+            const int raw_kv_len = *direct_post_append_cached_tokens;
+            row_kv_len = raw_kv_len > 1 ? raw_kv_len : 1;
+        }
         const int row_num_splits =
             selectDecodeRowConfig(
                 row_kv_len,
@@ -3669,7 +3835,12 @@ static int launch_decode(
     int num_splits,
     const llaminar2::attention::AttentionDeviceParams *device_params,
     hipStream_t hip_stream,
-    int head_start = 0, int gqa_n_rep = 0)
+    int head_start = 0, int gqa_n_rep = 0,
+    const int *direct_post_append_cached_tokens = nullptr,
+    const int *direct_ring_head = nullptr,
+    int direct_ring_capacity = 0,
+    int direct_kv_stride = 0,
+    unsigned *fused_split_done_counters = nullptr)
 {
     if (!Q || !K_cache || !V_cache || !O || !O_partial || !m_partial ||
         !l_partial || !hip_stream || batch_size <= 0 || kv_len <= 0 ||
@@ -3725,6 +3896,8 @@ static int launch_decode(
     }
     const dim3 grid_split(n_heads, num_splits, batch_size);
     constexpr int physical_threads = 256;
+    const bool use_fused_lbr =
+        (fused_split_done_counters != nullptr && num_splits <= FD_MAX_SPLITS_SUPPORTED);
 
     hipLaunchKernelGGL(
         (head_dim == 256
@@ -3742,26 +3915,36 @@ static int launch_decode(
         forced_splits,
         forced_tpb_present,
         forced_tpb,
-        head_start, gqa_n_rep);
+        head_start, gqa_n_rep,
+        direct_post_append_cached_tokens,
+        direct_ring_head,
+        direct_ring_capacity,
+        direct_kv_stride,
+        use_fused_lbr ? O : nullptr,
+        fused_split_done_counters);
 
-    // Reduction kernel (coalesced Split-Major O_partial layout)
-    const int output_tiles = head_dim >= 256 ? 2 : 1;
-    dim3 grid_reduce(n_heads, batch_size, output_tiles);
-    dim3 block_reduce(head_dim == 256 ? 128 : 64);
+    if (!use_fused_lbr)
+    {
+        // Reduction kernel (coalesced Split-Major O_partial layout)
+        const int output_tiles = head_dim >= 256 ? 2 : 1;
+        dim3 grid_reduce(n_heads, batch_size, output_tiles);
+        dim3 block_reduce(head_dim == 256 ? 128 : 64);
 
-    hipLaunchKernelGGL(
-        flash_decoding_reduce_mi50_kernel<true>,
-        grid_reduce, block_reduce, 0, hip_stream,
-        O_partial, m_partial, l_partial, O,
-        n_heads, head_dim, num_splits,
-        kv_len,
-        device_params,
-        FlashDecodeRowMode::OrdinaryBatch,
-        num_cus,
-        forced_splits_present,
-        forced_splits,
-        forced_tpb_present,
-        forced_tpb);
+        hipLaunchKernelGGL(
+            flash_decoding_reduce_mi50_kernel<true>,
+            grid_reduce, block_reduce, 0, hip_stream,
+            O_partial, m_partial, l_partial, O,
+            n_heads, head_dim, num_splits,
+            kv_len,
+            device_params,
+            FlashDecodeRowMode::OrdinaryBatch,
+            num_cus,
+            forced_splits_present,
+            forced_splits,
+            forced_tpb_present,
+            forced_tpb,
+            direct_post_append_cached_tokens);
+    }
 
     (void)hipGetLastError();  // Clear stale errors
     hipError_t err = hipGetLastError();
@@ -3943,7 +4126,13 @@ static int launch_grouped_decode(
             forced_tpb_present,
             forced_tpb,
             head_start,
-            gqa_n_rep);
+            gqa_n_rep,
+            static_cast<const int *>(nullptr),
+            static_cast<const int *>(nullptr),
+            0,
+            0,
+            static_cast<float *>(nullptr),
+            static_cast<unsigned *>(nullptr));
     }
     hipError_t error = hipGetLastError();
     if (error != hipSuccess)
@@ -3978,7 +4167,8 @@ static int launch_grouped_decode(
         forced_splits_present,
         forced_splits,
         forced_tpb_present,
-        forced_tpb);
+        forced_tpb,
+        static_cast<const int *>(nullptr));
     error = hipGetLastError();
     if (error != hipSuccess)
     {
@@ -4366,6 +4556,118 @@ extern "C"
             batch_size, kv_len, n_heads, n_kv_heads, head_dim,
             num_splits, device_params, static_cast<hipStream_t>(stream),
             head_start, gqa_n_rep);
+    }
+
+    /**
+     * @brief Single-launch FlashDecode + inline device-count derivation + fused last-block-reduce.
+     */
+    int hipFlashAttn_decode_fp32_fused(
+        const float *Q, const float *K_cache, const float *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep)
+    {
+        return launch_decode<KVTypeTag::FP32>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters);
+    }
+
+    int hipFlashAttn_decode_fp16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep)
+    {
+        return launch_decode<KVTypeTag::FP16>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters);
+    }
+
+    int hipFlashAttn_decode_bf16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep)
+    {
+        return launch_decode<KVTypeTag::BF16>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters);
+    }
+
+    int hipFlashAttn_decode_q8_1_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep)
+    {
+        if (head_dim % 32 != 0)
+        {
+            printf("[hipFlashAttn_decode_q8_1_fused] Error: head_dim must be multiple of 32 for Q8_1 (got %d)\n", head_dim);
+            return -1;
+        }
+        return launch_decode<KVTypeTag::Q8_1>(
+            Q, K_cache, V_cache, O,
+            O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, device_params, static_cast<hipStream_t>(stream),
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens, direct_ring_head,
+            direct_ring_capacity, direct_kv_stride,
+            fused_split_done_counters);
     }
 
     /**

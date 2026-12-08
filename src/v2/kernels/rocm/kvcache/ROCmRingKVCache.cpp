@@ -169,6 +169,27 @@ namespace llaminar2
     extern "C" bool hip_ring_append_converted_bf16(
         hip_bfloat16 *, hip_bfloat16 *, const void *, const void *, TensorType,
         const int *, const int *, int, int, int, hipStream_t);
+    extern "C" bool hip_ring_append_converted_and_advance_m1_fp32(
+        float *, float *, const void *, const void *, TensorType,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" bool hip_ring_append_converted_and_advance_m1_fp16(
+        _Float16 *, _Float16 *, const void *, const void *, TensorType,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" bool hip_ring_append_converted_and_advance_m1_bf16(
+        hip_bfloat16 *, hip_bfloat16 *, const void *, const void *, TensorType,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_fp32(
+        float *, float *, const float *, const float *,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_fp16(
+        _Float16 *, _Float16 *, const _Float16 *, const _Float16 *,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_bf16(
+        hip_bfloat16 *, hip_bfloat16 *, const hip_bfloat16 *, const hip_bfloat16 *,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_q8_1(
+        Q8_1Block *, Q8_1Block *, const Q8_1Block *, const Q8_1Block *,
+        int *, int *, const int *, int, int, hipStream_t);
     extern "C" void hip_kv_sequence_state_advance(
         int *, int *, int, int, hipStream_t);
     extern "C" void hip_kv_sequence_state_advance_dynamic(
@@ -963,13 +984,47 @@ namespace llaminar2
                          << " d_append_count=" << static_cast<const void *>(d_append_count)
                          << " stream=" << static_cast<void *>(stream));
             }
-            launch_append_kernel_dynamic(entry, d_k, d_v,
-                                         &d_head_params_[idx], d_append_count,
-                                         num_tokens, stream);
-            hip_kv_sequence_state_advance_dynamic(
-                &d_head_params_[idx], &d_count_params_[idx],
-                d_append_count,
-                num_tokens, max_seq_len_, stream);
+            if (num_tokens == 1 && kv_storage_dim_ <= 8192)
+            {
+                if constexpr (Precision == ActivationPrecision::FP32)
+                {
+                    hip_ring_append_dynamic_and_advance_m1_fp32(
+                        entry.d_K, entry.d_V, d_k, d_v,
+                        &d_head_params_[idx], &d_count_params_[idx],
+                        d_append_count, max_seq_len_, kv_storage_dim_, stream);
+                }
+                else if constexpr (Precision == ActivationPrecision::FP16)
+                {
+                    hip_ring_append_dynamic_and_advance_m1_fp16(
+                        entry.d_K, entry.d_V, d_k, d_v,
+                        &d_head_params_[idx], &d_count_params_[idx],
+                        d_append_count, max_seq_len_, kv_storage_dim_, stream);
+                }
+                else if constexpr (Precision == ActivationPrecision::BF16)
+                {
+                    hip_ring_append_dynamic_and_advance_m1_bf16(
+                        entry.d_K, entry.d_V, d_k, d_v,
+                        &d_head_params_[idx], &d_count_params_[idx],
+                        d_append_count, max_seq_len_, kv_storage_dim_, stream);
+                }
+                else if constexpr (Precision == ActivationPrecision::Q8_1)
+                {
+                    hip_ring_append_dynamic_and_advance_m1_q8_1(
+                        entry.d_K, entry.d_V, d_k, d_v,
+                        &d_head_params_[idx], &d_count_params_[idx],
+                        d_append_count, max_seq_len_, kv_storage_dim_, stream);
+                }
+            }
+            else
+            {
+                launch_append_kernel_dynamic(entry, d_k, d_v,
+                                             &d_head_params_[idx], d_append_count,
+                                             num_tokens, stream);
+                hip_kv_sequence_state_advance_dynamic(
+                    &d_head_params_[idx], &d_count_params_[idx],
+                    d_append_count,
+                    num_tokens, max_seq_len_, stream);
+            }
         }
 
         return true;
@@ -1267,9 +1322,44 @@ namespace llaminar2
                 LOG_ERROR("[ROCmRingKVCache::appendConvertedWithStream] Canonical device sequence state is unavailable");
                 return false;
             }
-            const int *d_head = &d_head_params_[idx];
             const int *d_append_count =
                 deviceDynamicAppendCountPtr(layer, seq_idx);
+            if constexpr (Precision != ActivationPrecision::Q8_1)
+            {
+                if (num_tokens == 1 && kv_dim_ <= 8192)
+                {
+                    bool fused_ok = false;
+                    if constexpr (Precision == ActivationPrecision::FP32)
+                    {
+                        fused_ok = hip_ring_append_converted_and_advance_m1_fp32(
+                            entry.d_K, entry.d_V, d_k_src, d_v_src, src_type,
+                            &d_head_params_[idx], &d_count_params_[idx],
+                            d_append_count, max_seq_len_, kv_dim_, stream);
+                    }
+                    else if constexpr (Precision == ActivationPrecision::FP16)
+                    {
+                        fused_ok = hip_ring_append_converted_and_advance_m1_fp16(
+                            entry.d_K, entry.d_V, d_k_src, d_v_src, src_type,
+                            &d_head_params_[idx], &d_count_params_[idx],
+                            d_append_count, max_seq_len_, kv_dim_, stream);
+                    }
+                    else if constexpr (Precision == ActivationPrecision::BF16)
+                    {
+                        fused_ok = hip_ring_append_converted_and_advance_m1_bf16(
+                            entry.d_K, entry.d_V, d_k_src, d_v_src, src_type,
+                            &d_head_params_[idx], &d_count_params_[idx],
+                            d_append_count, max_seq_len_, kv_dim_, stream);
+                    }
+                    if (!fused_ok)
+                    {
+                        LOG_ERROR("[ROCmRingKVCache::appendConvertedWithStream] Fused M=1 converted append+advance launch failed");
+                        return false;
+                    }
+                    return true;
+                }
+            }
+
+            const int *d_head = &d_head_params_[idx];
 
             bool launch_ok = false;
             if constexpr (Precision == ActivationPrecision::FP32)

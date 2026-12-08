@@ -26,6 +26,8 @@
 #include "../../../backends/IWorkerGPUContext.h"
 #include "../../../execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "../../../execution/local_execution/device/WorkspaceDescriptor.h"
+#include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
+#include "../../../transfer/TransferEngine.h"
 #include "../ROCmKernelBase.h"
 #include "../../../utils/Logger.h"
 #include "../../../utils/ROCmKernelProfiler.h"
@@ -35,8 +37,10 @@
 #include "../../attention/AttentionDeviceParams.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 // Extern "C" declarations for HIP kernel wrappers
 extern "C"
@@ -202,6 +206,66 @@ extern "C"
         int n_heads, int n_kv_heads, int head_dim,
         int num_splits,
         const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream,
+        int head_start, int gqa_n_rep);
+
+    int hipFlashAttn_decode_fp32_fused(
+        const float *Q, const float *K_cache, const float *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep);
+
+    int hipFlashAttn_decode_fp16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep);
+
+    int hipFlashAttn_decode_bf16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
+        void *stream,
+        int head_start, int gqa_n_rep);
+
+    int hipFlashAttn_decode_q8_1_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens,
+        const int *direct_ring_head,
+        int direct_ring_capacity,
+        int direct_kv_stride,
+        unsigned *fused_split_done_counters,
         void *stream,
         int head_start, int gqa_n_rep);
 
@@ -635,7 +699,15 @@ namespace llaminar2
               dynamic_attn_query_rows_(other.dynamic_attn_query_rows_),
               dynamic_attn_param_rows_(other.dynamic_attn_param_rows_),
               dynamic_attn_device_valid_(other.dynamic_attn_device_valid_),
-              dynamic_attn_device_derived_(other.dynamic_attn_device_derived_)
+              dynamic_attn_device_derived_(other.dynamic_attn_device_derived_),
+              deferred_direct_count_valid_(other.deferred_direct_count_valid_),
+              deferred_post_append_cached_tokens_(other.deferred_post_append_cached_tokens_),
+              deferred_ring_head_(other.deferred_ring_head_),
+              deferred_ring_capacity_(other.deferred_ring_capacity_),
+              deferred_kv_stride_(other.deferred_kv_stride_),
+              split_done_counters_initialized_workspace_id_(other.split_done_counters_initialized_workspace_id_),
+              split_done_counters_initialized_ptr_(other.split_done_counters_initialized_ptr_),
+              split_done_counters_initialized_bytes_(other.split_done_counters_initialized_bytes_)
         {
             other.stream_ = nullptr;
             other.partial_output_buf_ = nullptr;
@@ -648,6 +720,10 @@ namespace llaminar2
             other.small_decode_rows_ = 0;
             other.dynamic_attn_device_valid_ = false;
             other.dynamic_attn_device_derived_ = false;
+            other.clearDeferredDirectCount();
+            other.split_done_counters_initialized_workspace_id_ = 0;
+            other.split_done_counters_initialized_ptr_ = nullptr;
+            other.split_done_counters_initialized_bytes_ = 0;
         }
 
         ROCmFlashAttentionKernelT<ActivationPrecision::FP32> &
@@ -674,6 +750,14 @@ namespace llaminar2
                 dynamic_attn_param_rows_ = other.dynamic_attn_param_rows_;
                 dynamic_attn_device_valid_ = other.dynamic_attn_device_valid_;
                 dynamic_attn_device_derived_ = other.dynamic_attn_device_derived_;
+                deferred_direct_count_valid_ = other.deferred_direct_count_valid_;
+                deferred_post_append_cached_tokens_ = other.deferred_post_append_cached_tokens_;
+                deferred_ring_head_ = other.deferred_ring_head_;
+                deferred_ring_capacity_ = other.deferred_ring_capacity_;
+                deferred_kv_stride_ = other.deferred_kv_stride_;
+                split_done_counters_initialized_workspace_id_ = other.split_done_counters_initialized_workspace_id_;
+                split_done_counters_initialized_ptr_ = other.split_done_counters_initialized_ptr_;
+                split_done_counters_initialized_bytes_ = other.split_done_counters_initialized_bytes_;
 
                 other.stream_ = nullptr;
                 other.partial_output_buf_ = nullptr;
@@ -686,8 +770,154 @@ namespace llaminar2
                 other.small_decode_rows_ = 0;
                 other.dynamic_attn_device_valid_ = false;
                 other.dynamic_attn_device_derived_ = false;
+                other.clearDeferredDirectCount();
+                other.split_done_counters_initialized_workspace_id_ = 0;
+                other.split_done_counters_initialized_ptr_ = nullptr;
+                other.split_done_counters_initialized_bytes_ = 0;
             }
             return *this;
+        }
+
+        void ROCmFlashAttentionKernelT<ActivationPrecision::FP32>::bindGPUStream(
+            ExplicitGPUStream stream)
+        {
+            if (stream_ != stream.get())
+            {
+                dynamic_attn_device_valid_ = false;
+                clearDeferredDirectCount();
+            }
+            stream_ = stream.get();
+        }
+
+        bool ROCmFlashAttentionKernelT<ActivationPrecision::FP32>::prepareSplitDoneCounters(
+            void *stream)
+        {
+            if (!stream || !workspace_)
+                return true;
+            void *buf = workspace_->getBuffer(AttentionWorkspaceBuffers::SPLIT_DONE_COUNTERS);
+            const size_t bytes = workspace_->getBufferSize(AttentionWorkspaceBuffers::SPLIT_DONE_COUNTERS);
+            if (!buf || bytes == 0)
+                return true;
+            const uint64_t workspace_id = workspace_->id();
+            if (split_done_counters_initialized_workspace_id_ == workspace_id &&
+                split_done_counters_initialized_ptr_ == buf &&
+                split_done_counters_initialized_bytes_ >= bytes)
+            {
+                return true;
+            }
+            if (isGraphCaptureActive())
+            {
+                LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>] Split-done counters must be zero-initialized before HIP graph capture");
+                return false;
+            }
+            hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+            const hipError_t cap_err =
+                hipStreamIsCapturing(static_cast<hipStream_t>(stream), &cap_status);
+            if (cap_err != hipSuccess)
+            {
+                LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>] hipStreamIsCapturing failed before split-done counter init: "
+                          << hipGetErrorString(cap_err));
+                return false;
+            }
+            if (cap_status != hipStreamCaptureStatusNone)
+            {
+                LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>] Split-done counters must be zero-initialized before HIP graph capture");
+                return false;
+            }
+            auto lease = workspace_->retainBuffer(
+                AttentionWorkspaceBuffers::SPLIT_DONE_COUNTERS, 0, bytes);
+            if (!lease || !lease->data())
+            {
+                LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>] Failed to retain split-done counter workspace buffer");
+                return false;
+            }
+            TransferEngine::instance().initializeWorkspaceMetadata(
+                *lease, std::vector<std::byte>(bytes, std::byte{0}), stream);
+            split_done_counters_initialized_workspace_id_ = workspace_id;
+            split_done_counters_initialized_ptr_ = buf;
+            split_done_counters_initialized_bytes_ = bytes;
+            return true;
+        }
+
+        bool ROCmFlashAttentionKernelT<ActivationPrecision::FP32>::flushDeferredDirectCountParamsIfNeeded()
+        {
+            if (!deferred_direct_count_valid_)
+                return true;
+            if (!workspace_ || !stream_)
+            {
+                LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>] Cannot materialize deferred attention params without bound workspace and stream");
+                return false;
+            }
+            void *d_buf = workspace_->getBuffer(AttentionWorkspaceBuffers::DEVICE_PARAMS);
+            if (!d_buf)
+            {
+                LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>] Missing workspace buffer "
+                          << AttentionWorkspaceBuffers::DEVICE_PARAMS);
+                return false;
+            }
+            const int rc = hipFlashAttn_prepare_device_params_from_count(
+                d_buf,
+                deferred_post_append_cached_tokens_,
+                /*seq_len=*/1,
+                /*query_rows=*/1,
+                deferred_kv_stride_,
+                /*active_query_rows_device=*/nullptr,
+                deferred_ring_head_,
+                deferred_ring_capacity_,
+                stream_);
+            clearDeferredDirectCount();
+            if (rc != 0)
+            {
+                LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>] Failed to materialize deferred attention params");
+                dynamic_attn_device_valid_ = false;
+                dynamic_attn_device_derived_ = false;
+                return false;
+            }
+            return true;
+        }
+
+        unsigned *ROCmFlashAttentionKernelT<ActivationPrecision::FP32>::resolveFusedSplitDoneCounters(
+            int batch_size, int n_heads, bool &fatal_error)
+        {
+            fatal_error = false;
+            if (!workspace_ || !stream_ || batch_size <= 0 || n_heads <= 0)
+                return nullptr;
+            void *buf = workspace_->getBuffer(AttentionWorkspaceBuffers::SPLIT_DONE_COUNTERS);
+            const size_t avail = workspace_->getBufferSize(AttentionWorkspaceBuffers::SPLIT_DONE_COUNTERS);
+            const size_t need =
+                static_cast<size_t>(batch_size) * static_cast<size_t>(n_heads) * sizeof(unsigned);
+            if (!buf || avail < need)
+                return nullptr;
+            const uint64_t workspace_id = workspace_->id();
+            if (split_done_counters_initialized_workspace_id_ != workspace_id ||
+                split_done_counters_initialized_ptr_ != buf ||
+                split_done_counters_initialized_bytes_ < need)
+            {
+                if (isGraphCaptureActive())
+                {
+                    return nullptr;
+                }
+                hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+                const hipError_t cap_err =
+                    hipStreamIsCapturing(static_cast<hipStream_t>(stream_), &cap_status);
+                if (cap_err != hipSuccess)
+                {
+                    fatal_error = true;
+                    return nullptr;
+                }
+                if (cap_status != hipStreamCaptureStatusNone)
+                {
+                    // Legacy direct-capture tests that skip prepareGraphLaunch()
+                    // use the 2-launch reduce rather than touching uninitialized memory.
+                    return nullptr;
+                }
+                if (!prepareSplitDoneCounters(stream_))
+                {
+                    fatal_error = true;
+                    return nullptr;
+                }
+            }
+            return static_cast<unsigned *>(buf);
         }
 
         bool ROCmFlashAttentionKernelT<ActivationPrecision::FP32>::writeDynamicAttnParams(
@@ -743,6 +973,16 @@ namespace llaminar2
             }
 
             dynamic_attn_device_valid_ = true;
+            clearDeferredDirectCount();
+            if (!isGraphCaptureActive())
+            {
+                hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+                if (hipStreamIsCapturing(static_cast<hipStream_t>(stream), &cap_status) == hipSuccess &&
+                    cap_status == hipStreamCaptureStatusNone)
+                {
+                    (void)prepareSplitDoneCounters(stream);
+                }
+            }
             return true;
         }
 
@@ -979,19 +1219,40 @@ namespace llaminar2
 
                 {
                     ROCM_KERNEL_PROFILE_SCOPE_STREAM(ROCmKernelType::FLASH_ATTN_DECODE, static_cast<hipStream_t>(stream_));
-                    result = hipFlashAttn_decode_fp32(
+                    bool counter_fatal = false;
+                    unsigned *split_done_counters =
+                        resolveFusedSplitDoneCounters(batch_size, n_heads, counter_fatal);
+                    if (counter_fatal)
+                        return false;
+                    const bool use_direct = deferred_direct_count_valid_;
+                    result = hipFlashAttn_decode_fp32_fused(
                         Q, K, V, output,
                         static_cast<float *>(partial_output_buf_),
                         static_cast<float *>(partial_m_buf_),
                         static_cast<float *>(partial_l_buf_),
                         batch_size, kv_len,
                         n_heads, n_kv_heads, head_dim,
-                        num_splits, device_params, stream_,
+                        num_splits,
+                        use_direct ? nullptr : device_params,
+                        use_direct ? deferred_post_append_cached_tokens_ : nullptr,
+                        use_direct ? deferred_ring_head_ : nullptr,
+                        use_direct ? deferred_ring_capacity_ : 0,
+                        use_direct ? deferred_kv_stride_ : 0,
+                        split_done_counters,
+                        stream_,
                         head_start, gqa_n_rep);
+                    if (use_direct)
+                    {
+                        clearDeferredDirectCount();
+                        dynamic_attn_device_valid_ = false;
+                        dynamic_attn_device_derived_ = false;
+                    }
                 }
             }
             else
             {
+                if (!flushDeferredDirectCountParamsIfNeeded())
+                    return false;
                 // Flash Attention 2 for prefill. When explicitly requested via
                 // LLAMINAR_ROCM_FA_DECODE_VIA_PREFILL=1, this branch is also a
                 // diagnostic/reference path for single-token decode.
@@ -1158,6 +1419,32 @@ namespace llaminar2
             const int *device_ring_head,
             int ring_capacity)
         {
+            return prepareDynamicAttnParamsFromDeviceSequenceState(
+                post_append_cached_tokens_device,
+                seq_len,
+                query_rows,
+                stream,
+                kv_stride,
+                active_query_rows_device,
+                prefill_capture,
+                device_ring_head,
+                ring_capacity,
+                /*allow_deferred_direct_count=*/false);
+        }
+
+        bool ROCmFlashAttentionKernelT<ActivationPrecision::FP32>::prepareDynamicAttnParamsFromDeviceSequenceState(
+            const int *post_append_cached_tokens_device,
+            int seq_len,
+            int query_rows,
+            void *stream,
+            int kv_stride,
+            const int *active_query_rows_device,
+            const attention::AttentionPrefillCaptureGeometry &prefill_capture,
+            const int *device_ring_head,
+            int ring_capacity,
+            bool allow_deferred_direct_count)
+        {
+            clearDeferredDirectCount();
             const int sanitized_query_rows =
                 (query_rows > 1 && query_rows <= MAX_SMALL_DECODE_ROWS) ? query_rows : 1;
             if (!post_append_cached_tokens_device || seq_len <= 0 ||
@@ -1228,6 +1515,31 @@ namespace llaminar2
             }
 
             setGPUStream(stream);
+            // Fast single-token decode/draft path: defer `hip_derive_attention_params_from_cached_tokens_kernel`
+            // so `flash_decoding_mi50_kernel` derives kv_len/ring_origin directly in registers (0 extra graph nodes!).
+            // Note: when `sanitized_query_rows == 1 && seq_len == 1`, `active_query_rows_device` is mathematically
+            // invariant (`logical_seq_len == 1` for every value), and `prefill_capture` validation has already
+            // completed above; any non-FlashDecode consumer flushes `DEVICE_PARAMS` via
+            // `flushDeferredDirectCountParamsIfNeeded()`.
+            if (allow_deferred_direct_count && sanitized_query_rows == 1 && seq_len == 1)
+            {
+                deferred_direct_count_valid_ = true;
+                deferred_post_append_cached_tokens_ = post_append_cached_tokens_device;
+                deferred_ring_head_ = device_ring_head;
+                deferred_ring_capacity_ = ring_capacity;
+                deferred_kv_stride_ = kv_stride;
+                small_decode_rows_ = 0;
+                dynamic_attn_kv_len_ = 0;
+                dynamic_attn_kv_stride_ = kv_stride;
+                dynamic_attn_position_offset_ = 0;
+                dynamic_attn_query_rows_ = 1;
+                dynamic_attn_param_rows_ = 1;
+                dynamic_attn_device_valid_ = true;
+                dynamic_attn_device_derived_ = true;
+                return true;
+            }
+
+            clearDeferredDirectCount();
             const int rc = hipFlashAttn_prepare_device_params_from_count(
                 d_buf,
                 post_append_cached_tokens_device,
@@ -1267,6 +1579,7 @@ namespace llaminar2
             dynamic_attn_param_rows_ = 1;
             dynamic_attn_device_valid_ = false;
             dynamic_attn_device_derived_ = false;
+            clearDeferredDirectCount();
         }
 
         bool ROCmFlashAttentionKernelT<ActivationPrecision::FP32>::compute_tensor(
@@ -1603,6 +1916,19 @@ namespace llaminar2
                 }
             }
 
+            // Materialize deferred M=1 device attention params if this invocation will
+            // execute any path other than non-RoPE-on-read single-token FlashDecode.
+            const bool use_rope_on_read = execution_policy.key_cache.transformsOnRead();
+            const bool will_use_direct_flash_decode =
+                (!use_rope_on_read &&
+                 small_decode_rows_ <= 1 && seq_len == 1 && !decode_via_prefill &&
+                 (use_native_kv || !prefill_plan.usesContextParallelism()));
+            if (deferred_direct_count_valid_ && !will_use_direct_flash_decode)
+            {
+                if (!flushDeferredDirectCountParamsIfNeeded())
+                    return false;
+            }
+
             // Native KV dispatch: call typed kernel directly, skip FP32 conversion
             if (use_native_kv)
             {
@@ -1665,41 +1991,68 @@ namespace llaminar2
                     {
                         ROCM_KERNEL_PROFILE_SCOPE_STREAM(ROCmKernelType::FLASH_ATTN_DECODE,
                                                          static_cast<hipStream_t>(stream_));
+                        bool counter_fatal = false;
+                        unsigned *split_done_counters =
+                            resolveFusedSplitDoneCounters(batch_size, n_heads, counter_fatal);
+                        if (counter_fatal)
+                            return false;
+                        const bool use_direct = deferred_direct_count_valid_;
+                        const auto *launch_device_params = use_direct ? nullptr : d_attn_params;
+                        const int *direct_count =
+                            use_direct ? deferred_post_append_cached_tokens_ : nullptr;
+                        const int *direct_head = use_direct ? deferred_ring_head_ : nullptr;
+                        const int direct_cap = use_direct ? deferred_ring_capacity_ : 0;
+                        const int direct_stride = use_direct ? deferred_kv_stride_ : 0;
                         if (kv_native_type == TensorType::FP16)
                         {
-                            result = hipFlashAttn_decode_fp16(
+                            result = hipFlashAttn_decode_fp16_fused(
                                 Q_ptr, K->gpu_data_ptr(), V->gpu_data_ptr(), O_ptr,
                                 static_cast<float *>(partial_output_buf_),
                                 static_cast<float *>(partial_m_buf_),
                                 static_cast<float *>(partial_l_buf_),
                                 batch_size, kv_len,
                                 n_heads, n_kv_heads, head_dim,
-                                num_splits, d_attn_params, stream_,
+                                num_splits, launch_device_params,
+                                direct_count, direct_head, direct_cap, direct_stride,
+                                split_done_counters,
+                                stream_,
                                 head_start, gqa_n_rep);
                         }
                         else if (kv_native_type == TensorType::BF16)
                         {
-                            result = hipFlashAttn_decode_bf16(
+                            result = hipFlashAttn_decode_bf16_fused(
                                 Q_ptr, K->gpu_data_ptr(), V->gpu_data_ptr(), O_ptr,
                                 static_cast<float *>(partial_output_buf_),
                                 static_cast<float *>(partial_m_buf_),
                                 static_cast<float *>(partial_l_buf_),
                                 batch_size, kv_len,
                                 n_heads, n_kv_heads, head_dim,
-                                num_splits, d_attn_params, stream_,
+                                num_splits, launch_device_params,
+                                direct_count, direct_head, direct_cap, direct_stride,
+                                split_done_counters,
+                                stream_,
                                 head_start, gqa_n_rep);
                         }
                         else
                         {
-                            result = hipFlashAttn_decode_q8_1(
+                            result = hipFlashAttn_decode_q8_1_fused(
                                 Q_ptr, K->gpu_data_ptr(), V->gpu_data_ptr(), O_ptr,
                                 static_cast<float *>(partial_output_buf_),
                                 static_cast<float *>(partial_m_buf_),
                                 static_cast<float *>(partial_l_buf_),
                                 batch_size, kv_len,
                                 n_heads, n_kv_heads, head_dim,
-                                num_splits, d_attn_params, stream_,
+                                num_splits, launch_device_params,
+                                direct_count, direct_head, direct_cap, direct_stride,
+                                split_done_counters,
+                                stream_,
                                 head_start, gqa_n_rep);
+                        }
+                        if (use_direct)
+                        {
+                            clearDeferredDirectCount();
+                            dynamic_attn_device_valid_ = false;
+                            dynamic_attn_device_derived_ = false;
                         }
                     }
                 }
@@ -1994,6 +2347,10 @@ namespace llaminar2
             {
                 LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>::compute_verifier_rows_decode_equivalent] "
                           "requires explicit HIP stream and bound workspace");
+                return false;
+            }
+            if (!flushDeferredDirectCountParamsIfNeeded())
+            {
                 return false;
             }
             if (Q->native_type() != TensorType::FP32 ||
@@ -2532,6 +2889,16 @@ namespace llaminar2
             };
             WorkspaceRequirements reqs =
                 attention_workspace::requirements(geometry);
+            const size_t split_done_counter_bytes =
+                std::max<size_t>(1u, static_cast<size_t>(batch_size) * static_cast<size_t>(n_heads)) *
+                sizeof(unsigned);
+            reqs.buffers.emplace_back(
+                AttentionWorkspaceBuffers::SPLIT_DONE_COUNTERS,
+                split_done_counter_bytes,
+                64u,
+                /*required=*/true,
+                WorkspaceExecutionRegime::Any,
+                WorkspaceContentLifetime::SerialGraphFamily);
             const auto *partial_output =
                 reqs.find(AttentionWorkspaceBuffers::PARTIAL_OUTPUT);
             const auto *partial_m =
@@ -2558,6 +2925,20 @@ namespace llaminar2
         {
             workspace_ = workspace;
             dynamic_attn_device_valid_ = false;
+            dynamic_attn_device_derived_ = false;
+            clearDeferredDirectCount();
+            // Do NOT touch stream_ here: KernelFactory may cache this kernel across
+            // stage/test lifetimes where stream_ still holds an already-destroyed
+            // hipStream_t until the next bindGPUStream()/prepareGraphLaunch() call.
+            if (!workspace ||
+                workspace->id() != split_done_counters_initialized_workspace_id_ ||
+                workspace->getBuffer(AttentionWorkspaceBuffers::SPLIT_DONE_COUNTERS) !=
+                    split_done_counters_initialized_ptr_)
+            {
+                split_done_counters_initialized_workspace_id_ = 0;
+                split_done_counters_initialized_ptr_ = nullptr;
+                split_done_counters_initialized_bytes_ = 0;
+            }
             if (workspace)
             {
                 LOG_TRACE("[ROCmFlashAttentionKernelT<FP32>] Bound workspace manager, entering managed mode");

@@ -616,6 +616,26 @@ namespace llaminar2
         return dynamic_cast<IWorkspaceConsumer *>(kernel);
     }
 
+    bool AttentionComputeStage::prepareGraphLaunch(IDeviceContext * /*ctx*/, void *stream)
+    {
+#ifdef HAVE_ROCM
+        if (params_.device_id.is_rocm())
+        {
+            if (auto *consumer = getKernelAsWorkspaceConsumer())
+            {
+                if (auto *rocm_attn = dynamic_cast<
+                        rocm::ROCmFlashAttentionKernelT<ActivationPrecision::FP32> *>(consumer))
+                {
+                    return rocm_attn->prepareSplitDoneCounters(stream);
+                }
+            }
+        }
+#else
+        (void)stream;
+#endif
+        return true;
+    }
+
     /**
      * @brief Declare scratch for this participant's exact attention geometry.
      * @param m Generic graph row hint; compact verifier capacity is canonical.
@@ -1426,16 +1446,63 @@ namespace llaminar2
                      */
                     const int query_rows_for_params =
                         dynamicAttentionParamRows(logical_seq_len, effective_kv_len);
-                    if (!kernel->prepareDynamicAttnParamsFromDeviceSequenceState(
-                            device_cached_tokens,
-                            logical_seq_len,
-                            query_rows_for_params,
-                            gpuStream(),
-                            effective_kv_stride,
-                            params_.active_query_rows_device,
-                            prefill_capture,
-                            device_ring_head,
-                            device_ring_capacity))
+                    bool prepared_device_params = false;
+#ifdef HAVE_ROCM
+                    const bool allow_rocm_deferred_direct_count =
+                        params_.device_id.is_rocm() &&
+                        !transform_cached_keys &&
+                        params_.seq_len == 1 &&
+                        logical_seq_len == 1 &&
+                        query_rows_for_params == 1;
+                    if (allow_rocm_deferred_direct_count)
+                    {
+                        if (auto *rocm_attn = dynamic_cast<
+                                rocm::ROCmFlashAttentionKernelT<ActivationPrecision::FP32> *>(kernel))
+                        {
+                            prepared_device_params =
+                                rocm_attn->prepareDynamicAttnParamsFromDeviceSequenceState(
+                                    device_cached_tokens,
+                                    logical_seq_len,
+                                    query_rows_for_params,
+                                    gpuStream(),
+                                    effective_kv_stride,
+                                    params_.active_query_rows_device,
+                                    prefill_capture,
+                                    device_ring_head,
+                                    device_ring_capacity,
+                                    /*allow_deferred_direct_count=*/true);
+                        }
+                        else
+                        {
+                            prepared_device_params =
+                                kernel->prepareDynamicAttnParamsFromDeviceSequenceState(
+                                    device_cached_tokens,
+                                    logical_seq_len,
+                                    query_rows_for_params,
+                                    gpuStream(),
+                                    effective_kv_stride,
+                                    params_.active_query_rows_device,
+                                    prefill_capture,
+                                    device_ring_head,
+                                    device_ring_capacity);
+                        }
+                    }
+                    else
+#endif
+                    {
+                        prepared_device_params =
+                            kernel->prepareDynamicAttnParamsFromDeviceSequenceState(
+                                device_cached_tokens,
+                                logical_seq_len,
+                                query_rows_for_params,
+                                gpuStream(),
+                                effective_kv_stride,
+                                params_.active_query_rows_device,
+                                prefill_capture,
+                                device_ring_head,
+                                device_ring_capacity);
+                    }
+                    if (!prepared_device_params)
                     {
                         LOG_ERROR("[AttentionComputeStage] Failed to derive dynamic attention params from device KV state for layer "
                                   << params_.layer_idx << " on " << params_.device_id.toString());

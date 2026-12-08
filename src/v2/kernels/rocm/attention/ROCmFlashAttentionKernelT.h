@@ -40,6 +40,7 @@
 #include "../../../tensors/Tensors.h"
 #include "../../../utils/MPIContext.h"
 #include "../../attention/AttentionDeviceParams.h"
+#include <cstdint>
 
 namespace llaminar2
 {
@@ -96,6 +97,8 @@ namespace llaminar2
             /// Temporary FP32 V buffer for mixed-precision KV conversion
             constexpr const char *V_TMP_FP32 =
                 attention_workspace::kValueTemporaryFP32;
+            /// Self-resetting per-(batch,head) split-completion counters for single-launch FlashDecode LBR
+            constexpr const char *SPLIT_DONE_COUNTERS = "attn_split_done_counters";
         }
 
         // Forward declaration of precision element type mapping
@@ -364,18 +367,23 @@ namespace llaminar2
 
             bool supports_device(int device_idx) const override { return device_idx >= 0; }
 
-            void bindGPUStream(ExplicitGPUStream stream) override
-            {
-                if (stream_ != stream.get())
-                    dynamic_attn_device_valid_ = false;
-                stream_ = stream.get();
-            }
+            void bindGPUStream(ExplicitGPUStream stream) override;
 
             void clearGPUStreamBinding() override
             {
                 dynamic_attn_device_valid_ = false;
+                clearDeferredDirectCount();
                 stream_ = nullptr;
             }
+
+            /**
+             * @brief Pre-capture zero-initialization of self-resetting split-done counters.
+             *
+             * Called before HIP graph capture via AttentionComputeStage::prepareGraphLaunch()
+             * (and opportunistically on non-capturing stream bindings) using TransferEngine
+             * workspace metadata publication. Never executes H2D/memset during capture.
+             */
+            bool prepareSplitDoneCounters(void *stream);
 
             bool compute(
                 const float *Q, const float *K, const float *V, float *output,
@@ -527,6 +535,25 @@ namespace llaminar2
                 const attention::AttentionPrefillCaptureGeometry &prefill_capture = {},
                 const int *device_ring_head = nullptr,
                 int ring_capacity = 0) override;
+            /**
+             * @brief Derive dynamic attention params with explicit opt-in for deferred M=1 direct-count reads.
+             *
+             * Direct callers using the virtual 9-argument interface always materialize DEVICE_PARAMS
+             * (`allow_deferred_direct_count = false`). AttentionComputeStage::execute() opts in only
+             * for non-RoPE-on-read single-token decode (`seq_len == 1`), where FlashDecode reads the
+             * canonical device count and ring-head pointers directly in registers.
+             */
+            bool prepareDynamicAttnParamsFromDeviceSequenceState(
+                const int *post_append_cached_tokens_device,
+                int seq_len,
+                int query_rows,
+                void *stream,
+                int kv_stride,
+                const int *active_query_rows_device,
+                const attention::AttentionPrefillCaptureGeometry &prefill_capture,
+                const int *device_ring_head,
+                int ring_capacity,
+                bool allow_deferred_direct_count);
             void resetDynamicState() override;
 
             // =========================================================================
@@ -616,6 +643,18 @@ namespace llaminar2
             bool dynamic_attn_device_valid_ = false;
             bool dynamic_attn_device_derived_ = false;
 
+            // Deferred M=1 direct device-count state (eliminates separate derive_params launch on FlashDecode).
+            bool deferred_direct_count_valid_ = false;
+            const int *deferred_post_append_cached_tokens_ = nullptr;
+            const int *deferred_ring_head_ = nullptr;
+            int deferred_ring_capacity_ = 0;
+            int deferred_kv_stride_ = 0;
+
+            // Self-resetting split-done counter initialization tracking (SerialGraphFamily workspace).
+            uint64_t split_done_counters_initialized_workspace_id_ = 0;
+            void *split_done_counters_initialized_ptr_ = nullptr;
+            size_t split_done_counters_initialized_bytes_ = 0;
+
             /**
              * @brief Enqueue explicit geometry into DEVICE_PARAMS on @p stream.
              *
@@ -628,6 +667,16 @@ namespace llaminar2
                 int position_offset,
                 int query_rows,
                 void *stream);
+            void clearDeferredDirectCount() noexcept
+            {
+                deferred_direct_count_valid_ = false;
+                deferred_post_append_cached_tokens_ = nullptr;
+                deferred_ring_head_ = nullptr;
+                deferred_ring_capacity_ = 0;
+                deferred_kv_stride_ = 0;
+            }
+            bool flushDeferredDirectCountParamsIfNeeded();
+            unsigned *resolveFusedSplitDoneCounters(int batch_size, int n_heads, bool &fatal_error);
             bool dynamicAttnParamsReady(
                 int kv_len, int position_offset, int query_rows) const;
             void allocateWorkspace(int n_heads, int head_dim, int num_splits);

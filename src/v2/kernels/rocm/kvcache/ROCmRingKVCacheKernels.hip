@@ -273,6 +273,50 @@ namespace llaminar2
         d_V_cache[dst_offset] = d_V_new[src_offset];
     }
 
+    /**
+     * @brief Single-workgroup fused M=1 ring append + device sequence-state advance.
+     *
+     * Eliminates the separate 1-thread `hip_kv_sequence_state_advance_dynamic_kernel`
+     * graph node on single-token decode/draft appends. All threads read `*d_head`
+     * before `__syncthreads()`, write their K/V slice, synchronize within the
+     * single workgroup, and thread 0 advances `*d_head` and `*d_count` identically
+     * to `hip_kv_sequence_state_advance_dynamic_kernel`.
+     */
+    template <typename T>
+    __global__ void ring_append_dynamic_and_advance_m1_kernel(
+        T *__restrict__ d_K_cache,
+        T *__restrict__ d_V_cache,
+        const T *__restrict__ d_K_new,
+        const T *__restrict__ d_V_new,
+        int *__restrict__ d_head,
+        int *__restrict__ d_count,
+        const int *__restrict__ d_append_count,
+        int max_seq_len,
+        int kv_dim)
+    {
+        const int rows_to_write = effective_append_tokens(d_append_count, 1);
+        if (rows_to_write <= 0)
+            return;
+
+        const int old_head = *d_head;
+        const int dst_pos = old_head % max_seq_len;
+        const size_t dst_base = static_cast<size_t>(dst_pos) * static_cast<size_t>(kv_dim);
+        for (int elem_idx = static_cast<int>(threadIdx.x);
+             elem_idx < kv_dim;
+             elem_idx += static_cast<int>(blockDim.x))
+        {
+            d_K_cache[dst_base + elem_idx] = d_K_new[elem_idx];
+            d_V_cache[dst_base + elem_idx] = d_V_new[elem_idx];
+        }
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            *d_head = (old_head + 1) % max_seq_len;
+            const int next_count = *d_count + 1;
+            *d_count = next_count > max_seq_len ? max_seq_len : next_count;
+        }
+    }
+
     template <typename T>
     __global__ void ring_append_verifier_rows_dynamic_kernel(
         T *__restrict__ d_K_cache,
@@ -937,6 +981,92 @@ namespace llaminar2
             v_scale * static_cast<float>(v_block.qs[lane]));
     }
 
+    /**
+     * @brief Single-workgroup fused M=1 converted ring append + sequence-state advance.
+     *
+     * Matches `ring_append_convert_kernel<DstT, SrcT>` + `hip_kv_sequence_state_advance_dynamic_kernel`
+     * bit-for-bit in one graph node (zero cross-workgroup race because `grid == 1`).
+     */
+    template <typename DstT, typename SrcT>
+    __global__ void ring_append_convert_and_advance_m1_kernel(
+        DstT *__restrict__ d_K_cache,
+        DstT *__restrict__ d_V_cache,
+        const SrcT *__restrict__ d_K_new,
+        const SrcT *__restrict__ d_V_new,
+        int *__restrict__ d_head,
+        int *__restrict__ d_count,
+        const int *__restrict__ d_append_count,
+        int max_seq_len,
+        int kv_dim)
+    {
+        const int rows_to_write = effective_append_tokens(d_append_count, 1);
+        if (rows_to_write <= 0)
+            return;
+
+        const int old_head = *d_head;
+        const int dst_pos = old_head % max_seq_len;
+        const size_t dst_base = static_cast<size_t>(dst_pos) * static_cast<size_t>(kv_dim);
+        for (int elem_idx = static_cast<int>(threadIdx.x);
+             elem_idx < kv_dim;
+             elem_idx += static_cast<int>(blockDim.x))
+        {
+            d_K_cache[dst_base + elem_idx] =
+                kv_cache_from_float<DstT>(to_float_device(d_K_new[elem_idx]));
+            d_V_cache[dst_base + elem_idx] =
+                kv_cache_from_float<DstT>(to_float_device(d_V_new[elem_idx]));
+        }
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            *d_head = (old_head + 1) % max_seq_len;
+            const int next_count = *d_count + 1;
+            *d_count = next_count > max_seq_len ? max_seq_len : next_count;
+        }
+    }
+
+    template <typename DstT>
+    __global__ void ring_append_q8_1_convert_and_advance_m1_kernel(
+        DstT *__restrict__ d_K_cache,
+        DstT *__restrict__ d_V_cache,
+        const Q8_1Block *__restrict__ d_K_new,
+        const Q8_1Block *__restrict__ d_V_new,
+        int *__restrict__ d_head,
+        int *__restrict__ d_count,
+        const int *__restrict__ d_append_count,
+        int max_seq_len,
+        int kv_dim)
+    {
+        const int rows_to_write = effective_append_tokens(d_append_count, 1);
+        if (rows_to_write <= 0)
+            return;
+
+        const int old_head = *d_head;
+        const int dst_pos = old_head % max_seq_len;
+        const size_t dst_base = static_cast<size_t>(dst_pos) * static_cast<size_t>(kv_dim);
+        for (int elem_idx = static_cast<int>(threadIdx.x);
+             elem_idx < kv_dim;
+             elem_idx += static_cast<int>(blockDim.x))
+        {
+            const int block_col = elem_idx / Q8_1Block::BLOCK_SIZE;
+            const int lane = elem_idx % Q8_1Block::BLOCK_SIZE;
+            const Q8_1Block &k_block = d_K_new[block_col];
+            const Q8_1Block &v_block = d_V_new[block_col];
+            const float k_scale = __half2float(__ushort_as_half(k_block.d));
+            const float v_scale = __half2float(__ushort_as_half(v_block.d));
+            d_K_cache[dst_base + elem_idx] = kv_cache_from_float<DstT>(
+                k_scale * static_cast<float>(k_block.qs[lane]));
+            d_V_cache[dst_base + elem_idx] = kv_cache_from_float<DstT>(
+                v_scale * static_cast<float>(v_block.qs[lane]));
+        }
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            *d_head = (old_head + 1) % max_seq_len;
+            const int next_count = *d_count + 1;
+            *d_count = next_count > max_seq_len ? max_seq_len : next_count;
+        }
+    }
+
     // =========================================================================
     // convert_to_q8_1_kernel — wave-shuffle optimized
     //
@@ -1331,6 +1461,118 @@ namespace llaminar2
         return launch_ring_append_converted(
             d_K_cache, d_V_cache, d_K_new, d_V_new, src_type,
             d_head, d_append_count, max_seq_len, kv_dim, num_tokens, stream);
+    }
+
+    template <typename DstT>
+    bool launch_ring_append_converted_and_advance_m1(
+        DstT *d_K_cache, DstT *d_V_cache,
+        const void *d_K_new, const void *d_V_new,
+        TensorType src_type,
+        int *d_head,
+        int *d_count,
+        const int *d_append_count,
+        int max_seq_len,
+        int kv_dim,
+        hipStream_t stream)
+    {
+        if (!d_K_cache || !d_V_cache || !d_K_new || !d_V_new || !d_head || !d_count ||
+            !stream || max_seq_len <= 0 || kv_dim <= 0)
+        {
+            return false;
+        }
+
+        const dim3 grid(1);
+        const dim3 block(BLOCK_SIZE);
+        switch (src_type)
+        {
+        case TensorType::FP32:
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(ring_append_convert_and_advance_m1_kernel<DstT, float>),
+                grid, block, 0, stream,
+                d_K_cache, d_V_cache,
+                static_cast<const float *>(d_K_new),
+                static_cast<const float *>(d_V_new),
+                d_head, d_count, d_append_count, max_seq_len, kv_dim);
+            break;
+        case TensorType::FP16:
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(ring_append_convert_and_advance_m1_kernel<DstT, _Float16>),
+                grid, block, 0, stream,
+                d_K_cache, d_V_cache,
+                static_cast<const _Float16 *>(d_K_new),
+                static_cast<const _Float16 *>(d_V_new),
+                d_head, d_count, d_append_count, max_seq_len, kv_dim);
+            break;
+        case TensorType::BF16:
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(ring_append_convert_and_advance_m1_kernel<DstT, hip_bfloat16>),
+                grid, block, 0, stream,
+                d_K_cache, d_V_cache,
+                static_cast<const hip_bfloat16 *>(d_K_new),
+                static_cast<const hip_bfloat16 *>(d_V_new),
+                d_head, d_count, d_append_count, max_seq_len, kv_dim);
+            break;
+        case TensorType::Q8_1:
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(ring_append_q8_1_convert_and_advance_m1_kernel<DstT>),
+                grid, block, 0, stream,
+                d_K_cache, d_V_cache,
+                static_cast<const Q8_1Block *>(d_K_new),
+                static_cast<const Q8_1Block *>(d_V_new),
+                d_head, d_count, d_append_count, max_seq_len, kv_dim);
+            break;
+        default:
+            return false;
+        }
+        return hipGetLastError() == hipSuccess;
+    }
+
+    extern "C" bool hip_ring_append_converted_and_advance_m1_fp32(
+        float *d_K_cache, float *d_V_cache,
+        const void *d_K_new, const void *d_V_new,
+        TensorType src_type,
+        int *d_head,
+        int *d_count,
+        const int *d_append_count,
+        int max_seq_len,
+        int kv_dim,
+        hipStream_t stream)
+    {
+        return launch_ring_append_converted_and_advance_m1(
+            d_K_cache, d_V_cache, d_K_new, d_V_new, src_type,
+            d_head, d_count, d_append_count, max_seq_len, kv_dim, stream);
+    }
+
+    extern "C" bool hip_ring_append_converted_and_advance_m1_fp16(
+        _Float16 *d_K_cache, _Float16 *d_V_cache,
+        const void *d_K_new, const void *d_V_new,
+        TensorType src_type,
+        int *d_head,
+        int *d_count,
+        const int *d_append_count,
+        int max_seq_len,
+        int kv_dim,
+        hipStream_t stream)
+    {
+        return launch_ring_append_converted_and_advance_m1(
+            d_K_cache, d_V_cache, d_K_new, d_V_new, src_type,
+            d_head, d_count, d_append_count, max_seq_len, kv_dim, stream);
+    }
+
+    extern "C" bool hip_ring_append_converted_and_advance_m1_bf16(
+        hip_bfloat16 *d_K_cache, hip_bfloat16 *d_V_cache,
+        const void *d_K_new, const void *d_V_new,
+        TensorType src_type,
+        int *d_head,
+        int *d_count,
+        const int *d_append_count,
+        int max_seq_len,
+        int kv_dim,
+        hipStream_t stream)
+    {
+        return launch_ring_append_converted_and_advance_m1(
+            d_K_cache, d_V_cache, d_K_new, d_V_new, src_type,
+            d_head, d_count, d_append_count, max_seq_len, kv_dim, stream);
     }
 
     // =========================================================================
@@ -2007,6 +2249,66 @@ namespace llaminar2
                            d_K_cache, d_V_cache,
                            d_K_new, d_V_new,
                            d_head, d_append_count, max_seq_len, kv_blocks, num_tokens);
+    }
+
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_fp32(
+        float *d_K_cache, float *d_V_cache,
+        const float *d_K_new, const float *d_V_new,
+        int *d_head, int *d_count, const int *d_append_count,
+        int max_seq_len, int kv_dim, hipStream_t stream)
+    {
+        if (!d_K_cache || !d_V_cache || !d_K_new || !d_V_new || !d_head || !d_count ||
+            !stream || max_seq_len <= 0 || kv_dim <= 0)
+            return;
+        hipLaunchKernelGGL(ring_append_dynamic_and_advance_m1_kernel<float>,
+                           dim3(1), dim3(BLOCK_SIZE), 0, stream,
+                           d_K_cache, d_V_cache, d_K_new, d_V_new,
+                           d_head, d_count, d_append_count, max_seq_len, kv_dim);
+    }
+
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_fp16(
+        _Float16 *d_K_cache, _Float16 *d_V_cache,
+        const _Float16 *d_K_new, const _Float16 *d_V_new,
+        int *d_head, int *d_count, const int *d_append_count,
+        int max_seq_len, int kv_dim, hipStream_t stream)
+    {
+        if (!d_K_cache || !d_V_cache || !d_K_new || !d_V_new || !d_head || !d_count ||
+            !stream || max_seq_len <= 0 || kv_dim <= 0)
+            return;
+        hipLaunchKernelGGL(ring_append_dynamic_and_advance_m1_kernel<_Float16>,
+                           dim3(1), dim3(BLOCK_SIZE), 0, stream,
+                           d_K_cache, d_V_cache, d_K_new, d_V_new,
+                           d_head, d_count, d_append_count, max_seq_len, kv_dim);
+    }
+
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_bf16(
+        hip_bfloat16 *d_K_cache, hip_bfloat16 *d_V_cache,
+        const hip_bfloat16 *d_K_new, const hip_bfloat16 *d_V_new,
+        int *d_head, int *d_count, const int *d_append_count,
+        int max_seq_len, int kv_dim, hipStream_t stream)
+    {
+        if (!d_K_cache || !d_V_cache || !d_K_new || !d_V_new || !d_head || !d_count ||
+            !stream || max_seq_len <= 0 || kv_dim <= 0)
+            return;
+        hipLaunchKernelGGL(ring_append_dynamic_and_advance_m1_kernel<hip_bfloat16>,
+                           dim3(1), dim3(BLOCK_SIZE), 0, stream,
+                           d_K_cache, d_V_cache, d_K_new, d_V_new,
+                           d_head, d_count, d_append_count, max_seq_len, kv_dim);
+    }
+
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_q8_1(
+        Q8_1Block *d_K_cache, Q8_1Block *d_V_cache,
+        const Q8_1Block *d_K_new, const Q8_1Block *d_V_new,
+        int *d_head, int *d_count, const int *d_append_count,
+        int max_seq_len, int kv_blocks, hipStream_t stream)
+    {
+        if (!d_K_cache || !d_V_cache || !d_K_new || !d_V_new || !d_head || !d_count ||
+            !stream || max_seq_len <= 0 || kv_blocks <= 0)
+            return;
+        hipLaunchKernelGGL(ring_append_dynamic_and_advance_m1_kernel<Q8_1Block>,
+                           dim3(1), dim3(BLOCK_SIZE), 0, stream,
+                           d_K_cache, d_V_cache, d_K_new, d_V_new,
+                           d_head, d_count, d_append_count, max_seq_len, kv_blocks);
     }
 
     extern "C" void hip_kv_sequence_state_advance(
