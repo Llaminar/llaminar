@@ -26,6 +26,7 @@
 
 #include "multimodal/ImageIO.h"
 #include "app/modes/ChatCompletionHandler.h"
+#include "app/modes/ImagePrefixLogitsRecorder.h"
 #include "app/modes/MoEMovementLedgerJson.h"
 #include "app/modes/PrefixMovementJson.h"
 #include "execution/runner/IOrchestrationRunner.h"
@@ -39,12 +40,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <set>
 #include <sstream>
 #include <iomanip>
 #include <string_view>
@@ -150,6 +155,10 @@ namespace llaminar2
             BudgetGuard guard{runner};
             return runner.decodeStep();
         }
+
+        using ImagePrefixLogitsRecorder = llaminar2::detail::ImagePrefixLogitsRecorderT<
+            SnapshotInfo,
+            std::function<SnapshotInfo(const std::string &)>>;
 
         class RequestCacheCleanup
         {
@@ -1556,6 +1565,9 @@ namespace llaminar2
         // Decode loop
         std::string content;
         std::string reasoning_content;
+        // Opt-in LM_HEAD logits recorder (env-gated; inactive in ordinary serving).
+        ImagePrefixLogitsRecorder image_prefix_logits_recorder(
+            [this](const std::string &key) { return runner_.getSnapshotWithShape(key); });
         // Allocate only for an explicitly requested terminal observation. The
         // runner already publishes these IDs for ordinary text output; keeping
         // them requires no extra device transfer or speculative-state access.
@@ -1759,6 +1771,14 @@ namespace llaminar2
                 }
 
                 completion_tokens++;
+                if (image_prefix_logits_recorder.active())
+                {
+                    // The logits that SELECTED this token were computed with
+                    // exactly prompt_tokens + (position-1) input rows; record
+                    // that history length, not any later state.
+                    image_prefix_logits_recorder.record(
+                        completion_tokens, prompt_tokens, next_token);
+                }
                 const auto part = splitter.process(token_text);
                 append_output(part);
                 if (thinking_budget_active && !thinking_end_tag.empty() &&

@@ -20413,6 +20413,15 @@ add_v2_test(V2_Integration_QwenRevisionChatTemplate
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_QwenRevisionChatTemplate)
 
+add_executable(v2_test_image_prefix_logits_recorder
+    unit/app/modes/Test__ImagePrefixLogitsRecorder.cpp)
+target_include_directories(v2_test_image_prefix_logits_recorder PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_image_prefix_logits_recorder llaminar2_core GTest::gtest GTest::gtest_main GTest::gmock)
+add_v2_test(V2_Unit_ImagePrefixLogitsRecorder
+    COMMAND $<TARGET_FILE:v2_test_image_prefix_logits_recorder>
+    LABELS "V2;Unit;Server;ChatCompletion;Diagnostic;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+
 add_executable(v2_test_chat_completion_handler unit/app/modes/Test__ChatCompletionHandler.cpp)
 target_include_directories(v2_test_chat_completion_handler PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}  # For tests/v2/mocks/ include path
