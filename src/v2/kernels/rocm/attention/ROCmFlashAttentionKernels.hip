@@ -2477,7 +2477,7 @@ namespace
 
         const int partial_idx = (batch_idx * n_heads + head_idx) * num_splits + split_idx;
 
-        // Handle empty splits
+        // Handle empty splits (Split-Major coalesced O_partial layout: [partial_idx * head_dim + d])
         if (kv_start >= kv_len_runtime)
         {
             if (tid == 0)
@@ -2485,67 +2485,67 @@ namespace
                 m_partial[partial_idx] = -FLT_MAX;
                 l_partial[partial_idx] = 0.0f;
             }
+            float *O_split_out = O_partial + static_cast<size_t>(partial_idx) * head_dim;
             for (int d = tid * 2;
                  active_thread && d + 1 < head_dim;
                  d += logical_threads * 2)
             {
-                const int base = (batch_idx * n_heads + head_idx) * head_dim;
-                const int idx0 = (base + d + 0) * num_splits + split_idx;
-                const int idx1 = (base + d + 1) * num_splits + split_idx;
-                O_partial[idx0] = 0.0f;
-                O_partial[idx1] = 0.0f;
+                O_split_out[d + 0] = 0.0f;
+                O_split_out[d + 1] = 0.0f;
             }
             for (int d = (head_dim & ~1) + tid;
                  active_thread && d < head_dim;
                  d += logical_threads)
             {
-                const int base = (batch_idx * n_heads + head_idx) * head_dim;
-                const int idx = (base + d) * num_splits + split_idx;
-                O_partial[idx] = 0.0f;
+                O_split_out[d] = 0.0f;
             }
             return;
         }
 
         // Load Q into LDS (all threads cooperate)
-        // FP16 KV path: store Q as half in LDS (convert once, use many times)
-        // FP32/BF16/Q8_1 paths store Q as float in LDS so BF16 and Q8_1
-        // dequantization retains the scalar FP32 decode arithmetic contract.
+        // FP16 + HEAD_DIM == 256 loads Q directly into lane registers (zero LDS, zero barrier!).
+        // Other FP16 shapes store Q as half in LDS; FP32/BF16/Q8_1 store Q as float in LDS.
         extern __shared__ char smem[];
         [[maybe_unused]] float *Q_shared = nullptr;
         [[maybe_unused]] __half *Q_shared_h = nullptr;
 
         const float *Q_ptr = Q + (batch_idx * n_heads + head_idx) * head_dim;
+        constexpr bool kDirectRegisterQueryFP16 =
+            (KV_TYPE == KVTypeTag::FP16 && HEAD_DIM == 256);
 
-        if constexpr (KV_TYPE == KVTypeTag::FP16)
+        if constexpr (!kDirectRegisterQueryFP16)
         {
-            // Store Q as FP16 in LDS — eliminates per-KV-position FP32→FP16 conversion
-            // Halves LDS bandwidth for Q reads (4B → 2B per element per lane)
-            Q_shared_h = reinterpret_cast<__half *>(smem);
-            for (int d = tid;
-                 active_thread && d < head_dim;
-                 d += logical_threads)
+            if constexpr (KV_TYPE == KVTypeTag::FP16)
             {
-                Q_shared_h[d] = __float2half(Q_ptr[d]);
+                // Store Q as FP16 in LDS — eliminates per-KV-position FP32→FP16 conversion
+                // Halves LDS bandwidth for Q reads (4B → 2B per element per lane)
+                Q_shared_h = reinterpret_cast<__half *>(smem);
+                for (int d = tid;
+                     active_thread && d < head_dim;
+                     d += logical_threads)
+                {
+                    Q_shared_h[d] = __float2half(Q_ptr[d]);
+                }
             }
+            else
+            {
+                Q_shared = reinterpret_cast<float *>(smem);
+                for (int d = tid * 2;
+                     active_thread && d + 1 < head_dim;
+                     d += logical_threads * 2)
+                {
+                    const float2 qv = reinterpret_cast<const float2 *>(Q_ptr + d)[0];
+                    reinterpret_cast<float2 *>(Q_shared + d)[0] = qv;
+                }
+                for (int d = (head_dim & ~1) + tid;
+                     active_thread && d < head_dim;
+                     d += logical_threads)
+                {
+                    Q_shared[d] = Q_ptr[d];
+                }
+            }
+            __syncthreads();
         }
-        else
-        {
-            Q_shared = reinterpret_cast<float *>(smem);
-            for (int d = tid * 2;
-                 active_thread && d + 1 < head_dim;
-                 d += logical_threads * 2)
-            {
-                const float2 qv = reinterpret_cast<const float2 *>(Q_ptr + d)[0];
-                reinterpret_cast<float2 *>(Q_shared + d)[0] = qv;
-            }
-            for (int d = (head_dim & ~1) + tid;
-                 active_thread && d < head_dim;
-                 d += logical_threads)
-            {
-                Q_shared[d] = Q_ptr[d];
-            }
-        }
-        __syncthreads();
 
         // =====================================================================
         // Thread-local O accumulators — only this lane's output dimensions
@@ -2605,12 +2605,20 @@ namespace
         const char *K_base = reinterpret_cast<const char*>(K_cache) + base_byte_off;
         const char *V_base = reinterpret_cast<const char*>(V_cache) + base_byte_off;
 
-        // LDS publication is complete. Hoist each lane's immutable FP16 query
-        // operands into registers so historical tokens incur no query LDS reads.
-        // The odd-width body retains its original ordered scalar arithmetic.
+        // Hoist each lane's immutable FP16 query operands into registers so
+        // historical tokens incur no query LDS reads. For FP16 HD256 we load
+        // directly from Q_ptr (zero LDS round-trip, bit-identical half2 conversion).
         __half2 query_pair[2]{};
         float query_odd[4]{};
-        if constexpr (KV_TYPE == KVTypeTag::FP16)
+        if constexpr (kDirectRegisterQueryFP16)
+        {
+            const float2 *Q_ptr2 = reinterpret_cast<const float2 *>(Q_ptr);
+            const float2 q0 = Q_ptr2[lane_id];
+            const float2 q1 = Q_ptr2[lane_id + WAVEFRONT_SIZE];
+            query_pair[0] = __halves2half2(__float2half(q0.x), __float2half(q0.y));
+            query_pair[1] = __halves2half2(__float2half(q1.x), __float2half(q1.y));
+        }
+        else if constexpr (KV_TYPE == KVTypeTag::FP16)
         {
             if ((head_dim & 1) == 0)
             {
@@ -2660,13 +2668,22 @@ namespace
                 physical_kv_pos -= ring_capacity;
             const char *K_pos =
                 K_base + physical_kv_pos * row_byte_stride;
+            const char *V_pos =
+                V_base + physical_kv_pos * row_byte_stride;
 
             // Type-dispatched K load + dot product
-            // FP16: half bandwidth, fdot2 for vectorized path (Q→FP16 on the fly)
+            // FP16: half bandwidth, fdot2 for vectorized path; on HD256 issue V loads
+            // immediately behind K so V RTT hides completely behind 6 shuffles + 2 exp2f!
             // Q8_1: inline dequant, ~3.5× BW savings
             // FP32: original vectorized path (float2)
             float partial_dot = 0.0f;
-            if constexpr (KV_TYPE == KVTypeTag::FP16)
+            if constexpr (kDirectRegisterQueryFP16)
+            {
+                const __half2 *K_ptr2 = reinterpret_cast<const __half2 *>(K_pos);
+                partial_dot = __builtin_amdgcn_fdot2(query_pair[0], K_ptr2[lane_id], partial_dot, false);
+                partial_dot = __builtin_amdgcn_fdot2(query_pair[1], K_ptr2[lane_id + WAVEFRONT_SIZE], partial_dot, false);
+            }
+            else if constexpr (KV_TYPE == KVTypeTag::FP16)
             {
                 const __half *Kh = reinterpret_cast<const __half*>(K_pos);
                 if ((head_dim & 1) == 0)
@@ -2754,8 +2771,6 @@ namespace
             // Each lane owns at most four dimensions. Constant accumulator
             // indices avoid runtime register selection for every cached token;
             // all formats retain their original ordered arithmetic.
-            const char *V_pos =
-                V_base + physical_kv_pos * row_byte_stride;
             if constexpr (KV_TYPE == KVTypeTag::FP16)
             {
                 const __half *Vh = reinterpret_cast<const __half*>(V_pos);
@@ -2833,7 +2848,15 @@ namespace
             block_m[wavefront_id] = m_local;
             block_l[wavefront_id] = l_local;
         }
-        if (active_thread && head_dim == 128)
+        if (active_thread && HEAD_DIM == 256)
+        {
+            const int base = wavefront_id * 256;
+            block_O[base + lane_id + 0 * WAVEFRONT_SIZE] = O_lane[0];
+            block_O[base + lane_id + 1 * WAVEFRONT_SIZE] = O_lane[1];
+            block_O[base + lane_id + 2 * WAVEFRONT_SIZE] = O_lane[2];
+            block_O[base + lane_id + 3 * WAVEFRONT_SIZE] = O_lane[3];
+        }
+        else if (active_thread && head_dim == 128)
         {
             const int base = wavefront_id * 128;
             block_O[base + lane_id] = O_lane[0];
@@ -2879,12 +2902,42 @@ namespace
         }
         __syncthreads(); // All threads hit this — wf_scales now visible
 
-        // Parallel output write — wavefront 0 lanes each handle their output dims
+        // Parallel coalesced output write — Split-Major [partial_idx * head_dim + d]
         if (active_thread && wavefront_id == 0)
         {
-            const int base = (batch_idx * n_heads + head_idx) * head_dim;
+            float *O_split_out = O_partial + static_cast<size_t>(partial_idx) * head_dim;
 
-            if (head_dim == 128)
+            if constexpr (HEAD_DIM == 256)
+            {
+                if (num_wavefronts == 4)
+                {
+                    const float ws0 = wf_scales[0], ws1 = wf_scales[1];
+                    const float ws2 = wf_scales[2], ws3 = wf_scales[3];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        const int d = lane_id + k * WAVEFRONT_SIZE;
+                        float sum = ws0 * block_O[0 * 256 + d];
+                        sum += ws1 * block_O[1 * 256 + d];
+                        sum += ws2 * block_O[2 * 256 + d];
+                        sum += ws3 * block_O[3 * 256 + d];
+                        O_split_out[d] = sum;
+                    }
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        const int d = lane_id + k * WAVEFRONT_SIZE;
+                        float sum = 0.0f;
+                        for (int w = 0; w < num_wavefronts; w++)
+                            sum += wf_scales[w] * block_O[w * 256 + d];
+                        O_split_out[d] = sum;
+                    }
+                }
+            }
+            else if (head_dim == 128)
             {
                 float sum0 = 0.0f;
                 float sum1 = 0.0f;
@@ -2912,10 +2965,8 @@ namespace
                     }
                 }
 
-                const int idx0 = (base + lane_id) * num_splits + split_idx;
-                const int idx1 = (base + lane_id + WAVEFRONT_SIZE) * num_splits + split_idx;
-                O_partial[idx0] = sum0;
-                O_partial[idx1] = sum1;
+                O_split_out[lane_id] = sum0;
+                O_split_out[lane_id + WAVEFRONT_SIZE] = sum1;
             }
             else
             {
@@ -2926,8 +2977,7 @@ namespace
                     {
                         sum += wf_scales[w] * block_O[w * head_dim + d];
                     }
-                    const int idx = (base + d) * num_splits + split_idx;
-                    O_partial[idx] = sum;
+                    O_split_out[d] = sum;
                 }
             }
         }
@@ -2939,7 +2989,10 @@ namespace
      * @brief Flash Decoding reduction kernel
      *
      * Combines partial outputs from all splits using stable softmax merge.
+     * @tparam SplitMajor True when O_partial uses coalesced [(batch*n_heads+head)*num_splits + split, d]
+     *         layout (flash_decoding_mi50_kernel); false for dimension-major WMMA verifier partials.
      */
+    template <bool SplitMajor = false>
     __global__ __launch_bounds__(256, 4)
     void flash_decoding_reduce_mi50_kernel(
         const float *__restrict__ O_partial,
@@ -2982,23 +3035,35 @@ namespace
                 .splits;
         const int base_idx = (batch_idx * n_heads + head_idx) * num_splits;
 
-        // Find global max and compute scales
+        // Parallel 32-lane m_max + parallel expf across all splits, preserving exact ascending l_sum FMA order.
         __shared__ float global_l;
         __shared__ float split_scales[32]; // Support up to 32 splits
+        __shared__ float split_l[32];
 
+        if (tid < 32)
+        {
+            const bool active_s = (tid < row_num_splits);
+            const float m_val = active_s ? m_partial[base_idx + tid] : -FLT_MAX;
+            const float l_val = active_s ? l_partial[base_idx + tid] : 0.0f;
+            float m_max = m_val;
+            m_max = fmaxf(m_max, __shfl_xor(m_max, 16, 32));
+            m_max = fmaxf(m_max, __shfl_xor(m_max, 8, 32));
+            m_max = fmaxf(m_max, __shfl_xor(m_max, 4, 32));
+            m_max = fmaxf(m_max, __shfl_xor(m_max, 2, 32));
+            m_max = fmaxf(m_max, __shfl_xor(m_max, 1, 32));
+            if (active_s)
+            {
+                split_scales[tid] = expf(m_val - m_max);
+                split_l[tid] = l_val;
+            }
+        }
+        __syncthreads();
         if (tid == 0)
         {
-            float m_max = -FLT_MAX;
-            for (int s = 0; s < row_num_splits; s++)
-            {
-                m_max = fmaxf(m_max, m_partial[base_idx + s]);
-            }
             float l_sum = 0.0f;
             for (int s = 0; s < row_num_splits; s++)
             {
-                float scale = expf(m_partial[base_idx + s] - m_max);
-                split_scales[s] = scale;
-                l_sum += scale * l_partial[base_idx + s];
+                l_sum += split_scales[s] * split_l[s];
             }
             global_l = l_sum;
         }
@@ -3014,6 +3079,32 @@ namespace
         const int vectorized_elements =
             (output_end - output_begin) & ~1;
 
+        if constexpr (SplitMajor)
+        {
+            if (blockDim.x == 128 && (output_end - output_begin) == 128)
+            {
+                const int d = output_begin + tid;
+                const float *O_split = O_partial + static_cast<size_t>(base_idx) * head_dim + d;
+                float O_sum = 0.0f;
+                int s = 0;
+                for (; s + 3 < row_num_splits; s += 4)
+                {
+                    const float v0 = O_split[static_cast<size_t>(s + 0) * head_dim];
+                    const float v1 = O_split[static_cast<size_t>(s + 1) * head_dim];
+                    const float v2 = O_split[static_cast<size_t>(s + 2) * head_dim];
+                    const float v3 = O_split[static_cast<size_t>(s + 3) * head_dim];
+                    O_sum += split_scales[s + 0] * v0;
+                    O_sum += split_scales[s + 1] * v1;
+                    O_sum += split_scales[s + 2] * v2;
+                    O_sum += split_scales[s + 3] * v3;
+                }
+                for (; s < row_num_splits; ++s)
+                    O_sum += split_scales[s] * O_split[static_cast<size_t>(s) * head_dim];
+                O_out[d] = O_sum * inv_l;
+                return;
+            }
+        }
+
         /*
          * One wave owns each output tile. The scalar softmax merge is
          * intentionally repeated by each tile, while every output component
@@ -3026,13 +3117,41 @@ namespace
             const int d = output_begin + offset;
             float O_sum0 = 0.0f;
             float O_sum1 = 0.0f;
-            const int split_base0 = (head_base + d + 0) * num_splits;
-            const int split_base1 = (head_base + d + 1) * num_splits;
-            for (int s = 0; s < row_num_splits; s++)
+            if constexpr (SplitMajor)
             {
-                const float scale = split_scales[s];
-                O_sum0 += scale * O_partial[split_base0 + s];
-                O_sum1 += scale * O_partial[split_base1 + s];
+                const float *O_split = O_partial + static_cast<size_t>(base_idx) * head_dim + d;
+                const bool aligned2 = ((head_dim & 1) == 0) && ((d & 1) == 0);
+                if (aligned2)
+                {
+                    for (int s = 0; s < row_num_splits; s++)
+                    {
+                        const float scale = split_scales[s];
+                        const float2 ov = *reinterpret_cast<const float2 *>(O_split + static_cast<size_t>(s) * head_dim);
+                        O_sum0 += scale * ov.x;
+                        O_sum1 += scale * ov.y;
+                    }
+                }
+                else
+                {
+                    for (int s = 0; s < row_num_splits; s++)
+                    {
+                        const float scale = split_scales[s];
+                        const float *row_p = O_split + static_cast<size_t>(s) * head_dim;
+                        O_sum0 += scale * row_p[0];
+                        O_sum1 += scale * row_p[1];
+                    }
+                }
+            }
+            else
+            {
+                const int split_base0 = (head_base + d + 0) * num_splits;
+                const int split_base1 = (head_base + d + 1) * num_splits;
+                for (int s = 0; s < row_num_splits; s++)
+                {
+                    const float scale = split_scales[s];
+                    O_sum0 += scale * O_partial[split_base0 + s];
+                    O_sum1 += scale * O_partial[split_base1 + s];
+                }
             }
             reinterpret_cast<float2 *>(O_out + d)[0] = make_float2(O_sum0 * inv_l, O_sum1 * inv_l);
         }
@@ -3042,10 +3161,17 @@ namespace
              d += blockDim.x)
         {
             float O_sum = 0.0f;
-            const int split_base = (head_base + d) * num_splits;
-            for (int s = 0; s < row_num_splits; s++)
+            if constexpr (SplitMajor)
             {
-                O_sum += split_scales[s] * O_partial[split_base + s];
+                const float *O_split = O_partial + static_cast<size_t>(base_idx) * head_dim + d;
+                for (int s = 0; s < row_num_splits; s++)
+                    O_sum += split_scales[s] * O_split[static_cast<size_t>(s) * head_dim];
+            }
+            else
+            {
+                const int split_base = (head_base + d) * num_splits;
+                for (int s = 0; s < row_num_splits; s++)
+                    O_sum += split_scales[s] * O_partial[split_base + s];
             }
             O_out[d] = O_sum * inv_l;
         }
@@ -3589,12 +3715,13 @@ static int launch_decode(
         forced_tpb_present ? *rocm_env.fa_decode_tpb : 0;
 
     // Split-K kernel (type-dispatched via template)
-    // FP16 path stores Q as half in shared memory (halves LDS usage + bandwidth)
+    // FP16 + HD256 loads Q directly into lane registers (0 B dynamic LDS);
+    // other FP16 shapes store Q as half in LDS.
     size_t smem_size;
     if constexpr (KV_TYPE == KVTypeTag::FP16) {
-        smem_size = head_dim * sizeof(__half);
+        smem_size = (head_dim == 256) ? 0u : static_cast<size_t>(head_dim) * sizeof(__half);
     } else {
-        smem_size = head_dim * sizeof(float);
+        smem_size = static_cast<size_t>(head_dim) * sizeof(float);
     }
     const dim3 grid_split(n_heads, num_splits, batch_size);
     constexpr int physical_threads = 256;
@@ -3617,13 +3744,13 @@ static int launch_decode(
         forced_tpb,
         head_start, gqa_n_rep);
 
-    // Reduction kernel (unchanged — operates on FP32 partials only)
+    // Reduction kernel (coalesced Split-Major O_partial layout)
     const int output_tiles = head_dim >= 256 ? 2 : 1;
     dim3 grid_reduce(n_heads, batch_size, output_tiles);
-    dim3 block_reduce(64);
+    dim3 block_reduce(head_dim == 256 ? 128 : 64);
 
     hipLaunchKernelGGL(
-        flash_decoding_reduce_mi50_kernel,
+        flash_decoding_reduce_mi50_kernel<true>,
         grid_reduce, block_reduce, 0, hip_stream,
         O_partial, m_partial, l_partial, O,
         n_heads, head_dim, num_splits,
@@ -3765,7 +3892,7 @@ static int launch_grouped_decode(
         1.0f / sqrtf(static_cast<float>(head_dim));
     const size_t smem_size =
         KV_TYPE == KVTypeTag::FP16
-            ? static_cast<size_t>(head_dim) * sizeof(__half)
+            ? ((head_dim == 256) ? 0u : static_cast<size_t>(head_dim) * sizeof(__half))
             : static_cast<size_t>(head_dim) * sizeof(float);
 
     /* Clear a pre-existing asynchronous launch error before attributing one. */
@@ -3828,10 +3955,13 @@ static int launch_grouped_decode(
 
     const int output_tiles = head_dim >= 256 ? 2 : 1;
     const dim3 reduce_grid(n_heads, row_count, output_tiles);
+    const dim3 reduce_block((!native_verifier && head_dim == 256) ? 128 : 64);
     hipLaunchKernelGGL(
-        flash_decoding_reduce_mi50_kernel,
+        (native_verifier
+             ? flash_decoding_reduce_mi50_kernel<false>
+             : flash_decoding_reduce_mi50_kernel<true>),
         reduce_grid,
-        dim3(64),
+        reduce_block,
         0,
         hip_stream,
         O_partial,
