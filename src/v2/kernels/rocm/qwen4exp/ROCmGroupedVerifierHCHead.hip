@@ -172,15 +172,17 @@ namespace
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            // Phase 2: 15-wave (5 K-groups x 3 col-waves of 30 even cols) Pipe=3 S32 HC_Down!
+            // Phase 2: 15-wave (5 K-groups x 3 col-waves of 30 cols x 2-lane/col = 60 contiguous lanes!) Pipe=3 S32 HC_Down!
             float *lds_terms = reinterpret_cast<float *>(lds_raw + 2880u); // 17 * 87 * 4 = 5,916 B (ends 8,796 B)
             const int pc0 = __builtin_amdgcn_readfirstlane(((bid * 2560) / kGrid) << 1);
             const int pc1 = __builtin_amdgcn_readfirstlane((((bid + 1) * 2560) / kGrid) << 1);
             const int pc_cnt = pc1 - pc0; // 84 or 86 (even-aligned)
             const int wg = __builtin_amdgcn_readfirstlane(wave / 3);
             const int wc = __builtin_amdgcn_readfirstlane(wave - wg * 3);
-            const int pc_loc = wc * 30 + lane;
-            if (wave < 15 && lane < 30 && pc_loc < pc_cnt)
+            const int lc2 = lane >> 1;
+            const int hp2 = lane & 1;
+            const int pc_loc = wc * 30 + lc2;
+            if (wave < 15 && lc2 < 30 && pc_loc < pc_cnt)
             {
                 const int pc = pc0 + pc_loc;
                 const int part = pc / 320;
@@ -190,44 +192,42 @@ namespace
                 const auto r_wp = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_down.quantised.payload));
                 const auto r_ws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(inv.hc.hc_down.quantised.scales));
                 const bool odd = (col & 1) != 0;
-                auto ld = [&](int j, uint4 &w0, uint4 &w1, std::uint32_t &s32) __attribute__((always_inline)) {
+                auto ld = [&](int j, uint4 &wv, std::uint32_t &s32) __attribute__((always_inline)) {
                     const std::uint32_t lin = static_cast<std::uint32_t>(g_blk0 + j) * 320u + static_cast<std::uint32_t>(col);
-                    w0 = fast_cb::loadBufSlc4(r_wp, lin << 5u);
-                    w1 = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | 16u);
+                    wv = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | (static_cast<std::uint32_t>(hp2) << 4u));
                     s32 = fast_cb::loadBufSlc32(r_ws, (lin & ~1u) << 1u);
                 };
                 float acc = 0.0f;
-                auto cs = [&](int j, const uint4 &w0, const uint4 &w1, std::uint32_t s32) __attribute__((always_inline)) {
-                    const int4 a0 = lds_q8_i4[(b_off + j) << 1];
-                    int d = rocm_integer_contract::signedDot4(a0.x, static_cast<int>(w0.x), 0);
-                    d = rocm_integer_contract::signedDot4(a0.y, static_cast<int>(w0.y), d);
-                    d = rocm_integer_contract::signedDot4(a0.z, static_cast<int>(w0.z), d);
-                    d = rocm_integer_contract::signedDot4(a0.w, static_cast<int>(w0.w), d);
-                    const int4 a1 = lds_q8_i4[((b_off + j) << 1) | 1];
-                    d = rocm_integer_contract::signedDot4(a1.x, static_cast<int>(w1.x), d);
-                    d = rocm_integer_contract::signedDot4(a1.y, static_cast<int>(w1.y), d);
-                    d = rocm_integer_contract::signedDot4(a1.z, static_cast<int>(w1.z), d);
-                    d = rocm_integer_contract::signedDot4(a1.w, static_cast<int>(w1.w), d);
-                    const std::uint16_t sv = odd
-                        ? static_cast<std::uint16_t>(s32 >> 16u)
-                        : static_cast<std::uint16_t>(s32 & 0xFFFFu);
-                    const float term = device_native_quantised_contract::singleScaleBlock(
-                        d, __half2float(__ushort_as_half(sv)), lds_sc[b_off + j]);
-                    if (wg == 0)
-                        acc = device_fp32_contract::add(acc, term);
-                    else
-                        lds_terms[((wg << 2) + j - 3) * kDownStride + pc_loc] = term;
+                auto cs = [&](int j, const uint4 &wv, std::uint32_t s32) __attribute__((always_inline)) {
+                    const int4 av = lds_q8_i4[((b_off + j) << 1) | hp2];
+                    int d = rocm_integer_contract::signedDot4(av.x, static_cast<int>(wv.x), 0);
+                    d = rocm_integer_contract::signedDot4(av.y, static_cast<int>(wv.y), d);
+                    d = rocm_integer_contract::signedDot4(av.z, static_cast<int>(wv.z), d);
+                    d = rocm_integer_contract::signedDot4(av.w, static_cast<int>(wv.w), d);
+                    const int dm = pairSumXor1Prefix(d);
+                    if (hp2 == 0)
+                    {
+                        const std::uint16_t sv = odd
+                            ? static_cast<std::uint16_t>(s32 >> 16u)
+                            : static_cast<std::uint16_t>(s32 & 0xFFFFu);
+                        const float term = device_native_quantised_contract::singleScaleBlock(
+                            dm, __half2float(__ushort_as_half(sv)), lds_sc[b_off + j]);
+                        if (wg == 0)
+                            acc = device_fp32_contract::add(acc, term);
+                        else
+                            lds_terms[((wg << 2) + j - 3) * kDownStride + pc_loc] = term;
+                    }
                 };
-                uint4 w0A{}, w1A{}, w0B{}, w1B{}, w0C{}, w1C{};
+                uint4 wA{}, wB{}, wC{};
                 std::uint32_t sA = 0u, sB = 0u, sC = 0u;
-                ld(0, w0A, w1A, sA);
-                ld(1, w0B, w1B, sB);
-                ld(2, w0C, w1C, sC);
-                cs(0, w0A, w1A, sA); ld(3, w0A, w1A, sA);
-                cs(1, w0B, w1B, sB);
-                cs(2, w0C, w1C, sC);
-                cs(3, w0A, w1A, sA);
-                if (wg == 0)
+                ld(0, wA, sA);
+                ld(1, wB, sB);
+                ld(2, wC, sC);
+                cs(0, wA, sA); ld(3, wA, sA);
+                cs(1, wB, sB);
+                cs(2, wC, sC);
+                cs(3, wA, sA);
+                if (wg == 0 && hp2 == 0)
                     lds_terms[pc_loc] = acc;
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -260,7 +260,6 @@ namespace
             const auto *lds_r_i4 = reinterpret_cast<const int4 *>(lds_raw + 320u);
             float *lds_ps = reinterpret_cast<float *>(lds_raw + 640u);
             float *lds_rs = reinterpret_cast<float *>(lds_raw + 704u);
-            float *lds_logits = reinterpret_cast<float *>(lds_raw + 768u); // 4 * 44 * 4 = 704 B (total 1,472 B!)
 
             const int sg = tid >> 5;
             const int wl = tid & 31;
@@ -293,6 +292,7 @@ namespace
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
             // Even-aligned channel partition (`42` or `44` ch/CTA -> 4 col-waves of 12 even cols = 128B aligned!).
+            float *lds_logits = reinterpret_cast<float *>(lds_raw + 768u); // 4 * 44 * 4 = 704 B
             const int ch0 = __builtin_amdgcn_readfirstlane(((bid * (H >> 1)) / kGrid) << 1);
             const int ch1 = __builtin_amdgcn_readfirstlane((((bid + 1) * (H >> 1)) / kGrid) << 1);
             const int n_ch = ch1 - ch0;
