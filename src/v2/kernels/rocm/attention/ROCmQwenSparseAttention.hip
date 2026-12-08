@@ -513,30 +513,21 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
         const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
         const bool use_multi_cta = (select_rows <= 16) && (p.block_capacity >= 2048);
         if (use_multi_cta)
+        {
             rocm_sparse_detail::prepareQueryQ8Kernel<true><<<select_rows, 128, 0, stream>>>(p);
-        else
-            rocm_sparse_detail::prepareQueryQ8Kernel<false><<<select_rows, 128, 0, stream>>>(p);
-        checkLaunch();
-        if (p.terminal_row_only || p.row_capacity == 1)
-        {
-            const int grid_x = (p.block_capacity + 255) / 256;
-            rocm_sparse_detail::screenPoolsQ8SingleRow256<<<grid_x, 256, 0, stream>>>(p);
-        }
-        else if (p.row_capacity <= 32)
-        {
-            constexpr int KChunk = 128;
-            const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
-            rocm_sparse_detail::screenPoolsQ8Tiled16x16<KChunk><<<grid, 256, 0, stream>>>(p);
-        }
-        else
-        {
-            constexpr int KChunk = 256;
-            const dim3 grid((p.row_capacity + 31) / 32, (p.block_capacity + KChunk - 1) / KChunk);
-            rocm_sparse_detail::screenPoolsQ8Tiled32x32<KChunk><<<grid, 256, 0, stream>>>(p);
-        }
-        checkLaunch();
-        if (use_multi_cta)
-        {
+            checkLaunch();
+            if (p.terminal_row_only || p.row_capacity == 1)
+            {
+                const int grid_x = (p.block_capacity + 255) / 256;
+                rocm_sparse_detail::screenPoolsQ8SingleRow256<<<grid_x, 256, 0, stream>>>(p);
+            }
+            else
+            {
+                constexpr int KChunk = 128;
+                const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+                rocm_sparse_detail::screenPoolsQ8Tiled16x16<KChunk><<<grid, 256, 0, stream>>>(p);
+            }
+            checkLaunch();
             const int P = std::min(16, p.block_capacity / 1024);
             const int slice_cap = (p.block_capacity / P) & ~1;
             rocm_sparse_detail::histLo9MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
@@ -548,6 +539,15 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
         }
         else
         {
+            // Phase 2A v2 BF16 prefill / single-CTA lane:
+            // 16x64 uint4 sdot4 + swizzled K-tile grid + LDS-staged branchless BF16 Joint ReLU,
+            // paired 1-to-1 with 10-bit dual BF16 hist + DefIn skip + 16-lane zero-ds_bpermute DPP refine.
+            rocm_sparse_detail::prepareQueryQ8Kernel<false><<<select_rows, 128, 0, stream>>>(p);
+            checkLaunch();
+            constexpr int KChunk = 256;
+            const dim3 grid((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+            rocm_sparse_detail::screenPoolsQ8Tiled16x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+            checkLaunch();
             rocm_sparse_detail::refineAndSelectSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
             checkLaunch();
         }

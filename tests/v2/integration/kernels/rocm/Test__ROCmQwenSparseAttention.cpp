@@ -1818,16 +1818,22 @@ TEST(ROCmQwenSparseAttention, Phase2AInt8Sdot4ExactScreeningBitExactAndAdversari
         }
     };
 
-    // 1) Realistic QFN-calibrated 16K & 64K sweep across M = {1, 8, 16, 33} + M=64 terminal_row_only.
+    // 1) Realistic QFN-calibrated 16K & 64K sweep across decode/MTP (M=1,8,16), partial/full prefill
+    //    (M=17,33,65,512), mixed <=512/>512 ranking boundary inside one 16-row tile, and terminal_row_only.
     struct Regime { const char *name; int rows; int prefix; int cap; bool terminalOnly; };
     const Regime regimes[] = {
-        {"16K_M1",       1, 16380, 16384, false},
-        {"16K_M8",       8, 16372, 16384, false},
-        {"16K_M16",     16, 16364, 16384, false},
-        {"16K_M33",     33, 16348, 16384, false},
-        {"16K_M64_Term",64, 16316, 16384, true},
-        {"64K_M1",       1, 65532, 65536, false},
-        {"64K_M16",     16, 65516, 65536, false},
+        {"16K_M1",                  1, 16380, 16384, false},
+        {"16K_M8",                  8, 16372, 16384, false},
+        {"16K_M16",                16, 16364, 16384, false},
+        {"16K_M17",                17, 16364, 16384, false},
+        {"16K_M33",                33, 16348, 16384, false},
+        {"16K_M512",              512, 15872, 16384, false},
+        {"16K_M64_Term",           64, 16316, 16384, true},
+        {"Mixed_NoRankAndRank_M33",33,  2036,  4096, false},
+        {"64K_M1",                  1, 65532, 65536, false},
+        {"64K_M16",                16, 65516, 65536, false},
+        {"64K_M65",                65, 65468, 65536, false},
+        {"64K_M512",              512, 65024, 65536, false},
     };
     for (const auto &rg : regimes)
     {
@@ -2102,6 +2108,121 @@ TEST(ROCmQwenSparseAttention, Phase2AInt8Sdot4ExactScreeningBitExactAndAdversari
                           0)
                     << "Inline preparePools Q8 record differed from rocmQwenSparseQuantizePoolsRange!";
             }
+        }
+    }
+
+    // 7) Adversarial Witness G (Prefill BF16 single-CTA, rows=20): 100% tied scores across 2048 pools
+    //    forcing >256-per-1024-chunk slow-path sub_j, pending_emit on the final chunk, and repeated compactions.
+    {
+        constexpr int rows = 20, blocks = 2048, cap = blocks * 4, prefix = cap - rows;
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.375f);
+        std::vector<float> hQuery(std::size_t(rows) * 512, 1.0f);
+        runAdversarial("WitnessG_PrefillBF16_100PctTies_2048", rows, prefix, cap, hPools, hQuery, true);
+    }
+
+    // 8) Adversarial Witness H (Prefill BF16 single-CTA, rows=20): heavy DefIn (480 dominant pools with lo16 >> t_H)
+    //    paired with an exact 1-ULP tie at ranks 511/512 to prove DefIn skip never perturbs tie-breaking.
+    {
+        constexpr int rows = 20, blocks = 2048, cap = blocks * 4, prefix = cap - rows;
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.0f);
+        std::vector<float> hQuery(std::size_t(rows) * 512, 0.0f);
+        for (int r = 0; r < rows; ++r)
+            for (int h = 0; h < 4; ++h)
+                for (int d = 0; d < 128; ++d)
+                    hQuery[(r * 4 + h) * 128 + d] = (d & 1) ? 1.0f : -1.0f;
+        const float targetScore = detail::bitsFloat(0x40e74af7u);
+        const float alpha = targetScore * std::sqrt(128.0f) / 512.0f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            const float scale = (b < 480) ? (alpha * 6.0f)
+                              : (b < 511) ? (alpha * 1.3f)
+                              : (b < 514) ? alpha
+                                          : (alpha * 0.25f);
+            for (int d = 0; d < 128; ++d)
+                hPools[std::size_t(b) * 128 + d] = (d & 1) ? scale : -scale;
+        }
+        runAdversarial("WitnessH_PrefillBF16_HeavyDefIn_ExactTie", rows, prefix, cap, hPools, hQuery, true);
+        hPools[std::size_t(513) * 128 + 127] += 1.0e-5f;
+        runAdversarial("WitnessH_PrefillBF16_HeavyDefIn_1ULPFlip", rows, prefix, cap, hPools, hQuery, true);
+    }
+
+    // 9) Adversarial Witness I (Prefill BF16 single-CTA, rows=20): extreme >65504, subnormals, zeros, negative dots.
+    {
+        constexpr int rows = 20, blocks = 2048, cap = blocks * 4, prefix = cap - rows;
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.0f);
+        std::vector<float> hQuery(std::size_t(rows) * 512, 0.0f);
+        for (int r = 0; r < rows; ++r)
+            for (int h = 0; h < 4; ++h)
+                for (int d = 0; d < 128; ++d)
+                    hQuery[(r * 4 + h) * 128 + d] = (d == 0) ? 10.0f : 0.1f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            float *k = hPools.data() + std::size_t(b) * 128;
+            if (b % 8 == 0) { k[0] = 90000.0f; k[1] = 12345.0f; }
+            else if (b % 8 == 1) { k[0] = 1.0e-35f; }
+            else if (b % 8 == 2) { /* all-zero pool */ }
+            else if (b % 8 == 3) { k[0] = -5.0f; }
+            else { k[0] = 0.01f * float(b); k[1] = -0.02f * float(b % 31); }
+        }
+        runAdversarial("WitnessI_PrefillBF16_ExtremeRange", rows, prefix, cap, hPools, hQuery, true);
+    }
+
+    // 10) Adversarial Witness J (Prefill BF16 single-CTA, rowCap=64): large-to-small replay in ONE captured graph.
+    {
+        constexpr int rowCap = 64, cap = 16384, blocks = cap / 4;
+        Fixture ref(rowCap, 16000, cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+        Fixture q8(rowCap, 16000, cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+        std::vector<float> hPools, hQueries;
+        makeQfnCorrelated(hPools, hQueries, blocks, rowCap, 0x55aa33ccu);
+        Buffer<QwenSparsePoolQ8Record> dPoolsQ8(blocks);
+        Buffer<QwenSparseQueryQ8Meta> dQueryMeta(rowCap);
+
+        auto refIdx = ref.indexer;
+        refIdx.pool_selection = QwenSparsePoolSelection::Bounded512_512;
+        auto q8Idx = q8.indexer;
+        q8Idx.pool_selection = QwenSparsePoolSelection::Bounded512_512;
+        q8Idx.pooled_keys_q8 = dPoolsQ8.data;
+        q8Idx.query_q8_meta = dQueryMeta.data;
+
+        LocalCapGraph capQ8(q8.stream);
+        check(hipStreamBeginCapture(q8.stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseIndexer(q8Idx, q8.stream);
+        check(hipStreamEndCapture(q8.stream, &capQ8.graph));
+        assertZeroPrivateMemory(capQ8.graph, "WitnessJ_PrefillBF16_DynamicReplay");
+        check(hipGraphInstantiate(&capQ8.exec, capQ8.graph, nullptr, nullptr, 0));
+
+        const std::vector<std::int32_t> selPoison(ref.selected.size, -55);
+        const std::vector<std::int32_t> cntPoison(ref.count.size, -66);
+        for (const auto [prefix, live] : {
+                 std::pair{16000, 64}, std::pair{2036, 33}, std::pair{16000, 17},
+                 std::pair{16000, 0}, std::pair{16000, 64}})
+        {
+            SCOPED_TRACE(::testing::Message() << "WitnessJ prefix=" << prefix << " live=" << live);
+            ref.pools.upload(hPools.data(), ref.stream);
+            ref.query.upload(hQueries.data(), ref.stream);
+            ref.selected.upload(selPoison.data(), ref.stream);
+            ref.count.upload(cntPoison.data(), ref.stream);
+            ref.replay = {prefix, live, 17};
+            ref.state.upload(&ref.replay, ref.stream);
+
+            q8.pools.upload(hPools.data(), q8.stream);
+            q8.query.upload(hQueries.data(), q8.stream);
+            q8.selected.upload(selPoison.data(), q8.stream);
+            q8.count.upload(cntPoison.data(), q8.stream);
+            q8.replay = {prefix, live, 17};
+            q8.state.upload(&q8.replay, q8.stream);
+            rocmQwenSparseQuantizePoolsRange(q8.pools.data, dPoolsQ8.data, 0, blocks, q8.stream);
+            check(hipStreamSynchronize(ref.stream));
+            check(hipStreamSynchronize(q8.stream));
+
+            rocmQwenSparseIndexer(refIdx, ref.stream);
+            check(hipStreamSynchronize(ref.stream));
+            capQ8.launch();
+
+            const auto sRef = ref.selected.download(ref.stream), sQ8 = q8.selected.download(q8.stream);
+            const auto cRef = ref.count.download(ref.stream), cQ8 = q8.count.download(q8.stream);
+            ASSERT_EQ(std::memcmp(sRef.data(), sQ8.data(), sRef.size() * sizeof(std::int32_t)), 0);
+            ASSERT_EQ(std::memcmp(cRef.data(), cQ8.data(), cRef.size() * sizeof(std::int32_t)), 0);
         }
     }
 }
