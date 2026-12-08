@@ -40,4 +40,24 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             ? reinterpret_cast<const void *>(groupedVerifierGDNCompact8FastKernel<8, true>)
             : reinterpret_cast<const void *>(groupedVerifierGDNCompact8FastKernel<8, false>);
     }
+
+    const void *getGDNVerifierCompact16Q8FastKernel(bool ab_is_fp16) noexcept
+    {
+        return ab_is_fp16
+            ? reinterpret_cast<const void *>(groupedVerifierGDNCompact16FastKernel<19, true>)
+            : reinterpret_cast<const void *>(groupedVerifierGDNCompact16FastKernel<19, false>);
+    }
+
+    const void *getGDNVerifierCompact16Q8FastQ8ABKernel() noexcept
+    {
+        return reinterpret_cast<const void *>(
+            groupedVerifierGDNCompact16FastKernel<19, false, 19, 19, GDNFastABMode::Q8_0>);
+    }
+
+    const void *getGDNVerifierCompact16Q6KFastKernel(bool ab_is_fp16) noexcept
+    {
+        return ab_is_fp16
+            ? reinterpret_cast<const void *>(groupedVerifierGDNCompact16FastKernel<8, true>)
+            : reinterpret_cast<const void *>(groupedVerifierGDNCompact16FastKernel<8, false>);
+    }
 } // namespace llaminar2::rocm::grouped_verifier_gdn::detail

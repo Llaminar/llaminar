@@ -23,6 +23,10 @@ namespace detail
     const void *getGDNVerifierCompact8Q8FastQ8ABKernel() noexcept;
     const void *getGDNVerifierCompact8Q6KFastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact8Q5Q6FastKernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact16Q8FastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact16Q8FastQ8ABKernel() noexcept;
+    const void *getGDNVerifierCompact16Q6KFastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact16Q5Q6FastKernel(int out, bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ5(int qkv, int z, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ4(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardGen() noexcept;
@@ -222,6 +226,41 @@ hipError_t prepareROCmGroupedVerifierGDN(
                 }
             }
         }
+    }
+    else if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
+             bound.row_capacity >= 9 && bound.row_capacity <= 16 &&
+             bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
+             bound.hc.hc_down.quantised.codebook_id == 19 &&
+             bound.hc.hc_up.quantised.codebook_id == 19 &&
+             bound.hc.hc_down.k_partitions == 16 &&
+             bound.hc.read_logits_out == nullptr &&
+             bound.tree_metadata == nullptr &&
+             bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
+             bound.w_qkv.k_partitions == 16 &&
+             bound.w_z.k_partitions == 16 &&
+             bound.w_out.k_partitions == 16 &&
+             compact8AbOk(bound.w_a) &&
+             compact8AbOk(bound.w_b) &&
+             bound.w_a.encoding == bound.w_b.encoding)
+    {
+        const int qkv_cb = bound.w_qkv.quantised.codebook_id;
+        const int z_cb = bound.w_z.quantised.codebook_id;
+        const int out_cb = bound.w_out.quantised.codebook_id;
+        const bool ab_float =
+            (bound.w_a.encoding == WeightEncoding::FP16 || bound.w_a.encoding == WeightEncoding::FP32);
+        const bool ab_fp16 = (bound.w_a.encoding == WeightEncoding::FP16);
+        const bool ab_q8 = (bound.w_a.encoding == WeightEncoding::NativeQuantised);
+        const void *fast16_fn = nullptr;
+        if (ab_float && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
+            fast16_fn = detail::getGDNVerifierCompact16Q8FastKernel(ab_fp16);
+        else if (ab_q8 && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
+            fast16_fn = detail::getGDNVerifierCompact16Q8FastQ8ABKernel();
+        else if (ab_float && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
+            fast16_fn = detail::getGDNVerifierCompact16Q6KFastKernel(ab_fp16);
+        else if (ab_float && qkv_cb == 7 && z_cb == 8 && (out_cb == 19 || out_cb == 7))
+            fast16_fn = detail::getGDNVerifierCompact16Q5Q6FastKernel(out_cb, ab_fp16);
+        if (fast16_fn)
+            fn = fast16_fn;
     }
 
     int max_blocks_per_cu = 0;

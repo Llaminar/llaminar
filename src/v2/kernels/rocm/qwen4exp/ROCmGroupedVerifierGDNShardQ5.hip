@@ -41,4 +41,21 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         }
         return nullptr;
     }
+
+    const void *getGDNVerifierCompact16Q5Q6FastKernel(int out, bool ab_is_fp16) noexcept
+    {
+        if (out == 19)
+        {
+            return ab_is_fp16
+                ? reinterpret_cast<const void *>(groupedVerifierGDNCompact16FastKernel<7, true, 8, 19>)
+                : reinterpret_cast<const void *>(groupedVerifierGDNCompact16FastKernel<7, false, 8, 19>);
+        }
+        if (out == 7)
+        {
+            return ab_is_fp16
+                ? reinterpret_cast<const void *>(groupedVerifierGDNCompact16FastKernel<7, true, 8, 7>)
+                : reinterpret_cast<const void *>(groupedVerifierGDNCompact16FastKernel<7, false, 8, 7>);
+        }
+        return nullptr;
+    }
 } // namespace llaminar2::rocm::grouped_verifier_gdn::detail
