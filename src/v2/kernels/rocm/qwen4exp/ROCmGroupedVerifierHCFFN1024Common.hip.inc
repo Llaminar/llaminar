@@ -172,28 +172,52 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         std::size_t blk_off) noexcept
     {
         float maximum = fabsf(val);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        maximum = fmaxf(maximum, __uint_as_float(static_cast<unsigned>(
+            __builtin_amdgcn_mov_dpp(static_cast<int>(__float_as_uint(maximum)), 0xB1, 0xF, 0xF, true))));
+        maximum = fmaxf(maximum, __uint_as_float(static_cast<unsigned>(
+            __builtin_amdgcn_mov_dpp(static_cast<int>(__float_as_uint(maximum)), 0x4E, 0xF, 0xF, true))));
+        maximum = fmaxf(maximum, swizzleXorFloat1024<4>(maximum));
+        maximum = fmaxf(maximum, swizzleXorFloat1024<8>(maximum));
+        maximum = fmaxf(maximum, swizzleXorFloat1024<16>(maximum));
+#else
         maximum = fmaxf(maximum, swizzleXorFloat1024<16>(maximum));
         maximum = fmaxf(maximum, swizzleXorFloat1024<8>(maximum));
         maximum = fmaxf(maximum, swizzleXorFloat1024<4>(maximum));
         maximum = fmaxf(maximum, swizzleXorFloat1024<2>(maximum));
         maximum = fmaxf(maximum, swizzleXorFloat1024<1>(maximum));
+#endif
         const float scale = fastCanonicalQ8Scale(maximum);
         const int q = rocm::decode_equivalent::quantizeQ8FromScale(val, scale);
         const unsigned q0 = static_cast<unsigned>(q) & 0xFFu;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        const unsigned q1 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(q, 0xB1, 0xF, 0xF, true)) & 0xFFu;
+        const unsigned q2 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(q, 0x4E, 0xF, 0xF, true)) & 0xFFu;
+        const unsigned q3 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(q, 0x1B, 0xF, 0xF, true)) & 0xFFu;
+#else
         const unsigned q1 = static_cast<unsigned>(swizzleXorInt1024<1>(q)) & 0xFFu;
         const unsigned q2 = static_cast<unsigned>(swizzleXorInt1024<2>(q)) & 0xFFu;
         const unsigned q3 = static_cast<unsigned>(swizzleXorInt1024<3>(q)) & 0xFFu;
+#endif
         if ((threadIdx.x & 3u) == 0u)
         {
             const unsigned packed = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
             *reinterpret_cast<unsigned *>(dst_q8 + elem_off) = packed;
         }
         int sum = q;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        sum += __builtin_amdgcn_mov_dpp(sum, 0xB1, 0xF, 0xF, true);
+        sum += __builtin_amdgcn_mov_dpp(sum, 0x4E, 0xF, 0xF, true);
+        sum += swizzleXorInt1024<4>(sum);
+        sum += swizzleXorInt1024<8>(sum);
+        sum += swizzleXorInt1024<16>(sum);
+#else
         sum += swizzleXorInt1024<16>(sum);
         sum += swizzleXorInt1024<8>(sum);
         sum += swizzleXorInt1024<4>(sum);
         sum += swizzleXorInt1024<2>(sum);
         sum += swizzleXorInt1024<1>(sum);
+#endif
         if ((threadIdx.x & 31u) == 0u)
             dst_meta[blk_off] = make_float2(scale, static_cast<float>(sum));
     }
@@ -948,14 +972,13 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
      *
      * Must be entered uniformly by all 16 waves of the CTA (`workgroupJoin<LDSOnly>()` inside);
      * `waves 4..15` execute `aux_waves_fn()` concurrently with Step 1 (e.g. 12-wave `stageMixedAndIQToLds`).
-     * Preserves the EXACT 4-wave64 reduction tree of `selectExact512Wave1PerRow` bit-for-bit:
-     *   - Wave `w` (`0..3`) owns experts `w*64 + lane` and `(w+4)*64 + lane` -> `(0.0f + e0) + e1`
-     *     per lane followed by `rocm_moe_wave_reduce_sum_f32` matches `s0..s3` 0-ULP!
-     *   - Each of the 4 waves selects its exact local top-`top_k` (`2` registers/lane, zero `k[0..7]`
-     *     rescanning!) -> `4 * top_k <= 40` candidates merged in 1 wave (`wave 0`) with exact lowest-ID
-     *     tie-breaking and exact ascending `sel_sum` accumulation.
+     * Exact threshold candidate compaction: since `max_i p_i == inv_sum` whenever `sum > 0`, pruning to
+     * `S = { e : key(p_e) >= key(inv_sum) - (5 << 23) }` guarantees every element outside `S` is strictly
+     * smaller than all `|S|` elements inside `S`. Whenever `top_k <= |S| <= 64`, all `|S|` candidates compact
+     * in 1 pass (`10` merge rounds instead of `20`!); otherwise falls back to exact 4-wave per-wave top-K merge,
+     * preserving 0-ULP bit-identity across every possible logit distribution.
      *
-     * Requires `lds_scratch >= 128` uint32s (`512 B`, disjoint from `lds_slot_eid`).
+     * Requires `lds_scratch >= 144` uint32s (`576 B`).
      */
     template <typename AuxWavesFn>
     __device__ __forceinline__ void selectExact512Wave4PerRow(
@@ -963,11 +986,12 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         int row,
         int top_k,
         bool norm_topk_prob,
+        const std::uint8_t *local_mask_ptr,
         float *routing_indices_out,
         float *routing_weights_out,
         std::int32_t *slot_eid,
         float *slot_wt,
-        std::int32_t *lds_slot_eid,
+        std::uint8_t *slot_loc,
         std::uint32_t *lds_scratch,
         AuxWavesFn &&aux_waves_fn) noexcept
     {
@@ -976,8 +1000,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         const unsigned lane = tid & 63u;
         float *lds_max = reinterpret_cast<float *>(lds_scratch);         // [0..3]
         float *lds_sum = reinterpret_cast<float *>(lds_scratch + 4u);    // [4..7]
-        std::uint32_t *lds_cand_k = lds_scratch + 8u;                    // [8..71]   (up to 4 * 16)
-        std::uint32_t *lds_cand_eid = lds_scratch + 72u;                 // [72..135] (up to 4 * 16)
+        std::uint32_t *lds_cnt = lds_scratch + 8u;                       // [8..11]
+        std::uint32_t *lds_cand_k = lds_scratch + 16u;                   // [16..79]  (64)
+        std::uint32_t *lds_cand_eid = lds_scratch + 80u;                 // [80..143] (64)
 
         float v0 = 0.0f, v1 = 0.0f;
         if (wave < 4)
@@ -1006,6 +1031,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         }
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
+        unsigned k0 = 0u, k1 = 0u, thresh = 0u;
+        unsigned long long m0 = 0ull, m1 = 0ull;
+        std::uint32_t c0 = 0u;
         if (wave < 4)
         {
             const float s_in = (lane < 4u) ? lds_sum[lane] : 0.0f;
@@ -1015,57 +1043,95 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             const float p1 = e1 * inv_sum;
             if (__builtin_expect(__ballot((p0 != p0) || (p1 != p1)) != 0ull, 0))
                 __builtin_trap();
-            unsigned k0 = router_native::orderedRouteKey32(p0);
-            unsigned k1 = router_native::orderedRouteKey32(p1);
+            k0 = router_native::orderedRouteKey32(p0);
+            k1 = router_native::orderedRouteKey32(p1);
+            const unsigned max_k = router_native::orderedRouteKey32(inv_sum);
+            thresh = (max_k > (5u << 23u)) ? (max_k - (5u << 23u)) : 0u;
+            m0 = __ballot(k0 >= thresh);
+            m1 = __ballot(k1 >= thresh);
+            c0 = __popcll(m0);
+            if (lane == 0u)
+                lds_cnt[wave] = c0 + __popcll(m1);
+        }
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+        std::uint32_t tot = 0u;
+        bool use_pruned = false;
+        if (wave < 4)
+        {
+            const std::uint32_t n0 = lds_cnt[0], n1 = lds_cnt[1], n2 = lds_cnt[2], n3 = lds_cnt[3];
+            tot = n0 + n1 + n2 + n3;
+            use_pruned = (tot >= static_cast<std::uint32_t>(top_k)) && (tot <= 64u);
             const unsigned id0 = (static_cast<unsigned>(wave) << 6u) | lane;
             const unsigned id1 = (static_cast<unsigned>(wave + 4) << 6u) | lane;
-            bool pick1 = (k1 > k0);
-            unsigned bk = pick1 ? k1 : k0;
-            unsigned bid_l = pick1 ? id1 : id0;
-            unsigned my_ck = 0u;
-            unsigned my_ceid = 1024u;
-#pragma unroll 1
-            for (int slot = 0; slot < top_k; ++slot)
+            if (__builtin_expect(use_pruned, 1))
             {
-                const unsigned best_k = waveMaxU32Fast(bk);
-                const unsigned long long hit_mask = __ballot(bk == best_k);
-                unsigned win_eid;
-                if (__builtin_expect((hit_mask & (hit_mask - 1ull)) == 0ull, 1))
+                const std::uint32_t w_off =
+                    (wave == 0) ? 0u : ((wave == 1) ? n0 : ((wave == 2) ? (n0 + n1) : (n0 + n1 + n2)));
+                const unsigned long long below = (1ull << lane) - 1ull;
+                if (k0 >= thresh)
                 {
-                    const unsigned wl0 = static_cast<unsigned>(__ffsll(static_cast<long long>(hit_mask)) - 1);
-                    win_eid = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(bid_l), static_cast<int>(wl0)));
+                    const std::uint32_t pos = w_off + __popcll(m0 & below);
+                    lds_cand_k[pos] = k0;
+                    lds_cand_eid[pos] = id0;
                 }
-                else
+                if (k1 >= thresh)
                 {
-                    const unsigned cand_eid = (bk == best_k) ? bid_l : 1024u;
-                    win_eid = ~waveMaxU32Fast(~cand_eid);
-                }
-                if (lane == (win_eid & 63u))
-                {
-                    if (win_eid == id0) k0 = 0u;
-                    else k1 = 0u;
-                    const bool p1_now = (k1 > k0);
-                    bk = p1_now ? k1 : k0;
-                    bid_l = p1_now ? id1 : id0;
-                }
-                if (lane == static_cast<unsigned>(slot))
-                {
-                    my_ck = best_k;
-                    my_ceid = win_eid;
+                    const std::uint32_t pos = w_off + c0 + __popcll(m1 & below);
+                    lds_cand_k[pos] = k1;
+                    lds_cand_eid[pos] = id1;
                 }
             }
-            if (static_cast<int>(lane) < top_k)
+            else
             {
-                const int out_idx = wave * top_k + static_cast<int>(lane);
-                lds_cand_k[out_idx] = my_ck;
-                lds_cand_eid[out_idx] = my_ceid;
+                bool pick1 = (k1 > k0);
+                unsigned bk = pick1 ? k1 : k0;
+                unsigned bid_l = pick1 ? id1 : id0;
+                unsigned my_ck = 0u;
+                unsigned my_ceid = 1024u;
+#pragma unroll 1
+                for (int slot = 0; slot < top_k; ++slot)
+                {
+                    const unsigned best_k = waveMaxU32Fast(bk);
+                    const unsigned long long hit_mask = __ballot(bk == best_k);
+                    unsigned win_eid;
+                    if (__builtin_expect((hit_mask & (hit_mask - 1ull)) == 0ull, 1))
+                    {
+                        const unsigned wl0 = static_cast<unsigned>(__ffsll(static_cast<long long>(hit_mask)) - 1);
+                        win_eid = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(bid_l), static_cast<int>(wl0)));
+                    }
+                    else
+                    {
+                        const unsigned cand_eid = (bk == best_k) ? bid_l : 1024u;
+                        win_eid = ~waveMaxU32Fast(~cand_eid);
+                    }
+                    if (lane == (win_eid & 63u))
+                    {
+                        if (win_eid == id0) k0 = 0u;
+                        else k1 = 0u;
+                        const bool p1_now = (k1 > k0);
+                        bk = p1_now ? k1 : k0;
+                        bid_l = p1_now ? id1 : id0;
+                    }
+                    if (lane == static_cast<unsigned>(slot))
+                    {
+                        my_ck = best_k;
+                        my_ceid = win_eid;
+                    }
+                }
+                if (static_cast<int>(lane) < top_k)
+                {
+                    const int out_idx = wave * top_k + static_cast<int>(lane);
+                    lds_cand_k[out_idx] = my_ck;
+                    lds_cand_eid[out_idx] = my_ceid;
+                }
             }
         }
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
         if (wave == 0)
         {
-            const unsigned n_cand = static_cast<unsigned>(top_k << 2);
+            const unsigned n_cand = use_pruned ? tot : static_cast<unsigned>(top_k << 2);
             unsigned ck = (lane < n_cand) ? lds_cand_k[lane] : 0u;
             unsigned ceid = (lane < n_cand) ? lds_cand_eid[lane] : 1024u;
             int my_eid = 0;
@@ -1109,9 +1175,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 routing_weights_out[slot] = my_wt;
                 slot_eid[slot] = my_eid;
                 slot_wt[slot] = my_wt;
-                lds_slot_eid[slot] = my_eid;
+                slot_loc[slot] = (local_mask_ptr[my_eid] != 0u) ? std::uint8_t{1} : std::uint8_t{0};
             }
         }
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
     }
 #endif
 
