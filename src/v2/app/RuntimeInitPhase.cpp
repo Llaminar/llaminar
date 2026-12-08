@@ -454,33 +454,6 @@ namespace llaminar2
                 // the callback empty and never enter this branch.
                 if (pre_initialize)
                     pre_initialize(*runner);
-                // Opt-in image-prefix logits diagnostic: declare snapshot
-                // topology before the runner admits graphics families and
-                // restrict copying to the terminal vocabulary stage. This is
-                // the same existing diagnostic boundary used by parity
-                // collection; without the env no branch is entered and the
-                // ordinary serving topology is unchanged.
-                if (const char *keys = std::getenv("LLAMINAR_IMAGE_PREFIX_LOGITS_KEYS"))
-                {
-                    std::vector<std::string> filter;
-                    std::istringstream input(keys);
-                    for (std::string key; std::getline(input, key, ',');)
-                    {
-                        if (!key.empty())
-                            filter.push_back(key);
-                    }
-                    if (filter.empty() ||
-                        !runner->setSnapshotMemoryCapacity(
-                            GraphSnapshotMemoryCapacity{
-                                .per_accelerator_bytes = 3ull << 30}))
-                    {
-                        throw std::runtime_error(
-                            "Failed to admit image-prefix logits snapshot capacity");
-                    }
-                    runner->setSnapshotCaptureFilter(filter);
-                    runner->enableSnapshotCapture(
-                        std::getenv("LLAMINAR_IMAGE_PREFIX_LOGITS_DIR"));
-                }
                 return true;
             });
             if (config.dry_run)

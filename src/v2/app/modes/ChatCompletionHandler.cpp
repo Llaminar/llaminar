@@ -156,9 +156,14 @@ namespace llaminar2
             return runner.decodeStep();
         }
 
-        using ImagePrefixLogitsRecorder = llaminar2::detail::ImagePrefixLogitsRecorderT<
-            SnapshotInfo,
-            std::function<SnapshotInfo(const std::string &)>>;
+        // Opt-in per-step main-logits recorder: reads the exact row the
+        // device sampler consumed through the runner's authenticated host
+        // logits join, before the next forward reuses the buffer. Inert
+        // without LLAMINAR_IMAGE_PREFIX_LOGITS_DIR.
+        using ImagePrefixLogitsRecorder =
+            llaminar2::detail::ImagePrefixLogitsRecorderT<
+                std::function<const float *()>,
+                std::function<int()>>;
 
         class RequestCacheCleanup
         {
@@ -1565,9 +1570,14 @@ namespace llaminar2
         // Decode loop
         std::string content;
         std::string reasoning_content;
-        // Opt-in LM_HEAD logits recorder (env-gated; inactive in ordinary serving).
+        // Opt-in per-step logits recorder (env-gated; inactive in ordinary serving).
+        // The provider reads the same main-logits row the GPU sampler just
+        // consumed: it is joined through the authenticated host publication
+        // with the exact producer event, and remains valid until the next
+        // forward overwrites the buffer.
         ImagePrefixLogitsRecorder image_prefix_logits_recorder(
-            [this](const std::string &key) { return runner_.getSnapshotWithShape(key); });
+            [this]() { return runner_.lastLogits(); },
+            [this]() { return runner_.vocabSize(); });
         // Allocate only for an explicitly requested terminal observation. The
         // runner already publishes these IDs for ordinary text output; keeping
         // them requires no extra device transfer or speculative-state access.
@@ -1775,9 +1785,21 @@ namespace llaminar2
                 {
                     // The logits that SELECTED this token were computed with
                     // exactly prompt_tokens + (position-1) input rows; record
-                    // that history length, not any later state.
-                    image_prefix_logits_recorder.record(
+                    // that history length, not any later state. The row is read
+                    // here, before the next decodeStep can reuse the logits
+                    // buffer, and authenticated by the recorder's argmax
+                    // negative control.
+                    const auto verdict = image_prefix_logits_recorder.record(
                         completion_tokens, prompt_tokens, next_token);
+                    if (verdict.recorded && !verdict.valid)
+                    {
+                        LOG_ERROR("[ChatCompletion] Image-prefix logits negative "
+                                  "control failed at position "
+                                  << completion_tokens << " argmax="
+                                  << verdict.argmax << " selected="
+                                  << next_token
+                                  << " row_absent=" << verdict.row_absent);
+                    }
                 }
                 const auto part = splitter.process(token_text);
                 append_output(part);
