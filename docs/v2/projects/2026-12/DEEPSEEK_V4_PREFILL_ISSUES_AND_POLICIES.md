@@ -502,7 +502,7 @@ pattern the three fields do not follow.
 
 | Family | Field today | Truthful member | Bytes | Old key on restore |
 |---|---|---|---|---|
-| H100 device-only counted, all-BF16, no overlay | `counted-hopper-...v1` (all three) | same | SAME | unaffected (byte-identical) |
+| H100 device-only counted, all-BF16, no overlay | `counted-hopper-...v1` (all three) | same | CHANGED (SM-family member fact, §7.8) | wrong hit possible TODAY across SM; after fix: miss |
 | H100 hosted (CPU-tier plan) | `...device-only-v1` shared/query | SAME (family name; member resolved from key-visible plan facts) | SAME | unaffected |
 | Non-Hopper CUDA | `counted-hopper-...v1` | original FP32 members | CHANGED (all three) | wrong hit possible TODAY across SM; after fix: miss |
 | CPU deepseek4 | no fields | no fields | SAME | unaffected |
@@ -516,6 +516,7 @@ came with the 2026-12-06 counted commits (`15c7fc596`, `adb825d29`, `be959e9d6`)
 
 - Producer, device-free, hook covered: `V2_Unit_DeepSeekV4PrefillIdentityMemberFacts` — a fixture (arch, is_cuda, plan absent/CPU-tier/GPU-only, dense/sparse) runs
   through `appendPrefixCacheFingerprintMaterial` (7.1): material carries the hosted-determining fields, identity bytes == member facts.
+- Golden bytes, device-free: `V2_Unit_PrefixCacheFingerprintDeepSeekV4GoldenBytes` — the unaffected family
   hashes to a recorded byte-identical key before and after the change.
 - Producer/consumer, real path: `V2_Integration_DeepSeekV4PrefillArithmeticIdentityH100` — per admitted
   topology (device-only counted, hosted, Q8-mixed): identity members == admitted kernels; needs real H100 +
@@ -533,8 +534,9 @@ came with the 2026-12-06 counted commits (`15c7fc596`, `adb825d29`, `be959e9d6`)
 ### 7.7 Recommendation
 
 The audit supports resolving each field as a versioned family contract from setup-time facts, following the
-head-mix control (7.4). Per family this preserves bytes where the truth matches: H100 device-only
-counted all-BF16 no-overlay and CPU keep their current bytes exactly (per family, not globally). The standard hosted family also keeps bytes: its key is already distinct
+head-mix control (7.4). Per family this preserves bytes where the truth matches: the H100 device-only
+counted no-overlay family gains an SM-family member fact (bytes change, old keys miss, §7.8); CPU
+keeps its bytes exactly. The standard hosted family also keeps bytes: its key is already distinct
 (plan/domain fields) and its member is resolved from key-visible facts, so the literal stays the family
 name (one name per member would change those bytes; not required). New key material is needed only for the un-hashed setup axes — `dense_transfer`, request capacity /
 MTP retained-graph capacity, overlay world size — the only today wrong-hit candidates on the hosted axis,
@@ -543,6 +545,102 @@ models whose mix is not all-BF16. No global
 flush: old keys miss where the truthful member moves, unaffected families keep bytes. No dispatch or
 arithmetic change is proposed.
 
+### 7.8 Reachability and restore directions (M14)
+
+Source + retained receipts only; nothing built or run; nothing cross-device is qualified. Pinned commit
+`ecc5c0420ec9a040c2fc558fa18e871206402f16` (fetched; worktree clean). Receipts read in place under `receipts/`; file/field names and hash prefixes only. Keys:
+`P`=.../orchestrators/DeviceGraphOrchestratorPrefixCache.cpp; `D`=models/deepseek4/DeepSeekV4Graph.cpp;
+`A`=models/deepseek4/DeepSeekV4ResidentAdmission.h; `Q`=models/qwen35moe/Qwen35MoEGraph.cpp; `RC`=execution/config/RuntimeConfig.h; `FFN`=models/qwen35moe/Qwen35MoEGraphFFN.cpp;
+`PPr`=kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttentionProgram.inc; `In`=kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.inc;
+`Lo`=stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp; `MS`=stages/MoEExpertComputeStageOverlay.cpp; `DD`=models/deepseek4/DeepSeekV4DenseCUDADomain.h;
+`HA`=moe/MoEOverlayHostedDispatchArena.cpp; `I`=models/qwen35moe/Qwen35MoEGraphInternal.h; `WS`=loaders/PreparedWeightStore.cpp; `PL`=execution/prefix_cache/PrefixPayloadLayout.cpp;
+`R`=.../orchestrators/DeviceGraphOrchestratorPrefixRestore.cpp; `K`=execution/prefix_cache/DiskPrefixStorageBackend.cpp.
+
+#### Part A: per-participant reachability
+
+| Row | Status | Evidence class | Deciding fact (file:line, quoted) | Computed by |
+|---|---|---|---|
+| A1 serial colocated ticket (control) | PANEL-OBSERVED (topology/path/outputs; member inferred) | OBSERVED: path+topology receipts + bank comparison (below); member: CODE-BASED INFERENCE (FP32); DIRECTLY OBSERVED: NONE | gates pass: `A:33-36`, `A:60-62` `if (world_size != 1 \\|\\| rank != 0 \\|\\| transfer != ...SparseTokenRows) return std::nullopt;`, `A:72-88` StaticOwner single-participant continuation, `Q:1581-1593` | `Lo:980-984` `hosted_ ? ColocatedCPUPostAttention{...}`; shared FP32: `PPr:556-559` `!holds_alternative<ColocatedCPUPostAttention>`; query `OriginalFP32` (`D:875-876`/`In:333-341` not entered) |
+| A2 request capacity > 1 | REJECTED AT ADMISSION | observed: none | `D:714-717` `if (batch_size != 1) throw ... "exactly one request per graph"`; capacity == batch (`InferenceRunnerFactory.cpp:3291`, `OrchestrationRunnerOverlay.cpp:4337` `std::max(1, batch_size)`) | no graph, no archive writer |
+| A3a dense TP (TP2) + MTP/retained capacity | REJECTED AT ADMISSION | observed: none | `D:728-738` gate has `!request \\|\\| ...` → throw "sharded attention requires an ordinary full-depth captured CUDA continuation"; `from` nullopt (`A:33-36`, `RC:1063-1070`) | no TP2 graph under MTP |
+| A3b non-TP + MTP/retained capacity | POSSIBLE / UNPROVED | observed: none | `D:1126-1128` `if (!hosted && !resident && !cuda_prefill_tape_) return;` reachable; missing: runner acceptance evidence/receipt for an MTP-enabled DSV4 prefill family (panel receipts MTP-free) | if reached: base-FFN note; verifier lane resident (`D:1066-1070`) → native packed triplet (`Lo:1024-1046`); tape `D:1138` throws |
+| A4 overlay world>1 / rank!=0 | POSSIBLE / UNPROVED | observed: none | `A:60-62` world/rank gate → not hosted; no admission/execution evidence or receipt for a DSV4 overlay family with a CPU capacity domain on another rank (receipts are world 1) | if reached: base-FFN note + overlay protocol (`FFN:505-508` ParticipantAssigned) |
+| A5 dense transfer | POSSIBLE / UNPROVED | observed: none | `A:60-62` `transfer != SparseTokenRows` → nullopt (`Q:1589-1590`); no dense-family receipt/startup evidence | if reached: base-FFN note + dense overlay channels |
+| A6 GPU-only overlay (no CPU tier) | POSSIBLE / UNPROVED | observed: none | `HA:48-51` `if (topology.cpu_members.empty()) return std::nullopt;` → not hosted; no receipt for a GPU-only overlay family | if reached: base-FFN note + singleton-overlay native lowering (`FFN:447-497`) or ParticipantAssigned |
+| A7 TP2 device-only (control) | PANEL-OBSERVED (topology/path/outputs; member inferred) | OBSERVED: path+topology receipts (both participants, per-device `ffn_sum`/`wo_b_sum` tags) + bank comparison (below); member: CODE-BASED INFERENCE (counted FP64); DIRECTLY OBSERVED: NONE | `D:1102-1123` `hasDenseAttentionTP()` → `lowerPackedPostAttention(... LocalIntermediateShard)`; `D:728-738` `from()`+`admits`; `DD:40-43` one-domain check passes | per participant (both evidenced): `Lo:1121-1126` `LocalIntermediateShard`; `DeviceOnly` (`Lo:980-984`) → shared/query counted FP64 (`PPr:335-337`, `In:333-341`) |
+| A8 TP2 + CPU tier | REJECTED AT ADMISSION | observed: none | `DD:40-43` `if (!plan.usesExpertOverlayAuthority() \\|\\| plan.domains.size() != 1 \\|\\| ...)` throw "requires one unified full-depth tensor-parallel CUDA continuation and expert tier" — a CPU capacity domain is a second domain; also enforced at planning (`TPPPValidator.h:253,324`) | no such graph; not a panel topology |
+
+Base-FFN note (A3b-A6): shared = the stage's three prepared GEMM kernels via `gemmKernel`
+(`MS:248-250`→`WS:659-668` "Phase 8: Direct kernel resolution"), i.e. whichever engine was built for the
+binding's weight kind on that device; no fixed-K FP64 flag on this path (general chain below). Query
+counted FP64 (`D:875-876`→`In:333-341`).
+
+**Evidence, in place** (`b2-queryDevice-be95/frozen-panel/`): `*.path.json` fields `topology`, `captured_cuda_participants` (2 / 1), `cpu_routed_entries` (0 / 23863), `loaded_expert_tiers` (1 / 2); `*.perf.json` — tp2 `full_graph_capture_stage_types` + `stages` tags `layerN_wo_b_sum`/`layerN_local_ffn/ffn_sum` on both CUDA devices; hosted `segmented_graph_capture_stage_types`, `cpu_native_quantised_grouped_moe_fused_ffn_calls` (cpu), `moe_routed_grouped_decode_equivalent_prefill_rows`; `*.log` — "NVIDIA H100 NVL" x2 / x1.
+
+**Bank evidence** (sha256 of the three bank `.f32` files in order, first 12 hex):
+HOSTED — 5944e7405716 at fa47, adb8, be95 (identical across pins); d8ee (FP64 shared on all) 04313aff5ba0;
+e6b4 (FP64 query on all) 3f978f743b6d. TP2 — fa47 ac7ada8b2c31; adb8 efa4f5f760e5 (= d8ee TP2 efa4f5f760e5);
+be95 d821ac880a60. The hosted banks byte-identical at the three pins and the TP2 banks changing at each FP64 commit are
+CONSISTENT WITH and support the attribution; they do not by themselves prove an internal member executed
+(identical bytes could in principle come from two members agreeing; a change shows that something on the
+path changed between two pins differing only in that commit). Isolation: fa47965ee→adb825d29 is ONE commit touching only the shared gate (5 files, +77/−10: prefix key
+field, shared-expert/wave/post-program, draft; `git show --stat`), adb825d29→be959e9d6 likewise only the
+query selection (8 files, +85/−1, all ingress/query files + the query key field). Not shown: any other setup; identification by comparison, not by a counter (no fixedKDouble/FP64
+PerfStats counter); `logits_sha256` is not a bank hash — it is the observer
+`logits.json` digest (`verify-fixed-k-native.py:59`), differing between adb8/be95 hosted while the banks
+are identical; `timing-*.driver.log` empty (exit 2).
+
+**Priority-1 answer** (statuses): FP64 query/shared with CPU-hosted routed experts — A4
+POSSIBLE/UNPROVED, A5 POSSIBLE/UNPROVED, A3b with a CPU tier POSSIBLE/UNPROVED (query FP64 + shared general chain; CPU tier remote / dense / MTP family); A8: no (REJECTED). Device-only, non-panel: A6 POSSIBLE/UNPROVED (query FP64, shared general; no CPU tier), A3b without a CPU tier
+POSSIBLE/UNPROVED (same). Panel-observed — A1: FP32 shared+query with the CPU-hosted service; A7: counted
+FP64 shared+query, no CPU tier. The general chain is not merely "no fixed-K" (base-FFN note): BF16 shared weights → `FLOATING_POINT`
+preparation kind (`resolveGemmPreparationKind`, KernelFactory.cpp:3182-3186), CUDA resolution via
+`PhaseCGemmDeviceEngine::resolveKernel` (KernelFactory.cpp:3081-3114; engine via `getOrCreateGemmEngine` :3126-3166); engine class + accumulation NOT DETERMINED (Unknowns).
+
+#### Part B: legacy-key restore directions
+
+Namespaces (`R:496-511,517-522`; `K:1041-1049`, reopen `K:1313-1315`): archive = `disk_dir/(sha256(model
+artifact paths)).kvcache` — model file-set identity only, no host/device/build/SM binding; a disk
+directory can be shared or moved across hosts and device types (plain path, advisory lock `K:2162-2165`).
+RAM tier: process-local only (`R` rebase `ram_entries`; no cross-process sharing) — one process = one
+topology, cannot host two writers. Discriminator: record metadata stores `device_type`/`device_ordinal`
+(`K:390-391`) but restore lookup `K:2181-2186` + `PL:268-...` compare KV geometry/precision only — device
+fields are never checked and no arithmetic/SM stamp exists anywhere (record fields enumerated: KV/MTP
+geometry+precision, hybrid, dspark `kWireVersion`).
+
+| Writer family → reader family | Restore possible? | Excluding check |
+|---|---|---|
+| non-Hopper (original FP32) → Hopper (counted FP64), same model artifact | YES — wrong hit TODAY | none: key identical (`P:4467-4478` constants, `P:4528` `"device"=CUDA:N` = backend+ordinal only, `DeviceId.h:159-171`; TP `P:4516-4522` no device field), layout match device-blind |
+| Hopper → non-Hopper | YES — wrong hit TODAY | none (symmetric) |
+| dense(sparse key) → sparse reader | YES — wrong hit TODAY | none (`dense_transfer` not in key; plan fields equal) |
+| capacity>1 writer | no writer (A2) | - |
+| world>1 / rank!=0 → world 1 | MISS | key differs (participants/world ranks hashed, `I:1473-1550,1552-1617`) |
+| MTP → non-MTP | MISS | `P:4557-4563` mtp enabled hashed; different key |
+| GPU-only overlay (A6) → TP2 device-only | NOT DETERMINED | A6/A7 plan-byte equality unproven |
+| CPU | unaffected | CUDA fields absent; no SM axis |
+
+Verdict: no discriminator excludes the incompatible legacy writers → VERSIONED MISS for the SM axis
+(including SM90 device-only: an A100 writes under the same key) and for the dense axis; old keys miss; no
+global flush; key bytes change for those families only. SM members are provably different arithmetic
+(`PPr:335-337`, `In:333-341`) — an arithmetic axis, not an identity-vs-compiled-support confusion;
+compiled-support facts (7.3) remain separate.
+
+#### Part C: options, tests, unknowns
+
+Options (smallest first): (1) new key material — SM-family and dense member facts in the three fields' next version, from
+setup-time facts (7.3); (2) admission check that uncertified combinations write no archive;
+(3) narrower selectors — restrict the FP64 selectors (`PPr:335-337`, `In:333-341`) to the panel-observed
+families (no-peer device-only / TP2 one-domain / serial-hosted). Nothing implemented.
+
+Tests: every POSSIBLE/UNPROVED row is decided by the admission predicates (header-only pure functions — `OrdinaryResidentRequest::from/admits/hostedTopology` (`A:33-36,49-53,60-88`) and `DenseCUDADomain::bind`
+(`DD:40-77`, also `TPPPValidator.h:253,324`) → one device-free unit `V2_Unit_DeepSeekV4ResidentAdmissionPredicates`
+over fixtures (capacity, MTP config, world size, rank, transfer, plan domains) == host/not-hosted and
+dense-TP one-domain accept/reject; plans are plain config data. Existing fixtures: NOT DETERMINED; graph construction for these setups needs a device (CUDA backend +
+hardware metadata) — not device-free today. Key-side device-free tests from 7.6 stand (`...IdentityMemberFacts` with SM90/A100/dense fixtures, `...LegacyMiss`, `...GoldenBytes`); device later: `...RestoreCrossFamily` (H100↔non-Hopper) and one run per POSSIBLE family.
+
+Unknowns: whether A6 plan bytes equal A7's; whether A3b/A4/A5 base-path runs ever wrote
+archives (no execution records); which engine serves BF16 shared weights on CUDA here, and its
+accumulation order/precision (kernel class resolved by `PhaseCGemmDeviceEngine::resolveKernel`, KernelFactory.cpp:3081-3114; NOT DETERMINED).
 ## 8. References
 
 - Follow-up with kernel-level proposals: [`DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md`](DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md)
