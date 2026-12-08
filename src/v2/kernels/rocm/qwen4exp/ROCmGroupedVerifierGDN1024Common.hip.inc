@@ -1675,10 +1675,11 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
      * Verified 0-diff bit-exact vs `groupedVerifierGDNCompact8Kernel<19,19,19>` (`113.25 -> 97.04 us`,
      * `-16.2 us x 36 = -584 us/step`, `34.2 KB` `.text`, `62` VGPRs, `0B` spills, `PRIV = 0`).
      */
-    template <bool ABIsFP16>
+    template <int QkvCB, bool ABIsFP16>
     __global__ __launch_bounds__(kThreads1024, 1)
-    void groupedVerifierGDNCompact8Q8FastKernel(GroupedVerifierGDNInvocation inv)
+    void groupedVerifierGDNCompact8FastKernel(GroupedVerifierGDNInvocation inv)
     {
+        static_assert(QkvCB == 19 || QkvCB == 8, "groupedVerifierGDNCompact8FastKernel supports Q8_0 (19) and Q6_K (8)");
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int H = 2560;
         constexpr int R = 320;
@@ -1764,9 +1765,18 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
                 const int b0 = wave * 5;
-                runQ8BlocksCompactPipe2(
-                    p1_up, p1_c0 + lane, b0, b0 + 5, 80, live, lds_q8_i4, lds_meta,
-                    a0, a1, a2, a3, a4, a5, a6, a7);
+                if constexpr (QkvCB == 19)
+                {
+                    runQ8BlocksCompactPipe2(
+                        p1_up, p1_c0 + lane, b0, b0 + 5, 80, live, lds_q8_i4, lds_meta,
+                        a0, a1, a2, a3, a4, a5, a6, a7);
+                }
+                else
+                {
+                    runQ6KBlocksCompactPipe2(
+                        p1_up, p1_c0 + lane, b0, b0 + 5, 80, live, lds_q8_i4, lds_meta,
+                        a0, a1, a2, a3, a4, a5, a6, a7);
+                }
                 float *dst = lds_fold + wave * 64 + lane;
                 if (0 < live) dst[0 * 1024] = a0;
                 if (1 < live) dst[1 * 1024] = a1;
@@ -1980,56 +1990,169 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     const int r1 = (r0 + 1 < live) ? (r0 + 1) : r0;
                     const int col = tc0 + cl;
                     const int b0 = p * 5;
-                    const auto r_wp = fast_cb::makeSlcBufferRsrc(p1_up.payload);
-                    const auto r_ws = fast_cb::makeSlcBufferRsrc(p1_up.scales);
                     float acc0 = 0.0f, acc1 = 0.0f;
-                    auto ld = [&](int bk, uint4 &w0, uint4 &w1, std::uint16_t &sv) __attribute__((always_inline)) {
-                        const std::uint32_t lin =
-                            static_cast<std::uint32_t>(bk) * 1536u + static_cast<std::uint32_t>(col);
-                        w0 = fast_cb::loadBufSlc4(r_wp, lin << 5u);
-                        w1 = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | 16u);
-                        const std::uint32_t sw = fast_cb::loadBufSlc32(r_ws, (lin & ~1u) << 1u);
-                        sv = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
-                                        : static_cast<std::uint16_t>(sw & 0xFFFFu);
-                    };
-                    auto cs = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint16_t sv) __attribute__((always_inline)) {
-                        const float wsf = __half2float(__ushort_as_half(sv));
-                        const int4 x00 = lds_q8_i4[r0 * 160 + (bk << 1)];
-                        const int4 x01 = lds_q8_i4[r0 * 160 + (bk << 1) + 1];
-                        int d0 = rocm_integer_contract::signedDot4(x00.x, static_cast<int>(w0.x), 0);
-                        d0 = rocm_integer_contract::signedDot4(x00.y, static_cast<int>(w0.y), d0);
-                        d0 = rocm_integer_contract::signedDot4(x00.z, static_cast<int>(w0.z), d0);
-                        d0 = rocm_integer_contract::signedDot4(x00.w, static_cast<int>(w0.w), d0);
-                        d0 = rocm_integer_contract::signedDot4(x01.x, static_cast<int>(w1.x), d0);
-                        d0 = rocm_integer_contract::signedDot4(x01.y, static_cast<int>(w1.y), d0);
-                        d0 = rocm_integer_contract::signedDot4(x01.z, static_cast<int>(w1.z), d0);
-                        d0 = rocm_integer_contract::signedDot4(x01.w, static_cast<int>(w1.w), d0);
-                        acc0 = device_fp32_contract::add(
-                            acc0, device_native_quantised_contract::singleScaleBlock(d0, wsf, lds_meta[r0 * 80 + bk].x));
-                        if (r0 + 1 < live)
+                    if constexpr (QkvCB == 19)
+                    {
+                        const auto r_wp = fast_cb::makeSlcBufferRsrc(p1_up.payload);
+                        const auto r_ws = fast_cb::makeSlcBufferRsrc(p1_up.scales);
+                        auto ld = [&](int bk, uint4 &w0, uint4 &w1, std::uint16_t &sv) __attribute__((always_inline)) {
+                            const std::uint32_t lin =
+                                static_cast<std::uint32_t>(bk) * 1536u + static_cast<std::uint32_t>(col);
+                            w0 = fast_cb::loadBufSlc4(r_wp, lin << 5u);
+                            w1 = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | 16u);
+                            const std::uint32_t sw = fast_cb::loadBufSlc32(r_ws, (lin & ~1u) << 1u);
+                            sv = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
+                                            : static_cast<std::uint16_t>(sw & 0xFFFFu);
+                        };
+                        auto cs = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint16_t sv) __attribute__((always_inline)) {
+                            const float wsf = __half2float(__ushort_as_half(sv));
+                            const int4 x00 = lds_q8_i4[r0 * 160 + (bk << 1)];
+                            const int4 x01 = lds_q8_i4[r0 * 160 + (bk << 1) + 1];
+                            int d0 = rocm_integer_contract::signedDot4(x00.x, static_cast<int>(w0.x), 0);
+                            d0 = rocm_integer_contract::signedDot4(x00.y, static_cast<int>(w0.y), d0);
+                            d0 = rocm_integer_contract::signedDot4(x00.z, static_cast<int>(w0.z), d0);
+                            d0 = rocm_integer_contract::signedDot4(x00.w, static_cast<int>(w0.w), d0);
+                            d0 = rocm_integer_contract::signedDot4(x01.x, static_cast<int>(w1.x), d0);
+                            d0 = rocm_integer_contract::signedDot4(x01.y, static_cast<int>(w1.y), d0);
+                            d0 = rocm_integer_contract::signedDot4(x01.z, static_cast<int>(w1.z), d0);
+                            d0 = rocm_integer_contract::signedDot4(x01.w, static_cast<int>(w1.w), d0);
+                            acc0 = device_fp32_contract::add(
+                                acc0, device_native_quantised_contract::singleScaleBlock(d0, wsf, lds_meta[r0 * 80 + bk].x));
+                            if (r0 + 1 < live)
+                            {
+                                const int4 x10 = lds_q8_i4[r1 * 160 + (bk << 1)];
+                                const int4 x11 = lds_q8_i4[r1 * 160 + (bk << 1) + 1];
+                                int d1 = rocm_integer_contract::signedDot4(x10.x, static_cast<int>(w0.x), 0);
+                                d1 = rocm_integer_contract::signedDot4(x10.y, static_cast<int>(w0.y), d1);
+                                d1 = rocm_integer_contract::signedDot4(x10.z, static_cast<int>(w0.z), d1);
+                                d1 = rocm_integer_contract::signedDot4(x10.w, static_cast<int>(w0.w), d1);
+                                d1 = rocm_integer_contract::signedDot4(x11.x, static_cast<int>(w1.x), d1);
+                                d1 = rocm_integer_contract::signedDot4(x11.y, static_cast<int>(w1.y), d1);
+                                d1 = rocm_integer_contract::signedDot4(x11.z, static_cast<int>(w1.z), d1);
+                                d1 = rocm_integer_contract::signedDot4(x11.w, static_cast<int>(w1.w), d1);
+                                acc1 = device_fp32_contract::add(
+                                    acc1, device_native_quantised_contract::singleScaleBlock(d1, wsf, lds_meta[r1 * 80 + bk].x));
+                            }
+                        };
+                        uint4 wA0{}, wA1{}, wB0{}, wB1{};
+                        std::uint16_t sA = 0u, sB = 0u;
+                        ld(b0 + 0, wA0, wA1, sA);
+                        ld(b0 + 1, wB0, wB1, sB); cs(b0 + 0, wA0, wA1, sA);
+                        ld(b0 + 2, wA0, wA1, sA); cs(b0 + 1, wB0, wB1, sB);
+                        ld(b0 + 3, wB0, wB1, sB); cs(b0 + 2, wA0, wA1, sA);
+                        ld(b0 + 4, wA0, wA1, sA); cs(b0 + 3, wB0, wB1, sB);
+                        cs(b0 + 4, wA0, wA1, sA);
+                    }
+                    else
+                    {
+                        const std::uint32_t col_u = static_cast<std::uint32_t>(col);
+                        if (__builtin_expect(p1_up.is_sb != 0u && p1_up.code_shift == 0u, 1))
                         {
-                            const int4 x10 = lds_q8_i4[r1 * 160 + (bk << 1)];
-                            const int4 x11 = lds_q8_i4[r1 * 160 + (bk << 1) + 1];
-                            int d1 = rocm_integer_contract::signedDot4(x10.x, static_cast<int>(w0.x), 0);
-                            d1 = rocm_integer_contract::signedDot4(x10.y, static_cast<int>(w0.y), d1);
-                            d1 = rocm_integer_contract::signedDot4(x10.z, static_cast<int>(w0.z), d1);
-                            d1 = rocm_integer_contract::signedDot4(x10.w, static_cast<int>(w0.w), d1);
-                            d1 = rocm_integer_contract::signedDot4(x11.x, static_cast<int>(w1.x), d1);
-                            d1 = rocm_integer_contract::signedDot4(x11.y, static_cast<int>(w1.y), d1);
-                            d1 = rocm_integer_contract::signedDot4(x11.z, static_cast<int>(w1.z), d1);
-                            d1 = rocm_integer_contract::signedDot4(x11.w, static_cast<int>(w1.w), d1);
-                            acc1 = device_fp32_contract::add(
-                                acc1, device_native_quantised_contract::singleScaleBlock(d1, wsf, lds_meta[r1 * 80 + bk].x));
+                            const std::uint32_t sb0 = (static_cast<std::uint32_t>(b0) + p1_up.sb_phase) >> 3u;
+                            const std::uint32_t sb1 = (static_cast<std::uint32_t>(b0 + 4) + p1_up.sb_phase) >> 3u;
+                            const auto r_wm = fast_cb::makeSlcBufferRsrc(p1_up.mins);
+                            const float df0 = __half2float(__ushort_as_half(
+                                fast_cb::loadBufL1D16(r_wm, (sb0 * 1536u + col_u) << 1u)));
+                            const float df1 = (sb1 != sb0)
+                                ? __half2float(__ushort_as_half(fast_cb::loadBufL1D16(r_wm, (sb1 * 1536u + col_u) << 1u)))
+                                : df0;
+                            const auto r_wp = fast_cb::makeSlcBufferRsrc(p1_up.payload);
+                            const auto r_ws = fast_cb::makeSlcBufferRsrc(p1_up.scales);
+                            auto ld6 = [&](int bk, uint4 &p0v, uint2 &p1v, std::uint16_t &cw) __attribute__((always_inline)) {
+                                const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 1536u + col_u;
+                                const std::uint32_t off = lin * 24u;
+                                p0v = fast_cb::loadBufSlc4(r_wp, off);
+                                p1v = fast_cb::loadBufSlc2(r_wp, off + 16u);
+                                const std::uint32_t sw = fast_cb::loadBufSlc32(r_ws, (lin & ~1u) << 1u);
+                                cw = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
+                                                : static_cast<std::uint16_t>(sw & 0xFFFFu);
+                            };
+                            auto cs6 = [&](int bk, const uint4 &p0v, const uint2 &p1v, std::uint16_t cw) __attribute__((always_inline)) {
+                                const std::int32_t w0 = fast_cb::decodeQ6Word(p0v.x, p1v.x & 0xFFu);
+                                const std::int32_t w1 = fast_cb::decodeQ6Word(p0v.y, (p1v.x >> 8u) & 0xFFu);
+                                const std::int32_t w2 = fast_cb::decodeQ6Word(p0v.z, (p1v.x >> 16u) & 0xFFu);
+                                const std::int32_t w3 = fast_cb::decodeQ6Word(p0v.w, (p1v.x >> 24u) & 0xFFu);
+                                const std::int32_t w4 = fast_cb::decodeQ6Word(p0v.x >> 4u, p1v.y & 0xFFu);
+                                const std::int32_t w5 = fast_cb::decodeQ6Word(p0v.y >> 4u, (p1v.y >> 8u) & 0xFFu);
+                                const std::int32_t w6 = fast_cb::decodeQ6Word(p0v.z >> 4u, (p1v.y >> 16u) & 0xFFu);
+                                const std::int32_t w7 = fast_cb::decodeQ6Word(p0v.w >> 4u, (p1v.y >> 24u) & 0xFFu);
+                                const float df = (((static_cast<std::uint32_t>(bk) + p1_up.sb_phase) >> 3u) == sb0) ? df0 : df1;
+                                const float s_lo = device_fp32_contract::multiply(
+                                    df, static_cast<float>(::llaminar2::native_quantised_q6_scale::low(cw)));
+                                const float s_hi = device_fp32_contract::multiply(
+                                    df, static_cast<float>(::llaminar2::native_quantised_q6_scale::high(cw)));
+                                {
+                                    const int4 x00 = lds_q8_i4[r0 * 160 + (bk << 1)];
+                                    const int4 x01 = lds_q8_i4[r0 * 160 + (bk << 1) + 1];
+                                    int dlo = rocm_integer_contract::signedDot4(x00.x, w0, 0);
+                                    dlo = rocm_integer_contract::signedDot4(x00.y, w1, dlo);
+                                    dlo = rocm_integer_contract::signedDot4(x00.z, w2, dlo);
+                                    dlo = rocm_integer_contract::signedDot4(x00.w, w3, dlo);
+                                    int dhi = rocm_integer_contract::signedDot4(x01.x, w4, 0);
+                                    dhi = rocm_integer_contract::signedDot4(x01.y, w5, dhi);
+                                    dhi = rocm_integer_contract::signedDot4(x01.z, w6, dhi);
+                                    dhi = rocm_integer_contract::signedDot4(x01.w, w7, dhi);
+                                    acc0 = device_fp32_contract::add(
+                                        acc0, device_native_quantised_contract::dualScaleBlock(
+                                                  dlo, dhi, s_lo, s_hi, lds_meta[r0 * 80 + bk].x));
+                                }
+                                if (r0 + 1 < live)
+                                {
+                                    const int4 x10 = lds_q8_i4[r1 * 160 + (bk << 1)];
+                                    const int4 x11 = lds_q8_i4[r1 * 160 + (bk << 1) + 1];
+                                    int dlo = rocm_integer_contract::signedDot4(x10.x, w0, 0);
+                                    dlo = rocm_integer_contract::signedDot4(x10.y, w1, dlo);
+                                    dlo = rocm_integer_contract::signedDot4(x10.z, w2, dlo);
+                                    dlo = rocm_integer_contract::signedDot4(x10.w, w3, dlo);
+                                    int dhi = rocm_integer_contract::signedDot4(x11.x, w4, 0);
+                                    dhi = rocm_integer_contract::signedDot4(x11.y, w5, dhi);
+                                    dhi = rocm_integer_contract::signedDot4(x11.z, w6, dhi);
+                                    dhi = rocm_integer_contract::signedDot4(x11.w, w7, dhi);
+                                    acc1 = device_fp32_contract::add(
+                                        acc1, device_native_quantised_contract::dualScaleBlock(
+                                                  dlo, dhi, s_lo, s_hi, lds_meta[r1 * 80 + bk].x));
+                                }
+                            };
+                            uint4 p0A{}, p0B{};
+                            uint2 p1A{}, p1B{};
+                            std::uint16_t cA = 0u, cB = 0u;
+                            ld6(b0, p0A, p1A, cA);
+#pragma unroll 1
+                            for (int bk = b0; bk < b0 + 4; ++bk)
+                            {
+                                ld6(bk + 1, p0B, p1B, cB);
+                                cs6(bk, p0A, p1A, cA);
+                                p0A = p0B;
+                                p1A = p1B;
+                                cA = cB;
+                            }
+                            cs6(b0 + 4, p0A, p1A, cA);
                         }
-                    };
-                    uint4 wA0{}, wA1{}, wB0{}, wB1{};
-                    std::uint16_t sA = 0u, sB = 0u;
-                    ld(b0 + 0, wA0, wA1, sA);
-                    ld(b0 + 1, wB0, wB1, sB); cs(b0 + 0, wA0, wA1, sA);
-                    ld(b0 + 2, wA0, wA1, sA); cs(b0 + 1, wB0, wB1, sB);
-                    ld(b0 + 3, wB0, wB1, sB); cs(b0 + 2, wA0, wA1, sA);
-                    ld(b0 + 4, wA0, wA1, sA); cs(b0 + 3, wB0, wB1, sB);
-                    cs(b0 + 4, wA0, wA1, sA);
+                        else
+                        {
+                            const NativeEmbeddingIQTables empty_iq{};
+                            rocm_q8_residual::NativeDecoder dec(empty_iq);
+                            const fast_cb::HoistedSuperblock dummy{};
+#pragma unroll 1
+                            for (int bk = b0; bk < b0 + 5; ++bk)
+                            {
+                                const auto raw = fast_cb::prefetchFastBlock<8, true, -1>(p1_up, static_cast<std::uint32_t>(bk), col_u);
+                                const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 1536u + col_u;
+                                std::int32_t w[8];
+                                float s_lo = 0.0f, s_hi = 0.0f;
+                                fast_cb::decodeFastBlock<8, -1>(raw, p1_up, lin, dec, nullptr, nullptr, w, s_lo, s_hi, static_cast<std::uint32_t>(bk), dummy);
+                                acc0 = fast_cb::accumulateFastBlockSingleRow<8>(
+                                    acc0, w, s_lo, s_hi,
+                                    lds_q8_i4[r0 * 160 + (bk << 1)], lds_q8_i4[r0 * 160 + (bk << 1) + 1], lds_meta[r0 * 80 + bk]);
+                                if (r0 + 1 < live)
+                                {
+                                    acc1 = fast_cb::accumulateFastBlockSingleRow<8>(
+                                        acc1, w, s_lo, s_hi,
+                                        lds_q8_i4[r1 * 160 + (bk << 1)], lds_q8_i4[r1 * 160 + (bk << 1) + 1], lds_meta[r1 * 80 + bk]);
+                                }
+                            }
+                        }
+                    }
                     lds_fold[r0 * 256 + p * 16 + cl] = acc0;
                     if (r0 + 1 < live)
                         lds_fold[r1 * 256 + p * 16 + cl] = acc1;

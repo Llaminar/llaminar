@@ -922,7 +922,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             stageActQ8Chunk1024(hc_sc.mixed_q8, hc_sc.mixed_meta, 0, live, H, lds_raw, lds_q8, lds_meta);
 
             bool used_fast_4096 = false;
-            if constexpr (QkvCB == 19)
+            if constexpr (QkvCB == 19 || QkvCB == 8)
             {
                 if (__builtin_expect(
                         wq_n == 3072 && kv_stride == 512 &&
@@ -962,7 +962,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     auto st_p2 = [&](int row, int col, float val) __attribute__((always_inline)) {
                         inv.V_out[static_cast<std::size_t>(row) * 512u + static_cast<std::size_t>(col)] = val;
                     };
-                    denseQuantisedProj1x16Full64Pack2wQ8(
+                    denseQuantisedProj1x16Full64Pack2w<QkvCB>(
                         up_p1, p1_c0, st_p1,
                         up_p2, 256, 256, st_p2,
                         live, lds_q8, lds_meta, lds_fold);

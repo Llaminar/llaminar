@@ -749,8 +749,29 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
             }
             if (isSb())
             {
-                const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 16u;
-                r.sc_raw = loadG32Unaligned<false>(static_cast<const std::uint8_t *>(p.scales) + (bit >> 3));
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                if constexpr (NT)
+                {
+                    if (__builtin_expect(p.code_shift == 0u && (p.n & 1u) == 0u, 1))
+                    {
+                        const std::uint32_t sw =
+                            loadBufSlc32(makeSlcBufferRsrc(p.scales), (lin32 & ~1u) << 1u);
+                        r.sc_raw = (lin32 & 1u) ? (sw >> 16u) : (sw & 0xFFFFu);
+                    }
+                    else
+                    {
+                        const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 16u;
+                        r.sc_raw = loadG32Unaligned<false>(
+                            static_cast<const std::uint8_t *>(p.scales) + (bit >> 3));
+                    }
+                }
+                else
+#endif
+                {
+                    const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 16u;
+                    r.sc_raw = loadG32Unaligned<false>(
+                        static_cast<const std::uint8_t *>(p.scales) + (bit >> 3));
+                }
                 if constexpr (SbMode != 2 && SbMode != 3 && SbMode != 4)
                 {
                     const std::size_t sb =

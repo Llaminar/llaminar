@@ -20,6 +20,7 @@ namespace detail
     const void *getGDNVerifierKernelShardQ4(int qkv, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ8(int qkv, int out) noexcept;
     const void *getGDNVerifierCompact8Q8FastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact8Q6KFastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ5(int qkv, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ4(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardGen() noexcept;
@@ -140,16 +141,19 @@ hipError_t prepareROCmGroupedVerifierGDN(
         if (n_z > 0 && n_z <= 2560 && n_qkv > 0 && n_tot <= 5120)
         {
             if (bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
-                bound.w_qkv.quantised.codebook_id == 19 &&
-                bound.w_z.quantised.codebook_id == 19 &&
                 bound.w_out.quantised.codebook_id == 19 &&
                 bound.w_qkv.k_partitions == 16 &&
                 bound.w_z.k_partitions == 16 &&
                 bound.w_out.k_partitions == 16 &&
                 bound.w_a.encoding == bound.w_b.encoding &&
-                (bound.w_a.encoding == WeightEncoding::FP16 || bound.w_a.encoding == WeightEncoding::FP32))
+                (bound.w_a.encoding == WeightEncoding::FP16 || bound.w_a.encoding == WeightEncoding::FP32) &&
+                ((bound.w_qkv.quantised.codebook_id == 19 && bound.w_z.quantised.codebook_id == 19) ||
+                 (bound.w_qkv.quantised.codebook_id == 8 && bound.w_z.quantised.codebook_id == 8)))
             {
-                fn = detail::getGDNVerifierCompact8Q8FastKernel(bound.w_a.encoding == WeightEncoding::FP16);
+                const bool ab_fp16 = (bound.w_a.encoding == WeightEncoding::FP16);
+                fn = (bound.w_qkv.quantised.codebook_id == 19)
+                    ? detail::getGDNVerifierCompact8Q8FastKernel(ab_fp16)
+                    : detail::getGDNVerifierCompact8Q6KFastKernel(ab_fp16);
             }
             else
             {

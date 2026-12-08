@@ -835,6 +835,130 @@ namespace llaminar2::rocm::grouped_verifier
     }
 
     /**
+     * @brief L1I-compact (`#pragma unroll 1`) `Pipe=2` `Q6_K` (`FixedCB == 8`) `slc`-only block loop
+     *        with hoisted superblock FP16 scales (`df0`/`df1`) and coalesced 32-bit `loadBufSlc32`
+     *        coefficient loads (FIFO `p0, p1, sw` VMEM order; replaces 4x byte-load `loadG32Unaligned`
+     *        and `Pipe=1` stalls with 0-ULP exact `dualScaleBlock` accumulation and `0B` spills).
+     */
+    __device__ __forceinline__ void runQ6KBlocksCompactPipe2(
+        const fast_cb::UniformMatrixPlanes &up,
+        int col,
+        int b0,
+        int b1,
+        int bpr,
+        int r_cnt,
+        const int4 *lds_q8_i4,
+        const float2 *lds_meta,
+        float &a0, float &a1, float &a2, float &a3,
+        float &a4, float &a5, float &a6, float &a7) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        const std::uint32_t col_u = static_cast<std::uint32_t>(col);
+        const bool fast_sb =
+            __builtin_expect(up.is_sb != 0u && (b1 - b0) <= 8 && up.code_shift == 0u && (up.n & 1u) == 0u, 1);
+        if (fast_sb)
+        {
+            const std::uint32_t sb0 = (static_cast<std::uint32_t>(b0) + up.sb_phase) >> 3u;
+            const std::uint32_t sb1 = (static_cast<std::uint32_t>(b1 - 1) + up.sb_phase) >> 3u;
+            const auto r_wm = fast_cb::makeSlcBufferRsrc(up.mins);
+            const float df0 = __half2float(__ushort_as_half(
+                fast_cb::loadBufL1D16(r_wm, (sb0 * up.n + col_u) << 1u)));
+            const float df1 = (sb1 != sb0)
+                ? __half2float(__ushort_as_half(fast_cb::loadBufL1D16(r_wm, (sb1 * up.n + col_u) << 1u)))
+                : df0;
+            const auto r_wp = fast_cb::makeSlcBufferRsrc(up.payload);
+            const auto r_ws = fast_cb::makeSlcBufferRsrc(up.scales);
+            auto ld = [&](int bk, uint4 &p0, uint2 &p1, std::uint16_t &cw) __attribute__((always_inline)) {
+                const std::uint32_t lin = static_cast<std::uint32_t>(bk) * up.n + col_u;
+                const std::uint32_t off = lin * 24u;
+                p0 = fast_cb::loadBufSlc4(r_wp, off);
+                p1 = fast_cb::loadBufSlc2(r_wp, off + 16u);
+                const std::uint32_t sw = fast_cb::loadBufSlc32(r_ws, (lin & ~1u) << 1u);
+                cw = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
+                                : static_cast<std::uint16_t>(sw & 0xFFFFu);
+            };
+            auto cs = [&](int bk, const uint4 &p0, const uint2 &p1, std::uint16_t cw) __attribute__((always_inline)) {
+                const std::int32_t w0 = fast_cb::decodeQ6Word(p0.x, p1.x & 0xFFu);
+                const std::int32_t w1 = fast_cb::decodeQ6Word(p0.y, (p1.x >> 8u) & 0xFFu);
+                const std::int32_t w2 = fast_cb::decodeQ6Word(p0.z, (p1.x >> 16u) & 0xFFu);
+                const std::int32_t w3 = fast_cb::decodeQ6Word(p0.w, (p1.x >> 24u) & 0xFFu);
+                const std::int32_t w4 = fast_cb::decodeQ6Word(p0.x >> 4u, p1.y & 0xFFu);
+                const std::int32_t w5 = fast_cb::decodeQ6Word(p0.y >> 4u, (p1.y >> 8u) & 0xFFu);
+                const std::int32_t w6 = fast_cb::decodeQ6Word(p0.z >> 4u, (p1.y >> 16u) & 0xFFu);
+                const std::int32_t w7 = fast_cb::decodeQ6Word(p0.w >> 4u, (p1.y >> 24u) & 0xFFu);
+                const float df = (((static_cast<std::uint32_t>(bk) + up.sb_phase) >> 3u) == sb0) ? df0 : df1;
+                const float s_lo = device_fp32_contract::multiply(
+                    df, static_cast<float>(::llaminar2::native_quantised_q6_scale::low(cw)));
+                const float s_hi = device_fp32_contract::multiply(
+                    df, static_cast<float>(::llaminar2::native_quantised_q6_scale::high(cw)));
+                auto doR = [&](int r, float &a) __attribute__((always_inline)) {
+                    if (r >= r_cnt)
+                        return;
+                    const int idx = r * bpr + bk;
+                    const int4 x0 = lds_q8_i4[idx * 2];
+                    const int4 x1 = lds_q8_i4[idx * 2 + 1];
+                    int dlo = rocm_integer_contract::signedDot4(x0.x, w0, 0);
+                    dlo = rocm_integer_contract::signedDot4(x0.y, w1, dlo);
+                    dlo = rocm_integer_contract::signedDot4(x0.z, w2, dlo);
+                    dlo = rocm_integer_contract::signedDot4(x0.w, w3, dlo);
+                    int dhi = rocm_integer_contract::signedDot4(x1.x, w4, 0);
+                    dhi = rocm_integer_contract::signedDot4(x1.y, w5, dhi);
+                    dhi = rocm_integer_contract::signedDot4(x1.z, w6, dhi);
+                    dhi = rocm_integer_contract::signedDot4(x1.w, w7, dhi);
+                    a = device_fp32_contract::add(
+                        a, device_native_quantised_contract::dualScaleBlock(
+                               dlo, dhi, s_lo, s_hi, lds_meta[idx].x));
+                };
+                doR(0, a0); doR(1, a1); doR(2, a2); doR(3, a3);
+                doR(4, a4); doR(5, a5); doR(6, a6); doR(7, a7);
+            };
+            uint4 p0A{}, p0B{};
+            uint2 p1A{}, p1B{};
+            std::uint16_t cA = 0u, cB = 0u;
+            ld(b0, p0A, p1A, cA);
+#pragma unroll 1
+            for (int bk = b0; bk + 1 < b1; ++bk)
+            {
+                ld(bk + 1, p0B, p1B, cB);
+                cs(bk, p0A, p1A, cA);
+                p0A = p0B;
+                p1A = p1B;
+                cA = cB;
+            }
+            cs(b1 - 1, p0A, p1A, cA);
+        }
+        else
+        {
+            const NativeEmbeddingIQTables empty_iq{};
+            rocm_q8_residual::NativeDecoder dec(empty_iq);
+            const fast_cb::HoistedSuperblock dummy{};
+#pragma unroll 1
+            for (int bk = b0; bk < b1; ++bk)
+            {
+                const auto raw = fast_cb::prefetchFastBlock<8, true, -1>(up, static_cast<std::uint32_t>(bk), col_u);
+                const std::uint32_t lin = static_cast<std::uint32_t>(bk) * up.n + col_u;
+                std::int32_t w[8];
+                float s_lo = 0.0f, s_hi = 0.0f;
+                fast_cb::decodeFastBlock<8, -1>(raw, up, lin, dec, nullptr, nullptr, w, s_lo, s_hi, static_cast<std::uint32_t>(bk), dummy);
+                auto doR = [&](int r, float &a) __attribute__((always_inline)) {
+                    if (r >= r_cnt)
+                        return;
+                    const int idx = r * bpr + bk;
+                    a = fast_cb::accumulateFastBlockSingleRow<8>(
+                        a, w, s_lo, s_hi, lds_q8_i4[idx * 2], lds_q8_i4[idx * 2 + 1], lds_meta[idx]);
+                };
+                doR(0, a0); doR(1, a1); doR(2, a2); doR(3, a3);
+                doR(4, a4); doR(5, a5); doR(6, a6); doR(7, a7);
+            }
+        }
+#else
+        (void)up; (void)col; (void)b0; (void)b1; (void)bpr; (void)r_cnt;
+        (void)lds_q8_i4; (void)lds_meta;
+        (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+#endif
+    }
+
+    /**
      * @brief Single-pass 16-wave (`1x16w`, `<= 64` cols/CTA) zero-spill dense projection for `M <= 8`,
      *        `actual_parts <= 16` (e.g. `GDN P7_Out` & `QSA Wo`: `42..43` cols/CTA in ONE pass!).
      */
@@ -872,15 +996,24 @@ namespace llaminar2::rocm::grouped_verifier
         const int b0 = __builtin_amdgcn_readfirstlane(wave * bpp);
         const int b1 = __builtin_amdgcn_readfirstlane((b0 + bpp < bpr) ? (b0 + bpp) : bpr);
 
-        if constexpr (FixedCB == 19)
+        if constexpr (FixedCB == 19 || FixedCB == 8)
         {
             float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
             float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
             if (col_valid && wave < actual_parts && b0 < b1)
             {
-                runQ8BlocksCompactPipe2(
-                    up, col, b0, b1, bpr, r_cnt, lds_q8_i4, lds_meta,
-                    acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                if constexpr (FixedCB == 19)
+                {
+                    runQ8BlocksCompactPipe2(
+                        up, col, b0, b1, bpr, r_cnt, lds_q8_i4, lds_meta,
+                        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                }
+                else
+                {
+                    runQ6KBlocksCompactPipe2(
+                        up, col, b0, b1, bpr, r_cnt, lds_q8_i4, lds_meta,
+                        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+                }
             }
             if (col_valid && wave < actual_parts)
             {
@@ -1180,8 +1313,8 @@ namespace llaminar2::rocm::grouped_verifier
      * into `<= 2` waves on `tail_up` (all `256` cols lie strictly inside the final matrix!).
      * Proven `25.20 -> 20.77 us` (`-4.43 us x 48 = -213 us/step`), 0-ULP bit-exact, `0B` spills.
      */
-    template <typename Pass1StoreFn, typename Pass2StoreFn>
-    __device__ __forceinline__ void denseQuantisedProj1x16Full64Pack2wQ8(
+    template <int FixedCB, typename Pass1StoreFn, typename Pass2StoreFn>
+    __device__ __forceinline__ void denseQuantisedProj1x16Full64Pack2w(
         const fast_cb::UniformMatrixPlanes &p1_up,
         int p1_col_base,
         Pass1StoreFn p1_store,
@@ -1194,6 +1327,7 @@ namespace llaminar2::rocm::grouped_verifier
         const float2 *lds_meta,
         float *lds_fold) noexcept
     {
+        static_assert(FixedCB == 19 || FixedCB == 8, "denseQuantisedProj1x16Full64Pack2w supports Q8_0 (19) and Q6_K (8)");
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int bpr = 80;
         const int tid = static_cast<int>(threadIdx.x);
@@ -1207,9 +1341,18 @@ namespace llaminar2::rocm::grouped_verifier
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
             const int b0 = wave * 5;
-            runQ8BlocksCompactPipe2(
-                p1_up, p1_col_base + lane, b0, b0 + 5, bpr, live, lds_q8_i4, lds_meta,
-                a0, a1, a2, a3, a4, a5, a6, a7);
+            if constexpr (FixedCB == 19)
+            {
+                runQ8BlocksCompactPipe2(
+                    p1_up, p1_col_base + lane, b0, b0 + 5, bpr, live, lds_q8_i4, lds_meta,
+                    a0, a1, a2, a3, a4, a5, a6, a7);
+            }
+            else
+            {
+                runQ6KBlocksCompactPipe2(
+                    p1_up, p1_col_base + lane, b0, b0 + 5, bpr, live, lds_q8_i4, lds_meta,
+                    a0, a1, a2, a3, a4, a5, a6, a7);
+            }
             float *dst = lds_fold + wave * 64 + lane;
             if (0 < live) dst[0 * 1024] = a0;
             if (1 < live) dst[1 * 1024] = a1;
@@ -1257,9 +1400,18 @@ namespace llaminar2::rocm::grouped_verifier
                 const int cl = (wave == 0) ? (lane & 3) : (4 + (lane >> 4));
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-                runQ8BlocksCompactPipe2(
-                    p2_up, tc0 + cl, p * 5, p * 5 + 5, bpr, live, lds_q8_i4, lds_meta,
-                    a0, a1, a2, a3, a4, a5, a6, a7);
+                if constexpr (FixedCB == 19)
+                {
+                    runQ8BlocksCompactPipe2(
+                        p2_up, tc0 + cl, p * 5, p * 5 + 5, bpr, live, lds_q8_i4, lds_meta,
+                        a0, a1, a2, a3, a4, a5, a6, a7);
+                }
+                else
+                {
+                    runQ6KBlocksCompactPipe2(
+                        p2_up, tc0 + cl, p * 5, p * 5 + 5, bpr, live, lds_q8_i4, lds_meta,
+                        a0, a1, a2, a3, a4, a5, a6, a7);
+                }
                 float *dst = lds_fold + p * 8 + cl;
                 if (0 < live) dst[0 * 128] = a0;
                 if (1 < live) dst[1 * 128] = a1;
@@ -1296,6 +1448,25 @@ namespace llaminar2::rocm::grouped_verifier
         (void)p2_rem_n; (void)p2_store; (void)live; (void)lds_q8; (void)lds_meta; (void)lds_fold;
         __builtin_trap();
 #endif
+    }
+
+    template <typename Pass1StoreFn, typename Pass2StoreFn>
+    __device__ __forceinline__ void denseQuantisedProj1x16Full64Pack2wQ8(
+        const fast_cb::UniformMatrixPlanes &p1_up,
+        int p1_col_base,
+        Pass1StoreFn p1_store,
+        const fast_cb::UniformMatrixPlanes &p2_up,
+        int p2_col_base,
+        int p2_rem_n,
+        Pass2StoreFn p2_store,
+        int live,
+        const std::int8_t *lds_q8,
+        const float2 *lds_meta,
+        float *lds_fold) noexcept
+    {
+        denseQuantisedProj1x16Full64Pack2w<19>(
+            p1_up, p1_col_base, p1_store, p2_up, p2_col_base, p2_rem_n, p2_store,
+            live, lds_q8, lds_meta, lds_fold);
     }
 
     /** @brief L1I-compact single-pass BF16 4-col projection for QSA indexer (`live <= 8`, `H = 2560`). */
