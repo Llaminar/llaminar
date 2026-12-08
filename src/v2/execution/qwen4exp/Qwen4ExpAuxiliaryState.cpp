@@ -10,9 +10,6 @@
 #include "Qwen4ExpAuxiliaryState.h"
 #include "../../kernels/qwen4exp/Qwen4ExpStateIO.h"
 #include "../../kernels/qwen4exp/Qwen4ExpCheckpointGeometry.h"
-#ifdef HAVE_ROCM
-#include "../../kernels/rocm/attention/ROCmQwenSparseAttention.h"
-#endif
 #include "../../backends/BackendManager.h"
 #include "../../backends/ExplicitGPUStream.h"
 #include "../../transfer/TransferEngine.h"
@@ -395,10 +392,18 @@ void Qwen4ExpAuxiliaryState::importBlock(CacheAuxiliaryBlockRange range,CacheAux
         const int blockCount=static_cast<int>(bytes/poolFp32Bytes);
 #ifdef HAVE_ROCM
         if(params_.device.is_rocm()) {
-            qwen4exp::rocmQwenSparseQuantizePoolsRange(
+            qwen4exp::rocmQwenSparseQuantizePoolsRangeOnStream(
                 pointer<const float>(e.pooledKeys),
                 pointer<qwen4exp::QwenSparsePoolQ8Record>(*e.pooledKeysQ8),
-                firstBlock,blockCount,static_cast<hipStream_t>(stream));
+                firstBlock,blockCount,stream);
+        }
+#endif
+#ifdef HAVE_CUDA
+        if(params_.device.is_cuda()) {
+            qwen4exp::cudaQwenSparseQuantizePoolsRangeOnStream(
+                pointer<const float>(e.pooledKeys),
+                pointer<qwen4exp::QwenSparsePoolQ8Record>(*e.pooledKeysQ8),
+                firstBlock,blockCount,stream);
         }
 #endif
     }

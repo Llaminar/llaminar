@@ -9,6 +9,7 @@
 #include "../../qwen4exp/QwenSparseReplay.h"
 #include "CUDAQwenSparseAttention.h"
 #include "kernels/qwen4exp/QwenSparseGPU.cuh"
+#include "CUDAQwenSparseScreening.cuh"
 #include "CUDAQwenSparseFP16Attention.cuh"
 #include <algorithm>
 #include <array>
@@ -696,6 +697,65 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
             cuda_sparse_detail::prepareQueries<false><<<query_blocks, 128, 0, stream>>>(p, queryWork);
         checkLaunch();
     }
+    if (p.pooled_keys_q8 != nullptr && p.query_q8_meta != nullptr && p.block_capacity > QwenSparseBlocks)
+    {
+        const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
+        const bool use_multi_cta = (select_rows <= 16) && (p.block_capacity >= 2048);
+        const bool aligned_k = (reinterpret_cast<std::uintptr_t>(p.pooled_keys) % 16 == 0);
+        const bool use_track56_prefill =
+            (!p.terminal_row_only) && (p.row_capacity > 16) && (p.block_capacity >= 2048) && aligned_k;
+        if (use_multi_cta)
+            cuda_sparse_detail::prepareQueryQ8Kernel<true><<<select_rows, 128, 0, stream>>>(p);
+        else
+            cuda_sparse_detail::prepareQueryQ8Kernel<false><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        if (p.terminal_row_only || p.row_capacity == 1)
+        {
+            const int grid_x = (p.block_capacity + 255) / 256;
+            cuda_sparse_detail::screenPoolsQ8SingleRow256<<<grid_x, 256, 0, stream>>>(p);
+        }
+        else if (p.row_capacity <= 32)
+        {
+            constexpr int KChunk = 128;
+            const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+            cuda_sparse_detail::screenPoolsQ8Tiled16x16<KChunk><<<grid, 256, 0, stream>>>(p);
+        }
+        else
+        {
+            constexpr int KChunk = 256;
+            const dim3 grid((p.row_capacity + 31) / 32, (p.block_capacity + KChunk - 1) / KChunk);
+            cuda_sparse_detail::screenPoolsQ8Tiled32x32<KChunk><<<grid, 256, 0, stream>>>(p);
+        }
+        checkLaunch();
+        if (use_multi_cta)
+        {
+            const int P = std::min(16, p.block_capacity / 1024);
+            const int slice_cap = (p.block_capacity / P) & ~1;
+            cuda_sparse_detail::histLo9MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
+            checkLaunch();
+            cuda_sparse_detail::refineSliceMultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
+            checkLaunch();
+            cuda_sparse_detail::mergeSlicesMultiCTAKernel<<<select_rows, 256, 0, stream>>>(p, P, slice_cap);
+            checkLaunch();
+        }
+        else if (use_track56_prefill)
+        {
+            constexpr int RefineKChunk = 512;
+            cuda_sparse_detail::histLo9PrefillKernel<<<select_rows, 256, 0, stream>>>(p);
+            checkLaunch();
+            const dim3 refineGrid((p.row_capacity + 31) / 32, (p.block_capacity + RefineKChunk - 1) / RefineKChunk);
+            cuda_sparse_detail::refineActiveRowSparse32Kernel<RefineKChunk><<<refineGrid, 256, 0, stream>>>(p);
+            checkLaunch();
+            cuda_sparse_detail::selectRefinedSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
+            checkLaunch();
+        }
+        else
+        {
+            cuda_sparse_detail::refineAndSelectSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
+            checkLaunch();
+        }
+        return;
+    }
     const int score_rows = p.terminal_row_only ? 1 : p.row_capacity;
     const bool aligned_k = (reinterpret_cast<std::uintptr_t>(p.pooled_keys) % 16 == 0);
     if (!p.terminal_row_only && p.row_capacity > 33 && aligned_k)
@@ -893,6 +953,38 @@ void cudaQwenSparseCommitPartial(const QwenSparsePartialCommit &p, cudaStream_t 
     validateQwenSparsePartialCommit(p);
     cuda_sparse_detail::commitPartial<<<1, 128, 0, stream>>>(p);
     checkLaunch();
+}
+
+void cudaQwenSparseQuantizePoolsRange(
+    const float *pooled_keys,
+    QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block,
+    int block_count,
+    cudaStream_t stream)
+{
+    requireStream(stream);
+    if (first_block < 0 || block_count < 0)
+        throw std::invalid_argument("CUDA Qwen sparse Q8 pool quantization requires nonnegative block range");
+    if (block_count == 0)
+        return;
+    if (!pooled_keys || !pooled_keys_q8)
+        throw std::invalid_argument("CUDA Qwen sparse Q8 pool quantization requires non-null device banks");
+    if (reinterpret_cast<std::uintptr_t>(pooled_keys) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(pooled_keys_q8) % alignof(QwenSparsePoolQ8Record) != 0)
+        throw std::invalid_argument("CUDA Qwen sparse Q8 pool quantization requires aligned device banks");
+    cuda_sparse_detail::quantizePoolsRangeKernel<<<static_cast<unsigned>(block_count), 128, 0, stream>>>(
+        pooled_keys, pooled_keys_q8, first_block, block_count);
+    checkLaunch();
+}
+void cudaQwenSparseQuantizePoolsRangeOnStream(
+    const float *pooled_keys,
+    QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block,
+    int block_count,
+    void *stream)
+{
+    cudaQwenSparseQuantizePoolsRange(
+        pooled_keys, pooled_keys_q8, first_block, block_count, static_cast<cudaStream_t>(stream));
 }
 
 namespace

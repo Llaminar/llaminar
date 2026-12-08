@@ -935,4 +935,11 @@ std::unique_ptr<IQwenSparseAttentionKernels> createROCmQwenSparseAttentionKernel
 {
     return std::make_unique<ROCmQwenSparseAttentionKernels>();
 }
+void rocmQwenSparseQuantizePoolsRangeOnStream(
+    const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block, int block_count, void *stream)
+{
+    rocmQwenSparseQuantizePoolsRange(
+        pooled_keys, pooled_keys_q8, first_block, block_count, static_cast<hipStream_t>(stream));
+}
 }

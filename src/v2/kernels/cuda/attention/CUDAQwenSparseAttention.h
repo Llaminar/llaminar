@@ -75,4 +75,18 @@ void cudaQwenSparseFP16AttentionTree(
  * @throws std::invalid_argument For invalid bindings/stream; std::runtime_error on native launch failure.
  */
 void cudaQwenSparseCommitPartial(const QwenSparsePartialCommit &params, cudaStream_t stream);
+/**
+ * @brief Populate Phase 2A Q8 screening records for a contiguous range of already-prepared FP32 pools.
+ * @param pooled_keys Device pointer to prepared FP32 pooled index keys `[block_capacity, 128]`.
+ * @param pooled_keys_q8 Device pointer to destination `QwenSparsePoolQ8Record` bank `[block_capacity]`.
+ * @param first_block First complete pool index to quantize (`>= 0`).
+ * @param block_count Number of complete pools to quantize (`>= 0`; 0 is a no-op).
+ * @param stream Exact non-default CUDA stream.
+ */
+void cudaQwenSparseQuantizePoolsRange(
+    const float *pooled_keys,
+    QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block,
+    int block_count,
+    cudaStream_t stream);
 }

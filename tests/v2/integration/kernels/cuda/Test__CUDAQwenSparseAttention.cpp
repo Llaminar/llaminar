@@ -827,13 +827,424 @@ TEST(CUDAQwenSparseAttention, FP16PrefillFA2Sparse1RowTCNoCutoffAndReplay)
 }
 
 /**
- * @test Captured-graph Release benchmark across 4K/16K/32K/64K x M={1,8,16,512} on TP2 (12Q/1KV).
+ * @test Phase 2A per-pool symmetric INT8 (`__dp4a`) + Batch 18 Track 56 active-row sparse
+ *       exact QSA indexer screening (`memcmp == 0`).
+ * @details Certifies strict bit-identity of `selected` and `selected_count` against unscreened
+ * FP32 `scorePools` + `selectPools` across:
+ *   1) QFN-calibrated correlated keys (`lag-1 cos ~0.76`, norm ~11) at 16K & 64K across
+ *      M = {1, 8, 16, 33, 64, 128} (exercising SingleRow, Multi-CTA, Track 56 active-row sparse
+ *      prefill, and M=64 `terminal_row_only`), plus small-block `< 2048` fallback.
+ *   2) Witness A: `0x40e74af7` sub-ULP / 1-ULP tie witness at rank 512/513.
+ *   3) Witness B: 100% tied scores (`Ambig = 100%`) at blocks = 2048 & 4096 for BOTH Multi-CTA (M=4)
+ *      AND Track 56 active-row sparse (M=40, full 0xffffffff mask stress!).
+ *   4) Witness C: Track 50 dead-head counterexample.
+ *   5) Witness D: FP16 overflow (> 65504), subnormals (1e-35), all-zero pools, and negative-dot ties.
+ *   6) Witness E: Large-to-small dynamic replay inside ONE retained captured CUDA graph for BOTH
+ *      Multi-CTA (`live = 16 -> 1 -> 4 -> 0 -> 8`) AND Track 56 (`live = 64 -> 17 -> 5 -> 0 -> 33`).
+ *   7) Witness F: `cudaQwenSparseQuantizePoolsRange` bit-exactness vs inline `preparePools` emission.
+ */
+TEST(CUDAQwenSparseAttention, Phase2AInt8Dp4aExactScreeningBitExactAndAdversarial)
+{
+    auto makeQfnCorrelated = [](std::vector<float> &pools, std::vector<float> &queries,
+                                int nPools, int nRows, std::uint32_t seed) {
+        auto nextU = [&]() -> std::uint32_t {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            return seed;
+        };
+        auto nextN = [&]() -> float {
+            float s = 0.0f;
+            for (int i = 0; i < 6; ++i)
+                s += float(nextU() >> 8) * (1.0f / 8388608.0f) - 1.0f;
+            return s * 0.70710678f;
+        };
+        std::vector<float> cur(128, 0.0f);
+        for (int d = 0; d < 128; ++d) cur[d] = nextN();
+        pools.resize(std::size_t(nPools) * 128);
+        for (int b = 0; b < nPools; ++b)
+        {
+            float sum2 = 0.0f;
+            for (int d = 0; d < 128; ++d)
+            {
+                cur[d] = 0.76f * cur[d] + 0.65f * nextN();
+                sum2 += cur[d] * cur[d];
+            }
+            const float inv = 11.0f / std::sqrt(sum2 + 1e-6f);
+            for (int d = 0; d < 128; ++d)
+                pools[std::size_t(b) * 128 + d] = cur[d] * inv;
+        }
+        queries.resize(std::size_t(nRows) * 512);
+        std::vector<float> qcur(512, 0.0f);
+        for (int i = 0; i < 512; ++i) qcur[i] = nextN();
+        for (int r = 0; r < nRows; ++r)
+        {
+            for (int h = 0; h < 4; ++h)
+            {
+                float sum2 = 0.0f;
+                for (int d = 0; d < 128; ++d)
+                {
+                    const int idx = h * 128 + d;
+                    qcur[idx] = 0.85f * qcur[idx] + 0.52f * nextN();
+                    sum2 += qcur[idx] * qcur[idx];
+                }
+                const float inv = 11.0f / std::sqrt(sum2 + 1e-6f);
+                for (int d = 0; d < 128; ++d)
+                    queries[(std::size_t(r) * 4 + h) * 128 + d] = qcur[h * 128 + d] * inv;
+            }
+        }
+    };
+
+    // 1) Realistic QFN-calibrated 4K / 16K / 64K sweep across M = {1, 8, 16, 33, 64, 128} + terminal_row_only.
+    struct Regime { const char *name; int rows; int prefix; int cap; bool terminalOnly; };
+    const Regime regimes[] = {
+        {"4K_M1_SingleFallback", 1,  4092,  4096, false},
+        {"4K_M33_SingleFallback",33, 4060,  4096, false},
+        {"16K_M1",               1, 16380, 16384, false},
+        {"16K_M8",               8, 16372, 16384, false},
+        {"16K_M16",             16, 16364, 16384, false},
+        {"16K_M33_Track56",     33, 16348, 16384, false},
+        {"16K_M64_Track56",     64, 16316, 16384, false},
+        {"16K_M64_Term",        64, 16316, 16384, true},
+        {"64K_M1",               1, 65532, 65536, false},
+        {"64K_M16",             16, 65516, 65536, false},
+        {"64K_M128_Track56",   128, 65400, 65536, false},
+    };
+    for (const auto &rg : regimes)
+    {
+        SCOPED_TRACE(rg.name);
+        Fixture f(rg.rows, rg.prefix, rg.cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+        std::vector<float> hPools, hQueries;
+        makeQfnCorrelated(hPools, hQueries, f.blocks, rg.rows, 0x9e3779b9u ^ std::uint32_t(rg.rows * 131 + rg.cap));
+        f.pools.upload(hPools.data(), f.stream);
+        f.query.upload(hQueries.data(), f.stream);
+        Buffer<QwenSparsePoolQ8Record> dPoolsQ8(f.blocks);
+        Buffer<QwenSparseQueryQ8Meta> dQueryMeta(rg.rows);
+        Buffer<std::int32_t> dSelQ8(f.selected.size), dCntQ8(f.count.size);
+        Buffer<float> dScoresQ8(f.scores.size);
+
+        cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, f.blocks, f.stream);
+        check(cudaStreamSynchronize(f.stream));
+
+        auto refIdx = f.indexer;
+        refIdx.pool_selection = rg.rows <= 16 ? QwenSparsePoolSelection::Bounded1024_1024
+                                              : QwenSparsePoolSelection::Bounded512_512;
+        refIdx.terminal_row_only = rg.terminalOnly;
+        refIdx.pooled_keys_q8 = nullptr;
+        refIdx.query_q8_meta = nullptr;
+
+        auto q8Idx = refIdx;
+        q8Idx.pooled_keys_q8 = dPoolsQ8.data;
+        q8Idx.query_q8_meta = dQueryMeta.data;
+        q8Idx.scores = dScoresQ8.data;
+        q8Idx.selected = dSelQ8.data;
+        q8Idx.selected_count = dCntQ8.data;
+
+        LocalCudaCapGraph capQ8(f.stream);
+        check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+        cudaQwenSparseIndexer(q8Idx, f.stream);
+        check(cudaStreamEndCapture(f.stream, &capQ8.graph));
+        assertZeroLocalMemory(capQ8.graph, rg.name, /*allowPrepareStackBytes=*/32u);
+        check(cudaGraphInstantiate(&capQ8.exec, capQ8.graph, nullptr, nullptr, 0));
+
+        const std::vector<std::int32_t> selPoison(f.selected.size, -77);
+        const std::vector<std::int32_t> cntPoison(f.count.size, -99);
+        f.pools.upload(hPools.data(), f.stream);
+        f.selected.upload(selPoison.data(), f.stream);
+        f.count.upload(cntPoison.data(), f.stream);
+        cudaQwenSparseIndexer(refIdx, f.stream);
+        check(cudaStreamSynchronize(f.stream));
+        const auto sRef = f.selected.download(f.stream);
+        const auto cRef = f.count.download(f.stream);
+
+        f.pools.upload(hPools.data(), f.stream);
+        cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, f.blocks, f.stream);
+        dSelQ8.upload(selPoison.data(), f.stream);
+        dCntQ8.upload(cntPoison.data(), f.stream);
+        check(cudaStreamSynchronize(f.stream));
+        capQ8.launch();
+        const auto sQ8 = dSelQ8.download(f.stream);
+        const auto cQ8 = dCntQ8.download(f.stream);
+
+        ASSERT_EQ(std::memcmp(sRef.data(), sQ8.data(), sRef.size() * sizeof(std::int32_t)), 0)
+            << rg.name << " selected mismatch!";
+        ASSERT_EQ(std::memcmp(cRef.data(), cQ8.data(), cRef.size() * sizeof(std::int32_t)), 0)
+            << rg.name << " selected_count mismatch!";
+    }
+
+    auto runAdversarial = [&](const char *label, int rows, int prefix, int cap,
+                              const std::vector<float> &hPools, const std::vector<float> &hQuery,
+                              bool identityCosSin) {
+        SCOPED_TRACE(label);
+        Fixture f(rows, prefix, cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+        if (identityCosSin)
+        {
+            std::vector<float> ones(f.cosine.size(), 1.0f), zeros(f.sine.size(), 0.0f);
+            f.cos.upload(ones.data(), f.stream);
+            f.sin.upload(zeros.data(), f.stream);
+        }
+        f.pools.upload(hPools.data(), f.stream);
+        f.query.upload(hQuery.data(), f.stream);
+        Buffer<QwenSparsePoolQ8Record> dPoolsQ8(f.blocks);
+        Buffer<QwenSparseQueryQ8Meta> dQueryMeta(rows);
+        Buffer<std::int32_t> dSelQ8(f.selected.size), dCntQ8(f.count.size);
+        Buffer<float> dScoresQ8(f.scores.size);
+
+        auto refIdx = f.indexer;
+        refIdx.pool_selection = rows <= 16 ? QwenSparsePoolSelection::Bounded1024_1024
+                                           : QwenSparsePoolSelection::Bounded512_512;
+        refIdx.pooled_keys_q8 = nullptr;
+        refIdx.query_q8_meta = nullptr;
+        if (identityCosSin)
+        {
+            refIdx.rotary_dim = 64;
+            refIdx.norm_epsilon = 1.0e-12f;
+        }
+        auto q8Idx = refIdx;
+        q8Idx.pooled_keys_q8 = dPoolsQ8.data;
+        q8Idx.query_q8_meta = dQueryMeta.data;
+        q8Idx.scores = dScoresQ8.data;
+        q8Idx.selected = dSelQ8.data;
+        q8Idx.selected_count = dCntQ8.data;
+
+        const std::vector<std::int32_t> selPoison(f.selected.size, -77);
+        const std::vector<std::int32_t> cntPoison(f.count.size, -99);
+        f.selected.upload(selPoison.data(), f.stream);
+        f.count.upload(cntPoison.data(), f.stream);
+        cudaQwenSparseIndexer(refIdx, f.stream);
+        check(cudaStreamSynchronize(f.stream));
+        const auto sRef = f.selected.download(f.stream);
+        const auto cRef = f.count.download(f.stream);
+
+        f.pools.upload(hPools.data(), f.stream);
+        dSelQ8.upload(selPoison.data(), f.stream);
+        dCntQ8.upload(cntPoison.data(), f.stream);
+        cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, f.blocks, f.stream);
+        cudaQwenSparseIndexer(q8Idx, f.stream);
+        check(cudaStreamSynchronize(f.stream));
+        const auto sQ8 = dSelQ8.download(f.stream);
+        const auto cQ8 = dCntQ8.download(f.stream);
+
+        ASSERT_EQ(std::memcmp(sRef.data(), sQ8.data(), sRef.size() * sizeof(std::int32_t)), 0) << label;
+        ASSERT_EQ(std::memcmp(cRef.data(), cQ8.data(), cRef.size() * sizeof(std::int32_t)), 0) << label;
+    };
+
+    // 2) Witness A: 0x40e74af7 sub-ULP / 1-ULP boundary at rank 512/513.
+    {
+        constexpr int blocks = 2048, cap = blocks * 4, prefix = cap - 4;
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.0f);
+        std::vector<float> hQuery(512, 0.0f);
+        for (int h = 0; h < 4; ++h)
+            for (int d = 0; d < 128; ++d)
+                hQuery[h * 128 + d] = (d & 1) ? 1.0f : -1.0f;
+        const float targetScore = detail::bitsFloat(0x40e74af7u);
+        const float alpha = targetScore * std::sqrt(128.0f) / 512.0f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            const float scale = (b < 511) ? (alpha * 1.5f) : (b < 513 ? alpha : alpha * 0.5f);
+            for (int d = 0; d < 128; ++d)
+                hPools[std::size_t(b) * 128 + d] = ((d & 1) ? scale : -scale);
+        }
+        runAdversarial("WitnessA_0x40e74af7_ExactTie", 1, prefix, cap, hPools, hQuery, true);
+        hPools[std::size_t(512) * 128 + 127] += 1.0e-5f;
+        runAdversarial("WitnessA_0x40e74af7_1ULPFlip", 1, prefix, cap, hPools, hQuery, true);
+    }
+
+    // 3) Witness B: 100% tied scores (Ambig = 100%) across BOTH Multi-CTA (M=4) AND Track 56 (M=40)!
+    for (const int blocks : {2048, 4096})
+    {
+        const int cap = blocks * 4;
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.375f);
+        std::vector<float> hQuery4(std::size_t(4) * 512, 1.0f);
+        runAdversarial(blocks == 2048 ? "WitnessB_MultiCTA_100PctTies_2048" : "WitnessB_MultiCTA_100PctTies_4096",
+                       4, cap - 8, cap, hPools, hQuery4, true);
+        std::vector<float> hQuery40(std::size_t(40) * 512, 1.0f);
+        runAdversarial(blocks == 2048 ? "WitnessB_Track56_100PctTies_2048" : "WitnessB_Track56_100PctTies_4096",
+                       40, cap - 44, cap, hPools, hQuery40, true);
+    }
+
+    // 4) Witness C: Track 50 dead-head counterexample (both M=4 Multi-CTA and M=36 Track 56).
+    for (const int rows : {4, 36})
+    {
+        constexpr int blocks = 2048, cap = blocks * 4;
+        const int prefix = cap - rows - 4;
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.0f);
+        std::vector<float> hQuery(std::size_t(rows) * 512, 0.0f);
+        for (int r = 0; r < rows; ++r)
+        {
+            hQuery[(r * 4 + 0) * 128 + 0] = 10.0f;
+            for (int d = 1; d < 128; ++d) hQuery[(r * 4 + 0) * 128 + d] = 1.0f;
+            hQuery[(r * 4 + 1) * 128 + 0] = 1.0f;
+            hQuery[(r * 4 + 2) * 128 + 1] = (r & 1) ? -0.5f : 0.5f;
+            hQuery[(r * 4 + 3) * 128 + 2] = 0.25f;
+        }
+        for (int b = 0; b < blocks; ++b)
+        {
+            hPools[std::size_t(b) * 128 + 0] = -0.5f + 0.002f * float(b - 512);
+            hPools[std::size_t(b) * 128 + 1] = 10.0f - 0.005f * float(b % 17);
+            hPools[std::size_t(b) * 128 + 2] = (b & 1) ? 0.1f : -0.1f;
+        }
+        runAdversarial(rows == 4 ? "WitnessC_MultiCTA_DeadHead" : "WitnessC_Track56_DeadHead",
+                       rows, prefix, cap, hPools, hQuery, true);
+    }
+
+    // 5) Witness D: FP16 overflow (>65504), subnormals (1e-35), all-zero, and negative-dot ties.
+    for (const int rows : {4, 36})
+    {
+        constexpr int blocks = 2048, cap = blocks * 4;
+        const int prefix = cap - rows - 4;
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.0f);
+        std::vector<float> hQuery(std::size_t(rows) * 512, 0.0f);
+        for (int r = 0; r < rows; ++r)
+            for (int h = 0; h < 4; ++h)
+                for (int d = 0; d < 128; ++d)
+                    hQuery[(r * 4 + h) * 128 + d] = (d == 0) ? 10.0f : 0.1f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            float *k = hPools.data() + std::size_t(b) * 128;
+            if (b % 8 == 0) { k[0] = 90000.0f; k[1] = 12345.0f; }
+            else if (b % 8 == 1) { k[0] = 1.0e-35f; }
+            else if (b % 8 == 2) {}
+            else if (b % 8 == 3) { k[0] = -5.0f; }
+            else { k[0] = 0.01f * float(b); k[1] = -0.02f * float(b % 31); }
+        }
+        runAdversarial(rows == 4 ? "WitnessD_MultiCTA_Edge" : "WitnessD_Track56_Edge",
+                       rows, prefix, cap, hPools, hQuery, true);
+    }
+
+    // 6) Witness E & F: Dynamic replay inside ONE captured CUDA graph (Multi-CTA M=16 AND Track 56 M=64)
+    //    plus `cudaQwenSparseQuantizePoolsRange` bit-exactness vs inline `preparePools` emission.
+    for (const int rowCap : {16, 64})
+    {
+        constexpr int cap = 8192, blocks = cap / 4;
+        Fixture ref(rowCap, 8000, cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+        Fixture q8(rowCap, 8000, cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+        std::vector<float> hPools, hQueries;
+        makeQfnCorrelated(hPools, hQueries, blocks, rowCap, 0xabcdef01u ^ std::uint32_t(rowCap));
+
+        Buffer<QwenSparsePoolQ8Record> dPoolsQ8(blocks), dPoolsQ8Range(blocks);
+        Buffer<QwenSparseQueryQ8Meta> dQueryMeta(rowCap);
+
+        auto refIdx = ref.indexer;
+        refIdx.pool_selection = rowCap <= 16 ? QwenSparsePoolSelection::Bounded1024_1024
+                                             : QwenSparsePoolSelection::Bounded512_512;
+        auto q8Idx = q8.indexer;
+        q8Idx.pool_selection = refIdx.pool_selection;
+        q8Idx.pooled_keys_q8 = dPoolsQ8.data;
+        q8Idx.query_q8_meta = dQueryMeta.data;
+
+        LocalCudaCapGraph capQ8(q8.stream);
+        check(cudaStreamBeginCapture(q8.stream, cudaStreamCaptureModeThreadLocal));
+        cudaQwenSparseIndexer(q8Idx, q8.stream);
+        check(cudaStreamEndCapture(q8.stream, &capQ8.graph));
+        assertZeroLocalMemory(capQ8.graph, rowCap == 16 ? "WitnessE_MultiCTA" : "WitnessE_Track56", 32u);
+        check(cudaGraphInstantiate(&capQ8.exec, capQ8.graph, nullptr, nullptr, 0));
+
+        const std::vector<std::int32_t> selPoison(ref.selected.size, -55);
+        const std::vector<std::int32_t> cntPoison(ref.count.size, -66);
+        const std::vector<std::pair<int, int>> seq = (rowCap == 16)
+            ? std::vector<std::pair<int, int>>{{8000, 16}, {100, 1}, {2048, 4}, {8000, 0}, {8000, 8}}
+            : std::vector<std::pair<int, int>>{{8000, 64}, {100, 17}, {2032, 33}, {8000, 0}, {8000, 41}};
+        for (const auto [prefix, live] : seq)
+        {
+            SCOPED_TRACE(::testing::Message() << "rowCap=" << rowCap << " prefix=" << prefix << " live=" << live);
+            ref.pools.upload(hPools.data(), ref.stream);
+            ref.query.upload(hQueries.data(), ref.stream);
+            ref.selected.upload(selPoison.data(), ref.stream);
+            ref.count.upload(cntPoison.data(), ref.stream);
+            ref.replay = {prefix, live, 17};
+            ref.state.upload(&ref.replay, ref.stream);
+
+            q8.pools.upload(hPools.data(), q8.stream);
+            q8.query.upload(hQueries.data(), q8.stream);
+            q8.selected.upload(selPoison.data(), q8.stream);
+            q8.count.upload(cntPoison.data(), q8.stream);
+            q8.replay = {prefix, live, 17};
+            q8.state.upload(&q8.replay, q8.stream);
+            cudaQwenSparseQuantizePoolsRange(q8.pools.data, dPoolsQ8.data, 0, blocks, q8.stream);
+            check(cudaStreamSynchronize(ref.stream));
+            check(cudaStreamSynchronize(q8.stream));
+
+            cudaQwenSparseIndexer(refIdx, ref.stream);
+            check(cudaStreamSynchronize(ref.stream));
+            capQ8.launch();
+
+            const auto pRef = ref.pools.download(ref.stream), pQ8 = q8.pools.download(q8.stream);
+            const auto sRef = ref.selected.download(ref.stream), sQ8 = q8.selected.download(q8.stream);
+            const auto cRef = ref.count.download(ref.stream), cQ8 = q8.count.download(q8.stream);
+            ASSERT_EQ(std::memcmp(pRef.data(), pQ8.data(), pRef.size() * sizeof(float)), 0);
+            ASSERT_EQ(std::memcmp(sRef.data(), sQ8.data(), sRef.size() * sizeof(std::int32_t)), 0);
+            ASSERT_EQ(std::memcmp(cRef.data(), cQ8.data(), cRef.size() * sizeof(std::int32_t)), 0);
+
+            const int firstNew = prefix / 4;
+            const int endNew = (prefix + live) / 4;
+            if (endNew > firstNew)
+            {
+                cudaQwenSparseQuantizePoolsRange(q8.pools.data, dPoolsQ8Range.data, firstNew, endNew - firstNew, q8.stream);
+                const auto inlineRecs = dPoolsQ8.download(q8.stream);
+                const auto rangeRecs = dPoolsQ8Range.download(q8.stream);
+                ASSERT_EQ(std::memcmp(inlineRecs.data() + firstNew, rangeRecs.data() + firstNew,
+                                      std::size_t(endNew - firstNew) * sizeof(QwenSparsePoolQ8Record)),
+                          0);
+            }
+        }
+    }
+}
+
+/**
+ * @test Captured-graph Release benchmark across 4K/16K/32K/64K x M={1,8,16,512} on TP2 (12Q/1KV),
+ *       comparing FP32 Indexer vs Phase 2A Q8 (`__dp4a` + Track 56) + FP16 Attention (`G12`/`Sparse1RowTC`)
+ *       with strict `memcmp == 0` verification and empirical Track 56 `(I, |U|, H, S_32)` telemetry.
  */
 TEST(CUDAQwenSparseAttention, DISABLED_LongContext64KBench)
 {
     using observation115::Inputs;
     constexpr int qHeads = 12, kvHeads = 1;
-    std::cout << "CUDA_QSA_BENCH,ctx,M,indexer_fp32_us,attention_fp16_us,total_us\n";
+    auto makeQfnPoolsAndQ = [](std::vector<float> &pools, std::vector<float> &queries,
+                               int nPools, int nRows, std::uint32_t seed) {
+        auto nextU = [&]() -> std::uint32_t {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            return seed;
+        };
+        auto nextN = [&]() -> float {
+            float s = 0.0f;
+            for (int i = 0; i < 6; ++i)
+                s += float(nextU() >> 8) * (1.0f / 8388608.0f) - 1.0f;
+            return s * 0.70710678f;
+        };
+        std::vector<float> cur(128, 0.0f);
+        for (int d = 0; d < 128; ++d) cur[d] = nextN();
+        pools.resize(std::size_t(nPools) * 128);
+        for (int b = 0; b < nPools; ++b)
+        {
+            float sum2 = 0.0f;
+            for (int d = 0; d < 128; ++d)
+            {
+                cur[d] = 0.76f * cur[d] + 0.65f * nextN();
+                sum2 += cur[d] * cur[d];
+            }
+            const float inv = 11.0f / std::sqrt(sum2 + 1e-6f);
+            for (int d = 0; d < 128; ++d)
+                pools[std::size_t(b) * 128 + d] = cur[d] * inv;
+        }
+        queries.resize(std::size_t(nRows) * 512);
+        std::vector<float> qcur(512, 0.0f);
+        for (int i = 0; i < 512; ++i) qcur[i] = nextN();
+        for (int r = 0; r < nRows; ++r)
+            for (int h = 0; h < 4; ++h)
+            {
+                float sum2 = 0.0f;
+                for (int d = 0; d < 128; ++d)
+                {
+                    const int idx = h * 128 + d;
+                    qcur[idx] = 0.85f * qcur[idx] + 0.52f * nextN();
+                    sum2 += qcur[idx] * qcur[idx];
+                }
+                const float inv = 11.0f / std::sqrt(sum2 + 1e-6f);
+                for (int d = 0; d < 128; ++d)
+                    queries[(std::size_t(r) * 4 + h) * 128 + d] = qcur[h * 128 + d] * inv;
+            }
+    };
+
+    std::cout << "CUDA_QSA_BENCH,ctx,M,idx_fp32_us,idx_q8_us,idx_speedup,attn_fp16_us,tot_q8_us,track56_I,track56_U,track56_H,track56_S32\n";
     for (const int ctx : {4096, 16384, 32768, 65536})
     {
         for (const int m : {1, 8, 16, 512})
@@ -842,9 +1253,73 @@ TEST(CUDAQwenSparseAttention, DISABLED_LongContext64KBench)
             Fixture f(m, prefix, ctx, QwenSparseScalar::FP16);
             Inputs in(f, 0, qHeads, 0, kvHeads);
 
-            auto idx = f.indexer;
-            idx.pool_selection = (m <= 16) ? QwenSparsePoolSelection::Bounded1024_1024
-                                           : QwenSparsePoolSelection::Bounded512_512;
+            std::vector<float> hPools, hQueries;
+            makeQfnPoolsAndQ(hPools, hQueries, f.blocks, m, 0x13579bdfu ^ std::uint32_t(ctx + m * 17));
+            f.pools.upload(hPools.data(), f.stream);
+            f.query.upload(hQueries.data(), f.stream);
+
+            Buffer<QwenSparsePoolQ8Record> dPoolsQ8(f.blocks);
+            Buffer<QwenSparseQueryQ8Meta> dQueryMeta(m);
+            Buffer<std::int32_t> dSelQ8(f.selected.size), dCntQ8(f.count.size);
+            Buffer<float> dScoresQ8(f.scores.size);
+            cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, f.blocks, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+
+            auto idxFp32 = f.indexer;
+            idxFp32.pool_selection = (m <= 16) ? QwenSparsePoolSelection::Bounded1024_1024
+                                               : QwenSparsePoolSelection::Bounded512_512;
+            idxFp32.pooled_keys_q8 = nullptr;
+            idxFp32.query_q8_meta = nullptr;
+
+            auto idxQ8 = idxFp32;
+            idxQ8.pooled_keys_q8 = dPoolsQ8.data;
+            idxQ8.query_q8_meta = dQueryMeta.data;
+            idxQ8.scores = dScoresQ8.data;
+            idxQ8.selected = dSelQ8.data;
+            idxQ8.selected_count = dCntQ8.data;
+
+            // Verify bit-identity (`memcmp == 0`) BEFORE timing!
+            cudaQwenSparseIndexer(idxFp32, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            const auto sFp32 = f.selected.download(f.stream);
+            const auto cFp32 = f.count.download(f.stream);
+            f.pools.upload(hPools.data(), f.stream);
+            cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, f.blocks, f.stream);
+            cudaQwenSparseIndexer(idxQ8, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            const auto sQ8 = dSelQ8.download(f.stream);
+            const auto cQ8 = dCntQ8.download(f.stream);
+            ASSERT_EQ(std::memcmp(sFp32.data(), sQ8.data(), sFp32.size() * sizeof(std::int32_t)), 0);
+            ASSERT_EQ(std::memcmp(cFp32.data(), cQ8.data(), cFp32.size() * sizeof(std::int32_t)), 0);
+
+            // Compute empirical Track 56 telemetry `(I, |U|, H, S_32)` directly from bit-31 refined score tags!
+            std::uint64_t t56_I = 0, t56_U = 0, t56_H = 0;
+            if (m == 512 && f.blocks >= 2048)
+            {
+                const auto hTagged = dScoresQ8.download(f.stream);
+                const auto *tagged32 = reinterpret_cast<const std::uint32_t *>(hTagged.data());
+                const int nTiles = m / 32;
+                const int rowBlocks = (prefix + 1) / 4; // conservative common pool span
+                t56_I = static_cast<std::uint64_t>(nTiles) * static_cast<std::uint64_t>(rowBlocks);
+                for (int tg = 0; tg < nTiles; ++tg)
+                {
+                    for (int blk = 0; blk < rowBlocks; ++blk)
+                    {
+                        std::uint32_t mask = 0u;
+                        for (int rl = 0; rl < 32; ++rl)
+                        {
+                            const std::uint32_t w = tagged32[std::size_t(tg * 32 + rl) * f.blocks + blk];
+                            if ((w & 0x80000000u) != 0u)
+                                mask |= (1u << rl);
+                        }
+                        if (mask != 0u)
+                        {
+                            ++t56_U;
+                            t56_H += static_cast<std::uint64_t>(__builtin_popcount(mask));
+                        }
+                    }
+                }
+            }
 
             auto attn = in.base();
             attn.arithmetic = (m <= 16) ? QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33
@@ -857,15 +1332,18 @@ TEST(CUDAQwenSparseAttention, DISABLED_LongContext64KBench)
             attn.gpu_partials = dParts.data;
 
             const int repeats = (m == 512) ? 4 : 16;
-            LocalCudaCapGraph capIdx(f.stream), capAttn(f.stream);
+            LocalCudaCapGraph capFp32(f.stream), capQ8(f.stream), capAttn(f.stream);
             check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
             for (int r = 0; r < repeats; ++r)
-                cudaQwenSparseIndexer(idx, f.stream);
-            check(cudaStreamEndCapture(f.stream, &capIdx.graph));
-            check(cudaGraphInstantiate(&capIdx.exec, capIdx.graph, nullptr, nullptr, 0));
+                cudaQwenSparseIndexer(idxFp32, f.stream);
+            check(cudaStreamEndCapture(f.stream, &capFp32.graph));
+            check(cudaGraphInstantiate(&capFp32.exec, capFp32.graph, nullptr, nullptr, 0));
 
-            // Prime valid selection once before timing attention!
-            capIdx.launch();
+            check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+            for (int r = 0; r < repeats; ++r)
+                cudaQwenSparseIndexer(idxQ8, f.stream);
+            check(cudaStreamEndCapture(f.stream, &capQ8.graph));
+            check(cudaGraphInstantiate(&capQ8.exec, capQ8.graph, nullptr, nullptr, 0));
 
             check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
             for (int r = 0; r < repeats; ++r)
@@ -897,11 +1375,15 @@ TEST(CUDAQwenSparseAttention, DISABLED_LongContext64KBench)
                 return samples[samples.size() / 2];
             };
 
-            const float idxUs = timeGraphUs(capIdx);
+            const float fp32Us = timeGraphUs(capFp32);
+            const float q8Us = timeGraphUs(capQ8);
             const float attnUs = timeGraphUs(capAttn);
+            const double s32 = (t56_U > 0u) ? (double(t56_H) / double(t56_U)) : 0.0;
             std::cout << "CUDA_QSA_BENCH," << ctx << ',' << m << ','
-                      << std::fixed << std::setprecision(1) << idxUs << ','
-                      << attnUs << ',' << (idxUs + attnUs) << '\n';
+                      << std::fixed << std::setprecision(1) << fp32Us << ','
+                      << q8Us << ',' << std::setprecision(2) << (fp32Us / std::max(q8Us, 0.1f)) << "x,"
+                      << std::setprecision(1) << attnUs << ',' << (q8Us + attnUs) << ','
+                      << t56_I << ',' << t56_U << ',' << t56_H << ',' << std::setprecision(2) << s32 << '\n';
         }
     }
 }

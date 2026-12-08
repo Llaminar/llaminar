@@ -36,7 +36,7 @@ inline constexpr int kQwenSparsePhase2AMinBlockCapacity = 4097; ///< Minimum adm
 /** @brief Whether `backend` implements Phase 2A exact `int8x4` (`sdot4`/`__dp4a`) QSA indexer screening. */
 constexpr bool supportsQwenSparseQ8Screening(DeviceType backend) noexcept
 {
-    return backend == DeviceType::ROCm;
+    return backend == DeviceType::ROCm || backend == DeviceType::CUDA;
 }
 
 /** @brief Whether `backend` with admitted `block_capacity` pools enables the Phase 2A Q8 screening sidecar. */
@@ -457,6 +457,14 @@ public:
      */
     virtual void retainCandidates(const QwenSparseCandidateRetention &params,void *stream) const = 0;
 };
+/** @brief Opaque-stream ROCm Phase 2A Q8 pool re-quantization entry for backend-neutral callers. */
+void rocmQwenSparseQuantizePoolsRangeOnStream(
+    const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block, int block_count, void *stream);
+/** @brief Opaque-stream CUDA Phase 2A Q8 pool re-quantization entry for backend-neutral callers. */
+void cudaQwenSparseQuantizePoolsRangeOnStream(
+    const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block, int block_count, void *stream);
 /** @brief Construct the allocation-free CPU sparse primitive bundle during setup. */
 std::unique_ptr<IQwenSparseAttentionKernels> createCPUQwenSparseAttentionKernels();
 /** @brief Construct the allocation-free CUDA sparse primitive bundle during setup. */
