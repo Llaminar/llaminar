@@ -16,6 +16,7 @@
 #include <array>
 #include <cstring>
 
+#include "execution/compute_stages/stages/LMHeadStage.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "interfaces/IWorkspaceConsumer.h"
@@ -478,3 +479,59 @@ TEST_F(Test__ROCmQuantisedGemmKernel_Workspace,
         kGraphSafeSplitK * kSimultaneousColumns * sizeof(float));
 }
 #endif
+
+TEST_F(Test__ROCmQuantisedGemmKernel_Workspace,
+       ROCmLMHeadPreflightAndLiveFusedArgmaxAgreeOnCompletionCounterSchema)
+{
+    LMHeadStage::Params preflight_params{};
+    preflight_params.device_id = DeviceId::rocm(0);
+    preflight_params.seq_len = 1;
+    preflight_params.d_model = 2560;
+    preflight_params.vocab_size = 62080;
+    LMHeadStage preflight_stage(preflight_params);
+
+    LMHeadStage::Params live_params = preflight_params;
+    float dummy_vals = 0.0f;
+    int32_t dummy_idxs = 0;
+    live_params.fused_shard_local_argmax = LMHeadStage::FusedShardLocalArgmax{
+        .pairs_output = nullptr,
+        .vocab_offset = 0,
+        .argmax_partial_values_device = &dummy_vals,
+        .argmax_partial_indices_device = &dummy_idxs,
+        .argmax_partial_capacity = 1024,
+        .pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED,
+    };
+    LMHeadStage live_stage(live_params);
+
+    // Match the exact SerialGraphFamily preflight (m=1, n=0, k=2560) vs live capture query.
+    const auto preflight_reqs = preflight_stage.getWorkspaceRequirements(1, 0, 2560);
+    const auto live_reqs = live_stage.getWorkspaceRequirements(1, 62080, 2560);
+
+    const auto *preflight_ctr = preflight_reqs.find(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION);
+    const auto *live_ctr = live_reqs.find(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION);
+    ASSERT_NE(preflight_ctr, nullptr)
+        << "WorkspaceDeclaration preflight must declare ROCM_LM_HEAD_ARGMAX_COMPLETION";
+    ASSERT_NE(live_ctr, nullptr);
+    EXPECT_EQ(preflight_ctr->size_bytes, sizeof(std::uint32_t));
+    EXPECT_EQ(preflight_ctr->size_bytes, live_ctr->size_bytes);
+    EXPECT_EQ(preflight_ctr->alignment, 256u);
+    EXPECT_EQ(preflight_ctr->alignment, live_ctr->alignment);
+    EXPECT_EQ(preflight_ctr->regime, WorkspaceExecutionRegime::Any);
+    EXPECT_EQ(preflight_ctr->content_lifetime, WorkspaceContentLifetime::SerialGraphFamily);
+    EXPECT_EQ(preflight_ctr->content_lifetime, live_ctr->content_lifetime);
+
+    // Non-ROCm devices (CUDA/CPU) must remain untouched.
+    LMHeadStage::Params cuda_params = preflight_params;
+    cuda_params.device_id = DeviceId::cuda(0);
+    EXPECT_EQ(
+        LMHeadStage(cuda_params).getWorkspaceRequirements(1, 62080, 2560).find(
+            GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION),
+        nullptr);
+
+    LMHeadStage::Params cpu_params = preflight_params;
+    cpu_params.device_id = DeviceId::cpu();
+    EXPECT_EQ(
+        LMHeadStage(cpu_params).getWorkspaceRequirements(1, 62080, 2560).find(
+            GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION),
+        nullptr);
+}

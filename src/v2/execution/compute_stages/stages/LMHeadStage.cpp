@@ -773,7 +773,11 @@ namespace llaminar2
             }
         }
 
-        if (params_.device_id.is_rocm() && params_.fused_shard_local_argmax.has_value())
+        // Always declare the 4-byte self-resetting completion counter on ROCm LMHead stages
+        // so WorkspaceDeclaration preflight (which builds the MTP graph before live argmax
+        // partial pointers are bound) and live fused-argmax capture publish identical
+        // SerialGraphFamily workspace schemas.
+        if (params_.device_id.is_rocm())
         {
             reqs.buffers.emplace_back(
                 GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION,
