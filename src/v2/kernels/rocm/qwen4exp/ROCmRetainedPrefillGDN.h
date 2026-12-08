@@ -53,6 +53,8 @@ namespace llaminar2::rocm::retained_prefill_gdn
         Q5_Q8,
         Q5_Q5,
         Q6_Q5,
+        Q5Q6_Q8,
+        Q5Q6_Q5,
         Q4_Q8,
         Q4_Q4,
         GeneralCompat,
@@ -67,7 +69,11 @@ namespace llaminar2::rocm::retained_prefill_gdn
         std::uint8_t ssm_out_cb,
         bool common_fast_ok = true) noexcept
     {
-        if (!common_fast_ok || hc_down_cb != 19u || hc_up_cb != 19u || qkv_cb != z_cb)
+        if (!common_fast_ok || hc_down_cb != 19u || hc_up_cb != 19u)
+            return PrefillGDNCodebookMode::GeneralCompat;
+        if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q5Q6_Q8;
+        if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q5Q6_Q5;
+        if (qkv_cb != z_cb)
             return PrefillGDNCodebookMode::GeneralCompat;
         if (qkv_cb == 19u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q8Only;
         if (qkv_cb == 8u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q6_Q8;

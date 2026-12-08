@@ -98,16 +98,21 @@ namespace llaminar2
     {
         bool native_q8_pair = false;
         bool floating_controls = false;
+        bool paired_q8_fp32_controls = false;
 
         /**
          * @param arithmetic Immutable preparation arithmetic used by the weight owner.
-         * @return Whether both controls bind FP16RNE while QKV and Z stay native Q8.
+         * @return Whether both controls bind matched FP16RNE (floating sources) or FP32
+         *         (paired Q8_0 sources prepared via PreparedWeightRepresentationContract)
+         *         while QKV and Z stay native quantized.
          */
         [[nodiscard]] bool supports(GDNProjectionArithmetic arithmetic) const noexcept
         {
-            return native_q8_pair && floating_controls &&
-                (arithmetic == GDNProjectionArithmetic::FP16MoEAlphaBeta ||
-                 arithmetic == GDNProjectionArithmetic::FP16AlphaBeta);
+            if (!native_q8_pair) return false;
+            if (floating_controls)
+                return arithmetic == GDNProjectionArithmetic::FP16MoEAlphaBeta ||
+                       arithmetic == GDNProjectionArithmetic::FP16AlphaBeta;
+            return paired_q8_fp32_controls && arithmetic == GDNProjectionArithmetic::FP16MoEAlphaBeta;
         }
     };
 
@@ -146,7 +151,9 @@ namespace llaminar2
         return {
             .native_q8_pair = isQwen4ExpNativeQuantisedSource(prefix + "attn_qkv.weight", matches) &&
                 isQwen4ExpNativeQuantisedSource(prefix + "attn_gate.weight", matches),
-            .floating_controls = floating("ssm_alpha.weight") && floating("ssm_beta.weight")};
+            .floating_controls = floating("ssm_alpha.weight") && floating("ssm_beta.weight"),
+            .paired_q8_fp32_controls = matches(prefix + "ssm_alpha.weight", Format::Q8_0) &&
+                matches(prefix + "ssm_beta.weight", Format::Q8_0)};
     }
 
     /**

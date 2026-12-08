@@ -513,6 +513,7 @@ namespace
     void runGDNParityCase(
         const char *label,
         const char *qkv_fmt,
+        const char *z_fmt,
         const char *out_fmt,
         int M,
         GPUPreparedWeightPoolLayout layout,
@@ -527,7 +528,7 @@ namespace
         auto hc_dn = prepareMatrix("Q8_0", R, 4 * H, seed_base + 1, device, std::string(label) + ".hcdn", layout);
         auto hc_up = prepareMatrix("Q8_0", 4 * H, R, seed_base + 2, device, std::string(label) + ".hcup", layout);
         auto w_qkv = prepareMatrix(qkv_fmt, N_qkv, H, seed_base + 3, device, std::string(label) + ".qkv", layout);
-        auto w_z = prepareMatrix(qkv_fmt, N_z, H, seed_base + 4, device, std::string(label) + ".z", layout);
+        auto w_z = prepareMatrix(z_fmt, N_z, H, seed_base + 4, device, std::string(label) + ".z", layout);
         auto ssm_out = prepareMatrix(out_fmt, H, N_z, seed_base + 5, device, std::string(label) + ".out", layout);
         auto zero_inj = prepareZeroQ4_0Matrix(4, 4 * H, device, std::string(label) + ".inj");
 
@@ -1015,24 +1016,26 @@ TEST(ROCmRetainedPrefillCodebookReplay, GDNAllSpecializedShardsParityAndCompatCo
         ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
         ScopedHipStream stream;
 
-        struct GDNCase { const char *label; const char *qkv; const char *out; GPUPreparedWeightPoolLayout layout; };
+        struct GDNCase { const char *label; const char *qkv; const char *z; const char *out; GPUPreparedWeightPoolLayout layout; };
         const std::vector<GDNCase> cases = {
-            {"GDN_Q8_Q8", "Q8_0", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q6_Q8", "Q6_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q6_Q6", "Q6_K", "Q6_K", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q8_Q6", "Q8_0", "Q6_K", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q5_Q8", "Q5_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q5_Q5", "Q5_K", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q6_Q5", "Q6_K", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q4_Q8", "Q4_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q4_Q4", "Q4_K", "Q4_K", GPUPreparedWeightPoolLayout::SourceNative},
-            {"GDN_Q5_Q5_PBP", "Q5_K", "Q5_K", GPUPreparedWeightPoolLayout::MigrationReusable},
-            {"GDN_Q4_Q4_PBP", "Q4_K", "Q4_K", GPUPreparedWeightPoolLayout::MigrationReusable},
+            {"GDN_Q8_Q8", "Q8_0", "Q8_0", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q6_Q8", "Q6_K", "Q6_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q6_Q6", "Q6_K", "Q6_K", "Q6_K", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q8_Q6", "Q8_0", "Q8_0", "Q6_K", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q5_Q8", "Q5_K", "Q5_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q5_Q5", "Q5_K", "Q5_K", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q6_Q5", "Q6_K", "Q6_K", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q5Q6_Q8", "Q5_K", "Q6_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q5Q6_Q5", "Q5_K", "Q6_K", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q4_Q8", "Q4_K", "Q4_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q4_Q4", "Q4_K", "Q4_K", "Q4_K", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q5_Q5_PBP", "Q5_K", "Q5_K", "Q5_K", GPUPreparedWeightPoolLayout::MigrationReusable},
+            {"GDN_Q4_Q4_PBP", "Q4_K", "Q4_K", "Q4_K", GPUPreparedWeightPoolLayout::MigrationReusable},
         };
         for (const auto &c : cases)
         {
-            runGDNParityCase(c.label, c.qkv, c.out, 192, c.layout, device, stream.stream);
-            runGDNParityCase(c.label, c.qkv, c.out, 48, c.layout, device, stream.stream);
+            runGDNParityCase(c.label, c.qkv, c.z, c.out, 192, c.layout, device, stream.stream);
+            runGDNParityCase(c.label, c.qkv, c.z, c.out, 48, c.layout, device, stream.stream);
         }
     });
 }

@@ -1309,6 +1309,227 @@ namespace llaminar2
 
 #include "NativeWeightSourceWindowContract.inc"
 
+        namespace
+        {
+            struct SyntheticQwen4ExpFusedGGUFSpec
+            {
+                bool include_metadata = true;
+                uint64_t hc_attn_rows = 36;
+                uint64_t hc_attn_cols = 128;
+                uint64_t hc_ffn_rows = 36;
+                uint64_t hc_ffn_cols = 128;
+                uint64_t qkv_gate_rows = 384;
+                uint64_t qkv_gate_cols = 64;
+                uint64_t beta_alpha_rows = 8;
+                uint64_t beta_alpha_cols = 64;
+                bool add_colliding_canonical_split = false;
+            };
+
+            struct SyntheticTensorBlob
+            {
+                std::string name;
+                std::vector<uint64_t> gguf_dims; // [ne0 (cols), ne1 (rows)]
+                GGUFTensorType type;
+                std::vector<uint8_t> bytes;
+            };
+
+            void writeSyntheticQwen4ExpFusedGGUF(
+                const std::filesystem::path &path,
+                const SyntheticQwen4ExpFusedGGUFSpec &spec,
+                std::vector<SyntheticTensorBlob> &out_blobs)
+            {
+                auto makeBlob = [](std::string name, uint64_t rows, uint64_t cols, GGUFTensorType type, uint8_t seed) {
+                    GGUFTensorInfo info;
+                    info.type = type;
+                    const uint64_t bs = info.isQuantized() ? static_cast<uint64_t>(info.getBlockSize()) : 1u;
+                    const uint64_t ts = static_cast<uint64_t>(info.getTypeSize());
+                    const uint64_t row_bytes = (bs > 0 && (cols % bs) == 0) ? (cols / bs) * ts : 32u;
+                    SyntheticTensorBlob blob;
+                    blob.name = std::move(name);
+                    blob.gguf_dims = {cols, rows};
+                    blob.type = type;
+                    blob.bytes.resize(static_cast<size_t>(rows * row_bytes));
+                    for (uint64_t r = 0; r < rows; ++r)
+                    {
+                        for (uint64_t b = 0; b < row_bytes; ++b)
+                        {
+                            blob.bytes[static_cast<size_t>(r * row_bytes + b)] =
+                                static_cast<uint8_t>((seed * 17u + r * 31u + b * 7u + 3u) & 0xFFu);
+                        }
+                    }
+                    return blob;
+                };
+
+                out_blobs.clear();
+                out_blobs.push_back(makeBlob("blk.0.hc_attn_down_inject.weight", spec.hc_attn_rows, spec.hc_attn_cols, GGUFTensorType::Q8_0, 1));
+                out_blobs.push_back(makeBlob("blk.0.hc_ffn_down_inject.weight", spec.hc_ffn_rows, spec.hc_ffn_cols, GGUFTensorType::IQ4_NL, 2));
+                out_blobs.push_back(makeBlob("blk.0.attn_qkv_gate.weight", spec.qkv_gate_rows, spec.qkv_gate_cols, GGUFTensorType::Q8_0, 3));
+                out_blobs.push_back(makeBlob("blk.0.ssm_beta_alpha.weight", spec.beta_alpha_rows, spec.beta_alpha_cols, GGUFTensorType::Q8_0, 4));
+                out_blobs.push_back(makeBlob("blk.0.hc_attn_up.weight", 128, 32, GGUFTensorType::Q8_0, 5));
+                if (spec.add_colliding_canonical_split)
+                {
+                    out_blobs.push_back(makeBlob("blk.0.ssm_beta.weight", 4, 64, GGUFTensorType::Q8_0, 6));
+                }
+
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                ASSERT_TRUE(stream.is_open());
+
+                constexpr uint32_t kTypeUInt32 = 4;
+                constexpr uint32_t kTypeString = 8;
+                const uint64_t kv_count = spec.include_metadata ? 7u : 1u;
+
+                stream.write("GGUF", 4);
+                writeScalar(stream, uint32_t{3});
+                writeScalar(stream, static_cast<uint64_t>(out_blobs.size()));
+                writeScalar(stream, kv_count);
+
+                writeString(stream, "general.architecture");
+                writeScalar(stream, kTypeString);
+                writeString(stream, "qwen4exp");
+
+                if (spec.include_metadata)
+                {
+                    auto writeU32Meta = [&](const std::string &k, uint32_t v) {
+                        writeString(stream, k);
+                        writeScalar(stream, kTypeUInt32);
+                        writeScalar(stream, v);
+                    };
+                    // R=32, B=4 => hc_down+inject = 36 rows
+                    // n_k=2, d_k=32, n_v=4, d_v_total=128 => N_qkv=2*2*32+128=256, N_z=128 => qkv_gate=384 rows, beta_alpha=8 rows
+                    writeU32Meta("qwen4exp.hyper_connection.low_rank", 32u);
+                    writeU32Meta("qwen4exp.hyper_connection.count", 4u);
+                    writeU32Meta("qwen4exp.ssm.group_count", 2u);
+                    writeU32Meta("qwen4exp.ssm.state_size", 32u);
+                    writeU32Meta("qwen4exp.ssm.time_step_rank", 4u);
+                    writeU32Meta("qwen4exp.ssm.inner_size", 128u);
+                }
+
+                uint64_t running_offset = 0;
+                std::vector<uint64_t> offsets;
+                offsets.reserve(out_blobs.size());
+                for (const auto &blob : out_blobs)
+                {
+                    running_offset = (running_offset + 31u) / 32u * 32u;
+                    offsets.push_back(running_offset);
+                    writeString(stream, blob.name);
+                    writeScalar(stream, static_cast<uint32_t>(blob.gguf_dims.size()));
+                    for (uint64_t d : blob.gguf_dims)
+                        writeScalar(stream, d);
+                    writeScalar(stream, static_cast<uint32_t>(blob.type));
+                    writeScalar(stream, running_offset);
+                    running_offset += blob.bytes.size();
+                }
+
+                const uint64_t directory_end = static_cast<uint64_t>(stream.tellp());
+                const uint64_t data_offset = (directory_end + 31u) / 32u * 32u;
+                std::vector<char> pad(static_cast<size_t>(data_offset - directory_end), 0);
+                stream.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+
+                uint64_t written = 0;
+                for (size_t i = 0; i < out_blobs.size(); ++i)
+                {
+                    const uint64_t gap = offsets[i] - written;
+                    if (gap > 0)
+                    {
+                        std::vector<char> z(static_cast<size_t>(gap), 0);
+                        stream.write(z.data(), static_cast<std::streamsize>(z.size()));
+                    }
+                    stream.write(reinterpret_cast<const char *>(out_blobs[i].bytes.data()),
+                                 static_cast<std::streamsize>(out_blobs[i].bytes.size()));
+                    written = offsets[i] + out_blobs[i].bytes.size();
+                }
+                ASSERT_TRUE(stream);
+            }
+        } // namespace
+
+        TEST(ModelLoaderQwen4ExpFusedTensorsTest, NormalizesAllFourFusedTensorsToExactDisjointRowSlices)
+        {
+            const auto path = std::filesystem::temp_directory_path() /
+                              "llaminar_qwen4exp_fused_normalize_pos.gguf";
+            std::vector<SyntheticTensorBlob> blobs;
+            writeSyntheticQwen4ExpFusedGGUF(path, {}, blobs);
+            struct Cleanup { std::filesystem::path p; ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); } } cleanup{path};
+
+            auto mpi_ctx = std::make_shared<MPIContext>(0, 1, MPI_COMM_NULL);
+            TensorFactory factory(*mpi_ctx);
+            ModelLoader loader(&factory);
+            ASSERT_TRUE(loader.loadModel(path.string()));
+
+            const auto &model = loader.getModel();
+            EXPECT_EQ(model.findTensor("blk.0.hc_attn_down_inject.weight"), nullptr);
+            EXPECT_EQ(model.findTensor("blk.0.hc_ffn_down_inject.weight"), nullptr);
+            EXPECT_EQ(model.findTensor("blk.0.attn_qkv_gate.weight"), nullptr);
+            EXPECT_EQ(model.findTensor("blk.0.ssm_beta_alpha.weight"), nullptr);
+            ASSERT_NE(model.findTensor("blk.0.hc_attn_up.weight"), nullptr);
+
+            auto verifyPair = [&](const std::string &first_name, uint64_t first_rows,
+                                  const std::string &second_name, uint64_t second_rows,
+                                  uint64_t cols, const SyntheticTensorBlob &src) {
+                const auto *t0 = model.findTensor(first_name);
+                const auto *t1 = model.findTensor(second_name);
+                ASSERT_NE(t0, nullptr) << first_name;
+                ASSERT_NE(t1, nullptr) << second_name;
+                EXPECT_EQ(t0->dimensions, (std::vector<uint64_t>{first_rows, cols}));
+                EXPECT_EQ(t1->dimensions, (std::vector<uint64_t>{second_rows, cols}));
+                EXPECT_EQ(t0->type, src.type);
+                EXPECT_EQ(t1->type, src.type);
+                EXPECT_EQ(t0->offset + t0->size_bytes, t1->offset);
+                EXPECT_EQ(t0->size_bytes + t1->size_bytes, src.bytes.size());
+
+                auto loaded0 = loader.loadTensor(first_name, DeviceId::cpu(), WeightPrecision::NATIVE);
+                auto loaded1 = loader.loadTensor(second_name, DeviceId::cpu(), WeightPrecision::NATIVE);
+                ASSERT_NE(loaded0, nullptr);
+                ASSERT_NE(loaded1, nullptr);
+                ASSERT_EQ(loaded0->size_bytes(), t0->size_bytes);
+                ASSERT_EQ(loaded1->size_bytes(), t1->size_bytes);
+                EXPECT_EQ(std::memcmp(loaded0->raw_data(), src.bytes.data(), t0->size_bytes), 0);
+                EXPECT_EQ(std::memcmp(loaded1->raw_data(), src.bytes.data() + t0->size_bytes, t1->size_bytes), 0);
+            };
+
+            verifyPair("blk.0.hc_attn_down.weight", 32, "blk.0.hc_attn_inject.weight", 4, 128, blobs[0]);
+            verifyPair("blk.0.hc_ffn_down.weight", 32, "blk.0.hc_ffn_inject.weight", 4, 128, blobs[1]);
+            verifyPair("blk.0.attn_qkv.weight", 256, "blk.0.attn_gate.weight", 128, 64, blobs[2]);
+            verifyPair("blk.0.ssm_beta.weight", 4, "blk.0.ssm_alpha.weight", 4, 64, blobs[3]);
+        }
+
+        TEST(ModelLoaderQwen4ExpFusedTensorsTest, RejectsInvalidFusedTensorGeometryAndCollisionsFailClosed)
+        {
+            auto expectReject = [](const char *tag, const SyntheticQwen4ExpFusedGGUFSpec &spec) {
+                SCOPED_TRACE(tag);
+                const auto path = std::filesystem::temp_directory_path() /
+                                  (std::string("llaminar_qwen4exp_fused_neg_") + tag + ".gguf");
+                std::vector<SyntheticTensorBlob> blobs;
+                writeSyntheticQwen4ExpFusedGGUF(path, spec, blobs);
+                struct Cleanup { std::filesystem::path p; ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); } } cleanup{path};
+
+                auto mpi_ctx = std::make_shared<MPIContext>(0, 1, MPI_COMM_NULL);
+                TensorFactory factory(*mpi_ctx);
+                ModelLoader loader(&factory);
+                EXPECT_THROW((void)loader.loadModel(path.string()), std::invalid_argument);
+            };
+
+            {
+                SyntheticQwen4ExpFusedGGUFSpec s;
+                s.include_metadata = false;
+                expectReject("missing_metadata", s);
+            }
+            {
+                SyntheticQwen4ExpFusedGGUFSpec s;
+                s.hc_attn_rows = 35; // != 32 + 4
+                expectReject("row_sum_mismatch", s);
+            }
+            {
+                SyntheticQwen4ExpFusedGGUFSpec s;
+                s.qkv_gate_cols = 48; // not divisible by Q8_0 block size 32
+                expectReject("unaligned_cols", s);
+            }
+            {
+                SyntheticQwen4ExpFusedGGUFSpec s;
+                s.add_colliding_canonical_split = true;
+                expectReject("canonical_collision", s);
+            }
+        }
+
         INSTANTIATE_TEST_SUITE_P(
             AllNativeFormats,
             ModelLoaderExpertSelectionTest,

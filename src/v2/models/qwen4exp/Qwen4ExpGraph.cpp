@@ -360,6 +360,14 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
 #ifdef HAVE_ROCM
     if (composition.device.is_rocm())
     {
+        if (useQwen4ExpRetainedM1HCFFN(
+                true, input.execution_phase, input.execution_role, input.seq_len, input.batch_size) &&
+            lowerROCmGroupedVerifierHCFFN(graph, internalBoundary))
+        {
+            (void)Qwen4ExpHyperconnectionBuilder::tryFusePreviousWriteIntoPersistentRead(
+                graph, composition.input_boundary);
+            return;
+        }
         (void)Qwen4ExpHyperconnectionBuilder::tryFusePreviousWriteIntoPersistentRead(
             graph, composition.input_boundary);
         (void)Qwen4ExpHyperconnectionBuilder::tryFusePreviousWriteIntoPersistentRead(

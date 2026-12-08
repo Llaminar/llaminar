@@ -4049,19 +4049,22 @@ namespace
 
         // --- Phase 4: Fused GDN_Proj (QKV + Z + LDS-cached alpha/beta) with zero inter-GEMM barrier ---
         {
-            constexpr int kQkvZCB =
+            constexpr int kQkvCB =
                 (Mode == detail::GDNKernelMode::Q8Only || Mode == detail::GDNKernelMode::Q8_Q6) ? 19 :
                 (Mode == detail::GDNKernelMode::Q6Fast || Mode == detail::GDNKernelMode::Q6_Q6 || Mode == detail::GDNKernelMode::Q6_Q5) ? 8 :
-                (Mode == detail::GDNKernelMode::Q5_Q8 || Mode == detail::GDNKernelMode::Q5_Q5) ? 7 :
+                (Mode == detail::GDNKernelMode::Q5_Q8 || Mode == detail::GDNKernelMode::Q5_Q5 ||
+                 Mode == detail::GDNKernelMode::Q5Q6_Q8 || Mode == detail::GDNKernelMode::Q5Q6_Q5) ? 7 :
                 (Mode == detail::GDNKernelMode::Q4_Q8 || Mode == detail::GDNKernelMode::Q4_Q4) ? 5 : 0;
+            constexpr int kZCB =
+                (Mode == detail::GDNKernelMode::Q5Q6_Q8 || Mode == detail::GDNKernelMode::Q5Q6_Q5) ? 8 : kQkvCB;
             auto *mixed_q8 = reinterpret_cast<int8_t *>(sp(kOffMixedQ8));
             auto *mixed_scales = reinterpret_cast<float *>(sp(kOffMixedScales));
             const int mTiles = q8MTiles<ShortChunk>(live_rows);
-            const bool bn64_short = (ShortChunk && (kQkvZCB == 8 || kQkvZCB == 7 || kQkvZCB == 5));
+            const bool bn64_short = (ShortChunk && (kQkvCB == 8 || kQkvCB == 7 || kQkvCB == 5));
             const int qkv_tiles = mTiles * (bn64_short ? ((inv.w_qkv.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_qkv.n));
             const int z_tiles = mTiles * (bn64_short ? ((inv.w_z.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_z.n));
             GDNDecoder decoder = makeGDNDecoder(inv.iq_tables);
-            if constexpr (kQkvZCB == 19)
+            if constexpr (kQkvCB == 19 && kZCB == 19)
             {
                 const int mixed_bpr_stride = (inv.hidden >> 5) + static_cast<int>(mixed_pad_blocks);
                 // Keep qkv_out L2-cached (immediately consumed by P5 ShortConv), NT-store z_out (only read in P6d).
@@ -4070,7 +4073,31 @@ namespace
                 phaseQ8GemmDispatch<ShortChunk, true>(smem, mixed_q8, mixed_scales, inv.w_z.quantised,
                     inv.z_out, live_rows, inv.w_z.n, inv.hidden, 1, qkv_tiles, qkv_tiles + z_tiles, inv.row_capacity, mixed_bpr_stride);
             }
-            else if constexpr (kQkvZCB == 8)
+            else if constexpr (kQkvCB == 7 && kZCB == 8)
+            {
+#if defined(LLAMINAR_PREFILL_GDN_ENABLE_Q45K) && LLAMINAR_PREFILL_GDN_ENABLE_Q45K && \
+    defined(LLAMINAR_PREFILL_GDN_ENABLE_Q6K) && LLAMINAR_PREFILL_GDN_ENABLE_Q6K
+                if constexpr (ShortChunk)
+                {
+                    prefill_fast_dense::phaseFastDenseGemm32x64K2<7, false>(
+                        &smem, mixed_q8, mixed_scales, inv.w_qkv.quantised,
+                        inv.qkv_out, nullptr, live_rows, inv.w_qkv.n, inv.hidden, 1, 0, qkv_tiles, inv.row_capacity);
+                    prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
+                        &smem, mixed_q8, mixed_scales, inv.w_z.quantised,
+                        inv.z_out, nullptr, live_rows, inv.w_z.n, inv.hidden, 1, qkv_tiles, qkv_tiles + z_tiles, inv.row_capacity);
+                }
+                else
+                {
+                    prefill_fast_dense::phaseFastDenseGemm64x64<7, false>(
+                        &smem, mixed_q8, mixed_scales, inv.w_qkv.quantised,
+                        inv.qkv_out, nullptr, live_rows, inv.w_qkv.n, inv.hidden, 1, 0, qkv_tiles, inv.row_capacity);
+                    prefill_fast_q6k::phaseQ6KGemm64x64<false>(
+                        &smem, mixed_q8, mixed_scales, inv.w_z.quantised,
+                        inv.z_out, nullptr, live_rows, inv.w_z.n, inv.hidden, 1, qkv_tiles, qkv_tiles + z_tiles, inv.row_capacity);
+                }
+#endif
+            }
+            else if constexpr (kQkvCB == 8)
             {
 #if defined(LLAMINAR_PREFILL_GDN_ENABLE_Q6K) && LLAMINAR_PREFILL_GDN_ENABLE_Q6K
                 // Rolled 2-projection Q6_K loop for w_qkv + w_z (zero Q8 dead code, compact I-cache, 0B spills!).
@@ -4092,7 +4119,7 @@ namespace
                 }
 #endif
             }
-            else if constexpr (kQkvZCB == 7 || kQkvZCB == 5)
+            else if constexpr (kQkvCB == 7 || kQkvCB == 5)
             {
 #if defined(LLAMINAR_PREFILL_GDN_ENABLE_Q45K) && LLAMINAR_PREFILL_GDN_ENABLE_Q45K
                 #pragma unroll 1
@@ -4103,11 +4130,11 @@ namespace
                     const int tb = (pi == 0) ? 0 : qkv_tiles;
                     const int te = (pi == 0) ? qkv_tiles : (qkv_tiles + z_tiles);
                     if constexpr (ShortChunk)
-                        prefill_fast_dense::phaseFastDenseGemm32x64K2<kQkvZCB, false>(
+                        prefill_fast_dense::phaseFastDenseGemm32x64K2<kQkvCB, false>(
                             &smem, mixed_q8, mixed_scales, op.quantised,
                             dst, nullptr, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
                     else
-                        prefill_fast_dense::phaseFastDenseGemm64x64<kQkvZCB, false>(
+                        prefill_fast_dense::phaseFastDenseGemm64x64<kQkvCB, false>(
                             &smem, mixed_q8, mixed_scales, op.quantised,
                             dst, nullptr, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
                 }
@@ -4261,9 +4288,11 @@ namespace
         {
             constexpr int kOutCB =
                 (Mode == detail::GDNKernelMode::Q8Only || Mode == detail::GDNKernelMode::Q6Fast ||
-                 Mode == detail::GDNKernelMode::Q5_Q8 || Mode == detail::GDNKernelMode::Q4_Q8) ? 19 :
+                 Mode == detail::GDNKernelMode::Q5_Q8 || Mode == detail::GDNKernelMode::Q4_Q8 ||
+                 Mode == detail::GDNKernelMode::Q5Q6_Q8) ? 19 :
                 (Mode == detail::GDNKernelMode::Q6_Q6 || Mode == detail::GDNKernelMode::Q8_Q6) ? 8 :
-                (Mode == detail::GDNKernelMode::Q5_Q5 || Mode == detail::GDNKernelMode::Q6_Q5) ? 7 :
+                (Mode == detail::GDNKernelMode::Q5_Q5 || Mode == detail::GDNKernelMode::Q6_Q5 ||
+                 Mode == detail::GDNKernelMode::Q5Q6_Q5) ? 7 :
                 (Mode == detail::GDNKernelMode::Q4_Q4) ? 5 : 0;
             const int sk_out = selectOutProjSplitK(live_rows, inv.ssm_out.k >> 5);
             const int out_plane_stride = splitKCompactPlaneStrideRows(live_rows);

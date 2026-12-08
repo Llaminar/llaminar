@@ -79,15 +79,28 @@ namespace llaminar2
         return codebook == 16 || codebook == 17;
     }
 
+    /** @brief Test the symmetric IQ2 mixed gate/up pair (e.g. UD-IQ1_S Layer 18 IQ2_S/IQ2_XXS).
+     * @param gate Physical gate codebook.
+     * @param up Physical up codebook.
+     * @return True iff one role is IQ2_S (13) and the other is IQ2_XXS (15).
+     */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ2GateUpPair(
+        uint8_t gate, uint8_t up) noexcept
+    {
+        return (gate == 13 && up == 15) || (gate == 15 && up == 13);
+    }
+
     /** @brief Validate paired gate/up payload compatibility without conflating scales.
      * @param gate Physical gate codebook.
      * @param up Physical up codebook.
-     * @return Equal codebooks or the two members of the IQ4 LUT family.
+     * @return Equal codebooks, the IQ4 LUT family, or the symmetric {IQ2_S, IQ2_XXS} pair.
      */
     [[nodiscard]] inline constexpr bool areNativeQuantisedGateUpCodebooksCompatible(
         uint8_t gate, uint8_t up) noexcept
     {
-        return gate == up || (isNativeQuantisedIQ4LUTCodebook(gate) && isNativeQuantisedIQ4LUTCodebook(up));
+        return gate == up ||
+               (isNativeQuantisedIQ4LUTCodebook(gate) && isNativeQuantisedIQ4LUTCodebook(up)) ||
+               isNativeQuantisedIQ2GateUpPair(gate, up);
     }
 
     /** @brief Validate independent gate/up compatibility for backends that decode gate and up per-matrix (e.g. CUDA). */

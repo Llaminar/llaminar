@@ -223,25 +223,28 @@ TEST(ROCmFastHCFFNCodebookDispatch, CoversAllUnslothGDNAndQSADecodeModesWithoutC
     using retained_qsa::selectQSAPostCodebookMode;
     using retained_qsa::selectQSAPreCodebookMode;
 
-    // Every quantized Unsloth QFN GDN (qkv/z, ssm_out) combination resolves to a specialized mode.
-    struct GdnCase { std::uint8_t qkv; std::uint8_t out; GDNCodebookMode expected; };
-    const std::array<GdnCase, 7> gdn_cases{{
-        {19u, 19u, GDNCodebookMode::AllQ8},     // Q8_0, UD-Q6_K_XL, UD-Q5_K_XL, UD-Q4_K_XL
-        {8u,  19u, GDNCodebookMode::Q6K_Q8Out}, // UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS
-        {8u,  8u,  GDNCodebookMode::Q6K_Q6K},   // UD-IQ3_XXS (35L)
-        {19u, 8u,  GDNCodebookMode::Q8_Q6K},    // UD-IQ3_XXS (1L)
-        {7u,  19u, GDNCodebookMode::Q5K_Q8Out}, // UD-Q2_0, UD-IQ1_M (30L)
-        {7u,  7u,  GDNCodebookMode::Q5K_Q5K},   // UD-IQ1_S (30L)
-        {8u,  7u,  GDNCodebookMode::Q6K_Q5K},   // UD-IQ1_S (6L)
+    // Every quantized Unsloth QFN GDN (qkv, z, ssm_out) combination resolves to a specialized mode.
+    struct GdnCase { std::uint8_t qkv; std::uint8_t z; std::uint8_t out; GDNCodebookMode expected; };
+    const std::array<GdnCase, 9> gdn_cases{{
+        {19u, 19u, 19u, GDNCodebookMode::AllQ8},        // Q8_0, UD-Q6_K_XL, UD-Q5_K_XL, UD-Q4_K_XL
+        {8u,  8u,  19u, GDNCodebookMode::Q6K_Q8Out},    // UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS
+        {8u,  8u,  8u,  GDNCodebookMode::Q6K_Q6K},      // UD-IQ3_XXS (35L)
+        {19u, 19u, 8u,  GDNCodebookMode::Q8_Q6K},       // UD-IQ3_XXS (1L)
+        {7u,  7u,  19u, GDNCodebookMode::Q5K_Q8Out},    // UD-Q2_0, UD-IQ1_M
+        {7u,  7u,  7u,  GDNCodebookMode::Q5K_Q5K},      // UD-IQ1_S
+        {8u,  8u,  7u,  GDNCodebookMode::Q6K_Q5K},      // UD-IQ1_S
+        {7u,  8u,  19u, GDNCodebookMode::Q5K_Q6K_Q8Out},// UD-IQ1_M mixed qkv=Q5_K, z=Q6_K, out=Q8_0
+        {7u,  8u,  7u,  GDNCodebookMode::Q5K_Q6K_Q5K},  // UD-IQ1_S mixed qkv=Q5_K, z=Q6_K, out=Q5_K
     }};
     for (const auto &c : gdn_cases)
     {
-        const auto m = selectGDNCodebookMode(c.qkv, c.qkv, c.out, true);
+        const auto m = selectGDNCodebookMode(c.qkv, c.z, c.out, true);
         EXPECT_EQ(m, c.expected);
         EXPECT_FALSE(isGDNCompatCodebookMode(m));
     }
     EXPECT_TRUE(isGDNCompatCodebookMode(selectGDNCodebookMode(5u, 5u, 19u, true)));
     EXPECT_TRUE(isGDNCompatCodebookMode(selectGDNCodebookMode(8u, 19u, 19u, true)));
+    EXPECT_TRUE(isGDNCompatCodebookMode(selectGDNCodebookMode(8u, 7u, 19u, true)));
 
     // Every quantized Unsloth QFN QSA Pre (Q8_0, Q6_K) and Post Wo (Q8_0, Q6_K, Q5_K) resolves specialized.
     EXPECT_EQ(selectQSAPreCodebookMode(19u, 19u, 19u), QSACodebookMode::AllQ8);

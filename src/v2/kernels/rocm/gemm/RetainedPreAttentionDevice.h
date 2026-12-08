@@ -33,6 +33,8 @@ enum class GDNCodebookMode : std::uint8_t {
     Q5K_Q8Out,
     Q5K_Q5K,
     Q6K_Q5K,
+    Q5K_Q6K_Q8Out,
+    Q5K_Q6K_Q5K,
     GeneralAll19,
 };
 
@@ -42,6 +44,8 @@ constexpr GDNCodebookMode selectGDNCodebookMode(
 {
     if (!full_gdn)
         return (qkv_cb == 19u && z_cb == 19u) ? GDNCodebookMode::AllQ8 : GDNCodebookMode::GeneralAll19;
+    if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 19u) return GDNCodebookMode::Q5K_Q6K_Q8Out;
+    if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 7u)  return GDNCodebookMode::Q5K_Q6K_Q5K;
     if (qkv_cb != z_cb)
         return GDNCodebookMode::GeneralAll19;
     if (qkv_cb == 19u && ssm_out_cb == 19u) return GDNCodebookMode::AllQ8;
@@ -67,7 +71,7 @@ struct PreparedHalfMatrix
     std::size_t bytes = 0;
 };
 
-/** @brief Exact native FP16 GDN alpha/beta projections and their raw FP32 destinations. */
+/** @brief Exact native FP16 or FP32 GDN alpha/beta projections and their raw FP32 destinations. */
 struct PreparedHalfGDN
 {
     PreparedHalfMatrix alpha;
@@ -75,6 +79,7 @@ struct PreparedHalfGDN
     float* raw_alpha = nullptr;
     float* raw_beta = nullptr;
     int heads = 0;
+    bool is_fp32 = false;
 };
 
 /** @brief Immutable borrowed prepared matrix and original public FP32 destination. */

@@ -139,29 +139,32 @@ TEST(ROCmRetainedPrefillCodebookDispatch, CoversAllUnslothGDNAndQSAPrefillModesW
     using namespace retained_prefill_gdn;
     using namespace retained_prefill_qsa;
 
-    // All 7 quantized Unsloth QFN GDN (qkv/z, ssm_out) combinations + Q4_K bonus modes
+    // All quantized Unsloth QFN GDN (qkv, z, ssm_out) combinations + Q4_K bonus modes
     struct GdnCase
     {
         int qkv;
+        int z;
         int out;
         PrefillGDNCodebookMode expected;
     };
-    const std::array<GdnCase, 9> gdn_cases{{
-        {19, 19, PrefillGDNCodebookMode::Q8Only}, // Q8_0, UD-Q6_K_XL, UD-Q5_K_XL, UD-Q4_K_XL, IQ4_NL
-        {8,  19, PrefillGDNCodebookMode::Q6_Q8},  // UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS
-        {8,  8,  PrefillGDNCodebookMode::Q6_Q6},  // UD-IQ3_XXS (35L)
-        {19, 8,  PrefillGDNCodebookMode::Q8_Q6},  // UD-IQ3_XXS (1L)
-        {7,  19, PrefillGDNCodebookMode::Q5_Q8},  // UD-Q2_0, UD-IQ1_M (30L)
-        {7,  7,  PrefillGDNCodebookMode::Q5_Q5},  // UD-IQ1_S (30L)
-        {8,  7,  PrefillGDNCodebookMode::Q6_Q5},  // UD-IQ1_S (6L)
-        {5,  19, PrefillGDNCodebookMode::Q4_Q8},  // Q4_K bonus
-        {5,  5,  PrefillGDNCodebookMode::Q4_Q4},  // Q4_K bonus
+    const std::array<GdnCase, 11> gdn_cases{{
+        {19, 19, 19, PrefillGDNCodebookMode::Q8Only},   // Q8_0, UD-Q6_K_XL, UD-Q5_K_XL, UD-Q4_K_XL, IQ4_NL
+        {8,  8,  19, PrefillGDNCodebookMode::Q6_Q8},    // UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS
+        {8,  8,  8,  PrefillGDNCodebookMode::Q6_Q6},    // UD-IQ3_XXS (35L)
+        {19, 19, 8,  PrefillGDNCodebookMode::Q8_Q6},    // UD-IQ3_XXS (1L)
+        {7,  7,  19, PrefillGDNCodebookMode::Q5_Q8},    // UD-Q2_0, UD-IQ1_M
+        {7,  7,  7,  PrefillGDNCodebookMode::Q5_Q5},    // UD-IQ1_S
+        {8,  8,  7,  PrefillGDNCodebookMode::Q6_Q5},    // UD-IQ1_S
+        {7,  8,  19, PrefillGDNCodebookMode::Q5Q6_Q8},  // UD-IQ1_M mixed qkv=Q5_K, z=Q6_K, out=Q8_0
+        {7,  8,  7,  PrefillGDNCodebookMode::Q5Q6_Q5},  // UD-IQ1_S mixed qkv=Q5_K, z=Q6_K, out=Q5_K
+        {5,  5,  19, PrefillGDNCodebookMode::Q4_Q8},    // Q4_K bonus
+        {5,  5,  5,  PrefillGDNCodebookMode::Q4_Q4},    // Q4_K bonus
     }};
     for (const auto &c : gdn_cases)
     {
-        const auto m = selectPrefillGDNCodebookMode(19, 19, c.qkv, c.qkv, c.out);
-        EXPECT_EQ(m, c.expected) << "GDN qkv=" << c.qkv << " out=" << c.out;
-        EXPECT_FALSE(isPrefillGDNCompatCodebookMode(m)) << "GDN qkv=" << c.qkv << " out=" << c.out;
+        const auto m = selectPrefillGDNCodebookMode(19, 19, c.qkv, c.z, c.out);
+        EXPECT_EQ(m, c.expected) << "GDN qkv=" << c.qkv << " z=" << c.z << " out=" << c.out;
+        EXPECT_FALSE(isPrefillGDNCompatCodebookMode(m)) << "GDN qkv=" << c.qkv << " z=" << c.z << " out=" << c.out;
     }
 
     // All quantized Unsloth QFN QSA Pre (Q8_0, Q6_K + Q5_K/Q4_K bonus) and Post Wo (Q8_0, Q6_K, Q5_K + Q4_K bonus)

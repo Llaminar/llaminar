@@ -113,7 +113,7 @@ constexpr std::size_t kFullGDNDoneOffset =
 constexpr std::size_t kFullGDNScratchBytes =
     ((kFullGDNDoneOffset + kMaxFullGDNVHeads * sizeof(std::uint32_t)) + 15u) & ~std::size_t(15u);
 
-/** @brief Bare device pointers from the already authenticated half owner. */
+/** @brief Bare device pointers from the already authenticated half/FP32 alpha/beta owner. */
 struct HalfPointers
 {
     const std::uint16_t* alpha;
@@ -121,6 +121,7 @@ struct HalfPointers
     float* raw_alpha;
     float* raw_beta;
     unsigned heads;
+    unsigned is_fp32;
 };
 
 /**
@@ -1089,6 +1090,34 @@ __device__ __forceinline__ void completeHalfOutput(
     if (lane == 0u) *out = value;
 }
 
+/** @brief Exact 256-partial FP32 alpha/beta projection for quantized-source Q8_0->FP32 GDN controls. */
+__device__ __forceinline__ void completeFloatOutput(
+    const float* mixed_fp32_lds, const float* weight, float* out)
+{
+    const unsigned lane = threadIdx.x & 63u;
+    const auto* m_lds = (const float __attribute__((opencl_local))*)(
+        (const unsigned char __attribute__((opencl_local))*)mixed_fp32_lds);
+    float partial[4]{};
+    constexpr unsigned kSteps = E / 256u;
+    const auto w_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(weight);
+#pragma unroll 1
+    for (unsigned step = 0u; step < kSteps; ++step) {
+        const unsigned cb = step * 256u;
+        const float c0 = __uint_as_float(llaminar2::rocm::full_hc_native::slcBufLoadU32(w_view, (cb + lane) << 2));
+        const float c1 = __uint_as_float(llaminar2::rocm::full_hc_native::slcBufLoadU32(w_view, (cb + 64u + lane) << 2));
+        const float c2 = __uint_as_float(llaminar2::rocm::full_hc_native::slcBufLoadU32(w_view, (cb + 128u + lane) << 2));
+        const float c3 = __uint_as_float(llaminar2::rocm::full_hc_native::slcBufLoadU32(w_view, (cb + 192u + lane) << 2));
+        partial[0] += m_lds[cb + lane] * c0;
+        partial[1] += m_lds[cb + 64u + lane] * c1;
+        partial[2] += m_lds[cb + 128u + lane] * c2;
+        partial[3] += m_lds[cb + 192u + lane] * c3;
+    }
+    float value = (partial[0] + partial[2]) + (partial[1] + partial[3]);
+    for (unsigned stride = 32u; stride > 0u; stride >>= 1)
+        value += __shfl_down(value, stride, 64);
+    if (lane == 0u) *out = value;
+}
+
 /** @brief Phase-exclusive static LDS shared between HC prefix, early Q8 bank, recurrence Q/K/norm, and GDN output Q8 bank. */
 union PreAttentionShared
 {
@@ -1949,14 +1978,16 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
 {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__GFX9__)
     constexpr bool kIsGeneral = (Mode == GDNCodebookMode::GeneralAll19);
+    constexpr bool kMixedQkvQ5Z6 = (Mode == GDNCodebookMode::Q5K_Q6K_Q8Out || Mode == GDNCodebookMode::Q5K_Q6K_Q5K);
     constexpr bool kQkvIsQ8 = (Mode == GDNCodebookMode::AllQ8 || Mode == GDNCodebookMode::Q8_Q6K);
     constexpr bool kQkvIsQ6K = (Mode == GDNCodebookMode::Q6K_Q8Out || Mode == GDNCodebookMode::Q6K_Q6K ||
                                 Mode == GDNCodebookMode::Q6K_Q5K);
     constexpr bool kQkvIsQ5K = (Mode == GDNCodebookMode::Q5K_Q8Out || Mode == GDNCodebookMode::Q5K_Q5K);
     constexpr bool kOutIsQ8 = (Mode == GDNCodebookMode::AllQ8 || Mode == GDNCodebookMode::Q6K_Q8Out ||
-                               Mode == GDNCodebookMode::Q5K_Q8Out);
+                               Mode == GDNCodebookMode::Q5K_Q8Out || Mode == GDNCodebookMode::Q5K_Q6K_Q8Out);
     constexpr bool kOutIsQ6K = (Mode == GDNCodebookMode::Q6K_Q6K || Mode == GDNCodebookMode::Q8_Q6K);
-    constexpr bool kOutIsQ5K = (Mode == GDNCodebookMode::Q5K_Q5K || Mode == GDNCodebookMode::Q6K_Q5K);
+    constexpr bool kOutIsQ5K = (Mode == GDNCodebookMode::Q5K_Q5K || Mode == GDNCodebookMode::Q6K_Q5K ||
+                                Mode == GDNCodebookMode::Q5K_Q6K_Q5K);
     __shared__ PreAttentionShared shared;
     __shared__ PreAttnIQTablesLds shared_iq;
     extern __shared__ __align__(16) unsigned char dynamic_storage[];
@@ -2014,22 +2045,32 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         const bool run_half = FusedHalf && ((proj_ctas >= 2u)
             ? (half_ctas > 0u && blockIdx.x >= proj_ctas)
             : (blockIdx.x == 0u));
-        const unsigned half_lds_bytes = (FusedHalf && run_half) ? (E * sizeof(std::uint16_t)) : 0u;
+        const unsigned half_lds_bytes = (FusedHalf && run_half)
+            ? (E * (half.is_fp32 ? sizeof(float) : sizeof(std::uint16_t))) : 0u;
         const unsigned terms_lds_floats = (prefix_bytes > half_lds_bytes)
             ? ((prefix_bytes - half_lds_bytes) >> 2) : 0u;
-        // 1-pass float4 exact 0-ULP K32 quantization (+ half-CTA-only FP16 mixed cache in LDS).
+        // 1-pass float4 exact 0-ULP K32 quantization (+ half-CTA-only FP16/FP32 mixed cache in LDS).
         static_assert((E % 4) == 0 && (E / 4) <= NT, "1-pass float4 mixed quantization requires E/4 <= NT");
         if (threadIdx.x < static_cast<unsigned>(E / 4)) {
             const float4 mv4 = native_global_weight_read<float4>(mixed + 4u * threadIdx.x);
             if constexpr (FusedHalf) {
                 if (run_half) {
-                    auto* mixed_fp16_dst = reinterpret_cast<std::uint16_t*>(
-                        dynamic_storage + prefix_bytes - half_lds_bytes);
                     const unsigned base = 4u * threadIdx.x;
-                    mixed_fp16_dst[base + 0u] = __half_as_ushort(__float2half_rn(mv4.x));
-                    mixed_fp16_dst[base + 1u] = __half_as_ushort(__float2half_rn(mv4.y));
-                    mixed_fp16_dst[base + 2u] = __half_as_ushort(__float2half_rn(mv4.z));
-                    mixed_fp16_dst[base + 3u] = __half_as_ushort(__float2half_rn(mv4.w));
+                    if (half.is_fp32) {
+                        auto* mixed_fp32_dst = reinterpret_cast<float*>(
+                            dynamic_storage + prefix_bytes - half_lds_bytes);
+                        mixed_fp32_dst[base + 0u] = mv4.x;
+                        mixed_fp32_dst[base + 1u] = mv4.y;
+                        mixed_fp32_dst[base + 2u] = mv4.z;
+                        mixed_fp32_dst[base + 3u] = mv4.w;
+                    } else {
+                        auto* mixed_fp16_dst = reinterpret_cast<std::uint16_t*>(
+                            dynamic_storage + prefix_bytes - half_lds_bytes);
+                        mixed_fp16_dst[base + 0u] = __half_as_ushort(__float2half_rn(mv4.x));
+                        mixed_fp16_dst[base + 1u] = __half_as_ushort(__float2half_rn(mv4.y));
+                        mixed_fp16_dst[base + 2u] = __half_as_ushort(__float2half_rn(mv4.z));
+                        mixed_fp16_dst[base + 3u] = __half_as_ushort(__float2half_rn(mv4.w));
+                    }
                 }
             }
             if (!run_half || proj_ctas < 2u)
@@ -2045,7 +2086,19 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         const unsigned z_ctas = proj_ctas - qkv_ctas;
         const auto run_proj = [&](bool is_qkv, unsigned cb, unsigned ce) {
             const ProbeProjection& proj = is_qkv ? qkv : z;
-            if constexpr (kQkvIsQ8) {
+            if constexpr (kMixedQkvQ5Z6) {
+                if (is_qkv) {
+                    completeProjectionFlatQ5K<FullGDN, CompactPath>(
+                        proj, cb, ce, shared.activation, E,
+                        tile_lds, terms_lds_floats, true,
+                        full.conv_weight, full.conv_bias, full.conv_state, full.gdn_recurrence_in);
+                } else {
+                    completeProjectionFlatQ6K<FullGDN, CompactPath>(
+                        proj, cb, ce, shared.activation, E,
+                        tile_lds, terms_lds_floats, false,
+                        full.conv_weight, full.conv_bias, full.conv_state, full.gdn_recurrence_in);
+                }
+            } else if constexpr (kQkvIsQ8) {
                 completeProjectionFlatQ8<FullGDN, CompactPath>(
                     proj, cb, ce, shared.activation, E,
                     tile_lds, terms_lds_floats, is_qkv,
@@ -2126,20 +2179,35 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
 
         if constexpr (FusedHalf) {
             if (run_half) {
-                const auto* mixed_fp16_lds = reinterpret_cast<const std::uint16_t*>(
-                    dynamic_storage + prefix_bytes - half_lds_bytes);
                 const unsigned half_tasks = 2u * half.heads;
                 const unsigned h_cta = (proj_ctas >= 2u) ? (blockIdx.x - proj_ctas) : 0u;
                 const unsigned h_stride = (proj_ctas >= 2u) ? half_ctas : 1u;
                 const unsigned h_begin = (h_cta * half_tasks) / h_stride;
                 const unsigned h_end = ((h_cta + 1u) * half_tasks) / h_stride;
+                if (half.is_fp32) {
+                    const auto* mixed_fp32_lds = reinterpret_cast<const float*>(
+                        dynamic_storage + prefix_bytes - half_lds_bytes);
+                    const auto* alpha_f = reinterpret_cast<const float*>(half.alpha);
+                    const auto* beta_f = reinterpret_cast<const float*>(half.beta);
 #pragma unroll 1
-                for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
-                    const bool beta = h >= half.heads;
-                    const unsigned row = beta ? (h - half.heads) : h;
-                    const auto* matrix = beta ? half.beta : half.alpha;
-                    auto* output = beta ? half.raw_beta : half.raw_alpha;
-                    completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
+                    for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
+                        const bool beta = h >= half.heads;
+                        const unsigned row = beta ? (h - half.heads) : h;
+                        const auto* matrix = beta ? beta_f : alpha_f;
+                        auto* output = beta ? half.raw_beta : half.raw_alpha;
+                        completeFloatOutput(mixed_fp32_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
+                    }
+                } else {
+                    const auto* mixed_fp16_lds = reinterpret_cast<const std::uint16_t*>(
+                        dynamic_storage + prefix_bytes - half_lds_bytes);
+#pragma unroll 1
+                    for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
+                        const bool beta = h >= half.heads;
+                        const unsigned row = beta ? (h - half.heads) : h;
+                        const auto* matrix = beta ? half.beta : half.alpha;
+                        auto* output = beta ? half.raw_beta : half.raw_alpha;
+                        completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
+                    }
                 }
             }
         }
@@ -2314,6 +2382,8 @@ static const void* selectFunction(
         LLAMINAR_GDN_MODE_CASE(Q5K_Q8Out)
         LLAMINAR_GDN_MODE_CASE(Q5K_Q5K)
         LLAMINAR_GDN_MODE_CASE(Q6K_Q5K)
+        LLAMINAR_GDN_MODE_CASE(Q5K_Q6K_Q8Out)
+        LLAMINAR_GDN_MODE_CASE(Q5K_Q6K_Q5K)
         LLAMINAR_GDN_MODE_CASE(GeneralAll19)
 #undef LLAMINAR_GDN_MODE_CASE
         }
@@ -2334,12 +2404,13 @@ static const void* selectFunction(
     return nullptr;
 }
 
-/** @brief Verify one complete prepared half matrix with the original GDN role extent. */
-static bool validHalfMatrix(const PreparedHalfMatrix& descriptor, int heads) noexcept
+/** @brief Verify one complete prepared half/FP32 matrix with the original GDN role extent. */
+static bool validHalfMatrix(const PreparedHalfMatrix& descriptor, int heads, bool is_fp32) noexcept
 {
+    const std::size_t elem_size = is_fp32 ? sizeof(float) : sizeof(std::uint16_t);
     return heads > 0 && descriptor.words &&
-        reinterpret_cast<std::uintptr_t>(descriptor.words)%alignof(std::uint16_t)==0 &&
-        descriptor.bytes==std::size_t(heads)*E*sizeof(std::uint16_t);
+        reinterpret_cast<std::uintptr_t>(descriptor.words) % elem_size == 0 &&
+        descriptor.bytes == std::size_t(heads) * E * elem_size;
 }
 
 /** @brief Check exact geometric invariants required by CompactPath specialization. */
@@ -2410,7 +2481,8 @@ hipError_t prepare(const Invocation& invocation,int device,Admission& admission)
 
     const auto& half=resolved.half;
     if(resolved.half_policy==HalfGDNPolicy::RetainedPreparedFP16RNE) {
-        if(!validHalfMatrix(half.alpha,half.heads)||!validHalfMatrix(half.beta,half.heads)||
+        if(!validHalfMatrix(half.alpha,half.heads,half.is_fp32)||
+           !validHalfMatrix(half.beta,half.heads,half.is_fp32)||
            !half.raw_alpha||!half.raw_beta||half.raw_alpha==half.raw_beta)
             return hipErrorInvalidValue;
     } else if(half.alpha.words||half.alpha.bytes||half.beta.words||half.beta.bytes||half.raw_alpha||half.raw_beta) {
@@ -2578,7 +2650,8 @@ hipError_t launch(const Admission& admission,hipStream_t stream) noexcept
     HalfPointers half{invocation.half.alpha.words,
         invocation.half.beta.words,
         invocation.half.raw_alpha,invocation.half.raw_beta,
-        static_cast<unsigned>(invocation.half.heads)};
+        static_cast<unsigned>(invocation.half.heads),
+        invocation.half.is_fp32 ? 1u : 0u};
     auto full = invocation.full_gdn;
     auto iq_tables = admission.iq_tables;
     void* argv[]{&prefix,&prefix_bytes,&qkv,&z,&half,&full,&iq_tables};

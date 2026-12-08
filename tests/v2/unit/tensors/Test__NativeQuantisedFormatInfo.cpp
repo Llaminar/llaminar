@@ -570,6 +570,12 @@ TEST(Test__NativeQuantisedFormatInfo, IQ4XSSourceTupleMappingAndCapacityAreExact
     EXPECT_TRUE(areNativeQuantisedGateUpCodebooksCompatible(4, 24));
     EXPECT_TRUE(areNativeQuantisedGateUpCodebooksCompatible(24, 4));
     EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(24, 5));
+    EXPECT_TRUE(areNativeQuantisedGateUpCodebooksCompatible(13, 15));  // IQ2_S / IQ2_XXS (e.g. UD-IQ1_S layer 18)
+    EXPECT_TRUE(areNativeQuantisedGateUpCodebooksCompatible(15, 13));
+    EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(13, 14));
+    EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(15, 14));
+    EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(13, 5));
+    EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(15, 19));
     EXPECT_EQ(preparedEncodingForSource(xs), CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
     EXPECT_EQ(preparedEncodingForSource(nl), CPUNativeQuantisedEncoding::NibbleLUT);
     const auto xs_geometry = preparedBlockGeometry(preparedEncodingForSource(xs), xs.is_asymmetric, xs.codebook_id, 8);

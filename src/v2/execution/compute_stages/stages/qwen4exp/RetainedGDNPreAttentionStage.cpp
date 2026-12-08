@@ -328,13 +328,26 @@ namespace llaminar2
                         *output.tensor, device(), std::size_t(columns_[i]) * sizeof(float));
                 }
                 half_.clear();
+                bool controls_are_fp32 = false;
                 for (std::size_t i = 2; i < engines_.size(); ++i)
                 {
                     ContiguousFloatingPointWeightDescriptor view;
-                    require(engines_[i]->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE &&
+                    const bool ok_fp16 =
+                        engines_[i]->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE &&
                         engines_[i]->exportContiguousFloatingPointWeights(view) && view.valid() &&
-                        view.type == TensorType::FP16 && view.n == columns_[i] && view.k == hidden,
-                        "Retained GDN requires the original FP16RNE alpha/beta subgroup");
+                        view.type == TensorType::FP16 && view.n == columns_[i] && view.k == hidden;
+                    const bool ok_fp32 =
+                        !ok_fp16 && retainsHalf() &&
+                        engines_[i]->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::Native &&
+                        engines_[i]->exportContiguousFloatingPointWeights(view) && view.valid() &&
+                        view.type == TensorType::FP32 && view.n == columns_[i] && view.k == hidden;
+                    require(ok_fp16 || ok_fp32,
+                        "Retained GDN requires contiguous FP16RNE or FP32 alpha/beta subgroup");
+                    if (i == 2)
+                        controls_are_fp32 = ok_fp32;
+                    else
+                        require(controls_are_fp32 == ok_fp32,
+                            "Retained GDN requires matching alpha/beta floating representations");
                     if (!retainsHalf())
                     {
                         engines_[i]->setGPUStream(stream);
@@ -363,7 +376,8 @@ namespace llaminar2
                         {static_cast<const std::uint16_t *>(half_weights_[1].data), half_weights_[1].bytes},
                         static_cast<float *>(outputs_[2].tensor->gpu_data_ptr()),
                         static_cast<float *>(outputs_[3].tensor->gpu_data_ptr()),
-                        columns_[2]};
+                        columns_[2],
+                        controls_are_fp32};
                 }
                 for (std::size_t i = 0; i < 2; ++i)
                 {

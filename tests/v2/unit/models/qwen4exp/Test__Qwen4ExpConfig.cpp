@@ -55,18 +55,26 @@ namespace llaminar2::test
         add(6, "attn_gate.weight", Format::Q8_0);
         add(6, "ssm_alpha.weight", Format::F16);
         source(8, Format::Q8_0, Format::Q8_0, Format::BF16, Format::BF16);
+        source(9, Format::Q8_0, Format::Q8_0, Format::Q8_0, Format::Q8_0);
         const Qwen4ExpConfig config(model);
         for (const auto policy : {Arithmetic::FP16MoEAlphaBeta, Arithmetic::FP16AlphaBeta})
         {
             // All NativeQuantised QKV/Z codebooks with floating alpha/beta controls on GDN layers are supported.
             for (const int layer : {0, 1, 2, 8})
                 EXPECT_TRUE(config.supportsRetainedGDN(layer, policy)) << layer;
-            // SparseAttention layers (layer 3) and quantized or missing alpha/beta controls remain rejected.
+            // SparseAttention layers (layer 3) and mixed or missing alpha/beta controls remain rejected.
             for (const int layer : {3, 4, 5, 6})
                 EXPECT_FALSE(config.supportsRetainedGDN(layer, policy)) << layer;
         }
+        // Paired Q8_0 alpha/beta controls (prepared as contiguous FP32 under FP16MoEAlphaBeta, e.g. IQ4_NL)
+        // are supported under FP16MoEAlphaBeta and rejected under strict FP16AlphaBeta.
+        EXPECT_TRUE(config.supportsRetainedGDN(9, Arithmetic::FP16MoEAlphaBeta));
+        EXPECT_FALSE(config.supportsRetainedGDN(9, Arithmetic::FP16AlphaBeta));
         for (const auto policy : {Arithmetic::Native, Arithmetic::FP32, Arithmetic::FP16})
+        {
             EXPECT_FALSE(config.supportsRetainedGDN(0, policy));
+            EXPECT_FALSE(config.supportsRetainedGDN(9, policy));
+        }
     }
 
     /** @test Retained HC/FFN selects only complete original measured source tuples in main blocks. */

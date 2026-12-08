@@ -203,6 +203,9 @@ namespace llaminar2
             if (role == WeightRole::MoERouter && router_arithmetic == MoERouterArithmetic::FP16)
                 return source_type == TensorType::FP16 ? ModelPreparedWeightRepresentation::SourceNative :
                     ModelPreparedWeightRepresentation::FP16;
+            if (isHyperConnectionInjectionProjection(role, name))
+                return source_type == TensorType::FP32 ? ModelPreparedWeightRepresentation::SourceNative :
+                    ModelPreparedWeightRepresentation::FP32;
             const auto effective = effectiveGDNArithmetic(role, source_type, name, architecture, arithmetic);
             if (arithmetic == GDNProjectionArithmetic::FP16AlphaBeta &&
                 effective == GDNProjectionArithmetic::FP16 &&
@@ -244,6 +247,9 @@ namespace llaminar2
             if (role == WeightRole::MoERouter && router_arithmetic == MoERouterArithmetic::FP16)
                 return source_format == "F16" || source_format == "FP16" ?
                     ModelPreparedWeightRepresentation::SourceNative : ModelPreparedWeightRepresentation::FP16;
+            if (isHyperConnectionInjectionProjection(role, name))
+                return (source_format == "F32" || source_format == "FP32") ?
+                    ModelPreparedWeightRepresentation::SourceNative : ModelPreparedWeightRepresentation::FP32;
             const auto effective = effectiveGDNArithmetic(role, source_format, name, architecture, arithmetic);
             if (arithmetic == GDNProjectionArithmetic::FP16AlphaBeta &&
                 effective == GDNProjectionArithmetic::FP16 &&

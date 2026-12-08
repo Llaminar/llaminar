@@ -390,4 +390,41 @@ TEST(Qwen4ExpFP16Policy, BothOriginalSourcesPreparedStageAndExpertOperands)
 {
     prove(GDNProjectionArithmetic::FP16, MoERouterArithmetic::FP16);
 }
+
+/** @test Non-FP32 QFN HC injection tensors resolve canonically to FP32 while down/up stay SourceNative. */
+TEST(Qwen4ExpFP16Policy, HyperConnectionInjectionPromotesNonFP32ToFP32WhileLeavingDownUpNative)
+{
+    constexpr auto gdn = kDefaultGDNProjectionArithmetic;
+    for (const char *name : {"blk.0.hc_attn_inject.weight", "blk.3.hc_ffn_inject.weight"})
+    {
+        const auto role = inferWeightRole(name);
+        EXPECT_TRUE(isHyperConnectionInjectionProjection(role, name));
+        EXPECT_EQ(PreparedWeightRepresentationContract::resolve(role, TensorType::FP32, name, "qwen4exp", gdn),
+                  ModelPreparedWeightRepresentation::SourceNative);
+        EXPECT_EQ(PreparedWeightRepresentationContract::resolve(role, "F32", name, "qwen4exp", gdn),
+                  ModelPreparedWeightRepresentation::SourceNative);
+        for (const auto type : {TensorType::BF16, TensorType::FP16, TensorType::Q8_0, TensorType::IQ4_NL})
+        {
+            EXPECT_EQ(PreparedWeightRepresentationContract::resolve(role, type, name, "qwen4exp", gdn),
+                      ModelPreparedWeightRepresentation::FP32);
+        }
+        for (const char *quant : {"BF16", "F16", "Q8_0", "IQ4_NL"})
+        {
+            EXPECT_EQ(PreparedWeightRepresentationContract::resolve(role, quant, name, "qwen4exp", gdn),
+                      ModelPreparedWeightRepresentation::FP32);
+        }
+    }
+    for (const char *name : {"blk.0.hc_attn_down.weight", "blk.0.hc_attn_up.weight",
+                             "blk.3.hc_ffn_down.weight", "blk.3.hc_ffn_up.weight"})
+    {
+        const auto role = inferWeightRole(name);
+        EXPECT_FALSE(isHyperConnectionInjectionProjection(role, name));
+        EXPECT_EQ(PreparedWeightRepresentationContract::resolve(role, TensorType::Q8_0, name, "qwen4exp", gdn),
+                  ModelPreparedWeightRepresentation::SourceNative);
+        EXPECT_EQ(PreparedWeightRepresentationContract::resolve(role, TensorType::IQ4_NL, name, "qwen4exp", gdn),
+                  ModelPreparedWeightRepresentation::SourceNative);
+        EXPECT_EQ(PreparedWeightRepresentationContract::resolve(role, "IQ4_NL", name, "qwen4exp", gdn),
+                  ModelPreparedWeightRepresentation::SourceNative);
+    }
+}
 } // namespace llaminar2::test

@@ -1904,13 +1904,18 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
             if (node.device != read_node->device) continue;
             if (const auto *s = dynamic_cast<const Stage *>(node.stage.get()))
             {
+                const bool phase_and_mode_ok =
+                    (s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
+                     s->binding()->params.phase == MoEOverlayServicePhaseHint::GroupedVerifier &&
+                     s->binding()->params.rows >= 1 &&
+                     s->binding()->params.rows <= rocm::grouped_verifier::kMaxRows) ||
+                    (s->binding()->params.row_mode == MoEIntermediateShardRowMode::Decode &&
+                     s->binding()->params.phase == MoEOverlayServicePhaseHint::Decode &&
+                     s->binding()->params.rows == 1);
                 if (s->phase() == Phase::Compute &&
                     s->binding()->local_result == LocalResult::FoldedPartial &&
                     s->binding()->route_authority == RouteAuthority::OriginalRouter &&
-                    s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
-                    s->binding()->params.phase == MoEOverlayServicePhaseHint::GroupedVerifier &&
-                    s->binding()->params.rows >= 1 &&
-                    s->binding()->params.rows <= rocm::grouped_verifier::kMaxRows &&
+                    phase_and_mode_ok &&
                     s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
                     s->binding()->params.router_node == router_name &&
                     depends(node, router_name))
@@ -1956,9 +1961,14 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
     const auto &r = router_stage->declaration();
     const int H = static_cast<int>(binding->original.modelColumns());
     const int Fr = static_cast<int>(binding->original.localIntermediateColumns());
-    if (p.rows < 1 || p.rows > rocm::grouped_verifier::kMaxRows ||
-        p.phase != MoEOverlayServicePhaseHint::GroupedVerifier ||
-        p.row_mode != MoEIntermediateShardRowMode::Grouped ||
+    const bool valid_phase_and_mode =
+        (p.phase == MoEOverlayServicePhaseHint::GroupedVerifier &&
+         p.row_mode == MoEIntermediateShardRowMode::Grouped &&
+         p.rows >= 1 && p.rows <= rocm::grouped_verifier::kMaxRows) ||
+        (p.phase == MoEOverlayServicePhaseHint::Decode &&
+         p.row_mode == MoEIntermediateShardRowMode::Decode &&
+         p.rows == 1);
+    if (!valid_phase_and_mode ||
         binding->format != DeviceMoEWeightFormat::NativeQuantised ||
         (H % 64) != 0 || (Fr % 32) != 0 || (shared_params.intermediate % 32) != 0 ||
         r.num_experts <= 0 || r.num_experts > kDeviceMoEMaxExperts ||

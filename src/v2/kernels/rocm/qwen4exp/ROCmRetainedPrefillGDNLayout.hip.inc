@@ -55,13 +55,15 @@ namespace detail
         Q6_Q5 = 7,
         Q4_Q8 = 8,
         Q4_Q4 = 9,
+        Q5Q6_Q8 = 10,
+        Q5Q6_Q5 = 11,
     };
 
     const void *getGDNKernelFnQ8(bool short_chunk) noexcept;
     const void *getGDNKernelFnQ6(bool short_chunk) noexcept;
     const void *getGDNKernelFnQ6Out(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
     const void *getGDNKernelFnQ5(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
-    const void *getGDNKernelFnQ65(bool short_chunk) noexcept;
+    const void *getGDNKernelFnQ65(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
     const void *getGDNKernelFnQ4(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
     const void *getGDNKernelFnGen(bool short_chunk) noexcept;
 } // namespace detail

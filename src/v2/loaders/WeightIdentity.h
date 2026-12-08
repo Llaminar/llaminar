@@ -93,6 +93,18 @@ namespace llaminar2
              name.ends_with(".hc_ffn_up.weight") || name.ends_with(".nextn.hc_head_up.weight"));
     }
 
+    /**
+     * @brief Identify the 4-row HC write-injection projection roles.
+     * @param role Source-owned semantic role, independent of tensor geometry.
+     * @param name Original canonical GGUF tensor name, including any block prefix.
+     * @return True only for block attention/FFN HC injection weights.
+     */
+    inline constexpr bool isHyperConnectionInjectionProjection(WeightRole role, std::string_view name) noexcept
+    {
+        return role == WeightRole::HyperConnectionProjection &&
+            (name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_inject.weight"));
+    }
+
     /** @brief Whether a Qwen4 immutable scalar/operator weight must materialize as FP32. */
     inline constexpr bool isImmutableFP32WeightRole(WeightRole role) noexcept
     {
