@@ -66,7 +66,7 @@ namespace
     constexpr int kThreads = 256;
     constexpr int kMoETM = 16;
     constexpr int kMoEDnTM = 24;
-    constexpr int kMoEKB = 5;
+    constexpr int kMoEKB = 6; // Fits Fr <= 192 (e.g. Q2_0 TP=4 [128,128,192,192] & uniform Fr=160) in <= 21,504 B LDS!
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
     using PrefillDecoder = rocm_q8_residual::NativeDecoder;
 #else

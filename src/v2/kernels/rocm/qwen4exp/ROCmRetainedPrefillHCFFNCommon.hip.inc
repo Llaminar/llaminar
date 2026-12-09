@@ -208,7 +208,7 @@
                 alignas(16) std::uint16_t sOut[kMoEDnTM][kThreads]; // 12,288 B -> legacy CTA transpose
                 alignas(16) std::uint16_t sOutW[4][kMoEDnTM][64];   // 12,288 B -> wave64 barrier-free 128B NT stores!
             };
-        } moe_dn; // 17,376 B <= 21,504 B (supports TM=24 on C1 and TM=16 on C2!)
+        } moe_dn; // 18,352 B <= 21,504 B (supports TM=24 on C1 and TM=16 on C2 for bpr=1..6!)
 #if defined(__GFX9__)
         struct
         {
@@ -219,14 +219,14 @@
                     alignas(16) int4 a[kMoETM][2];
                     alignas(16) int4 pad;
                 };
-                MoEDn16SABlock sA[kMoEKB];        // 2,640 B
-                alignas(16) float2 sMeta[kMoEKB][kMoETM]; // 640 B (16B-aligned pairs for ds_read_b128)
+                MoEDn16SABlock sA[kMoEKB];        // 3,168 B (kMoEKB=6 -> covers Fr <= 192, bpr=1..6!)
+                alignas(16) float2 sMeta[kMoEKB][kMoETM]; // 768 B (16B-aligned pairs for ds_read_b128)
             } comp;
             alignas(16) std::uint16_t sOutDual[2][4][kMoETM][64]; // 16,384 B (disjoint from sA -> multi-pass 0-barrier DualOut!)
             int sSlot[kMoETM];
             int ti;
-            alignas(16) std::int32_t sQ2Lut[256]; // 1,024 B pure-ALU Q2_0 signed byte LUT (20,768 B <= 21,504 B!)
-        } moe_dn2; // 20,768 B <= 21,504 B (multi-pass 2Col x TM16 Down with cross-pass weight prefetch!)
+            alignas(16) std::int32_t sQ2Lut[256]; // 1,024 B pure-ALU Q2_0 signed byte LUT (21,424 B <= 21,504 B!)
+        } moe_dn2; // 21,424 B <= 21,504 B (multi-pass 2Col x TM16 Down with cross-pass weight prefetch for bpr=1..6!)
 #endif
         struct
         {
