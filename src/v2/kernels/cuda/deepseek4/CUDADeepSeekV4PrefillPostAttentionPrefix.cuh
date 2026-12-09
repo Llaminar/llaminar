@@ -12,7 +12,7 @@
 #include "CUDADeepSeekV4PrefillOutputTiles.cuh"
 #include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "CUDADeepSeekV4PostAttentionRouting.cuh"
-#include "kernels/cuda/moe/CUDAOriginalBF16RouterLogits.cuh"
+#include "CUDADeepSeekV4PrefillRouterTile.cuh"
 
 namespace llaminar2::deepseek4::cuda::post_attention
 {
@@ -31,6 +31,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
         ScoredPostAttentionRoutes routes;
     };
 
+    // A tile reuses each original BF16 weight across rows and each hidden
+    // word across experts. The same geometry sizes the graph and its live
+    // per-CTA work; there is no request-dependent arithmetic selector.
+    inline constexpr unsigned kRouterRows = 8, kRouterExperts = 8;
+    static_assert(cuda_detail::kThreads == prefill_router::kThreads);
+
     /** @brief Exclusive CTA scratch. Every physical view is live only until the next grid join. */
     template<int ExpertCapacity, int TopKCapacity> union PrefillBF16PostAttentionScratch
     {
@@ -38,14 +44,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         wave::ResidentProjectionScratch projection;
         cuda_detail::HCReadScratch ffnRead;
         hc_warp::Scratch ffnReadWarp;
-        float routerWarpSums[routing::kBF16RouterRowTile][32];
+        prefill_router::FoldBank<kRouterRows, kRouterExperts> router;
         ScoredPostAttentionScratch<ExpertCapacity, TopKCapacity, cuda_detail::kThreads> routing;
     };
 
-    /** @return One CTA task per live token tile and original expert row. */
+    /** @return One CTA task per positive token/expert rectangle. */
     __device__ __host__ inline unsigned prefillBF16RouterWork(unsigned rows, unsigned experts)
     {
-        return tiles::residentBK64Tiles(rows, routing::kBF16RouterRowTile) * experts;
+        return tiles::residentBK64Tiles(rows, kRouterRows) * tiles::residentBK64Tiles(experts, kRouterExperts);
     }
 
     /** @return Largest active prefix role; caller further restricts to resources of its full kernel. */
@@ -84,16 +90,15 @@ namespace llaminar2::deepseek4::cuda::post_attention
         grid.sync();
         const auto experts = static_cast<unsigned>(a.routes.selection.experts);
         const auto hidden = static_cast<unsigned>(a.ffnRead.hidden);
+        const auto columns = tiles::residentBK64Tiles(experts, kRouterExperts);
         const auto scores = prefillBF16RouterWork(rows, experts);
         for (auto task = blockIdx.x; task < scores; task += gridDim.x)
         {
-            const auto row = (task / experts) * routing::kBF16RouterRowTile, expert = task % experts;
-            const auto live = min(rows - row, routing::kBF16RouterRowTile);
-            routing::publishOriginalBF16RouterLogitTile(a.ffnRead.output + static_cast<std::size_t>(row) * hidden,
+            const auto row = (task / columns) * kRouterRows, expert = (task % columns) * kRouterExperts;
+            prefill_router::publish(a.ffnRead.output + static_cast<std::size_t>(row) * hidden,
                 a.routerGate + static_cast<std::size_t>(expert) * hidden,
                 a.routes.logits + static_cast<std::size_t>(row) * experts + expert,
-                static_cast<int>(hidden), experts, live, scratch.routerWarpSums);
-            __syncthreads();
+                hidden, experts, min(rows - row, kRouterRows), min(experts - expert, kRouterExperts), scratch.router);
         }
         grid.sync();
         publishScoredPostAttentionRoutes(a.routes, rows, scratch.routing, grid);

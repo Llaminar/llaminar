@@ -17,19 +17,23 @@
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include <bit>
 
-void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChunkExtents)
+void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts)
 {
     namespace backend = llaminar2::deepseek4::cuda;
     namespace moe = llaminar2::cuda::moe;
     namespace q8 = llaminar2::device_q8_activation_contract;
     using llaminar2::DeviceMoELayerRuntime;
     using llaminar2::DeviceNativeQuantisedMatrixDesc;
+    ASSERT_GE(routerExperts, 0);
+    ASSERT_LE(static_cast<unsigned>(routerExperts), llaminar2::moe_runtime_abi::kMaxExperts);
     // Keep the all-format wave seams; the chunk-width replay uses a smaller
     // per-row image to isolate large-to-small scheduling and empty K partitions.
-    constexpr int width = 256, groups = 2, hc = 4, mixWidth = (2 + hc) * hc, topK = 2;
-    const int intermediate = replayChunkExtents ? 256 : 1024;
-    const int rank = replayChunkExtents ? 17 : 129, groupWidth = replayChunkExtents ? 256 : 768;
-    const int experts = replayChunkExtents ? 4 : 3, slots = capacity * topK;
+    constexpr int groups = 2, hc = 4, mixWidth = (2 + hc) * hc;
+    const int width = routerExperts ? 288 : 256; // The router sweep also exercises a final partial K stripe.
+    const int intermediate = replayChunkExtents || routerExperts ? 256 : 1024;
+    const int rank = replayChunkExtents || routerExperts ? 17 : 129, groupWidth = replayChunkExtents || routerExperts ? 256 : 768;
+    const int experts = routerExperts ? routerExperts : replayChunkExtents ? 4 : 3;
+    const int topK = std::min(experts, 2), slots = capacity * topK;
     const auto directoryCapacity = moe::groupedImmaDirectoryEntries(slots, experts);
     const int gateParts = replayChunkExtents ? 7 : 4, downParts = replayChunkExtents ? 9 : 4;
     constexpr float clamp = 0.02f, guard = -1799.125f, routeScale = 1.125f;
@@ -98,7 +102,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     using FloatMeta = llaminar2::DeviceMoEFloatingMatrixDesc;
     using Format = llaminar2::DeviceMoEWeightFormat;
     constexpr int floatIntermediate = 257;
-    constexpr auto floatMatrixSize = static_cast<std::size_t>(width) * floatIntermediate;
+    const auto floatMatrixSize = static_cast<std::size_t>(width) * floatIntermediate;
     DeviceBuffer<FloatMeta> floatGate(experts), floatUp(experts), floatDown(experts);
     DeviceBuffer<float> floatingF32(3 * floatMatrixSize), floatingSwiGLU(slots * floatIntermediate);
     DeviceBuffer<std::uint16_t> floatingF16(3 * floatMatrixSize);
@@ -156,13 +160,15 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     upload(attnPost, randomVector(attnPost.count, 4441u, 0.25f));
     upload(attnComb, randomVector(attnComb.count, 4447u, 0.25f));
     const std::array<float, 4> biases{1.0f, 0.125f, -0.75f, 0.0f};
-    upload(bias, std::vector<float>(biases.begin(), biases.begin() + experts));
+    std::vector<float> selectionBias(experts, -0.75f);
+    std::copy_n(biases.begin(), std::min(experts, static_cast<int>(biases.size())), selectionBias.begin());
+    upload(bias, selectionBias);
     auto gateSource = randomVector(routerGate.count, 4057u, 0.063f);
     std::vector<std::uint16_t> gateBits;
     for (auto v : gateSource) gateBits.push_back(static_cast<std::uint16_t>(qat::bitsOf(v) >> 16));
     upload(routerGate, gateBits);
 
-    const auto &nativeFormat = llaminar2::test::quantizedVerifierFormat("Q4_K");
+    const auto &nativeFormat = llaminar2::test::quantizedVerifierFormat(routerExperts ? "Q8_0" : "Q4_K");
     auto gateSourceTensor = nativeFormat.create({intermediate, width}, 9281u);
     auto upSourceTensor = nativeFormat.create({intermediate, width}, 9282u);
     auto downSourceTensor = nativeFormat.create({width, intermediate}, 9283u);
@@ -236,15 +242,20 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         const llaminar2::test::QuantizedVerifierFormatCase *upPeer = nullptr;
     };
     std::vector<RoutedCase> cases;
-    if (!replayChunkExtents)
-        cases = {{false, Format::NativeQuantised, &nativeFormat}, {false, Format::FP32, nullptr},
-            {true, Format::FP16, nullptr}, {true, Format::BF16, nullptr}};
-    for (const auto &packed : llaminar2::test::quantizedVerifierFormats())
-        cases.push_back({true, Format::NativeQuantised, &packed});
-    const auto &iq4 = llaminar2::test::quantizedVerifierFormat("IQ4_NL");
-    const auto &iq4xs = llaminar2::test::quantizedVerifierFormat("IQ4_XS");
-    cases.push_back({true, Format::NativeQuantised, &iq4, &iq4xs});
-    cases.push_back({true, Format::NativeQuantised, &iq4xs, &iq4});
+    if (routerExperts)
+        cases.push_back({true, Format::NativeQuantised, &nativeFormat});
+    else
+    {
+        if (!replayChunkExtents)
+            cases = {{false, Format::NativeQuantised, &nativeFormat}, {false, Format::FP32, nullptr},
+                {true, Format::FP16, nullptr}, {true, Format::BF16, nullptr}};
+        for (const auto &packed : llaminar2::test::quantizedVerifierFormats())
+            cases.push_back({true, Format::NativeQuantised, &packed});
+        const auto &iq4 = llaminar2::test::quantizedVerifierFormat("IQ4_NL");
+        const auto &iq4xs = llaminar2::test::quantizedVerifierFormat("IQ4_XS");
+        cases.push_back({true, Format::NativeQuantised, &iq4, &iq4xs});
+        cases.push_back({true, Format::NativeQuantised, &iq4xs, &iq4});
+    }
     for (const auto [useQ8, routeFormat, packed, upPeer] : cases)
     {
         SCOPED_TRACE(useQ8 ? "Q8 dense native entry" : "general dense native entry");
@@ -479,7 +490,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             upload(directory, std::vector<std::uint32_t>(directory.count, 0xcac31462u));
         };
 
-        if (!floating && !replayChunkExtents)
+        if (!floating && !replayChunkExtents && !routerExperts)
         {
             // Reuse the recorded first trunk/input row without changing its
             // route law or borrowing the ordinary prefill count.
@@ -548,6 +559,11 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             // Same captured graph owns every width; the last repeat must not
             // inherit a directory or operand from the previous smaller run.
             for (const int active : {4096, 33, 512, 0, 1024, 1536, 1, 2048, 2560, 3072, 3584, 4096})
+                prefixes.push_back({active, static_cast<unsigned>(541 + active), collectDemand});
+        }
+        else if (routerExperts)
+        {
+            for (const int active : {67, 8, 9, 0, 1, 67})
                 prefixes.push_back({active, static_cast<unsigned>(541 + active), collectDemand});
         }
         else
@@ -738,7 +754,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             // short all-format replay. The large sweep checks every routed
             // format and width directly, without copying those banks again
             // for orthogonal graph roles.
-            if (!replayChunkExtents)
+            if (!replayChunkExtents && !routerExperts)
             {
                 const auto nativeTrunk = download(layerTrunk);
                 auto expectedTape = guardedTape;
@@ -799,7 +815,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 expectedDirectory.resize(directory.count, 0xcac31462u);
                 EXPECT_EQ(after, expectedDirectory) << "exact live intervals, untouched suffix";
             }
-            if (replayChunkExtents) continue;
+            if (replayChunkExtents || routerExperts) continue;
             // Replay the component boundary through the same positive and
             // empty prefixes. The partial producer has no FFN or residual edge.
             reset();
@@ -845,4 +861,15 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
 TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedChunkReplay)
 {
     replayPackedPrefillPost(4096, true);
+}
+
+/** @test Full router tiles, row/expert/K tails and empty resets retain original router and post words. */
+TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRouterTileReplay)
+{
+    constexpr int maxExperts = llaminar2::moe_runtime_abi::kMaxExperts;
+    for (const int experts : {1, 7, 8, 9, 17, 257, maxExperts - 1, maxExperts})
+    {
+        SCOPED_TRACE(experts);
+        ASSERT_NO_FATAL_FAILURE(replayPackedPrefillPost(67, false, experts));
+    }
 }

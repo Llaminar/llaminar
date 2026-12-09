@@ -8,6 +8,7 @@
  */
 #include "CUDADeepSeekV4OrderedLocalRouted.cuh"
 #include "kernels/cuda/moe/CUDAMoEBatchInvariantPolicy.h"
+#include "kernels/cuda/moe/CUDAOriginalBF16RouterLogits.cuh"
 #include "kernels/cuda/moe/CUDAStaticExpertRouteGrouping.cuh"
 
 namespace llaminar2::deepseek4::cuda
@@ -39,8 +40,13 @@ namespace
         post::NativePostAttentionScratch<1024,16> layer;
         moe::ResidentExpertDecodeScratch ordered;
         DraftFP32RouterScratch fp32Router;
+        float bf16Router[moe::kBF16RouterRowTile][32];
         device_integer_scan::Scratch<cuda_detail::kThreads> grouping;
     };
+
+    /** @brief Original draft BF16 geometry, independent of the counted prefill router. */
+    __device__ __host__ unsigned bf16DraftRouterTiles(unsigned rows, unsigned experts)
+    { return post::groupedTilesFor(rows, moe::kBF16RouterRowTile) * experts; }
 
     /** @brief Physical resident work for the original FP32 router dots; no empty output tiles. */
     __device__ __host__ unsigned fp32RouterTiles(unsigned rows, unsigned experts)
@@ -96,7 +102,7 @@ namespace
         const auto output = post::prefillOutputWork(a.attention, a.rows);
         const auto mix = post::groupedTilesFor(a.rows, cuda_detail::kProjectionRowTile) *
             post::groupedTilesFor(a.mix.rank, cuda_detail::kProjectionOutputsPerCTA);
-        const auto router = a.routerFp32 ? fp32RouterTiles(a.rows, a.plan.experts) : post::prefillBF16RouterWork(a.rows, static_cast<unsigned>(a.plan.experts));
+        const auto router = a.routerFp32 ? fp32RouterTiles(a.rows, a.plan.experts) : bf16DraftRouterTiles(a.rows, static_cast<unsigned>(a.plan.experts));
         auto work = output > mix ? output : mix;
         if (router > work) work = router;
         const auto gateUp = post::wave::residentProjectionWavePeak(a.shared.gateUp, a.rows);
@@ -144,7 +150,7 @@ namespace
         {
             const auto experts = static_cast<unsigned>(a.plan.experts);
             const auto width = static_cast<unsigned>(a.read.hidden);
-            const auto work = post::prefillBF16RouterWork(a.rows, experts);
+            const auto work = bf16DraftRouterTiles(a.rows, experts);
             for (auto cell = blockIdx.x; cell < work; cell += gridDim.x)
             {
                 const auto row = (cell / experts) * post::routing::kBF16RouterRowTile, expert = cell % experts;
@@ -152,7 +158,7 @@ namespace
                 post::routing::publishOriginalBF16RouterLogitTile(a.read.output + std::size_t(row) * width,
                     a.routerBf16 + std::size_t(expert) * width,
                     a.routes.logits + std::size_t(row) * experts + expert, static_cast<int>(width), experts, live,
-                    scratch.layer.prefix.routerWarpSums);
+                    scratch.bf16Router);
                 __syncthreads();
             }
             grid.sync();
