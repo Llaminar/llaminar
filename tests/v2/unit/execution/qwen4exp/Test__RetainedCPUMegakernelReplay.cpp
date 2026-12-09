@@ -1156,4 +1156,203 @@ TEST(RetainedCPUMegakernelReplay, CPURetainedTeamModeStageContract)
     EXPECT_EQ(std::memcmp(out1->data(), ref_out.data(), hidden * sizeof(float)), 0);
 }
 
+/**
+ * @test L227: Eliminating duplicate CPU TwoTermQ8 primary Q8_1 encoding and using the
+ *       zero-barrier shared failure epoch preserves 0-ULP bit identity across policies,
+ *       codebooks, and thread counts {1, 4, 28}, while rejecting nonfinite/overflow inputs.
+ */
+TEST(RetainedCPUMegakernelReplay, TwoTermQ8PrimaryReuseAndSharedFailureEpochBitExact)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    constexpr int k = 2560; // Exact QFN GDN hidden width (80 K32 blocks = 10,240 B read + 2,880 B write)
+    constexpr int n_qkv = 256;
+    constexpr int n_z = 256;
+    constexpr int bpr = k / Q8_1Block::BLOCK_SIZE;
+    static_assert(bpr == 80);
+
+    const auto x_valid = makeDeterministicFloats(k, 227);
+    auto w_qkv = TestTensorFactory::createQ8_0Random({static_cast<size_t>(n_qkv), static_cast<size_t>(k)}, 22701u);
+    auto w_z_q8 = TestTensorFactory::createQ8_0Random({static_cast<size_t>(n_z), static_cast<size_t>(k)}, 22702u);
+    auto w_z_q4k = TestTensorFactory::createQ4_KRandom({static_cast<size_t>(n_z), static_cast<size_t>(k)}, 22703u);
+
+    for (const auto policy : {CPUProjectionNumericalPolicy::BackendNative,
+                              CPUProjectionNumericalPolicy::GPUAlignedExpert})
+    {
+        SCOPED_TRACE(::testing::Message() << "policy=" << static_cast<int>(policy));
+        Kernel gemm_qkv(w_qkv.get(), 0, -1, policy);
+        Kernel gemm_z_q8(w_z_q8.get(), 0, -1, policy);
+        Kernel gemm_z_q4k(w_z_q4k.get(), 0, -1, policy);
+        ASSERT_TRUE(gemm_qkv.isValid() && gemm_z_q8.isValid() && gemm_z_q4k.isValid());
+
+        // 1. Canonical baseline: independent quantizeTwoActivationBlocks for Z + standalone TwoTermQ8 for QKV.
+        std::vector<Q8_1Block> ref_z_q8(bpr);
+        for (int p = 0; p < bpr / 2; ++p)
+        {
+            cpu::native_quantised::quantizeTwoActivationBlocks(
+                x_valid.data() + static_cast<size_t>(p * 64),
+                ref_z_q8[static_cast<size_t>(p * 2)],
+                ref_z_q8[static_cast<size_t>(p * 2 + 1)],
+                policy);
+        }
+
+        if (policy != CPUProjectionNumericalPolicy::BackendNative)
+        {
+            // Verify checked-primary quantization still matches quantizeTwoActivationBlocks bit-for-bit,
+            // while TwoTermQ8 execution rejects non-BackendNative policies as required.
+            std::vector<Q8_1Block> chk_primary(bpr), chk_residual(bpr);
+            const bool use_avx512 = (activeISALevel() >= ISALevel::AVX512);
+            for (int kb = 0; kb < bpr; ++kb)
+            {
+                ASSERT_TRUE(cpu::native_quantised::quantizeTwoTermQ8BlockChecked(
+                    x_valid.data() + static_cast<size_t>(kb * 32),
+                    chk_primary[static_cast<size_t>(kb)],
+                    chk_residual[static_cast<size_t>(kb)],
+                    policy, use_avx512));
+            }
+            EXPECT_EQ(std::memcmp(chk_primary.data(), ref_z_q8.data(), bpr * sizeof(Q8_1Block)), 0);
+            std::vector<float> dummy_out(n_qkv, 0.0f);
+            EXPECT_THROW(
+                cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
+                    gemm_qkv.packedWeights(), x_valid.data(), dummy_out.data(),
+                    DeviceRowRange::fullyActive(1), chk_primary, chk_residual),
+                std::invalid_argument);
+            continue;
+        }
+
+        std::vector<Q8_1Block> ref_primary(bpr), ref_residual(bpr);
+        std::vector<float> ref_qkv_out(n_qkv, -77.0f), ref_z8_out(n_z, -77.0f), ref_z4_out(n_z, -77.0f);
+        {
+            llaminar::v2::ThreadCountGuard single(1);
+            cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
+                gemm_qkv.packedWeights(), x_valid.data(), ref_qkv_out.data(),
+                DeviceRowRange::fullyActive(1), ref_primary, ref_residual);
+            NativeQuantisedTestPartialStorage partials_z8(gemm_z_q8.packedWeights(), 1);
+            NativeQuantisedTestPartialStorage partials_z4(gemm_z_q4k.packedWeights(), 1);
+            runGemvOracle(gemm_z_q8.packedWeights(), ref_z_q8.data(), ref_z8_out.data(), partials_z8.span(), 1);
+            runGemvOracle(gemm_z_q4k.packedWeights(), ref_z_q8.data(), ref_z4_out.data(), partials_z4.span(), 1);
+        }
+
+        // Primary Q8_1 blocks from TwoTermQ8 must be 100% bit-identical to quantizeTwoActivationBlocks!
+        ASSERT_EQ(std::memcmp(ref_primary.data(), ref_z_q8.data(), bpr * sizeof(Q8_1Block)), 0);
+
+        // 2. Test BOTH fused L1d checked quantization + primary reuse AND shared_failed_epoch inside
+        //    a retained lexical OpenMP team across P in {1, 4, 28}.
+        std::atomic<std::uint64_t> shared_failed_epoch{0};
+        std::uint64_t epoch_counter = 100u;
+        for (const int threads : {1, 4, 28})
+        {
+            SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+            llaminar::v2::ThreadCountGuard team(threads);
+            const auto isa = activeISALevel();
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            const auto q8_isa = cpu::native_quantised::neon_execution::instruction(ISAPath::AUTO);
+            constexpr bool use_avx512_finite = false;
+#else
+            const bool q8_isa = (isa >= ISALevel::AVX512);
+            const bool use_avx512_finite = (isa >= ISALevel::AVX512);
+#endif
+
+            // (a) Fused ResidualRead-style checked TwoTermQ8 quantization + reused primary for Z (Q8_0 & Q4_K)
+            std::vector<Q8_1Block> fused_primary(bpr), fused_residual(bpr);
+            std::vector<float> fused_qkv_out(n_qkv, -55.0f), reused_z8_out(n_z, -55.0f), reused_z4_out(n_z, -55.0f);
+            NativeQuantisedTestPartialStorage partials_z8(gemm_z_q8.packedWeights(), 1);
+            NativeQuantisedTestPartialStorage partials_z4(gemm_z_q4k.packedWeights(), 1);
+            std::atomic<bool> fused_failed{false};
+            OMP_LAYER_PARALLEL({
+                _Pragma("omp for schedule(static)")
+                for (int blk64 = 0; blk64 < bpr / 2; ++blk64)
+                {
+                    bool blk_bad = false;
+                    for (int b = 0; b < 2; ++b)
+                    {
+                        const int kb = blk64 * 2 + b;
+                        if (!cpu::native_quantised::quantizeTwoTermQ8BlockChecked(
+                                x_valid.data() + static_cast<size_t>(kb * 32),
+                                fused_primary[static_cast<size_t>(kb)],
+                                fused_residual[static_cast<size_t>(kb)],
+                                policy, use_avx512_finite))
+                        {
+                            blk_bad = true;
+                        }
+                    }
+                    if (blk_bad)
+                        fused_failed.store(true, std::memory_order_relaxed);
+                }
+                if (!fused_failed.load(std::memory_order_relaxed))
+                {
+                    cpu::native_quantised::cpuQ8ResidualProjectionWorkshare(
+                        gemm_qkv.packedWeights(), fused_qkv_out.data(), 1,
+                        std::span<const Q8_1Block>(fused_primary.data(), bpr),
+                        std::span<const Q8_1Block>(fused_residual.data(), bpr),
+                        q8_isa);
+                    if (isa != ISALevel::Scalar)
+                    {
+                        cpu::native_quantised::gemv_native_quantised_preq(
+                            gemm_z_q8.packedWeights(), fused_primary.data(), reused_z8_out.data(), partials_z8.span());
+                        cpu::native_quantised::gemv_native_quantised_preq(
+                            gemm_z_q4k.packedWeights(), fused_primary.data(), reused_z4_out.data(), partials_z4.span());
+                    }
+                }
+            });
+            ASSERT_FALSE(fused_failed.load());
+            if (isa == ISALevel::Scalar)
+            {
+                runGemvOracle(gemm_z_q8.packedWeights(), fused_primary.data(), reused_z8_out.data(), partials_z8.span(), 1);
+                runGemvOracle(gemm_z_q4k.packedWeights(), fused_primary.data(), reused_z4_out.data(), partials_z4.span(), 1);
+            }
+            EXPECT_EQ(std::memcmp(fused_primary.data(), ref_z_q8.data(), bpr * sizeof(Q8_1Block)), 0);
+            EXPECT_EQ(std::memcmp(fused_qkv_out.data(), ref_qkv_out.data(), n_qkv * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(reused_z8_out.data(), ref_z8_out.data(), n_z * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(reused_z4_out.data(), ref_z4_out.data(), n_z * sizeof(float)), 0);
+
+            // (b) Shared failure-epoch path inside lexical workshare: valid -> bad NaN -> bad FP16 overflow -> valid recovery!
+            std::vector<Q8_1Block> ep_primary(bpr), ep_residual(bpr);
+            std::vector<float> ep_out(n_qkv, -33.0f);
+            const std::uint64_t tag_ok1 = ++epoch_counter;
+            OMP_LAYER_PARALLEL({
+                cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
+                    gemm_qkv.packedWeights(), x_valid.data(), ep_out.data(),
+                    DeviceRowRange::fullyActive(1), ep_primary, ep_residual,
+                    &shared_failed_epoch, tag_ok1);
+            });
+            EXPECT_EQ(std::memcmp(ep_primary.data(), ref_z_q8.data(), bpr * sizeof(Q8_1Block)), 0);
+            EXPECT_EQ(std::memcmp(ep_out.data(), ref_qkv_out.data(), n_qkv * sizeof(float)), 0);
+
+            for (const float bad_val : {std::numeric_limits<float>::quiet_NaN(), 1.0e30f})
+            {
+                auto x_bad = x_valid;
+                x_bad[1731] = bad_val;
+                const std::uint64_t tag_bad = ++epoch_counter;
+                std::atomic<int> threw_count{0};
+                OMP_LAYER_PARALLEL({
+                    try
+                    {
+                        cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
+                            gemm_qkv.packedWeights(), x_bad.data(), ep_out.data(),
+                            DeviceRowRange::fullyActive(1), ep_primary, ep_residual,
+                            &shared_failed_epoch, tag_bad);
+                    }
+                    catch (const std::invalid_argument &)
+                    {
+                        threw_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+                EXPECT_EQ(threw_count.load(), threads) << "every worker must observe shared epoch failure";
+                EXPECT_EQ(shared_failed_epoch.load(std::memory_order_relaxed), tag_bad);
+            }
+
+            // Next valid call with incremented tag recovers cleanly with ZERO stale failure state!
+            std::fill(ep_out.begin(), ep_out.end(), -44.0f);
+            const std::uint64_t tag_ok2 = ++epoch_counter;
+            OMP_LAYER_PARALLEL({
+                cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
+                    gemm_qkv.packedWeights(), x_valid.data(), ep_out.data(),
+                    DeviceRowRange::fullyActive(1), ep_primary, ep_residual,
+                    &shared_failed_epoch, tag_ok2);
+            });
+            EXPECT_EQ(std::memcmp(ep_out.data(), ref_qkv_out.data(), n_qkv * sizeof(float)), 0);
+        }
+    }
+}
+
 } // namespace llaminar2::test

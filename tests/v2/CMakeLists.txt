@@ -34408,6 +34408,16 @@ add_v2_test(V2_Integration_QwenSparseCPUInactiveRows
         --gtest_filter=QwenSparseAttention.InactiveRowsPreserveOutputAndTrafficAcrossDirtyReplays
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;ByteExact;Regression"
     MPI_PROCS 1 NO_MODELS)
+add_v2_test(V2_Integration_QwenSparseCPUQ16RotationSymmetry
+    COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
+        --gtest_filter=QwenSparseAttention.Q16RotationBasisSymmetricExactnessSeed42Witness:QwenSparseAttentionStage.Q16RotationCaptureIdentityAndHardRejection
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS)
+add_v2_test(V2_Integration_QwenSparseCPUIndexerShardingAndEnclosures
+    COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
+        --gtest_filter=QwenSparseAttention.CPUIndexerM1OpenMPPoolShardingBitExactAcrossWorkers:QwenSparseAttention.CPUIndexerMultiRowSharedPoolBitExactAcrossWorkers:QwenSparseAttention.CPUFP32IndexerEnclosuresSoundAcrossISAsAndL47TieWitness
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS)
 add_v2_test(V2_Integration_Qwen4ExpImmutableRAMNUMA
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
         --gtest_filter=ImmutableRowTableNUMA.*
@@ -34420,6 +34430,8 @@ add_v2_test(V2_Integration_MoECompactSlotPredicateContract
     MPI_PROCS 1 NO_MODELS)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_QwenSparseCPUInactiveRows
+    V2_Integration_QwenSparseCPUQ16RotationSymmetry
+    V2_Integration_QwenSparseCPUIndexerShardingAndEnclosures
     V2_Integration_Qwen4ExpImmutableRAMNUMA
     V2_Integration_MoECompactSlotPredicateContract
     V2_Integration_PipelineAdmittedDecodeTokenOwnership

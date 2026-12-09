@@ -378,9 +378,49 @@ struct HCDownQ8Publication { float* activated; };
  * @param publication Original activated input or typed HC activation destination.
  * @tparam Publication Compile-time semantic input operation, never a runtime skip.
  */
+/**
+ * @brief Checked-finite primary + residual Q8_1 block quantization (canonical TwoTermQ8 leaf).
+ * @param source Complete 32-element FP32 activation block.
+ * @param primary Output primary Q8_1 block (scale forced to 0x7c00 on nonfinite input).
+ * @param residual Output residual Q8_1 block (written when primary scale is finite).
+ * @param policy Canonical CPU projection numerical policy.
+ * @param use_avx512 True when AVX-512 is active for the 32-element finiteness check.
+ * @return True if all 32 inputs and the primary FP16 scale are finite; false otherwise.
+ */
+[[gnu::always_inline]] inline bool quantizeTwoTermQ8BlockChecked(
+ const float* source, Q8_1Block& primary, Q8_1Block& residual,
+ CPUProjectionNumericalPolicy policy, bool use_avx512) noexcept {
+ bool finite = true;
+#if defined(__AVX512F__)
+ if (use_avx512) {
+  const __m512 abs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+  const __m512 inf_v = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+  const __mmask16 m0 = _mm512_cmp_ps_mask(_mm512_and_ps(_mm512_loadu_ps(source), abs_mask), inf_v, _CMP_LT_OQ);
+  const __mmask16 m1 = _mm512_cmp_ps_mask(_mm512_and_ps(_mm512_loadu_ps(source + 16), abs_mask), inf_v, _CMP_LT_OQ);
+  finite = ((m0 & m1) == 0xffffu);
+ } else
+#else
+ (void)use_avx512;
+#endif
+ {
+  for (int element = 0; element < 32; ++element)
+   finite = finite && std::isfinite(source[element]);
+ }
+ if (!finite) {
+  primary.d = 0x7c00u;
+  return false;
+ }
+ quantizeActivationBlock(source, primary, 32, policy);
+ if ((primary.d & 0x7c00u) == 0x7c00u)
+  return false;
+ quantizeResidualBlock(source, primary, residual, policy);
+ return true;
+}
+
 template<class Publication>
 inline void cpuQ8ResidualCorrectedProjectionImpl(const CPUNativeQuantisedPackedWeights&packed,const float*input,
- float*output,DeviceRowRange rows,std::span<Q8_1Block>primary,std::span<Q8_1Block>residual,Publication publication) {
+ float*output,DeviceRowRange rows,std::span<Q8_1Block>primary,std::span<Q8_1Block>residual,Publication publication,
+ std::atomic<std::uint64_t>*shared_failed_epoch=nullptr,std::uint64_t epoch_tag=0u) {
  const int physical=rows.physicalRows(),n=packed.N,k=packed.K,bpr=packed.blocks_per_row;
  validateCPUQ8ResidualSource(packed,physical,n,k);
  const auto needed=cpuProjectionQ8Blocks(physical,k);
@@ -454,6 +494,11 @@ inline void cpuQ8ResidualCorrectedProjectionImpl(const CPUNativeQuantisedPackedW
     qwen4exp::cpu_detail::residualDownChannels(input+base,publication.activated+base,
       firstBlock*32,lastBlock*32,publicationWidth);
    }
+#if defined(__AVX512F__)
+   const bool use_avx512_finite = avx512;
+#else
+   constexpr bool use_avx512_finite = false;
+#endif
    bool tile_failed = false;
    for(int block=firstBlock;block<lastBlock;++block) {
    const auto offset=static_cast<std::size_t>(row)*bpr+block;
@@ -461,39 +506,32 @@ inline void cpuQ8ResidualCorrectedProjectionImpl(const CPUNativeQuantisedPackedW
    if constexpr(std::is_same_v<Publication,HCDownQ8Publication>) {
     source=publication.activated+static_cast<std::size_t>(row)*k+block*32;
    }
-   bool finite=true;
-#if defined(__AVX512F__)
-   if(avx512) {
-    const __m512 abs_mask=_mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
-    const __m512 inf_v=_mm512_set1_ps(std::numeric_limits<float>::infinity());
-    const __mmask16 m0=_mm512_cmp_ps_mask(_mm512_and_ps(_mm512_loadu_ps(source),abs_mask),inf_v,_CMP_LT_OQ);
-    const __mmask16 m1=_mm512_cmp_ps_mask(_mm512_and_ps(_mm512_loadu_ps(source+16),abs_mask),inf_v,_CMP_LT_OQ);
-    finite=((m0&m1)==0xffffu);
-   } else
-#endif
-   {
-    for(int element=0;element<32;++element)finite=finite&&std::isfinite(source[element]);
-   }
-   if(!finite){primary[offset].d=0x7c00u;tile_failed=true;continue;}
-   quantizeActivationBlock(source,primary[offset],32,packed.numerical_policy);
-   if((primary[offset].d&0x7c00u)!=0x7c00u)
-    quantizeResidualBlock(source,primary[offset],residual[offset],packed.numerical_policy);
-   else
+   if(!quantizeTwoTermQ8BlockChecked(source,primary[offset],residual[offset],
+     packed.numerical_policy,use_avx512_finite))
     tile_failed=true;
    }
-   if(tile_failed)failed.store(true,std::memory_order_relaxed);
+   if(tile_failed) {
+    failed.store(true,std::memory_order_relaxed);
+    if(shared_failed_epoch && epoch_tag!=0u)
+     shared_failed_epoch->store(epoch_tag,std::memory_order_relaxed);
+   }
   }
   // The first workshare's implicit barrier authenticates every active primary
   // scale. All workers observe the same status without a throw inside this
-  // workshare. When called inside an enclosing lexical workshare, `failed` is
-  // stack-local per thread, so scan the shared primary half-scales instead.
+  // workshare. When called inside an enclosing lexical workshare with a
+  // caller-owned monotonic failure epoch, one atomic load replaces (T-1)*bpr
+  // redundant primary-scale scans across all workers.
   bool any_failed = false;
   if (llaminar::v2::inLexicalWorkshare()) {
-   const int total_blocks = live * bpr;
-   for (int i = 0; i < total_blocks; ++i) {
-    if ((primary[i].d & 0x7c00u) == 0x7c00u) {
-     any_failed = true;
-     break;
+   if (shared_failed_epoch && epoch_tag != 0u) {
+    any_failed = (shared_failed_epoch->load(std::memory_order_relaxed) == epoch_tag);
+   } else {
+    const int total_blocks = live * bpr;
+    for (int i = 0; i < total_blocks; ++i) {
+     if ((primary[i].d & 0x7c00u) == 0x7c00u) {
+      any_failed = true;
+      break;
+     }
     }
    }
    if (any_failed) failed.store(true, std::memory_order_relaxed);
@@ -516,10 +554,14 @@ inline void cpuQ8ResidualCorrectedProjectionImpl(const CPUNativeQuantisedPackedW
  * @param rows Original physical/live prefix authority.
  * @param primary Admitted primary Q8 block bank.
  * @param residual Admitted residual Q8 block bank.
+ * @param shared_failed_epoch Optional caller-owned monotonic failure-epoch atomic for O(1) lexical workshare checks.
+ * @param epoch_tag Strictly unique positive tag for this invocation when @p shared_failed_epoch is provided.
  */
 inline void cpuQ8ResidualCorrectedProjection(const CPUNativeQuantisedPackedWeights& packed,const float* input,
- float* output,DeviceRowRange rows,std::span<Q8_1Block> primary,std::span<Q8_1Block> residual) {
- cpuQ8ResidualCorrectedProjectionImpl(packed,input,output,rows,primary,residual,ActivatedQ8Publication{});
+ float* output,DeviceRowRange rows,std::span<Q8_1Block> primary,std::span<Q8_1Block> residual,
+ std::atomic<std::uint64_t>* shared_failed_epoch = nullptr, std::uint64_t epoch_tag = 0u) {
+ cpuQ8ResidualCorrectedProjectionImpl(packed,input,output,rows,primary,residual,ActivatedQ8Publication{},
+  shared_failed_epoch,epoch_tag);
 }
 /** @brief Author original HC activation and both banks before the same projection workshare.
  * @param packed Exact retained prepared source.
@@ -529,10 +571,14 @@ inline void cpuQ8ResidualCorrectedProjection(const CPUNativeQuantisedPackedWeigh
  * @param rows Original physical/live prefix authority.
  * @param primary Admitted primary Q8 block bank.
  * @param residual Admitted residual Q8 block bank.
+ * @param shared_failed_epoch Optional caller-owned monotonic failure-epoch atomic for O(1) lexical workshare checks.
+ * @param epoch_tag Strictly unique positive tag for this invocation when @p shared_failed_epoch is provided.
  */
 inline void cpuHCResidualDownQ8Projection(const CPUNativeQuantisedPackedWeights& packed,const float* input,float* activated,
- float* output,DeviceRowRange rows,std::span<Q8_1Block> primary,std::span<Q8_1Block> residual) {
- cpuQ8ResidualCorrectedProjectionImpl(packed,input,output,rows,primary,residual,HCDownQ8Publication{activated});
+ float* output,DeviceRowRange rows,std::span<Q8_1Block> primary,std::span<Q8_1Block> residual,
+ std::atomic<std::uint64_t>* shared_failed_epoch = nullptr, std::uint64_t epoch_tag = 0u) {
+ cpuQ8ResidualCorrectedProjectionImpl(packed,input,output,rows,primary,residual,HCDownQ8Publication{activated},
+  shared_failed_epoch,epoch_tag);
 }
 
 }

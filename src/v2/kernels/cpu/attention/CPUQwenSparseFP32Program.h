@@ -12,9 +12,13 @@
  */
 #pragma once
 #include "utils/CPUFeatures.h"
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #if LLAMINAR_COMPILED_WITH_NEON
 #include "tensors/NEONFP32.h"
@@ -147,5 +151,131 @@ template<std::size_t Dimensions>
 #endif
     default:rejectProgram();
     }
+}
+
+/** @brief Outward-rounded FP32 enclosure `[lo, hi]` for a CPU native 4-head indexer score. */
+struct IndexerScoreEnclosure
+{
+    float lo = 0.0f; ///< Guaranteed lower bound `<= actual CPU scorePools output`.
+    float hi = std::numeric_limits<float>::infinity(); ///< Guaranteed upper bound `>= actual CPU scorePools output`.
+};
+
+/**
+ * @brief Exact binary32 FMA+reduction tree depth of CPU native `dot<128>(..., isa)`.
+ * @details AVX-512 uses 8 sequential 16-lane FMAs + 4 butterfly additions (depth 12);
+ * AVX2 and NEON use 16 sequential 8-lane FMAs + 3 butterfly additions (depth 19).
+ */
+constexpr int fp32IndexerDotDepth(ISALevel isa) noexcept
+{
+    switch (isa)
+    {
+    case ISALevel::AVX512: return 12;
+    case ISALevel::AVX2:
+    case ISALevel::NEON:
+    case ISALevel::NEONDotProd: return 19;
+    default: return 0;
+    }
+}
+
+/**
+ * @brief Total binary32 rounding depth of CPU `scorePools` (dot + ReLU + 4-head sum + scale).
+ * @details Matches `QSACertifiedQuantizedIndex.lean` (`qfn_qsa_optimizations.md` §2):
+ * AVX-512 requires depth 17 and 8-chain AVX2/NEON requires depth 24. Using GPU's
+ * warp-shuffle depth-14 allowance on CPU is unsound and can cause sub-ULP tie reversals.
+ */
+constexpr int fp32IndexerTotalDepth(ISALevel isa) noexcept
+{
+    switch (isa)
+    {
+    case ISALevel::AVX512: return 17;
+    case ISALevel::AVX2:
+    case ISALevel::NEON:
+    case ISALevel::NEONDotProd: return 24;
+    default: return 0;
+    }
+}
+
+/**
+ * @brief Outward-rounded binary32 Higham rounding factor `gamma_n >= n*u / (1 - n*u)` (`u = 2^-24`).
+ * @param depth Positive reduction/accumulation depth `n` (must satisfy `n * 2^-24 < 0.5`).
+ * @return Finite FP32 upper bound strictly `>= n*u / (1 - n*u)` over the reals.
+ */
+inline float fp32OutwardGamma(int depth) noexcept
+{
+    if (depth <= 0)
+        return 0.0f;
+    constexpr double kUnitRoundoff = 0x1.0p-24;
+    const double nu = static_cast<double>(depth) * kUnitRoundoff;
+    if (nu >= 0.5)
+        return std::numeric_limits<float>::infinity();
+    const double exact_hi = (nu / (1.0 - nu)) * (1.0 + 0x1.0p-50);
+    float f = static_cast<float>(exact_hi);
+    if (static_cast<double>(f) < exact_hi)
+        f = std::nextafter(f, std::numeric_limits<float>::infinity());
+    return f;
+}
+
+/**
+ * @brief Compute a sound outward FP32 enclosure `[lo, hi]` for CPU native `scorePools`.
+ * @param head_centers Real-valued dot-product centers `c_h` for `h in [0, 4)`.
+ * @param head_radii Nonnegative perturbation radii `r_h >= |q_h.k - c_h|` (0 for exact FP32 dots).
+ * @param head_abs_mass Nonnegative absolute-product bounds `A_h >= sum_{j=0..127} |q_{h,j}|*|k_j|`.
+ * @param isa Admitted native CPU ISA (selects exact AVX-512 depth 17 or AVX2/NEON depth 24).
+ * @return Outward-rounded `[lo, hi]` such that `lo <= fl(scorePools(q, k, isa)) <= hi` always holds,
+ *         preventing L47 sub-ULP tie reversals from under-padded depth-14 GPU bounds.
+ */
+inline IndexerScoreEnclosure encloseIndexerScore(
+    const float head_centers[4],
+    const float head_radii[4],
+    const float head_abs_mass[4],
+    ISALevel isa) noexcept
+{
+    const int total_depth = fp32IndexerTotalDepth(isa);
+    if (total_depth <= 0)
+        return {0.0f, std::numeric_limits<float>::infinity()};
+
+    constexpr double kInvSqrt128Word = static_cast<double>(0.08838834764831844055f); // 0x3db504f3
+    constexpr double kUnitRoundoff = 0x1.0p-24;
+    constexpr double kSubnormalPad = 4.0 * static_cast<double>(std::numeric_limits<float>::min());
+    const double nu = static_cast<double>(total_depth) * kUnitRoundoff;
+    const double gamma = (nu / (1.0 - nu)) * (1.0 + 0x1.0p-50);
+
+    double sum_lo = 0.0;
+    double sum_hi = 0.0;
+    double sum_abs_mass = 0.0;
+    for (int h = 0; h < 4; ++h)
+    {
+        const double c = static_cast<double>(head_centers[h]);
+        const double r = static_cast<double>(head_radii[h]);
+        const double a = static_cast<double>(head_abs_mass[h]);
+        if (!std::isfinite(c) || !std::isfinite(r) || r < 0.0 || !std::isfinite(a) || a < 0.0)
+            return {0.0f, std::numeric_limits<float>::infinity()};
+        sum_lo += std::max(0.0, c - r);
+        sum_hi += std::max(0.0, c + r);
+        sum_abs_mass += a;
+    }
+
+    // Account for per-head dot FMA+fold depth, 3 sequential head additions,
+    // and final FP32 scale rounding (relative error <= u) in exact double before outward FP32 rounding.
+    const double fp_err = gamma * sum_abs_mass + kSubnormalPad;
+    const double scaled_lo = std::max(0.0, (sum_lo - fp_err) * kInvSqrt128Word * (1.0 - 2.0 * kUnitRoundoff));
+    const double scaled_hi = (sum_hi + fp_err) * kInvSqrt128Word * (1.0 + 2.0 * kUnitRoundoff) + kSubnormalPad;
+    if (!std::isfinite(scaled_lo) || !std::isfinite(scaled_hi))
+        return {0.0f, std::numeric_limits<float>::infinity()};
+
+    float lo = static_cast<float>(scaled_lo);
+    if (static_cast<double>(lo) > scaled_lo && lo > 0.0f)
+        lo = std::nextafter(lo, 0.0f);
+    if (lo < 0.0f)
+        lo = 0.0f;
+
+    float hi = static_cast<float>(scaled_hi);
+    if (static_cast<double>(hi) < scaled_hi)
+        hi = std::nextafter(hi, std::numeric_limits<float>::infinity());
+    if (!std::isfinite(hi))
+        return {0.0f, std::numeric_limits<float>::infinity()};
+    if (hi < lo)
+        hi = lo;
+    return {lo, hi};
 }
 } // namespace llaminar2::cpu::qsa_native

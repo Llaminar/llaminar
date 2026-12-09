@@ -1206,8 +1206,14 @@ namespace
         {
             Q8_1Block *single_q8_dst = nullptr;
             CPUProjectionNumericalPolicy single_q8_policy = CPUProjectionNumericalPolicy::BackendNative;
+            Q8_1Block *two_term_primary_dst = nullptr;
+            Q8_1Block *two_term_residual_dst = nullptr;
+            CPUProjectionNumericalPolicy two_term_policy = CPUProjectionNumericalPolicy::BackendNative;
+            std::atomic<bool> *two_term_failed = nullptr;
+            bool keep_mixed_cached = false;
             Q8_1Block *router_q8_dst = nullptr;
             bool fused_completed = false;
+            bool two_term_completed = false;
         };
 
         /** @brief Run the entire HC read prefix inside the caller's already-active OpenMP team. */
@@ -1235,7 +1241,14 @@ namespace
                 (!inject_params_ || !inject_.isSingleQ8Native() || share_norm_q8);
 
             if (omp_get_thread_num() == 0)
+            {
                 fused_hc_failed_.store(false, std::memory_order_relaxed);
+                hc_q8_epoch_.store(
+                    hc_q8_epoch_.load(std::memory_order_relaxed) + 4u,
+                    std::memory_order_relaxed);
+                if (post_quant && post_quant->two_term_failed)
+                    post_quant->two_term_failed->store(false, std::memory_order_relaxed);
+            }
             // 1. Optional fused ResidualWrite + BranchRMSNorm [+ norm_q8_ quantization in L1d]
             //    (Barrier #1; saves a full team barrier + 40 KiB cross-core HitM reload).
             if (fuse_norm_q8)
@@ -1523,6 +1536,7 @@ namespace
 
             if (!fused_middle_done)
             {
+                const std::uint64_t hc_epoch = hc_q8_epoch_.load(std::memory_order_relaxed);
                 // General HC middle path (Scalar, non-K-partitioned down, float weights, or non-TwoTermQ8 up).
                 if (share_norm_q8)
                 {
@@ -1549,12 +1563,16 @@ namespace
                 }
                 else
                 {
+                    bool norm_q8_ready = fuse_norm_q8;
+                    auto norm_q8_policy = down_.isSingleQ8Native()
+                        ? down_.native_engine->packedWeights().numerical_policy
+                        : CPUProjectionNumericalPolicy::BackendNative;
                     if (down_.isSingleQ8Native())
                     {
-                        if (!fuse_norm_q8)
+                        if (!norm_q8_ready)
                         {
-                            quantizeRowToQ8InTeam(norm_ptr, norm_q8_.data(), down_.k,
-                                                  down_.native_engine->packedWeights().numerical_policy);
+                            quantizeRowToQ8InTeam(norm_ptr, norm_q8_.data(), down_.k, norm_q8_policy);
+                            norm_q8_ready = true;
                         }
                         FusedGemvDesc desc{
                             .packed = &down_.native_engine->packedWeights(),
@@ -1570,7 +1588,10 @@ namespace
                             down_.native_engine->packedWeights(), norm_ptr, down_out,
                             DeviceRowRange::fullyActive(1),
                             std::span<Q8_1Block>(norm_q8_.data(), norm_q8_.size()),
-                            std::span<Q8_1Block>(up_residual_q8_.data(), up_residual_q8_.size()));
+                            std::span<Q8_1Block>(up_residual_q8_.data(), up_residual_q8_.size()),
+                            &hc_q8_failed_epoch_, hc_epoch + 1u);
+                        norm_q8_ready = true;
+                        norm_q8_policy = down_.native_engine->packedWeights().numerical_policy;
                     }
                     else
                     {
@@ -1586,8 +1607,13 @@ namespace
                     {
                         if (inject_.isSingleQ8Native())
                         {
-                            quantizeRowToQ8InTeam(norm_ptr, norm_q8_.data(), inject_.k,
-                                                  inject_.native_engine->packedWeights().numerical_policy);
+                            const auto inj_policy = inject_.native_engine->packedWeights().numerical_policy;
+                            // Reuse primary Q8_1 blocks already populated by down_ (SingleQ8 or TwoTermQ8)
+                            // when k and numerical_policy match — exact 0-ULP bit identity, zero re-quantization.
+                            if (!norm_q8_ready || norm_q8_policy != inj_policy || inject_.k != down_.k)
+                            {
+                                quantizeRowToQ8InTeam(norm_ptr, norm_q8_.data(), inject_.k, inj_policy);
+                            }
                             FusedGemvDesc desc{
                                 .packed = &inject_.native_engine->packedWeights(),
                                 .output = inject_out,
@@ -1619,7 +1645,8 @@ namespace
                         up_out,
                         DeviceRowRange::fullyActive(1),
                         std::span<Q8_1Block>(up_primary_q8_.data(), up_primary_q8_.size()),
-                        std::span<Q8_1Block>(up_residual_q8_.data(), up_residual_q8_.size()));
+                        std::span<Q8_1Block>(up_residual_q8_.data(), up_residual_q8_.size()),
+                        &hc_q8_failed_epoch_, hc_epoch + 2u);
                 }
                 else
                 {
@@ -1655,7 +1682,8 @@ namespace
                             up_.native_engine->packedWeights(), up_in_ptr, up_out,
                             DeviceRowRange::fullyActive(1),
                             std::span<Q8_1Block>(up_primary_q8_.data(), up_primary_q8_.size()),
-                            std::span<Q8_1Block>(up_residual_q8_.data(), up_residual_q8_.size()));
+                            std::span<Q8_1Block>(up_residual_q8_.data(), up_residual_q8_.size()),
+                            &hc_q8_failed_epoch_, hc_epoch + 2u);
                     }
                     else
                     {
@@ -1668,10 +1696,10 @@ namespace
                 }
             }
 
-            // 4. ResidualRead [+ fused L1d post-read Q8 publication] (Barrier #5).
+            // 4. ResidualRead [+ fused L1d post-read Q8 / TwoTermQ8 publication] (Barrier #5).
             // Computes each 64-float block in private L1d stack, quantizes Q8 blocks directly
-            // from L1d, and streams mixed_out with non-temporal stores (when aligned) so
-            // subsequent 28-core readers (e.g. FFN router GEMV) suffer ZERO L2 HitM convoys.
+            // from L1d, and streams mixed_out with non-temporal stores (when aligned and no
+            // immediate float consumer reads mixed_out) so subsequent 28-core readers suffer ZERO L2 HitM convoys.
             {
                 const int hidden = read_op_.hidden;
                 if (post_quant && (hidden % 64) == 0)
@@ -1682,6 +1710,7 @@ namespace
                     const float *gate_in = ptrs.read_gate_logits;
                     float *mixed_out = ptrs.read_output;
                     const bool use_nt_store =
+                        !post_quant->keep_mixed_cached &&
                         (reinterpret_cast<std::uintptr_t>(mixed_out) & 63u) == 0u;
 #pragma omp for schedule(static) nowait
                     for (int blk = 0; blk < n_blocks64; ++blk)
@@ -1689,6 +1718,25 @@ namespace
                         const int begin = blk * 64;
                         alignas(64) float tmp_mixed[64];
                         int local_c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                        if (vectorWidth == 4)
+                        {
+                            for (; local_c + 4 <= 64; local_c += 4)
+                            {
+                                const int channel = begin + local_c;
+                                float32x4_t sum = vdupq_n_f32(0.0f);
+                                for (int branch = 0; branch < 4; ++branch)
+                                {
+                                    const size_t off = static_cast<size_t>(branch) * static_cast<size_t>(hidden) + channel;
+                                    sum = vfmaq_f32(sum, neon::fast_sigmoid(vld1q_f32(gate_in + off)),
+                                                    vld1q_f32(norm_in + off));
+                                }
+                                const float32x4_t out_v = vmulq_n_f32(sum, 0.25f);
+                                vst1q_f32(tmp_mixed + local_c, out_v);
+                                vst1q_f32(mixed_out + channel, out_v);
+                            }
+                        }
+#endif
 #if defined(__AVX512F__)
                         if (vectorWidth == 16)
                         {
@@ -1747,6 +1795,30 @@ namespace
                             tmp_mixed[local_c] = out_v;
                             mixed_out[channel] = out_v;
                         }
+                        if (post_quant->two_term_primary_dst && post_quant->two_term_residual_dst)
+                        {
+#if defined(__AVX512F__)
+                            const bool use_avx512_finite = (isa >= ISALevel::AVX512);
+#else
+                            constexpr bool use_avx512_finite = false;
+#endif
+                            bool blk_failed = false;
+                            for (int b = 0; b < 2; ++b)
+                            {
+                                const int kb = blk * 2 + b;
+                                if (!cpu::native_quantised::quantizeTwoTermQ8BlockChecked(
+                                        tmp_mixed + b * 32,
+                                        post_quant->two_term_primary_dst[kb],
+                                        post_quant->two_term_residual_dst[kb],
+                                        post_quant->two_term_policy,
+                                        use_avx512_finite))
+                                {
+                                    blk_failed = true;
+                                }
+                            }
+                            if (blk_failed && post_quant->two_term_failed)
+                                post_quant->two_term_failed->store(true, std::memory_order_relaxed);
+                        }
                         if (post_quant->single_q8_dst)
                         {
                             cpu::native_quantised::quantizeTwoActivationBlocks(
@@ -1780,7 +1852,10 @@ namespace
                         _mm_sfence();
 #endif
 #pragma omp barrier
-                    post_quant->fused_completed = true;
+                    post_quant->fused_completed =
+                        (post_quant->single_q8_dst != nullptr || post_quant->router_q8_dst != nullptr);
+                    post_quant->two_term_completed =
+                        (post_quant->two_term_primary_dst != nullptr && post_quant->two_term_residual_dst != nullptr);
                 }
                 else
                 {
@@ -1833,6 +1908,8 @@ namespace
         AlignedVector<Q8_1Block> up_residual_q8_;
         bool up_two_term_validated_ = false;
         std::atomic<bool> fused_hc_failed_{false};
+        std::atomic<std::uint64_t> hc_q8_epoch_{0};
+        std::atomic<std::uint64_t> hc_q8_failed_epoch_{0};
         float float_status_ = 1.0f;
     };
 
@@ -1867,6 +1944,12 @@ namespace
             const auto &p = decl_.proj;
             projs_[0].bindFromRef(p.w_qkv, p.prepared_store, *p.prepared_ref_qkv,
                                   p.n_qkv, p.k, std::nullopt, p.qkv_operand_precision);
+            if (projs_[0].isTwoTermQ8Native())
+            {
+                cpu::native_quantised::validateCPUQ8ResidualSource(
+                    projs_[0].native_engine->packedWeights(), 1, projs_[0].n, projs_[0].k);
+                qkv_two_term_validated_ = true;
+            }
             projs_[1].bindFromRef(p.w_z, p.prepared_store, *p.prepared_ref_z,
                                   p.n_z, p.k);
             projs_[2].bindFromRef(p.w_a, p.prepared_store, *p.prepared_ref_a, p.n_a, p.k);
@@ -2062,19 +2145,43 @@ namespace
                 ok.store(true, std::memory_order_relaxed);
             auto run_team = [&]() {
                 mark(0);
-                // 1. HC prefix -> mixed[H] (+ fused mixed_q8_ quantization when shared SingleQ8).
+                // 1. HC prefix -> mixed[H] (+ fused mixed_q8_ / TwoTermQ8 quantization in L1d).
+                if (omp_get_thread_num() == 0)
+                {
+                    q8_corr_epoch_.store(
+                        q8_corr_epoch_.load(std::memory_order_relaxed) + 4u,
+                        std::memory_order_relaxed);
+                }
+                const bool a_is_float = !projs_[2].isSingleQ8Native() && !projs_[2].isTwoTermQ8Native();
+                const bool b_is_float = !projs_[3].isSingleQ8Native() && !projs_[3].isTwoTermQ8Native();
                 CPUHCLocalPrefix::PostReadQuant post_quant{};
+                const bool want_fused_two_term_qkv =
+                    projs_[0].isTwoTermQ8Native() && qkv_two_term_validated_ &&
+                    r.mixed_ptr == r.hc_ptrs.read_output &&
+                    r.proj_out_ptrs[0] != nullptr && r.proj_out_ptrs[0] != r.mixed_ptr &&
+                    (decl_.proj.k % 64) == 0 && projs_[0].k == decl_.proj.k;
                 const bool want_fused_mixed_q8 =
+                    !want_fused_two_term_qkv &&
                     r.native_count > 0 && r.all_native_same_policy &&
                     !projs_[0].isTwoTermQ8Native() &&
                     r.mixed_ptr == r.hc_ptrs.read_output;
-                if (want_fused_mixed_q8)
+                if (want_fused_two_term_qkv)
+                {
+                    post_quant.two_term_primary_dst = mixed_q8_.data();
+                    post_quant.two_term_residual_dst = mixed_residual_q8_.data();
+                    post_quant.two_term_policy = projs_[0].native_engine->packedWeights().numerical_policy;
+                    post_quant.two_term_failed = &q8_corr_failed_;
+                    post_quant.keep_mixed_cached = a_is_float || b_is_float;
+                }
+                else if (want_fused_mixed_q8)
                 {
                     post_quant.single_q8_dst = mixed_q8_.data();
                     post_quant.single_q8_policy = r.shared_native_policy;
+                    post_quant.keep_mixed_cached = a_is_float || b_is_float;
                 }
+                const bool pass_post_quant = want_fused_two_term_qkv || want_fused_mixed_q8;
                 if (!hc_.executeInTeam(r.hc_ptrs, r.partials, r.rounded_a, workspace_, r.isa,
-                                       nullptr, want_fused_mixed_q8 ? &post_quant : nullptr))
+                                       nullptr, pass_post_quant ? &post_quant : nullptr))
                 {
                     ok.store(false, std::memory_order_relaxed);
                 }
@@ -2083,60 +2190,110 @@ namespace
                 if (ok.load(std::memory_order_relaxed))
                 {
                     // 2. GDN projections: QKV, Z, A, B.
+                    // Track exact resident primary Q8_1 policy so compatible native SingleQ8
+                    // siblings (e.g. Z after TwoTermQ8 QKV) reuse mixed_q8_ with 0-ULP bit
+                    // identity instead of re-reading mixed_ptr and re-quantizing 80 K32 blocks.
+                    bool mixed_q8_ready = post_quant.fused_completed;
+                    CPUProjectionNumericalPolicy mixed_q8_policy = r.shared_native_policy;
+
                     if (projs_[0].isTwoTermQ8Native())
                     {
-                        cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
-                            projs_[0].native_engine->packedWeights(), r.mixed_ptr, r.proj_out_ptrs[0],
-                            DeviceRowRange::fullyActive(1),
-                            std::span<Q8_1Block>(mixed_q8_.data(), mixed_q8_.size()),
-                            std::span<Q8_1Block>(mixed_residual_q8_.data(), mixed_residual_q8_.size()));
+                        if (post_quant.two_term_completed)
+                        {
+                            if (q8_corr_failed_.load(std::memory_order_relaxed))
+                            {
+                                ok.store(false, std::memory_order_relaxed);
+                            }
+                            else
+                            {
+                                const auto &qkv_packed = projs_[0].native_engine->packedWeights();
+                                const auto qkv_bpr = static_cast<size_t>(qkv_packed.blocks_per_row);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                                const auto q8_isa = cpu::native_quantised::neon_execution::instruction(ISAPath::AUTO);
+#else
+                                const bool q8_isa = (r.isa >= ISALevel::AVX512);
+#endif
+                                cpu::native_quantised::cpuQ8ResidualProjectionWorkshare(
+                                    qkv_packed, r.proj_out_ptrs[0], 1,
+                                    std::span<const Q8_1Block>(mixed_q8_.data(), qkv_bpr),
+                                    std::span<const Q8_1Block>(mixed_residual_q8_.data(), qkv_bpr),
+                                    q8_isa);
+                                mixed_q8_ready = true;
+                                mixed_q8_policy = post_quant.two_term_policy;
+                            }
+                        }
+                        else
+                        {
+                            const std::uint64_t qkv_epoch = q8_corr_epoch_.load(std::memory_order_relaxed) + 1u;
+                            cpu::native_quantised::cpuQ8ResidualCorrectedProjection(
+                                projs_[0].native_engine->packedWeights(), r.mixed_ptr, r.proj_out_ptrs[0],
+                                DeviceRowRange::fullyActive(1),
+                                std::span<Q8_1Block>(mixed_q8_.data(), mixed_q8_.size()),
+                                std::span<Q8_1Block>(mixed_residual_q8_.data(), mixed_residual_q8_.size()),
+                                &q8_corr_failed_epoch_, qkv_epoch);
+                            mixed_q8_ready = (projs_[0].k == decl_.proj.k);
+                            mixed_q8_policy = projs_[0].native_engine->packedWeights().numerical_policy;
+                        }
                     }
 
-                    if (r.native_count > 0 && r.all_native_same_policy)
+                    if (ok.load(std::memory_order_relaxed))
                     {
-                        if (!post_quant.fused_completed)
-                            quantizeRowToQ8InTeam(r.mixed_ptr, mixed_q8_.data(), decl_.proj.k, r.shared_native_policy);
-                        runNativeQuantisedBundleInTeam(mixed_q8_.data(), r.native_descs.data(), r.native_count, r.partials);
-                    }
-                    else if (r.native_count > 0)
-                    {
-                        for (int i = 0; i < 4; ++i)
+                        if (r.native_count > 0 && r.all_native_same_policy)
                         {
-                            if (!projs_[i].isSingleQ8Native())
-                                continue;
-                            quantizeRowToQ8InTeam(r.mixed_ptr, mixed_q8_.data(), projs_[i].k,
-                                                  projs_[i].native_engine->packedWeights().numerical_policy);
-                            FusedGemvDesc d{
-                                .packed = &projs_[i].native_engine->packedWeights(),
-                                .output = r.proj_out_ptrs[i],
-                                .bias = nullptr,
-                                .N = projs_[i].n,
-                                .policy_n = projs_[i].policy_n};
-                            runNativeQuantisedBundleInTeam(mixed_q8_.data(), &d, 1, r.partials);
+                            if (!mixed_q8_ready || mixed_q8_policy != r.shared_native_policy)
+                            {
+                                quantizeRowToQ8InTeam(r.mixed_ptr, mixed_q8_.data(), decl_.proj.k, r.shared_native_policy);
+                                mixed_q8_ready = true;
+                                mixed_q8_policy = r.shared_native_policy;
+                            }
+                            runNativeQuantisedBundleInTeam(mixed_q8_.data(), r.native_descs.data(), r.native_count, r.partials);
+                        }
+                        else if (r.native_count > 0)
+                        {
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                if (!projs_[i].isSingleQ8Native())
+                                    continue;
+                                const auto pol = projs_[i].native_engine->packedWeights().numerical_policy;
+                                if (!mixed_q8_ready || mixed_q8_policy != pol || projs_[i].k != decl_.proj.k)
+                                {
+                                    quantizeRowToQ8InTeam(r.mixed_ptr, mixed_q8_.data(), projs_[i].k, pol);
+                                    mixed_q8_ready = (projs_[i].k == decl_.proj.k);
+                                    mixed_q8_policy = pol;
+                                }
+                                FusedGemvDesc d{
+                                    .packed = &projs_[i].native_engine->packedWeights(),
+                                    .output = r.proj_out_ptrs[i],
+                                    .bias = nullptr,
+                                    .N = projs_[i].n,
+                                    .policy_n = projs_[i].policy_n};
+                                runNativeQuantisedBundleInTeam(mixed_q8_.data(), &d, 1, r.partials);
+                            }
                         }
                     }
                     mark(2);
 
-                    const bool a_is_float = !projs_[2].isSingleQ8Native() && !projs_[2].isTwoTermQ8Native();
-                    const bool b_is_float = !projs_[3].isSingleQ8Native() && !projs_[3].isTwoTermQ8Native();
-                    bool paired_ab_done = false;
-                    if (a_is_float && b_is_float)
+                    if (ok.load(std::memory_order_relaxed))
                     {
-                        paired_ab_done = runPairedFloatGemvInTeam(
-                            r.mixed_ptr, projs_[2], r.proj_out_ptrs[2], projs_[3], r.proj_out_ptrs[3], r.rounded_a, r.isa);
-                    }
-                    for (int i = 0; i < 4; ++i)
-                    {
-                        if (projs_[i].isSingleQ8Native() || projs_[i].isTwoTermQ8Native())
-                            continue;
-                        if (paired_ab_done && (i == 2 || i == 3))
-                            continue;
-                        if (!runFloatGemvInTeam(
-                                r.mixed_tensor, r.mixed_ptr, projs_[i],
-                                r.proj_out_tensors[i], r.proj_out_ptrs[i],
-                                r.rounded_a, &float_status_, workspace_, r.isa))
+                        bool paired_ab_done = false;
+                        if (a_is_float && b_is_float)
                         {
-                            ok.store(false, std::memory_order_relaxed);
+                            paired_ab_done = runPairedFloatGemvInTeam(
+                                r.mixed_ptr, projs_[2], r.proj_out_ptrs[2], projs_[3], r.proj_out_ptrs[3], r.rounded_a, r.isa);
+                        }
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            if (projs_[i].isSingleQ8Native() || projs_[i].isTwoTermQ8Native())
+                                continue;
+                            if (paired_ab_done && (i == 2 || i == 3))
+                                continue;
+                            if (!runFloatGemvInTeam(
+                                    r.mixed_tensor, r.mixed_ptr, projs_[i],
+                                    r.proj_out_tensors[i], r.proj_out_ptrs[i],
+                                    r.rounded_a, &float_status_, workspace_, r.isa))
+                            {
+                                ok.store(false, std::memory_order_relaxed);
+                            }
                         }
                     }
                 }
@@ -2300,7 +2457,11 @@ namespace
         bool team_resolved_valid_ = false;
         int team_resolved_max_threads_ = 0;
         bool team_resolved_perf_enabled_ = false;
+        bool qkv_two_term_validated_ = false;
         std::atomic<bool> team_ok_{true};
+        std::atomic<bool> q8_corr_failed_{false};
+        std::atomic<std::uint64_t> q8_corr_epoch_{0};
+        std::atomic<std::uint64_t> q8_corr_failed_epoch_{0};
         CPUHCLocalPrefix hc_;
         CPUGDNDeclaration decl_;
         ContractedStageMetadata meta_;
