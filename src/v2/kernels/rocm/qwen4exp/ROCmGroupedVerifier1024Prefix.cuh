@@ -353,6 +353,60 @@ namespace llaminar2::rocm::grouped_verifier
 #endif
     }
 
+    /** @brief Exact 0-ULP width-32 TwoTermQ8 quantization directly into L2-hot global scratch (`sc.downP/R`). */
+    __device__ __forceinline__ void quantizeTwoTermBlock32ToGlobal(
+        float value,
+        const VerifierHCScratch &sc,
+        int blk_idx,
+        int wl) noexcept
+    {
+        const float maximum = max32Prefix1024(fabsf(value));
+        const float p_scale = fastCanonicalQ8Scale(maximum);
+        const int p_q = rocm::decode_equivalent::quantizeQ8(value, 1.0f / p_scale);
+        {
+            const unsigned b0 = static_cast<unsigned>(p_q) & 0xFFu;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            const unsigned b1 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(p_q, 0xB1, 0xF, 0xF, true)) & 0xFFu;
+            const unsigned b2 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(p_q, 0x4E, 0xF, 0xF, true)) & 0xFFu;
+            const unsigned b3 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(p_q, 0x1B, 0xF, 0xF, true)) & 0xFFu;
+#else
+            const unsigned b1 = static_cast<unsigned>(swizzleXorInt1024<1>(p_q)) & 0xFFu;
+            const unsigned b2 = static_cast<unsigned>(swizzleXorInt1024<2>(p_q)) & 0xFFu;
+            const unsigned b3 = static_cast<unsigned>(swizzleXorInt1024<3>(p_q)) & 0xFFu;
+#endif
+            if ((wl & 3) == 0)
+                *reinterpret_cast<unsigned *>(sc.downP() + static_cast<std::size_t>(blk_idx) * 32u + wl) =
+                    b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        if (wl == 0)
+            sc.downPMeta()[blk_idx] = make_float2(p_scale, 0.0f);
+
+        const float residual = device_fp32_contract::add(
+            value, -device_fp32_contract::multiply(p_scale, static_cast<float>(p_q)));
+        if (__builtin_expect(!isfinite(residual), 0))
+            __builtin_trap();
+        const float r_max = max32Prefix1024(fabsf(residual));
+        const float r_scale = fastCanonicalQ8Scale(r_max);
+        const int r_q = rocm::decode_equivalent::quantizeQ8(residual, 1.0f / r_scale);
+        {
+            const unsigned b0 = static_cast<unsigned>(r_q) & 0xFFu;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            const unsigned b1 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(r_q, 0xB1, 0xF, 0xF, true)) & 0xFFu;
+            const unsigned b2 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(r_q, 0x4E, 0xF, 0xF, true)) & 0xFFu;
+            const unsigned b3 = static_cast<unsigned>(__builtin_amdgcn_mov_dpp(r_q, 0x1B, 0xF, 0xF, true)) & 0xFFu;
+#else
+            const unsigned b1 = static_cast<unsigned>(swizzleXorInt1024<1>(r_q)) & 0xFFu;
+            const unsigned b2 = static_cast<unsigned>(swizzleXorInt1024<2>(r_q)) & 0xFFu;
+            const unsigned b3 = static_cast<unsigned>(swizzleXorInt1024<3>(r_q)) & 0xFFu;
+#endif
+            if ((wl & 3) == 0)
+                *reinterpret_cast<unsigned *>(sc.downR() + static_cast<std::size_t>(blk_idx) * 32u + wl) =
+                    b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        if (wl == 0)
+            sc.downRMeta()[blk_idx] = make_float2(r_scale, 0.0f);
+    }
+
     /** @brief General Q8_0 HC_Down + Injection fallback for synthetic geometries. */
     __device__ __forceinline__ void fallbackHCDownPrefix1024(
         const VerifierHCPrefixArgs &hc,
