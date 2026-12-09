@@ -13368,6 +13368,19 @@ add_v2_test(V2_Integration_CUDA_MoEOverlayTrack66ControllerReplay
     TIMEOUT 30
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_MoEOverlayTrack66ControllerReplay)
+add_executable(v2_integration_cuda_mapped_follower_moe_replay
+    integration/kernels/cuda/Test__CUDAMappedFollowerMoEReplay.cpp)
+target_link_libraries(v2_integration_cuda_mapped_follower_moe_replay
+    llaminar2_core GTest::gtest GTest::gtest_main CUDA::cudart)
+add_v2_test(V2_Integration_CUDA_MappedFollowerMoEReplay
+    COMMAND $<TARGET_FILE:v2_integration_cuda_mapped_follower_moe_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;MoE;ExpertOverlay;GraphCapture;RCU;Replay;ExplicitStream;NoBlocking;Regression"
+    MPI_PROCS 1
+    NO_MPI
+    NO_MODELS
+    TIMEOUT 120
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_MappedFollowerMoEReplay)
 add_v2_test(V2_Integration_CUDA_ExpertTierAsyncOverlap
     COMMAND $<TARGET_FILE:v2_integration_cuda_expert_tier_weight_kernels>
             --gtest_filter=CUDAExpertTierWeightKernelsTest.PersistentBackgroundLaneRoundTripsWithoutBlockingSynchronization:CUDAExpertTierWeightKernelsTest.ProductionInferenceCompletesByteExactlyWhileMigrationIsPending

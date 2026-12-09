@@ -522,6 +522,9 @@ if(HAVE_CUDA)
         kernels/cuda/attention/CUDAQwen4ExpBranchConcat.cu
         # MoE (Mixture of Experts) kernels
         kernels/cuda/moe/CUDAMoEKernels.cu            # MoE grouped decode, floating MoE, rank bank, retained HC/FFN
+        kernels/cuda/moe/CUDAMappedFollowerMoEShard0.cu      # Resident CUDA mapped follower megakernel (K-quants/legacy/Q8_0/bridge)
+        kernels/cuda/moe/CUDAMappedFollowerMoEShard1.cu      # Resident CUDA mapped follower megakernel (IQ1/IQ2/IQ3/IQ4/mixed)
+        kernels/cuda/moe/CUDAMappedFollowerMoEShardCompat.cu # Resident CUDA mapped follower megakernel (19-codebook compat)
         kernels/cuda/moe/CUDARetainedHCFFNSuffixShard0.cu # Sharded CUDA retained FFN suffix (K/legacy/ExpandedInt8Min)
         kernels/cuda/moe/CUDARetainedHCFFNSuffixShard1.cu # Sharded CUDA retained FFN suffix (IQ codebooks)
         kernels/cuda/moe/CUDAMoEGroupedPrefillLaunchKernels.cu # MoE grouped prefill launch kernels

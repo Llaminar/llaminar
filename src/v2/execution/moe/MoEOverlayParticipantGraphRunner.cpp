@@ -2751,6 +2751,54 @@ namespace llaminar2
                         endpoint->tensor_lifetimes.push_back(rocm_follower_scratch);
                     }
 #endif
+                    std::shared_ptr<TensorBase> cuda_follower_scratch;
+#ifdef HAVE_CUDA
+                    if (physical_rows >= 1 && physical_rows <= 512 && target_device.is_cuda() &&
+                        (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                        top_k > 0 && top_k <= cuda::mapped_follower_moe::kMaxTopK)
+                    {
+                        const int scratch_max_rows = std::max(
+                            physical_rows,
+                            std::min(config_.max_graph_activation_rows, 512));
+                        const std::size_t required_bytes =
+                            cuda::mapped_follower_moe::MappedFollowerScratchLayout::totalBytes(
+                                physical_rows, d_model, top_k, expert_intermediate);
+                        const std::size_t scratch_bytes =
+                            cuda::mapped_follower_moe::MappedFollowerScratchLayout::totalBytes(
+                                scratch_max_rows, d_model, top_k, expert_intermediate);
+                        const std::size_t scratch_words =
+                            (scratch_bytes + sizeof(std::int32_t) - 1u) /
+                            sizeof(std::int32_t);
+                        auto scratch_it =
+                            participant_mapped_follower_scratch_buffers_.find(
+                                endpoint->participant_id);
+                        if (scratch_it ==
+                            participant_mapped_follower_scratch_buffers_.end())
+                        {
+                            auto buf = std::make_shared<INT32Tensor>(
+                                std::vector<size_t>{scratch_words});
+                            TransferEngine::allocateDeviceStorage(
+                                buf.get(), target_device);
+                            if (!buf->gpu_data_ptr())
+                            {
+                                throw std::runtime_error(
+                                    "CUDA mapped follower scratch buffer has no device storage");
+                            }
+                            scratch_it =
+                                participant_mapped_follower_scratch_buffers_
+                                    .emplace(
+                                        endpoint->participant_id,
+                                        std::move(buf))
+                                    .first;
+                        }
+                        if (scratch_it->second &&
+                            scratch_it->second->size_bytes() >= required_bytes)
+                        {
+                            cuda_follower_scratch = scratch_it->second;
+                            endpoint->tensor_lifetimes.push_back(cuda_follower_scratch);
+                        }
+                    }
+#endif
                     std::string previous_layer_return;
                     for (const int layer : spec.source_layers)
                     {
@@ -3071,6 +3119,92 @@ namespace llaminar2
                                     endpoint->graph->addNode(
                                         fused_name,
                                         std::make_unique<MoEOverlayROCmMappedFollowerStage>(
+                                            std::move(fused_params)),
+                                        target_device);
+                                    if (!previous_layer_return.empty())
+                                    {
+                                        endpoint->graph->addDependency(
+                                            fused_name, previous_layer_return);
+                                    }
+                                    else if (!epoch_acquire_name.empty())
+                                    {
+                                        endpoint->graph->addDependency(
+                                            fused_name, epoch_acquire_name);
+                                    }
+                                    previous_layer_return = fused_name;
+                                    continue;
+                                }
+                            }
+                        }
+#endif
+
+#ifdef HAVE_CUDA
+                        if (cuda_follower_scratch && hasActiveMask(expert_mask))
+                        {
+                            const auto cuda_payload = lane.dispatchPayload(physical_rows);
+                            if (cuda_payload.valid() &&
+                                cuda_payload.selection.physical_rows == physical_rows)
+                            {
+                                bool all_native = true;
+                                std::uint32_t gate_mask = 0u;
+                                std::uint32_t down_mask = 0u;
+                                for (int e = 0; e < num_experts && all_native; ++e)
+                                {
+                                    if (!expert_mask[static_cast<std::size_t>(e)])
+                                        continue;
+                                    DeviceMoEExpertDescriptor desc{};
+                                    if (!exportDeviceMoEExpertWeightDescriptors(
+                                            prepared_gate[static_cast<std::size_t>(e)],
+                                            prepared_up[static_cast<std::size_t>(e)],
+                                            prepared_down[static_cast<std::size_t>(e)],
+                                            d_model, expert_intermediate, desc) ||
+                                        desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                                    {
+                                        all_native = false;
+                                        break;
+                                    }
+                                    gate_mask |= (std::uint32_t{1u} << desc.gate.codebook_id) |
+                                                 (std::uint32_t{1u} << desc.up.codebook_id);
+                                    down_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
+                                }
+                                if (all_native &&
+                                    cuda::mapped_follower_moe::cudaMappedFollowerMoEKernelFunction(
+                                        gate_mask, down_mask) != nullptr)
+                                {
+                                    const std::string fused_name =
+                                        stem + "_fused_mapped_follower";
+                                    MoEOverlayCUDAMappedFollowerStage::Params fused_params;
+                                    fused_params.device_id = target_device;
+                                    fused_params.lane = lane;
+                                    fused_params.placement =
+                                        gpu_runtime->runtime_table->overlayRoutePlacementBinding(layer);
+                                    fused_params.runtime_layer =
+                                        gpu_runtime->runtime_table->deviceLayerState(layer);
+                                    fused_params.service_telemetry =
+                                        gpu_runtime->runtime_table->deviceOverlayServiceTelemetryBinding(layer);
+                                    fused_params.service_graph_role =
+                                        &lane.grant_device->graph_role;
+                                    fused_params.active_row_count_device =
+                                        static_cast<std::int32_t *>(endpoint->active_rows->gpu_data_ptr());
+                                    fused_params.scratch_buffer = cuda_follower_scratch.get();
+                                    fused_params.hidden = tensor_family->hidden.get();
+                                    fused_params.routing_indices = tensor_family->routing_indices.get();
+                                    fused_params.routing_weights = tensor_family->routing_weights.get();
+                                    fused_params.local_canonical_route_contributions = canonical_routes.get();
+                                    fused_params.physical_rows = physical_rows;
+                                    fused_params.d_model = d_model;
+                                    fused_params.expert_intermediate = expert_intermediate;
+                                    fused_params.num_experts = num_experts;
+                                    fused_params.top_k = top_k;
+                                    fused_params.model_layer_index = layer;
+                                    fused_params.stage_ordinal = stage_ordinal;
+                                    fused_params.gate_execution_mask = gate_mask;
+                                    fused_params.down_execution_mask = down_mask;
+                                    fused_params.observe_histogram = true;
+                                    fused_params.stage_name = fused_name;
+                                    endpoint->graph->addNode(
+                                        fused_name,
+                                        std::make_unique<MoEOverlayCUDAMappedFollowerStage>(
                                             std::move(fused_params)),
                                         target_device);
                                     if (!previous_layer_return.empty())

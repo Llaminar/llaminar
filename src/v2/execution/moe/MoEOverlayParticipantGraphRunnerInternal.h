@@ -48,6 +48,7 @@
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/compute_stages/stages/MoELocalExpertStage.h"
 #include "execution/compute_stages/stages/MoEOverlayActivationPacketStages.h"
+#include "execution/compute_stages/stages/MoEOverlayCUDAMappedFollowerStage.h"
 #include "execution/compute_stages/stages/MoEOverlayROCmMappedFollowerStage.h"
 #include "execution/compute_stages/stages/MoEOverlayEpochBoundaryStage.h"
 #include "execution/compute_stages/stages/MoERankBatchSparseStages.h"
