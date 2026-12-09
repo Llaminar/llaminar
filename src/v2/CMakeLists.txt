@@ -2037,6 +2037,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PlanningAdmissionPreparation.cpp
     planning/PlanningMemoryQuoteReuse.cpp
     planning/PlanningPublication.cpp
+    collective/backends/CollectiveProviderPreload.cpp
     planning/PlanningHostServiceEvidence.cpp
     planning/PlanningNativeContextEvidence.cpp
     planning/ResolvedRankOrchestration.cpp

@@ -53,6 +53,7 @@
 
 
 #include "OrchestrationRunnerInternal.h"
+#include "collective/backends/CollectiveProviderPreload.h"
 
 namespace llaminar2
 {
@@ -2461,6 +2462,13 @@ namespace llaminar2
                 for (const auto device : unique_gpus)
                     requireRankLocalGPUOwnership(owner_inventory, device,
                         "Native GPU preparation (" + std::string(purpose) + ")");
+                // Preload rank-local dynamic collective providers (RCCL/NCCL)
+                // deterministically before native preparation and before
+                // RetainedHostServiceProgram::originalEvidence() seals the
+                // process's PT_TLS envelope (pipeline stages and nested LocalPP
+                // create stage-local coordinators after capacity admission).
+                const int collective_world_size = overlay_world ? overlay_world->world_size() : 1;
+                (void)preloadLocalGPUCollectiveProviders(unique_gpus, collective_world_size > 1);
                 // Immutable inventory startup is a separately measured baseline.
                 // These ORIGINAL observations precede selected worker birth; no
                 // later free-memory sample may adopt that birth after growth.

@@ -14,6 +14,7 @@
 #include "utils/MPIBootstrap.h"
 #include "utils/NativeCPUPlacement.h"
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 #include <utility>
@@ -142,6 +143,25 @@ namespace llaminar2
         static std::set<int> resolveInferenceNUMANodes(
             const OrchestrationConfig &config,
             const DeviceManager &dm,
+            const CPUTopology &cpu_topology);
+
+        /**
+         * @brief Resolve NUMA participants from declared devices or automatic backend constraints.
+         * @param config Parsed orchestration request (explicit placement or automatic search).
+         * @param devices Observed compute devices (GPUs and optional per-NUMA CPU records).
+         * @param cpu_topology Local CPU/NUMA topology when CPU compute is eligible.
+         * @return Ordered set of observed NUMA nodes requiring one local MPI rank each.
+         *
+         * Explicit placement resolves only the NUMA nodes owning the named devices.
+         * Automatic requests (without explicit placement) resolve every observed NUMA
+         * node owning an eligible requested backend so multi-NUMA heterogeneous hosts
+         * (e.g., CUDA on NUMA 0 + ROCm on NUMA 1) discover all local accelerators
+         * without requiring manual `--mpi-procs`, while single-NUMA filters stay
+         * scoped to their exact NUMA node.
+         */
+        static std::set<int> resolveInferenceNUMANodes(
+            const OrchestrationConfig &config,
+            std::span<const ComputeDevice> devices,
             const CPUTopology &cpu_topology);
 
         /**

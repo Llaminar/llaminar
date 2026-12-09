@@ -3547,6 +3547,14 @@ add_v2_test(V2_Integration_OpenMPIdleSpinPolicy
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MPI;CPU;Bootstrap;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_OpenMPIdleSpinPolicy)
+# Multi-NUMA automatic planning must discover every NUMA node owning an eligible
+# requested backend without requiring manual --mpi-procs while keeping single-NUMA exact.
+add_v2_test(V2_Integration_MPIBootstrapMultiNumaAutoDiscovery
+    COMMAND $<TARGET_FILE:v2_unit_mpi_bootstrap>
+        --gtest_filter=Test__MPIBootstrap.AutomaticMultiNumaBackendDiscoveryResolvesEligiblePartitions
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MPI;CPU;Bootstrap;Planning;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPIBootstrapMultiNumaAutoDiscovery)
 # The OpenMP team-fork counter's publication contract and self-cost evidence
 # are owned by the bootstrap fixture; the shared core-free workshare aliases in
 # V2CPUArchitectureTests.cmake carry the exact fork/join contract.

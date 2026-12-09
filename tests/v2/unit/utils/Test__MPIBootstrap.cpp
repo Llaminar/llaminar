@@ -1106,3 +1106,145 @@ TEST(Test__MPIBootstrap, ClusterWorkersOrderFastCoresFirst)
               (std::vector<int>{0, 1, 2, 3}));
     fs::remove_all(root);
 }
+
+/**
+ * @test Multi-NUMA automatic backend discovery resolves every eligible NUMA partition
+ *       without manual `--mpi-procs`, while single-NUMA and explicit placements remain exact.
+ */
+TEST(Test__MPIBootstrap, AutomaticMultiNumaBackendDiscoveryResolvesEligiblePartitions)
+{
+    using namespace llaminar2;
+
+    auto makeGpu = [](ComputeBackendType type, int id, int numa) {
+        ComputeDevice dev{};
+        dev.type = type;
+        dev.device_id = id;
+        dev.numa_node = numa;
+        return dev;
+    };
+
+    const std::vector<ComputeDevice> dual_numa_devices = {
+        makeGpu(ComputeBackendType::GPU_CUDA, 0, 0),
+        makeGpu(ComputeBackendType::GPU_CUDA, 1, 0),
+        makeGpu(ComputeBackendType::GPU_ROCM, 0, 1),
+        makeGpu(ComputeBackendType::GPU_ROCM, 1, 1),
+        makeGpu(ComputeBackendType::GPU_ROCM, 2, 1),
+        makeGpu(ComputeBackendType::GPU_ROCM, 3, 1),
+    };
+    CPUTopology dual_numa_cpu{};
+    dual_numa_cpu.numa_nodes = 2;
+
+    // Heterogeneous CUDA + ROCm auto (with and without explicit --auto-device-counts)
+    {
+        auto cfg = OrchestrationConfig::defaults();
+        cfg.planning_mode = OrchestrationPlanningMode::Automatic;
+        cfg.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::ROCm};
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(cfg, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{0, 1}));
+
+        cfg.automatic_planning.device_counts = std::vector<AutomaticBackendDeviceCount>{
+            {DeviceType::CUDA, 2}, {DeviceType::ROCm, 4}};
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(cfg, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{0, 1}));
+
+        // InferFromPlacement (default for serve/benchmark/oneshot without explicit placement)
+        cfg.planning_mode = OrchestrationPlanningMode::InferFromPlacement;
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(cfg, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{0, 1}));
+    }
+
+    // Single-backend filters remain strictly scoped to the NUMA node owning that backend
+    {
+        auto cuda_only = OrchestrationConfig::defaults();
+        cuda_only.planning_mode = OrchestrationPlanningMode::Automatic;
+        cuda_only.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA};
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(cuda_only, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{0}));
+
+        auto rocm_only = OrchestrationConfig::defaults();
+        rocm_only.planning_mode = OrchestrationPlanningMode::Automatic;
+        rocm_only.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::ROCm};
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(rocm_only, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{1}));
+    }
+
+    // Hybrid GPU + CPU and CPU-only automatic requests include all CPU NUMA partitions
+    {
+        for (const auto &backends : {
+                 std::vector<DeviceType>{DeviceType::CUDA, DeviceType::CPU},
+                 std::vector<DeviceType>{DeviceType::ROCm, DeviceType::CPU},
+                 std::vector<DeviceType>{DeviceType::CPU},
+             })
+        {
+            auto cfg = OrchestrationConfig::defaults();
+            cfg.planning_mode = OrchestrationPlanningMode::Automatic;
+            cfg.automatic_planning.only_backends = backends;
+            EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(cfg, dual_numa_devices, dual_numa_cpu),
+                      (std::set<int>{0, 1}));
+        }
+
+        auto unrestricted = OrchestrationConfig::defaults();
+        unrestricted.planning_mode = OrchestrationPlanningMode::Automatic;
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(unrestricted, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{0, 1}));
+    }
+
+    // Explicit placements remain exact and never widen to unrelated NUMA nodes
+    {
+        auto explicit_cuda = OrchestrationConfig::defaults();
+        explicit_cuda.device_for_this_rank = GlobalDeviceAddress::cuda(0);
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(explicit_cuda, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{0}));
+
+        auto explicit_rocm_tp = OrchestrationConfig::defaults();
+        explicit_rocm_tp.tp_devices = {
+            GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1),
+            GlobalDeviceAddress::rocm(2), GlobalDeviceAddress::rocm(3)};
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(explicit_rocm_tp, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{1}));
+
+        auto explicit_cpu = OrchestrationConfig::defaults();
+        explicit_cpu.device_for_this_rank = GlobalDeviceAddress::cpu(1);
+        explicit_cpu.device_for_this_rank_numa_explicit = true;
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(explicit_cpu, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{1}));
+
+        // Apply mode with unmatched device falls back to NUMA 0 rather than running automatic discovery
+        auto apply_unmatched = OrchestrationConfig::defaults();
+        apply_unmatched.planning_mode = OrchestrationPlanningMode::Apply;
+        apply_unmatched.device_for_this_rank = GlobalDeviceAddress::cuda(9);
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(apply_unmatched, dual_numa_devices, dual_numa_cpu),
+                  (std::set<int>{0}));
+    }
+
+    // Arbitrary topology flexibility: 3-NUMA host with CPU-only middle node skipped when CPU is excluded
+    {
+        const std::vector<ComputeDevice> tri_numa_devices = {
+            makeGpu(ComputeBackendType::GPU_CUDA, 0, 0),
+            makeGpu(ComputeBackendType::GPU_ROCM, 0, 2),
+        };
+        CPUTopology tri_numa_cpu{};
+        tri_numa_cpu.numa_nodes = 3;
+
+        auto gpu_only = OrchestrationConfig::defaults();
+        gpu_only.planning_mode = OrchestrationPlanningMode::Automatic;
+        gpu_only.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::ROCm};
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(gpu_only, tri_numa_devices, tri_numa_cpu),
+                  (std::set<int>{0, 2}));
+
+        auto with_cpu = OrchestrationConfig::defaults();
+        with_cpu.planning_mode = OrchestrationPlanningMode::Automatic;
+        with_cpu.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::ROCm, DeviceType::CPU};
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(with_cpu, tri_numa_devices, tri_numa_cpu),
+                  (std::set<int>{0, 1, 2}));
+
+        // Single-NUMA host stays single-rank under unrestricted automatic planning
+        CPUTopology single_numa_cpu{};
+        single_numa_cpu.numa_nodes = 1;
+        const std::vector<ComputeDevice> single_numa_devices = {makeGpu(ComputeBackendType::GPU_CUDA, 0, 0)};
+        auto single_auto = OrchestrationConfig::defaults();
+        single_auto.planning_mode = OrchestrationPlanningMode::Automatic;
+        EXPECT_EQ(MPIBootstrapPhase::resolveInferenceNUMANodes(single_auto, single_numa_devices, single_numa_cpu),
+                  (std::set<int>{0}));
+    }
+}
