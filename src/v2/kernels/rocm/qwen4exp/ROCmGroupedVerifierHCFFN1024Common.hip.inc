@@ -1512,7 +1512,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                 [&]() __attribute__((always_inline)) { return rx_meta[bk]; },
                                 static_cast<std::uint32_t>(bk), hsb);
                         };
-                        if constexpr (FixedCB == 5 || FixedCB == 24 || FixedCB == 12 || FixedCB == 15)
+                        if constexpr (FixedCB == 5 || FixedCB == 24 || FixedCB == 12 ||
+                                      FixedCB == 13 || FixedCB == 14 || FixedCB == 15)
                         {
                             if (__builtin_expect((b1 - b0) == 5, 1))
                             {
@@ -1777,7 +1778,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     auto rM = [&](int r) __attribute__((always_inline)) { return act_meta[src_rows[r] * bpr + b]; };
                     fast_cb::accumulateFastBlockRows<FixedCB, RMax>(acc, r_count, w, s_lo, s_hi, rA0, rA1, rM);
                 };
-                constexpr bool kUseOneInFlight = (FixedCB == 7 || FixedCB == 8 || FixedCB == 13 || FixedCB == 14);
+                constexpr bool kUseOneInFlight = (FixedCB == 7 || FixedCB == 8);
 #if defined(__GFX9__)
                 if constexpr (fast_cb::kHasSuperblockLayout<FixedCB>)
                 {
@@ -2183,7 +2184,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                 [&](int ri) __attribute__((always_inline)) { return rMt(ri)[bk]; },
                                 static_cast<std::uint32_t>(bk), hsb);
                         };
-                        if constexpr (FixedCB == 7 || FixedCB == 8 || FixedCB == 13 || FixedCB == 14)
+                        if constexpr (FixedCB == 7 || FixedCB == 8)
                         {
 #pragma unroll 1
                             for (int b = b0; b < b1; ++b)
@@ -2415,7 +2416,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         acc = fast_cb::accumulateFastBlockSingleRow<FixedCB>(
                             acc, w, s_lo, s_hi, rx_q8_i4[bk * 2], rx_q8_i4[bk * 2 + 1], rx_meta[bk]);
                     };
-                    if constexpr (FixedCB == 7 || FixedCB == 8 || FixedCB == 13 || FixedCB == 14)
+                    if constexpr (FixedCB == 7 || FixedCB == 8)
                     {
 #pragma unroll 1
                         for (int b = b0; b < b1; ++b)
@@ -2825,7 +2826,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 }
             }
 #endif
-            if constexpr (FixedCB == 7 || FixedCB == 8 || FixedCB == 13 || FixedCB == 14)
+            if constexpr (FixedCB == 7 || FixedCB == 8)
             {
 #pragma unroll 1
                 for (int b = 0; b < bpr; ++b)
@@ -4616,7 +4617,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             std::uint32_t *p5_ctr = sc.phase5TileCounter();
 #if defined(__GFX9__)
             constexpr int kP5MultiRMax =
-                (RoutedGuCB == 8 || RoutedGuCB == 13 || RoutedGuCB == 14 || RoutedGuCB == kMixedIQ2S_IQ2XXS) ? 4 : 8;
+                (RoutedGuCB == 8 || RoutedGuCB == kMixedIQ2S_IQ2XXS) ? 4 : 8;
 #else
             constexpr int kP5MultiRMax = 4;
 #endif
