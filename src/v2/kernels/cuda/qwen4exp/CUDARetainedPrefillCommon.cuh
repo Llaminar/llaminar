@@ -2708,10 +2708,10 @@ namespace llaminar2::cuda::retained_prefill
                             const int cc = c0 + nf * 8;
                             const float ws0 = __half2float(__ushort_as_half(sc_cur[cc]));
                             const float ws1 = __half2float(__ushort_as_half(sc_cur[cc + 1]));
-                            acc[nf][0] = fmaf(static_cast<float>(dot[0]), ws0 * sa0, acc[nf][0]);
-                            acc[nf][1] = fmaf(static_cast<float>(dot[1]), ws1 * sa0, acc[nf][1]);
-                            acc[nf][2] = fmaf(static_cast<float>(dot[2]), ws0 * sa1, acc[nf][2]);
-                            acc[nf][3] = fmaf(static_cast<float>(dot[3]), ws1 * sa1, acc[nf][3]);
+                            acc[nf][0] = device_fp32_contract::add(acc[nf][0], device_native_quantised_contract::singleScaleBlock(dot[0], ws0, sa0));
+                            acc[nf][1] = device_fp32_contract::add(acc[nf][1], device_native_quantised_contract::singleScaleBlock(dot[1], ws1, sa0));
+                            acc[nf][2] = device_fp32_contract::add(acc[nf][2], device_native_quantised_contract::singleScaleBlock(dot[2], ws0, sa1));
+                            acc[nf][3] = device_fp32_contract::add(acc[nf][3], device_native_quantised_contract::singleScaleBlock(dot[3], ws1, sa1));
                         }
                     }
                 }

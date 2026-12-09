@@ -72,7 +72,7 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
         !inv.route_partials || !inv.combined_out ||
         !validProj(inv.hc_down, inv.low_rank, 4 * inv.hidden) || !inv.hc_down.output ||
         !inv.hc_up_weights.valid() || inv.hc_up_weights.n != 4 * inv.hidden || inv.hc_up_weights.k != inv.low_rank ||
-        (!inv.router_weights_fp16 && inv.router_weights_alt.encoding == WeightEncoding::Absent) ||
+        inv.router_weights_alt.encoding == WeightEncoding::Absent ||
         (!inv.runtime_layer && (!inv.direct_gate_descs || !inv.direct_up_descs || !inv.direct_down_descs)) ||
         inv.routed_gate_up_k_partitions <= 0 || inv.routed_down_k_partitions <= 0 ||
         !std::isfinite(inv.hc_eps) || inv.hc_eps <= 0.0f ||
@@ -98,7 +98,7 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
     const int sh_d_cb = inv.shared_intermediate > 0 ? int(inv.shared_down.weights.codebook_id) : 19;
     const bool inj_quant = (inv.hc_injection.encoding == WeightEncoding::NativeQuantised);
     const int inj_cb = inj_quant ? int(inv.hc_injection_quant.weights.codebook_id) : 19;
-    const bool router_quant = (!inv.router_weights_fp16 && inv.router_weights_alt.encoding == WeightEncoding::NativeQuantised);
+    const bool router_quant = (inv.router_weights_alt.encoding == WeightEncoding::NativeQuantised);
     const int router_cb = router_quant ? int(inv.router_weights_alt.quantised.codebook_id) : 19;
 
     const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);

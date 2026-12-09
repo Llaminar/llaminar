@@ -1419,15 +1419,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 reinterpret_cast<float *>(sb + inv.scratch_off[7]),
                 inv.shared_gate_inp,
                 reinterpret_cast<float *>(sb + inv.scratch_off[9]),
-                cta_id, num_ctas,
-                (inv.router_weights_fp16 != nullptr) ? reinterpret_cast<__half *>(sb + inv.scratch_off[8]) : nullptr);
+                cta_id, num_ctas, nullptr);
             grid.sync();
         }
 
-        // Phase 2: Full-Grid Router + Overlapped SharedGU -> Multi-CTA Top-K/Compaction || SharedDown
+        // Phase 2: Full-Grid Router (FP32 activations x FP16/BF16/FP32 weights) + Overlapped SharedGU -> Top-K/Compaction || SharedDown
         {
             {
-                auto *ffn_fp16      = reinterpret_cast<__half *>(sb + inv.scratch_off[8]);
                 auto *router_logits = reinterpret_cast<float *>(sb + inv.scratch_off[10]);
 
                 const bool apply_ffn_norm = (inv.ffn_norm_gain != nullptr);
@@ -1442,46 +1440,25 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     (Shard != PrefillHCFFNCodebookShard::ShardQ6) &&
                     (Shard != PrefillHCFFNCodebookShard::ShardIQd);
                 const int lr_p2 = kCompat ? live_rows : sh.loop_meta[7];
+                const std::uint8_t rtr_enc = static_cast<std::uint8_t>(inv.router_weights_alt.encoding);
                 const bool use_4col_rtr = kUse4ColRouter && (lr_p2 >= 4) &&
                     ((inv.num_experts & 3) == 0) && ((inv.hidden & 3) == 0) &&
-                    ((inv.router_weights_fp16 != nullptr)
-                        ? ((inv.hidden & 7) == 0)
-                        : (!kRtrUnroll2 || (static_cast<std::uint8_t>(inv.router_weights_alt.encoding) != 4u) || (((inv.hidden >> 2) & 63) == 0)));
+                    (!kRtrUnroll2 || (rtr_enc == 3u) || (rtr_enc == 2u) || (((inv.hidden >> 2) & 63) == 0));
                 const int rtr_tasks = use_4col_rtr ? (inv.num_experts >> 2) : ((inv.num_experts + 7) >> 3);
                 const int rtr_ctas = (rtr_tasks < num_ctas) ? rtr_tasks : num_ctas;
                 if (cta_id < rtr_ctas)
                 {
                     if constexpr (kUse4ColRouter)
                     {
-                        if (inv.router_weights_fp16 != nullptr)
-                        {
-                            grouped_verifier::verifierHalfRouterProjection4Col<false, true>(
-                                ffn_fp16, inv.router_weights_fp16, router_logits, lr_p2,
-                                inv.num_experts, inv.hidden, cta_id, rtr_ctas);
-                        }
-                        else
-                        {
-                            grouped_verifier::verifierFloatRouterProjection4Col<kRtrUnroll2, true>(
-                                ffn_in, inv.router_weights_alt.floating_weights,
-                                static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
-                                router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rtr_ctas);
-                        }
+                        grouped_verifier::verifierFloatRouterProjection4Col<kRtrUnroll2, true, true>(
+                            ffn_in, inv.router_weights_alt.floating_weights, rtr_enc,
+                            router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rtr_ctas);
                     }
                     else
                     {
-                        if (inv.router_weights_fp16 != nullptr)
-                        {
-                            grouped_verifier::verifierHalfRouterProjectionWarp(
-                                ffn_fp16, inv.router_weights_fp16, router_logits, lr_p2,
-                                inv.num_experts, inv.hidden, cta_id, rtr_ctas);
-                        }
-                        else
-                        {
-                            grouped_verifier::verifierFloatRouterProjectionWarp<8>(
-                                ffn_in, inv.router_weights_alt.floating_weights,
-                                static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
-                                router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rtr_ctas);
-                        }
+                        grouped_verifier::verifierFloatRouterProjectionWarp<8, true>(
+                            ffn_in, inv.router_weights_alt.floating_weights, rtr_enc,
+                            router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rtr_ctas);
                     }
                 }
                 if constexpr (!kCompat)

@@ -438,7 +438,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /**
-         * @brief M=1 80-CTA 1-sync fused Q8_0 HC Up + HC Read + Q8 + FP16 (`2` thr/col `uint4` 512B coalesced + 1-blk prefetch, 0-ULP!).
+         * @brief M=1 80-CTA 1-sync fused Q8_0 HC Up + HC Read + Q8 (`2` thr/col `uint4` 512B coalesced + 1-blk prefetch, 0-ULP!).
          */
         __device__ __forceinline__ void m1HCUpReadQ8Fused80(
             const DeviceNativeQuantisedMatrixDesc &w,
@@ -452,7 +452,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             float *__restrict__ mixed_out,
             int8_t *__restrict__ ffn_codes,
             float *__restrict__ ffn_scales,
-            __half *__restrict__ ffn_fp16,
             VerifierHCFFNM1Shared &sh,
             int cta_id,
             int num_ctas)
@@ -543,8 +542,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     sum = __fmul_rn(sum, 0.25f);
                     if (mixed_out != nullptr)
                         mixed_out[c] = sum;
-                    if (ffn_fp16 != nullptr)
-                        ffn_fp16[c] = __float2half_rn(sum);
                     grouped_verifier::verifierQuantizeBlock32(
                         sum, ffn_codes + tile32 * 32u, ffn_scales + tile32, lane);
                 }
@@ -624,8 +621,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             int8_t *__restrict__ q8_codes_out,
             float *__restrict__ q8_scales_out,
             const float *__restrict__ shared_gate_vec,
-            float *__restrict__ shared_gate_out,
-            __half *__restrict__ fp16_out)
+            float *__restrict__ shared_gate_out)
         {
             const unsigned tid = threadIdx.x;
             const unsigned warp = tid >> 5;
@@ -656,7 +652,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 const auto *post4 = reinterpret_cast<const float4 *>(sh.hc_norm.post);
                 const auto *gain4 = reinterpret_cast<const float4 *>(ffn_norm_gain);
                 auto *out4 = ffn_normalized_out ? reinterpret_cast<float4 *>(ffn_normalized_out) : nullptr;
-                auto *fp16_2 = fp16_out ? reinterpret_cast<__half2 *>(fp16_out) : nullptr;
                 const auto *sg4 = (shared_gate_vec && shared_gate_out)
                     ? reinterpret_cast<const float4 *>(shared_gate_vec) : nullptr;
                 const int quads = hidden >> 2;
@@ -674,11 +669,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         qwen4exp::branch_norm_native::normalizedElement(mv.z, inv_rms, gz),
                         qwen4exp::branch_norm_native::normalizedElement(mv.w, inv_rms, gw));
                     if (out4 != nullptr) out4[q] = nv;
-                    if (fp16_2 != nullptr)
-                    {
-                        fp16_2[q * 2]     = __floats2half2_rn(nv.x, nv.y);
-                        fp16_2[q * 2 + 1] = __floats2half2_rn(nv.z, nv.w);
-                    }
                     const std::size_t q_blk = static_cast<unsigned>(q >> 3);
                     grouped_verifier::verifierQuantizeQuad32(
                         nv, q8_codes_out + q_blk * 32u + (static_cast<unsigned>(q) & 7u) * 4u,
@@ -702,7 +692,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     const float mv = use_smem_mixed ? sh.hc_norm.post[ch] : mixed_out[ch];
                     const float nval = qwen4exp::branch_norm_native::normalizedElement(mv, inv_rms, g);
                     if (ffn_normalized_out != nullptr) ffn_normalized_out[ch] = nval;
-                    if (fp16_out != nullptr) fp16_out[ch] = __float2half_rn(nval);
                     grouped_verifier::verifierQuantizeBlock32(
                         nval, q8_codes_out + static_cast<std::size_t>(blk) * 32u, q8_scales_out + blk, lane);
                     if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
@@ -724,62 +713,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     for (int w = 0; w < 8; ++w) s = __fadd_rn(s, sh.hc_norm.norm256[w]);
                     shared_gate_out[0] = 1.0f / (1.0f + expf(-s));
                 }
-            }
-        }
-
-        /** @brief M=1 2-way weight-prefetched FP16 Router projection (0-ULP identical sequential fmaf order!). */
-        __device__ __forceinline__ void m1HalfRouterWarp(
-            const __half *__restrict__ x_fp16,
-            const uint16_t *__restrict__ w_fp16,
-            float *__restrict__ out,
-            int N,
-            int K,
-            int rtr_cta_id,
-            int rtr_num_ctas)
-        {
-            const unsigned warp = threadIdx.x >> 5;
-            const unsigned lane = threadIdx.x & 31u;
-            const int total_warps = rtr_num_ctas * 8;
-            const int g_warp = static_cast<int>(warp) * rtr_num_ctas + rtr_cta_id;
-            const int k_vec8 = K >> 3;
-            const auto *xp8 = reinterpret_cast<const uint4 *>(x_fp16);
-
-            for (int col = g_warp; col < N; col += total_warps)
-            {
-                float s = 0.0f;
-                if ((K & 7) == 0)
-                {
-                    const auto *w8 = reinterpret_cast<const uint4 *>(w_fp16 + static_cast<std::size_t>(col) * K);
-#pragma unroll 1
-                    for (int kv = static_cast<int>(lane); kv < k_vec8; kv += 32)
-                    {
-                        const uint4 wv = grouped_verifier::ldGlobalCsU4(w8 + kv);
-                        const uint4 xv = __ldg(xp8 + kv);
-                        const float2 wf0 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.x));
-                        const float2 wf1 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.y));
-                        const float2 wf2 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.z));
-                        const float2 wf3 = __half22float2(*reinterpret_cast<const __half2 *>(&wv.w));
-                        const float2 xf0 = __half22float2(*reinterpret_cast<const __half2 *>(&xv.x));
-                        const float2 xf1 = __half22float2(*reinterpret_cast<const __half2 *>(&xv.y));
-                        const float2 xf2 = __half22float2(*reinterpret_cast<const __half2 *>(&xv.z));
-                        const float2 xf3 = __half22float2(*reinterpret_cast<const __half2 *>(&xv.w));
-                        s = fmaf(xf0.x, wf0.x, s); s = fmaf(xf0.y, wf0.y, s);
-                        s = fmaf(xf1.x, wf1.x, s); s = fmaf(xf1.y, wf1.y, s);
-                        s = fmaf(xf2.x, wf2.x, s); s = fmaf(xf2.y, wf2.y, s);
-                        s = fmaf(xf3.x, wf3.x, s); s = fmaf(xf3.y, wf3.y, s);
-                    }
-                }
-                else
-                {
-                    const uint16_t *w_row = w_fp16 + static_cast<std::size_t>(col) * K;
-                    for (int k = static_cast<int>(lane); k < K; k += 32)
-                        s = fmaf(__half2float(x_fp16[k]), __half2float(__ushort_as_half(w_row[k])), s);
-                }
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1)
-                    s += __shfl_xor_sync(0xffffffffu, s, off);
-                if (lane == 0u)
-                    out[col] = s;
             }
         }
 
@@ -827,6 +760,56 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
                     }
                 };
+                if constexpr (kEnc == 2u)
+                {
+                    if ((K & 7) == 0)
+                    {
+                        const int k_vec8 = K >> 3;
+                        auto acc_u4 = [&](float s, uint4 w4, int kv8) __attribute__((always_inline)) -> float {
+                            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w4.x));
+                            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w4.y));
+                            const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&w4.z));
+                            const float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&w4.w));
+                            const float4 x0 = __ldg(xp + kv8 * 2);
+                            const float4 x1 = __ldg(xp + kv8 * 2 + 1);
+                            s = fmaf(x0.x, f0.x, s); s = fmaf(x0.y, f0.y, s); s = fmaf(x0.z, f1.x, s); s = fmaf(x0.w, f1.y, s);
+                            s = fmaf(x1.x, f2.x, s); s = fmaf(x1.y, f2.y, s); s = fmaf(x1.z, f3.x, s); s = fmaf(x1.w, f3.y, s);
+                            return s;
+                        };
+                        for (int col = g_warp; col < N; col += total_warps)
+                        {
+                            const auto *wp8 = reinterpret_cast<const uint4 *>(
+                                static_cast<const uint16_t *>(w_ptr) + static_cast<std::size_t>(col) * K);
+                            float s = 0.0f;
+                            int kv8 = static_cast<int>(lane);
+#pragma unroll 1
+                            for (; kv8 + 96 < k_vec8; kv8 += 128)
+                            {
+                                // 4x uint4 (16B LDG.E.128, 512B/warp coalesced, 64B/lane in flight) -> matches FP16 DRAM MLP!
+                                const uint4 w0 = grouped_verifier::ldGlobalCsU4(wp8 + kv8);
+                                const uint4 w1 = grouped_verifier::ldGlobalCsU4(wp8 + kv8 + 32);
+                                const uint4 w2 = grouped_verifier::ldGlobalCsU4(wp8 + kv8 + 64);
+                                const uint4 w3 = grouped_verifier::ldGlobalCsU4(wp8 + kv8 + 96);
+                                s = acc_u4(s, w0, kv8);
+                                s = acc_u4(s, w1, kv8 + 32);
+                                s = acc_u4(s, w2, kv8 + 64);
+                                s = acc_u4(s, w3, kv8 + 96);
+                            }
+#pragma unroll 1
+                            for (; kv8 < k_vec8; kv8 += 32)
+                            {
+                                const uint4 w0 = grouped_verifier::ldGlobalCsU4(wp8 + kv8);
+                                s = acc_u4(s, w0, kv8);
+                            }
+#pragma unroll
+                            for (int off = 16; off > 0; off >>= 1)
+                                s += __shfl_xor_sync(0xffffffffu, s, off);
+                            if (lane == 0u)
+                                out[col] = s;
+                        }
+                        return;
+                    }
+                }
                 for (int col = g_warp; col < N; col += total_warps)
                 {
                     const std::size_t w_off = static_cast<std::size_t>(col) * K;
@@ -1900,7 +1883,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const auto *down_r_sc    = reinterpret_cast<const float *>(sb + inv.scratch_off[5]);
             auto *ffn_codes  = reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]);
             auto *ffn_scales = reinterpret_cast<float *>(sb + inv.scratch_off[7]);
-            auto *ffn_fp16   = reinterpret_cast<__half *>(sb + inv.scratch_off[8]);
 
             if (inv.ffn_norm_gain == nullptr && (inv.hidden & 31) == 0)
             {
@@ -1909,7 +1891,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                     inv.hc_read_logits_out, inv.hc_mixed_out,
                     ffn_codes, ffn_scales,
-                    (inv.router_weights_fp16 != nullptr) ? ffn_fp16 : nullptr,
                     sh, cta_id, num_ctas);
                 grid.sync();
             }
@@ -1925,15 +1906,14 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         sh, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
                         inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
                         ffn_codes, ffn_scales, inv.shared_gate_inp,
-                        reinterpret_cast<float *>(sb + inv.scratch_off[9]),
-                        (inv.router_weights_fp16 != nullptr) ? ffn_fp16 : nullptr);
+                        reinterpret_cast<float *>(sb + inv.scratch_off[9]));
                 }
                 grid.sync();
             }
         }
 
         // ---------------------------------------------------------------------
-        // Phase 2a: OVERLAPPED 4x-Prefetched Router + Coalesced Shared GU + SharedGateDot (Sync #4)
+        // Phase 2a: OVERLAPPED 4x-Prefetched Router (FP32 act x FP16/BF16/FP32 wt) + Shared GU + SharedGateDot (Sync #4)
         // ---------------------------------------------------------------------
         {
             const int cta_id = detail::readCtaIdFresh();
@@ -1943,7 +1923,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const bool apply_ffn_norm = (inv.ffn_norm_gain != nullptr);
             const auto *ffn_codes  = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]);
             const auto *ffn_scales = reinterpret_cast<const float *>(sb + inv.scratch_off[7]);
-            const auto *ffn_fp16   = reinterpret_cast<const __half *>(sb + inv.scratch_off[8]);
             auto *sh_gate_fac      = reinterpret_cast<float *>(sb + inv.scratch_off[9]);
             auto *router_logits    = reinterpret_cast<float *>(sb + inv.scratch_off[10]);
 
@@ -1974,19 +1953,10 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     ? (cta_id - static_cast<int>(min(static_cast<unsigned>(sh_gu_tasks), (u_cta / sh_step) + 1u)))
                     : cta_id;
 
-                if (inv.router_weights_fp16 != nullptr)
-                {
-                    m1_detail::m1HalfRouterWarp(
-                        ffn_fp16, inv.router_weights_fp16, router_logits,
-                        inv.num_experts, inv.hidden, rtr_cta_id, rtr_num_ctas);
-                }
-                else
-                {
-                    m1_detail::m1FloatRouterWarp(
-                        ffn_in, inv.router_weights_alt.floating_weights,
-                        static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
-                        router_logits, inv.num_experts, inv.hidden, rtr_cta_id, rtr_num_ctas);
-                }
+                m1_detail::m1FloatRouterWarp(
+                    ffn_in, inv.router_weights_alt.floating_weights,
+                    static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
+                    router_logits, inv.num_experts, inv.hidden, rtr_cta_id, rtr_num_ctas);
 
                 if (!apply_ffn_norm && inv.shared_gate_inp != nullptr)
                 {

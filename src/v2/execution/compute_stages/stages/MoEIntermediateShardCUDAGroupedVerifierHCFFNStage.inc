@@ -297,15 +297,15 @@ public:
 
         const auto rtype = decl_.router.gate_weights->native_type();
         const void *router_src_ptr = requireWeightPtr(decl_.router.gate_weights);
-        if (rtype == TensorType::FP16)
+        if (rtype == TensorType::FP16 || rtype == TensorType::FP32 || rtype == TensorType::BF16)
         {
-            inv.router_weights_fp16 = static_cast<const std::uint16_t *>(router_src_ptr);
-        }
-        else if (rtype == TensorType::FP32 || rtype == TensorType::BF16)
-        {
+            // Keep FP32 router activations across all floating weight encodings (`X32 x W16` on FP16),
+            // matching CUDARetainedPrefillHCFFN (`persistentF32x16TC`) and eliminating FP16 activation truncation flips.
             inv.router_weights_alt.encoding = (rtype == TensorType::FP32)
                 ? cuda_verifier_hc_ffn::WeightEncoding::FP32
-                : cuda_verifier_hc_ffn::WeightEncoding::BF16;
+                : (rtype == TensorType::FP16
+                       ? cuda_verifier_hc_ffn::WeightEncoding::FP16
+                       : cuda_verifier_hc_ffn::WeightEncoding::BF16);
             inv.router_weights_alt.floating_weights = router_src_ptr;
             inv.router_weights_alt.n = decl_.router.num_experts;
             inv.router_weights_alt.k = H;

@@ -423,20 +423,23 @@ namespace llaminar2::cuda::retained_prefill
                             const float2 d01h = __half22float2(*reinterpret_cast<const __half2 *>(&dp));
                             const float d0_8 = d01h.x * 0.125f, d1_8 = d01h.y * 0.125f;
 
+                            const float ws0 = device_fp32_contract::multiply(o0, d0_8);
+                            const float ws1 = device_fp32_contract::multiply(o1, d1_8);
+
                             int32_t dot0[4] = {0, 0, 0, 0};
                             mma_m16n8k32_s8(dot0, af0, bf);
-                            acc0[s][0] = fmaf(static_cast<float>(dot0[0]) * o0, d0_8 * sa00, acc0[s][0]);
-                            acc0[s][1] = fmaf(static_cast<float>(dot0[1]) * o1, d1_8 * sa00, acc0[s][1]);
-                            acc0[s][2] = fmaf(static_cast<float>(dot0[2]) * o0, d0_8 * sa01, acc0[s][2]);
-                            acc0[s][3] = fmaf(static_cast<float>(dot0[3]) * o1, d1_8 * sa01, acc0[s][3]);
+                            acc0[s][0] = device_fp32_contract::add(acc0[s][0], device_native_quantised_contract::singleScaleBlock(dot0[0], ws0, sa00));
+                            acc0[s][1] = device_fp32_contract::add(acc0[s][1], device_native_quantised_contract::singleScaleBlock(dot0[1], ws1, sa00));
+                            acc0[s][2] = device_fp32_contract::add(acc0[s][2], device_native_quantised_contract::singleScaleBlock(dot0[2], ws0, sa01));
+                            acc0[s][3] = device_fp32_contract::add(acc0[s][3], device_native_quantised_contract::singleScaleBlock(dot0[3], ws1, sa01));
                             if (has_m1)
                             {
                                 int32_t dot1[4] = {0, 0, 0, 0};
                                 mma_m16n8k32_s8(dot1, af1, bf);
-                                acc1[s][0] = fmaf(static_cast<float>(dot1[0]) * o0, d0_8 * sa10, acc1[s][0]);
-                                acc1[s][1] = fmaf(static_cast<float>(dot1[1]) * o1, d1_8 * sa10, acc1[s][1]);
-                                acc1[s][2] = fmaf(static_cast<float>(dot1[2]) * o0, d0_8 * sa11, acc1[s][2]);
-                                acc1[s][3] = fmaf(static_cast<float>(dot1[3]) * o1, d1_8 * sa11, acc1[s][3]);
+                                acc1[s][0] = device_fp32_contract::add(acc1[s][0], device_native_quantised_contract::singleScaleBlock(dot1[0], ws0, sa10));
+                                acc1[s][1] = device_fp32_contract::add(acc1[s][1], device_native_quantised_contract::singleScaleBlock(dot1[1], ws1, sa10));
+                                acc1[s][2] = device_fp32_contract::add(acc1[s][2], device_native_quantised_contract::singleScaleBlock(dot1[2], ws0, sa11));
+                                acc1[s][3] = device_fp32_contract::add(acc1[s][3], device_native_quantised_contract::singleScaleBlock(dot1[3], ws1, sa11));
                             }
                         }
                     }
@@ -482,10 +485,15 @@ namespace llaminar2::cuda::retained_prefill
                                 asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
                                     : "+r"(dhi0[0]), "+r"(dhi0[1]), "+r"(dhi0[2]), "+r"(dhi0[3]) : "r"(af0[2]), "r"(af0[3]), "r"(bB));
                                 // 0-ULP FP32-pipe odd-scale fold: |dlo*o_lo + dhi*o_hi| <= 5.42e6 < 2^24 (exact IEEE-754 int!)
-                                acc0[s][0] = fmaf(fmaf(static_cast<float>(dlo0[0]), o0_lo, static_cast<float>(dhi0[0]) * o0_hi), d0_8 * sa00, acc0[s][0]);
-                                acc0[s][1] = fmaf(fmaf(static_cast<float>(dlo0[1]), o1_lo, static_cast<float>(dhi0[1]) * o1_hi), d1_8 * sa00, acc0[s][1]);
-                                acc0[s][2] = fmaf(fmaf(static_cast<float>(dlo0[2]), o0_lo, static_cast<float>(dhi0[2]) * o0_hi), d0_8 * sa01, acc0[s][2]);
-                                acc0[s][3] = fmaf(fmaf(static_cast<float>(dlo0[3]), o1_lo, static_cast<float>(dhi0[3]) * o1_hi), d1_8 * sa01, acc0[s][3]);
+                                // Outer block accumulation uses canonical non-contracted mul+add (`device_fp32_contract`).
+                                const float s00 = fmaf(static_cast<float>(dlo0[0]), o0_lo, static_cast<float>(dhi0[0]) * o0_hi);
+                                const float s01 = fmaf(static_cast<float>(dlo0[1]), o1_lo, static_cast<float>(dhi0[1]) * o1_hi);
+                                const float s02 = fmaf(static_cast<float>(dlo0[2]), o0_lo, static_cast<float>(dhi0[2]) * o0_hi);
+                                const float s03 = fmaf(static_cast<float>(dlo0[3]), o1_lo, static_cast<float>(dhi0[3]) * o1_hi);
+                                acc0[s][0] = device_fp32_contract::add(acc0[s][0], device_fp32_contract::multiply(device_fp32_contract::multiply(sa00, d0_8), s00));
+                                acc0[s][1] = device_fp32_contract::add(acc0[s][1], device_fp32_contract::multiply(device_fp32_contract::multiply(sa00, d1_8), s01));
+                                acc0[s][2] = device_fp32_contract::add(acc0[s][2], device_fp32_contract::multiply(device_fp32_contract::multiply(sa01, d0_8), s02));
+                                acc0[s][3] = device_fp32_contract::add(acc0[s][3], device_fp32_contract::multiply(device_fp32_contract::multiply(sa01, d1_8), s03));
                             }
                             if (has_m1)
                             {
@@ -494,10 +502,14 @@ namespace llaminar2::cuda::retained_prefill
                                     : "+r"(dlo1[0]), "+r"(dlo1[1]), "+r"(dlo1[2]), "+r"(dlo1[3]) : "r"(af1[0]), "r"(af1[1]), "r"(bA));
                                 asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
                                     : "+r"(dhi1[0]), "+r"(dhi1[1]), "+r"(dhi1[2]), "+r"(dhi1[3]) : "r"(af1[2]), "r"(af1[3]), "r"(bB));
-                                acc1[s][0] = fmaf(fmaf(static_cast<float>(dlo1[0]), o0_lo, static_cast<float>(dhi1[0]) * o0_hi), d0_8 * sa10, acc1[s][0]);
-                                acc1[s][1] = fmaf(fmaf(static_cast<float>(dlo1[1]), o1_lo, static_cast<float>(dhi1[1]) * o1_hi), d1_8 * sa10, acc1[s][1]);
-                                acc1[s][2] = fmaf(fmaf(static_cast<float>(dlo1[2]), o0_lo, static_cast<float>(dhi1[2]) * o0_hi), d0_8 * sa11, acc1[s][2]);
-                                acc1[s][3] = fmaf(fmaf(static_cast<float>(dlo1[3]), o1_lo, static_cast<float>(dhi1[3]) * o1_hi), d1_8 * sa11, acc1[s][3]);
+                                const float s10 = fmaf(static_cast<float>(dlo1[0]), o0_lo, static_cast<float>(dhi1[0]) * o0_hi);
+                                const float s11 = fmaf(static_cast<float>(dlo1[1]), o1_lo, static_cast<float>(dhi1[1]) * o1_hi);
+                                const float s12 = fmaf(static_cast<float>(dlo1[2]), o0_lo, static_cast<float>(dhi1[2]) * o0_hi);
+                                const float s13 = fmaf(static_cast<float>(dlo1[3]), o1_lo, static_cast<float>(dhi1[3]) * o1_hi);
+                                acc1[s][0] = device_fp32_contract::add(acc1[s][0], device_fp32_contract::multiply(device_fp32_contract::multiply(sa10, d0_8), s10));
+                                acc1[s][1] = device_fp32_contract::add(acc1[s][1], device_fp32_contract::multiply(device_fp32_contract::multiply(sa10, d1_8), s11));
+                                acc1[s][2] = device_fp32_contract::add(acc1[s][2], device_fp32_contract::multiply(device_fp32_contract::multiply(sa11, d0_8), s12));
+                                acc1[s][3] = device_fp32_contract::add(acc1[s][3], device_fp32_contract::multiply(device_fp32_contract::multiply(sa11, d1_8), s13));
                             }
                         }
                     }
@@ -538,8 +550,8 @@ namespace llaminar2::cuda::retained_prefill
                                     const uint4 ch_pair = *reinterpret_cast<const uint4 *>(reinterpret_cast<const uint64_t *>(bp_row) + col_off + c0);
                                     const int32_t m0 = static_cast<int32_t>((((ch_pair.y & 0x80808080u) >> 7) * 0x01020408u) >> 23) | 1;
                                     const int32_t m1 = static_cast<int32_t>((((ch_pair.w & 0x80808080u) >> 7) * 0x01020408u) >> 23) | 1;
-                                    ws0 = d0_8 * static_cast<float>(m0);
-                                    ws1 = d1_8 * static_cast<float>(m1);
+                                    ws0 = device_fp32_contract::multiply(d0_8, static_cast<float>(m0));
+                                    ws1 = device_fp32_contract::multiply(d1_8, static_cast<float>(m1));
                                 }
                                 else
                                 {
@@ -549,10 +561,10 @@ namespace llaminar2::cuda::retained_prefill
                                 }
                                 int32_t dot0[4] = {0, 0, 0, 0};
                                 mma_m16n8k32_s8(dot0, af0, bf);
-                                dv0[0] = static_cast<float>(dot0[0]) * (ws0 * sa00);
-                                dv0[1] = static_cast<float>(dot0[1]) * (ws1 * sa00);
-                                dv0[2] = static_cast<float>(dot0[2]) * (ws0 * sa01);
-                                dv0[3] = static_cast<float>(dot0[3]) * (ws1 * sa01);
+                                dv0[0] = device_native_quantised_contract::singleScaleBlock(dot0[0], ws0, sa00);
+                                dv0[1] = device_native_quantised_contract::singleScaleBlock(dot0[1], ws1, sa00);
+                                dv0[2] = device_native_quantised_contract::singleScaleBlock(dot0[2], ws0, sa01);
+                                dv0[3] = device_native_quantised_contract::singleScaleBlock(dot0[3], ws1, sa01);
                             }
                             else
                             {
@@ -617,10 +629,10 @@ namespace llaminar2::cuda::retained_prefill
                                         m1_lo = static_cast<int32_t>(cd1_lo << 1) | 1;
                                         m1_hi = static_cast<int32_t>(cd1_hi << 1) | 1;
                                     }
-                                    dv0[0] = static_cast<float>(dlo0[0] * m0_lo + dhi0[0] * m0_hi) * (d0_8 * sa00);
-                                    dv0[1] = static_cast<float>(dlo0[1] * m1_lo + dhi0[1] * m1_hi) * (d1_8 * sa00);
-                                    dv0[2] = static_cast<float>(dlo0[2] * m0_lo + dhi0[2] * m0_hi) * (d0_8 * sa01);
-                                    dv0[3] = static_cast<float>(dlo0[3] * m1_lo + dhi0[3] * m1_hi) * (d1_8 * sa01);
+                                    dv0[0] = device_native_quantised_contract::singleScaleBlock(dlo0[0] * m0_lo + dhi0[0] * m0_hi, d0_8, sa00);
+                                    dv0[1] = device_native_quantised_contract::singleScaleBlock(dlo0[1] * m1_lo + dhi0[1] * m1_hi, d1_8, sa00);
+                                    dv0[2] = device_native_quantised_contract::singleScaleBlock(dlo0[2] * m0_lo + dhi0[2] * m0_hi, d0_8, sa01);
+                                    dv0[3] = device_native_quantised_contract::singleScaleBlock(dlo0[3] * m1_lo + dhi0[3] * m1_hi, d1_8, sa01);
                                 }
                                 else
                                 {
@@ -636,7 +648,10 @@ namespace llaminar2::cuda::retained_prefill
                                 }
                             }
                             auto add4 = [&](int idx) __attribute__((always_inline)) {
-                                acc0[idx][0] += dv0[0]; acc0[idx][1] += dv0[1]; acc0[idx][2] += dv0[2]; acc0[idx][3] += dv0[3];
+                                acc0[idx][0] = device_fp32_contract::add(acc0[idx][0], dv0[0]);
+                                acc0[idx][1] = device_fp32_contract::add(acc0[idx][1], dv0[1]);
+                                acc0[idx][2] = device_fp32_contract::add(acc0[idx][2], dv0[2]);
+                                acc0[idx][3] = device_fp32_contract::add(acc0[idx][3], dv0[3]);
                             };
                             if      (s == 0) add4(0);
                             else if (s == 1) add4(1);
@@ -1014,7 +1029,7 @@ namespace llaminar2::cuda::retained_prefill
                         auto *s_oddf  = get_s_odd15();
                         const int my_sh = half_b ? shB : shA;
                         uint32_t bf_s[2][2];
-                        float o0_s[2], o1_s[2], d0_s[2], d1_s[2];
+                        float ws0_s[2], ws1_s[2];
 #pragma unroll
                         for (int s = 0; s < 2; ++s)
                         {
@@ -1029,12 +1044,12 @@ namespace llaminar2::cuda::retained_prefill
                             bf_s[s][0] = __byte_perm(kPos, kNeg, selA);
                             bf_s[s][1] = __byte_perm(kPos, kNeg, selB);
                             const uint4 ch_pair = *reinterpret_cast<const uint4 *>(reinterpret_cast<const uint64_t *>(bp_row) + col_off + c0);
-                            o0_s[s] = s_oddf[(((ch_pair.y & 0x80808080u) >> 7) * 0x01020408u) >> 24];
-                            o1_s[s] = s_oddf[(((ch_pair.w & 0x80808080u) >> 7) * 0x01020408u) >> 24];
+                            const float o0 = s_oddf[(((ch_pair.y & 0x80808080u) >> 7) * 0x01020408u) >> 24];
+                            const float o1 = s_oddf[(((ch_pair.w & 0x80808080u) >> 7) * 0x01020408u) >> 24];
                             const uint32_t dp = *reinterpret_cast<const uint32_t *>(&s_d16[(iter >> 2) & 1][mat_w][col_off + c0]);
                             const float2 d01 = __half22float2(*reinterpret_cast<const __half2 *>(&dp));
-                            d0_s[s] = d01.x * 0.125f;
-                            d1_s[s] = d01.y * 0.125f;
+                            ws0_s[s] = device_fp32_contract::multiply(o0, d01.x * 0.125f);
+                            ws1_s[s] = device_fp32_contract::multiply(o1, d01.y * 0.125f);
                         }
                         auto run_mc15 = [&](int mc, float (&ac)[2][4]) __attribute__((always_inline)) {
                             uint32_t af[4];
@@ -1048,10 +1063,10 @@ namespace llaminar2::cuda::retained_prefill
                             {
                                 int32_t dot[4] = {0, 0, 0, 0};
                                 mma_m16n8k32_s8(dot, af, bf_s[s]);
-                                ac[s][0] = fmaf(static_cast<float>(dot[0]) * o0_s[s], d0_s[s] * sa0, ac[s][0]);
-                                ac[s][1] = fmaf(static_cast<float>(dot[1]) * o1_s[s], d1_s[s] * sa0, ac[s][1]);
-                                ac[s][2] = fmaf(static_cast<float>(dot[2]) * o0_s[s], d0_s[s] * sa1, ac[s][2]);
-                                ac[s][3] = fmaf(static_cast<float>(dot[3]) * o1_s[s], d1_s[s] * sa1, ac[s][3]);
+                                ac[s][0] = device_fp32_contract::add(ac[s][0], device_native_quantised_contract::singleScaleBlock(dot[0], ws0_s[s], sa0));
+                                ac[s][1] = device_fp32_contract::add(ac[s][1], device_native_quantised_contract::singleScaleBlock(dot[1], ws1_s[s], sa0));
+                                ac[s][2] = device_fp32_contract::add(ac[s][2], device_native_quantised_contract::singleScaleBlock(dot[2], ws0_s[s], sa1));
+                                ac[s][3] = device_fp32_contract::add(ac[s][3], device_native_quantised_contract::singleScaleBlock(dot[3], ws1_s[s], sa1));
                             }
                         };
                         run_mc15(0, acc0);
@@ -1146,20 +1161,10 @@ namespace llaminar2::cuda::retained_prefill
                                 asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
                                     : "+r"(dhi[0]), "+r"(dhi[1]), "+r"(dhi[2]), "+r"(dhi[3]) : "r"(af[2]), "r"(af[3]), "r"(bB_s[s]));
                                 // Bit-exact 0-ULP: |dlo*ol + dhi*oh| <= 2*16*128*43*31 = 5,459,968 < 2^24 (exact in int32 & FP32).
-                                if constexpr (kMode == 2)
-                                {
-                                    ac[s][0] = __fadd_rn(ac[s][0], __fmul_rn(static_cast<float>(dlo[0] * o0l_s[s] + dhi[0] * o0h_s[s]), __fmul_rn(d0_s[s], sa0)));
-                                    ac[s][1] = __fadd_rn(ac[s][1], __fmul_rn(static_cast<float>(dlo[1] * o1l_s[s] + dhi[1] * o1h_s[s]), __fmul_rn(d1_s[s], sa0)));
-                                    ac[s][2] = __fadd_rn(ac[s][2], __fmul_rn(static_cast<float>(dlo[2] * o0l_s[s] + dhi[2] * o0h_s[s]), __fmul_rn(d0_s[s], sa1)));
-                                    ac[s][3] = __fadd_rn(ac[s][3], __fmul_rn(static_cast<float>(dlo[3] * o1l_s[s] + dhi[3] * o1h_s[s]), __fmul_rn(d1_s[s], sa1)));
-                                }
-                                else
-                                {
-                                    ac[s][0] = fmaf(static_cast<float>(dlo[0] * o0l_s[s] + dhi[0] * o0h_s[s]), d0_s[s] * sa0, ac[s][0]);
-                                    ac[s][1] = fmaf(static_cast<float>(dlo[1] * o1l_s[s] + dhi[1] * o1h_s[s]), d1_s[s] * sa0, ac[s][1]);
-                                    ac[s][2] = fmaf(static_cast<float>(dlo[2] * o0l_s[s] + dhi[2] * o0h_s[s]), d0_s[s] * sa1, ac[s][2]);
-                                    ac[s][3] = fmaf(static_cast<float>(dlo[3] * o1l_s[s] + dhi[3] * o1h_s[s]), d1_s[s] * sa1, ac[s][3]);
-                                }
+                                ac[s][0] = device_fp32_contract::add(ac[s][0], device_native_quantised_contract::singleScaleBlock(dlo[0] * o0l_s[s] + dhi[0] * o0h_s[s], d0_s[s], sa0));
+                                ac[s][1] = device_fp32_contract::add(ac[s][1], device_native_quantised_contract::singleScaleBlock(dlo[1] * o1l_s[s] + dhi[1] * o1h_s[s], d1_s[s], sa0));
+                                ac[s][2] = device_fp32_contract::add(ac[s][2], device_native_quantised_contract::singleScaleBlock(dlo[2] * o0l_s[s] + dhi[2] * o0h_s[s], d0_s[s], sa1));
+                                ac[s][3] = device_fp32_contract::add(ac[s][3], device_native_quantised_contract::singleScaleBlock(dlo[3] * o1l_s[s] + dhi[3] * o1h_s[s], d1_s[s], sa1));
                             }
                         };
                         run_mc13(0, acc0);
@@ -1431,10 +1436,10 @@ namespace llaminar2::cuda::retained_prefill
                         {
                             int32_t dot[4] = {0, 0, 0, 0};
                             mma_m16n8k32_s8(dot, af, bf_t[T]);
-                            ac[T][0] = fmaf(static_cast<float>(dot[0]), ws0_t[T] * sa0, ac[T][0]);
-                            ac[T][1] = fmaf(static_cast<float>(dot[1]), ws1_t[T] * sa0, ac[T][1]);
-                            ac[T][2] = fmaf(static_cast<float>(dot[2]), ws0_t[T] * sa1, ac[T][2]);
-                            ac[T][3] = fmaf(static_cast<float>(dot[3]), ws1_t[T] * sa1, ac[T][3]);
+                            ac[T][0] = device_fp32_contract::add(ac[T][0], device_native_quantised_contract::singleScaleBlock(dot[0], ws0_t[T], sa0));
+                            ac[T][1] = device_fp32_contract::add(ac[T][1], device_native_quantised_contract::singleScaleBlock(dot[1], ws1_t[T], sa0));
+                            ac[T][2] = device_fp32_contract::add(ac[T][2], device_native_quantised_contract::singleScaleBlock(dot[2], ws0_t[T], sa1));
+                            ac[T][3] = device_fp32_contract::add(ac[T][3], device_native_quantised_contract::singleScaleBlock(dot[3], ws1_t[T], sa1));
                         }
                     };
                     run_mc(0, acc0);
@@ -1802,9 +1807,9 @@ namespace llaminar2::cuda::retained_prefill
                     const uint32_t cur4_hi  = static_cast<uint32_t>(rv4 >> 32);
                     // Pre-compute all 40 column scales once across the 32 lanes (2.5x fewer sc/I2FP/FMUL ops!).
                     const uint32_t sc03 = (((cur03_hi & 0x80808080u) >> 7) * 0x01020408u) >> 24;
-                    const float ws03 = static_cast<float>((sc03 << 1) | 1u) * d03;
+                    const float ws03 = device_fp32_contract::multiply(static_cast<float>((sc03 << 1) | 1u), d03);
                     const uint32_t sc4 = (((cur4_hi & 0x80808080u) >> 7) * 0x01020408u) >> 24;
-                    const float ws4 = static_cast<float>((sc4 << 1) | 1u) * d4;
+                    const float ws4 = device_fp32_contract::multiply(static_cast<float>((sc4 << 1) | 1u), d4);
 #pragma unroll
                     for (int s = 0; s < 5; ++s)
                     {
@@ -1825,18 +1830,18 @@ namespace llaminar2::cuda::retained_prefill
 
                         int32_t dot0[4] = {0, 0, 0, 0};
                         mma_m16n8k32_s8(dot0, af0, bf);
-                        acc0[s][0] = fmaf(static_cast<float>(dot0[0]), ws0 * sa00, acc0[s][0]);
-                        acc0[s][1] = fmaf(static_cast<float>(dot0[1]), ws1 * sa00, acc0[s][1]);
-                        acc0[s][2] = fmaf(static_cast<float>(dot0[2]), ws0 * sa01, acc0[s][2]);
-                        acc0[s][3] = fmaf(static_cast<float>(dot0[3]), ws1 * sa01, acc0[s][3]);
+                        acc0[s][0] = device_fp32_contract::add(acc0[s][0], device_native_quantised_contract::singleScaleBlock(dot0[0], ws0, sa00));
+                        acc0[s][1] = device_fp32_contract::add(acc0[s][1], device_native_quantised_contract::singleScaleBlock(dot0[1], ws1, sa00));
+                        acc0[s][2] = device_fp32_contract::add(acc0[s][2], device_native_quantised_contract::singleScaleBlock(dot0[2], ws0, sa01));
+                        acc0[s][3] = device_fp32_contract::add(acc0[s][3], device_native_quantised_contract::singleScaleBlock(dot0[3], ws1, sa01));
                         if constexpr (kDualRow)
                         {
                             int32_t dot1[4] = {0, 0, 0, 0};
                             mma_m16n8k32_s8(dot1, af1, bf);
-                            acc1[s][0] = fmaf(static_cast<float>(dot1[0]), ws0 * sa10, acc1[s][0]);
-                            acc1[s][1] = fmaf(static_cast<float>(dot1[1]), ws1 * sa10, acc1[s][1]);
-                            acc1[s][2] = fmaf(static_cast<float>(dot1[2]), ws0 * sa11, acc1[s][2]);
-                            acc1[s][3] = fmaf(static_cast<float>(dot1[3]), ws1 * sa11, acc1[s][3]);
+                            acc1[s][0] = device_fp32_contract::add(acc1[s][0], device_native_quantised_contract::singleScaleBlock(dot1[0], ws0, sa10));
+                            acc1[s][1] = device_fp32_contract::add(acc1[s][1], device_native_quantised_contract::singleScaleBlock(dot1[1], ws1, sa10));
+                            acc1[s][2] = device_fp32_contract::add(acc1[s][2], device_native_quantised_contract::singleScaleBlock(dot1[2], ws0, sa11));
+                            acc1[s][3] = device_fp32_contract::add(acc1[s][3], device_native_quantised_contract::singleScaleBlock(dot1[3], ws1, sa11));
                         }
                     }
                     rv03 = nxt03;
@@ -2195,31 +2200,17 @@ namespace llaminar2::cuda::retained_prefill
                                     : "+r"(dhi0[0]), "+r"(dhi0[1]), "+r"(dhi0[2]), "+r"(dhi0[3]) : "r"(af0[2]), "r"(af0[3]), "r"(bB));
                                 const float sa00 = get_ssa()[cur][kk][local_col];
                                 const float sa01 = get_ssa()[cur][kk][local_col + 8];
-                                if constexpr (kCb == 14)
-                                {
-                                    {
-                                        const float d0_8 = get_d32()[mat_w][wcol_base + s * 8 + c0];
-                                        const int32_t o0_lo = odd_nib(cd_pk, 0), o0_hi = odd_nib(cd_pk, 4);
-                                        acc0[s][0] = __fadd_rn(acc0[s][0], __fmul_rn(static_cast<float>(dlo0[0] * o0_lo + dhi0[0] * o0_hi), __fmul_rn(d0_8, sa00)));
-                                        acc0[s][2] = __fadd_rn(acc0[s][2], __fmul_rn(static_cast<float>(dlo0[2] * o0_lo + dhi0[2] * o0_hi), __fmul_rn(d0_8, sa01)));
-                                    }
-                                    {
-                                        const float d1_8 = get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
-                                        const int32_t o1_lo = odd_nib(cd_pk, 8), o1_hi = odd_nib(cd_pk, 12);
-                                        acc0[s][1] = __fadd_rn(acc0[s][1], __fmul_rn(static_cast<float>(dlo0[1] * o1_lo + dhi0[1] * o1_hi), __fmul_rn(d1_8, sa00)));
-                                        acc0[s][3] = __fadd_rn(acc0[s][3], __fmul_rn(static_cast<float>(dlo0[3] * o1_lo + dhi0[3] * o1_hi), __fmul_rn(d1_8, sa01)));
-                                    }
-                                }
-                                else
                                 {
                                     const float d0_8 = get_d32()[mat_w][wcol_base + s * 8 + c0];
-                                    const float d1_8 = get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
                                     const int32_t o0_lo = odd_nib(cd_pk, 0), o0_hi = odd_nib(cd_pk, 4);
+                                    acc0[s][0] = device_fp32_contract::add(acc0[s][0], device_native_quantised_contract::singleScaleBlock(dlo0[0] * o0_lo + dhi0[0] * o0_hi, d0_8, sa00));
+                                    acc0[s][2] = device_fp32_contract::add(acc0[s][2], device_native_quantised_contract::singleScaleBlock(dlo0[2] * o0_lo + dhi0[2] * o0_hi, d0_8, sa01));
+                                }
+                                {
+                                    const float d1_8 = get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
                                     const int32_t o1_lo = odd_nib(cd_pk, 8), o1_hi = odd_nib(cd_pk, 12);
-                                    acc0[s][0] = fmaf(static_cast<float>(dlo0[0] * o0_lo + dhi0[0] * o0_hi), d0_8 * sa00, acc0[s][0]);
-                                    acc0[s][1] = fmaf(static_cast<float>(dlo0[1] * o1_lo + dhi0[1] * o1_hi), d1_8 * sa00, acc0[s][1]);
-                                    acc0[s][2] = fmaf(static_cast<float>(dlo0[2] * o0_lo + dhi0[2] * o0_hi), d0_8 * sa01, acc0[s][2]);
-                                    acc0[s][3] = fmaf(static_cast<float>(dlo0[3] * o1_lo + dhi0[3] * o1_hi), d1_8 * sa01, acc0[s][3]);
+                                    acc0[s][1] = device_fp32_contract::add(acc0[s][1], device_native_quantised_contract::singleScaleBlock(dlo0[1] * o1_lo + dhi0[1] * o1_hi, d1_8, sa00));
+                                    acc0[s][3] = device_fp32_contract::add(acc0[s][3], device_native_quantised_contract::singleScaleBlock(dlo0[3] * o1_lo + dhi0[3] * o1_hi, d1_8, sa01));
                                 }
                             }
                             {
@@ -2246,14 +2237,14 @@ namespace llaminar2::cuda::retained_prefill
                                         {
                                             const float d0_8 = get_d32()[mat_w][wcol_base + 32 + c0];
                                             const int32_t o0_lo = odd_nib(cd_pk, 0), o0_hi = odd_nib(cd_pk, 4);
-                                            t0 = __fadd_rn(t0, __fmul_rn(static_cast<float>(dlo1[0] * o0_lo + dhi1[0] * o0_hi), __fmul_rn(d0_8, sa10)));
-                                            t2 = __fadd_rn(t2, __fmul_rn(static_cast<float>(dlo1[2] * o0_lo + dhi1[2] * o0_hi), __fmul_rn(d0_8, sa11)));
+                                            t0 = device_fp32_contract::add(t0, device_native_quantised_contract::singleScaleBlock(dlo1[0] * o0_lo + dhi1[0] * o0_hi, d0_8, sa10));
+                                            t2 = device_fp32_contract::add(t2, device_native_quantised_contract::singleScaleBlock(dlo1[2] * o0_lo + dhi1[2] * o0_hi, d0_8, sa11));
                                         }
                                         {
                                             const float d1_8 = get_d32()[mat_w][wcol_base + 32 + c0 + 1];
                                             const int32_t o1_lo = odd_nib(cd_pk, 8), o1_hi = odd_nib(cd_pk, 12);
-                                            t1 = __fadd_rn(t1, __fmul_rn(static_cast<float>(dlo1[1] * o1_lo + dhi1[1] * o1_hi), __fmul_rn(d1_8, sa10)));
-                                            t3 = __fadd_rn(t3, __fmul_rn(static_cast<float>(dlo1[3] * o1_lo + dhi1[3] * o1_hi), __fmul_rn(d1_8, sa11)));
+                                            t1 = device_fp32_contract::add(t1, device_native_quantised_contract::singleScaleBlock(dlo1[1] * o1_lo + dhi1[1] * o1_hi, d1_8, sa10));
+                                            t3 = device_fp32_contract::add(t3, device_native_quantised_contract::singleScaleBlock(dlo1[3] * o1_lo + dhi1[3] * o1_hi, d1_8, sa11));
                                         }
                                         asm volatile("st.shared.v4.f32 [%0], {%1,%2,%3,%4};"
                                             :: "r"(tail_s), "f"(t0), "f"(t1), "f"(t2), "f"(t3));
@@ -2263,27 +2254,31 @@ namespace llaminar2::cuda::retained_prefill
                                         {
                                             const float d0_8 = get_d32()[mat_w][wcol_base + s * 8 + c0];
                                             const int32_t o0_lo = odd_nib(cd_pk, 0), o0_hi = odd_nib(cd_pk, 4);
-                                            acc1[s][0] = __fadd_rn(acc1[s][0], __fmul_rn(static_cast<float>(dlo1[0] * o0_lo + dhi1[0] * o0_hi), __fmul_rn(d0_8, sa10)));
-                                            acc1[s][2] = __fadd_rn(acc1[s][2], __fmul_rn(static_cast<float>(dlo1[2] * o0_lo + dhi1[2] * o0_hi), __fmul_rn(d0_8, sa11)));
+                                            acc1[s][0] = device_fp32_contract::add(acc1[s][0], device_native_quantised_contract::singleScaleBlock(dlo1[0] * o0_lo + dhi1[0] * o0_hi, d0_8, sa10));
+                                            acc1[s][2] = device_fp32_contract::add(acc1[s][2], device_native_quantised_contract::singleScaleBlock(dlo1[2] * o0_lo + dhi1[2] * o0_hi, d0_8, sa11));
                                         }
                                         {
                                             const float d1_8 = get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
                                             const int32_t o1_lo = odd_nib(cd_pk, 8), o1_hi = odd_nib(cd_pk, 12);
-                                            acc1[s][1] = __fadd_rn(acc1[s][1], __fmul_rn(static_cast<float>(dlo1[1] * o1_lo + dhi1[1] * o1_hi), __fmul_rn(d1_8, sa10)));
-                                            acc1[s][3] = __fadd_rn(acc1[s][3], __fmul_rn(static_cast<float>(dlo1[3] * o1_lo + dhi1[3] * o1_hi), __fmul_rn(d1_8, sa11)));
+                                            acc1[s][1] = device_fp32_contract::add(acc1[s][1], device_native_quantised_contract::singleScaleBlock(dlo1[1] * o1_lo + dhi1[1] * o1_hi, d1_8, sa10));
+                                            acc1[s][3] = device_fp32_contract::add(acc1[s][3], device_native_quantised_contract::singleScaleBlock(dlo1[3] * o1_lo + dhi1[3] * o1_hi, d1_8, sa11));
                                         }
                                     }
                                 }
                                 else
                                 {
-                                    const float d0_8 = get_d32()[mat_w][wcol_base + s * 8 + c0];
-                                    const float d1_8 = get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
-                                    const int32_t o0_lo = odd_nib(cd_pk, 0), o0_hi = odd_nib(cd_pk, 4);
-                                    const int32_t o1_lo = odd_nib(cd_pk, 8), o1_hi = odd_nib(cd_pk, 12);
-                                    acc1[s][0] = fmaf(static_cast<float>(dlo1[0] * o0_lo + dhi1[0] * o0_hi), d0_8 * sa10, acc1[s][0]);
-                                    acc1[s][1] = fmaf(static_cast<float>(dlo1[1] * o1_lo + dhi1[1] * o1_hi), d1_8 * sa10, acc1[s][1]);
-                                    acc1[s][2] = fmaf(static_cast<float>(dlo1[2] * o0_lo + dhi1[2] * o0_hi), d0_8 * sa11, acc1[s][2]);
-                                    acc1[s][3] = fmaf(static_cast<float>(dlo1[3] * o1_lo + dhi1[3] * o1_hi), d1_8 * sa11, acc1[s][3]);
+                                    {
+                                        const float d0_8 = get_d32()[mat_w][wcol_base + s * 8 + c0];
+                                        const int32_t o0_lo = odd_nib(cd_pk, 0), o0_hi = odd_nib(cd_pk, 4);
+                                        acc1[s][0] = device_fp32_contract::add(acc1[s][0], device_native_quantised_contract::singleScaleBlock(dlo1[0] * o0_lo + dhi1[0] * o0_hi, d0_8, sa10));
+                                        acc1[s][2] = device_fp32_contract::add(acc1[s][2], device_native_quantised_contract::singleScaleBlock(dlo1[2] * o0_lo + dhi1[2] * o0_hi, d0_8, sa11));
+                                    }
+                                    {
+                                        const float d1_8 = get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
+                                        const int32_t o1_lo = odd_nib(cd_pk, 8), o1_hi = odd_nib(cd_pk, 12);
+                                        acc1[s][1] = device_fp32_contract::add(acc1[s][1], device_native_quantised_contract::singleScaleBlock(dlo1[1] * o1_lo + dhi1[1] * o1_hi, d1_8, sa10));
+                                        acc1[s][3] = device_fp32_contract::add(acc1[s][3], device_native_quantised_contract::singleScaleBlock(dlo1[3] * o1_lo + dhi1[3] * o1_hi, d1_8, sa11));
+                                    }
                                 }
                             }
                             if constexpr (kCb == 14)
@@ -2657,20 +2652,10 @@ namespace llaminar2::cuda::retained_prefill
                                     : "+r"(dhi0[0]), "+r"(dhi0[1]), "+r"(dhi0[2]), "+r"(dhi0[3]) : "r"(af0[2]), "r"(af0[3]), "r"(bB));
                                 const float d0_8 = get_d32()[mat_w][wcol_base + s * 8 + c0];
                                 const float d1_8 = get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
-                                if constexpr (kCb == 14 || kCb == 1315)
-                                {
-                                    acc0[s][0] = __fadd_rn(acc0[s][0], __fmul_rn(static_cast<float>(dlo0[0] * o0_lo + dhi0[0] * o0_hi), __fmul_rn(d0_8, sa00)));
-                                    acc0[s][1] = __fadd_rn(acc0[s][1], __fmul_rn(static_cast<float>(dlo0[1] * o1_lo + dhi0[1] * o1_hi), __fmul_rn(d1_8, sa00)));
-                                    acc0[s][2] = __fadd_rn(acc0[s][2], __fmul_rn(static_cast<float>(dlo0[2] * o0_lo + dhi0[2] * o0_hi), __fmul_rn(d0_8, sa01)));
-                                    acc0[s][3] = __fadd_rn(acc0[s][3], __fmul_rn(static_cast<float>(dlo0[3] * o1_lo + dhi0[3] * o1_hi), __fmul_rn(d1_8, sa01)));
-                                }
-                                else
-                                {
-                                    acc0[s][0] = fmaf(static_cast<float>(dlo0[0] * o0_lo + dhi0[0] * o0_hi), d0_8 * sa00, acc0[s][0]);
-                                    acc0[s][1] = fmaf(static_cast<float>(dlo0[1] * o1_lo + dhi0[1] * o1_hi), d1_8 * sa00, acc0[s][1]);
-                                    acc0[s][2] = fmaf(static_cast<float>(dlo0[2] * o0_lo + dhi0[2] * o0_hi), d0_8 * sa01, acc0[s][2]);
-                                    acc0[s][3] = fmaf(static_cast<float>(dlo0[3] * o1_lo + dhi0[3] * o1_hi), d1_8 * sa01, acc0[s][3]);
-                                }
+                                acc0[s][0] = device_fp32_contract::add(acc0[s][0], device_native_quantised_contract::singleScaleBlock(dlo0[0] * o0_lo + dhi0[0] * o0_hi, d0_8, sa00));
+                                acc0[s][1] = device_fp32_contract::add(acc0[s][1], device_native_quantised_contract::singleScaleBlock(dlo0[1] * o1_lo + dhi0[1] * o1_hi, d1_8, sa00));
+                                acc0[s][2] = device_fp32_contract::add(acc0[s][2], device_native_quantised_contract::singleScaleBlock(dlo0[2] * o0_lo + dhi0[2] * o0_hi, d0_8, sa01));
+                                acc0[s][3] = device_fp32_contract::add(acc0[s][3], device_native_quantised_contract::singleScaleBlock(dlo0[3] * o1_lo + dhi0[3] * o1_hi, d1_8, sa01));
                                 if constexpr (kDualRow)
                                 {
                                     int32_t dlo1[4] = {0, 0, 0, 0}, dhi1[4] = {0, 0, 0, 0};
@@ -2678,20 +2663,10 @@ namespace llaminar2::cuda::retained_prefill
                                         : "+r"(dlo1[0]), "+r"(dlo1[1]), "+r"(dlo1[2]), "+r"(dlo1[3]) : "r"(af1[0]), "r"(af1[1]), "r"(bA));
                                     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
                                         : "+r"(dhi1[0]), "+r"(dhi1[1]), "+r"(dhi1[2]), "+r"(dhi1[3]) : "r"(af1[2]), "r"(af1[3]), "r"(bB));
-                                    if constexpr (kCb == 14 || kCb == 1315)
-                                    {
-                                        acc1[s][0] = __fadd_rn(acc1[s][0], __fmul_rn(static_cast<float>(dlo1[0] * o0_lo + dhi1[0] * o0_hi), __fmul_rn(d0_8, sa10)));
-                                        acc1[s][1] = __fadd_rn(acc1[s][1], __fmul_rn(static_cast<float>(dlo1[1] * o1_lo + dhi1[1] * o1_hi), __fmul_rn(d1_8, sa10)));
-                                        acc1[s][2] = __fadd_rn(acc1[s][2], __fmul_rn(static_cast<float>(dlo1[2] * o0_lo + dhi1[2] * o0_hi), __fmul_rn(d0_8, sa11)));
-                                        acc1[s][3] = __fadd_rn(acc1[s][3], __fmul_rn(static_cast<float>(dlo1[3] * o1_lo + dhi1[3] * o1_hi), __fmul_rn(d1_8, sa11)));
-                                    }
-                                    else
-                                    {
-                                        acc1[s][0] = fmaf(static_cast<float>(dlo1[0] * o0_lo + dhi1[0] * o0_hi), d0_8 * sa10, acc1[s][0]);
-                                        acc1[s][1] = fmaf(static_cast<float>(dlo1[1] * o1_lo + dhi1[1] * o1_hi), d1_8 * sa10, acc1[s][1]);
-                                        acc1[s][2] = fmaf(static_cast<float>(dlo1[2] * o0_lo + dhi1[2] * o0_hi), d0_8 * sa11, acc1[s][2]);
-                                        acc1[s][3] = fmaf(static_cast<float>(dlo1[3] * o1_lo + dhi1[3] * o1_hi), d1_8 * sa11, acc1[s][3]);
-                                    }
+                                    acc1[s][0] = device_fp32_contract::add(acc1[s][0], device_native_quantised_contract::singleScaleBlock(dlo1[0] * o0_lo + dhi1[0] * o0_hi, d0_8, sa10));
+                                    acc1[s][1] = device_fp32_contract::add(acc1[s][1], device_native_quantised_contract::singleScaleBlock(dlo1[1] * o1_lo + dhi1[1] * o1_hi, d1_8, sa10));
+                                    acc1[s][2] = device_fp32_contract::add(acc1[s][2], device_native_quantised_contract::singleScaleBlock(dlo1[2] * o0_lo + dhi1[2] * o0_hi, d0_8, sa11));
+                                    acc1[s][3] = device_fp32_contract::add(acc1[s][3], device_native_quantised_contract::singleScaleBlock(dlo1[3] * o1_lo + dhi1[3] * o1_hi, d1_8, sa11));
                                 }
                             }
                             ptxWarpSync();
@@ -2883,18 +2858,18 @@ namespace llaminar2::cuda::retained_prefill
                     const float2 w01 = __half22float2(*reinterpret_cast<const __half2 *>(&sp));
                     int32_t d0[4] = {0, 0, 0, 0};
                     mma_m16n8k32_s8(d0, af0, bf);
-                    acc0[s][0] = fmaf(static_cast<float>(d0[0]), w01.x * sa00, acc0[s][0]);
-                    acc0[s][1] = fmaf(static_cast<float>(d0[1]), w01.y * sa00, acc0[s][1]);
-                    acc0[s][2] = fmaf(static_cast<float>(d0[2]), w01.x * sa01, acc0[s][2]);
-                    acc0[s][3] = fmaf(static_cast<float>(d0[3]), w01.y * sa01, acc0[s][3]);
+                    acc0[s][0] = device_fp32_contract::add(acc0[s][0], device_native_quantised_contract::singleScaleBlock(d0[0], w01.x, sa00));
+                    acc0[s][1] = device_fp32_contract::add(acc0[s][1], device_native_quantised_contract::singleScaleBlock(d0[1], w01.y, sa00));
+                    acc0[s][2] = device_fp32_contract::add(acc0[s][2], device_native_quantised_contract::singleScaleBlock(d0[2], w01.x, sa01));
+                    acc0[s][3] = device_fp32_contract::add(acc0[s][3], device_native_quantised_contract::singleScaleBlock(d0[3], w01.y, sa01));
                     if constexpr (kDualRow)
                     {
                         int32_t d1[4] = {0, 0, 0, 0};
                         mma_m16n8k32_s8(d1, af1, bf);
-                        acc1[s][0] = fmaf(static_cast<float>(d1[0]), w01.x * sa10, acc1[s][0]);
-                        acc1[s][1] = fmaf(static_cast<float>(d1[1]), w01.y * sa10, acc1[s][1]);
-                        acc1[s][2] = fmaf(static_cast<float>(d1[2]), w01.x * sa11, acc1[s][2]);
-                        acc1[s][3] = fmaf(static_cast<float>(d1[3]), w01.y * sa11, acc1[s][3]);
+                        acc1[s][0] = device_fp32_contract::add(acc1[s][0], device_native_quantised_contract::singleScaleBlock(d1[0], w01.x, sa10));
+                        acc1[s][1] = device_fp32_contract::add(acc1[s][1], device_native_quantised_contract::singleScaleBlock(d1[1], w01.y, sa10));
+                        acc1[s][2] = device_fp32_contract::add(acc1[s][2], device_native_quantised_contract::singleScaleBlock(d1[2], w01.x, sa11));
+                        acc1[s][3] = device_fp32_contract::add(acc1[s][3], device_native_quantised_contract::singleScaleBlock(d1[3], w01.y, sa11));
                     }
                 }
                 rv_cur = rv_nxt;

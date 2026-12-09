@@ -59,7 +59,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         const float *ffn_norm_gain = nullptr;
         float *ffn_normalized_out = nullptr;
 
-        const std::uint16_t *router_weights_fp16 = nullptr;
         PrefillMatrixOperand router_weights_alt{};
         float *routing_indices_out = nullptr;
         float *routing_weights_out = nullptr;
@@ -119,7 +118,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         alloc(5,  M * (R / 32u) * sizeof(float));
         alloc(6,  M * H * sizeof(std::int8_t));
         alloc(7,  M * (H / 32u) * sizeof(float));
-        alloc(8,  M * H * sizeof(std::uint16_t));
+        alloc(8,  0u);
         alloc(9,  M * sizeof(float));
         alloc(10, M * E * sizeof(float));
         alloc(11, E * sizeof(std::uint32_t));
