@@ -56,4 +56,20 @@ if(HAVE_CUDA)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDARetainedHCFFNRouterAndCodebookReplay)
         endif()
     endif()
+
+    add_executable(v2_integration_cuda_mapped_grouped_verifier_hcffn_replay
+        integration/kernels/cuda/Test__CUDAMappedGroupedVerifierHCFFNReplay.cpp)
+    if(TARGET v2_integration_cuda_mapped_grouped_verifier_hcffn_replay)
+        target_link_libraries(v2_integration_cuda_mapped_grouped_verifier_hcffn_replay
+            PRIVATE llaminar2_core GTest::gtest GTest::gtest_main CUDA::cudart)
+        v2_test_device_scope(v2_integration_cuda_mapped_grouped_verifier_hcffn_replay FullInventory)
+        add_v2_test(V2_Integration_CUDAMappedGroupedVerifierHCFFNReplay
+            COMMAND $<TARGET_FILE:v2_integration_cuda_mapped_grouped_verifier_hcffn_replay>
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;MoE;NativeQuantised;MTP;GroupedVerifierRows;Replay;Regression;Devices1"
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
+        if(TEST V2_Integration_CUDAMappedGroupedVerifierHCFFNReplay)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAMappedGroupedVerifierHCFFNReplay)
+        endif()
+    endif()
 endif()

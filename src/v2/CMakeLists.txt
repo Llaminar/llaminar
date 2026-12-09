@@ -504,6 +504,14 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard4.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFN.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard6.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
         kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu
         kernels/cuda/qwen4exp/CUDAImmutableFixedHeadLookupKernels.cu
@@ -1713,6 +1721,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierMTPInputMixStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmQSAAttentionStage.cpp
     execution/compute_stages/stages/ShortConv1dStage.cpp
     execution/compute_stages/stages/GDNRecurrenceStage.cpp

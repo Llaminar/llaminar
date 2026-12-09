@@ -143,6 +143,18 @@
         "max_text_bytes": 1638400,
         "forbid_private_memory": true,
         "reason": "Universal 23-codebook persistent grouped-verifier fallback shards (128-bit SASS; Wave 3 ratcheted from 1664 KB to 1600 KB, measured sm_86 max 1567.12 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDAMappedGroupedVerifierHCFFNShard[1-6].cu",
+        "max_text_bytes": 471040,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 persistent TieredOverlay Continuation grouped-verifier HC+Router+InlineDispatch+Shared+MoE megakernel shards (measured sm_86 max 432.38 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDAMappedGroupedVerifierHCFFNShardCompat.cu",
+        "max_text_bytes": 1556480,
+        "forbid_private_memory": true,
+        "reason": "Universal 23-codebook persistent TieredOverlay Continuation grouped-verifier fallback shard (128-bit SASS; measured sm_86 max 1480.88 KB, 0 B private)."
       }
     ]
   }

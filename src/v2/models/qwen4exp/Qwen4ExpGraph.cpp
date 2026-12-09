@@ -52,6 +52,7 @@
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillQSAStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.h"
 #endif
 #include <algorithm>
 #include <limits>
@@ -232,14 +233,17 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
                                                   composition.input_boundary)
             : lowerRetainedCUDAGroupedVerifierQSA(graph, "layer" + std::to_string(composition.layer) + "_",
                                                   composition.input_boundary);
-        const bool lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+        const bool mapped_cuda_overlay = config_.moe.routed_expert_plan &&
+            hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan);
+        const bool lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal) ||
+            (mapped_cuda_overlay && lowerCUDAMappedGroupedVerifierHCFFN(graph, composition.attention_terminal));
         if (!lowered_pre)
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
         if (!lowered_post)
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
         if (lowered_pre && lowered_post &&
             config_.moe.routed_expert_plan &&
-            hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan))
+            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) || mapped_cuda_overlay))
             graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
         return;
     }
