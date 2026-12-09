@@ -393,6 +393,7 @@ if(HAVE_CUDA)
         # Eight independent objects expose real Ninja parallelism; the dispatch
         # TU preserves the single public ABI and contains no device templates.
         kernels/cuda/gemm/CUDANativeQuantisedGemvDispatch.cu
+        kernels/cuda/gemm/CUDALMHeadShadowScreen.cu
         kernels/cuda/gemm/CUDANativeQuantisedGemvDispatchHeuristic.cpp
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard0.cu
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard1.cu

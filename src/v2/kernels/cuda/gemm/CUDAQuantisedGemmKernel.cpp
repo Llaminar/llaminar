@@ -51,6 +51,7 @@
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "CUDAQuantisedGemmKernel.h"
+#include "kernels/cuda/gemm/CUDALMHeadShadowScreen.h"
 #include "kernels/common/HCDownProjectionInput.h"
 #include "kernels/common/HCBranchNormSingleQ8Publication.h"
 #include "kernels/common/GPUQ8ResidualNative.h"
@@ -4628,6 +4629,286 @@ namespace llaminar2
 
             LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Fused Q6_K argmax launch failed");
             return FusedShardLocalArgmaxStatus::Error;
+        }
+
+        std::optional<LMHeadShadowSourceDescriptor>
+        CUDAQuantisedGemmKernel::queryLMHeadShadowSource()
+        {
+            ensureWeightsConverted();
+            if (!impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                N_ == 0 || K_ == 0 ||
+                N_ > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                K_ > static_cast<size_t>(std::numeric_limits<int>::max()))
+            {
+                return std::nullopt;
+            }
+
+            const auto planes = impl_->nativeMetadataPlanes();
+            LMHeadShadowSourceDescriptor desc{};
+            desc.N = static_cast<int>(N_);
+            desc.K = static_cast<int>(K_);
+            desc.native_codebook_id = impl_->native_codebook_id;
+            desc.arithmetic_policy_codebook_id =
+                impl_->native_source_identity.present
+                    ? canonicalDeviceVnniCodebookId(impl_->native_source_identity.codebook_id)
+                    : impl_->native_codebook_id;
+            desc.native_metadata_layout = impl_->native_metadata_layout;
+            desc.native_meta_coded = planes.coded();
+            desc.superblock_phase = planes.superblock_phase;
+            desc.code_bit_shift = planes.code_bit_shift;
+
+            if (desc.native_codebook_id == kLMHeadShadowCodebookQ6_K && !planes.secondary)
+                return std::nullopt;
+            if (!desc.eligible() || !canUseNativeQuantisedBlockwise(impl_.get(), 1, desc.K))
+                return std::nullopt;
+            return desc;
+        }
+
+        bool CUDAQuantisedGemmKernel::buildLMHeadShadowWeights(
+            const LMHeadShadowMutableDeviceView &dst_view,
+            void *stream)
+        {
+            if (!stream)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::buildLMHeadShadowWeights] Requires an explicit non-null CUDA stream");
+                return false;
+            }
+            ensureWeightsConverted();
+            if (!impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::buildLMHeadShadowWeights] Missing prepared NativeQuantised weights");
+                return false;
+            }
+            if (!dst_view.asConstView().valid() ||
+                static_cast<size_t>(dst_view.N) != N_ ||
+                static_cast<size_t>(dst_view.K) != K_ ||
+                dst_view.native_codebook_id != impl_->native_codebook_id)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::buildLMHeadShadowWeights] Destination shadow view mismatches kernel geometry/codebook");
+                return false;
+            }
+            return cudaLMHeadShadow_buildWeights(
+                impl_->d_weights_native_quantised,
+                impl_->nativeMetadataPlanes(),
+                dst_view,
+                cuda_device_id_,
+                stream);
+        }
+
+        LMHeadShadowLaunchStatus CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed(
+            const TensorBase *hidden_states,
+            TensorBase *seed_pair_out,
+            int n,
+            int k,
+            int activation_row_offset,
+            int vocab_offset,
+            const TensorBase *bias,
+            const LMHeadShadowDeviceView &shadow,
+            const LMHeadShadowLaunchWorkspace &ws,
+            DeviceWorkspaceManager *workspace)
+        {
+            void *execution_stream = gpu_stream_;
+            if (!execution_stream)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Requires an explicit non-null CUDA stream");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            DeviceWorkspaceManager *active_ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (active_ws && active_ws != workspace_)
+                workspace_ = active_ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (active_ws && active_ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (active_ws && active_ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!hidden_states || !seed_pair_out ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                activation_row_offset < 0 || vocab_offset < 0 ||
+                !shadow.valid() || !ws.valid())
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Invalid arguments");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            if (hidden_states->native_type() != TensorType::FP32 ||
+                seed_pair_out->native_type() != TensorType::FP32)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Requires FP32 hidden and seed_pair tensors");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            const size_t need_input_bytes =
+                (static_cast<size_t>(activation_row_offset) + 1u) * static_cast<size_t>(k) * sizeof(float);
+            if (hidden_states->size_bytes() < need_input_bytes ||
+                seed_pair_out->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Tensor storage smaller than declared geometry");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            ensureWeightsConverted();
+            if (bias != nullptr ||
+                countedVerifierRows(1) ||
+                explicitSmallMVerifierScopeActive() ||
+                !impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                shadow.N != n || shadow.K != k ||
+                shadow.native_codebook_id != impl_->native_codebook_id ||
+                !canUseNativeQuantisedBlockwise(impl_.get(), 1, k))
+            {
+                return LMHeadShadowLaunchStatus::Ineligible;
+            }
+
+            const DeviceId target_device = DeviceId::cuda(cuda_device_id_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(hidden_states), target_device, execution_stream);
+            TransferEngine::requireDeviceOutput(seed_pair_out, target_device, execution_stream);
+
+            const float *d_input = static_cast<const float *>(hidden_states->gpu_data_ptr());
+            float *d_seed_pair = static_cast<float *>(seed_pair_out->gpu_data_ptr());
+            if (!d_input || !d_seed_pair)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Missing device storage for hidden or seed pair");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            if (activation_row_offset > 0)
+                d_input += static_cast<size_t>(activation_row_offset) * static_cast<size_t>(k);
+
+            if (!cudaQuantGemm_quantizeActivationsBlockwiseScoped(
+                    d_input, ws.d_A_int8, ws.d_scales_A_blockwise, 1, k,
+                    cuda_device_id_, execution_stream))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Activation quantization failed");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            const int launch_rc = cudaLMHeadShadow_pass1AndSeed1(
+                ws.d_A_int8,
+                ws.d_scales_A_blockwise,
+                shadow,
+                ws,
+                vocab_offset,
+                d_seed_pair,
+                cuda_device_id_,
+                execution_stream);
+            if (launch_rc == 1)
+            {
+                publishCUDATensorWrite(*seed_pair_out, cuda_device_id_, execution_stream);
+                return LMHeadShadowLaunchStatus::Launched;
+            }
+            if (launch_rc == 0)
+                return LMHeadShadowLaunchStatus::Ineligible;
+
+            LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Pass 1 / Seed 1 launch failed");
+            return LMHeadShadowLaunchStatus::Error;
+        }
+
+        LMHeadShadowLaunchStatus CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine(
+            const TensorBase *gathered_seed_pairs,
+            TensorBase *final_pair_out,
+            int n,
+            int k,
+            int seed_participants,
+            int gather_offset_floats,
+            int vocab_offset,
+            const LMHeadShadowDeviceView &shadow,
+            const LMHeadShadowLaunchWorkspace &ws,
+            DeviceWorkspaceManager *workspace)
+        {
+            void *execution_stream = gpu_stream_;
+            if (!execution_stream)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Requires an explicit non-null CUDA stream");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            DeviceWorkspaceManager *active_ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (active_ws && active_ws != workspace_)
+                workspace_ = active_ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (active_ws && active_ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (active_ws && active_ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!gathered_seed_pairs || !final_pair_out ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                seed_participants < 1 || gather_offset_floats < 0 || vocab_offset < 0 ||
+                !shadow.valid() || !ws.valid())
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Invalid arguments");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            if (gathered_seed_pairs->native_type() != TensorType::FP32 ||
+                final_pair_out->native_type() != TensorType::FP32)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Requires FP32 seed/output tensors");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            const size_t need_seed_bytes =
+                (static_cast<size_t>(gather_offset_floats) +
+                 2u * static_cast<size_t>(seed_participants)) *
+                sizeof(float);
+            if (gathered_seed_pairs->size_bytes() < need_seed_bytes ||
+                final_pair_out->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Tensor storage smaller than declared geometry");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            ensureWeightsConverted();
+            if (countedVerifierRows(1) ||
+                explicitSmallMVerifierScopeActive() ||
+                !impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                shadow.N != n || shadow.K != k ||
+                shadow.native_codebook_id != impl_->native_codebook_id ||
+                !canUseNativeQuantisedBlockwise(impl_.get(), 1, k))
+            {
+                return LMHeadShadowLaunchStatus::Ineligible;
+            }
+
+            const DeviceId target_device = DeviceId::cuda(cuda_device_id_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(gathered_seed_pairs), target_device, execution_stream);
+            TransferEngine::requireDeviceOutput(final_pair_out, target_device, execution_stream);
+
+            const float *d_gathered_seeds = static_cast<const float *>(gathered_seed_pairs->gpu_data_ptr());
+            float *d_final_pair = static_cast<float *>(final_pair_out->gpu_data_ptr());
+            if (!d_gathered_seeds || !d_final_pair)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Missing device storage for seed/output pair");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            const int launch_rc = cudaLMHeadShadow_compactAndRefine(
+                ws.d_A_int8,
+                ws.d_scales_A_blockwise,
+                d_gathered_seeds,
+                seed_participants,
+                gather_offset_floats,
+                shadow,
+                ws,
+                vocab_offset,
+                d_final_pair,
+                cuda_device_id_,
+                execution_stream);
+            if (launch_rc == 1)
+            {
+                publishCUDATensorWrite(*final_pair_out, cuda_device_id_, execution_stream);
+                return LMHeadShadowLaunchStatus::Launched;
+            }
+            if (launch_rc == 0)
+                return LMHeadShadowLaunchStatus::Ineligible;
+
+            LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Compact / Pass 2 launch failed");
+            return LMHeadShadowLaunchStatus::Error;
         }
 
         bool CUDAQuantisedGemmKernel::multiply_fp32_to_fp32(

@@ -88,4 +88,20 @@ if(HAVE_CUDA)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAMappedOverlayPrefillHCFFNReplay)
         endif()
     endif()
+
+    add_executable(v2_integration_cuda_lmhead_shadow_screen_replay
+        integration/kernels/cuda/Test__CUDALMHeadShadowScreenReplay.cpp)
+    if(TARGET v2_integration_cuda_lmhead_shadow_screen_replay)
+        target_link_libraries(v2_integration_cuda_lmhead_shadow_screen_replay
+            PRIVATE llaminar2_core GTest::gtest GTest::gtest_main CUDA::cudart)
+        v2_test_device_scope(v2_integration_cuda_lmhead_shadow_screen_replay FullInventory)
+        add_v2_test(V2_Integration_CUDALMHeadShadowScreenReplay
+            COMMAND $<TARGET_FILE:v2_integration_cuda_lmhead_shadow_screen_replay>
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;LMHead;NativeQuantised;Replay;Regression;Devices1"
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
+        if(TEST V2_Integration_CUDALMHeadShadowScreenReplay)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDALMHeadShadowScreenReplay)
+        endif()
+    endif()
 endif()

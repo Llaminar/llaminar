@@ -40,6 +40,8 @@
 #pragma once
 
 #include "CUDAWeightPacker.h"
+#include <optional>
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "tensors/TensorKernels.h"
 #include "tensors/BlockStructures.h"
 #include "interfaces/IWorkspaceConsumer.h"
@@ -102,7 +104,10 @@ namespace llaminar2
          * - Activation quantization: Per-row symmetric, fused with GEMM launch
          */
 
-        class CUDAQuantisedGemmKernel : public ITensorGemm, public IWorkspaceConsumer
+        class CUDAQuantisedGemmKernel
+            : public ITensorGemm,
+              public IWorkspaceConsumer,
+              public ILMHeadShadowProvider
         {
         public:
             struct Impl; // Forward declaration for PIMPL (definition in .cpp)
@@ -313,6 +318,40 @@ namespace llaminar2
                 int partial_capacity,
                 uint32_t *completion_counter_device,
                 DeviceWorkspaceManager *workspace);
+
+            // =========================================================================
+            // Track 70 Certified Q4_0_L2opt M=1 LMHead Shadow Screen (ILMHeadShadowProvider)
+            // =========================================================================
+
+            [[nodiscard]] std::optional<LMHeadShadowSourceDescriptor> queryLMHeadShadowSource() override;
+
+            bool buildLMHeadShadowWeights(
+                const LMHeadShadowMutableDeviceView &dst_view,
+                void *stream) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowScreenAndSeed(
+                const TensorBase *hidden_states,
+                TensorBase *seed_pair_out,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowCompactAndRefine(
+                const TensorBase *gathered_seed_pairs,
+                TensorBase *final_pair_out,
+                int n,
+                int k,
+                int seed_participants,
+                int gather_offset_floats,
+                int vocab_offset,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
 
             bool supports_fused_projection() const override { return true; }
 
