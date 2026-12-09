@@ -2583,7 +2583,7 @@ namespace
     // Phase 3: Fused HC Up (Two-Term Q8) + ResidualRead + SingleQ8(mixed)
     // Eliminates 20.97MB normalized_out write + 41.94MB read_logits_out R+W + P3b barrier!
     // =========================================================================
-    template <bool GeneralCodebooks, bool ShortChunk>
+    template <bool GeneralCodebooks, bool ShortChunk, bool AllowHcUp4 = ShortChunk>
     __device__ __forceinline__ bool phase3FusedHCUpReadQ8(
         const PrefillQSAPreInvocation &inv,
         PrefillQSAShared &smem,
@@ -2619,9 +2619,10 @@ namespace
         (void)decoder;
 #endif
 
-        // ShortChunk fast path: Q8_0 32x32 4-branch (2x tiles = 240 on M=83, 10 barriers vs 20,
-        // zero sMix LDS, 16-lane butterfly Q8_0 over exact 32-col block, 0B spills, 0-ULP exact!)
-        if constexpr (ShortChunk)
+        // ShortChunk fast path: Q8_0 32x32 4-branch (1 wave <= 160 tiles for live_rows <= 64,
+        // 10 barriers vs 20, zero sMix LDS; for live_rows > 64 use 64x64 1-wave = 160 tiles!).
+        if constexpr (AllowHcUp4)
+        if (live_rows <= 64)
         {
             constexpr int Rows = 32, Cols = 32, Words = 8;
             const unsigned uH = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(H));
@@ -4381,6 +4382,55 @@ namespace
     }
 #endif
 
+    /**
+     * @brief Compute a disjoint Overlay-B byte offset for direct-KV FP32 K/V staging (0 = unavailable).
+     *
+     * Runs independently in Phase 4 and Phase 5 so zero staging pointers remain live across
+     * the Phase 4 indexer/reduce region (preserving S <= 100, PRIV = 0 on gfx906).
+     * Reserves the upper bound of active indexer split-K partials first so K/V staging never
+     * overlaps either qsa_key or qsa_query partials at any context length (PF595..PF64K+).
+     */
+    template <bool StageKOnly>
+    __device__ __forceinline__ std::size_t computeOverlayBKVStageOffset(
+        const PrefillQSAPreInvocation &inv, int live_rows) noexcept
+    {
+        if (!inv.direct_fp16_kv_only) return 0u;
+        const int prefix = __builtin_amdgcn_readfirstlane(inv.replay_out->prefix_tokens);
+        int key_rows = live_rows;
+        if (inv.prepool_qsa_keys &&
+            inv.qsa_key.encoding != WeightEncoding::NativeQuantised &&
+            inv.qsa_key.encoding != WeightEncoding::Absent)
+        {
+            const int p_rem = prefix & 3;
+            const int lead = min(live_rows, (4 - p_rem) & 3);
+            const int rem = live_rows - lead;
+            key_rows = __builtin_amdgcn_readfirstlane(lead + (rem >> 2) + (rem & 3));
+        }
+        const int k_tiles16 = inv.hidden >> 4;
+        const int key_sk_ub = (inv.qsa_key.encoding != WeightEncoding::NativeQuantised &&
+                               inv.qsa_key.encoding != WeightEncoding::Absent)
+            ? selectIndexerSplitK(key_rows, inv.qsa_key.n, k_tiles16) : 0;
+        const bool run_qry = (inv.qsa_query.encoding != WeightEncoding::Absent && inv.qsa_query_out != nullptr) &&
+            (!inv.qsa_query_ranking_only ||
+             (prefix + live_rows) > llaminar2::qwen4exp::QwenSparseFirstRankingLogicalRow);
+        const int qry_sk_ub = (run_qry && inv.qsa_query.encoding != WeightEncoding::NativeQuantised)
+            ? selectIndexerSplitK(live_rows, inv.qsa_query.n, k_tiles16) : 0;
+        const int q_rows = inv.terminal_row_only ? 1 : live_rows;
+        const std::size_t key_bytes = (key_sk_ub > 1)
+            ? static_cast<std::size_t>(key_sk_ub) * static_cast<std::size_t>(key_rows) *
+              static_cast<std::size_t>(inv.qsa_key.n) * sizeof(float) : 0u;
+        const std::size_t qry_bytes = (qry_sk_ub > 1)
+            ? static_cast<std::size_t>(qry_sk_ub) * static_cast<std::size_t>(q_rows) *
+              static_cast<std::size_t>(inv.qsa_query.n) * sizeof(float) : 0u;
+        const std::size_t idx_res = align64(key_bytes > qry_bytes ? key_bytes : qry_bytes);
+        const std::size_t off = static_cast<std::size_t>(inv.scratch_off[kPreOffIdxPartials]) + idx_res;
+        const std::size_t k_bytes = align64(static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.wk.n) * sizeof(float));
+        const std::size_t v_bytes = StageKOnly ? 0u
+            : align64(static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.wv.n) * sizeof(float));
+        return (off + k_bytes + v_bytes <= inv.scratch_bytes) ? off : 0u;
+    }
+
+    template <bool StageKOnly>
     __device__ __forceinline__ void phase5QKNormRoPEKVAppend(
         const PrefillQSAPreInvocation &inv,
         int live_rows)
@@ -4392,7 +4442,14 @@ namespace
         const int old_head = __builtin_amdgcn_readfirstlane((origin + prefix) % cap);
         const int n_q = __builtin_amdgcn_readfirstlane(inv.local_q_heads);
         const int n_kv = __builtin_amdgcn_readfirstlane(inv.local_kv_heads);
-        const bool direct_kv = (__builtin_amdgcn_readfirstlane(inv.direct_fp16_kv_only ? 1 : 0) != 0);
+        const std::size_t kv_stage_off = computeOverlayBKVStageOffset<StageKOnly>(inv, live_rows);
+        const bool staged_kv = (kv_stage_off != 0u);
+        const float *const k_stage_ptr = staged_kv
+            ? reinterpret_cast<const float *>(static_cast<const std::uint8_t *>(inv.scratch) + kv_stage_off) : nullptr;
+        const std::size_t kv_k_bytes = align64(static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.wk.n) * sizeof(float));
+        const float *const v_stage_ptr = (staged_kv && !StageKOnly)
+            ? reinterpret_cast<const float *>(static_cast<const std::uint8_t *>(inv.scratch) + kv_stage_off + kv_k_bytes) : nullptr;
+        const bool direct_kv = (__builtin_amdgcn_readfirstlane(inv.direct_fp16_kv_only ? 1 : 0) != 0) && !staged_kv;
         const bool term_only = (__builtin_amdgcn_readfirstlane(inv.terminal_row_only ? 1 : 0) != 0);
         const int heads_per_row = __builtin_amdgcn_readfirstlane(direct_kv ? n_q : (n_q + n_kv));
         const int total_head_tasks = __builtin_amdgcn_readfirstlane(
@@ -4444,13 +4501,12 @@ namespace
             {
                 const int kv_h = h - n_q;
                 const std::size_t kv_off = (static_cast<std::size_t>(row) * n_kv + kv_h) * kHeadDim;
-                auto *k4 = reinterpret_cast<float4 *>(inv.K + kv_off);
-                const auto *v4 = reinterpret_cast<const float4 *>(inv.V + kv_off);
+                const auto *k4_in = reinterpret_cast<const float4 *>((staged_kv ? k_stage_ptr : inv.K) + kv_off);
                 const float4 kv = wave64NormAndRoPE256(
-                    k4[lane], inv.k_norm_gamma, inv.qk_norm_eps,
+                    k4_in[lane], inv.k_norm_gamma, inv.qk_norm_eps,
                     !inv.skip_k_rope, pos, rotary_dim, inv_freq, lane);
-                const float4 vv = v4[lane];
-                k4[lane] = kv;
+                if (!staged_kv)
+                    reinterpret_cast<float4 *>(inv.K + kv_off)[lane] = kv;
 
                 const int ring_slot = (old_head + row) % cap;
                 const std::size_t byte_off =
@@ -4460,13 +4516,18 @@ namespace
                 const f16x4 kh{
                     static_cast<_Float16>(kv.x), static_cast<_Float16>(kv.y),
                     static_cast<_Float16>(kv.z), static_cast<_Float16>(kv.w)};
-                const f16x4 vh{
-                    static_cast<_Float16>(vv.x), static_cast<_Float16>(vv.y),
-                    static_cast<_Float16>(vv.z), static_cast<_Float16>(vv.w)};
                 __builtin_nontemporal_store(
                     kh, reinterpret_cast<f16x4 *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off) + lane);
-                __builtin_nontemporal_store(
-                    vh, reinterpret_cast<f16x4 *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off) + lane);
+                if (!staged_kv || !StageKOnly)
+                {
+                    const auto *v4 = reinterpret_cast<const float4 *>((staged_kv ? v_stage_ptr : inv.V) + kv_off);
+                    const float4 vv = v4[lane];
+                    const f16x4 vh{
+                        static_cast<_Float16>(vv.x), static_cast<_Float16>(vv.y),
+                        static_cast<_Float16>(vv.z), static_cast<_Float16>(vv.w)};
+                    __builtin_nontemporal_store(
+                        vh, reinterpret_cast<f16x4 *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off) + lane);
+                }
             }
         }
 #else
@@ -4480,10 +4541,11 @@ namespace
             const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
             const bool is_q = (h < n_q);
             const int kv_h = h - n_q;
-            float *src = is_q
+            const std::size_t kv_off = (static_cast<std::size_t>(row) * n_kv + kv_h) * kHeadDim;
+            const float *src_in = is_q
                 ? (inv.Q + (static_cast<std::size_t>(row) * n_q + h) * kHeadDim)
-                : (inv.K + (static_cast<std::size_t>(row) * n_kv + kv_h) * kHeadDim);
-            float val = src[tid];
+                : ((staged_kv ? k_stage_ptr : inv.K) + kv_off);
+            float val = src_in[tid];
             const float *gamma = is_q ? inv.q_norm_gamma : inv.k_norm_gamma;
             if (gamma)
             {
@@ -4510,16 +4572,21 @@ namespace
                 }
                 __syncthreads();
             }
-            src[tid] = val;
-            if (!is_q)
+            if (is_q)
+                inv.Q[(static_cast<std::size_t>(row) * n_q + h) * kHeadDim + tid] = val;
+            else
             {
-                const float vv = inv.V[(static_cast<std::size_t>(row) * n_kv + kv_h) * kHeadDim + tid];
+                if (!staged_kv) inv.K[kv_off + tid] = val;
                 const int ring_slot = (old_head + row) % cap;
                 const std::size_t byte_off =
                     static_cast<std::size_t>(ring_slot) * inv.kv_token_stride_bytes +
                     static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
                 reinterpret_cast<_Float16 *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off)[tid] = static_cast<_Float16>(val);
-                reinterpret_cast<_Float16 *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off)[tid] = static_cast<_Float16>(vv);
+                if (!staged_kv || !StageKOnly)
+                {
+                    const float vv = (staged_kv ? v_stage_ptr : inv.V)[kv_off + tid];
+                    reinterpret_cast<_Float16 *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off)[tid] = static_cast<_Float16>(vv);
+                }
             }
         }
 #endif
@@ -4636,7 +4703,8 @@ namespace
         constexpr unsigned kMixedPadBlocks = (!ShortChunk && Mode != detail::QSAKernelMode::General) ? 2u : 0u;
         {
             QSADecoder decoder = makeQSADecoder(inv.iq_tables);
-            const bool fused_done = phase3FusedHCUpReadQ8<GeneralCodebooks, ShortChunk>(inv, smem, decoder, live_rows,
+            const bool fused_done = phase3FusedHCUpReadQ8<GeneralCodebooks, ShortChunk,
+                ShortChunk && (Mode == detail::QSAKernelMode::Q8Only)>(inv, smem, decoder, live_rows,
                 reinterpret_cast<const int8_t *>(sp(kPreOffDownP)), reinterpret_cast<const float *>(sp(kPreOffDownPs)),
                 reinterpret_cast<const int8_t *>(sp(kPreOffDownR)), reinterpret_cast<const float *>(sp(kPreOffDownRs)),
                 inv_rms_buf,
@@ -4678,6 +4746,16 @@ namespace
                 return __builtin_amdgcn_readfirstlane((kv_origin + kv_prefix) % kv_cap);
             };
             int qkv_tiles = 0;
+            constexpr bool kStageKOnly = (Mode == detail::QSAKernelMode::Q8Only);
+            const std::size_t kv_stage_off = (!GeneralCodebooks)
+                ? computeOverlayBKVStageOffset<kStageKOnly>(inv, live_rows) : 0u;
+            const bool use_staged_kv = (kv_stage_off != 0u);
+            const std::size_t kv_k_bytes = align64(static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.wk.n) * sizeof(float));
+            float *const k_stage_ptr = use_staged_kv
+                ? reinterpret_cast<float *>(static_cast<std::uint8_t *>(inv.scratch) + kv_stage_off) : nullptr;
+            float *const v_stage_ptr = (use_staged_kv && !kStageKOnly)
+                ? reinterpret_cast<float *>(static_cast<std::uint8_t *>(inv.scratch) + kv_stage_off + kv_k_bytes) : nullptr;
+            const bool run_direct_kv_16x256 = inv.direct_fp16_kv_only && !use_staged_kv;
 
             int p4_tile = static_cast<int>(blockIdx.x);
             void *p4_dyn_s = (!ShortChunk && !GeneralCodebooks) ? inv.scratch : nullptr;
@@ -4690,7 +4768,21 @@ namespace
                 phaseQ8GemmDispatch<true, ShortChunk, false, true>(smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
                     q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, q_row_cap, nullptr, 0,
                     mixed_bpr_stride, p4_dyn_s, 0u, p4_carry_p);
-                if (inv.direct_fp16_kv_only)
+                if (use_staged_kv)
+                {
+                    const int kv_old_head = computeDirectKvOldHead();
+                    const int k_tiles_eff = ShortChunk ? (((live_rows + 63) >> 6) * ((inv.wk.n + 63) >> 6)) : k_tiles;
+                    phaseQ8GemmDispatch<false, false>(smem, mixed_q8, mixed_scales, inv.wk.quantised,
+                        k_stage_ptr, nullptr, live_rows, inv.wk.n, inv.hidden, 1, q_tiles, q_tiles + k_tiles_eff,
+                        live_rows, nullptr, 0, mixed_bpr_stride, p4_dyn_s, 0u, p4_carry_p);
+                    phaseQ8GemmDispatch<false, ShortChunk, true>(smem, mixed_q8, mixed_scales, inv.wv.quantised,
+                        nullptr, nullptr, live_rows, inv.wv.n, inv.hidden, 1,
+                        q_tiles + k_tiles_eff, q_tiles + k_tiles_eff + v_tiles,
+                        inv.row_capacity, &inv, kv_old_head, mixed_bpr_stride,
+                        p4_dyn_s, 0u, p4_carry_p);
+                    qkv_tiles = q_tiles + k_tiles_eff + v_tiles;
+                }
+                else if (run_direct_kv_16x256)
                 {
                     const int kv_old_head = computeDirectKvOldHead();
                     const int kv_direct_tiles = __builtin_amdgcn_readfirstlane(((live_rows + 15) >> 4) * inv.local_kv_heads);
@@ -4718,35 +4810,60 @@ namespace
             else if constexpr (Mode == detail::QSAKernelMode::Q6Fast)
             {
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q6K) && LLAMINAR_PREFILL_QSA_ENABLE_Q6K
-                // Single rolled Q6_K loop (Wq split-Q/gate, plus staged Wk/Wv when !direct_fp16_kv_only): 1 inlined copy -> 0B spills!
-                #pragma unroll 1
-                for (int pi = 0; pi < 3; ++pi)
+                // Single rolled Q6_K loop (Wq split-Q/gate, plus staged Wk/Wv): keep tile bounds inside
+                // the LongChunk loop to minimize live SGPRs across phaseQSAQ6KGemm64x64Dyn -> PRIV=0!
+                if constexpr (ShortChunk)
                 {
-                    if (inv.direct_fp16_kv_only && pi > 0) break;
                     const int qt = q_mTiles * ((inv.wq.n + 63) >> 6);
-                    const int kt = mTiles * ((inv.wk.n + 63) >> 6);
-                    const int vt = mTiles * ((inv.wv.n + 63) >> 6);
-                    const auto &op = (pi == 0) ? inv.wq : ((pi == 1) ? inv.wk : inv.wv);
-                    const int8_t *a_p = (pi == 0) ? q_mixed_q8 : mixed_q8;
-                    const float *a_s = (pi == 0) ? q_mixed_scales : mixed_scales;
-                    float *dst = (pi == 0) ? q_dst : ((pi == 1) ? inv.K : inv.V);
-                    float *gate = (pi == 0) ? gate_dst : nullptr;
-                    const int mr = (pi == 0) ? q_rows : live_rows;
-                    const int rcap = (pi == 0) ? q_row_cap : inv.row_capacity;
-                    const int tb = (pi == 0) ? 0 : ((pi == 1) ? qt : (qt + kt));
-                    const int te = (pi == 0) ? qt : ((pi == 1) ? (qt + kt) : (qt + kt + vt));
-                    if constexpr (ShortChunk)
-                        prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
-                            &smem, a_p, a_s, op.quantised,
-                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
-                    else
+                    prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
+                        &smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
+                        q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, qt, q_row_cap);
+                    if (!run_direct_kv_16x256)
+                    {
+                        const int mT64 = __builtin_amdgcn_readfirstlane((live_rows + 63) >> 6);
+                        const int kt = mT64 * ((inv.wk.n + 63) >> 6);
+                        const int vt = mT64 * ((inv.wv.n + 63) >> 6);
+                        #pragma unroll 1
+                        for (int pi = 1; pi < 3; ++pi)
+                        {
+                            const auto &op = (pi == 1) ? inv.wk : inv.wv;
+                            float *dst = (pi == 1) ? (use_staged_kv ? k_stage_ptr : inv.K) : (use_staged_kv ? v_stage_ptr : inv.V);
+                            const int rcap = use_staged_kv ? live_rows : inv.row_capacity;
+                            const int tb = (pi == 1) ? qt : (qt + kt);
+                            const int te = (pi == 1) ? (qt + kt) : (qt + kt + vt);
+                            phaseQSAQ6KGemm64x64Dyn<false>(
+                                &smem, mixed_q8, mixed_scales, op.quantised,
+                                dst, nullptr, live_rows, op.n, inv.hidden, 1, tb, te, rcap,
+                                -1, -1, nullptr, 0u, nullptr, mixed_bpr_stride, false);
+                        }
+                    }
+                }
+                else
+                {
+                    #pragma unroll 1
+                    for (int pi = 0; pi < 3; ++pi)
+                    {
+                        if (run_direct_kv_16x256 && pi > 0) break;
+                        const int qt = q_mTiles * ((inv.wq.n + 63) >> 6);
+                        const int kt = mTiles * ((inv.wk.n + 63) >> 6);
+                        const int vt = mTiles * ((inv.wv.n + 63) >> 6);
+                        const auto &op = (pi == 0) ? inv.wq : ((pi == 1) ? inv.wk : inv.wv);
+                        const int8_t *a_p = (pi == 0) ? q_mixed_q8 : mixed_q8;
+                        const float *a_s = (pi == 0) ? q_mixed_scales : mixed_scales;
+                        float *dst = (pi == 0) ? q_dst : ((pi == 1) ? (use_staged_kv ? k_stage_ptr : inv.K) : (use_staged_kv ? v_stage_ptr : inv.V));
+                        float *gate = (pi == 0) ? gate_dst : nullptr;
+                        const int mr = (pi == 0) ? q_rows : live_rows;
+                        const int rcap = (pi == 0) ? q_row_cap : (use_staged_kv ? live_rows : inv.row_capacity);
+                        const int tb = (pi == 0) ? 0 : ((pi == 1) ? qt : (qt + kt));
+                        const int te = (pi == 0) ? qt : ((pi == 1) ? (qt + kt) : (qt + kt + vt));
                         phaseQSAQ6KGemm64x64Dyn<false>(
                             &smem, a_p, a_s, op.quantised,
                             dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap,
                             -1, -1, inv.scratch, 0u, &p4_tile, mixed_bpr_stride, pi == 0);
+                    }
                 }
                 const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
-                if (inv.direct_fp16_kv_only)
+                if (run_direct_kv_16x256)
                 {
                     const int kv_old_head = computeDirectKvOldHead();
                     const int kv_direct_tiles = __builtin_amdgcn_readfirstlane(((live_rows + 15) >> 4) * inv.local_kv_heads);
@@ -4763,7 +4880,8 @@ namespace
                 }
                 else
                 {
-                    qkv_tiles = q_tiles + mTiles * (((inv.wk.n + 63) >> 6) + ((inv.wv.n + 63) >> 6));
+                    const int kv_mT = ShortChunk ? __builtin_amdgcn_readfirstlane((live_rows + 63) >> 6) : mTiles;
+                    qkv_tiles = q_tiles + kv_mT * (((inv.wk.n + 63) >> 6) + ((inv.wv.n + 63) >> 6));
                 }
 #endif
             }
@@ -4771,34 +4889,58 @@ namespace
             {
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q45K) && LLAMINAR_PREFILL_QSA_ENABLE_Q45K
                 constexpr int kCB = (Mode == detail::QSAKernelMode::Q5Fast) ? 7 : 5;
-                #pragma unroll 1
-                for (int pi = 0; pi < 3; ++pi)
+                if constexpr (ShortChunk)
                 {
-                    if (inv.direct_fp16_kv_only && pi > 0) break;
                     const int qt = q_mTiles * ((inv.wq.n + 63) >> 6);
-                    const int kt = mTiles * ((inv.wk.n + 63) >> 6);
-                    const int vt = mTiles * ((inv.wv.n + 63) >> 6);
-                    const auto &op = (pi == 0) ? inv.wq : ((pi == 1) ? inv.wk : inv.wv);
-                    const int8_t *a_p = (pi == 0) ? q_mixed_q8 : mixed_q8;
-                    const float *a_s = (pi == 0) ? q_mixed_scales : mixed_scales;
-                    float *dst = (pi == 0) ? q_dst : ((pi == 1) ? inv.K : inv.V);
-                    float *gate = (pi == 0) ? gate_dst : nullptr;
-                    const int mr = (pi == 0) ? q_rows : live_rows;
-                    const int rcap = (pi == 0) ? q_row_cap : inv.row_capacity;
-                    const int tb = (pi == 0) ? 0 : ((pi == 1) ? qt : (qt + kt));
-                    const int te = (pi == 0) ? qt : ((pi == 1) ? (qt + kt) : (qt + kt + vt));
-                    if constexpr (ShortChunk)
-                        prefill_fast_dense::phaseFastDenseGemm32x64K2<kCB, false>(
-                            &smem, a_p, a_s, op.quantised,
-                            dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap);
-                    else
+                    prefill_fast_dense::phaseFastDenseGemm32x64K2<kCB, false>(
+                        &smem, q_mixed_q8, q_mixed_scales, inv.wq.quantised,
+                        q_dst, gate_dst, q_rows, inv.wq.n, inv.hidden, 1, 0, qt, q_row_cap);
+                    if (!run_direct_kv_16x256)
+                    {
+                        const int mT64 = __builtin_amdgcn_readfirstlane((live_rows + 63) >> 6);
+                        const int kt = mT64 * ((inv.wk.n + 63) >> 6);
+                        const int vt = mT64 * ((inv.wv.n + 63) >> 6);
+                        #pragma unroll 1
+                        for (int pi = 1; pi < 3; ++pi)
+                        {
+                            const auto &op = (pi == 1) ? inv.wk : inv.wv;
+                            float *dst = (pi == 1) ? (use_staged_kv ? k_stage_ptr : inv.K) : (use_staged_kv ? v_stage_ptr : inv.V);
+                            const int rcap = use_staged_kv ? live_rows : inv.row_capacity;
+                            const int tb = (pi == 1) ? qt : (qt + kt);
+                            const int te = (pi == 1) ? (qt + kt) : (qt + kt + vt);
+                            phaseQSAFastDenseGemm64x64Dyn<kCB, false>(
+                                &smem, mixed_q8, mixed_scales, op.quantised,
+                                dst, nullptr, live_rows, op.n, inv.hidden, 1, tb, te, rcap,
+                                nullptr, 0u, nullptr, mixed_bpr_stride, false);
+                        }
+                    }
+                }
+                else
+                {
+                    #pragma unroll 1
+                    for (int pi = 0; pi < 3; ++pi)
+                    {
+                        if (run_direct_kv_16x256 && pi > 0) break;
+                        const int qt = q_mTiles * ((inv.wq.n + 63) >> 6);
+                        const int kt = mTiles * ((inv.wk.n + 63) >> 6);
+                        const int vt = mTiles * ((inv.wv.n + 63) >> 6);
+                        const auto &op = (pi == 0) ? inv.wq : ((pi == 1) ? inv.wk : inv.wv);
+                        const int8_t *a_p = (pi == 0) ? q_mixed_q8 : mixed_q8;
+                        const float *a_s = (pi == 0) ? q_mixed_scales : mixed_scales;
+                        float *dst = (pi == 0) ? q_dst : ((pi == 1) ? (use_staged_kv ? k_stage_ptr : inv.K) : (use_staged_kv ? v_stage_ptr : inv.V));
+                        float *gate = (pi == 0) ? gate_dst : nullptr;
+                        const int mr = (pi == 0) ? q_rows : live_rows;
+                        const int rcap = (pi == 0) ? q_row_cap : (use_staged_kv ? live_rows : inv.row_capacity);
+                        const int tb = (pi == 0) ? 0 : ((pi == 1) ? qt : (qt + kt));
+                        const int te = (pi == 0) ? qt : ((pi == 1) ? (qt + kt) : (qt + kt + vt));
                         phaseQSAFastDenseGemm64x64Dyn<kCB, false>(
                             &smem, a_p, a_s, op.quantised,
                             dst, gate, mr, op.n, inv.hidden, 1, tb, te, rcap,
                             inv.scratch, 0u, &p4_tile, mixed_bpr_stride, pi == 0);
+                    }
                 }
                 const int q_tiles = q_mTiles * ((inv.wq.n + 63) >> 6);
-                if (inv.direct_fp16_kv_only)
+                if (run_direct_kv_16x256)
                 {
                     const int kv_old_head = computeDirectKvOldHead();
                     const int kv_direct_tiles = __builtin_amdgcn_readfirstlane(((live_rows + 15) >> 4) * inv.local_kv_heads);
@@ -4815,7 +4957,8 @@ namespace
                 }
                 else
                 {
-                    qkv_tiles = q_tiles + mTiles * (((inv.wk.n + 63) >> 6) + ((inv.wv.n + 63) >> 6));
+                    const int kv_mT = ShortChunk ? __builtin_amdgcn_readfirstlane((live_rows + 63) >> 6) : mTiles;
+                    qkv_tiles = q_tiles + kv_mT * (((inv.wk.n + 63) >> 6) + ((inv.wv.n + 63) >> 6));
                 }
 #endif
             }
@@ -5061,7 +5204,7 @@ namespace
         }
 
         // Phase 5: Q/K RMSNorm + RoPE + FP16 KV Ring Append + ring_head/cached_tokens advance
-        phase5QKNormRoPEKVAppend(inv, live_rows);
+        phase5QKNormRoPEKVAppend<Mode == detail::QSAKernelMode::Q8Only>(inv, live_rows);
     }
 
     // =========================================================================
