@@ -316,4 +316,18 @@ namespace llaminar2
      *        persistent cooperative megakernel launch with 0-ULP serial-M1 bit-equivalence.
      */
     bool lowerCUDARetainedGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one continuation-root CUDA TieredOverlay Region-2 return path
+     *        (`[early_stage_sparse] -> return_consume_batch -> ordered_reduce -> [shared_expert_gate]`)
+     *        into ONE persistent cooperative `CUDAMappedOverlayReturnFoldGate` megakernel launch.
+     *
+     * Supports both `MainPrefill` (`M = 1..512`, `FixedPoint32Adaptive16` and `FP32`) and
+     * `GroupedMTPVerifier` / `Decode` (`M = 1..16`, `FP32` strict ascending-slot `0-ULP` fold).
+     *
+     * @param graph Participant-local compute graph before preparation.
+     * @param layer_prefix Layer stage-name prefix (e.g. `"layer0_"`).
+     * @return True when the closed Region-2 return+fold+gate region was lowered.
+     */
+    bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
 }

@@ -113,6 +113,10 @@ namespace llaminar2
         std::int32_t producer_participant = -1;
         std::uint32_t route_capacity = 0u;
         std::uint32_t d_model = 0u;
+        /** Optional producer-mapped or direct-P2P root-VRAM shared-expert partial `[max_rows, d_model]`. */
+        float *shared_payload = nullptr;
+        /** Exact mapped source alias for root-side shared-expert reduction when non-P2P. */
+        const float *mapped_shared_payload = nullptr;
 
         /** @return Whether every endpoint pointer and immutable scalar is valid. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool

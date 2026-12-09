@@ -64,7 +64,9 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
         inv.row_capacity, inv.hidden, inv.low_rank, inv.num_experts, inv.top_k,
         inv.routed_intermediate, inv.shared_intermediate, inv.scratch_off,
         &inv.overlay_routed_in_partials);
-    if (inv.row_capacity <= 1 || inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
+    const bool fold_and_combine = (inv.overlay == nullptr);
+    if ((fold_and_combine ? (inv.row_capacity <= 1) : (inv.row_capacity <= 0)) ||
+        inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
         inv.num_experts <= 0 || inv.top_k <= 0 ||
         inv.routed_intermediate <= 0 || (inv.routed_intermediate % 32) != 0 ||
@@ -72,7 +74,7 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
         !inv.trunk_out || !inv.hc_norm_gain || !inv.hc_normalized_out ||
         !inv.hc_raw_down_out || !inv.hc_read_logits_out || !inv.hc_mixed_out ||
         !inv.routing_indices_out || !inv.routing_weights_out ||
-        !inv.route_partials || !inv.combined_out ||
+        !inv.route_partials || (fold_and_combine && !inv.combined_out) ||
         !validOperand(inv.hc_down, inv.low_rank, 4 * inv.hidden, false) ||
         !validOperand(inv.hc_up, 4 * inv.hidden, inv.low_rank, false) ||
         !validOperand(inv.router_weights, inv.num_experts, inv.hidden, true) ||
@@ -82,7 +84,7 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
         throw std::invalid_argument("CUDARetainedPrefillHCFFN received invalid operands or scratch");
     }
     if (inv.shared_intermediate > 0 &&
-        (!inv.shared_output || !inv.shared_gate_inp ||
+        (!inv.shared_output || (fold_and_combine && !inv.shared_gate_inp) ||
          !validOperand(inv.shared_gate, inv.shared_intermediate, inv.hidden, false) ||
          !validOperand(inv.shared_up, inv.shared_intermediate, inv.hidden, false) ||
          !validOperand(inv.shared_down, inv.hidden, inv.shared_intermediate, false)))

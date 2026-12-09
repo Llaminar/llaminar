@@ -490,6 +490,7 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardCompat.cu

@@ -2080,6 +2080,11 @@ namespace llaminar2
 
     bool MoECanonicalRouteReduceStage::execute(IDeviceContext *ctx)
     {
+        if (params_.node_local_shared_expert_output != nullptr)
+        {
+            LOG_ERROR("[MoECanonicalRouteReduceStage] Node-local shared-expert reduction requires fused CUDA Region-1/Region-2 megakernel lowering");
+            return false;
+        }
         const bool uses_node_local_exchange =
             params_.node_local_route_exchange != nullptr;
         if (!validMoENodeLocalRouteOwnership(params_.node_local_route_ownership) ||

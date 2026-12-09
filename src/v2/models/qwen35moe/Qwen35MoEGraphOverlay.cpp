@@ -4028,15 +4028,28 @@ namespace llaminar2
                     captured_overlay_routed_unit_terminal =
                         ordered_reduce_name;
                     if (!has_cpu_ticket_boundary &&
-                        route_transport == MoEOverlayNodeLocalRouteTransport::NativeCollective &&
-                        !captured_continuation_terminal.empty())
+                        !captured_continuation_terminal.empty() &&
+                        (route_transport == MoEOverlayNodeLocalRouteTransport::NativeCollective ||
+                         route_transport == MoEOverlayNodeLocalRouteTransport::MappedSparse))
                     {
-                        captured_overlay_pre_return_terminal =
-                            captured_continuation_terminal;
-                        captured_overlay_first_return_node =
-                            !mapped_activation_return_nodes.empty()
-                                ? mapped_activation_return_nodes.front()
-                                : ordered_reduce_name;
+                        if (route_transport == MoEOverlayNodeLocalRouteTransport::MappedSparse &&
+                            reduce_params.reduction_role !=
+                                MoECanonicalRouteReductionRole::RootOwner)
+                        {
+                            captured_overlay_pre_return_terminal = ordered_reduce_name;
+                            captured_overlay_first_return_node.clear();
+                        }
+                        else
+                        {
+                            captured_overlay_pre_return_terminal =
+                                captured_continuation_terminal;
+                            captured_overlay_first_return_node =
+                                !early_stage_sparse_name.empty()
+                                    ? early_stage_sparse_name
+                                    : (!mapped_activation_return_nodes.empty()
+                                           ? mapped_activation_return_nodes.front()
+                                           : ordered_reduce_name);
+                        }
                     }
                     GraphCaptureWaveContract ordered_reduce_capture_wave{
                         .identity =
@@ -5031,6 +5044,7 @@ namespace llaminar2
                     rebalance_sidebands.empty() && !current_batch_llep_plan_params.has_value();
                 std::unique_ptr<IComputeStage> allreduce_stage;
                 bool installed_reduce_overlap = false;
+                bool fused_shared_into_node_local_route_exchange = false;
                 if (rooted_overlay_shared_reduction)
                 {
                     const auto &publication =
@@ -5043,6 +5057,57 @@ namespace llaminar2
                         throw std::logic_error(
                             "Qwen35 MoE rooted overlay shared reduction has an incomplete participant contract");
                     }
+                    const auto fwd_in = modelForwardInput();
+                    const bool can_fuse_cuda_mapped_shared =
+                        config_.flash_next &&
+                        device.is_cuda() &&
+                        !forwardPhaseAllowsDecodeTopology() &&
+                        fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
+                        (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                         fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
+                        fwd_in.seq_len > 1 &&
+                        fwd_in.batch_size == 1 &&
+                        node_local_route_transport ==
+                            MoEOverlayNodeLocalRouteTransport::MappedSparse &&
+                        config_.moe.node_local_route_exchange != nullptr &&
+                        !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+                        rebalance_sidebands.empty() &&
+                        !current_batch_llep_plan_params.has_value() &&
+                        shared_device == device &&
+                        !shared_ffn_serialized_after_ffn_terminal &&
+                        !captured_overlay_routed_unit_terminal.empty() &&
+                        batch_size == 1 &&
+                        total_tokens >= 1;
+                    if (can_fuse_cuda_mapped_shared)
+                    {
+                        if (auto *ordered_node = graph.getNode(captured_overlay_routed_unit_terminal))
+                        {
+                            if (const auto *ordered_stage =
+                                    dynamic_cast<const MoECanonicalRouteReduceStage *>(ordered_node->stage.get());
+                                ordered_stage &&
+                                ordered_stage->params().node_local_route_exchange != nullptr)
+                            {
+                                auto updated_params = ordered_stage->params();
+                                updated_params.node_local_shared_expert_output = shared_output;
+                                updated_params.node_local_shared_expert_output_buffer_id =
+                                    buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
+                                const bool is_root_role =
+                                    updated_params.reduction_role ==
+                                    MoECanonicalRouteReductionRole::RootOwner;
+                                ordered_node->stage =
+                                    ComputeStageFactory::createMoECanonicalRouteReduce(
+                                        std::move(updated_params));
+                                graph.addDependency(
+                                    captured_overlay_routed_unit_terminal,
+                                    prefix + "shared_expert_ffn");
+                                if (!is_root_role)
+                                    shared_ffn_last = captured_overlay_routed_unit_terminal;
+                                fused_shared_into_node_local_route_exchange = true;
+                            }
+                        }
+                    }
+                    if (!fused_shared_into_node_local_route_exchange)
+                    {
                     TPLocalRootedCollectiveStage::Params reduce_params;
                     reduce_params.device_id = shared_device;
                     reduce_params.tp_ctx = local_tp_ctx;
@@ -5061,6 +5126,7 @@ namespace llaminar2
                     reduce_params.sideband_workspace_bindings =
                         std::move(rebalance_sidebands);
                     if (canonical_publication_lowering.usesMappedSparseRoutes() &&
+                        captured_overlay_pre_return_terminal.empty() &&
                         publication.capture_rendezvous ==
                             DeferredOverlayCombinedPublication::CaptureRendezvous::NativeFullGraph &&
                         reduce_params.sideband_workspace_bindings.empty())
@@ -5080,6 +5146,7 @@ namespace llaminar2
                         allreduce_stage =
                             ComputeStageFactory::createTPLocalRootedCollective(
                                 reduce_params);
+                    }
                     }
                 }
                 else

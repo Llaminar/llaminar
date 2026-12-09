@@ -175,16 +175,30 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
                     trim_attn_node->stage = ComputeStageFactory::createHiddenStateRowSelect(std::move(p));
                 }
             }
-            const bool lowered_post = trimmed_terminal_m1
-                ? lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal)
-                : lowerCUDARetainedPrefillHCFFN(graph, composition.attention_terminal);
+            bool lowered_post = false;
+            if (trimmed_terminal_m1)
+                lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+            if (!lowered_post)
+                lowered_post = lowerCUDARetainedPrefillHCFFN(graph, composition.attention_terminal);
+            if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+            {
+                if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                    ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+                {
+                    throw std::logic_error(
+                        "Qwen4ExpGraph fused node-local shared-expert reduction was not lowered for " +
+                        layer_prefix + " on " + composition.device.toString());
+                }
+            }
             if (!lowered_pre)
                 (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
             if (!lowered_post)
                 (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
             if (lowered_pre && lowered_post &&
                 config_.moe.routed_expert_plan &&
-                hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan))
+                (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
+                 (!requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+                  hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan))))
                 graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
             return;
         }

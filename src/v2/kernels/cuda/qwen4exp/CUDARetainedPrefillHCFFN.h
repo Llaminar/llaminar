@@ -5,6 +5,8 @@
 #pragma once
 
 #include "execution/moe/MoERuntimeTable.h"
+#include "execution/moe/MoEOverlayActivationPacketABI.h"
+#include "execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.h"
@@ -14,11 +16,25 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace llaminar2::cuda::mapped_overlay
+{
+    struct MappedDispatchLane;
+    struct Region1OverlayBinding;
+}
+
 namespace llaminar2::cuda::retained_prefill_hc_ffn
 {
     using retained_prefill::alignUp64;
     using retained_prefill::PrefillMatrixOperand;
     using retained_prefill::WeightEncoding;
+
+    /** @brief Output publication policy for routed experts inside CUDA Prefill HC+FFN. */
+    enum class PrefillHCFFNRoutePublicationMode : std::uint8_t
+    {
+        FoldAndCombine = 0,               ///< Existing TensorSharded path: fold routes + shared gate -> combined_out.
+        PublishPreweightedRouteSlots = 1, ///< TieredOverlay Apportioned: preweight local slots in route_partials, zero non-local.
+        PublishRawRouteSlots = 2,         ///< TieredOverlay raw slots: retain raw local slots in route_partials, zero non-local.
+    };
 
     /** @brief Compiled kernel shard selected for one CUDA prefill HC+FFN layer. */
     enum class PrefillHCFFNCodebookShard : std::uint8_t
@@ -179,6 +195,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         float *route_partials = nullptr;
         float *routed_out = nullptr;
         float *combined_out = nullptr;
+
+        /** @brief Optional device-resident TieredOverlay Region-1 binding (nullptr -> ordinary FoldAndCombine). */
+        const mapped_overlay::Region1OverlayBinding *overlay = nullptr;
 
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;

@@ -2788,6 +2788,12 @@ namespace llaminar2
             /** Wire element precision for node-local peer route staging (FP16 on prefill only). */
             MoENodeLocalRoutePayloadPrecision node_local_route_precision =
                 MoENodeLocalRoutePayloadPrecision::FP32;
+            /**
+             * Optional shared-expert partial `[seq_len, d_model]` reduced alongside sparse routes
+             * through `node_local_route_exchange` (lowered into CUDA Region-1/Region-2 megakernels).
+             */
+            TensorBase *node_local_shared_expert_output = nullptr;
+            BufferId node_local_shared_expert_output_buffer_id = BufferId::_COUNT;
         };
 
         explicit MoECanonicalRouteReduceStage(Params params);

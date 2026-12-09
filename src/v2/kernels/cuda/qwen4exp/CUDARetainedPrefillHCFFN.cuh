@@ -17,6 +17,7 @@
 #pragma once
 
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
+#include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCUp.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillMoeKernels.cuh"
@@ -507,36 +508,43 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 
         // Phase 2b + 3a + 3b + 4a: Fused Split-K fold + /4-SiLU + Two-Term Q8 -> Fused HC Up + ResidualRead + Q8 -> SharedGateDot + Router
         {
-            auto *down_p_codes  = reinterpret_cast<int8_t *>(sptr(3));
-            auto *down_p_sc     = reinterpret_cast<float *>(sptr(4));
-            auto *down_r_codes  = reinterpret_cast<int8_t *>(sptr(5));
-            auto *down_r_sc     = reinterpret_cast<float *>(sptr(6));
-            auto *ffn_codes     = reinterpret_cast<int8_t *>(sptr(7));
-            auto *ffn_scales    = reinterpret_cast<float *>(sptr(8));
-            auto *ffn_sums      = kShardNeedsFfnSums ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr;
-            auto *sh_gate_fac   = reinterpret_cast<float *>(sptr(10));
-            auto *router_logits = reinterpret_cast<float *>(sptr(11));
-            const int hc_dn_sk  = static_cast<volatile int *>(sh.moe.loop_state)[7];
-
-            retained_prefill::phasePrefillHCDownSiluTwoTerm(
-                live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
-                down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas,
-                (!kCompat && hc_dn_sk > 1) ? inv.hc_read_logits_out : nullptr, hc_dn_sk);
+            // Keep sptr(7..11) scoped tightly per sub-phase so ptxas never carries 10 pointer registers across
+            // persistentFusedHCUpReadQ8 (preserves 0B spills across all shards under -rdc=true).
+            {
+                const int hc_dn_sk = static_cast<volatile int *>(sh.moe.loop_state)[7];
+                retained_prefill::phasePrefillHCDownSiluTwoTerm(
+                    live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
+                    reinterpret_cast<int8_t *>(sptr(3)), reinterpret_cast<float *>(sptr(4)),
+                    reinterpret_cast<int8_t *>(sptr(5)), reinterpret_cast<float *>(sptr(6)),
+                    cta_id, num_ctas,
+                    (!kCompat && hc_dn_sk > 1) ? inv.hc_read_logits_out : nullptr, hc_dn_sk);
+            }
             grid_sync();
 
             if (use_fused_hc_up)
             {
                 retained_prefill::persistentFusedHCUpReadQ8(
-                    sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                    sh.two_term,
+                    reinterpret_cast<int8_t *>(sptr(3)), reinterpret_cast<float *>(sptr(4)),
+                    reinterpret_cast<int8_t *>(sptr(5)), reinterpret_cast<float *>(sptr(6)),
                     inv.hc_up.quantised, live_rows, inv.hidden,
                     inv.trunk_out, inv.hc_norm_gain, reinterpret_cast<const float *>(sptr(2)),
-                    inv.hc_mixed_out, ffn_codes, ffn_scales, ffn_sums, cta_id, num_ctas);
+                    inv.hc_mixed_out,
+                    reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
+                    kShardNeedsFfnSums ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
+                    cta_id, num_ctas);
                 grid_sync();
-                retained_prefill::phasePrefillSharedGateDotOnly(
-                    live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas);
+                if (inv.shared_gate_inp != nullptr)
+                    retained_prefill::phasePrefillSharedGateDotOnly(
+                        live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp,
+                        reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas);
             }
             else
             {
+                auto *down_p_codes = reinterpret_cast<int8_t *>(sptr(3));
+                auto *down_p_sc    = reinterpret_cast<float *>(sptr(4));
+                auto *down_r_codes = reinterpret_cast<int8_t *>(sptr(5));
+                auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
                 if constexpr (kCompat)
                 {
                     retained_prefill::dispatchTwoTermImmaGemmAll19(
@@ -564,11 +572,17 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 retained_prefill::phasePrefillHCReadNormQ8(
                     sh.norm_work.red, live_rows, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
                     inv.ffn_norm_gain != nullptr, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
-                    ffn_codes, ffn_scales, ffn_sums, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas,
+                    reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
+                    kShardNeedsFfnSums ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
+                    inv.shared_gate_inp, reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas,
                     sh.norm_work.row);
                 grid_sync();
             }
 
+            auto *ffn_codes     = reinterpret_cast<int8_t *>(sptr(7));
+            auto *ffn_scales    = reinterpret_cast<float *>(sptr(8));
+            auto *ffn_sums      = kShardNeedsFfnSums ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr;
+            auto *router_logits = reinterpret_cast<float *>(sptr(11));
             const float *ffn_in = (inv.ffn_norm_gain != nullptr) ? inv.ffn_normalized_out : inv.hc_mixed_out;
 
             int r_sk_out = 1;
@@ -760,8 +774,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         float w = sh.router.w_top_val[warp][lane];
                         if (inv.norm_topk_prob && top_sum > 0.0f)
                             w /= top_sum;
-                        inv.routing_indices_out[static_cast<std::size_t>(row) * top_k + lane] = static_cast<float>(eid);
-                        inv.routing_weights_out[static_cast<std::size_t>(row) * top_k + lane] = w;
+                        const std::size_t flat_slot = static_cast<std::size_t>(row) * top_k + lane;
+                        inv.routing_indices_out[flat_slot] = static_cast<float>(eid);
+                        inv.routing_weights_out[flat_slot] = w;
                         const bool is_local = (local_mask == nullptr) || (local_mask[eid] != 0u);
                         if (is_local)
                             atomicAdd(&expert_counts[eid], 1u);
@@ -856,8 +871,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         for (int k = 0; k < inv.top_k; ++k) ts += sh.router.top_val[k];
                         if (ts > 0.0f) w /= ts;
                     }
-                    inv.routing_indices_out[static_cast<std::size_t>(row) * inv.top_k + tid] = static_cast<float>(eid);
-                    inv.routing_weights_out[static_cast<std::size_t>(row) * inv.top_k + tid] = w;
+                    const std::size_t flat_slot = static_cast<std::size_t>(row) * inv.top_k + tid;
+                    inv.routing_indices_out[flat_slot] = static_cast<float>(eid);
+                    inv.routing_weights_out[flat_slot] = w;
                     const bool is_local = (local_mask == nullptr) || (local_mask[eid] != 0u);
                     if (is_local)
                         atomicAdd(&expert_counts[eid], 1u);
@@ -872,6 +888,16 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             }
         }
         grid_sync();
+
+        // Phase 4c: Optional runtime route ledger + fused TieredOverlay mapped remote dispatch
+        if (inv.overlay != nullptr)
+        {
+            mapped_overlay::phasePostRouterLedgerAndMeta(inv.overlay, live_rows);
+            grid_sync();
+            mapped_overlay::phaseMappedDispatchHidden(inv.overlay, live_rows);
+            grid_sync();
+            mapped_overlay::phaseMappedDispatchRelease(inv.overlay);
+        }
 
         // Wave C shard dispatch geometry (shared identically by Phase 5a-prefix and Phase 8!)
         constexpr bool kShardUseBN160 =
@@ -1515,7 +1541,16 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         }
         grid_sync();
 
-        // Phase 9: Deterministic fixed-order RouteFold (slot 0..top_k-1, skipping remote slots!) + SharedGateAdd
+        // Phase 9: Deterministic RouteFold + SharedGateAdd (FoldAndCombine) OR TieredOverlay RouteSlots publication
+        if (inv.overlay != nullptr)
+        {
+            mapped_overlay::phasePublishRouteSlotsAndPeerBegin(inv.overlay, live_rows);
+            grid_sync();
+            mapped_overlay::phasePeerRoutePublishPayload(inv.overlay);
+            grid_sync();
+            mapped_overlay::phasePeerRoutePublishFinish(inv.overlay);
+        }
+        else
         {
             const int tid = retained_prefill::localTid();
             auto *sh_gate_fac = reinterpret_cast<float *>(sptr(10));

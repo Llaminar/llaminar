@@ -256,6 +256,12 @@ namespace llaminar2
             "payload elements");
         const std::size_t payload_bytes = checkedMultiply(
             route_elements, sizeof(float), "payload bytes");
+        const std::size_t shared_elements = checkedMultiply(
+            static_cast<std::size_t>(max_rows),
+            static_cast<std::size_t>(d_model),
+            "shared payload elements");
+        const std::size_t shared_payload_bytes = checkedMultiply(
+            shared_elements, sizeof(float), "shared payload bytes");
 
         for (std::size_t lane_index = 0; lane_index + 1 < participants; ++lane_index)
         {
@@ -272,6 +278,9 @@ namespace llaminar2
             cursor = checkedAlignUp(cursor, hostPageBytes());
             layout.payload_offset = cursor;
             cursor = checkedAdd(cursor, payload_bytes, "payload layout");
+            cursor = checkedAlignUp(cursor, hostPageBytes());
+            layout.shared_payload_offset = cursor;
+            cursor = checkedAdd(cursor, shared_payload_bytes, "shared payload layout");
             layout.root_staging_offset = checkedMultiply(
                 layouts.size(), payload_bytes, "root staging offset");
             layouts.push_back(layout);
@@ -603,6 +612,9 @@ namespace llaminar2
         auto *const mapped_route_payload = static_cast<float *>(
             mapped_region_->deviceAlias(
                 alias_device, lane.payload_offset));
+        auto *const mapped_shared_payload = static_cast<float *>(
+            mapped_region_->deviceAlias(
+                alias_device, lane.shared_payload_offset));
         float *root_vram_payload = nullptr;
         if (alias_device == config_.root_device || lane.direct_p2p_to_root)
         {
@@ -625,7 +637,9 @@ namespace llaminar2
             // lane and fold/decode read local VRAM with L1-bypassing loads.
             route_payload = root_vram_payload;
             if (alias_device == config_.root_device)
+            {
                 effective_mapped_payload = root_vram_payload;
+            }
         }
         else if (alias_device == config_.root_device)
         {
@@ -647,6 +661,8 @@ namespace llaminar2
             .producer_participant = lane.producer_participant,
             .route_capacity = route_capacity_,
             .d_model = d_model_,
+            .shared_payload = mapped_shared_payload,
+            .mapped_shared_payload = mapped_shared_payload,
         };
     }
 

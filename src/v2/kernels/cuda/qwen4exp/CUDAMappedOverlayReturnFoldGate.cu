@@ -1,0 +1,2266 @@
+/**
+ * @file CUDAMappedOverlayReturnFoldGate.cu
+ * @brief Persistent cooperative CUDA Region-2 megakernel, Stage-0 prelude, and shared Region-1 device helpers.
+ *
+ * Single canonical CUDA implementation for `TieredOverlay`:
+ * 1. Out-of-line `extern __device__` Region-1 helpers (`phaseMappedDispatch*`, `phasePeerRoutePublish*`)
+ *    called by `CUDARetainedPrefillHCFFN` (and reusable by `CUDAGroupedVerifierHCFFN`) with
+ *    `STACK:0 / LOCAL:0` and `< 1 KB` `.text` impact on codebook shards.
+ * 2. Stage-0 prelude kernels (`beginAndAcquireOriginalOverlayBatchKernel`,
+ *    `beginOriginalOverlayBatchKernel`) that rearm all remote lanes and acquire Stage-0 grants in
+ *    ONE launch per forward graph.
+ * 3. Persistent cooperative Region-2 megakernel (`cudaMappedOverlayReturnFoldGateKernel`) that
+ *    fuses concurrent remote return acquire/validate/materialize, node-local peer sparse
+ *    acquire/stage/validate/canonical-fold (`FixedPoint32Adaptive16` AND `FP32` `0-ULP`),
+ *    optional `SharedExpertGate` + `ResidualAdd`, peer epoch acknowledge, and final-stage native
+ *    invocation retirement into ONE launch per MoE layer.
+ */
+#include <cooperative_groups.h>
+#include <cuda_runtime.h>
+
+#include "kernels/common/DeviceFP32NumericalContract.h"
+#include "kernels/common/MoEOverlayActivationPacketDevice.inl"
+#include "kernels/common/MoEOverlayNativeInvocationDevice.inl"
+#include "kernels/common/MoEOverlayNodeLocalRouteExchangeDevice.inl"
+
+#include "kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.h"
+#include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+
+namespace llaminar2::cuda::mapped_overlay
+{
+    namespace
+    {
+        using namespace moe_activation_packet_device;
+
+        struct alignas(16) DispatchMetaSmem
+        {
+            std::uint32_t scan_e[2][256];
+            std::uint32_t scan_r[2][256];
+            std::int32_t row_ids[256];
+            std::int32_t entry_offsets[256];
+            const std::int32_t *volatile route_participants;
+            volatile std::uint64_t compact_rows;
+            volatile std::uint64_t compact_entries;
+            volatile std::uint32_t lane_idx;
+            volatile std::uint32_t chunk;
+            volatile std::int32_t active_rows;
+            volatile std::int32_t first_row_id;
+            volatile std::uint32_t packet_valid;
+            std::uint32_t chunk_invalid;
+            volatile std::uint32_t lane_ok;
+            volatile std::uint32_t tot_e;
+            volatile std::uint32_t tot_r;
+            volatile std::uint32_t pad0;
+        };
+        static_assert(sizeof(DispatchMetaSmem) <= kRegion1OverlayCtaScratchStrideBytes);
+
+        struct alignas(16) DispatchHiddenSmem
+        {
+            volatile std::uint32_t li;
+            volatile std::int32_t r;
+            volatile std::int32_t row_bound;
+            volatile std::uint32_t active;
+            volatile std::uint32_t use_q8;
+            volatile std::uint32_t is_shared;
+            volatile std::size_t width;
+            const float *volatile src_row;
+            float *volatile dst_row;
+            unsigned long long *volatile shared_bytes_ptr;
+            float abs_buf[2][256];
+            Q8DispatchWireScratch q8;
+        };
+        static_assert(sizeof(DispatchHiddenSmem) <= kRegion1OverlayCtaScratchStrideBytes);
+
+        /**
+         * @brief True-leaf exact copy of `packRowFP32ToExactQ8Wire` without warp-shuffle intrinsics.
+         *
+         * On sm_70+ with `-rdc=true`, `shfl.sync.*` inside an `extern __device__` function compiles
+         * to `CALL __cuda_sm70_shflsync_*`, forcing a callee-saved register spill frame. Performing
+         * the identical butterfly order `(16, 8, 4, 2, 1)` in the CTA's L1-cached scratch slice keeps
+         * `phaseMappedDispatchHidden` a true leaf with `STACK:0 / LOCAL:0` and 0-ULP bit equivalence.
+         */
+        __device__ __forceinline__ void packRowFP32ToExactQ8WireLeaf(
+            const float *__restrict__ src_row,
+            float *__restrict__ dst_row,
+            std::size_t width,
+            DispatchHiddenSmem &sm) noexcept
+        {
+            const std::size_t num_blocks = width >> 5u;
+            auto *__restrict__ dst_qs_u4 = reinterpret_cast<uint4 *>(dst_row);
+            auto *__restrict__ dst_scales = reinterpret_cast<float *>(
+                reinterpret_cast<std::uint8_t *>(dst_row) + width);
+            const std::uint32_t tid = threadIdx.x;
+            const std::uint32_t sub_id = tid >> 5u;
+            const std::uint32_t lane = tid & 31u;
+            const std::uint32_t num_subwarps = blockDim.x >> 5u;
+
+#pragma unroll 1
+            for (std::size_t base_blk = 0u; base_blk < num_blocks; base_blk += Q8DispatchWireScratch::kBatchBlocks)
+            {
+                const std::uint32_t batch_blks = static_cast<std::uint32_t>(
+                    (num_blocks - base_blk) < Q8DispatchWireScratch::kBatchBlocks
+                        ? (num_blocks - base_blk)
+                        : Q8DispatchWireScratch::kBatchBlocks);
+#pragma unroll 1
+                for (std::uint32_t wave_blk = 0u; wave_blk < batch_blks; wave_blk += num_subwarps)
+                {
+                    const std::uint32_t b = wave_blk + sub_id;
+                    const bool valid_b = (b < batch_blks);
+                    const float v = valid_b ? src_row[(base_blk + b) * 32u + lane] : 0.0f;
+                    float abs_v = valid_b ? device_q8_activation_contract::maximumAbsoluteValue(v, 0.0f) : 0.0f;
+                    sm.abs_buf[0][tid] = abs_v;
+                    __syncthreads();
+                    {
+                        const float p16 = sm.abs_buf[0][tid ^ 16u];
+                        abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, p16);
+                        sm.abs_buf[1][tid] = abs_v;
+                        __syncthreads();
+                        const float p8 = sm.abs_buf[1][tid ^ 8u];
+                        abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, p8);
+                        sm.abs_buf[0][tid] = abs_v;
+                        __syncthreads();
+                        const float p4 = sm.abs_buf[0][tid ^ 4u];
+                        abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, p4);
+                        sm.abs_buf[1][tid] = abs_v;
+                        __syncthreads();
+                        const float p2 = sm.abs_buf[1][tid ^ 2u];
+                        abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, p2);
+                        sm.abs_buf[0][tid] = abs_v;
+                        __syncthreads();
+                        const float p1 = sm.abs_buf[0][tid ^ 1u];
+                        abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, p1);
+                    }
+                    if (valid_b)
+                    {
+                        const float s = device_q8_activation_contract::scale(abs_v);
+                        const float inv_s = device_fp32_contract::reciprocalPositive(s);
+                        const std::int32_t q = device_q8_activation_contract::quantizePreparedInverse(v, inv_s);
+                        sm.q8.qs[b * 32u + lane] = static_cast<std::int8_t>(q);
+                        if (lane == 0u)
+                            sm.q8.scales[b] = s;
+                    }
+                    __syncthreads();
+                }
+                const std::uint32_t u4_count = batch_blks * 2u;
+                for (std::uint32_t idx = tid; idx < u4_count; idx += blockDim.x)
+                    dst_qs_u4[base_blk * 2u + idx] = sm.q8.qs_u4[idx];
+                if (tid >= 64u && (tid - 64u) < batch_blks)
+                {
+                    const std::uint32_t s_idx = tid - 64u;
+                    dst_scales[base_blk + s_idx] = sm.q8.scales[s_idx];
+                }
+                __syncthreads();
+            }
+        }
+
+        /** @brief Leaf-safe exact equivalent of `moeOverlayDispatchPayloadBytes` without 64-bit runtime division. */
+        __device__ __forceinline__ std::uint64_t dispatchPayloadBytesLeaf(
+            std::uint64_t live_rows,
+            std::uint64_t live_entries,
+            std::uint32_t d_model) noexcept
+        {
+            if (d_model == 0u || live_rows == 0u || live_entries < live_rows)
+                return 0u;
+            const std::uint64_t row_bytes = static_cast<std::uint64_t>(d_model) * sizeof(float);
+            if (__umul64hi(live_rows, row_bytes) != 0u)
+                return 0u;
+            constexpr std::uint64_t kMax = ~std::uint64_t{0};
+            if (live_rows > (kMax >> 2u) - 1u || live_entries > (kMax >> 4u))
+                return 0u;
+            const std::uint64_t row_meta = (live_rows * 2u + 1u) * sizeof(std::int32_t);
+            const std::uint64_t entry_meta = live_entries * (3u * sizeof(std::int32_t) + sizeof(float));
+            const std::uint64_t hidden_bytes = live_rows * row_bytes;
+            if (row_meta > kMax - entry_meta || row_meta + entry_meta > kMax - hidden_bytes)
+                return 0u;
+            return row_meta + entry_meta + hidden_bytes;
+        }
+
+        __device__ __forceinline__ void copyRowLocalToMapped(
+            const float *__restrict__ src_row,
+            float *__restrict__ dst_row,
+            std::size_t width) noexcept
+        {
+            std::size_t copied = 0u;
+            if ((width & 3u) == 0u &&
+                (((reinterpret_cast<std::uintptr_t>(src_row) |
+                   reinterpret_cast<std::uintptr_t>(dst_row)) &
+                  15u) == 0u))
+            {
+                const std::size_t vecs = width >> 2u;
+                const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(src_row);
+                auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst_row);
+                for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
+                    dst4[v] = src4[v];
+                copied = vecs << 2u;
+            }
+            for (std::size_t col = copied + threadIdx.x; col < width; col += blockDim.x)
+                dst_row[col] = src_row[col];
+        }
+        __device__ __forceinline__ void abortDispatchInline(
+            MoEOverlayActivationEpochControl *control,
+            MoEOverlayActivationDeviceEpochGrant *grant,
+            MoEOverlayActivationStatusCode code,
+            std::uint32_t stage_ordinal,
+            std::int32_t model_layer_index) noexcept
+        {
+            if (grant && grant->state == raw(MoEOverlayActivationEndpointState::Aborted))
+                return;
+            if (grant)
+            {
+                grant->state = raw(MoEOverlayActivationEndpointState::Aborted);
+                grant->code = raw(code);
+            }
+            if (!control)
+                return;
+            auto *status = &control->continuation_status;
+            if (grant)
+            {
+                status->digest = grant->digest;
+                status->generation = grant->generation;
+                status->last_consumed_stage = grant->last_consumed_stage;
+                status->last_published_stage = grant->last_published_stage;
+                status->published_payload_bytes = grant->published_payload_bytes;
+                status->published_shared_hidden_bytes = grant->published_shared_hidden_bytes;
+                status->published_live_rows = grant->published_live_rows;
+                status->published_live_entries = grant->published_live_entries;
+                status->published_stage_count = grant->published_stage_count;
+            }
+            status->observed_timeline = 0u;
+            status->operation = raw(MoEOverlayActivationOperation::PublishDispatch);
+            status->code = raw(code);
+            status->last_model_layer = model_layer_index;
+            status->failure_diagnostic = stage_ordinal;
+            status->failure_auxiliary = 0u;
+            __threadfence_system();
+            status->state = raw(MoEOverlayActivationEndpointState::Aborted);
+        }
+
+        __device__ __forceinline__ void *ctaScratchSlice(const Region1OverlayBinding *overlay) noexcept
+        {
+            return static_cast<std::uint8_t *>(overlay->cta_scratch) +
+                   static_cast<std::size_t>(blockIdx.x) * kRegion1OverlayCtaScratchStrideBytes;
+        }
+    } // namespace
+
+    __device__ void phasePostRouterLedgerAndMeta(
+        const Region1OverlayBinding *overlay,
+        int live_rows) noexcept
+    {
+        if (!overlay)
+            return;
+
+        if (overlay->publish_runtime_route_ledger && overlay->runtime_layer != nullptr)
+        {
+            DeviceMoELayerRuntime *const rt = overlay->runtime_layer;
+            const auto &rt_bank = rt->banks[rt->active_bank & 1u];
+            const int top_k = overlay->top_k;
+            const int live_slots = live_rows * top_k;
+            const int cap_slots = overlay->row_capacity * top_k;
+            const int stride = static_cast<int>(gridDim.x * blockDim.x);
+#pragma unroll 1
+            for (int flat = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+                 flat < cap_slots;
+                 flat += stride)
+            {
+                if (flat < live_slots)
+                {
+                    const std::int32_t eid = static_cast<std::int32_t>(overlay->routing_indices[flat]);
+                    if (rt->route_expert_ids != nullptr)
+                        rt->route_expert_ids[flat] = eid;
+                    if (rt->route_weights != nullptr)
+                        rt->route_weights[flat] = overlay->routing_weights[flat];
+                    if (rt->route_participant_ids != nullptr)
+                        rt->route_participant_ids[flat] = rt_bank.experts[eid].owner_participant;
+                }
+                else
+                {
+                    if (rt->route_expert_ids != nullptr)
+                        rt->route_expert_ids[flat] = -1;
+                    if (rt->route_weights != nullptr)
+                        rt->route_weights[flat] = 0.0f;
+                    if (rt->route_participant_ids != nullptr)
+                        rt->route_participant_ids[flat] = -1;
+                }
+            }
+        }
+
+        if (overlay->mapped_dispatch_lane_count == 0u ||
+            !overlay->mapped_dispatch_lanes || !overlay->cta_scratch)
+            return;
+
+        auto &sm = *reinterpret_cast<DispatchMetaSmem *>(ctaScratchSlice(overlay));
+        if (threadIdx.x == 0u)
+            sm.lane_idx = blockIdx.x;
+        __syncthreads();
+
+#pragma unroll 1
+        while (sm.lane_idx < overlay->mapped_dispatch_lane_count)
+        {
+            if (threadIdx.x == 0u)
+            {
+                const MoEOverlayActivationDispatchPackLaunch &launch =
+                    overlay->mapped_dispatch_lanes[sm.lane_idx].pack;
+                sm.packet_valid = 0u;
+                sm.lane_ok = 1u;
+                sm.route_participants = nullptr;
+                sm.compact_rows = 0u;
+                sm.compact_entries = 0u;
+                sm.first_row_id = -1;
+                sm.active_rows = 0;
+                sm.chunk = 0u;
+
+                auto *const grant = launch.grant;
+                const DeviceMoEOverlayEpochTicket ticket{
+                    .epoch = launch.placement.ticket ? launch.placement.ticket->epoch : 0u,
+                    .selector = launch.placement.ticket ? launch.placement.ticket->selector : 0u,
+                };
+                const std::uint32_t pbank = static_cast<std::uint32_t>(ticket.selector & 1u);
+                const auto sel = selectPlacementBank(launch.placement, pbank);
+                const bool grant_ok =
+                    launch.control && grant && grant->digest.valid() && grant->generation != 0u &&
+                    grant->placement_epoch != 0u && grant->stage_count > launch.stage_ordinal &&
+                    grant->physical_rows == launch.physical_rows &&
+                    grant->endpoint == raw(MoEOverlayActivationEndpoint::Continuation) &&
+                    grant->graph_role != MoEOverlayInferenceGraphRole::None &&
+                    grant->state == raw(MoEOverlayActivationEndpointState::Active) &&
+                    grant->code == raw(MoEOverlayActivationStatusCode::Success) &&
+                    ticket.epoch != 0u && (ticket.selector >> 1u) != 0u &&
+                    ticket.epoch == grant->placement_epoch &&
+                    launch.joint_route_target.cohortTarget() == grant->channel_cohort_target &&
+                    launch.joint_route_target.enabled() ==
+                        (grant->channel_return_role != raw(MoEOverlayActivationReturnRole::Ordinary)) &&
+                    sel.valid() && static_cast<std::uint64_t>(*sel.epoch) == ticket.epoch;
+
+                if (!grant_ok)
+                {
+                    abortDispatchInline(launch.control, grant,
+                                        MoEOverlayActivationStatusCode::InvalidControl,
+                                        launch.stage_ordinal, launch.model_layer_index);
+                }
+                else
+                {
+                    const std::int32_t exp_prev =
+                        launch.stage_ordinal == 0u ? -1 : static_cast<std::int32_t>(launch.stage_ordinal - 1u);
+                    const std::int32_t act =
+                        launch.active_row_count_device ? *launch.active_row_count_device : launch.physical_rows;
+                    if (grant->last_published_stage != exp_prev ||
+                        (launch.stage_ordinal >= kMoEOverlayActivationBufferCount &&
+                         grant->last_consumed_stage <
+                             static_cast<std::int32_t>(launch.stage_ordinal - kMoEOverlayActivationBufferCount)))
+                    {
+                        abortDispatchInline(launch.control, grant,
+                                            MoEOverlayActivationStatusCode::OutOfOrder,
+                                            launch.stage_ordinal, launch.model_layer_index);
+                    }
+                    else if (act < 0 || act > launch.physical_rows)
+                    {
+                        abortDispatchInline(launch.control, grant,
+                                            MoEOverlayActivationStatusCode::PayloadMismatch,
+                                            launch.stage_ordinal, launch.model_layer_index);
+                    }
+                    else
+                    {
+                        sm.route_participants = sel.route_participants;
+                        sm.active_rows = act;
+                        sm.packet_valid = 1u;
+                        launch.packet.entry_offsets[0] = 0;
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (sm.packet_valid != 0u)
+            {
+#pragma unroll 1
+                while (sm.chunk < static_cast<std::uint32_t>(sm.active_rows) && sm.lane_ok != 0u)
+                {
+                    if (threadIdx.x == 0u)
+                        sm.chunk_invalid = 0u;
+                    __syncthreads();
+
+                    std::uint32_t matches = 0u;
+                    {
+                        const MoEOverlayActivationDispatchPackLaunch &launch =
+                            overlay->mapped_dispatch_lanes[sm.lane_idx].pack;
+                        const std::uint32_t row = sm.chunk + threadIdx.x;
+                        if (row < static_cast<std::uint32_t>(sm.active_rows))
+                        {
+                            const std::int32_t *const rp =
+                                const_cast<const std::int32_t *>(sm.route_participants);
+                            for (std::int32_t slot = 0; slot < launch.packet.top_k; ++slot)
+                            {
+                                const std::size_t rs =
+                                    static_cast<std::size_t>(row) * launch.packet.top_k + slot;
+                                std::int32_t eid = -1, part = -1;
+                                float w = 0.0f;
+                                if (!decodeDispatchRoute(launch, rp, rs, &eid, &w, &part))
+                                {
+                                    atomicExch(&sm.chunk_invalid, 1u);
+                                    continue;
+                                }
+                                matches += (part == launch.target_participant_id) ? 1u : 0u;
+                            }
+                        }
+                    }
+
+                    const std::uint32_t tid = threadIdx.x;
+                    sm.scan_e[0][tid] = matches;
+                    sm.scan_r[0][tid] = (matches != 0u) ? 1u : 0u;
+                    __syncthreads();
+#pragma unroll 1
+                    for (std::uint32_t step = 0u; step < 8u; ++step)
+                    {
+                        const std::uint32_t cur = step & 1u;
+                        const std::uint32_t nxt = cur ^ 1u;
+                        const std::uint32_t off = 1u << step;
+                        std::uint32_t ve = sm.scan_e[cur][tid];
+                        std::uint32_t vr = sm.scan_r[cur][tid];
+                        if (tid >= off)
+                        {
+                            ve += sm.scan_e[cur][tid - off];
+                            vr += sm.scan_r[cur][tid - off];
+                        }
+                        sm.scan_e[nxt][tid] = ve;
+                        sm.scan_r[nxt][tid] = vr;
+                        __syncthreads();
+                    }
+
+                    if (tid == 0u)
+                    {
+                        const MoEOverlayActivationDispatchPackLaunch &launch =
+                            overlay->mapped_dispatch_lanes[sm.lane_idx].pack;
+                        const std::uint32_t te = sm.scan_e[0][255];
+                        const std::uint32_t tr = sm.scan_r[0][255];
+                        sm.tot_e = te;
+                        sm.tot_r = tr;
+                        if (sm.chunk_invalid != 0u ||
+                            sm.compact_entries + te > launch.packet.entry_capacity ||
+                            sm.compact_rows + tr > launch.packet.row_capacity)
+                        {
+                            abortDispatchInline(launch.control, launch.grant,
+                                                MoEOverlayActivationStatusCode::PayloadMismatch,
+                                                launch.stage_ordinal, launch.model_layer_index);
+                            sm.lane_ok = 0u;
+                        }
+                    }
+                    __syncthreads();
+                    if (sm.lane_ok == 0u)
+                        break;
+
+                    if (matches != 0u)
+                    {
+                        const std::uint32_t se = sm.scan_e[0][tid];
+                        const std::uint32_t sr = sm.scan_r[0][tid];
+                        const std::uint32_t local_row = sr - 1u;
+                        const std::uint64_t row_off = sm.compact_rows + local_row;
+                        const std::uint64_t entry_off = sm.compact_entries + (se - matches);
+                        const std::uint32_t row = sm.chunk + tid;
+                        if (row_off == 0u)
+                            sm.first_row_id = static_cast<std::int32_t>(row);
+                        sm.row_ids[local_row] = static_cast<std::int32_t>(row);
+                        sm.entry_offsets[local_row] = static_cast<std::int32_t>(entry_off);
+
+                        const MoEOverlayActivationDispatchPackLaunch &launch =
+                            overlay->mapped_dispatch_lanes[sm.lane_idx].pack;
+                        const std::int32_t *const rp =
+                            const_cast<const std::int32_t *>(sm.route_participants);
+                        std::uint32_t rm = 0u;
+                        for (std::int32_t slot = 0; slot < launch.packet.top_k; ++slot)
+                        {
+                            const std::size_t rs =
+                                static_cast<std::size_t>(row) * launch.packet.top_k + slot;
+                            std::int32_t eid = -1, part = -1;
+                            float w = 0.0f;
+                            if (!decodeDispatchRoute(launch, rp, rs, &eid, &w, &part) ||
+                                part != launch.target_participant_id)
+                                continue;
+                            const std::uint64_t dst = entry_off + rm;
+                            launch.packet.expert_ids[dst] = eid;
+                            launch.packet.route_weights[dst] = w;
+                            launch.packet.original_route_slots[dst] = static_cast<std::int32_t>(rs);
+                            launch.packet.compact_route_slots[dst] =
+                                static_cast<std::int32_t>(row_off * launch.packet.top_k + rm);
+                            ++rm;
+                        }
+                    }
+                    __syncthreads();
+
+                    if (tid < sm.tot_r)
+                    {
+                        const MoEOverlayActivationDispatchPackLaunch &launch =
+                            overlay->mapped_dispatch_lanes[sm.lane_idx].pack;
+                        const std::uint64_t rb = sm.compact_rows;
+                        launch.packet.row_ids[rb + tid] = sm.row_ids[tid];
+                        launch.packet.entry_offsets[rb + tid] = sm.entry_offsets[tid];
+                    }
+                    __syncthreads();
+                    if (tid == 0u)
+                    {
+                        sm.compact_entries = sm.compact_entries + sm.tot_e;
+                        sm.compact_rows = sm.compact_rows + sm.tot_r;
+                        sm.chunk = sm.chunk + 256u;
+                    }
+                    __syncthreads();
+                }
+
+                if (sm.lane_ok != 0u && threadIdx.x == 0u)
+                {
+                    const MoEOverlayActivationDispatchPackLaunch &launch =
+                        overlay->mapped_dispatch_lanes[sm.lane_idx].pack;
+                    const std::uint64_t cr = sm.compact_rows;
+                    const std::uint64_t ce = sm.compact_entries;
+                    launch.packet.entry_offsets[cr] = static_cast<std::int32_t>(ce);
+                    const std::uint64_t timeline = moeOverlayActivationLeasedTimelineValue(
+                        moeOverlayActivationBufferVisit(launch.stage_ordinal));
+                    const std::uint32_t bank = moeOverlayActivationBufferIndex(launch.stage_ordinal);
+                    auto *const grant = launch.grant;
+                    if (timeline == 0u)
+                    {
+                        abortDispatchInline(launch.control, grant,
+                                            MoEOverlayActivationStatusCode::StaleGeneration,
+                                            launch.stage_ordinal, launch.model_layer_index);
+                    }
+                    else
+                    {
+                        const std::uint64_t pbytes = dispatchPayloadBytesLeaf(
+                            cr, ce, static_cast<std::uint32_t>(launch.packet.d_model));
+                        grant->live_rows = static_cast<std::uint32_t>(cr);
+                        grant->live_entries = static_cast<std::uint32_t>(ce);
+                        grant->single_row_id = (cr == 1u) ? sm.first_row_id : -1;
+                        launch.control->buffers[bank].dispatch_descriptor = {
+                            .digest = grant->digest,
+                            .timeline = timeline,
+                            .placement_epoch = grant->placement_epoch,
+                            .live_rows = cr,
+                            .live_entries = ce,
+                            .payload_bytes = pbytes,
+                            .stage_ordinal = launch.stage_ordinal,
+                            .model_layer_index = launch.model_layer_index,
+                        };
+                        grant->code = raw(MoEOverlayActivationStatusCode::Success);
+                        grant->last_published_stage = static_cast<std::int32_t>(launch.stage_ordinal);
+                        grant->published_payload_bytes += pbytes;
+                        grant->published_live_rows += cr;
+                        grant->published_live_entries += ce;
+                        ++grant->published_stage_count;
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (threadIdx.x == 0u)
+                sm.lane_idx = sm.lane_idx + gridDim.x;
+            __syncthreads();
+        }
+    }
+
+    __device__ void phaseMappedDispatchHidden(
+        const Region1OverlayBinding *overlay,
+        int live_rows) noexcept
+    {
+        if (!overlay || overlay->mapped_dispatch_lane_count == 0u ||
+            !overlay->mapped_dispatch_lanes || !overlay->cta_scratch)
+            return;
+        auto &sm = *reinterpret_cast<DispatchHiddenSmem *>(ctaScratchSlice(overlay));
+        if (threadIdx.x == 0u)
+            sm.li = 0u;
+        __syncthreads();
+
+#pragma unroll 1
+        while (sm.li < overlay->mapped_dispatch_lane_count)
+        {
+            if (threadIdx.x == 0u)
+            {
+                const MoEOverlayActivationDispatchPackLaunch &launch =
+                    overlay->mapped_dispatch_lanes[sm.li].pack;
+                const bool is_compact =
+                    (launch.hidden_payload_layout == MoEOverlayActivationHiddenPayloadLayout::CompactRows);
+                const bool is_shared_writer = launch.shared_row_writer;
+                sm.is_shared = is_shared_writer ? 1u : 0u;
+                sm.row_bound = (is_compact || is_shared_writer)
+                    ? (is_compact ? launch.physical_rows : live_rows)
+                    : 0;
+                sm.r = static_cast<std::int32_t>(blockIdx.x);
+            }
+            __syncthreads();
+
+#pragma unroll 1
+            while (sm.r < sm.row_bound)
+            {
+                if (threadIdx.x == 0u)
+                {
+                    const MoEOverlayActivationDispatchPackLaunch &launch =
+                        overlay->mapped_dispatch_lanes[sm.li].pack;
+                    const int r = sm.r;
+                    sm.active = 0u;
+                    sm.use_q8 = 0u;
+                    sm.src_row = nullptr;
+                    sm.dst_row = nullptr;
+                    sm.shared_bytes_ptr = nullptr;
+                    const bool ok = launch.grant->state == raw(MoEOverlayActivationEndpointState::Active);
+                    const bool is_compact =
+                        (launch.hidden_payload_layout == MoEOverlayActivationHiddenPayloadLayout::CompactRows);
+                    std::int32_t src_row_idx = r;
+                    bool want = false;
+                    if (ok && is_compact)
+                    {
+                        if (static_cast<std::uint64_t>(r) < launch.grant->live_rows)
+                        {
+                            src_row_idx = (launch.grant->live_rows == 1u)
+                                ? launch.grant->single_row_id
+                                : loadPeerPublished(launch.packet.row_ids + r);
+                            want = true;
+                        }
+                    }
+                    else if (ok && launch.shared_row_writer)
+                    {
+                        const std::uint32_t pbank =
+                            static_cast<std::uint32_t>(launch.placement.ticket->selector & 1u);
+                        const std::int32_t *routes =
+                            selectPlacementBank(launch.placement, pbank).route_participants;
+                        want = (selectMoEOverlaySharedRow(launch, routes, launch.grant->placement_epoch, r) ==
+                                MoEOverlaySharedRowDecision::Needed);
+                    }
+                    if (want)
+                    {
+                        const std::size_t width = static_cast<std::size_t>(launch.packet.d_model);
+                        sm.width = width;
+                        sm.src_row = launch.hidden_rows_fp32 + static_cast<std::size_t>(src_row_idx) * width;
+                        sm.dst_row = launch.packet.hidden_rows_fp32 + static_cast<std::size_t>(r) * width;
+                        sm.use_q8 = (launch.physical_rows > 1 &&
+                                     usePrefillFixedPointWire(
+                                         launch.prefill_wire_policy, launch.grant->graph_role)) ? 1u : 0u;
+                        sm.shared_bytes_ptr = launch.shared_row_writer
+                            ? reinterpret_cast<unsigned long long *>(&launch.grant->published_shared_hidden_bytes)
+                            : nullptr;
+                        sm.active = 1u;
+                    }
+                }
+                __syncthreads();
+
+                if (sm.active != 0u)
+                {
+                    const float *const src_row = const_cast<const float *>(sm.src_row);
+                    float *const dst_row = const_cast<float *>(sm.dst_row);
+                    const std::size_t width = sm.width;
+                    std::size_t wire_bytes = width * sizeof(float);
+                    if (sm.use_q8 != 0u && (width & 31u) == 0u && blockDim.x >= 96u &&
+                        (((reinterpret_cast<std::uintptr_t>(src_row) |
+                           reinterpret_cast<std::uintptr_t>(dst_row)) &
+                          15u) == 0u))
+                    {
+                        packRowFP32ToExactQ8WireLeaf(src_row, dst_row, width, sm);
+                        wire_bytes = prefillQ8DispatchWireBytes(width);
+                    }
+                    else
+                    {
+                        copyRowLocalToMapped(src_row, dst_row, width);
+                    }
+                    __syncthreads();
+                    if (threadIdx.x == 0u && sm.shared_bytes_ptr != nullptr)
+                    {
+                        atomicAdd(const_cast<unsigned long long *>(sm.shared_bytes_ptr),
+                                  static_cast<unsigned long long>(wire_bytes));
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x == 0u)
+                    sm.r = sm.r + static_cast<std::int32_t>(gridDim.x);
+                __syncthreads();
+            }
+
+            if (threadIdx.x == 0u)
+                sm.li = sm.li + 1u;
+            __syncthreads();
+        }
+    }
+
+    __device__ void phaseMappedDispatchRelease(
+        const Region1OverlayBinding *overlay) noexcept
+    {
+        if (!overlay || blockIdx.x != 0u || !overlay->mapped_dispatch_lanes ||
+            overlay->mapped_dispatch_lane_count == 0u)
+            return;
+        __threadfence_system();
+        const MappedDispatchLane *const lanes = overlay->mapped_dispatch_lanes;
+        const std::uint32_t lane_count = overlay->mapped_dispatch_lane_count;
+        for (std::uint32_t li = threadIdx.x; li < lane_count; li += blockDim.x)
+        {
+            const auto pub = lanes[li].publish;
+            if (pub.valid())
+                storeSystemRelease64(pub);
+        }
+    }
+
+    __device__ void phasePublishRouteSlotsAndPeerBegin(
+        const Region1OverlayBinding *overlay,
+        int live_rows) noexcept
+    {
+        if (!overlay)
+            return;
+        const int cta_id = static_cast<int>(blockIdx.x);
+        const int num_ctas = static_cast<int>(gridDim.x);
+        const int tid = static_cast<int>(threadIdx.x);
+        const DeviceMoELayerRuntime *const runtime_layer = overlay->runtime_layer;
+        const std::uint8_t *local_mask = runtime_layer
+            ? runtime_layer->banks[runtime_layer->active_bank & 1u].local_compute_mask
+            : overlay->direct_local_mask;
+        const int top_k = overlay->top_k;
+        const int hidden = overlay->hidden;
+        const bool preweight = (overlay->preweight_route_slots != 0u);
+        const float *const routing_indices = overlay->routing_indices;
+        const float *const routing_weights = overlay->routing_weights;
+        float *const route_partials = overlay->route_partials;
+        const int total_slots = live_rows * top_k;
+        const bool aligned4 = ((hidden & 3) == 0);
+        const int hidden4 = hidden >> 2;
+#pragma unroll 1
+        for (int flat_slot = cta_id; flat_slot < total_slots; flat_slot += num_ctas)
+        {
+            const std::int32_t eid = static_cast<std::int32_t>(routing_indices[flat_slot]);
+            const bool is_local = (local_mask == nullptr) || (__ldg(local_mask + eid) != 0u);
+            float *slot_ptr = route_partials + static_cast<std::size_t>(flat_slot) * hidden;
+            if (!is_local)
+            {
+                if (aligned4)
+                {
+                    auto *slot4 = reinterpret_cast<float4 *>(slot_ptr);
+                    for (int c4 = tid; c4 < hidden4; c4 += static_cast<int>(blockDim.x))
+                        slot4[c4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+                else
+                {
+                    for (int c = tid; c < hidden; c += static_cast<int>(blockDim.x))
+                        slot_ptr[c] = 0.0f;
+                }
+            }
+            else if (preweight)
+            {
+                const float w = routing_weights[flat_slot];
+                if (aligned4)
+                {
+                    auto *slot4 = reinterpret_cast<float4 *>(slot_ptr);
+                    for (int c4 = tid; c4 < hidden4; c4 += static_cast<int>(blockDim.x))
+                    {
+                        const float4 v = slot4[c4];
+                        slot4[c4] = make_float4(
+                            __fmul_rn(w, v.x), __fmul_rn(w, v.y),
+                            __fmul_rn(w, v.z), __fmul_rn(w, v.w));
+                    }
+                }
+                else
+                {
+                    for (int c = tid; c < hidden; c += static_cast<int>(blockDim.x))
+                        slot_ptr[c] = __fmul_rn(w, slot_ptr[c]);
+                }
+            }
+        }
+
+        const MoENodeLocalRoutePublishLaunch *const pub_ptr = overlay->peer_route_publish;
+        std::uint64_t *const epoch_out = overlay->epoch_slot;
+        if (cta_id != 0 || tid != 0 || !pub_ptr || !epoch_out)
+            return;
+        *epoch_out = 0u;
+        if (!pub_ptr->valid())
+            return;
+        const auto &lane = pub_ptr->lane;
+        const std::uint64_t produced =
+            moe_node_local_route_device::loadSystemAcquire64(&lane.control->produced_epoch);
+        if (produced == kMoENodeLocalRouteExchangeAbortEpoch ||
+            moe_node_local_route_device::laneAborted(lane))
+            return;
+        while (true)
+        {
+            const std::uint64_t consumed =
+                moe_node_local_route_device::loadSystemAcquire64(&lane.control->consumed_epoch);
+            if (consumed == kMoENodeLocalRouteExchangeAbortEpoch ||
+                moe_node_local_route_device::laneAborted(lane))
+                return;
+            if (produced == consumed)
+            {
+                if (produced + 1u != kMoENodeLocalRouteExchangeAbortEpoch)
+                    *epoch_out = produced + 1u;
+                return;
+            }
+            __nanosleep(64u);
+        }
+    }
+
+    __device__ void phasePeerRoutePublishPayload(
+        const Region1OverlayBinding *overlay) noexcept
+    {
+        if (!overlay || !overlay->peer_route_publish || !overlay->epoch_slot)
+            return;
+        const std::uint64_t next_epoch = *overlay->epoch_slot;
+        if (next_epoch == 0u)
+            return;
+        const auto &launch = *overlay->peer_route_publish;
+        const std::size_t width = static_cast<std::size_t>(launch.lane.d_model);
+        const bool fixed_pt =
+            (overlay->row_capacity > 1 &&
+             launch.payload_precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
+             launch.ownership != MoENodeLocalRouteOwnership::ContinuationCohort);
+        const bool can_use_scratch_i32 =
+            fixed_pt && overlay->cta_scratch != nullptr &&
+            (width & 1u) == 0u &&
+            width * sizeof(std::int32_t) <= kRegion1OverlayCtaScratchStrideBytes;
+        auto *const q_scratch = can_use_scratch_i32
+            ? reinterpret_cast<std::int32_t *>(ctaScratchSlice(overlay))
+            : nullptr;
+
+#pragma unroll 1
+        for (std::uint32_t slot = blockIdx.x; slot < launch.live_route_slots; slot += gridDim.x)
+        {
+            const std::int32_t part =
+                moe_node_local_route_device::routeParticipantForSlot(launch.domain_assignment, slot);
+            if (!moe_node_local_route_device::ownsRouteSlot(
+                    launch.ownership, part, launch.lane.producer_participant))
+                continue;
+            const std::size_t base = static_cast<std::size_t>(slot) * width;
+            const float *src = launch.canonical_route_contributions + base;
+            float *dst = launch.lane.route_payload + base;
+            std::uint64_t epoch_word = next_epoch;
+            if (fixed_pt)
+            {
+                bool is_wide = true;
+                if (q_scratch != nullptr)
+                {
+                    int local_wide = 0;
+                    for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
+                    {
+                        const std::int32_t q = quantizePrefillFixed32(src[col]);
+                        q_scratch[col] = q;
+                        if (q < -32768 || q > 32767)
+                            local_wide = 1;
+                    }
+                    is_wide = (__syncthreads_or(local_wide) != 0);
+                    if (!is_wide)
+                    {
+                        auto *dst_u32 = reinterpret_cast<std::uint32_t *>(dst);
+                        const std::size_t pairs = width >> 1u;
+                        for (std::size_t p = threadIdx.x; p < pairs; p += blockDim.x)
+                        {
+                            const auto a = static_cast<std::uint16_t>(static_cast<std::int16_t>(q_scratch[p * 2u]));
+                            const auto b = static_cast<std::uint16_t>(static_cast<std::int16_t>(q_scratch[p * 2u + 1u]));
+                            dst_u32[p] = static_cast<std::uint32_t>(a) | (static_cast<std::uint32_t>(b) << 16u);
+                        }
+                    }
+                    else
+                    {
+                        auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst);
+                        for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
+                            dst_i32[col] = q_scratch[col];
+                    }
+                }
+                else
+                {
+                    auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst);
+                    for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
+                        dst_i32[col] = quantizePrefillFixed32(src[col]);
+                }
+                if (is_wide)
+                    epoch_word |= (std::uint64_t{1} << 63u);
+            }
+            else
+            {
+                copyRowLocalToMapped(src, dst, width);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0u)
+                launch.lane.slot_epochs[slot] = epoch_word;
+        }
+        if (overlay->peer_shared_output != nullptr &&
+            launch.lane.shared_payload != nullptr)
+        {
+            int m_live = overlay->live_rows_device ? *overlay->live_rows_device : overlay->row_capacity;
+            if (m_live < 0) m_live = 0;
+            if (m_live > overlay->row_capacity) m_live = overlay->row_capacity;
+#pragma unroll 1
+            for (std::uint32_t row = blockIdx.x; row < static_cast<std::uint32_t>(m_live); row += gridDim.x)
+            {
+                const std::size_t base = static_cast<std::size_t>(row) * width;
+                copyRowLocalToMapped(
+                    overlay->peer_shared_output + base,
+                    launch.lane.shared_payload + base,
+                    width);
+            }
+        }
+    }
+
+    __device__ void phasePeerRoutePublishFinish(
+        const Region1OverlayBinding *overlay) noexcept
+    {
+        if (!overlay || blockIdx.x != 0u || threadIdx.x != 0u ||
+            !overlay->peer_route_publish || !overlay->epoch_slot)
+            return;
+        const std::uint64_t next_epoch = *overlay->epoch_slot;
+        if (next_epoch == 0u || !overlay->peer_route_publish->valid())
+            return;
+        if (moe_node_local_route_device::laneAborted(overlay->peer_route_publish->lane))
+            return;
+        __threadfence_system();
+        moe_node_local_route_device::storeSystemRelease64(
+            &overlay->peer_route_publish->lane.control->produced_epoch, next_epoch);
+    }
+} // namespace llaminar2::cuda::mapped_overlay
+
+namespace llaminar2::cuda::mapped_overlay_return_fold_gate
+{
+    namespace
+    {
+        using namespace moe_activation_packet_device;
+
+        constexpr unsigned int kRegion2Threads = 256u;
+        constexpr unsigned int kStage0Threads = 64u;
+
+        /** @brief Device helper for original-slot native rearm inside a batched block. */
+        __device__ __forceinline__ void executeOriginalNativeBeginBlock(
+            const MoEOverlayOriginalNativeBeginLaunch &launch) noexcept
+        {
+            __shared__ std::uint32_t selected;
+            __shared__ bool accepted;
+            __shared__ alignas(MoEOverlayActivationEpochIdentity) unsigned char
+                identity_storage[sizeof(MoEOverlayActivationEpochIdentity)];
+            auto &identity = *reinterpret_cast<MoEOverlayActivationEpochIdentity *>(identity_storage);
+
+            if (threadIdx.x == 0u)
+            {
+                selected = kMoEOverlayNativeInvocationNoSlot;
+                accepted = false;
+                if (launch.valid() && !nativeLaneAborted(launch.control))
+                {
+                    const auto previous = launch.grant->generation;
+                    std::uint64_t next_generation = kMoEOverlayActivationMaxGeneration + 1u;
+                    for (std::uint32_t index = 0u; index < launch.original_invocations.original_slot_count; ++index)
+                    {
+                        const auto &slot = launch.original_invocations.original_slots[index];
+                        const auto generation = loadSystemAcquire64(&slot.published_generation);
+                        if (generation == 0u || generation <= previous || generation >= next_generation)
+                            continue;
+                        if (loadPeerPublished(&slot.identity.channel_nonce) != launch.control->channel.channel_nonce)
+                            continue;
+                        const auto rows = std::uint64_t(loadPeerPublished(&slot.identity.request_count)) *
+                                          loadPeerPublished(&slot.identity.physical_rows_per_request);
+                        if (rows != std::uint64_t(launch.physical_rows))
+                            continue;
+                        next_generation = generation;
+                        selected = index;
+                    }
+                    accepted = selected != kMoEOverlayNativeInvocationNoSlot;
+                }
+                if (!accepted && launch.control)
+                    nativeAbortLane(launch.control, MoEOverlayActivationStatusCode::InvalidIdentity);
+            }
+            __syncthreads();
+            if (!accepted)
+                return;
+
+            const auto *record = launch.original_invocations.original_slots + selected;
+            const auto *source = reinterpret_cast<const std::uint64_t *>(&record->identity);
+            auto *destination = reinterpret_cast<std::uint64_t *>(&identity);
+            for (std::uint32_t word = threadIdx.x; word < sizeof(identity) / sizeof(std::uint64_t); word += blockDim.x)
+                destination[word] = loadPeerPublished(source + word);
+            __syncthreads();
+
+            if (threadIdx.x == 0u)
+            {
+                const auto generation = loadSystemAcquire64(&record->published_generation);
+                accepted = record->abi_version == kMoEOverlayNativeInvocationABIVersion &&
+                    record->reserved == 0u &&
+                    record->original_slot_index == selected &&
+                    identity.original_slot_index == selected &&
+                    identity.stage_count == launch.retained_stage_count &&
+                    record->timeout_not_before_ns != 0u &&
+                    loadSystemAcquire64(&record->cancelled_generation) == 0u &&
+                    moeOverlayNativeInvocationAdmissionMatches(
+                        identity, generation, launch.control->channel, launch.physical_rows);
+                while (accepted && !nativePreviousPayloadRetired(launch.control, launch.grant->generation))
+                {
+                    if (nativeLaneAborted(launch.control) ||
+                        loadSystemAcquire64(&record->cancelled_generation) != 0u)
+                    {
+                        accepted = false;
+                        break;
+                    }
+                    __nanosleep(64u);
+                }
+                if (accepted)
+                {
+                    const auto state = nativeAcquire32(&launch.control->admission.state);
+                    accepted = moeOverlayNativeInvocationRearmStateAllowed(state) &&
+                        nativeCompare32(&launch.control->admission.state, state,
+                                        raw(MoEOverlayActivationAdmissionState::Idle));
+                }
+                if (accepted)
+                {
+                    accepted = closeMoEOverlayActivationAdmissionPublication(
+                        [&]() { return loadSystemAcquire64(&launch.control->admission.ready_signal); },
+                        [&](std::uint64_t expected, std::uint64_t desired) {
+                            return nativeCompare64(&launch.control->admission.ready_signal, expected, desired);
+                        });
+                }
+                if (accepted)
+                {
+                    for (auto &bank : launch.control->buffers)
+                    {
+                        bank.dispatch_descriptor = {};
+                        bank.return_descriptor = {};
+                        nativeRelease64(&bank.dispatch_signal.value, 0u);
+                        nativeRelease64(&bank.return_signal.value, 0u);
+                    }
+                }
+                else
+                {
+                    nativeAbortLane(launch.control, MoEOverlayActivationStatusCode::ExplicitAbort);
+                }
+            }
+            __syncthreads();
+            if (!accepted)
+                return;
+
+            auto *control_words = reinterpret_cast<std::uint64_t *>(&launch.control->identity);
+            const auto *identity_words = reinterpret_cast<const std::uint64_t *>(&identity);
+            for (std::uint32_t word = threadIdx.x; word < sizeof(identity) / sizeof(std::uint64_t); word += blockDim.x)
+                control_words[word] = identity_words[word];
+            __syncthreads();
+
+            if (threadIdx.x == 0u)
+            {
+                nativeArmEndpoint(launch.control->continuation_status, identity);
+                nativeArmEndpoint(launch.control->follower_status, identity);
+                launch.control->admission.timeout_not_before_ns = record->timeout_not_before_ns;
+                launch.control->admission.observed_timeout_ns = 0u;
+                launch.control->admission.digest = identity.digest;
+                nativeRelease64(&launch.control->admission.last_generation, identity.epoch_generation);
+                const auto code = nativeAcquire32(&launch.control->admission.code);
+                if ((code != raw(MoEOverlayActivationStatusCode::Idle) &&
+                     code != raw(MoEOverlayActivationStatusCode::Success)) ||
+                    !nativeCompare32(&launch.control->admission.code, code,
+                                     raw(MoEOverlayActivationStatusCode::Success)) ||
+                    loadSystemAcquire64(&record->cancelled_generation) != 0u ||
+                    !nativeCompare32(&launch.control->admission.state,
+                                     raw(MoEOverlayActivationAdmissionState::Idle),
+                                     raw(MoEOverlayActivationAdmissionState::Armed)))
+                {
+                    nativeAbortLane(launch.control, MoEOverlayActivationStatusCode::ExplicitAbort);
+                }
+                else if (!publishMoEOverlayActivationAdmissionPublication(
+                    [&](std::uint64_t expected, std::uint64_t desired) {
+                        return nativeCompare64(&launch.control->admission.ready_signal, expected, desired);
+                    }))
+                {
+                    nativeAbortLane(launch.control, MoEOverlayActivationStatusCode::ExplicitAbort);
+                }
+            }
+        }
+
+        __global__ __launch_bounds__(kStage0Threads) void beginOriginalOverlayBatchKernel(
+            const MoEOverlayOriginalNativeBeginLaunch *launches,
+            std::uint32_t lane_count)
+        {
+            if (blockIdx.x >= lane_count || !launches)
+                return;
+            const auto &launch = launches[blockIdx.x];
+            if (launch.original_invocations.deviceOwned())
+                executeOriginalNativeBeginBlock(launch);
+        }
+
+        __global__ __launch_bounds__(kStage0Threads) void beginAndAcquireOriginalOverlayBatchKernel(
+            const MappedOverlayStage0Lane *lanes,
+            std::uint32_t lane_count)
+        {
+            if (blockIdx.x >= lane_count || !lanes)
+                return;
+            const auto &lane = lanes[blockIdx.x];
+            if (lane.begin.original_invocations.deviceOwned())
+                executeOriginalNativeBeginBlock(lane.begin);
+            __syncthreads();
+            if (threadIdx.x != 0u)
+                return;
+            if (lane.admission_wait.valid())
+                waitSystemAcquire64(lane.admission_wait);
+            const auto &pack = lane.pack;
+            if (!acquireStage0GrantCold(
+                    pack.control,
+                    pack.grant,
+                    MoEOverlayActivationEndpoint::Continuation,
+                    0u,
+                    pack.physical_rows,
+                    pack.target_participant_id,
+                    pack.placement))
+            {
+                publishFailure(
+                    pack.control,
+                    pack.grant,
+                    MoEOverlayActivationEndpoint::Continuation,
+                    MoEOverlayActivationOperation::PublishDispatch,
+                    MoEOverlayActivationStatusCode::InvalidControl,
+                    0u,
+                    pack.model_layer_index,
+                    0u);
+            }
+        }
+
+        /** @brief Exact 256-thread shared expert gate sigmoid dot matching shared_expert_gate_add_kernel bit-for-bit. */
+        __device__ __forceinline__ void computeSharedGateRow(
+            const float *__restrict__ normalized_input,
+            const float *__restrict__ shared_gate_inp,
+            float *__restrict__ gate_factors_scratch,
+            int row,
+            int d_model,
+            float *__restrict__ partial) noexcept
+        {
+            const float *x = normalized_input + static_cast<std::size_t>(row) * d_model;
+            float dot = 0.0f;
+            if ((d_model & 3) == 0)
+            {
+                const int n4 = d_model >> 2;
+                const auto *x4 = reinterpret_cast<const float4 *>(x);
+                const auto *g4 = reinterpret_cast<const float4 *>(shared_gate_inp);
+                for (int i = static_cast<int>(threadIdx.x); i < n4; i += static_cast<int>(blockDim.x))
+                {
+                    const float4 a = x4[i];
+                    const float4 b = g4[i];
+                    dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+                }
+            }
+            else
+            {
+                for (int i = static_cast<int>(threadIdx.x); i < d_model; i += static_cast<int>(blockDim.x))
+                    dot += x[i] * shared_gate_inp[i];
+            }
+            partial[threadIdx.x] = dot;
+            __syncthreads();
+            if (threadIdx.x < 32u)
+            {
+                const int lane = static_cast<int>(threadIdx.x);
+                const float low = (partial[lane] + partial[lane + 128]) +
+                                  (partial[lane + 64] + partial[lane + 192]);
+                const float high = (partial[lane + 32] + partial[lane + 160]) +
+                                   (partial[lane + 96] + partial[lane + 224]);
+                float total = low + high;
+#pragma unroll
+                for (int stride = 16; stride > 0; stride >>= 1)
+                    total += __shfl_down_sync(0xffffffffu, total, stride);
+                if (lane == 0)
+                    gate_factors_scratch[row] = 1.0f / (1.0f + expf(-total));
+            }
+            __syncthreads();
+        }
+
+        /** @brief Cooperative Region-2 Return + NodeLocal Sparse Consume + Canonical Fold + SharedGate. */
+        __global__ __launch_bounds__(kRegion2Threads, 2) void cudaMappedOverlayReturnFoldGateKernel(
+            MappedOverlayReturnFoldGateInvocation inv)
+        {
+            const auto grid = cooperative_groups::this_grid();
+            const std::uint32_t cta_id = blockIdx.x;
+            const std::uint32_t num_ctas = gridDim.x;
+            const std::uint32_t tid = threadIdx.x;
+
+            union Region2Shared
+            {
+                ValidateReturnBlockShared validate_ret;
+                struct
+                {
+                    std::uint32_t peer_failed;
+                    std::uint32_t s_wide;
+                    std::int32_t s_begin;
+                    std::int32_t s_end;
+                    std::int32_t s_row_wide;
+                    std::int32_t s_orig_slots[32];
+                    std::uint64_t cached_expected[32];
+                    std::uint64_t live_rows_lane;
+                    std::uint64_t live_entries_lane;
+                    std::uint32_t use_fixed_wire;
+                    std::uint32_t status_ok;
+                } work;
+                struct
+                {
+                    std::uint8_t route_kind[32];
+                    const void *route_ptr[32];
+                    unsigned int slot_wide_mask;
+                } fold;
+                float gate_partial[256];
+            };
+            __shared__ Region2Shared sh;
+
+            const int active_rows = [&]() -> int {
+                int r = inv.live_rows ? *inv.live_rows : inv.row_capacity;
+                if (r < 0) r = 0;
+                if (r > inv.row_capacity) r = inv.row_capacity;
+                return r;
+            }();
+
+            const std::uint32_t peer_cta =
+                (inv.has_route_fold && inv.return_lane_count < num_ctas) ? inv.return_lane_count : 0u;
+            const std::uint32_t gate_cta_base =
+                inv.return_lane_count + (inv.has_route_fold ? 1u : 0u);
+            const bool overlap_gate_in_phase1 =
+                inv.has_shared_gate && (num_ctas > gate_cta_base);
+
+            // =========================================================================
+            // Phase 1: Concurrent remote return acquire/validate + peer consume acquire
+            //          (+ overlapped SharedExpertGate sigmoid dots on idle CTAs)
+            // =========================================================================
+            if (inv.return_lane_count > 0u && inv.return_lanes != nullptr)
+            {
+#pragma unroll 1
+                for (std::uint32_t li = cta_id; li < inv.return_lane_count; li += num_ctas)
+                {
+                    const auto &lane = inv.return_lanes[li];
+                    if (tid == 0u && lane.wait.valid())
+                        waitSystemAcquire64(lane.wait);
+                    __syncthreads();
+                    validateReturnBlock(lane.packet, sh.validate_ret);
+                    __syncthreads();
+                    if (tid == 0u && inv.lane_valid != nullptr)
+                        inv.lane_valid[li] = returnGrantPublished(lane.packet) ? 1 : 0;
+                    __syncthreads();
+                }
+            }
+
+            if (inv.has_route_fold && cta_id == peer_cta)
+            {
+                const auto &rc = inv.route_consume;
+                if (rc.validation_status != nullptr)
+                {
+                    if (tid == 0u)
+                    {
+                        *rc.validation_status = static_cast<std::int32_t>(
+                            raw(MoENodeLocalRouteExchangeCode::Success));
+                        sh.work.peer_failed = 0u;
+                    }
+                    __syncthreads();
+                    if (rc.peer_count > 0u && !rc.valid())
+                    {
+                        if (tid == 0u)
+                            *rc.validation_status = static_cast<std::int32_t>(
+                                raw(MoENodeLocalRouteExchangeCode::InvalidControl));
+                    }
+                    else if (rc.peer_count > 0u)
+                    {
+#pragma unroll 1
+                        for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
+                        {
+                            const auto lane = rc.peers[p];
+                            const auto snap = snapshotPeerPublishedBlock(lane.control);
+                            if (tid == 0u)
+                            {
+                                if (!moe_node_local_route_device::validControlSnapshot(snap, lane) ||
+                                    moe_node_local_route_device::laneAbortedSnapshot(snap) ||
+                                    snap.produced_epoch == kMoENodeLocalRouteExchangeAbortEpoch ||
+                                    snap.consumed_epoch == kMoENodeLocalRouteExchangeAbortEpoch)
+                                {
+                                    *rc.validation_status = static_cast<std::int32_t>(
+                                        raw(MoENodeLocalRouteExchangeCode::PeerAborted));
+                                    sh.work.peer_failed = 1u;
+                                }
+                                else
+                                {
+                                    const std::uint64_t consumed = snap.consumed_epoch;
+                                    std::uint64_t produced = snap.produced_epoch;
+                                    while (produced != consumed + 1u)
+                                    {
+                                        __nanosleep(64u);
+                                        produced = moe_node_local_route_device::loadSystemAcquire64(
+                                            &lane.control->produced_epoch);
+                                        if (produced == kMoENodeLocalRouteExchangeAbortEpoch ||
+                                            moe_node_local_route_device::laneAborted(lane))
+                                        {
+                                            *rc.validation_status = static_cast<std::int32_t>(
+                                                raw(MoENodeLocalRouteExchangeCode::PeerAborted));
+                                            sh.work.peer_failed = 1u;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            __syncthreads();
+                            if (sh.work.peer_failed != 0u)
+                                break;
+                        }
+                    }
+                }
+            }
+
+            if (overlap_gate_in_phase1 && cta_id >= gate_cta_base)
+            {
+                const std::uint32_t gate_ctas = num_ctas - gate_cta_base;
+#pragma unroll 1
+                for (int row = static_cast<int>(cta_id - gate_cta_base);
+                     row < active_rows;
+                     row += static_cast<int>(gate_ctas))
+                {
+                    computeSharedGateRow(
+                        inv.normalized_input,
+                        inv.shared_gate_inp,
+                        inv.gate_factors_scratch,
+                        row,
+                        inv.d_model,
+                        sh.gate_partial);
+                }
+            }
+
+            grid.sync();
+
+            // =========================================================================
+            // Phase 2: All-CTA remote return materialization + non-P2P peer staging
+            //          + parallel peer slot-epoch validation (+ non-overlapped gate dots)
+            // =========================================================================
+            if (inv.return_lane_count > 0u && inv.return_lanes != nullptr)
+            {
+#pragma unroll 1
+                for (std::uint32_t li = 0u; li < inv.return_lane_count; ++li)
+                {
+                    if (inv.lane_valid != nullptr && inv.lane_valid[li] == 0)
+                        continue;
+                    const auto &pkt = inv.return_lanes[li].packet;
+                    if (tid == 0u)
+                    {
+                        sh.work.live_rows_lane = pkt.grant->live_rows;
+                        sh.work.live_entries_lane = pkt.grant->live_entries;
+                        // Single-row packets (e.g. Layer 47 trimmed_terminal_m1) always use FP32 wire.
+                        sh.work.use_fixed_wire =
+                            (pkt.physical_rows > 1 &&
+                             usePrefillFixedPointWire(pkt.prefill_wire_policy, pkt.grant->graph_role))
+                                ? 1u
+                                : 0u;
+                    }
+                    __syncthreads();
+
+                    const std::uint64_t lane_rows = sh.work.live_rows_lane;
+                    const std::uint64_t lane_entries = sh.work.live_entries_lane;
+                    if (lane_entries > pkt.returned.route_slot_capacity)
+                        continue;
+
+                    const std::size_t width = static_cast<std::size_t>(pkt.returned.d_model);
+                    if (sh.work.use_fixed_wire != 0u)
+                    {
+#pragma unroll 1
+                        for (std::uint64_t row = cta_id; row < lane_rows; row += num_ctas)
+                        {
+                            if (tid == 0u)
+                            {
+                                sh.work.s_begin = pkt.dispatch.entry_offsets[row];
+                                sh.work.s_end = pkt.dispatch.entry_offsets[row + 1u];
+                                sh.work.s_row_wide = pkt.returned.row_wide_flags
+                                    ? loadPeerPublished(pkt.returned.row_wide_flags + row)
+                                    : 1;
+                            }
+                            __syncthreads();
+                            const std::int32_t count = sh.work.s_end - sh.work.s_begin;
+                            if (count > 0 && sh.work.s_begin >= 0 &&
+                                static_cast<std::uint64_t>(sh.work.s_end) <= lane_entries)
+                            {
+                                if (count <= 32)
+                                {
+                                    if (tid < static_cast<std::uint32_t>(count))
+                                        sh.work.s_orig_slots[tid] =
+                                            pkt.dispatch.original_route_slots[sh.work.s_begin + tid];
+                                    __syncthreads();
+                                    const std::int32_t orig0 = sh.work.s_orig_slots[0];
+                                    if (orig0 >= 0 &&
+                                        static_cast<std::size_t>(orig0) < pkt.returned.route_slot_capacity)
+                                    {
+                                        const std::size_t offset = static_cast<std::size_t>(orig0) * width;
+                                        const float *slot_base =
+                                            pkt.returned.canonical_route_contributions_fp32 + offset;
+                                        if (sh.work.s_row_wide == 0)
+                                        {
+                                            copyPeerPublishedFixed16ToInt32Bits(
+                                                reinterpret_cast<const std::int16_t *>(slot_base),
+                                                pkt.canonical_route_contributions_fp32 + offset,
+                                                width);
+                                        }
+                                        else
+                                        {
+                                            copyPeerPublishedRow(
+                                                slot_base,
+                                                pkt.canonical_route_contributions_fp32 + offset,
+                                                width);
+                                        }
+                                    }
+                                    for (std::int32_t k = 1; k < count; ++k)
+                                    {
+                                        const std::int32_t orig_k = sh.work.s_orig_slots[k];
+                                        if (orig_k >= 0 &&
+                                            static_cast<std::size_t>(orig_k) < pkt.returned.route_slot_capacity)
+                                        {
+                                            zeroLocalFP32Row(
+                                                pkt.canonical_route_contributions_fp32 +
+                                                    static_cast<std::size_t>(orig_k) * width,
+                                                width);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    if (tid == 0u)
+                                        sh.work.s_orig_slots[0] = pkt.dispatch.original_route_slots[sh.work.s_begin];
+                                    __syncthreads();
+                                    const std::int32_t orig0 = sh.work.s_orig_slots[0];
+                                    if (orig0 >= 0 &&
+                                        static_cast<std::size_t>(orig0) < pkt.returned.route_slot_capacity)
+                                    {
+                                        const std::size_t offset = static_cast<std::size_t>(orig0) * width;
+                                        const float *slot_base =
+                                            pkt.returned.canonical_route_contributions_fp32 + offset;
+                                        if (sh.work.s_row_wide == 0)
+                                        {
+                                            copyPeerPublishedFixed16ToInt32Bits(
+                                                reinterpret_cast<const std::int16_t *>(slot_base),
+                                                pkt.canonical_route_contributions_fp32 + offset,
+                                                width);
+                                        }
+                                        else
+                                        {
+                                            copyPeerPublishedRow(
+                                                slot_base,
+                                                pkt.canonical_route_contributions_fp32 + offset,
+                                                width);
+                                        }
+                                    }
+                                    for (std::int32_t k = 1; k < count; ++k)
+                                    {
+                                        __syncthreads();
+                                        if (tid == 0u)
+                                            sh.work.s_orig_slots[0] =
+                                                pkt.dispatch.original_route_slots[sh.work.s_begin + k];
+                                        __syncthreads();
+                                        const std::int32_t orig_k = sh.work.s_orig_slots[0];
+                                        if (orig_k >= 0 &&
+                                            static_cast<std::size_t>(orig_k) < pkt.returned.route_slot_capacity)
+                                        {
+                                            zeroLocalFP32Row(
+                                                pkt.canonical_route_contributions_fp32 +
+                                                    static_cast<std::size_t>(orig_k) * width,
+                                                width);
+                                        }
+                                    }
+                                }
+                            }
+                            __syncthreads();
+                        }
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (std::uint64_t ce = cta_id; ce < lane_entries; ce += num_ctas)
+                        {
+                            if (tid == 0u)
+                                sh.work.s_orig_slots[0] =
+                                    loadPeerPublished(pkt.dispatch.original_route_slots + ce);
+                            __syncthreads();
+                            const std::int32_t orig = sh.work.s_orig_slots[0];
+                            if (orig >= 0 &&
+                                static_cast<std::size_t>(orig) < pkt.returned.route_slot_capacity)
+                            {
+                                const std::size_t offset = static_cast<std::size_t>(orig) * width;
+                                copyPeerPublishedRow(
+                                    pkt.returned.canonical_route_contributions_fp32 + offset,
+                                    pkt.canonical_route_contributions_fp32 + offset,
+                                    width);
+                            }
+                            __syncthreads();
+                        }
+                    }
+                }
+            }
+
+            if (inv.has_route_fold && inv.route_consume.peer_count > 0u)
+            {
+                const auto &rc = inv.route_consume;
+                if (tid == 0u)
+                {
+                    sh.work.status_ok =
+                        (rc.validation_status != nullptr &&
+                         *rc.validation_status ==
+                             static_cast<std::int32_t>(raw(MoENodeLocalRouteExchangeCode::Success)))
+                            ? 1u
+                            : 0u;
+                }
+                if (tid < rc.peer_count && tid < 32u)
+                {
+                    sh.work.cached_expected[tid] =
+                        moe_node_local_route_device::loadSystemAcquire64(
+                            &rc.peers[tid].control->consumed_epoch) + 1u;
+                }
+                __syncthreads();
+
+                if (sh.work.status_ok != 0u)
+                {
+                    const std::uint32_t live_slots = rc.physical_rows * rc.top_k;
+                    // 2b: Stage non-P2P peers into root VRAM (zero work on direct P2P like 2xRTX 3090).
+#pragma unroll 1
+                    for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
+                    {
+                        const auto lane = rc.peers[p];
+                        if (lane.mapped_route_payload == lane.route_payload)
+                            continue;
+#pragma unroll 1
+                        for (std::uint32_t slot = cta_id; slot < live_slots; slot += num_ctas)
+                        {
+                            if (!moe_node_local_route_device::ownsRouteSlot(
+                                    rc.ownership,
+                                    moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot),
+                                    lane.producer_participant))
+                                continue;
+                            const std::size_t base = static_cast<std::size_t>(slot) * rc.d_model;
+                            if (rc.payload_precision ==
+                                MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16)
+                            {
+                                if (tid == 0u)
+                                {
+                                    const std::uint64_t tag = loadPeerPublished(lane.slot_epochs + slot);
+                                    sh.work.s_wide = ((tag >> 63u) != 0u) ? 1u : 0u;
+                                }
+                                __syncthreads();
+                                if (sh.work.s_wide == 0u)
+                                {
+                                    copyPeerPublishedFixed16ToInt32Bits(
+                                        reinterpret_cast<const std::int16_t *>(lane.mapped_route_payload + base),
+                                        lane.route_payload + base,
+                                        rc.d_model);
+                                }
+                                else
+                                {
+                                    copyPeerPublishedRow(
+                                        lane.mapped_route_payload + base,
+                                        lane.route_payload + base,
+                                        rc.d_model);
+                                }
+                                __syncthreads();
+                            }
+                            else
+                            {
+                                copyPeerPublishedRow(
+                                    lane.mapped_route_payload + base,
+                                    lane.route_payload + base,
+                                    rc.d_model);
+                            }
+                        }
+                    }
+
+                    // 2c: Validate every peer route slot epoch tag across all CTAs.
+                    const bool joint = (rc.ownership == MoENodeLocalRouteOwnership::ContinuationCohort);
+                    const std::uint32_t total_threads = num_ctas * kRegion2Threads;
+#pragma unroll 1
+                    for (std::uint32_t slot = cta_id * kRegion2Threads + tid;
+                         slot < live_slots;
+                         slot += total_threads)
+                    {
+                        const std::int32_t participant =
+                            moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot);
+                        std::uint32_t first_peer = 0u;
+                        std::uint32_t peer_end = rc.peer_count;
+                        if (!joint)
+                        {
+                            if (participant < 0 || participant == rc.root_participant)
+                                continue;
+                            bool found = false;
+                            for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
+                            {
+                                if (rc.peers[p].producer_participant == participant)
+                                {
+                                    first_peer = p;
+                                    peer_end = p + 1u;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found)
+                                continue;
+                        }
+                        for (std::uint32_t p = first_peer; p < peer_end; ++p)
+                        {
+                            const auto &peer = rc.peers[p];
+                            const std::uint64_t expected = (p < 32u)
+                                ? sh.work.cached_expected[p]
+                                : (moe_node_local_route_device::loadSystemAcquire64(
+                                       &peer.control->consumed_epoch) + 1u);
+                            const std::uint64_t observed =
+                                loadPeerPublished(peer.slot_epochs + slot) & ~(std::uint64_t{1} << 63u);
+                            const bool published = (observed == expected);
+                            if (published != (participant >= 0))
+                            {
+                                atomicCAS(
+                                    reinterpret_cast<unsigned int *>(rc.validation_status),
+                                    raw(MoENodeLocalRouteExchangeCode::Success),
+                                    raw(MoENodeLocalRouteExchangeCode::RouteAssignmentMismatch));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (inv.has_shared_gate && !overlap_gate_in_phase1)
+            {
+#pragma unroll 1
+                for (int row = static_cast<int>(cta_id);
+                     row < active_rows;
+                     row += static_cast<int>(num_ctas))
+                {
+                    computeSharedGateRow(
+                        inv.normalized_input,
+                        inv.shared_gate_inp,
+                        inv.gate_factors_scratch,
+                        row,
+                        inv.d_model,
+                        sh.gate_partial);
+                }
+            }
+
+            grid.sync();
+
+            // =========================================================================
+            // Phase 3: Canonical Route Fold (FixedPoint32Adaptive16 OR FP32 0-ULP)
+            //          + Optional Fused SharedExpertGate -> combined_output
+            //          + Padded Row Zeroing
+            // =========================================================================
+            const bool validation_ok =
+                !inv.has_route_fold ||
+                (inv.route_consume.validation_status != nullptr &&
+                 *inv.route_consume.validation_status ==
+                     static_cast<std::int32_t>(raw(MoENodeLocalRouteExchangeCode::Success)));
+            const bool fixed_point_fold =
+                inv.has_route_fold &&
+                inv.row_capacity > 1 &&
+                inv.route_consume.payload_precision ==
+                    MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
+                inv.route_consume.ownership != MoENodeLocalRouteOwnership::ContinuationCohort;
+            const bool aligned_vec4 = ((inv.d_model & 3) == 0);
+            const std::uint32_t tile_cols = aligned_vec4 ? (kRegion2Threads * 4u) : kRegion2Threads;
+            const std::uint32_t tiles_per_row =
+                (static_cast<std::uint32_t>(inv.d_model) + tile_cols - 1u) / tile_cols;
+            const std::uint32_t total_tiles =
+                static_cast<std::uint32_t>(inv.row_capacity) * tiles_per_row;
+            const float qnan = __int_as_float(0x7fc00000);
+
+#pragma unroll 1
+            for (std::uint32_t tile = cta_id; tile < total_tiles; tile += num_ctas)
+            {
+                const int row = static_cast<int>(tile / tiles_per_row);
+                const std::uint32_t col_tile = tile - static_cast<std::uint32_t>(row) * tiles_per_row;
+                const std::size_t row_off = static_cast<std::size_t>(row) * inv.d_model;
+
+                if (row >= active_rows)
+                {
+                    if (aligned_vec4)
+                    {
+                        const std::uint32_t vec_col = col_tile * kRegion2Threads + tid;
+                        if (vec_col * 4u < static_cast<std::uint32_t>(inv.d_model))
+                        {
+                            const std::size_t v_idx = (row_off >> 2u) + vec_col;
+                            const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            if (inv.has_route_fold && inv.route_consume.dense_output != nullptr)
+                                reinterpret_cast<float4 *>(inv.route_consume.dense_output)[v_idx] = z4;
+                            if (inv.has_shared_gate)
+                            {
+                                reinterpret_cast<float4 *>(inv.shared_output)[v_idx] = z4;
+                                reinterpret_cast<float4 *>(inv.combined_output)[v_idx] = z4;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const int col = static_cast<int>(col_tile * kRegion2Threads + tid);
+                        if (col < inv.d_model)
+                        {
+                            const std::size_t idx = row_off + col;
+                            if (inv.has_route_fold && inv.route_consume.dense_output != nullptr)
+                                inv.route_consume.dense_output[idx] = 0.0f;
+                            if (inv.has_shared_gate)
+                            {
+                                inv.shared_output[idx] = 0.0f;
+                                inv.combined_output[idx] = 0.0f;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Live row: resolve fixed-point route descriptors into shared memory once per tile.
+                const bool use_vec4_fixed =
+                    fixed_point_fold && aligned_vec4 && inv.route_consume.top_k <= 32u;
+                if (use_vec4_fixed && validation_ok)
+                {
+                    const auto &rc = inv.route_consume;
+                    if (tid < rc.top_k)
+                    {
+                        const std::uint32_t slot = static_cast<std::uint32_t>(row) * rc.top_k + tid;
+                        const std::int32_t participant =
+                            moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot);
+                        const std::size_t slot_base = static_cast<std::size_t>(slot) * rc.d_model;
+                        std::uint8_t kind = 0u;
+                        const void *ptr = nullptr;
+                        if (participant == rc.root_participant)
+                        {
+                            kind = 1u;
+                            ptr = rc.root_canonical_route_contributions + slot_base;
+                        }
+                        else if (participant < 0 &&
+                                 rc.external_route_source ==
+                                     MoEExternalCanonicalRouteSource::RootCanonicalRouteBank)
+                        {
+                            kind = 2u;
+                            ptr = rc.root_canonical_route_contributions + slot_base;
+                        }
+                        else if (participant >= 0)
+                        {
+                            const auto *peer = moe_node_local_route_device::peerForParticipant(rc, participant);
+                            if (peer)
+                            {
+                                ptr = peer->route_payload + slot_base;
+                                if (peer->mapped_route_payload == peer->route_payload)
+                                {
+                                    const std::uint64_t tag = loadPeerPublished(peer->slot_epochs + slot);
+                                    kind = ((tag >> 63u) != 0u) ? 4u : 3u;
+                                }
+                                else
+                                {
+                                    kind = 5u;
+                                }
+                            }
+                        }
+                        sh.fold.route_kind[tid] = kind;
+                        sh.fold.route_ptr[tid] = ptr;
+                    }
+                    __syncthreads();
+                }
+
+                if (use_vec4_fixed)
+                {
+                    const std::uint32_t vec_col = col_tile * kRegion2Threads + tid;
+                    const std::uint32_t col4 = vec_col * 4u;
+                    if (col4 < static_cast<std::uint32_t>(inv.d_model))
+                    {
+                        const std::size_t v_idx = (row_off >> 2u) + vec_col;
+                        float4 r4 = make_float4(qnan, qnan, qnan, qnan);
+                        if (validation_ok)
+                        {
+                            std::int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+#pragma unroll 1
+                            for (std::uint32_t route = 0u; route < inv.route_consume.top_k; ++route)
+                            {
+                                const std::uint8_t kind = sh.fold.route_kind[route];
+                                const void *ptr = sh.fold.route_ptr[route];
+                                if (kind == 1u)
+                                {
+                                    const float4 v = reinterpret_cast<const float4 *>(ptr)[vec_col];
+                                    a0 += quantizePrefillFixed32(v.x);
+                                    a1 += quantizePrefillFixed32(v.y);
+                                    a2 += quantizePrefillFixed32(v.z);
+                                    a3 += quantizePrefillFixed32(v.w);
+                                }
+                                else if (kind == 2u || kind == 5u)
+                                {
+                                    const int4 v = reinterpret_cast<const int4 *>(ptr)[vec_col];
+                                    a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
+                                }
+                                else if (kind == 3u)
+                                {
+                                    const auto *src16 = static_cast<const std::int16_t *>(ptr) + col4;
+                                    a0 += static_cast<std::int32_t>(loadPeerPublished(src16 + 0u));
+                                    a1 += static_cast<std::int32_t>(loadPeerPublished(src16 + 1u));
+                                    a2 += static_cast<std::int32_t>(loadPeerPublished(src16 + 2u));
+                                    a3 += static_cast<std::int32_t>(loadPeerPublished(src16 + 3u));
+                                }
+                                else if (kind == 4u)
+                                {
+                                    const float4 vf = loadPeerPublishedFloat4(
+                                        reinterpret_cast<const float4 *>(ptr) + vec_col);
+                                    int4 vi{};
+                                    __builtin_memcpy(&vi, &vf, sizeof(vi));
+                                    a0 += vi.x; a1 += vi.y; a2 += vi.z; a3 += vi.w;
+                                }
+                            }
+                            constexpr float kInv = kMoEPrefillFixedPointInvScale;
+                            r4 = make_float4(
+                                static_cast<float>(a0) * kInv,
+                                static_cast<float>(a1) * kInv,
+                                static_cast<float>(a2) * kInv,
+                                static_cast<float>(a3) * kInv);
+                        }
+                        if (inv.route_consume.dense_output != nullptr)
+                            reinterpret_cast<float4 *>(inv.route_consume.dense_output)[v_idx] = r4;
+                        if (inv.has_shared_gate)
+                        {
+                            const float gate = inv.gate_factors_scratch[row];
+                            float4 s4 = reinterpret_cast<const float4 *>(inv.shared_output)[v_idx];
+                            if (inv.fuse_peer_shared_reduce && inv.route_consume.peer_count > 0u)
+                            {
+                                const auto &rc = inv.route_consume;
+                                bool added_root = false;
+                                bool added_any = false;
+                                float4 acc4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 1
+                                for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
+                                {
+                                    const auto &peer = rc.peers[p];
+                                    if (!added_root && rc.root_participant < peer.producer_participant)
+                                    {
+                                        acc4 = added_any
+                                            ? make_float4(
+                                                  device_fp32_contract::add(acc4.x, s4.x),
+                                                  device_fp32_contract::add(acc4.y, s4.y),
+                                                  device_fp32_contract::add(acc4.z, s4.z),
+                                                  device_fp32_contract::add(acc4.w, s4.w))
+                                            : s4;
+                                        added_root = true;
+                                        added_any = true;
+                                    }
+                                    const float *psh = peer.mapped_shared_payload
+                                        ? peer.mapped_shared_payload
+                                        : peer.shared_payload;
+                                    if (psh != nullptr)
+                                    {
+                                        const float4 p4 = loadPeerPublishedFloat4(
+                                            reinterpret_cast<const float4 *>(psh) + v_idx);
+                                        acc4 = added_any
+                                            ? make_float4(
+                                                  device_fp32_contract::add(acc4.x, p4.x),
+                                                  device_fp32_contract::add(acc4.y, p4.y),
+                                                  device_fp32_contract::add(acc4.z, p4.z),
+                                                  device_fp32_contract::add(acc4.w, p4.w))
+                                            : p4;
+                                        added_any = true;
+                                    }
+                                }
+                                if (!added_root)
+                                {
+                                    acc4 = added_any
+                                        ? make_float4(
+                                              device_fp32_contract::add(acc4.x, s4.x),
+                                              device_fp32_contract::add(acc4.y, s4.y),
+                                              device_fp32_contract::add(acc4.z, s4.z),
+                                              device_fp32_contract::add(acc4.w, s4.w))
+                                        : s4;
+                                }
+                                s4 = acc4;
+                            }
+                            const float4 g4 = make_float4(
+                                device_fp32_contract::multiply(gate, s4.x),
+                                device_fp32_contract::multiply(gate, s4.y),
+                                device_fp32_contract::multiply(gate, s4.z),
+                                device_fp32_contract::multiply(gate, s4.w));
+                            reinterpret_cast<float4 *>(inv.shared_output)[v_idx] = g4;
+                            reinterpret_cast<float4 *>(inv.combined_output)[v_idx] = make_float4(
+                                device_fp32_contract::add(r4.x, g4.x),
+                                device_fp32_contract::add(r4.y, g4.y),
+                                device_fp32_contract::add(r4.z, g4.z),
+                                device_fp32_contract::add(r4.w, g4.w));
+                        }
+                    }
+                    __syncthreads();
+                    continue;
+                }
+
+                // General path: FP32 strict 0-ULP ascending-slot fold (M=1..512, Exclusive & Cohort),
+                // non-vec4 FixedPoint32Adaptive16, or SharedExpertGate-only combine.
+                const std::uint32_t cols_in_tile = aligned_vec4 ? 4u : 1u;
+                const std::uint32_t col_start = (col_tile * kRegion2Threads + tid) * cols_in_tile;
+                const float gate = inv.has_shared_gate ? inv.gate_factors_scratch[row] : 0.0f;
+                const auto &rc = inv.route_consume;
+
+                for (std::uint32_t c_sub = 0u; c_sub < cols_in_tile; ++c_sub)
+                {
+                    const std::uint32_t col = col_start + c_sub;
+                    if (col >= static_cast<std::uint32_t>(inv.d_model))
+                        break;
+                    const std::size_t out_idx = row_off + col;
+                    float routed_val = 0.0f;
+
+                    if (inv.has_route_fold)
+                    {
+                        if (!validation_ok)
+                        {
+                            routed_val = qnan;
+                        }
+                        else if (fixed_point_fold)
+                        {
+                            std::int32_t acc = 0;
+#pragma unroll 1
+                            for (std::uint32_t route = 0u; route < rc.top_k; ++route)
+                            {
+                                const std::uint32_t slot = static_cast<std::uint32_t>(row) * rc.top_k + route;
+                                const std::int32_t participant =
+                                    moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot);
+                                const std::size_t slot_base = static_cast<std::size_t>(slot) * rc.d_model;
+                                const std::size_t elem = slot_base + col;
+                                if (participant == rc.root_participant)
+                                {
+                                    acc += quantizePrefillFixed32(rc.root_canonical_route_contributions[elem]);
+                                }
+                                else if (participant < 0 &&
+                                         rc.external_route_source ==
+                                             MoEExternalCanonicalRouteSource::RootCanonicalRouteBank)
+                                {
+                                    std::int32_t q = 0;
+                                    const float raw_val = rc.root_canonical_route_contributions[elem];
+                                    __builtin_memcpy(&q, &raw_val, sizeof(q));
+                                    acc += q;
+                                }
+                                else if (participant >= 0)
+                                {
+                                    const auto *peer = moe_node_local_route_device::peerForParticipant(rc, participant);
+                                    if (peer)
+                                    {
+                                        if (peer->mapped_route_payload == peer->route_payload)
+                                        {
+                                            const bool is_wide =
+                                                ((loadPeerPublished(peer->slot_epochs + slot) >> 63u) != 0u);
+                                            if (!is_wide)
+                                            {
+                                                const auto *src16 = reinterpret_cast<const std::int16_t *>(
+                                                    peer->route_payload + slot_base);
+                                                acc += static_cast<std::int32_t>(loadPeerPublished(src16 + col));
+                                            }
+                                            else
+                                            {
+                                                std::int32_t q = 0;
+                                                const float raw_val = loadPeerPublished(peer->route_payload + elem);
+                                                __builtin_memcpy(&q, &raw_val, sizeof(q));
+                                                acc += q;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            std::int32_t q = 0;
+                                            const float raw_val = peer->route_payload[elem];
+                                            __builtin_memcpy(&q, &raw_val, sizeof(q));
+                                            acc += q;
+                                        }
+                                    }
+                                }
+                            }
+                            routed_val = static_cast<float>(acc) * kMoEPrefillFixedPointInvScale;
+                        }
+                        else
+                        {
+                            float sum = 0.0f;
+#pragma unroll 1
+                            for (std::uint32_t route = 0u; route < rc.top_k; ++route)
+                            {
+                                const std::uint32_t slot = static_cast<std::uint32_t>(row) * rc.top_k + route;
+                                const std::int32_t participant =
+                                    moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot);
+                                const std::size_t elem = static_cast<std::size_t>(slot) * rc.d_model + col;
+                                float contribution = 0.0f;
+                                if (rc.ownership == MoENodeLocalRouteOwnership::ContinuationCohort && participant >= 0)
+                                {
+                                    const float local = rc.root_canonical_route_contributions[elem];
+                                    bool added_root = false;
+                                    bool added_operand = false;
+                                    for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
+                                    {
+                                        const auto &peer = rc.peers[p];
+                                        if (!added_root && rc.root_participant < peer.producer_participant)
+                                        {
+                                            contribution = added_operand
+                                                ? device_fp32_contract::add(contribution, local)
+                                                : local;
+                                            added_root = true;
+                                            added_operand = true;
+                                        }
+                                        const float partial =
+                                            (peer.mapped_route_payload == peer.route_payload)
+                                                ? loadPeerPublished(peer.route_payload + elem)
+                                                : peer.route_payload[elem];
+                                        contribution = added_operand
+                                            ? device_fp32_contract::add(contribution, partial)
+                                            : partial;
+                                        added_operand = true;
+                                    }
+                                    if (!added_root)
+                                        contribution = device_fp32_contract::add(contribution, local);
+                                    contribution = device_fp32_contract::multiply(
+                                        contribution, rc.cohort_route_weights[slot]);
+                                }
+                                else if (participant == rc.root_participant ||
+                                         (participant < 0 &&
+                                          rc.external_route_source ==
+                                              MoEExternalCanonicalRouteSource::RootCanonicalRouteBank))
+                                {
+                                    contribution = rc.root_canonical_route_contributions[elem];
+                                }
+                                else if (participant >= 0)
+                                {
+                                    const auto *peer = moe_node_local_route_device::peerForParticipant(rc, participant);
+                                    if (peer)
+                                    {
+                                        contribution =
+                                            (peer->mapped_route_payload == peer->route_payload)
+                                                ? loadPeerPublished(peer->route_payload + elem)
+                                                : peer->route_payload[elem];
+                                    }
+                                }
+                                sum = device_fp32_contract::add(sum, contribution);
+                            }
+                            routed_val = sum;
+                        }
+                        if (rc.dense_output != nullptr)
+                            rc.dense_output[out_idx] = routed_val;
+                    }
+                    else if (inv.has_shared_gate && inv.routed_residual != nullptr)
+                    {
+                        routed_val = inv.routed_residual[out_idx];
+                    }
+
+                    if (inv.has_shared_gate)
+                    {
+                        float s_val = inv.shared_output[out_idx];
+                        if (inv.fuse_peer_shared_reduce && inv.has_route_fold && rc.peer_count > 0u)
+                        {
+                            bool added_root = false;
+                            bool added_any = false;
+                            float acc = 0.0f;
+#pragma unroll 1
+                            for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
+                            {
+                                const auto &peer = rc.peers[p];
+                                if (!added_root && rc.root_participant < peer.producer_participant)
+                                {
+                                    acc = added_any ? device_fp32_contract::add(acc, s_val) : s_val;
+                                    added_root = true;
+                                    added_any = true;
+                                }
+                                const float *psh = peer.mapped_shared_payload
+                                    ? peer.mapped_shared_payload
+                                    : peer.shared_payload;
+                                if (psh != nullptr)
+                                {
+                                    const float pv = loadPeerPublished(psh + out_idx);
+                                    acc = added_any ? device_fp32_contract::add(acc, pv) : pv;
+                                    added_any = true;
+                                }
+                            }
+                            if (!added_root)
+                                acc = added_any ? device_fp32_contract::add(acc, s_val) : s_val;
+                            s_val = acc;
+                        }
+                        const float gated = device_fp32_contract::multiply(gate, s_val);
+                        inv.shared_output[out_idx] = gated;
+                        inv.combined_output[out_idx] = device_fp32_contract::add(routed_val, gated);
+                    }
+                }
+            }
+
+            grid.sync();
+
+            // =========================================================================
+            // Phase 4: Release node-local peer consumed_epoch + retire final native stage
+            // =========================================================================
+            if (cta_id == 0u)
+            {
+                if (inv.has_route_fold && inv.route_consume.peer_count > 0u &&
+                    inv.route_consume.validation_status != nullptr)
+                {
+                    const auto &rc = inv.route_consume;
+                    const auto status = static_cast<MoENodeLocalRouteExchangeCode>(*rc.validation_status);
+                    if (status != MoENodeLocalRouteExchangeCode::Success)
+                    {
+                        for (std::uint32_t p = tid; p < rc.peer_count; p += blockDim.x)
+                        {
+                            const auto lane = rc.peers[p];
+                            moe_node_local_route_device::abortLane(
+                                lane,
+                                status,
+                                moe_node_local_route_device::loadSystemAcquire64(&lane.control->produced_epoch));
+                        }
+                    }
+                    else
+                    {
+                        __threadfence_system();
+                        for (std::uint32_t p = tid; p < rc.peer_count; p += blockDim.x)
+                        {
+                            const auto lane = rc.peers[p];
+                            const std::uint64_t produced =
+                                moe_node_local_route_device::loadSystemAcquire64(&lane.control->produced_epoch);
+                            moe_node_local_route_device::storeSystemRelease64(
+                                &lane.control->consumed_epoch, produced);
+                        }
+                    }
+                }
+
+                if (inv.retire_final_stage && inv.return_lane_count > 0u && inv.return_lanes != nullptr)
+                {
+                    for (std::uint32_t li = tid; li < inv.return_lane_count; li += blockDim.x)
+                    {
+                        const auto &pkt = inv.return_lanes[li].packet;
+                        retireOriginalNativeInvocation(MoEOverlayOriginalNativeRetireLaunch{
+                            .original_invocations = pkt.original_invocations,
+                            .control = const_cast<MoEOverlayActivationEpochControl *>(pkt.control),
+                            .grant = pkt.grant,
+                            .endpoint = MoEOverlayActivationEndpoint::Continuation,
+                            .physical_rows = pkt.physical_rows,
+                            .stage_ordinal = pkt.stage_ordinal,
+                            .retained_stage_count = pkt.retained_stage_count,
+                        });
+                    }
+                }
+            }
+        }
+
+        struct DeviceCoopGeometry
+        {
+            bool ready = false;
+            std::uint32_t max_coop_ctas = 0u;
+        };
+
+        std::mutex g_coop_geom_mutex;
+        std::array<DeviceCoopGeometry, 64> g_coop_geom{};
+
+        std::uint32_t queryMaxCoopCtas(int ordinal)
+        {
+            if (ordinal < 0 || ordinal >= static_cast<int>(g_coop_geom.size()))
+                return 0u;
+            std::lock_guard<std::mutex> lock(g_coop_geom_mutex);
+            if (g_coop_geom[ordinal].ready)
+                return g_coop_geom[ordinal].max_coop_ctas;
+            if (cudaSetDevice(ordinal) != cudaSuccess)
+                return 0u;
+            int sm_count = 0;
+            int max_blocks_per_sm = 0;
+            if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess ||
+                sm_count <= 0)
+                return 0u;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &max_blocks_per_sm,
+                    cudaMappedOverlayReturnFoldGateKernel,
+                    static_cast<int>(kRegion2Threads),
+                    0u) != cudaSuccess ||
+                max_blocks_per_sm <= 0)
+                return 0u;
+            g_coop_geom[ordinal].max_coop_ctas =
+                static_cast<std::uint32_t>(sm_count) * static_cast<std::uint32_t>(max_blocks_per_sm);
+            g_coop_geom[ordinal].ready = true;
+            return g_coop_geom[ordinal].max_coop_ctas;
+        }
+
+        bool validStreamAndDevice(DeviceId device, void *stream) noexcept
+        {
+            if (!device.is_cuda() || !stream ||
+                stream == cudaStreamLegacy || stream == cudaStreamPerThread)
+                return false;
+            return cudaSetDevice(device.gpu_ordinal()) == cudaSuccess;
+        }
+
+        bool validRouteConsumeAllowZeroPeers(const MoENodeLocalRouteConsumeLaunch &rc) noexcept
+        {
+            if (rc.peer_count > 0u)
+                return rc.valid();
+            if (!rc.root_canonical_route_contributions || !rc.dense_output ||
+                !rc.validation_status ||
+                rc.external_route_source == MoEExternalCanonicalRouteSource::Unspecified ||
+                !validMoENodeLocalRouteOwnership(rc.ownership) ||
+                rc.root_participant < 0 || rc.physical_rows == 0u ||
+                rc.top_k == 0u || rc.d_model == 0u)
+                return false;
+            const std::uint64_t slots =
+                static_cast<std::uint64_t>(rc.physical_rows) * static_cast<std::uint64_t>(rc.top_k);
+            return slots <= static_cast<std::uint64_t>(UINT32_MAX) &&
+                   rc.domain_assignment.validFor(static_cast<std::uint32_t>(slots));
+        }
+
+        bool validInvocation(const MappedOverlayReturnFoldGateInvocation &inv) noexcept
+        {
+            if (inv.row_capacity <= 0 || inv.d_model <= 0)
+                return false;
+            if (inv.return_lane_count > 0u && (!inv.return_lanes || !inv.lane_valid))
+                return false;
+            if (inv.has_route_fold &&
+                (inv.top_k <= 0 || !validRouteConsumeAllowZeroPeers(inv.route_consume)))
+                return false;
+            if (inv.has_shared_gate)
+            {
+                if (!inv.normalized_input || !inv.shared_gate_inp ||
+                    !inv.shared_output || !inv.combined_output || !inv.gate_factors_scratch)
+                    return false;
+                if (!inv.has_route_fold && !inv.routed_residual)
+                    return false;
+            }
+            return inv.return_lane_count > 0u || inv.has_route_fold || inv.has_shared_gate;
+        }
+    } // namespace
+
+    bool launchCUDAMappedOverlayStage0BeginAndAcquireBatch(
+        DeviceId device,
+        const MappedOverlayStage0Lane *d_lanes,
+        std::uint32_t lane_count,
+        void *stream)
+    {
+        if (lane_count == 0u || !d_lanes || !validStreamAndDevice(device, stream))
+            return false;
+        const auto cuda_stream = static_cast<cudaStream_t>(stream);
+        beginAndAcquireOriginalOverlayBatchKernel<<<lane_count, kStage0Threads, 0u, cuda_stream>>>(
+            d_lanes, lane_count);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool launchCUDAMappedOverlayBeginOriginalInvocationBatch(
+        DeviceId device,
+        const MoEOverlayOriginalNativeBeginLaunch *d_launches,
+        std::uint32_t lane_count,
+        void *stream)
+    {
+        if (lane_count == 0u || !d_launches || !validStreamAndDevice(device, stream))
+            return false;
+        const auto cuda_stream = static_cast<cudaStream_t>(stream);
+        beginOriginalOverlayBatchKernel<<<lane_count, kStage0Threads, 0u, cuda_stream>>>(
+            d_launches, lane_count);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool prepareCUDAMappedOverlayReturnFoldGate(
+        DeviceId device,
+        const MappedOverlayReturnFoldGateInvocation &inv,
+        std::uint64_t /*workspace_generation*/)
+    {
+        if (!device.is_cuda() || !validInvocation(inv))
+            return false;
+        return queryMaxCoopCtas(device.gpu_ordinal()) > 0u;
+    }
+
+    bool launchCUDAMappedOverlayReturnFoldGate(
+        DeviceId device,
+        const MappedOverlayReturnFoldGateInvocation &inv,
+        void *stream)
+    {
+        if (!validStreamAndDevice(device, stream) || !validInvocation(inv))
+            return false;
+        const std::uint32_t max_coop_ctas = queryMaxCoopCtas(device.gpu_ordinal());
+        if (max_coop_ctas == 0u)
+            return false;
+
+        const std::uint32_t acquire_ctas =
+            inv.return_lane_count + (inv.has_route_fold ? 1u : 0u);
+        const std::uint32_t tile_cols = ((inv.d_model & 3) == 0) ? (kRegion2Threads * 4u) : kRegion2Threads;
+        const std::uint32_t tiles_per_row =
+            (static_cast<std::uint32_t>(inv.d_model) + tile_cols - 1u) / tile_cols;
+        const std::uint32_t work_ctas =
+            static_cast<std::uint32_t>(inv.row_capacity) * tiles_per_row;
+        const std::uint32_t ctas = std::min(
+            max_coop_ctas,
+            std::max({1u, acquire_ctas, work_ctas}));
+
+        MappedOverlayReturnFoldGateInvocation arg = inv;
+        void *args[] = {&arg};
+        const dim3 grid(ctas, 1u, 1u);
+        const dim3 block(kRegion2Threads, 1u, 1u);
+        const auto cuda_stream = static_cast<cudaStream_t>(stream);
+        return cudaLaunchCooperativeKernel(
+                   reinterpret_cast<const void *>(cudaMappedOverlayReturnFoldGateKernel),
+                   grid,
+                   block,
+                   args,
+                   0u,
+                   cuda_stream) == cudaSuccess;
+    }
+} // namespace llaminar2::cuda::mapped_overlay_return_fold_gate

@@ -104,7 +104,8 @@ namespace llaminar2
         auto *sink=getNode(terminal);
         require(region.size()>1 && members.size()==region.size() && members.contains(terminal) &&
             sink && sink->stage && replacement && replacement->device()==sink->device &&
-            !replacement->isCollectiveStage(),
+            !replacement->requiresCollectiveRuntimeCapture() &&
+            (!replacement->isParticipantLocalCapturedTransfer() || wave_local),
             "Local region fusion requires distinct original nodes, one retained sink and a local replacement");
         require(fast_schedule_.empty() && !native_transaction_capture_contract_ &&
             !participant_source_plan_ && participant_source_variants_.empty(),
@@ -136,7 +137,9 @@ namespace llaminar2
         {
             const auto *node=getNode(name);
             require(node && node->stage && node->device==sink->device &&
-                node->stage->device()==node->device && !node->stage->isCollectiveStage() &&
+                node->stage->device()==node->device && !node->stage->requiresCollectiveRuntimeCapture() &&
+                (!node->stage->isParticipantLocalCapturedTransfer() ||
+                 (wave_local && replacement->isParticipantLocalCapturedTransfer())) &&
                 !node->stage->isManualGraphBoundary(),
                 "Local region fusion cannot absorb missing stages, foreign participants or collectives");
             const auto &wave=node->graph_capture_wave;
@@ -144,8 +147,7 @@ namespace llaminar2
             const bool retained_cutpoint=ticket_local && node==sink && unit &&
                 unit->disposition==GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary;
             if(node->completed || node->weights_cohered || node->is_final_output ||
-                (wave && (!wave_local || wave->participation!=GraphCaptureWaveParticipation::Active ||
-                    !wave->passive_following_identities.empty())) ||
+                (wave && (!wave_local || wave->participation!=GraphCaptureWaveParticipation::Active)) ||
                 (unit && !retained_cutpoint) || name==terminal_node_)
                 throw std::invalid_argument("Local region fusion cannot absorb live or sealed capture node '"+name+"'");
         }
