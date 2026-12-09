@@ -43,6 +43,8 @@ public:
      * @param dynamic_shared Exact shared-memory bytes for this program.
      * @param generation Existing prepared owner lifecycle identity, required nonzero.
      * @param policy Actual submission mechanism; ordinary grids still require exact resident resources.
+     * @param co_residency Processors retained for unrelated admitted service leases.
+     * @param occupancy Enforce physical one-CTA residency for a program that needs it.
      * @return Sealed successful residency and compiler-resource evidence.
      * @throws std::invalid_argument For absent capability or malformed geometry.
      * @throws std::logic_error During capture or on a foreign current device.
@@ -50,7 +52,8 @@ public:
     static NativeCooperativeKernelAdmission prepare(DeviceId device,const void* function,unsigned threads,
         std::size_t dynamic_shared,std::uint64_t generation,
         NativeResidentLaunchPolicy policy=NativeResidentLaunchPolicy::Cooperative,
-        NativeCoResidencyReservation co_residency=NativeCoResidencyReservation::none())
+        NativeCoResidencyReservation co_residency=NativeCoResidencyReservation::none(),
+        NativeCooperativeOccupancy occupancy=NativeCooperativeOccupancy::AnyResident)
     {
         if(isGraphCaptureActive())throw std::logic_error("Cooperative program admission is forbidden during capture");
         if(!function||!threads||!generation)throw std::invalid_argument("Cooperative program has incomplete identity");
@@ -63,7 +66,7 @@ public:
         if(!device.is_cuda())throw std::invalid_argument("CUDA cooperative program has a foreign participant");
         const auto& hardware=cudaHardwareMetadata().at(device.ordinal);
         const int processors=hardware.sm_count;
-        const std::size_t physical_shared=hardware.shared_memory_per_block;
+        const std::size_t physical_shared=hardware.shared_memory_optin_per_block;
 #endif
         if((policy!=NativeResidentLaunchPolicy::Cooperative&&policy!=NativeResidentLaunchPolicy::Ordinary)||
             (policy==NativeResidentLaunchPolicy::Cooperative&&!hardware.can_launch_cooperative)||threads>unsigned(hardware.maximum_threads_per_block)||
@@ -76,11 +79,21 @@ public:
         if(current!=device.ordinal)throw std::logic_error("Cooperative program admission has a foreign current worker");
         NCK_RT(FuncAttributes) attributes{};
         checked(NCK_RT(FuncGetAttributes)(&attributes,function),"cooperative program function resources");
+        if(attributes.sharedSizeBytes>physical_shared-dynamic_shared)
+            throw std::invalid_argument("Cooperative program exceeds physical static plus dynamic shared memory");
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+        // Opt in before measuring occupancy and recording the immutable node.
+        // Only raise the loaded entry limit; another admitted instance of the
+        // same function must not lose its larger already-sealed resource cap.
+        if(dynamic_shared>static_cast<std::size_t>(attributes.maxDynamicSharedSizeBytes))
+            checked(cudaFuncSetAttribute(function,cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(dynamic_shared)),"cooperative program shared-memory opt-in");
+#endif
         int blocks=0;
         checked(NCK_RT(OccupancyMaxActiveBlocksPerMultiprocessor)(&blocks,function,int(threads),dynamic_shared),
             "cooperative program native occupancy");
         if(blocks<=0||attributes.maxThreadsPerBlock<int(threads)||attributes.localSizeBytes!=0||
-            attributes.sharedSizeBytes>physical_shared-dynamic_shared||
+            (occupancy==NativeCooperativeOccupancy::OneBlockPerProcessor&&blocks!=1)||
             std::uint64_t(available_processors)*unsigned(blocks)>std::numeric_limits<unsigned>::max())
             throw std::invalid_argument("Cooperative program has invalid residency or private memory");
         return {device,function,generation,threads,dynamic_shared,available_processors,

@@ -85,6 +85,9 @@ protected:
      */
     void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles);
 
+    /** @brief Replay retained prefill against original routed tiles on all formats or the chunk-width matrix. */
+    void replayPackedPrefillPost(int capacity, bool replayChunkExtents);
+
     /** @brief Compare fixed-format ingress replays, optionally with the BF16 q_a seam/reset matrix. */
     template<bool ExactQueryA> void replayResidentPrefillIngress();
 

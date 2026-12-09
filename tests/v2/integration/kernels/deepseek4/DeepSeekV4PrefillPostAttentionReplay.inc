@@ -17,23 +17,21 @@
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include <bit>
 
-/** @test Full retained positive and empty post replays match standalone projection, routing, and original IMMA. */
-TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
+void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChunkExtents)
 {
     namespace backend = llaminar2::deepseek4::cuda;
     namespace moe = llaminar2::cuda::moe;
     namespace q8 = llaminar2::device_q8_activation_contract;
     using llaminar2::DeviceMoELayerRuntime;
     using llaminar2::DeviceNativeQuantisedMatrixDesc;
-    // A positive prefix activates at least two experts, each with 32
-    // Gate/Up column tiles. On GB10 this exceeds the resident grid and forces
-    // the same CTA to republish its shared epilogue for a later tile.
-    // Three full K stripes exercise both halves and reuse the first; the
-    // final output tile has one live column and the final row tile is partial.
-    constexpr int capacity = 19, width = 256, intermediate = 1024, groups = 2, rank = 129, groupWidth = 768;
-    constexpr int hc = 4, mixWidth = (2 + hc) * hc, experts = 3, topK = 2, slots = capacity * topK;
-    constexpr auto directoryCapacity = moe::groupedImmaDirectoryEntries(slots, experts);
-    constexpr int gateParts = 4, downParts = 4;
+    // Keep the all-format wave seams; the chunk-width replay uses a smaller
+    // per-row image to isolate large-to-small scheduling and empty K partitions.
+    constexpr int width = 256, groups = 2, hc = 4, mixWidth = (2 + hc) * hc, topK = 2;
+    const int intermediate = replayChunkExtents ? 256 : 1024;
+    const int rank = replayChunkExtents ? 17 : 129, groupWidth = replayChunkExtents ? 256 : 768;
+    const int experts = replayChunkExtents ? 4 : 3, slots = capacity * topK;
+    const auto directoryCapacity = moe::groupedImmaDirectoryEntries(slots, experts);
+    const int gateParts = replayChunkExtents ? 7 : 4, downParts = replayChunkExtents ? 9 : 4;
     constexpr float clamp = 0.02f, guard = -1799.125f, routeScale = 1.125f;
     constexpr std::uint64_t generation = 109u;
     int ordinal = -1;
@@ -50,7 +48,22 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         EXPECT_EQ(std::memcmp(candidate.data(), control.data(), candidate.size() * sizeof(T)), 0) << role;
     };
 
-    DeviceBuffer<std::int32_t> live(3), tokens(capacity);
+    DeviceBuffer<std::int32_t> live(3), tokens(capacity), hashTable(slots);
+    if (replayChunkExtents)
+    {
+        std::vector<std::int32_t> ids(capacity), hash(slots);
+        for (int row = 0; row < capacity; ++row)
+        {
+            ids[row] = row;
+            hash[row * topK] = 0;
+            hash[row * topK + 1] = row == 0 ? 2 : 1;
+        }
+        upload(tokens, ids);
+        upload(hashTable, hash);
+    }
+    const auto *const hash = replayChunkExtents ? hashTable.data : nullptr;
+    const auto *const hashTokens = replayChunkExtents ? tokens.data : nullptr;
+    const int hashVocabulary = replayChunkExtents ? capacity : 0;
     const auto rows = llaminar2::DeviceRowRange::deviceCounted(capacity, live.data + 1);
     const RowExtent extent{capacity, live.data + 1};
     DeviceBuffer<float> attention(capacity * groups * groupWidth), residual(capacity * hc * width), layerTrunk(capacity * hc * width);
@@ -142,7 +155,8 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     upload(mixBase, randomVector(mixBase.count, 4146u, 0.18f));
     upload(attnPost, randomVector(attnPost.count, 4441u, 0.25f));
     upload(attnComb, randomVector(attnComb.count, 4447u, 0.25f));
-    upload(bias, std::vector<float>{1.0f, 0.125f, -0.75f});
+    const std::array<float, 4> biases{1.0f, 0.125f, -0.75f, 0.0f};
+    upload(bias, std::vector<float>(biases.begin(), biases.begin() + experts));
     auto gateSource = randomVector(routerGate.count, 4057u, 0.063f);
     std::vector<std::uint16_t> gateBits;
     for (auto v : gateSource) gateBits.push_back(static_cast<std::uint16_t>(qat::bitsOf(v) >> 16));
@@ -219,16 +233,24 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         bool useQ8;
         Format format;
         const llaminar2::test::QuantizedVerifierFormatCase *packed;
+        const llaminar2::test::QuantizedVerifierFormatCase *upPeer = nullptr;
     };
-    std::vector<RoutedCase> cases{{false, Format::NativeQuantised, &nativeFormat},
-        {false, Format::FP32, nullptr}, {true, Format::FP16, nullptr}, {true, Format::BF16, nullptr}};
+    std::vector<RoutedCase> cases;
+    if (!replayChunkExtents)
+        cases = {{false, Format::NativeQuantised, &nativeFormat}, {false, Format::FP32, nullptr},
+            {true, Format::FP16, nullptr}, {true, Format::BF16, nullptr}};
     for (const auto &packed : llaminar2::test::quantizedVerifierFormats())
         cases.push_back({true, Format::NativeQuantised, &packed});
-    for (const auto [useQ8, routeFormat, packed] : cases)
+    const auto &iq4 = llaminar2::test::quantizedVerifierFormat("IQ4_NL");
+    const auto &iq4xs = llaminar2::test::quantizedVerifierFormat("IQ4_XS");
+    cases.push_back({true, Format::NativeQuantised, &iq4, &iq4xs});
+    cases.push_back({true, Format::NativeQuantised, &iq4xs, &iq4});
+    for (const auto [useQ8, routeFormat, packed, upPeer] : cases)
     {
         SCOPED_TRACE(useQ8 ? "Q8 dense native entry" : "general dense native entry");
         SCOPED_TRACE(packed ? packed->label : (routeFormat == Format::FP32 ? "FP32" :
             routeFormat == Format::FP16 ? "FP16" : "BF16"));
+        SCOPED_TRACE(upPeer ? upPeer->label : "same Gate/Up codebook");
         originalRuntime = packedRuntime;
         const auto clampPolicy = llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp);
         const bool floating = routeFormat != Format::NativeQuantised;
@@ -242,7 +264,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         if (packed && packed != &nativeFormat)
         {
             routedSources.push_back(packed->create({intermediate, width}, 9281u));
-            routedSources.push_back(packed->create({intermediate, width}, 9282u));
+            routedSources.push_back((upPeer ? upPeer : packed)->create({intermediate, width}, 9282u));
             routedSources.push_back(packed->create({width, intermediate}, 9283u));
             std::vector<llaminar2::TensorBase *> original;
             for (const auto &tensor : routedSources) original.push_back(tensor.get());
@@ -255,6 +277,12 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                 auto &record = originalRuntime.front().banks[0].experts[e];
                 record.gate = rg; record.up = ru; record.down = rd;
             }
+        }
+        if (packed)
+        {
+            ASSERT_EQ(rg.codebook_id, packed->device_execution_codebook_id);
+            ASSERT_EQ(ru.codebook_id, (upPeer ? upPeer : packed)->device_execution_codebook_id);
+            ASSERT_EQ(rd.codebook_id, packed->device_execution_codebook_id);
         }
         if (floating)
         {
@@ -311,6 +339,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             .ffnMix = {mixProjection, mixes.data, mixWidth},
             .ffnRead = read,
             .router = {.gate = span(routerGate), .experts = experts, .topK = topK, .selectionBias = bias.data,
+                .hashTable = hash, .tokenIDs = hashTokens, .hashVocabulary = hashVocabulary,
                 .routeScale = routeScale, .logits = span(logits), .ids = span(ids), .weights = span(weights)},
             .routed = {.runtime = runtime.data, .expertCounts = span(counts), .expertOffsets = span(offsets),
                 .groupedSlots = span(groupedSlots), .originalToGrouped = span(inverse), .groupedWeights = span(groupedWeights),
@@ -450,7 +479,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             upload(directory, std::vector<std::uint32_t>(directory.count, 0xcac31462u));
         };
 
-        if (!floating)
+        if (!floating && !replayChunkExtents)
         {
             // Reuse the recorded first trunk/input row without changing its
             // route law or borrowing the ordinary prefill count.
@@ -512,13 +541,24 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         }
 
         struct RecordedRowPrefix { int active; unsigned seed; std::uint32_t writer; };
-        for (const auto [active, seed, writer] : {RecordedRowPrefix{19, 541u, history::makeHistogramWriterState(0, true)},
-                {7, 547u, history::makeHistogramWriterState(0, false)}, {0, 0u, history::makeHistogramWriterState(1, true)},
-                {1, 551u, history::makeHistogramWriterState(1, true)}, {2, 557u, history::makeHistogramWriterState(1, true)},
-                {4, 563u, history::makeHistogramWriterState(0, true)},
-                // topK=2: exactly one route warp, then a two-lane second warp.
-                {16, 569u, history::makeHistogramWriterState(0, true)}, {17, 571u, history::makeHistogramWriterState(0, true)},
-                {19, 541u, history::makeHistogramWriterState(0, true)}})
+        constexpr auto collectDemand = history::makeHistogramWriterState(0, true);
+        std::vector<RecordedRowPrefix> prefixes;
+        if (replayChunkExtents)
+        {
+            // Same captured graph owns every width; the last repeat must not
+            // inherit a directory or operand from the previous smaller run.
+            for (const int active : {4096, 33, 512, 0, 1024, 1536, 1, 2048, 2560, 3072, 3584, 4096})
+                prefixes.push_back({active, static_cast<unsigned>(541 + active), collectDemand});
+        }
+        else
+        {
+            prefixes = {{67, 541u, collectDemand}, {7, 547u, history::makeHistogramWriterState(0, false)},
+                {0, 0u, history::makeHistogramWriterState(1, true)}, {1, 551u, history::makeHistogramWriterState(1, true)},
+                {2, 557u, history::makeHistogramWriterState(1, true)}, {4, 563u, collectDemand},
+                {16, 569u, collectDemand}, {17, 571u, collectDemand}, {32, 577u, collectDemand},
+                {33, 579u, collectDemand}, {64, 583u, collectDemand}, {65, 587u, collectDemand}, {67, 541u, collectDemand}};
+        }
+        for (const auto [active, seed, writer] : prefixes)
         {
             SCOPED_TRACE(active);
             const auto priorDemand = expectedDemand;
@@ -572,7 +612,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                 auto rh = read; rh.extent = fixed; gpu_->hcRead(rh, stream_);
                 ASSERT_TRUE(cudaMoE_route_logits_bf16(normalized.data, routerGate.data, logits.data, active, width, experts, ordinal, stream_));
                 ASSERT_TRUE(cudaMoE_scored_router_logit_transform(logits.data, active, experts, topK, bias.data,
-                    nullptr, 0, nullptr, nullptr, ordinal, stream_, nullptr, 0, 0));
+                    hash, hashVocabulary, hashTokens, nullptr, ordinal, stream_, nullptr, 0, 0));
                 ASSERT_TRUE(cudaMoE_softmax_topk(logits.data, ids.data, weights.data, active, experts, topK, true,
                     ordinal, stream_, nullptr));
                 ASSERT_TRUE(cudaMoE_scale_route_weights(weights.data, active, topK, routeScale, nullptr, ordinal, stream_));
@@ -591,6 +631,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                         }
                 }
                 ASSERT_EQ(sourceSlots.size(), active * topK);
+                if (replayChunkExtents) ASSERT_EQ(groupCounts, (std::vector<int>{active, active - 1, 1, 0}));
                 expectedCounts = groupCounts;
                 expectedOffsets = groupOffsets;
                 std::copy(sourceSlots.begin(), sourceSlots.end(), expectedSlots.begin());
@@ -654,7 +695,8 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                         directoryCapacity, llaminar2::cuda::moe::kGroupedImmaTileRows, ordinal, stream_));
                     ASSERT_TRUE(cudaMoEGroupedImma_projectGateUpSwiGlu(hiddenCodes.data, hiddenScales.data, sourceRows,
                         gate.data, up.data, counts.data, offsets.data, directory.data + 1, swigluCodes.data, swigluScales.data,
-                        directoryCapacity, experts, active * topK, intermediate, width, 1u << rg.codebook_id, gateParts,
+                        directoryCapacity, experts, active * topK, intermediate, width,
+                        (1u << rg.codebook_id) | (1u << ru.codebook_id), gateParts,
                         c, moe::GroupedImmaGateUpSchedule::PairedProjections, ordinal, stream_, clamp));
                     ASSERT_TRUE(cudaMoEGroupedImma_project(swigluCodes.data, swigluScales.data, down.data, counts.data,
                         offsets.data, directory.data + 1, groupedWeights.data, compact.data, directoryCapacity, experts,
@@ -691,28 +733,35 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             for (auto *b : observed) reference.push_back(download(*b));
             const auto codeReference = download(hiddenCodes), swigluReference = download(swigluCodes);
             const auto sharedCodeReference = download(sharedCodes);
-            const auto nativeTrunk = download(layerTrunk);
-            auto expectedTape = guardedTape;
-            const auto keep = std::min(active, retained);
-            for (int row = 0; row < keep; ++row)
-                for (int col = 0; col < width; ++col)
-                {
-                    const auto src = (active - keep + row) * hc * width + col;
-                    float mean = nativeTrunk[src];
-                    for (int lane = 1; lane < hc; ++lane) mean += nativeTrunk[src + lane * width];
-                    expectedTape[1 + (row * tapeLayers + tapeOrdinal) * width + col] = mean / hc;
-                }
-            reset();
             upload(live, std::vector<std::int32_t>{701, active, 903});
-            upload(hcTape, guardedTape);
-            ASSERT_TRUE(pairedGraph.launch());
-            ASSERT_NO_FATAL_FAILURE(compareBytes(download(hcTape), expectedTape, "same-write DSpark HC tape and guards"));
-            for (std::size_t i = 0; i < observed.size(); ++i)
-                ASSERT_NO_FATAL_FAILURE(compareBytes(download(*observed[i]), reference[i], "paired post FP32 bank"));
-            const auto pairedDemand = download(demandBanks);
-            EXPECT_EQ(std::memcmp(pairedDemand.data(), expectedDemand.data(), pairedDemand.size() * sizeof(pairedDemand.front())), 0)
-                << "Paired and ordinary execute the same original demand law";
-            upload(demandBanks, priorDemand);
+            // Pairing/tape and the component boundary checks belong to the
+            // short all-format replay. The large sweep checks every routed
+            // format and width directly, without copying those banks again
+            // for orthogonal graph roles.
+            if (!replayChunkExtents)
+            {
+                const auto nativeTrunk = download(layerTrunk);
+                auto expectedTape = guardedTape;
+                const auto keep = std::min(active, retained);
+                for (int row = 0; row < keep; ++row)
+                    for (int col = 0; col < width; ++col)
+                    {
+                        const auto src = (active - keep + row) * hc * width + col;
+                        float mean = nativeTrunk[src];
+                        for (int lane = 1; lane < hc; ++lane) mean += nativeTrunk[src + lane * width];
+                        expectedTape[1 + (row * tapeLayers + tapeOrdinal) * width + col] = mean / hc;
+                    }
+                reset();
+                upload(hcTape, guardedTape);
+                ASSERT_TRUE(pairedGraph.launch());
+                ASSERT_NO_FATAL_FAILURE(compareBytes(download(hcTape), expectedTape, "same-write DSpark HC tape and guards"));
+                for (std::size_t i = 0; i < observed.size(); ++i)
+                    ASSERT_NO_FATAL_FAILURE(compareBytes(download(*observed[i]), reference[i], "paired post FP32 bank"));
+                const auto pairedDemand = download(demandBanks);
+                EXPECT_EQ(std::memcmp(pairedDemand.data(), expectedDemand.data(), pairedDemand.size() * sizeof(pairedDemand.front())), 0)
+                    << "Paired and ordinary execute the same original demand law";
+                upload(demandBanks, priorDemand);
+            }
             reset();
             ASSERT_TRUE(graph.launch());
             for (std::size_t i = 0; i < observed.size(); ++i)
@@ -740,13 +789,19 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                 EXPECT_TRUE(std::all_of(after.begin(), after.end(), [](auto value) { return value == 0xcac31462u; }));
             else
             {
-                ASSERT_LE(after.front(), directoryCapacity);
-                ASSERT_GT(after.front(), 0u);
-                EXPECT_TRUE(std::all_of(after.begin() + 1 + after.front(), after.end(),
-                    [](auto value) { return value == 0xcac31462u; }));
+                std::vector<std::uint32_t> expectedDirectory{0};
+                const int ticketRows = hopper ? 64 : 32;
+                for (int e = 0; e < experts; ++e)
+                    for (int first = 0; first < expectedCounts[e]; first += ticketRows)
+                        expectedDirectory.push_back(static_cast<unsigned>(first * 1024 + e));
+                expectedDirectory[0] = expectedDirectory.size() - 1;
+                ASSERT_LE(expectedDirectory[0], directoryCapacity);
+                expectedDirectory.resize(directory.count, 0xcac31462u);
+                EXPECT_EQ(after, expectedDirectory) << "exact live intervals, untouched suffix";
             }
-            // Reuse the same graph from a large prefix down through empty and
-            // back to large. The partial producer has no FFN or residual edge.
+            if (replayChunkExtents) continue;
+            // Replay the component boundary through the same positive and
+            // empty prefixes. The partial producer has no FFN or residual edge.
             reset();
             const auto trunkBefore = download(residual);
             upload(rawRing, rawPoison);
@@ -778,4 +833,16 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             upload(demandBanks, expectedDemand);
         }
     }
+}
+
+/** @test Retained positive and empty post replays match standalone projection and all original routed codebooks. */
+TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
+{
+    replayPackedPrefillPost(67, false);
+}
+
+/** @test Retained routed replay exercises each chunk width and mixed positive/empty expert intervals. */
+TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedChunkReplay)
+{
+    replayPackedPrefillPost(4096, true);
 }

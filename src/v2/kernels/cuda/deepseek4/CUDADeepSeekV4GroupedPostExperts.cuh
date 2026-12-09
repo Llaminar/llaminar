@@ -10,6 +10,7 @@
 #pragma once
 
 #include "kernels/cuda/gemm/CUDAResidentGroupedExpertTiles.cuh"
+#include "kernels/cuda/gemm/CUDAResidentRoutedImma.cuh"
 #include "kernels/cuda/moe/CUDAExpertQ8Activation.cuh"
 #include <cooperative_groups.h>
 
@@ -63,6 +64,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @details Each integer count owns one interval and experts retain the
      * original descriptor order. No sentinel-tail scan or capacity clearing.
      */
+    template<unsigned TileRows = expert::kGroupedImmaTileRows>
     __device__ __forceinline__ void buildLiveExpertDirectory(const expert::ResidentExpertGroups &g,
         const LiveExpertDirectory &out, unsigned (&scan)[expert::kResidentGroupedImmaThreads])
     {
@@ -74,7 +76,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const auto expertID = first + tid;
             const int count = expertID < static_cast<unsigned>(g.experts) ? g.counts[expertID] : 0;
             if (count < 0 || count > g.slots) __trap();
-            const auto n = groupedTilesFor(static_cast<unsigned>(count), expert::kGroupedImmaTileRows);
+            const auto n = groupedTilesFor(static_cast<unsigned>(count), TileRows);
             scan[tid] = n;
             __syncthreads();
             for (unsigned stride = 1u; stride < threads; stride <<= 1u)
@@ -89,7 +91,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const auto offset = base + scan[tid] - n;
             for (auto tile = 0u; tile < n; ++tile)
             {
-                const auto row = tile * expert::kGroupedImmaTileRows;
+                const auto row = tile * TileRows;
                 if (row >= directory::kMaximumRows) __trap();
                 out.tiles[offset + tile] = (row << directory::kExpertBits) | expertID;
             }
@@ -151,6 +153,45 @@ namespace llaminar2::deepseek4::cuda::post_attention
             expert::publishResidentExpertDown(a.down, a.groups, static_cast<unsigned>(i / downCols),
                 static_cast<unsigned>(i % downCols), scratch.tile);
         grid.sync();
+    }
+
+    /**
+     * @brief Publish full-width routed prefill using two independent tile teams per CTA.
+     * @details Directory entries describe positive target-sized expert intervals; a tail
+     * issues only its live m16 groups. The compact directory bank belongs to the
+     * existing arena and its 16-row capacity safely bounds all wider tickets.
+     * Named team barriers are private to the phase. The enclosing grid joins on
+     * return, regardless of how many positive tickets each team owns.
+     */
+    __device__ __forceinline__ void publishNativeRoutedImma(const NativeGroupedPostExperts &a,
+        unsigned (&scratch)[expert::kResidentGroupedImmaThreads], cooperative_groups::grid_group grid)
+    {
+        using G=expert::ResidentRoutedImmaGeometry;
+        constexpr auto geometry=G::compiled();
+        static_assert(G::teams*G::teamThreads==expert::kResidentGroupedImmaThreads);
+        if(blockIdx.x==0u) buildLiveExpertDirectory<geometry.rowCapacity>(a.groups,a.live,scratch);
+        grid.sync();
+        const auto tickets=*a.live.extent;
+        const unsigned team=threadIdx.x/G::teamThreads;
+        const auto first=static_cast<std::size_t>(blockIdx.x)*G::teams+team;
+        const auto step=static_cast<std::size_t>(gridDim.x)*G::teams;
+        const auto ticket=[&](std::size_t linear,unsigned columns,unsigned stripe) {
+            const auto word=a.groups.directory[linear/columns];
+            const unsigned ex=word&directory::kExpertMask;
+            const int row=static_cast<int>(word>>directory::kExpertBits);
+            if(word==UINT32_MAX || ex>=unsigned(a.groups.experts)) __trap();
+            const int offset=a.groups.offsets[ex], count=a.groups.counts[ex];
+            if(row>=count || offset<0 || count>a.groups.slots || offset>a.groups.slots-count) __trap();
+            return expert::ResidentRoutedImmaTicket{int(ex),offset+row,min(int(geometry.rowCapacity),count-row),int(linear%columns*stripe)};
+        };
+        const auto gateCols=groupedTilesFor(a.gateUp.columns,geometry.projectionColumns);
+        for(auto i=first;i<static_cast<std::size_t>(tickets)*gateCols;i+=step)
+            expert::publishResidentRoutedImmaGateUp(a.gateUp,ticket(i,gateCols,geometry.projectionColumns),team);
+        grid.sync(); // all positive SwiGLU Q8 producer tickets retire before Down
+        const auto downCols=groupedTilesFor(a.down.columns,2*geometry.projectionColumns);
+        for(auto i=first;i<static_cast<std::size_t>(tickets)*downCols;i+=step)
+            expert::publishResidentRoutedImmaDown(a.down,ticket(i,downCols,2*geometry.projectionColumns),team);
+        grid.sync(); // both teams retire before other post phases reuse CTA resources
     }
 
     /**

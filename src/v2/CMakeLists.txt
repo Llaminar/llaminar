@@ -429,6 +429,7 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard6.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard7.cu
         kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.cu   # device-planned byte-exact grouped MoE IMMA prefill
+        kernels/cuda/gemm/CUDAResidentRoutedImma.cu         # live wide routed experts inside cooperative post
         kernels/cuda/moe/CUDAMoEGroupedIntermediateExchange.cu # lossless SwiGLU/scales exchange boundary
         # Ops kernels (split from monolithic CUDAOpsKernels.cu)
         kernels/cuda/ops/CUDARMSNormKernels.cu        # RMSNorm kernels (FP32, BF16, FP16)

@@ -143,8 +143,28 @@ namespace llaminar2::deepseek4::cuda::post_attention
             : floating ? entry.template operator()<true>() : entry.template operator()<false>();
         const auto *const selector = hosted ? reinterpret_cast<const void *>(selectNativePrefillPostAttention<true>)
                                             : reinterpret_cast<const void *>(selectNativePrefillPostAttention<false>);
+        const bool packedPrefill=!floating&&!exact;
+        unsigned dynamicShared=0u;
+        if(packedPrefill)
+        {
+            using Geometry=expert::ResidentRoutedImmaGeometry;
+            const auto &native=::llaminar2::cudaHardwareMetadata().at(device.ordinal);
+            cudaFuncAttributes loaded{};
+            const auto status=cudaFuncGetAttributes(&loaded,kernel);
+            if(status!=cudaSuccess)
+                throw std::runtime_error(std::string("DeepSeek-V4 routed entry attributes: ")+cudaGetErrorString(status));
+            // A JIT image can have a different compute target than the actual
+            // SM. Directory interpretation and per-team offsets must agree
+            // with the exact loaded entry before capture seals its resources.
+            const auto geometry=Geometry::forSm(native.sm_major,native.sm_minor);
+            if(geometry!=Geometry::forSm(loaded.ptxVersion/10,loaded.ptxVersion%10))
+                throw std::invalid_argument("DeepSeek-V4 routed entry was compiled for incompatible team geometry");
+            dynamicShared=geometry.sharedBytes();
+        }
         return {NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(device, kernel,
-            cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve), args, exact ? nullptr : selector, hosted ? 32u : 1u};
+            cuda_detail::kThreads, dynamicShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve,
+            packedPrefill?NativeCooperativeOccupancy::OneBlockPerProcessor:NativeCooperativeOccupancy::AnyResident),
+            args, exact ? nullptr : selector, hosted ? 32u : 1u};
 #else
         (void)device; (void)args; (void)role; (void)generation; (void)reserve; (void)exact;
         throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
@@ -172,6 +192,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         work.func = const_cast<void *>(program.admission.function());
         work.gridDim = dim3(1u);
         work.blockDim = dim3(program.admission.threads());
+        work.sharedMemBytes = static_cast<unsigned>(program.admission.dynamicSharedBytes());
         work.kernelParams = workArgs;
         const auto status = appendCUDADeferredKernelLaunch(native, control, 3u, work, CUDACapturedKernelGrid::Cooperative);
         if (status != cudaSuccess)

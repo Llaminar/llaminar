@@ -67,7 +67,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param a Original participant-local compute and route-placement operands.
      * @param endpoints The exact native CPU ticket bindings of the admitted hosted schedule.
      * @param rows The exact positive device prefix admitted by the outer selector.
-     * @param scratch This CTA's exclusive backing for all computation and transport roles.
+     * @param scratch This CTA's exclusive static backing for the other computation and transport roles.
      * @param grid Same cooperative group through every phase; joins never submit child kernels.
      */
     template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes, AttentionHCProducer Producer,
@@ -109,7 +109,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             if constexpr (ExactVerifier)
                 publishOrderedLocalRouted(a.routed.packed, {owner.ids, owner.slots, owner.originalToGrouped,
                     owner.experts, owner.topK}, rows, scratch.verifierRouted, grid);
-            else publishNativeGroupedPostExperts(a.routed.packed, scratch.experts, grid);
+            else publishNativeRoutedImma(a.routed.packed, scratch.experts.scan, grid);
         }
         if constexpr (Hosted)
             scatterNativeLocalRoutes(a.scatter, rows, grid);
