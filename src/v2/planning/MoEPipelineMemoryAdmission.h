@@ -16,6 +16,7 @@
 #pragma once
 
 #include "backends/NativeGraphObjectGeometry.h"
+#include "collective/RankOrderedNativeResources.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/ResolvedRankOrchestration.h"
 
@@ -47,6 +48,8 @@ namespace llaminar2
         RetainedHostServiceBudgetProjection retained_host_services=RetainedHostServiceBudgetProjection::installed({});
         /** @brief Exact serving source created after topology compilation; null only for source-free planning/CPU admission. */
         std::shared_ptr<NativeContextPreparation> native_context_preparation;
+        /** @brief Original rank-local stage LocalTP cold peer-push resource quotes; empty in source-free planning. */
+        std::vector<RankOrderedNativeResources> rank_ordered_resources;
         /** Same original parent used for all-rank fixed contribution/candidate/final admission metadata. */
         std::shared_ptr<IMPIContext> original_parent;
         /** Original immutable birth declarations projected before stage quotas. */

@@ -104,7 +104,8 @@ namespace llaminar2
             std::shared_ptr<MoEOverlayCPUHostMaintenance> host_maintenance;
             if (requested.config().moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic &&
                 plan.authority_execution == MoEOverlayAuthorityExecutionKind::HostResident &&
-                !setup.authority()->noPeerResidency())
+                !setup.authority()->noPeerResidency() &&
+                !setup.authority()->stationaryTensorShardResidency())
                 host_maintenance = std::make_shared<MoEOverlayCPUHostMaintenance>(MoEOverlayCPUHostMaintenance::Config{
                     .metadata = prepared.metadata, .storage = admitted.storagePolicy(),
                     .rebalance = requested.config().moe_rebalance,

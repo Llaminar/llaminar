@@ -36,9 +36,11 @@
 #include "DomainCommunicatorRegistry.h"
 
 #include <memory>
+#include <unordered_map>
 
 namespace llaminar2
 {
+    class ILocalTPContext;
 
     // =========================================================================
     // StageBuildContext
@@ -76,6 +78,11 @@ namespace llaminar2
         /// Registry of domain communicators for global TP stages.
         /// May be nullptr; if so, global TP stage building will throw.
         DomainCommunicatorRegistry *domain_registry = nullptr;
+
+        /// Optional pre-created per-stage LocalTP contexts quoted during
+        /// OrchestrationRunner::setupLocalTPContext() before PMA admission.
+        /// Ownership moves to the stage's RankOrchestrator when present.
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_local_tp_contexts = nullptr;
     };
 
     // =========================================================================

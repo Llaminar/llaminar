@@ -16,10 +16,13 @@
 
 #include "../mpi_orchestration/IExecutionPlanBuilder.h"
 #include "../local_execution/orchestrators/IInferenceRunner.h"
+#include <memory>
 #include <span>
+#include <unordered_map>
 
 namespace llaminar2
 {
+    class ILocalTPContext;
     class ModelContext;
     class IMPIContext;
     class MoEOverlayPipelineStageBinding;
@@ -51,5 +54,6 @@ namespace llaminar2
         IExecutionPlanBuilder &builder,
         const std::shared_ptr<ModelContext> &model_ctx,
         const std::shared_ptr<IMPIContext> &mpi_ctx,
-        std::span<const std::shared_ptr<const MoEOverlayPipelineStageBinding>> stage_bindings = {});
+        std::span<const std::shared_ptr<const MoEOverlayPipelineStageBinding>> stage_bindings = {},
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_local_tp_contexts = nullptr);
 }

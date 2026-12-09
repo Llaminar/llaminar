@@ -4543,13 +4543,15 @@ namespace llaminar2
             if (!runner_ || moe_pipeline_stage_bindings_.empty() ||
                 moe_pipeline_stage_bindings_.size() != moe_pipeline_prepared_plan_->stages().size())
                 return setError("MoE pipeline progress lost its complete stage ownership");
-            const bool all_no_peer = std::all_of(moe_pipeline_stage_bindings_.begin(),
+            const bool all_stationary_or_no_peer = std::all_of(moe_pipeline_stage_bindings_.begin(),
                 moe_pipeline_stage_bindings_.end(), [](const auto &binding) {
-                    return binding && binding->owners().authority->noPeerResidency().has_value();
+                    return binding &&
+                        (binding->owners().authority->noPeerResidency().has_value() ||
+                         binding->owners().authority->stationaryTensorShardResidency().has_value());
                 });
             // All-zero topology work needs no participant fan-out, scheduler
             // ticket, host mirror, or per-token evidence publication.
-            if (all_no_peer) return true;
+            if (all_stationary_or_no_peer) return true;
             return runner_ && runner_->maybeApplyDecodeBoundaryMaintenance(committed_tokens);
         }
 

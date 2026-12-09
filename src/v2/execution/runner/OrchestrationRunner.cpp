@@ -1101,7 +1101,7 @@ namespace llaminar2
         std::string retired_storage_request_failure;
         const bool was_inference_ready = initialization_lifecycle_.readyForInference();
         const bool has_live_resources =
-            created_native_context_source_ || plan_.runtime.native_context_preparation || runner_ || model_ctx_ || local_tp_ctx_ || local_pp_ctx_ ||
+            created_native_context_source_ || plan_.runtime.native_context_preparation || runner_ || model_ctx_ || local_tp_ctx_ || !pipeline_stage_local_tp_ctxs_.empty() || local_pp_ctx_ ||
             rank_pipeline_transfer_session_ ||
             moe_overlay_inference_transaction_coordinator_ ||
             moe_overlay_inference_transaction_follower_ ||
@@ -1298,6 +1298,7 @@ namespace llaminar2
             MoEOverlayPrefillInterferenceOwner::OrchestrationScope;
         llaminar::v2::kernels::KernelFactory::clearCache();
         local_pp_ctx_.reset();
+        pipeline_stage_local_tp_ctxs_.clear();
         local_tp_ctx_.reset();
 
         std::exception_ptr prefix_persistence_failure;
@@ -1726,10 +1727,62 @@ namespace llaminar2
 
     bool OrchestrationRunner::setupLocalTPContext()
     {
-        // A global graph constructs each stage's exact domain context itself.
-        // Do not allocate a duplicate rank-wide collective before that phase.
+        // A global graph owns each stage's exact domain context rather than an
+        // enclosing rank-wide local_tp_ctx_.  Pre-create measured multi-GPU
+        // pipeline stage contexts here so their cold peer-push quotes enter the
+        // PMA BOM before AdmittedMoEPipelineMemory seals capacity, then move
+        // exact ownership into StageRunnerFactory::buildLocalTP without
+        // duplicating communicators.
         if (requiresNamedDomainGlobalGraph(config_))
+        {
+            pipeline_stage_local_tp_ctxs_.clear();
+            plan_.runtime.rank_ordered_resources.clear();
+            if (moe_pipeline_topology_)
+            {
+                for (const auto &stage : moe_pipeline_topology_->pipelineStages())
+                {
+                    const auto &stage_plan = stage.rankPlan();
+                    if (!stage_plan.usesLocalTP() || stage_plan.local_tp_devices.size() < 2)
+                        continue;
+                    const auto &devices = stage_plan.local_tp_devices;
+                    const auto backend = stage_plan.local_tp_backend;
+                    const bool all_cuda_local_tp =
+                        std::all_of(devices.begin(), devices.end(),
+                                    [](const GlobalDeviceAddress &addr)
+                                    { return addr.toLocalDeviceId().is_cuda(); }) &&
+                        (backend == CollectiveBackendType::NCCL ||
+                         backend == CollectiveBackendType::AUTO);
+                    const bool admit_measured_peer_push =
+                        (stage.config().moe_routed_expert_plan &&
+                         stage.config().moe_routed_expert_plan->usesGFX906MI50Kernels()) ||
+                        all_cuda_local_tp;
+                    if (!admit_measured_peer_push)
+                        continue;
+                    auto stage_ctx = createLocalTPContext(
+                        devices,
+                        stage_plan.local_tp_weights,
+                        backend,
+                        RankOrderedQuotePolicy::MeasuredDomain);
+                    if (!stage_ctx)
+                    {
+                        return setError("Failed to create LOCAL TP context for pipeline stage " +
+                                        std::to_string(stage.stageId()));
+                    }
+                    for (const auto &resource : stage_ctx->rankOrderedResources())
+                    {
+                        const bool exists = std::any_of(
+                            plan_.runtime.rank_ordered_resources.begin(),
+                            plan_.runtime.rank_ordered_resources.end(),
+                            [&](const RankOrderedNativeResources &existing)
+                            { return existing.device == resource.device; });
+                        if (!exists)
+                            plan_.runtime.rank_ordered_resources.push_back(resource);
+                    }
+                    pipeline_stage_local_tp_ctxs_.emplace(stage.stageId(), std::move(stage_ctx));
+                }
+            }
             return true;
+        }
         // Check if LOCAL TP is configured
         if (plan_.local_tp_devices.empty())
         {
@@ -3386,7 +3439,7 @@ namespace llaminar2
                 return setError("Named-domain graph has no topology builder");
             runner_ = buildNamedDomainGlobalGraph(
                 config_, plan_, cluster_inventory_, *plan_builder_, model_ctx_, mpi_ctx_,
-                moe_pipeline_stage_bindings_);
+                moe_pipeline_stage_bindings_, &pipeline_stage_local_tp_ctxs_);
             // Resolve before readiness, while every rank still follows the
             // common initialization schedule. The public frontend then runs
             // on the same tail that owns logits, with no vocabulary transfer.

@@ -776,9 +776,55 @@ namespace llaminar2
                                 if (support->second)
                                     domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
                             }
+                            else if (domain.routed_compute_policy == RoutedExpertComputePolicy::Automatic &&
+                                supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, /*mapped_ticket=*/false) &&
+                                domain.scope == ExecutionDomainScope::RANK_LOCAL &&
+                                domain.participants.size() > 1 &&
+                                std::all_of(domain.participants.begin(), domain.participants.end(), [&](const auto &member) {
+                                    return member.isGPU() && member.device_type == domain.participants.front().device_type;
+                                }) &&
+                                (domain.routed_phase_policy == RoutedExpertPhasePolicy::Unspecified ||
+                                 domain.routed_phase_policy == RoutedExpertPhasePolicy::Uniform) &&
+                                resolveRoutedExpertAssignmentPolicy(domain.routed_decode_assignment_policy) ==
+                                    RoutedExpertAssignmentPolicy::StaticOwner &&
+                                resolveRoutedExpertAssignmentPolicy(domain.routed_prefill_assignment_policy) ==
+                                    RoutedExpertAssignmentPolicy::StaticOwner)
+                            {
+                                // Homogeneous rank-local GPU pipeline stages share the
+                                // same stationary TensorSharded megakernel path and
+                                // BoundedMegakernel admission as single-stage GPU TP.
+                                const auto key = std::pair{true, static_cast<int>(domain.participants.size())};
+                                auto [support, inserted] = source_degree_support.try_emplace(key, false);
+                                if (inserted)
+                                {
+                                    support->second = supportsOriginalRoutedIntermediateShardDegree(model, key.second, true);
+                                    if (support->second)
+                                    {
+                                        const auto shared_source = originalSharedExpertTPGeometry(model.memoryProfile(), request.mtp);
+                                        support->second = shared_source && shared_source->supportsDegree(key.second);
+                                    }
+                                }
+                                if (support->second)
+                                    domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+                            }
                             const auto compute=domain.resolveRoutedComputePolicy(1);
                             // These are necessary physical-mode constraints,
                             // not a backend/card-count capability advertisement.
+                            if (compute == RoutedExpertComputePolicy::TensorSharded)
+                            {
+                                const bool cpu = domain.participants.front().isCPU();
+                                const bool valid_scope = cpu
+                                    ? domain.scope == ExecutionDomainScope::NODE_LOCAL && domain.participants.size() > 1 &&
+                                        std::all_of(domain.participants.begin(), domain.participants.end(),
+                                            [](const auto &member) { return member.isCPU(); })
+                                    : domain.scope == ExecutionDomainScope::RANK_LOCAL && domain.participants.size() > 1 &&
+                                        std::all_of(domain.participants.begin(), domain.participants.end(), [&](const auto &device) {
+                                            return device.isGPU() && device.device_type == domain.participants.front().device_type;
+                                        }) &&
+                                        supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, /*mapped_ticket=*/false);
+                                if (!valid_scope || !domain.supportsRoutedExpertTensorSharding())
+                                    return;
+                            }
                             if(compute==RoutedExpertComputePolicy::GateUpOwnedDownColumns &&
                                (domain.scope!=ExecutionDomainScope::RANK_LOCAL ||
                                 !std::all_of(domain.participants.begin(),domain.participants.end(),[&](const auto& device){

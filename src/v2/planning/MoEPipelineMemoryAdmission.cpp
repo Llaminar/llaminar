@@ -70,6 +70,8 @@ namespace llaminar2
         runtime.attention_participants = rank_plan_.runtime.attention_participants;
         runtime.cpu_serial_expert_storage = rank_plan_.runtime.cpu_serial_expert_storage;
         runtime.retained_host_services = rank_plan_.runtime.retained_host_services;
+        if (!rank_plan_.runtime.rank_ordered_resources.empty())
+            runtime.rank_ordered_resources = rank_plan_.runtime.rank_ordered_resources;
     }
 
     AdmittedMoEPipelineMemory AdmittedMoEPipelineMemory::admit(
@@ -104,6 +106,8 @@ namespace llaminar2
         // the actual already-created owner through runtime copies before the
         // existing shared fixed-BOM planner deduplicates it across all stages.
         bindOriginalPipelineSource(parent,policy.native_context_preparation);
+        if (!policy.rank_ordered_resources.empty())
+            parent.runtime.rank_ordered_resources = policy.rank_ordered_resources;
         AdmittedMoEPipelineMemory result(parent);
         result.global_pipeline_ = topology.globalPipeline();
         result.stages_.reserve(topology.pipelineStages().size());
@@ -117,7 +121,24 @@ namespace llaminar2
             throw std::invalid_argument("MoE pipeline descriptor differs from the model's main-layer manifest");
         const auto declaration=[&](const ResolvedMoEPipelineStage& child,bool own_source) {
             AdmittedMoEPipelineStage stage(child);
-            if(own_source)bindOriginalPipelineSource(stage.rank_plan_,policy.native_context_preparation);
+            if(own_source)
+            {
+                bindOriginalPipelineSource(stage.rank_plan_,policy.native_context_preparation);
+                if (!policy.rank_ordered_resources.empty() && stage.rank_plan_.usesLocalTP())
+                {
+                    stage.rank_plan_.runtime.rank_ordered_resources.clear();
+                    for (const auto &resource : policy.rank_ordered_resources)
+                    {
+                        const bool in_stage = std::any_of(
+                            stage.rank_plan_.local_tp_devices.begin(),
+                            stage.rank_plan_.local_tp_devices.end(),
+                            [&](const GlobalDeviceAddress &addr)
+                            { return addr.toLocalDeviceId() == resource.device; });
+                        if (in_stage)
+                            stage.rank_plan_.runtime.rank_ordered_resources.push_back(resource);
+                    }
+                }
+            }
             const auto &scope = child.scope();
             const int routed_count = scope.has_lm_head
                 ? family.routedLayerCapacity() - scope.first_layer : scope.layerCount();

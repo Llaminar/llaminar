@@ -53,6 +53,18 @@ struct Qwen4ExpPLEProjectionTestPeer
         QwenGraphBase::ForwardInputConstructionScope invocation(graph,original);
         return graph.pleContext(claimed,claimed.device,"actual_ple_");
     }
+    /** @brief Exercise production postLayerComposition inside its real invocation scope. */
+    static void postLayer(Qwen4ExpGraph &owner, const ForwardInput &input,
+                          ComputeGraph &graph, int layer, DeviceId device,
+                          std::string input_boundary, std::string attention_terminal)
+    {
+        QwenGraphBase::ForwardInputConstructionScope invocation(owner, input);
+        const QwenGraphBase::LayerComposition composition{
+            .layer = layer, .device = device,
+            .input_boundary = std::move(input_boundary),
+            .attention_terminal = std::move(attention_terminal)};
+        owner.postLayerComposition(graph, composition);
+    }
 };
 }
 namespace llaminar2::test
@@ -352,6 +364,70 @@ TEST(Qwen4ExpGraphStateBindings, ReadAheadWorkspaceDeclarationRetainsOriginalBuf
             EXPECT_THROW(executor.execute(declaration,nullptr),std::invalid_argument);
             EXPECT_THROW(executor.captureRetainedGraphFragment(declaration,nullptr,nullptr),std::invalid_argument);
         }
+    }
+}
+
+/** @test Qwen4ExpGraph guards RetainedM1HCFFN explicitly on TensorSharded even when GFX906MI50 kernels are active. */
+TEST(Qwen4ExpGraphStateBindings, RetainedM1HCFFNRequiresTensorShardedOnGFX906MI50)
+{
+    GGUFModel dir = qwen4MetadataFixture(false);
+    for (const char *suffix : {"hc_ffn_down.weight", "hc_ffn_up.weight",
+                               "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+                               "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+    {
+        dir.tensors.push_back({.name = std::string("blk.0.") + suffix, .dimensions = {2560, 320}, .type = GGUFTensorType::Q8_0});
+    }
+
+    auto makeConfig = [&](RoutedExpertComputePolicy policy) {
+        GraphConfig cfg;
+        cfg.default_device = DeviceId::rocm(0);
+        cfg.max_request_count = 1;
+        cfg.max_seq_len = 512;
+        cfg.max_activation_rows = 128;
+        Qwen4ExpGraphConfigBuilder::populateFromDirectory(dir, cfg);
+        auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
+        plan->enabled = true;
+        plan->local_gpu_expert_kernel_policy = LocalGPUExpertKernelPolicy::GFX906MI50;
+        plan->continuation_domain = plan->base_model_domain = plan->shared_expert_domain = "stage_0";
+        RoutedExpertDomain dom;
+        dom.name = "stage_0";
+        dom.scope = ExecutionDomainScope::RANK_LOCAL;
+        dom.owner_rank = 0;
+        dom.routed_compute_policy = policy;
+        dom.participants = {GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1)};
+        plan->domains = {dom};
+        plan->routed_tiers = {{.name = "t0", .domain = "stage_0", .priority = 0, .fallback = true}};
+        cfg.moe.routed_expert_plan = std::move(plan);
+        cfg.moe.routed_compute_policy = policy;
+        return cfg;
+    };
+
+    ForwardInput input;
+    input.device = DeviceId::rocm(0);
+    input.execution_phase = ForwardExecutionPhase::Decode;
+    input.execution_role = ForwardExecutionRole::MainInference;
+    input.seq_len = 1;
+    input.batch_size = 1;
+
+    // Non-TensorSharded MI50 stages (Apportioned / GateUpOwnedDownColumns) must NOT enter
+    // lowerRetainedM1HCFFNMainInference (which requires a TensorSharded ResidentStage sink).
+    for (const auto non_sharded : {RoutedExpertComputePolicy::Apportioned,
+                                   RoutedExpertComputePolicy::GateUpOwnedDownColumns})
+    {
+        Qwen4ExpGraph builder(makeConfig(non_sharded));
+        ComputeGraph empty_graph;
+        EXPECT_NO_THROW(Qwen4ExpPLEProjectionTestPeer::postLayer(
+            builder, input, empty_graph, 0, DeviceId::rocm(0), "layer0_in", "layer0_hc_attn_write"))
+            << "Non-TensorSharded GFX906MI50 graph unexpectedly entered RetainedM1HCFFN lowering";
+    }
+
+    // TensorSharded MI50 stage enters the RetainedM1HCFFN path and validates original ROCm composition.
+    {
+        Qwen4ExpGraph builder(makeConfig(RoutedExpertComputePolicy::TensorSharded));
+        ComputeGraph empty_graph;
+        EXPECT_THROW(Qwen4ExpPLEProjectionTestPeer::postLayer(
+                         builder, input, empty_graph, 0, DeviceId::rocm(0), "layer0_in", "layer0_hc_attn_write"),
+                     std::invalid_argument);
     }
 }
 }

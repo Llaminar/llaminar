@@ -364,6 +364,7 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
     }
 #endif
     if(useQwen4ExpRetainedM1HCFFN(qfnRetainedM1HCFFNEnabled(qualified_domain &&
+        config_.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
         config_.flash_next->hasRetainedM1HCFFNSources(composition.layer)),
         input.execution_phase,input.execution_role,input.seq_len,input.batch_size)) {
         if(!boundary || !boundary->device.is_rocm())

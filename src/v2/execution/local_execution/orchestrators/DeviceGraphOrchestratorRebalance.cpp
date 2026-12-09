@@ -1160,7 +1160,15 @@ namespace llaminar2
             }
         }
 
-        if (domain_config_)
+        // For a pipeline stage, this stage's LocalTP context and stage-scoped
+        // ExpertOverlay plan above already observe every participant in the
+        // stage's collective execution domain.  The enclosing cluster
+        // domain_config_ also lists other pipeline stages (e.g. a downstream
+        // ROCm stage when this stage is homogeneous CUDA), whose cross-stage
+        // boundary is declared via pipeline_forward_edges_ /
+        // pp_stage_config_->generation_domain rather than intra-stage segmented
+        // graph replay.
+        if (domain_config_ && !pp_stage_config_)
         {
             for (const auto &domain : domain_config_->domains())
             {

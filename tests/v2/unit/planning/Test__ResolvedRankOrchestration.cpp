@@ -18,6 +18,8 @@
 #include "execution/global/GlobalStageTPValidation.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
 #include "execution/moe/MoEExpertShardCohort.h"
+#include "execution/moe/MoEExpertOverlayAuthorityPlan.h"
+#include "execution/moe/MoEOverlayNoPeerResidency.h"
 #include "../../mocks/MockModelContext.h"
 #include "execution/runner/OrchestrationRunner.h"
 #include "execution/runner/PreparedWeightAuthorityIdentity.h"
@@ -1697,4 +1699,61 @@ TEST(ResolvedRankOrchestration, FlexibleMultiBackendTopologyCountsAdmissionContr
         EXPECT_EQ(bound->domains[0].participants.size(), static_cast<std::size_t>(cpu_ranks));
         EXPECT_EQ(selectLocalGPUExpertKernelPolicy(*bound, profile, hw, true), Policy::Generic);
     }
+}
+
+/**
+ * @test Pipeline-stage normalizer admits homogeneous multi-GPU TensorSharded stages
+ *       with all-phase TensorParallel dense policy, and fails closed on invalid shapes.
+ */
+TEST(ResolvedRankOrchestration, MoEGlobalPipelineHomogeneousGPUStageTensorShardedAuthority)
+{
+    const FactoryPPStageConfig stage_scope{
+        .first_layer = 32, .last_layer = 48,
+        .has_embedding = false, .has_lm_head = true,
+        .generation_domain = DeviceGenerationExecutionDomain::HostedBoundary};
+
+    // Valid homogeneous 2xCUDA rank-local pipeline stage -> stationary TensorSharded + TensorParallel.
+    const auto cuda_plan = normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true,
+        .world_rank = 1,
+        .local_tp_participants = {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)},
+        .local_tp_backend = CollectiveBackendType::NCCL,
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }, stage_scope);
+    ASSERT_NE(cuda_plan, nullptr);
+    EXPECT_EQ(cuda_plan->first_model_layer, 32);
+    EXPECT_TRUE(hasStationaryTensorShardTopology(*cuda_plan));
+    EXPECT_EQ(cuda_plan->domains.front().routed_compute_policy, RoutedExpertComputePolicy::TensorSharded);
+    EXPECT_EQ(cuda_plan->continuation_domain_spec.effectiveDensePolicy(), DenseParallelPolicy::TensorParallel);
+
+    // Invalid pipeline TensorSharded shapes fail closed: singleton GPU, CPU rank-local, mixed vendor, non-static assignment.
+    EXPECT_THROW((void)normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true, .world_rank = 0,
+        .local_tp_participants = {GlobalDeviceAddress::cuda(0)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }, stage_scope), std::invalid_argument);
+    EXPECT_THROW((void)normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true, .world_rank = 0,
+        .local_tp_participants = {GlobalDeviceAddress::cpu(0), GlobalDeviceAddress::cpu(1)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }, stage_scope), std::invalid_argument);
+    EXPECT_THROW((void)normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true, .world_rank = 0,
+        .local_tp_participants = {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::rocm(0)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }, stage_scope), std::invalid_argument);
+    EXPECT_THROW((void)normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true, .world_rank = 0,
+        .local_tp_participants = {GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+        .routed_assignment_policy = {RoutedExpertAssignmentPolicy::StaticOwner,
+                                     RoutedExpertAssignmentPolicy::LeastLoadedResident},
+    }, stage_scope), std::invalid_argument);
+
+    // Non-pipeline simple-TP synthesis remains closed to implicit TensorSharded.
+    EXPECT_THROW((void)normalizeMoEExpertOverlayAuthorityPlan({
+        .model_has_routed_experts = true,
+        .local_tp_participants = {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }), std::invalid_argument);
 }

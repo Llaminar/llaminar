@@ -28,6 +28,7 @@
 #include "execution/global/StageRunnerFactory.h"
 #include "execution/global/DomainCommunicatorRegistry.h"
 #include "collective/GlobalTPContext.h"
+#include "collective/TPContextFactory.h"
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/TensorClasses.h"
@@ -309,6 +310,31 @@ namespace llaminar2::test
         EXPECT_EQ(entry.global_tp_ctx, nullptr);
         ASSERT_NE(entry.weight_context, nullptr);
         EXPECT_NE(entry.weight_context->prepared_store, nullptr);
+    }
+
+    TEST(Test__StageRunnerFactory, LocalTP_UsesPrecreatedLocalTPContextWithoutDuplication)
+    {
+        auto [spec, action] = makeLocalTPStage(0, 0, 0);
+        spec.backend = CollectiveBackendType::HOST;
+        action.backend = CollectiveBackendType::HOST;
+        auto precreated_ctx = TPContextFactory::createLocal(
+            action.devices, action.tp_weights, action.backend);
+        ASSERT_NE(precreated_ctx, nullptr);
+        const ILocalTPContext *expected_ptr = precreated_ctx.get();
+
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> precreated;
+        precreated.emplace(action.stage_id, std::move(precreated_ctx));
+
+        auto ctx = makeCtx();
+        ctx.precreated_local_tp_contexts = &precreated;
+
+        StageRunnerEntry entry = StageRunnerFactory::create(spec, action, ctx);
+
+        EXPECT_NE(entry.runner, nullptr);
+        EXPECT_TRUE(precreated.empty())
+            << "StageRunnerFactory::buildLocalTP must consume the pre-created LocalTP context.";
+        EXPECT_EQ(entry.localTPContext(), expected_ptr)
+            << "RankOrchestrator must own the exact pre-created LocalTP context without duplicating communicators.";
     }
 
     TEST(Test__StageRunnerFactory, LocalTP_DomainName)

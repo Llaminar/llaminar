@@ -942,6 +942,7 @@ namespace llaminar2
                             ?config_.moe_routed_expert_plan->continuation_domain_spec.effectiveDensePolicy():DenseParallelPolicy::TensorParallel;
                         const auto source=resolveQfnTPDeclaration(*directory,
                             mode_==ParallelismMode::TP && config_.pp_stages.empty() &&
+                                !config_.nested_pp_stage_config &&
                                 (!config_.moe_routed_expert_plan || config_.moe_routed_expert_plan->domains.size()==1)
                                 ?TensorParallelMainPlacement::FullMainRankLocal:TensorParallelMainPlacement::OtherDeclared,
                             config_.mtp,dense,members);

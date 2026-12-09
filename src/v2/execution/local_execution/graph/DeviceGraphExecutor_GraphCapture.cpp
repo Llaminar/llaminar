@@ -4791,6 +4791,20 @@ namespace llaminar2
             }
             segment_cache.initialized = true;
             segment_cache.needs_capture = false;
+            if (!segment_cache.participant_preparation_stream &&
+                !segment_cache.participant_auxiliary_preparation &&
+                !segment_cache.original_storage_attachment)
+            {
+                // Stages with CaptureOnly launch preparation (e.g., retained GDN/QSA/HCFFN
+                // megakernels) populate their prepared admission bindings and arena GPU
+                // addresses inside executeCapturePhase(). Seal the post-preparation
+                // capture variant signature before sealing the replay plans so transaction
+                // zero after MaterializeWithoutLaunch validates against the exact captured
+                // identity rather than forcing a spurious recapture that changes
+                // capture_generation behind a hosted retained owner.
+                segment_cache.capture_variant_signature =
+                    DeviceGraphCaptureController::computeCaptureVariantSignature(graph);
+            }
             segment_cache.executable_submission_state =
                 materialize_without_launch
                     ? GraphSegmentCache::ExecutableSubmissionState::

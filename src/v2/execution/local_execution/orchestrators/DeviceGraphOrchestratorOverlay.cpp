@@ -3501,10 +3501,31 @@ namespace llaminar2
             return true;
         };
 
-        const int maximum_prefill_seq_len =
+        int maximum_prefill_seq_len =
             state_.activation_seq_len > 0
                 ? state_.activation_seq_len
                 : state_.max_seq_len;
+        if (state_.device_id.is_gpu() && graph_builder_)
+        {
+            const auto &moe = graph_builder_->config().moe;
+            const bool uses_overlay =
+                moe.expert_overlay_runtime_plan ||
+                (moe.routed_expert_plan &&
+                 moe.routed_expert_plan->usesExpertOverlayAuthority());
+            if (uses_overlay &&
+                moe.routed_prefill_config.overlay_segment_rows > 0)
+            {
+                // Multi-rank ExpertOverlay pipelines reduce overlay_segment_rows
+                // to the cluster-wide common prefill bucket capacity via
+                // MPI_Allreduce(MPI_MIN) even when a higher-VRAM rank admitted a
+                // larger resident_graph_rows. Clamp the GPU prefill workspace
+                // preview to that exact overlay segment envelope so it matches
+                // overlayPrefillSegmentRowCapacity() and the serving bucket ladder.
+                maximum_prefill_seq_len = std::min(
+                    maximum_prefill_seq_len,
+                    moe.routed_prefill_config.overlay_segment_rows);
+            }
+        }
         std::vector<int> maximum_prefill_tokens;
         std::vector<int> maximum_prefill_positions;
         if (maximum_prefill_seq_len > 1)

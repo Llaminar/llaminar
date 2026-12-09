@@ -665,6 +665,45 @@ void PipelineForwardGraphEdges::append(ComputeGraph &graph, const ForwardInput &
             ":rows=" + std::to_string(input.seq_len);
         for (const auto &root : roots)
             graph.setGraphCaptureWaveContract(root, {.identity = identity});
+        // Inter-vendor pipeline activation/metadata exchange stages are native
+        // graph-capturable operations (never manual host boundaries).  When
+        // this stage's model graph itself has no manual host boundaries (e.g.
+        // stationary TensorSharded GPU stages), seal its capture envelope as a
+        // single device-owned timeline so retained immutable storage boundaries
+        // (PLE) keep RequireFullGraph instead of inheriting
+        // AllowHeterogeneousBoundarySegmentation from the inter-stage domain.
+        if (!domain_->native_context &&
+            graph.nativeCaptureEnvelope() == GraphNativeCaptureEnvelope::Ordinary)
+        {
+            const auto &order = graph.getExecutionOrder();
+            const bool has_manual_boundary = std::any_of(
+                order.begin(), order.end(),
+                [&](const std::string &name)
+                {
+                    const ComputeNode *node = graph.getNode(name);
+                    return node && node->stage && node->stage->isManualGraphBoundary();
+                });
+            if (!has_manual_boundary)
+            {
+                graph.setNativeCaptureEnvelope(
+                    GraphNativeCaptureEnvelope::DeviceOwnedTimelineTransaction);
+                if (!graph.nativeTransactionCaptureContract())
+                {
+                    std::string terminal = graph.terminalNode();
+                    if ((terminal.empty() || !graph.getNode(terminal)) && !order.empty())
+                        terminal = order.back();
+                    if (!terminal.empty() && graph.getNode(terminal))
+                    {
+                        // terminalNode() falls back to getLeafNodes().front() when
+                        // terminal_node_ is unset; seal terminal_node_ explicitly
+                        // before attaching the native transaction capture contract.
+                        graph.setTerminalNode(terminal);
+                        graph.setNativeTransactionCaptureContract(
+                            {.identity = identity, .terminal_node = terminal});
+                    }
+                }
+            }
+        }
     }
 }
 

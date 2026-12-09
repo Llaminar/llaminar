@@ -19,6 +19,8 @@
 #include "planning/WeightShardGeometry.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
+#include "planning/CapturedGraphMemoryEstimator.h"
+#include "execution/moe/MoEOverlayNoPeerResidency.h"
 #include "../../utils/CPUExecutionTestGeometry.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "app/RuntimeInitPhase.h"
@@ -1723,5 +1725,145 @@ TEST(AutomaticOrchestrationCandidates, QFNAutomaticTensorShardsHonorTopologyAndO
             }
         });
         EXPECT_GT(selected, 0);
+    }
+}
+
+/**
+ * @test Homogeneous rank-local GPU pipeline stages promote to stationary
+ *       TensorSharded + TensorParallel and admit BoundedMegakernel on CUDA.
+ */
+TEST(AutomaticOrchestrationCandidates, ExactDeviceCountsHomogeneousGPUPipelineAdmitsTensorShardedAndBoundedMegakernel)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    auto inventory = hosts(2);
+    inventory.ranks[0].hostname = inventory.ranks[1].hostname = "shared-host";
+    inventory.ranks[0].node_id = inventory.ranks[1].node_id = 0;
+    inventory.ranks[0].cpu.numa_node = 0;
+    inventory.ranks[1].cpu.numa_node = 1;
+    cards(inventory, 0, DeviceType::CUDA, 2);
+    cards(inventory, 1, DeviceType::ROCm, 4);
+    for (auto &gpu : inventory.ranks[0].gpus) gpu.native_isa = "sm_86";
+    for (auto &gpu : inventory.ranks[1].gpus) { gpu.native_isa = "gfx906"; gpu.compute_units = 60; }
+
+    using Compute = RoutedExpertComputePolicy;
+    using Maintenance = MoERebalanceRuntimeMode;
+
+    // Automatic promotes both 2xCUDA and 4xROCm rank-local stages to stationary
+    // TensorSharded under both Dynamic and Off maintenance, unlocking all-phase
+    // TensorParallel dense weights and BoundedMegakernel on CUDA stages.
+    for (const auto mode : {Maintenance::Dynamic, Maintenance::Off})
+    {
+        auto config = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+        config.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::ROCm, 4}};
+        config.moe_rebalance.mode = mode;
+        std::size_t seen = 0;
+        visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+            ++seen;
+            ASSERT_EQ(proposal.strategy, OrchestrationStrategy::PipelineParallel);
+            ASSERT_EQ(proposal.config.domain_definitions.size(), 2u);
+            for (const auto &dom : proposal.config.domain_definitions)
+                EXPECT_EQ(dom.routed_compute_policy, Compute::TensorSharded);
+
+            for (int rank = 0; rank < 2; ++rank)
+            {
+                ExecutionPlanBuilder builder;
+                const auto resolved = ResolvedRankOrchestration::resolve(
+                    proposal.config, qfn, proposal.membership.inventory(), builder, rank);
+                ASSERT_EQ(resolved.pipelineStages().size(), 1u);
+                const auto &stage = resolved.pipelineStages().front();
+                ASSERT_TRUE(stage.config().moe_routed_expert_plan);
+                const auto &overlay = *stage.config().moe_routed_expert_plan;
+                EXPECT_TRUE(hasStationaryTensorShardTopology(overlay));
+                EXPECT_EQ(overlay.domains.front().routed_compute_policy, Compute::TensorSharded);
+                EXPECT_EQ(overlay.continuation_domain_spec.effectiveDensePolicy(), DenseParallelPolicy::TensorParallel);
+
+                if (stage.rankPlan().primary_device.isCUDA())
+                {
+                    const auto policy = resolveMoEOverlayCapacityAdmissionPolicy(
+                        overlay, stage.config(), proposal.membership.inventory().world_size,
+                        stage.scope().layerCount(), qfn.memoryProfile().expert_count);
+                    const MoEOverlayInferenceGraphFamilyIdentity family{
+                        .graph_family_generation = 1,
+                        .main_layer_count = stage.scope().layerCount(),
+                        .mtp_source_layers = {},
+                        .max_graph_rows = 512,
+                        .max_decode_rows = 1,
+                        .max_request_count = 1,
+                        .max_mtp_draft_depth = 0,
+                        .first_model_layer = stage.scope().first_layer};
+                    const std::vector<int> buckets{64, 128, 512};
+                    const auto inputs = buildMoEOverlayMemoryPlanInputs({
+                        .model = qfn.memoryProfile(),
+                        .rank_plan = stage.rankPlan(),
+                        .config = stage.config(),
+                        .inventory = proposal.membership.inventory(),
+                        .execution = stage.overlayExecution(),
+                        .capacity_policy = policy,
+                        .retained_mtp = stage.rankPlan().runtime.mtp,
+                        .graph_family = family,
+                        .prefill = {.bucket_rows = buckets, .minimum_sequence_rows = 1, .maximum_cached_buckets = 16},
+                        .gpu_weight_load = {.maximum_source_bytes = 4096},
+                        .pipeline_stage = stage.scope()}, 512);
+                    const auto &execs = inputs.local_capacity.captured_graph_plan.resident_executables;
+                    EXPECT_GT(execs.bounded_megakernel_executable_count, 0u);
+                    const std::size_t graph_bytes = estimateCapturedGraphExecutableBytes(DeviceId::cuda(0), execs);
+                    EXPECT_LT(graph_bytes, 1ULL << 30)
+                        << "CUDA TensorSharded PP stage must reserve BoundedMegakernel, not multi-GiB General slots";
+                }
+            }
+        });
+        EXPECT_EQ(seen, 2u); // ROCm->CUDA and CUDA->ROCm.
+    }
+
+    // Explicit Apportioned / GateUpOwnedDownColumns remain honored without rewrite.
+    for (const auto explicit_policy : {Compute::Apportioned, Compute::GateUpOwnedDownColumns})
+    {
+        auto config = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+        config.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::ROCm, 4}};
+        config.routed_expert_compute_policy = explicit_policy;
+        std::size_t seen = 0;
+        visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+            ++seen;
+            for (const auto &dom : proposal.config.domain_definitions)
+                EXPECT_EQ(dom.routed_compute_policy, explicit_policy);
+        });
+        EXPECT_EQ(seen, 2u);
+    }
+
+    // Mixed singleton + multi-GPU stages: Automatic keeps singleton Apportioned while
+    // promoting multi-GPU stage; explicit TensorSharded rejects invalid singleton stages.
+    {
+        auto config = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+        config.automatic_planning.device_counts = {{DeviceType::CUDA, 1}, {DeviceType::ROCm, 4}};
+        std::size_t seen = 0;
+        visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+            ++seen;
+            for (const auto &dom : proposal.config.domain_definitions)
+            {
+                if (dom.devices.size() == 1u)
+                    EXPECT_EQ(dom.routed_compute_policy, Compute::Automatic);
+                else
+                    EXPECT_EQ(dom.routed_compute_policy, Compute::TensorSharded);
+            }
+            for (int rank = 0; rank < 2; ++rank)
+            {
+                ExecutionPlanBuilder builder;
+                const auto resolved = ResolvedRankOrchestration::resolve(
+                    proposal.config, qfn, proposal.membership.inventory(), builder, rank);
+                ASSERT_EQ(resolved.pipelineStages().size(), 1u);
+                const auto &dom = resolved.pipelineStages().front().config().moe_routed_expert_plan->domains.front();
+                EXPECT_EQ(dom.routed_compute_policy,
+                          dom.participants.size() == 1u ? Compute::Apportioned : Compute::TensorSharded);
+            }
+        });
+        EXPECT_GT(seen, 0u);
+
+        config.routed_expert_compute_policy = Compute::TensorSharded;
+        std::size_t explicit_seen = 0;
+        visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &) { ++explicit_seen; });
+        EXPECT_EQ(explicit_seen, 0u);
     }
 }

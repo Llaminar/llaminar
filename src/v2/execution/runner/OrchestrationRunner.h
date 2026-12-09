@@ -1731,6 +1731,7 @@ namespace llaminar2
         std::string model_context_reuse_seal_error_;
         std::shared_ptr<GlobalTPContext> cpu_expert_shard_ctx_; ///< Original declared CPU expert-domain owner; explicit terminal retirement before arena/PMA release.
         std::unique_ptr<ILocalTPContext> local_tp_ctx_;
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> pipeline_stage_local_tp_ctxs_;
         std::unique_ptr<ILocalPPContext> local_pp_ctx_;
 
         // The original all-rank channel session encloses runner/graph/alias

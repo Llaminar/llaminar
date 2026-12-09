@@ -9,6 +9,7 @@
 
 #include "MoEExpertOverlayAuthorityPlan.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <set>
 #include <utility>
@@ -213,8 +214,40 @@ namespace llaminar2
             request.local_tp_participants.empty() || request.requested_plan ||
             request.has_pipeline_parallel || request.has_cross_rank_tensor_parallel)
             throw std::invalid_argument("ExpertOverlay pipeline synthesis requires one projected stage without inherited parent authority");
-        requireImplicitPolicy(request);
+        if (request.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded)
+        {
+            const bool homogeneous_gpu_tp =
+                request.local_tp_participants.size() >= 2u &&
+                std::all_of(request.local_tp_participants.begin(), request.local_tp_participants.end(),
+                    [&](const GlobalDeviceAddress &member) {
+                        return member.isGPU() && member.device_type == request.local_tp_participants.front().device_type;
+                    });
+            const bool uniform_static_owner =
+                (request.routed_phase_policy == RoutedExpertPhasePolicy::Unspecified ||
+                 request.routed_phase_policy == RoutedExpertPhasePolicy::Uniform) &&
+                resolveRoutedExpertAssignmentPolicy(request.routed_assignment_policy.decode) ==
+                    RoutedExpertAssignmentPolicy::StaticOwner &&
+                resolveRoutedExpertAssignmentPolicy(request.routed_assignment_policy.prefill) ==
+                    RoutedExpertAssignmentPolicy::StaticOwner;
+            if (!homogeneous_gpu_tp || !uniform_static_owner)
+                throw std::invalid_argument(
+                    "GPU pipeline tensor-sharded authority requires a homogeneous multi-GPU rank-local stage with uniform static-owner policy");
+            if (!request.local_tp_weights.empty() &&
+                request.local_tp_weights.size() != request.local_tp_participants.size())
+                throw std::invalid_argument("Implicit ExpertOverlay LocalTP weights must match its participant count");
+        }
+        else
+        {
+            requireImplicitPolicy(request);
+        }
         auto plan = buildImplicitDomainPlan(request);
+        if (plan->domains.front().routed_compute_policy == RoutedExpertComputePolicy::TensorSharded)
+        {
+            // Stationary TensorSharded GPU stages execute all-phase dense TP
+            // without replicated decode dense weights, matching single-stage GPU TP.
+            plan->continuation_dense_policy_intent = MoEContinuationDensePolicyIntent::Resolved;
+            plan->continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
+        }
         plan->first_model_layer = scope.first_layer;
         validateMoERoutedExpertPlacementPlanOrThrow(*plan);
         return plan;
