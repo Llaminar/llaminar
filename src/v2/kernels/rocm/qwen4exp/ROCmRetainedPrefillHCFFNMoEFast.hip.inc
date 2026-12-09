@@ -5306,12 +5306,12 @@
                                         };
                                         auto runOneRow = [&](int r_idx, float mx, float my) __attribute__((always_inline)) {
                                             const int4 a0 = smem.moe_dn2.comp.sA[kb].a[r_idx][0];
+                                            const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r_idx][1];
                                             int32_t d0 = rocm_integer_contract::signedDot4(a0.x, wa[0], 0);
                                             int32_t d1 = rocm_integer_contract::signedDot4(a0.x, wb[0], 0);
                                             d0 = rocm_integer_contract::signedDot4(a0.y, wa[1], d0); d1 = rocm_integer_contract::signedDot4(a0.y, wb[1], d1);
                                             d0 = rocm_integer_contract::signedDot4(a0.z, wa[2], d0); d1 = rocm_integer_contract::signedDot4(a0.z, wb[2], d1);
                                             d0 = rocm_integer_contract::signedDot4(a0.w, wa[3], d0); d1 = rocm_integer_contract::signedDot4(a0.w, wb[3], d1);
-                                            const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r_idx][1];
                                             d0 = rocm_integer_contract::signedDot4(a1.x, wa[4], d0); d1 = rocm_integer_contract::signedDot4(a1.x, wb[4], d1);
                                             d0 = rocm_integer_contract::signedDot4(a1.y, wa[5], d0); d1 = rocm_integer_contract::signedDot4(a1.y, wb[5], d1);
                                             d0 = rocm_integer_contract::signedDot4(a1.z, wa[6], d0); d1 = rocm_integer_contract::signedDot4(a1.z, wb[6], d1);
@@ -5401,8 +5401,20 @@
                                             d0 = rocm_integer_contract::signedDot4(a1.y, wa[5], d0); d1 = rocm_integer_contract::signedDot4(a1.y, wb[5], d1);
                                             d0 = rocm_integer_contract::signedDot4(a1.z, wa[6], d0); d1 = rocm_integer_contract::signedDot4(a1.z, wb[6], d1);
                                             d0 = rocm_integer_contract::signedDot4(a1.w, wa[7], d0); d1 = rocm_integer_contract::signedDot4(a1.w, wb[7], d1);
-                                            acc0[r_idx] = fmaf(mx * sca, static_cast<float>(d0), acc0[r_idx]);
-                                            acc1[r_idx] = fmaf(mx * scb, static_cast<float>(d1), acc1[r_idx]);
+                                            if constexpr (DownCB == 26)
+                                            {
+                                                acc0[r_idx] = device_fp32_contract::add(
+                                                    acc0[r_idx], device_fp32_contract::multiply(
+                                                        device_fp32_contract::multiply(mx, sca), static_cast<float>(d0)));
+                                                acc1[r_idx] = device_fp32_contract::add(
+                                                    acc1[r_idx], device_fp32_contract::multiply(
+                                                        device_fp32_contract::multiply(mx, scb), static_cast<float>(d1)));
+                                            }
+                                            else
+                                            {
+                                                acc0[r_idx] = fmaf(mx * sca, static_cast<float>(d0), acc0[r_idx]);
+                                                acc1[r_idx] = fmaf(mx * scb, static_cast<float>(d1), acc1[r_idx]);
+                                            }
                                         };
                                         staticFor<kMoETM / 2>([&](auto P) {
                                             constexpr int r0 = P.value * 2;
@@ -5422,17 +5434,17 @@
                                             if (r_lim > r)
                                             {
                                                 const int4 a0 = smem.moe_dn2.comp.sA[kb].a[r][0];
+                                                const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r][1];
+                                                const float2 mt = smem.moe_dn2.comp.sMeta[kb][r];
                                                 int32_t d0 = rocm_integer_contract::signedDot4(a0.x, wa[0], 0);
                                                 int32_t d1 = rocm_integer_contract::signedDot4(a0.x, wb[0], 0);
                                                 d0 = rocm_integer_contract::signedDot4(a0.y, wa[1], d0); d1 = rocm_integer_contract::signedDot4(a0.y, wb[1], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a0.z, wa[2], d0); d1 = rocm_integer_contract::signedDot4(a0.z, wb[2], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a0.w, wa[3], d0); d1 = rocm_integer_contract::signedDot4(a0.w, wb[3], d1);
-                                                const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r][1];
                                                 d0 = rocm_integer_contract::signedDot4(a1.x, wa[4], d0); d1 = rocm_integer_contract::signedDot4(a1.x, wb[4], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a1.y, wa[5], d0); d1 = rocm_integer_contract::signedDot4(a1.y, wb[5], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a1.z, wa[6], d0); d1 = rocm_integer_contract::signedDot4(a1.z, wb[6], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a1.w, wa[7], d0); d1 = rocm_integer_contract::signedDot4(a1.w, wb[7], d1);
-                                                const float2 mt = smem.moe_dn2.comp.sMeta[kb][r];
                                                 if constexpr (!kFastIsAsym<DownCB>)
                                                 {
                                                     acc0[r] = fmaf(mt.x * sca, static_cast<float>(d0), acc0[r]);
