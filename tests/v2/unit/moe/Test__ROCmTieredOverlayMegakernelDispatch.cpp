@@ -1,0 +1,201 @@
+/**
+ * @file Test__ROCmTieredOverlayMegakernelDispatch.cpp
+ * @brief Device-free unit tests proving 100% specialized codebook coverage (0 compat fallbacks)
+ *        across all 19 NativeQuantised codebooks and all 12 HuggingFace Qwen3.6-35B-A3B model
+ *        mixes (11 UD-* + Q8_0), plus explicit dynamic compatibility-layer isolation and scratch
+ *        layout contracts for ROCm TieredOverlay megakernels:
+ *          1. `ROCmMappedFollowerMoEGrouped` (M=2..16)
+ *          2. `ROCmMappedGroupedVerifierHCFFN` (M=1..16)
+ *          3. `ROCmRetainedPrefillHCFFN` mapped continuation mode (M=2..512)
+ *          4. `ROCmMappedOverlayReturnFoldGate` (Region 2 O(1)-in-lanes)
+ */
+
+#include <gtest/gtest.h>
+
+#include "kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN.h"
+#include "kernels/rocm/moe/ROCmMappedFollowerMoEGrouped.h"
+#include "kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace llaminar2::rocm
+{
+namespace
+{
+
+constexpr std::uint32_t bit32(std::uint8_t cb) noexcept
+{
+    return std::uint32_t{1} << cb;
+}
+
+constexpr std::uint64_t bit64(std::uint8_t cb) noexcept
+{
+    return std::uint64_t{1} << cb;
+}
+
+struct ModelQuantMixCase
+{
+    const char *label;
+    std::uint32_t routed_gate;
+    std::uint32_t routed_down;
+    std::uint32_t shared_gate;
+    std::uint32_t shared_down;
+};
+
+ResidentMoEFFNExecutionMasks makeExecMasks(const ModelQuantMixCase &c) noexcept
+{
+    ResidentMoEFFNExecutionMasks m{};
+    m.routed_gate = c.routed_gate;
+    m.routed_down = c.routed_down;
+    m.shared_gate = c.shared_gate;
+    m.shared_down = c.shared_down;
+    return m;
+}
+
+TEST(ROCmTieredOverlayMegakernelDispatch, CoversAll19HomogeneousCodebooksWithoutCompatFallback)
+{
+    constexpr std::array<std::uint8_t, 19> kAllCodebooks = {
+        0u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 19u,
+        kNativeQuantisedIQ4XSSourceScaleCodebook,
+        kNativeQuantisedMXFP4Codebook,
+        kNativeQuantisedQ2_0Codebook,
+    };
+
+    for (std::uint8_t cb : kAllCodebooks)
+    {
+        // Deliverable 1: ROCmMappedFollowerMoEGrouped (M=2..16)
+        const void *gf_spec = fastMappedFollowerMoEGroupedSpecializedFunction(bit32(cb), bit32(cb));
+        const void *gf_kern = fastMappedFollowerMoEGroupedKernelFunction(bit32(cb), bit32(cb));
+        EXPECT_NE(gf_spec, nullptr) << "grouped follower homogeneous cb=" << int(cb);
+        EXPECT_EQ(gf_kern, gf_spec) << "grouped follower homogeneous cb=" << int(cb);
+        EXPECT_FALSE(isFastMappedFollowerMoEGroupedCompatFunction(gf_kern)) << "cb=" << int(cb);
+
+        // Deliverable 2C: ROCmMappedGroupedVerifierHCFFN (M=1..16)
+        for (std::uint8_t shared_cb : std::array<std::uint8_t, 2>{19u, cb})
+        {
+            ResidentMoEFFNExecutionMasks exec{};
+            exec.routed_gate = bit32(cb);
+            exec.routed_down = bit32(cb);
+            exec.shared_gate = bit32(shared_cb);
+            exec.shared_down = bit32(shared_cb);
+
+            const void *gv_spec = fastMappedGroupedVerifierHCFFNSpecializedFunction(exec);
+            const void *gv_kern = fastMappedGroupedVerifierHCFFNKernelFunction(exec);
+            EXPECT_NE(gv_spec, nullptr) << "mapped GV homogeneous cb=" << int(cb) << " shared=" << int(shared_cb);
+            EXPECT_EQ(gv_kern, gv_spec) << "mapped GV homogeneous cb=" << int(cb) << " shared=" << int(shared_cb);
+            EXPECT_FALSE(isFastMappedGroupedVerifierHCFFNCompatFunction(gv_kern)) << "cb=" << int(cb);
+        }
+    }
+}
+
+TEST(ROCmTieredOverlayMegakernelDispatch, CoversAll12HFQwen36ModelsWithoutCompatFallback)
+{
+    constexpr std::uint8_t kIQ4NL = 4u;
+    constexpr std::uint8_t kQ4K = 5u;
+    constexpr std::uint8_t kQ5_0 = 6u;
+    constexpr std::uint8_t kQ5K = 7u;
+    constexpr std::uint8_t kQ6K = 8u;
+    constexpr std::uint8_t kQ2K = 9u;
+    constexpr std::uint8_t kQ3K = 10u;
+    constexpr std::uint8_t kIQ3XXS = 12u;
+    constexpr std::uint8_t kIQ2S = 13u;
+    constexpr std::uint8_t kIQ2XS = 14u;
+    constexpr std::uint8_t kIQ2XXS = 15u;
+    constexpr std::uint8_t kIQ1S = 16u;
+    constexpr std::uint8_t kIQ1M = 17u;
+    constexpr std::uint8_t kQ8_0 = 19u;
+    constexpr std::uint8_t kIQ4XS = kNativeQuantisedIQ4XSSourceScaleCodebook;
+    constexpr std::uint8_t kQ2_0 = kNativeQuantisedQ2_0Codebook;
+
+    // Complete 12-model HF Qwen3.6-35B-A3B inventory (11 Unsloth UD-* + Q8_0) + split-GU mixes.
+    const std::vector<ModelQuantMixCase> kHFModels = {
+        {"Q8_0",             bit32(kQ8_0),                    bit32(kQ8_0),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-Q6_K_XL",       bit32(kQ6K),                     bit32(kQ8_0),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-Q5_K_XL",       bit32(kQ5K),                     bit32(kQ8_0),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-Q4_K_XL_43L",   bit32(kQ4K),                     bit32(kQ5K),   bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-Q4_K_XL_4L",    bit32(kQ4K),                     bit32(kQ8_0),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-IQ4_NL",        bit32(kIQ4NL),                   bit32(kIQ4NL), bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-IQ4_XS_Q50",    bit32(kIQ4XS),                   bit32(kQ5_0),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-IQ4_XS_IQ4NL",  bit32(kIQ4XS),                   bit32(kIQ4NL), bit32(kQ6K),  bit32(kQ8_0)},
+        {"UD-Q3_K_XL_IQ3",   bit32(kIQ3XXS),                  bit32(kQ5_0),  bit32(kQ6K),  bit32(kQ8_0)},
+        {"UD-Q3_K_XL_Q3K",   bit32(kQ3K),                     bit32(kQ3K),   bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-IQ3_XXS_IQ4NL", bit32(kIQ3XXS),                  bit32(kIQ4NL), bit32(kQ6K),  bit32(kQ8_0)},
+        {"UD-Q2_K_XL_Q2K",   bit32(kQ2K),                     bit32(kQ2K),   bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-Q2_K_XL_IQ2S",  bit32(kIQ2S),                    bit32(kQ2_0),  bit32(kQ6K),  bit32(kQ8_0)},
+        {"UD-IQ2_XS",        bit32(kIQ2XS),                   bit32(kQ2_0),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-IQ2_XXS",       bit32(kIQ2XXS),                  bit32(kQ2_0),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-IQ1_M_split",   bit32(kIQ2S) | bit32(kIQ2XXS),   bit32(kQ2_0),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-IQ1_S_hom",     bit32(kIQ1S),                    bit32(kIQ1S),  bit32(kQ8_0), bit32(kQ8_0)},
+        {"UD-IQ1_M_hom",     bit32(kIQ1M),                    bit32(kIQ1M),  bit32(kQ8_0), bit32(kQ8_0)},
+    };
+
+    for (const auto &c : kHFModels)
+    {
+        const void *gf_spec = fastMappedFollowerMoEGroupedSpecializedFunction(c.routed_gate, c.routed_down);
+        const void *gf_kern = fastMappedFollowerMoEGroupedKernelFunction(c.routed_gate, c.routed_down);
+        EXPECT_NE(gf_spec, nullptr) << "grouped follower " << c.label;
+        EXPECT_EQ(gf_kern, gf_spec) << "grouped follower " << c.label;
+        EXPECT_FALSE(isFastMappedFollowerMoEGroupedCompatFunction(gf_kern)) << c.label;
+
+        const auto exec = makeExecMasks(c);
+        const void *gv_spec = fastMappedGroupedVerifierHCFFNSpecializedFunction(exec);
+        const void *gv_kern = fastMappedGroupedVerifierHCFFNKernelFunction(exec);
+        EXPECT_NE(gv_spec, nullptr) << "mapped GV " << c.label;
+        EXPECT_EQ(gv_kern, gv_spec) << "mapped GV " << c.label;
+        EXPECT_FALSE(isFastMappedGroupedVerifierHCFFNCompatFunction(gv_kern)) << c.label;
+    }
+}
+
+TEST(ROCmTieredOverlayMegakernelDispatch, IsolatesUnseenCustomMixInExplicitDynamicCompat)
+{
+    ResidentMoEFFNExecutionMasks custom{};
+    custom.routed_gate = bit32(5u) | bit32(6u) | bit32(8u);
+    custom.routed_down = bit32(4u);
+    custom.shared_gate = bit32(19u);
+    custom.shared_down = bit32(19u);
+
+    EXPECT_EQ(fastMappedFollowerMoEGroupedSpecializedFunction(custom.routed_gate, custom.routed_down), nullptr);
+    const void *gf_compat = fastMappedFollowerMoEGroupedKernelFunction(custom.routed_gate, custom.routed_down);
+    EXPECT_NE(gf_compat, nullptr);
+    EXPECT_TRUE(isFastMappedFollowerMoEGroupedCompatFunction(gf_compat));
+
+    EXPECT_EQ(fastMappedGroupedVerifierHCFFNSpecializedFunction(custom), nullptr);
+    const void *gv_compat = fastMappedGroupedVerifierHCFFNKernelFunction(custom);
+    EXPECT_NE(gv_compat, nullptr);
+    EXPECT_TRUE(isFastMappedGroupedVerifierHCFFNCompatFunction(gv_compat));
+}
+
+TEST(ROCmTieredOverlayMegakernelDispatch, ScratchAndLayoutContractsAreAlignedAndBounded)
+{
+    const std::size_t gf_bytes = MappedFollowerGroupedScratchLayout::totalBytes(16, 2560, 10, 640);
+    EXPECT_EQ(gf_bytes % 64u, 0u);
+    EXPECT_GT(gf_bytes, MappedFollowerGroupedScratchLayout::gatePartialsOffset(16, 2560));
+    EXPECT_LT(gf_bytes, std::size_t{2} * 1024u * 1024u); // <= 2 MiB for full M=16 QFN
+
+    const std::size_t gv_bytes = mappedGroupedVerifierHCFFNScratchBytes(16, 2560, 320, 512, 10, 640, 640);
+    EXPECT_EQ(gv_bytes % 64u, 0u);
+    EXPECT_GT(gv_bytes, grouped_verifier::hcPrefixScratchBytes(16, 2560, 320));
+
+    const std::size_t pf_bytes = retained_prefill_hc_ffn::retainedROCmPrefillHCFFNScratchBytes(
+        512, 2560, 320, 512, 10, 640, 640);
+    EXPECT_EQ(pf_bytes % 64u, 0u);
+    EXPECT_GT(pf_bytes, 0u);
+
+    EXPECT_EQ(mapped_overlay_return_fold_gate::kMaxInlineCanonicalTickets, 8u);
+    EXPECT_EQ(mapped_overlay_return_fold_gate::kBarrierStateBytes, 512u);
+
+    // Mapped Prefill invocation defaults preserve existing stationary prefill semantics unless opted in.
+    retained_prefill_hc_ffn::PrefillHCFFNInvocation inv{};
+    EXPECT_FALSE(inv.mapped_route_slots_mode);
+    EXPECT_FALSE(inv.route_partials_unweighted);
+    EXPECT_FALSE(inv.mapped_intermediate_shard_runtime);
+    EXPECT_FALSE(inv.mapped_ticket_publish.valid());
+    (void)bit64(19u);
+}
+
+} // namespace
+} // namespace llaminar2::rocm

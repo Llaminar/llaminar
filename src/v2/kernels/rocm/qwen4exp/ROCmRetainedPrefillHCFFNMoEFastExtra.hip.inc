@@ -1244,7 +1244,7 @@
                 const int orig_slot = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[17])[off + frow + tid0];
                 smem.moe_dn.sSlot[tid0] = orig_slot;
                 if (!inv.route_partials_internal_fp16)
-                    smem.moe_dn.sW[tid0] = inv.routing_weights_out[orig_slot];
+                    smem.moe_dn.sW[tid0] = inv.route_partials_unweighted ? 1.0f : inv.routing_weights_out[orig_slot];
             }
             const DeviceNativeQuantisedMatrixDesc desc = bank_experts ? bank_experts[eid].down : inv.direct_down_descs[eid];
             if (desc.codebook_id != DownCB) __builtin_trap();

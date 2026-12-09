@@ -22,6 +22,7 @@
 #include "kernels/IMoEKernel.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/rocm/moe/ROCmMappedFollowerMoE.h"
+#include "kernels/rocm/moe/ROCmMappedFollowerMoEGrouped.h"
 #include "tensors/TensorClasses.h"
 #include "transfer/TransferEngine.h"
 #include "utils/FNV1a.h"
@@ -55,6 +56,7 @@ namespace llaminar2
             TensorBase *routing_indices = nullptr;
             TensorBase *routing_weights = nullptr;
             TensorBase *local_canonical_route_contributions = nullptr;
+            int physical_rows = 1;
             int d_model = 0;
             int expert_intermediate = 0;
             int num_experts = 0;
@@ -71,14 +73,22 @@ namespace llaminar2
         explicit MoEOverlayROCmMappedFollowerStage(Params params)
             : IComputeStage(params.device_id), params_(std::move(params))
         {
+            const bool kernel_ok = params_.physical_rows == 1
+                ? (rocm::fastMappedFollowerMoEKernelFunction(
+                       params_.gate_execution_mask, params_.down_execution_mask) != nullptr)
+                : (params_.physical_rows >= 2 &&
+                   params_.physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
+                   rocm::fastMappedFollowerMoEGroupedKernelFunction(
+                       params_.gate_execution_mask, params_.down_execution_mask) != nullptr);
             if (!params_.device_id.is_rocm() || !params_.lane.valid() || !params_.runtime_layer ||
                 !params_.active_row_count_device || !params_.scratch_buffer ||
                 !params_.hidden || !params_.routing_indices || !params_.routing_weights ||
                 !params_.local_canonical_route_contributions ||
+                params_.physical_rows < 1 ||
+                params_.physical_rows > rocm::kMaxMappedFollowerGroupedRows ||
                 params_.d_model <= 0 || params_.expert_intermediate <= 0 ||
                 params_.num_experts <= 0 || params_.top_k <= 0 || params_.top_k > 16 ||
-                params_.model_layer_index < 0 ||
-                !rocm::fastMappedFollowerMoEKernelFunction(params_.gate_execution_mask, params_.down_execution_mask))
+                params_.model_layer_index < 0 || !kernel_ok)
             {
                 throw std::invalid_argument("MoEOverlayROCmMappedFollowerStage received invalid cold bindings");
             }
@@ -135,13 +145,17 @@ namespace llaminar2
                 }
             }
 
-            const auto payload = params_.lane.dispatchPayload(/*physical_rows=*/1);
-            if (!payload.valid() || payload.selection.physical_rows != 1 || !payload.selection.usesCompactRows())
+            const auto payload = params_.lane.dispatchPayload(params_.physical_rows);
+            if (!payload.valid() || payload.selection.physical_rows != params_.physical_rows ||
+                (params_.physical_rows == 1 && !payload.selection.usesCompactRows()))
                 return false;
 
             auto *scratch_base = static_cast<std::uint8_t *>(params_.scratch_buffer->gpu_data_ptr());
-            const std::size_t required_bytes = rocm::MappedFollowerScratchLayout::totalBytes(
-                params_.d_model, params_.top_k, params_.expert_intermediate);
+            const std::size_t required_bytes = params_.physical_rows == 1
+                ? rocm::MappedFollowerScratchLayout::totalBytes(
+                      params_.d_model, params_.top_k, params_.expert_intermediate)
+                : rocm::MappedFollowerGroupedScratchLayout::totalBytes(
+                      params_.physical_rows, params_.d_model, params_.top_k, params_.expert_intermediate);
             if (!scratch_base || params_.scratch_buffer->size_bytes() < required_bytes ||
                 !params_.hidden->gpu_data_ptr() || !params_.routing_indices->gpu_data_ptr() ||
                 !params_.routing_weights->gpu_data_ptr() ||
@@ -198,8 +212,14 @@ namespace llaminar2
                            kMoEOverlayActivationAdmissionTimeline, admission_acquire))
                 return false;
 
+            const MoEOverlayActivationPrefillWirePolicy wire_policy =
+                params_.lane.control_host != nullptr
+                    ? static_cast<MoEOverlayActivationPrefillWirePolicy>(
+                          params_.lane.control_host->channel.prefill_wire_policy)
+                    : MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+
             auto dispatch_view = payload.packet;
-            if (usesSharedSingleRowDispatchHidden())
+            if (params_.physical_rows == 1 && usesSharedSingleRowDispatchHidden())
                 dispatch_view.hidden_rows_fp32 = params_.lane.shared_dispatch_hidden_rows_fp32;
             const MoEOverlayActivationDispatchConsumeLaunch dispatch_pkt{
                 .packet = dispatch_view,
@@ -211,9 +231,10 @@ namespace llaminar2
                 .routing_indices_fp32 = static_cast<float *>(params_.routing_indices->gpu_data_ptr()),
                 .routing_weights_fp32 = static_cast<float *>(params_.routing_weights->gpu_data_ptr()),
                 .active_row_count_device = params_.active_row_count_device,
-                .physical_rows = 1,
+                .physical_rows = params_.physical_rows,
                 .stage_ordinal = params_.stage_ordinal,
                 .model_layer_index = params_.model_layer_index,
+                .prefill_wire_policy = wire_policy,
             };
             const MoEOverlayActivationReturnPackLaunch return_pkt{
                 .local_canonical_route_contributions_fp32 =
@@ -224,48 +245,87 @@ namespace llaminar2
                 .grant = params_.lane.grant_device,
                 .original_invocations = params_.lane.original_invocations,
                 .retained_stage_count = params_.lane.retained_stage_count,
-                .physical_rows = 1,
+                .physical_rows = params_.physical_rows,
                 .stage_ordinal = params_.stage_ordinal,
                 .model_layer_index = params_.model_layer_index,
-            };
-
-            args_ = rocm::MappedFollowerMoEArgs{
-                .barrier_state = reinterpret_cast<std::uint32_t *>(
-                    scratch_base + rocm::MappedFollowerScratchLayout::kBarrierOffset),
-                .scratch_header = reinterpret_cast<rocm::MappedFollowerScratchHeader *>(
-                    scratch_base + rocm::MappedFollowerScratchLayout::kHeaderOffset),
-                .scratch_hidden_q8 = scratch_base + rocm::MappedFollowerScratchLayout::kHiddenQ8Offset,
-                .scratch_gate_partials = reinterpret_cast<float *>(
-                    scratch_base + rocm::MappedFollowerScratchLayout::gatePartialsOffset(params_.d_model)),
-                .dispatch_launch = {.packet = dispatch_pkt, .acquire = dispatch_acquire},
-                .return_launch = {.packet = return_pkt, .publication = return_pub},
-                .admission_acquire = admission_acquire,
-                .runtime = params_.runtime_layer,
-                .service_telemetry_layer = params_.service_telemetry.layer_telemetry,
-                .service_telemetry_sample = params_.service_telemetry.sample,
-                .service_graph_role = params_.service_graph_role,
-                .wall_clock_ns_per_tick_q32 = 0u,
-                .hidden_columns = params_.d_model,
-                .routed_columns = params_.expert_intermediate,
-                .experts = params_.num_experts,
-                .top_k = params_.top_k,
-                .routed_gate_policy = {},
-                .routed_down_policy = {},
-                .gate_execution_mask = params_.gate_execution_mask,
-                .down_execution_mask = params_.down_execution_mask,
-                .has_admission_acquire = params_.stage_ordinal == 0u ? std::uint8_t{1u} : std::uint8_t{0u},
-                .observe_histogram = params_.observe_histogram ? std::uint8_t{1u} : std::uint8_t{0u},
+                .prefill_wire_policy = wire_policy,
             };
 
             const std::uint64_t generation = reinterpret_cast<std::uintptr_t>(scratch_base);
             try
             {
-                program_ = rocm::prepareMappedFollowerMoE(params_.device_id, args_, generation);
+                if (params_.physical_rows == 1)
+                {
+                    args_ = rocm::MappedFollowerMoEArgs{
+                        .barrier_state = reinterpret_cast<std::uint32_t *>(
+                            scratch_base + rocm::MappedFollowerScratchLayout::kBarrierOffset),
+                        .scratch_header = reinterpret_cast<rocm::MappedFollowerScratchHeader *>(
+                            scratch_base + rocm::MappedFollowerScratchLayout::kHeaderOffset),
+                        .scratch_hidden_q8 = scratch_base + rocm::MappedFollowerScratchLayout::kHiddenQ8Offset,
+                        .scratch_gate_partials = reinterpret_cast<float *>(
+                            scratch_base + rocm::MappedFollowerScratchLayout::gatePartialsOffset(params_.d_model)),
+                        .dispatch_launch = {.packet = dispatch_pkt, .acquire = dispatch_acquire},
+                        .return_launch = {.packet = return_pkt, .publication = return_pub},
+                        .admission_acquire = admission_acquire,
+                        .runtime = params_.runtime_layer,
+                        .service_telemetry_layer = params_.service_telemetry.layer_telemetry,
+                        .service_telemetry_sample = params_.service_telemetry.sample,
+                        .service_graph_role = params_.service_graph_role,
+                        .wall_clock_ns_per_tick_q32 = 0u,
+                        .hidden_columns = params_.d_model,
+                        .routed_columns = params_.expert_intermediate,
+                        .experts = params_.num_experts,
+                        .top_k = params_.top_k,
+                        .routed_gate_policy = {},
+                        .routed_down_policy = {},
+                        .gate_execution_mask = params_.gate_execution_mask,
+                        .down_execution_mask = params_.down_execution_mask,
+                        .has_admission_acquire = params_.stage_ordinal == 0u ? std::uint8_t{1u} : std::uint8_t{0u},
+                        .observe_histogram = params_.observe_histogram ? std::uint8_t{1u} : std::uint8_t{0u},
+                    };
+                    program_ = rocm::prepareMappedFollowerMoE(params_.device_id, args_, generation);
+                }
+                else
+                {
+                    grouped_args_ = rocm::MappedFollowerMoEGroupedArgs{
+                        .barrier_state = reinterpret_cast<std::uint32_t *>(
+                            scratch_base + rocm::MappedFollowerGroupedScratchLayout::kBarrierOffset),
+                        .scratch_header = reinterpret_cast<rocm::MappedFollowerGroupedHeader *>(
+                            scratch_base + rocm::MappedFollowerGroupedScratchLayout::kHeaderOffset),
+                        .scratch_hidden_q8 = scratch_base + rocm::MappedFollowerGroupedScratchLayout::kHiddenQ8Offset,
+                        .scratch_gate_partials = reinterpret_cast<float *>(
+                            scratch_base + rocm::MappedFollowerGroupedScratchLayout::gatePartialsOffset(
+                                params_.physical_rows, params_.d_model)),
+                        .dispatch_packet = dispatch_pkt,
+                        .dispatch_acquire = dispatch_acquire,
+                        .return_packet = return_pkt,
+                        .return_publication = return_pub,
+                        .admission_acquire = admission_acquire,
+                        .runtime = params_.runtime_layer,
+                        .service_telemetry_layer = params_.service_telemetry.layer_telemetry,
+                        .service_telemetry_sample = params_.service_telemetry.sample,
+                        .service_graph_role = params_.service_graph_role,
+                        .wall_clock_ns_per_tick_q32 = 0u,
+                        .physical_rows = params_.physical_rows,
+                        .hidden_columns = params_.d_model,
+                        .routed_columns = params_.expert_intermediate,
+                        .experts = params_.num_experts,
+                        .top_k = params_.top_k,
+                        .routed_gate_policy = {},
+                        .routed_down_policy = {},
+                        .gate_execution_mask = params_.gate_execution_mask,
+                        .down_execution_mask = params_.down_execution_mask,
+                        .has_admission_acquire = params_.stage_ordinal == 0u ? std::uint8_t{1u} : std::uint8_t{0u},
+                        .observe_histogram = params_.observe_histogram ? std::uint8_t{1u} : std::uint8_t{0u},
+                    };
+                    program_ = rocm::prepareMappedFollowerMoEGrouped(params_.device_id, grouped_args_, generation);
+                }
             }
             catch (const std::exception &e)
             {
                 LOG_ERROR("[MoEOverlayROCmMappedFollowerStage] Cold admission failed for layer "
-                          << params_.model_layer_index << ": " << e.what());
+                          << params_.model_layer_index << " (rows=" << params_.physical_rows
+                          << "): " << e.what());
                 return false;
             }
             prepared_stream_ = stream;
@@ -288,12 +348,16 @@ namespace llaminar2
             }
             try
             {
-                rocm::launchMappedFollowerMoE(*program_, args_, stream, prepared_generation_);
+                if (params_.physical_rows == 1)
+                    rocm::launchMappedFollowerMoE(*program_, args_, stream, prepared_generation_);
+                else
+                    rocm::launchMappedFollowerMoEGrouped(*program_, grouped_args_, stream, prepared_generation_);
             }
             catch (const std::exception &e)
             {
                 LOG_ERROR("[MoEOverlayROCmMappedFollowerStage] Launch failed for layer "
-                          << params_.model_layer_index << ": " << e.what());
+                          << params_.model_layer_index << " (rows=" << params_.physical_rows
+                          << "): " << e.what());
                 return false;
             }
             if (isOriginalFinalStage())
@@ -309,7 +373,7 @@ namespace llaminar2
                             .control = params_.lane.control_device,
                             .grant = params_.lane.grant_device,
                             .endpoint = MoEOverlayActivationEndpoint::Follower,
-                            .physical_rows = 1,
+                            .physical_rows = params_.physical_rows,
                             .stage_ordinal = params_.stage_ordinal,
                             .retained_stage_count = params_.lane.retained_stage_count,
                         }))
@@ -326,6 +390,7 @@ namespace llaminar2
             std::uint64_t sig = kFNV1a64OffsetBasis;
             const auto mix = [&](std::uint64_t v) { sig = (sig ^ v) * kFNV1a64Prime; };
             mix(static_cast<std::uint64_t>(params_.device_id.ordinal));
+            mix(static_cast<std::uint64_t>(params_.physical_rows));
             mix(static_cast<std::uint64_t>(params_.model_layer_index));
             mix(static_cast<std::uint64_t>(params_.stage_ordinal));
             mix(static_cast<std::uint64_t>(params_.d_model));
@@ -337,11 +402,14 @@ namespace llaminar2
             mix(reinterpret_cast<std::uintptr_t>(params_.runtime_layer));
             mix(reinterpret_cast<std::uintptr_t>(params_.lane.control_device));
             mix(reinterpret_cast<std::uintptr_t>(params_.lane.grant_device));
-            mix(static_cast<std::uint64_t>(usesSharedSingleRowDispatchHidden() ? 1u : 0u));
+            const auto payload = params_.lane.dispatchPayload(params_.physical_rows);
+            const bool shared_m1 = params_.physical_rows == 1 && usesSharedSingleRowDispatchHidden();
+            mix(static_cast<std::uint64_t>(shared_m1 ? 1u : 0u));
+            mix(static_cast<std::uint64_t>(payload.selection.layout));
             mix(reinterpret_cast<std::uintptr_t>(
-                usesSharedSingleRowDispatchHidden()
+                shared_m1
                     ? params_.lane.shared_dispatch_hidden_rows_fp32
-                    : params_.lane.dispatch.hidden_rows_fp32));
+                    : payload.packet.hidden_rows_fp32));
             mix(reinterpret_cast<std::uintptr_t>(params_.scratch_buffer->gpu_data_ptr()));
             return sig ? sig : 1u;
         }
@@ -351,7 +419,9 @@ namespace llaminar2
         {
             StageDumpInfo info;
             if (params_.hidden)
-                info.addInput("hidden", params_.hidden, 1u, static_cast<std::size_t>(params_.d_model));
+                info.addInput("hidden", params_.hidden,
+                              static_cast<std::size_t>(params_.physical_rows),
+                              static_cast<std::size_t>(params_.d_model));
             return info;
         }
 
@@ -378,6 +448,7 @@ namespace llaminar2
         Params params_;
         std::unique_ptr<IMoEKernel> moe_kernel_;
         rocm::MappedFollowerMoEArgs args_{};
+        rocm::MappedFollowerMoEGroupedArgs grouped_args_{};
         std::optional<rocm::PreparedMappedFollowerMoE> program_;
         void *prepared_stream_ = nullptr;
         void *prepared_scratch_ptr_ = nullptr;

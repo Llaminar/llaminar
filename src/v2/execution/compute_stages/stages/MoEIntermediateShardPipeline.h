@@ -305,6 +305,26 @@ namespace llaminar2
     bool lowerROCmGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
 
     /**
+     * @brief Collapse one participant-local ROCm mapped continuation Region-1 prefill (`M=2..512`)
+     *        subgraph (HC + Router + inline CPU ticket / O(1) dispatch batch + local Shared & Routed)
+     *        into ONE persistent cooperative megakernel launch.
+     */
+    bool lowerROCmMappedRetainedPrefillHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm mapped continuation Region-1 grouped verifier (`M=1..16`)
+     *        subgraph into ONE 0-ULP persistent cooperative megakernel launch.
+     */
+    bool lowerROCmMappedRetainedGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm mapped continuation Region-2 subgraph
+     *        (`{stage_sparse, canonical_ticket_consume_*(0..8), return_consume_batch, ordered_reduce, shared_gate}`)
+     *        on RootOwner, or 3-kernel peer sparse publish on NonRootParticipant, into ONE HIP kernel.
+     */
+    bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
+
+    /**
      * @brief Collapse one participant-local CUDA prefill post-attention HC+Router+Shared+Routed MoE FFN
      *        region into ONE persistent cooperative Tensor-Core megakernel launch.
      */

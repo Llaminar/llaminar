@@ -67,6 +67,11 @@
 #include "kernels/rocm/gemm/ROCmFullNativeHCFFN.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
+#include "MoEOverlayTicketConsumeStage.h"
+#include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
+#include "execution/moe/MoEOverlaySparseCollective.h"
+#include "kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.h"
+#include "kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN.h"
 
 extern "C" bool rocmGemv_native_quantised_query_serial_m1_config(
     std::uint8_t codebook_id,
@@ -724,6 +729,9 @@ struct CUDARetainedEarlyRouteReaders
 #include "MoEIntermediateShardROCmMappedRetainedStage.inc"
 #include "MoEIntermediateShardROCmPrefillHCFFNStage.inc"
 #include "MoEIntermediateShardROCmGroupedVerifierHCFFNStage.inc"
+#include "MoEIntermediateShardROCmMappedReturnFoldGateStage.inc"
+#include "MoEIntermediateShardROCmMappedPrefillStage.inc"
+#include "MoEIntermediateShardROCmMappedGroupedStage.inc"
 #endif
 
     /** @brief Append only after the selected original route authority has fully validated. */
@@ -2139,6 +2147,713 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
 #else
     (void)graph;
     (void)previous_write_node;
+    return false;
+#endif
+}
+
+namespace
+{
+#ifdef HAVE_ROCM
+bool lowerROCmMappedContinuationRegion1Impl(
+    ComputeGraph &graph, const std::string &previous_write_node, bool prefill)
+{
+    using HC = Qwen4ExpPrimitiveStage;
+    const auto *boundary = graph.getNode(previous_write_node);
+    const auto *boundary_prim = boundary ? dynamic_cast<const HC *>(boundary->stage.get()) : nullptr;
+    if (!boundary || !boundary->device.is_rocm() || !boundary_prim ||
+        !std::holds_alternative<HC::ResidualWrite>(boundary_prim->getParams().operation))
+        return false;
+
+    const auto order = graph.getExecutionOrder();
+    const auto depends = [](const ComputeNode &node, const std::string &producer) {
+        return std::find(node.dependencies.begin(), node.dependencies.end(), producer) != node.dependencies.end();
+    };
+
+    const ComputeNode *norm_node = nullptr;
+    const ComputeNode *read_node = nullptr;
+    for (const auto &name : order)
+    {
+        const auto *node = graph.getNode(name);
+        const auto *prim = node ? dynamic_cast<const HC *>(node->stage.get()) : nullptr;
+        if (!prim || node->device != boundary->device) continue;
+        if (depends(*node, previous_write_node) && std::holds_alternative<HC::BranchRMSNorm>(prim->getParams().operation))
+        {
+            if (norm_node) return false;
+            norm_node = node;
+        }
+        if (norm_node && depends(*node, norm_node->name) && std::holds_alternative<HC::ResidualRead>(prim->getParams().operation))
+        {
+            if (read_node) return false;
+            read_node = node;
+        }
+    }
+    if (!norm_node || !read_node) return false;
+
+    const auto &mixed = std::get<HC::ResidualRead>(static_cast<const HC &>(*read_node->stage).getParams().operation).output;
+    if (mixed.byteOffset != 0) return false;
+
+    const MoERoutingStage *router_stage = nullptr;
+    const SharedExpertFFNStage *shared_stage = nullptr;
+    std::string router_name, shared_name;
+    for (const auto &name : order)
+    {
+        const auto &node = *graph.getNode(name);
+        if (node.device != read_node->device || !depends(node, read_node->name)) continue;
+        if (const auto *s = dynamic_cast<const MoERoutingStage *>(node.stage.get());
+            s && s->declaration().input == mixed.tensor)
+        {
+            if (router_stage) return false;
+            router_stage = s;
+            router_name = name;
+        }
+        if (const auto *s = dynamic_cast<const SharedExpertFFNStage *>(node.stage.get());
+            s && s->declaration().input == mixed.tensor)
+        {
+            if (shared_stage) return false;
+            shared_stage = s;
+            shared_name = name;
+        }
+    }
+    if (!router_stage || !shared_stage) return false;
+
+    // Discover local routed producer: EITHER IntermediateShard RouteSlots Stage OR CompleteExpert MoEExpertComputeStage.
+    std::shared_ptr<Binding> binding;
+    const MoEExpertComputeStage *expert_stage = nullptr;
+    std::string compute_name;
+    for (const auto &name : order)
+    {
+        const auto &node = *graph.getNode(name);
+        if (node.device != read_node->device || !depends(node, router_name)) continue;
+        if (const auto *s = dynamic_cast<const Stage *>(node.stage.get()))
+        {
+            const bool rows_ok = prefill
+                ? (s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
+                   s->binding()->params.phase == MoEOverlayServicePhaseHint::Prefill &&
+                   s->binding()->params.rows > 1)
+                : ((s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
+                    s->binding()->params.phase == MoEOverlayServicePhaseHint::GroupedVerifier &&
+                    s->binding()->params.rows >= 1 &&
+                    s->binding()->params.rows <= rocm::grouped_verifier::kMaxRows) ||
+                   (s->binding()->params.row_mode == MoEIntermediateShardRowMode::Decode &&
+                    s->binding()->params.phase == MoEOverlayServicePhaseHint::Decode &&
+                    s->binding()->params.rows == 1));
+            if (s->phase() == Phase::Compute &&
+                s->binding()->local_result == LocalResult::RouteSlots &&
+                s->binding()->route_authority == RouteAuthority::OriginalRouter &&
+                s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
+                rows_ok &&
+                s->binding()->params.router_node == router_name)
+            {
+                if (binding || expert_stage) return false;
+                binding = s->binding();
+                compute_name = name;
+            }
+        }
+        else if (const auto *e = dynamic_cast<const MoEExpertComputeStage *>(node.stage.get()))
+        {
+            const auto &ep = e->declaration();
+            const bool rows_ok = prefill
+                ? (ep.seq_len > 1)
+                : (ep.seq_len >= 1 && ep.seq_len <= rocm::grouped_verifier::kMaxRows);
+            if (rows_ok &&
+                ep.input == mixed.tensor &&
+                ep.canonical_route_contributions != nullptr &&
+                ep.canonical_route_layout == MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots &&
+                ep.canonical_route_arithmetic == MoECanonicalRouteArithmeticPolicy::PreweightedContributionThenOrderedAdd &&
+                !ep.combine_shared_expert_in_verifier &&
+                dynamic_cast<DeviceMoERuntimeTable *>(ep.moe_runtime_table) != nullptr)
+            {
+                if (binding || expert_stage) return false;
+                expert_stage = e;
+                compute_name = name;
+            }
+        }
+    }
+    if ((!binding && !expert_stage) || compute_name.empty())
+        return false;
+
+    const auto &r = router_stage->declaration();
+    const auto &sh = shared_stage->declaration();
+    const bool intermediate_shard_runtime = (binding != nullptr);
+    const int layer = intermediate_shard_runtime ? binding->layer : expert_stage->layerIndex();
+    const int rows = intermediate_shard_runtime ? binding->params.rows : expert_stage->declaration().seq_len;
+    const int H = intermediate_shard_runtime
+        ? static_cast<int>(binding->original.modelColumns())
+        : expert_stage->declaration().d_model;
+    const int Fr = intermediate_shard_runtime
+        ? static_cast<int>(binding->original.localIntermediateColumns())
+        : expert_stage->declaration().expert_intermediate;
+    const int top_k = intermediate_shard_runtime ? binding->params.top_k : expert_stage->declaration().top_k;
+    DeviceMoERuntimeTable *runtime = intermediate_shard_runtime
+        ? binding->params.runtime
+        : dynamic_cast<DeviceMoERuntimeTable *>(expert_stage->declaration().moe_runtime_table);
+    TensorBase *route_partials_tensor = intermediate_shard_runtime
+        ? dynamic_cast<TensorBase *>(binding->params.route_partials.tensor)
+        : expert_stage->declaration().canonical_route_contributions;
+    const BufferId route_partials_buffer_id = intermediate_shard_runtime
+        ? binding->params.route_partials.id
+        : expert_stage->declaration().canonical_route_contributions_buffer_id;
+    const bool record_prefill_demand = prefill && intermediate_shard_runtime &&
+        (binding->params.demand != MoEGroupedPlanDemand::None);
+
+    if (!runtime || !route_partials_tensor || layer < 0 ||
+        (H % 64) != 0 || (Fr % 32) != 0 || (sh.intermediate % 32) != 0 ||
+        r.num_experts <= 0 || r.num_experts > kDeviceMoEMaxExperts ||
+        top_k <= 0 || top_k > kDeviceMoEMaxTopK || r.top_k != top_k ||
+        r.owned_rows.has_value() || r.device_rebalance_route_apply ||
+        !r.gate_weights || !r.output_indices || !r.output_weights ||
+        (r.gate_weights->native_type() != TensorType::FP32 &&
+         r.gate_weights->native_type() != TensorType::FP16 &&
+         r.gate_weights->native_type() != TensorType::BF16) ||
+        sh.input != mixed.tensor || !sh.output || sh.seq_len != rows || sh.d_model != H ||
+        !sh.prepared_store || !sh.prepared_ref_gate || !sh.prepared_ref_up || !sh.prepared_ref_down)
+    {
+        return false;
+    }
+
+    // Export shared expert descriptor & resolve routed/shared codebook masks.
+    DeviceMoEExpertDescriptor prepared_shared{};
+    if (!exportDeviceMoEExpertWeightDescriptors(
+            sh.prepared_store->gemmKernel(*sh.prepared_ref_gate),
+            sh.prepared_store->gemmKernel(*sh.prepared_ref_up),
+            sh.prepared_store->gemmKernel(*sh.prepared_ref_down),
+            H, sh.intermediate, prepared_shared))
+    {
+        return false;
+    }
+
+    std::uint64_t routed_gu_mask64 = 0u;
+    std::uint64_t routed_dn_mask64 = 0u;
+    rocm::ResidentMoEFFNExecutionMasks gv_exec_masks{};
+    DeviceMoEIntermediateShardBinding original_shard{};
+    std::uint64_t base_signature = 0u;
+    if (intermediate_shard_runtime)
+    {
+        const auto gate_env = binding->descriptor_declaration.nativeGateUpEnvelope();
+        const auto down_env = binding->descriptor_declaration.nativeDownEnvelope();
+        routed_gu_mask64 = gate_env.execution_codebook_mask;
+        routed_dn_mask64 = down_env.execution_codebook_mask;
+        gv_exec_masks.routed_gate = gate_env.execution_codebook_mask;
+        gv_exec_masks.routed_down = down_env.execution_codebook_mask;
+        original_shard = binding->original;
+        base_signature = binding->signature;
+    }
+    else
+    {
+        const auto &ep = expert_stage->declaration();
+        auto scanMask = [&](const std::vector<ITensorGemm *> &engines, std::uint64_t &m64, std::uint32_t &m32) -> bool {
+            for (auto *eng : engines)
+            {
+                if (!eng) continue;
+                DeviceNativeQuantisedMatrixDesc qd{};
+                if (!eng->exportNativeQuantisedMatrixDesc(qd) || !qd.valid() ||
+                    !rocm::grouped_verifier::isSupportedNativeCodebook(qd.codebook_id))
+                    return false;
+                const std::uint32_t bit = nativeQuantisedCodebookMaskBit(qd.codebook_id);
+                if (bit == 0u) return false;
+                m32 |= bit;
+                m64 |= (std::uint64_t{1} << qd.codebook_id);
+            }
+            return m32 != 0u;
+        };
+        std::uint32_t gu32 = 0u, dn32 = 0u;
+        if (!scanMask(ep.prepared_gate_gemm, routed_gu_mask64, gu32) ||
+            !scanMask(ep.prepared_up_gemm, routed_gu_mask64, gu32) ||
+            !scanMask(ep.prepared_down_gemm, routed_dn_mask64, dn32))
+            return false;
+        gv_exec_masks.routed_gate = gu32;
+        gv_exec_masks.routed_down = dn32;
+        base_signature = expert_stage->graphCaptureVariantSignature();
+    }
+    gv_exec_masks.shared_gate = nativeQuantisedCodebookMaskBit(prepared_shared.gate.codebook_id) |
+                                nativeQuantisedCodebookMaskBit(prepared_shared.up.codebook_id);
+    gv_exec_masks.shared_down = nativeQuantisedCodebookMaskBit(prepared_shared.down.codebook_id);
+    if (!prefill && !rocm::fastMappedGroupedVerifierHCFFNKernelFunction(gv_exec_masks))
+        return false;
+
+    // Authenticate HC prefix subgraph.
+    Qwen4ExpFullNativeHCRegion region;
+    try
+    {
+        region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
+            graph, previous_write_node, read_node->name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion);
+    }
+    catch (...)
+    {
+        return false;
+    }
+
+    const auto *down_node = graph.getNode(region.down);
+    const auto *up_node = graph.getNode(region.up);
+    if (!down_node || !up_node) return false;
+    const auto *norm_prim = dynamic_cast<const HC *>(norm_node->stage.get());
+    const auto *read_prim = dynamic_cast<const HC *>(read_node->stage.get());
+    const auto *down_stage = dynamic_cast<const GEMMStage *>(down_node->stage.get());
+    const auto *up_stage = dynamic_cast<const GEMMStage *>(up_node->stage.get());
+    if (!norm_prim || !read_prim || !down_stage || !up_stage) return false;
+    const auto *norm_op = std::get_if<HC::BranchRMSNorm>(&norm_prim->getParams().operation);
+    const auto *read_op = std::get_if<HC::ResidualRead>(&read_prim->getParams().operation);
+    const auto *prev_write_op = std::get_if<HC::ResidualWrite>(&boundary_prim->getParams().operation);
+    if (!norm_op || !read_op || !prev_write_op) return false;
+
+    const auto &dp = down_stage->getParams();
+    const auto &up = up_stage->getParams();
+    if (norm_prim->getParams().rows.capacity != rows ||
+        boundary_prim->getParams().rows.capacity != rows ||
+        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
+        !up.hc_residual_down.has_value() ||
+        dp.m != rows || up.m != rows || dp.n <= 0 || (dp.n % 32) != 0 ||
+        dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
+        !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
+        !dp.prepared_store || !dp.prepared_ref || !up.prepared_store || !up.prepared_ref ||
+        norm_op->input.byteOffset != 0 || norm_op->output.byteOffset != 0 ||
+        read_op->gateLogits.byteOffset != 0 ||
+        prev_write_op->output.tensor != norm_op->input.tensor ||
+        prev_write_op->output.buffer != norm_op->input.buffer ||
+        prev_write_op->output.byteOffset != 0 || prev_write_op->residual.byteOffset != 0 ||
+        prev_write_op->block.byteOffset != 0 || prev_write_op->gateLogits.byteOffset != 0)
+        return false;
+
+    auto checkHC = [&](PreparedWeightStore *store, const std::optional<PreparedWeightRef> &ref,
+                       int n, int k, bool allow_floating, bool two_term_kb1) -> bool {
+        if (!store || !ref) return false;
+        if (prefill)
+        {
+            prefill_hc_ffn::MatrixOperand tmp{};
+            return exportPrefillHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, tmp);
+        }
+        verifier_hc_ffn::VerifierMatrixOperand tmp{};
+        return exportVerifierHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, two_term_kb1, tmp, false);
+    };
+    if (!checkHC(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false, false) ||
+        !checkHC(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false, true))
+        return false;
+    if (prefill)
+    {
+        if (!checkHC(sh.prepared_store, sh.prepared_ref_gate, sh.intermediate, H, false, false) ||
+            !checkHC(sh.prepared_store, sh.prepared_ref_up, sh.intermediate, H, false, false) ||
+            !checkHC(sh.prepared_store, sh.prepared_ref_down, H, sh.intermediate, false, false))
+            return false;
+    }
+
+    std::optional<GEMMStage::Params> inj_params;
+    if (!region.injection.empty() && region.injection != graph.terminalNode())
+    {
+        const auto *inj_node = graph.getNode(region.injection);
+        const auto *inj_stage = inj_node ? dynamic_cast<const GEMMStage *>(inj_node->stage.get()) : nullptr;
+        if (inj_stage)
+        {
+            const auto &ip = inj_stage->getParams();
+            if (ip.device_id == read_node->device && ip.m == rows && ip.n == 4 && ip.k == 4 * H &&
+                ip.A == norm_op->output.tensor && ip.C && ip.c_buffer_id &&
+                !ip.bias && !ip.bias_tensor && ip.alpha == 1.0f && ip.beta == 0.0f &&
+                checkHC(ip.prepared_store, ip.prepared_ref, 4, 4 * H, true, false))
+            {
+                inj_params = ip;
+            }
+            else
+            {
+                region.injection.clear();
+            }
+        }
+        else
+        {
+            region.injection.clear();
+        }
+    }
+    else
+    {
+        region.injection.clear();
+    }
+
+    std::vector<std::string> member_names{
+        region.previous_write, region.branch_norm, region.down, region.up, region.read,
+        router_name, shared_name, compute_name};
+    if (!region.injection.empty())
+        member_names.push_back(region.injection);
+
+    // Discover optional outbound mapped dispatch directly fed by `router_name` (and `read_node`):
+    //   - `MoEOverlayTicketPublishStage` (ROCm + CPU): absorb into Region 1 for zero-node inline publish!
+    //   - `MoEOverlayActivationDispatchPackBatchStage` (ROCm -> CUDA): absorb when capture-wave contract allows!
+    std::optional<MoEOverlayTicketPublishStage::Params> absorbed_ticket;
+    std::optional<MoEOverlayActivationDispatchPackBatchStage::Params> absorbed_dispatch_batch;
+    const auto in_members = [&](const std::string &n) {
+        return std::find(member_names.begin(), member_names.end(), n) != member_names.end();
+    };
+    for (const auto &name : order)
+    {
+        const auto *node = graph.getNode(name);
+        if (!node || node->device != read_node->device || in_members(name)) continue;
+        if (!depends(*node, router_name)) continue;
+        const bool all_deps_inside = std::all_of(
+            node->dependencies.begin(), node->dependencies.end(),
+            [&](const std::string &dep) { return in_members(dep); });
+        if (!all_deps_inside) continue;
+        const bool wave_absorbable = !node->graph_capture_wave ||
+            (node->graph_capture_wave->participation == GraphCaptureWaveParticipation::Active);
+        if (!wave_absorbable || node->heterogeneous_ticket_unit_contract) continue;
+
+        if (const auto *tp = dynamic_cast<const MoEOverlayTicketPublishStage *>(node->stage.get()))
+        {
+            const auto &tpp = tp->params();
+            if (!absorbed_ticket && !absorbed_dispatch_batch &&
+                tpp.ticket_storage != nullptr &&
+                tpp.hidden == mixed.tensor &&
+                tpp.routing_indices == r.output_indices &&
+                tpp.routing_weights == r.output_weights)
+            {
+                absorbed_ticket = tpp;
+                member_names.push_back(name);
+            }
+        }
+        else if (const auto *db = dynamic_cast<const MoEOverlayActivationDispatchPackBatchStage *>(node->stage.get()))
+        {
+            const auto &dbp = db->getParams();
+            if (!absorbed_ticket && !absorbed_dispatch_batch &&
+                dbp.transaction != nullptr &&
+                dbp.hidden == mixed.tensor &&
+                dbp.routing_indices == r.output_indices &&
+                dbp.routing_weights == r.output_weights)
+            {
+                absorbed_dispatch_batch = dbp;
+                member_names.push_back(name);
+            }
+        }
+    }
+
+    const auto capture_policy = requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope())
+        ? LocalRegionCapturePolicy::HeterogeneousTicketLocal
+        : (requiresSingleNativeExecutable(graph.nativeCaptureEnvelope())
+               ? LocalRegionCapturePolicy::WaveAnnotatedLocal
+               : LocalRegionCapturePolicy::Unannotated);
+
+    GraphComposer composer(graph);
+    std::vector<GraphNodeRef> member_refs;
+    member_refs.reserve(member_names.size());
+    for (const auto &name : member_names)
+        member_refs.push_back(composer.ref(name));
+
+    const std::string device_label = read_node->device.toString();
+    try
+    {
+        std::unique_ptr<IComputeStage> replacement;
+        if (prefill)
+        {
+            ROCmMappedPrefillHCFFNDeclaration decl{
+                .device = read_node->device,
+                .layer = layer,
+                .rows = rows,
+                .hidden = H,
+                .routed_intermediate = Fr,
+                .top_k = top_k,
+                .intermediate_shard_runtime = intermediate_shard_runtime,
+                .route_partials_unweighted = intermediate_shard_runtime,
+                .record_prefill_demand = record_prefill_demand,
+                .runtime = runtime,
+                .route_partials_tensor = route_partials_tensor,
+                .route_partials_buffer_id = route_partials_buffer_id,
+                .routed_gate_up_codebook_mask = routed_gu_mask64,
+                .routed_down_codebook_mask = routed_dn_mask64,
+                .base_signature = base_signature,
+                .router = r,
+                .shared = sh,
+                .hc_rows = norm_prim->getParams().rows,
+                .hc_eps = norm_op->epsilon,
+                .low_rank = dp.n,
+                .prev_write = *prev_write_op,
+                .branch_norm = *norm_op,
+                .injection = inj_params,
+                .hc_down = dp,
+                .hc_up = up,
+                .read = *read_op,
+                .ticket_publish = absorbed_ticket,
+                .dispatch_pack_batch = absorbed_dispatch_batch,
+                .terminal_name = compute_name,
+            };
+            replacement = std::make_unique<ROCmMappedRetainedPrefillHCFFNStage>(std::move(decl));
+        }
+        else
+        {
+            ROCmMappedGroupedVerifierHCFFNDeclaration decl{
+                .device = read_node->device,
+                .layer = layer,
+                .rows = rows,
+                .hidden = H,
+                .routed_intermediate = Fr,
+                .top_k = top_k,
+                .intermediate_shard_runtime = intermediate_shard_runtime,
+                .route_partials_unweighted = intermediate_shard_runtime,
+                .original = original_shard,
+                .runtime = runtime,
+                .route_partials_tensor = route_partials_tensor,
+                .route_partials_buffer_id = route_partials_buffer_id,
+                .execution = gv_exec_masks,
+                .base_signature = base_signature,
+                .router = r,
+                .shared = sh,
+                .hc_rows = norm_prim->getParams().rows,
+                .hc_eps = norm_op->epsilon,
+                .low_rank = dp.n,
+                .prev_write = *prev_write_op,
+                .branch_norm = *norm_op,
+                .injection = inj_params,
+                .hc_down = dp,
+                .hc_up = up,
+                .read = *read_op,
+                .ticket_publish = absorbed_ticket,
+                .dispatch_pack_batch = absorbed_dispatch_batch,
+                .terminal_name = compute_name,
+            };
+            replacement = std::make_unique<ROCmMappedRetainedGroupedVerifierHCFFNStage>(std::move(decl));
+        }
+
+        (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+            .members = std::move(member_refs),
+            .terminal = composer.ref(compute_name),
+            .replacement = std::move(replacement),
+            .capture_policy = capture_policy,
+        });
+    }
+    catch (...)
+    {
+        return false;
+    }
+
+    PerfStatsCollector::addCounter("forward_graph",
+        prefill ? "qfn_rocm_mapped_retained_prefill_hc_ffn_lowered"
+                : "qfn_rocm_mapped_retained_grouped_verifier_hc_ffn_lowered",
+        1.0, "setup", device_label,
+        {{"layer", std::to_string(layer)},
+         {"terminal", compute_name},
+         {"intermediate_shard", intermediate_shard_runtime ? "1" : "0"},
+         {"absorbed_ticket", absorbed_ticket.has_value() ? "1" : "0"},
+         {"absorbed_dispatch_batch", absorbed_dispatch_batch.has_value() ? "1" : "0"}});
+    return true;
+}
+#endif // HAVE_ROCM
+} // namespace
+
+/** @copydoc lowerROCmMappedRetainedPrefillHCFFN */
+bool lowerROCmMappedRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previous_write_node)
+{
+#ifdef HAVE_ROCM
+    return lowerROCmMappedContinuationRegion1Impl(graph, previous_write_node, true);
+#else
+    (void)graph; (void)previous_write_node;
+    return false;
+#endif
+}
+
+/** @copydoc lowerROCmMappedRetainedGroupedVerifierHCFFN */
+bool lowerROCmMappedRetainedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previous_write_node)
+{
+#ifdef HAVE_ROCM
+    return lowerROCmMappedContinuationRegion1Impl(graph, previous_write_node, false);
+#else
+    (void)graph; (void)previous_write_node;
+    return false;
+#endif
+}
+
+/** @copydoc lowerROCmMappedOverlayReturnFoldGate */
+bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string &layer_prefix)
+{
+#ifdef HAVE_ROCM
+    const auto order = graph.getExecutionOrder();
+    const auto depends = [](const ComputeNode &node, const std::string &producer) {
+        return std::find(node.dependencies.begin(), node.dependencies.end(), producer) != node.dependencies.end();
+    };
+
+    const std::string ordered_reduce_name = layer_prefix + "moe_overlay_continuation_routes_ordered_reduce";
+    auto *reduce_node = graph.getNode(ordered_reduce_name);
+    const auto *reduce_stage = reduce_node ? dynamic_cast<const MoECanonicalRouteReduceStage *>(reduce_node->stage.get()) : nullptr;
+    if (!reduce_node || !reduce_node->device.is_rocm() || !reduce_stage)
+        return false;
+
+    const auto &rp = reduce_stage->params();
+
+    // Case 1: NonRootParticipant peer sparse publish (3 kernels/layer -> 1 kernel/layer).
+    if (rp.reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant)
+    {
+        if (!rp.node_local_route_exchange || !rp.canonical_route_contributions)
+            return false;
+        try
+        {
+            reduce_node->stage = std::make_unique<ROCmMappedOverlayPeerPublishStage>(rp, ordered_reduce_name);
+        }
+        catch (...)
+        {
+            return false;
+        }
+        PerfStatsCollector::addCounter("forward_graph",
+            "qfn_rocm_mapped_overlay_peer_publish_lowered", 1.0,
+            "setup", reduce_node->device.toString(),
+            {{"node", ordered_reduce_name}});
+        return true;
+    }
+
+    // Case 2: RootOwner Region-2 ReturnFoldGate megakernel.
+    if (rp.reduction_role != MoECanonicalRouteReductionRole::RootOwner ||
+        !rp.canonical_route_contributions || !rp.output ||
+        rp.canonical_route_layout != MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots)
+    {
+        return false;
+    }
+
+    const DeviceId dev = reduce_node->device;
+    auto waveAbsorbable = [](const ComputeNode *n) -> bool {
+        if (!n || n->heterogeneous_ticket_unit_contract) return false;
+        if (!n->graph_capture_wave) return true;
+        return n->graph_capture_wave->participation == GraphCaptureWaveParticipation::Active;
+    };
+    if (!waveAbsorbable(reduce_node))
+        return false;
+
+    std::vector<std::string> members;
+    std::optional<MoEOverlayActivationReturnConsumeBatchStage::Params> remote_return;
+    std::vector<MoEOverlayTicketConsumeStage::Params> canonical_tickets;
+
+    // Walk direct upstream Region-2 ingress chain (`stage_sparse`, `return_consume_batch`, `canonical_ticket_consume_*`).
+    std::unordered_set<std::string> visited;
+    std::vector<std::string> worklist;
+    for (const auto &dep : reduce_node->dependencies)
+        worklist.push_back(dep);
+    while (!worklist.empty())
+    {
+        const std::string cur = std::move(worklist.back());
+        worklist.pop_back();
+        if (!visited.insert(cur).second) continue;
+        const auto *n = graph.getNode(cur);
+        if (!n || n->device != dev || !waveAbsorbable(n)) continue;
+        if (cur.rfind(layer_prefix, 0u) != 0u) continue;
+
+        if (const auto *ss = dynamic_cast<const MoECanonicalRouteReduceStage *>(n->stage.get()))
+        {
+            if (ss->params().node_local_sparse_phase == MoENodeLocalSparsePhase::StageOnly &&
+                ss->params().canonical_route_contributions == rp.canonical_route_contributions)
+            {
+                members.push_back(cur);
+                for (const auto &d : n->dependencies) worklist.push_back(d);
+            }
+        }
+        else if (const auto *rb = dynamic_cast<const MoEOverlayActivationReturnConsumeBatchStage *>(n->stage.get()))
+        {
+            if (!remote_return && rb->getParams().transaction != nullptr &&
+                rb->getParams().canonical_route_contributions == rp.canonical_route_contributions)
+            {
+                remote_return = rb->getParams();
+                members.push_back(cur);
+                for (const auto &d : n->dependencies) worklist.push_back(d);
+            }
+        }
+        else if (const auto *tc = dynamic_cast<const MoEOverlayTicketConsumeStage *>(n->stage.get()))
+        {
+            if (tc->params().canonical_route_ticket_storage != nullptr &&
+                canonical_tickets.size() < rocm_rfg::kMaxInlineCanonicalTickets &&
+                (!tc->params().output || tc->params().output == rp.canonical_route_contributions))
+            {
+                canonical_tickets.push_back(tc->params());
+                members.push_back(cur);
+                for (const auto &d : n->dependencies) worklist.push_back(d);
+            }
+        }
+    }
+
+    // Reorder members in topological order (so region validation sees exact original sequence).
+    std::unordered_set<std::string> member_set(members.begin(), members.end());
+    members.clear();
+    for (const auto &name : order)
+    {
+        if (member_set.contains(name))
+            members.push_back(name);
+    }
+    members.push_back(ordered_reduce_name);
+    member_set.insert(ordered_reduce_name);
+
+    // Optional direct downstream SharedExpertGateStage consumer (when directly fed by ordered_reduce with no collective in between).
+    std::optional<SharedExpertGateStage::Params> fused_shared_gate;
+    std::string terminal_name = ordered_reduce_name;
+    const std::string *gate_candidate = nullptr;
+    for (const auto &name : order)
+    {
+        const auto *n = graph.getNode(name);
+        if (!n || n->device != dev || !depends(*n, ordered_reduce_name) || !waveAbsorbable(n)) continue;
+        if (const auto *g = dynamic_cast<const SharedExpertGateStage *>(n->stage.get()))
+        {
+            const auto &gp = g->declaration();
+            if (gp.execution_role == SharedExpertGateStage::ExecutionRole::ReplicatedOwner &&
+                gp.routed_residual == rp.output &&
+                gp.seq_len == rp.seq_len && gp.d_model == rp.d_model &&
+                gp.input != nullptr && gp.shared_output != nullptr &&
+                gp.combined_output != nullptr && gp.gate_inp != nullptr &&
+                gp.gate_inp->native_type() == TensorType::FP32)
+            {
+                if (gate_candidate) { gate_candidate = nullptr; break; }
+                gate_candidate = &name;
+            }
+        }
+    }
+    if (gate_candidate)
+    {
+        // Only absorb SharedExpertGate if no non-member node depends on any intermediate member inside Region 2
+        // except through the fused terminal.
+        const auto *g_node = graph.getNode(*gate_candidate);
+        const auto *g_stage = dynamic_cast<const SharedExpertGateStage *>(g_node->stage.get());
+        fused_shared_gate = g_stage->declaration();
+        members.push_back(*gate_candidate);
+        terminal_name = *gate_candidate;
+    }
+
+    ROCmMappedOverlayReturnFoldGateDeclaration decl{
+        .reduce = rp,
+        .remote_return = remote_return,
+        .canonical_tickets = std::move(canonical_tickets),
+        .shared_gate = fused_shared_gate,
+        .terminal_name = terminal_name,
+    };
+
+    const std::string device_label = dev.toString();
+    try
+    {
+        auto replacement = std::make_unique<ROCmMappedOverlayReturnFoldGateStage>(std::move(decl));
+        if (members.size() == 1u)
+        {
+            reduce_node->stage = std::move(replacement);
+        }
+        else
+        {
+            const auto capture_policy = requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope())
+                ? LocalRegionCapturePolicy::HeterogeneousTicketLocal
+                : (requiresSingleNativeExecutable(graph.nativeCaptureEnvelope())
+                       ? LocalRegionCapturePolicy::WaveAnnotatedLocal
+                       : LocalRegionCapturePolicy::Unannotated);
+            GraphComposer composer(graph);
+            std::vector<GraphNodeRef> member_refs;
+            member_refs.reserve(members.size());
+            for (const auto &name : members)
+                member_refs.push_back(composer.ref(name));
+            (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                .members = std::move(member_refs),
+                .terminal = composer.ref(terminal_name),
+                .replacement = std::move(replacement),
+                .capture_policy = capture_policy,
+            });
+        }
+    }
+    catch (...)
+    {
+        return false;
+    }
+
+    PerfStatsCollector::addCounter("forward_graph",
+        "qfn_rocm_mapped_overlay_return_fold_gate_lowered", 1.0,
+        "setup", device_label,
+        {{"terminal", terminal_name},
+         {"members", std::to_string(members.size())},
+         {"fused_shared_gate", fused_shared_gate.has_value() ? "1" : "0"}});
+    return true;
+#else
+    (void)graph; (void)layer_prefix;
     return false;
 #endif
 }

@@ -1,0 +1,208 @@
+/**
+ * @file ROCmMappedGroupedVerifierHCFFNShard0.hip
+ * @brief Shard 0 specializations (core K-quants & Q8_0) + cold admission & launch bridge
+ *        for the 256-thread single-kernel ROCm mapped Grouped Verifier (M=1..16) HC+FFN megakernel.
+ */
+#include "ROCmMappedGroupedVerifierHCFFNBody.hip.inc"
+#include "backends/rocm/ROCmHardwareMetadata.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "kernels/common/MoEProjectionNumericalContract.h"
+#include "kernels/common/NativeCooperativeKernel.cuh"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
+
+#include <algorithm>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
+
+namespace llaminar2::rocm
+{
+    namespace
+    {
+        ResidentMoEPartitionPolicy makeGroupedOrderedPolicy(int reduction)
+        {
+            const unsigned parts = MoEProjectionNumericalContract::orderedKPartitionsForWidth(reduction);
+            if (parts == 0u || parts > 16u)
+                throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN requires valid ordered K-partition count");
+            const std::uint64_t word = 0x0101010101010101ULL * static_cast<std::uint64_t>(parts);
+            return ResidentMoEPartitionPolicy{word, word, word, word, parts};
+        }
+    } // namespace
+
+    const void *fastMappedGroupedVerifierHCFFNShard0Function(
+        const ResidentMoEFFNExecutionMasks &execution) noexcept
+    {
+        using namespace fast_full_hc_ffn;
+        std::uint8_t g = 0u, d = 0u, s = 0u;
+        bool exp = false;
+        if (!decodeFastKey(execution, g, d, s, exp) || exp)
+            return nullptr;
+
+#define LLAMINAR_FAST_MAPPED_GV_TRIPLE(G, D, S) \
+    if (g == (G) && d == (D) && s == (S)) \
+        return reinterpret_cast<const void *>(&fastMappedGroupedVerifierHCFFNKernel<(G), (D), (S), false>);
+
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(5u, 7u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(5u, 19u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(7u, 19u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(5u, 8u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(7u, 8u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(8u, 19u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(5u, 5u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(7u, 7u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(8u, 8u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(19u, 19u, 19u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(5u, 5u, 5u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(7u, 7u, 7u)
+        LLAMINAR_FAST_MAPPED_GV_TRIPLE(8u, 8u, 8u)
+
+#undef LLAMINAR_FAST_MAPPED_GV_TRIPLE
+        return nullptr;
+    }
+
+    PreparedMappedGroupedVerifierHCFFN prepareMappedGroupedVerifierHCFFN(
+        DeviceId device,
+        MappedGroupedVerifierHCFFNArgs &args,
+        std::uint64_t generation)
+    {
+        if (!device.is_rocm() || !generation || isGraphCaptureActive())
+            throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN requires cold preparation on its exact ROCm device");
+
+        const auto &hc = args.hc;
+        if (!args.scratch ||
+            (hc.has_previous_write && (!hc.prev_write_residual || !hc.prev_write_block || !hc.prev_write_gates)) ||
+            !hc.trunk_out || !hc.norm_gain || !hc.normalized_out ||
+            !hc.raw_down_out || !hc.read_logits_out || !hc.mixed_out ||
+            hc.hidden <= 0 || (hc.hidden & 31) != 0 ||
+            hc.low_rank <= 0 || (hc.low_rank & 31) != 0 ||
+            hc.hc_down.encoding != grouped_verifier::WeightEncoding::NativeQuantised ||
+            hc.hc_up.encoding != grouped_verifier::WeightEncoding::NativeQuantised ||
+            args.row_capacity < 1 || args.row_capacity > grouped_verifier::kMaxRows ||
+            !args.runtime || !args.router_weights ||
+            !args.router_indices || !args.router_weights_output ||
+            !args.route_contributions || !args.shared_output ||
+            args.experts <= 0 || args.top_k <= 0 || args.top_k > 16 ||
+            args.routed_columns <= 0 || args.shared_columns <= 0 ||
+            (args.routed_columns & 31) != 0 || (args.shared_columns & 31) != 0)
+        {
+            throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN requires valid aligned M=1..16 operands");
+        }
+
+        const std::size_t required_scratch = mappedGroupedVerifierHCFFNScratchBytes(
+            args.row_capacity, hc.hidden, hc.low_rank, args.experts, args.top_k,
+            args.routed_columns, args.shared_columns);
+        if (args.scratch_bytes < required_scratch)
+            throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN scratch bank is undersized");
+
+        args.routed_gate_policy = makeGroupedOrderedPolicy(hc.hidden);
+        args.routed_down_policy = makeGroupedOrderedPolicy(args.routed_columns);
+        args.shared_gate_policy = makeGroupedOrderedPolicy(hc.hidden);
+        args.shared_down_policy = makeGroupedOrderedPolicy(args.shared_columns);
+
+        const std::uint8_t hc_dn_cb = hc.hc_down.quantised.codebook_id;
+        const std::uint8_t hc_up_cb = hc.hc_up.quantised.codebook_id;
+        const bool hc_is_q8 = (hc_dn_cb == 19u && hc_up_cb == 19u);
+        const bool ffn_has_iq4nl =
+            ((args.execution.routed_gate | args.execution.routed_down | args.execution.shared_gate) &
+             (std::uint32_t{1} << 4u)) != 0u;
+        const bool hc_specialized_ok = hc_is_q8 || (hc_dn_cb == 4u && hc_up_cb == 4u && ffn_has_iq4nl);
+        const void *kernel_fn = hc_specialized_ok
+            ? fastMappedGroupedVerifierHCFFNKernelFunction(args.execution)
+            : fastMappedGroupedVerifierHCFFNCompatFunction(args.execution);
+        if (!kernel_fn)
+            throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN has no compiled kernel for execution masks");
+        const bool is_compat = isFastMappedGroupedVerifierHCFFNCompatFunction(kernel_fn);
+        if (is_compat)
+        {
+            const auto &exec = args.execution;
+            std::ostringstream mask_oss;
+            mask_oss << std::hex << "0x" << exec.routed_gate << "/0x" << exec.routed_down
+                     << "/0x" << exec.shared_gate << "/0x" << exec.shared_down;
+            LOG_WARN("[ROCmMappedGroupedVerifierHCFFN] Slow compatibility-layer codebook dispatch on ROCm:"
+                     << device.ordinal << " (masks routed_gate/routed_down/shared_gate/shared_down="
+                     << mask_oss.str() << ").");
+            PerfStatsCollector::Tags tags;
+            tags.emplace("masks", mask_oss.str());
+            tags.emplace("path", "mapped_grouped_compat_dynamic");
+            PerfStatsCollector::addCounter(
+                "forward_graph", "rocm_hcffn_compat_codebook_dispatches", 1.0, "prepare",
+                "ROCm:" + std::to_string(device.ordinal), std::move(tags));
+        }
+
+        const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
+        constexpr std::size_t static_lds_cap = sizeof(fast_full_hc_ffn::FastMappedGroupedVerifierShared);
+        if (hardware.compute_units <= 0 || hardware.lds_per_block <= static_lds_cap)
+            throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN exceeds device LDS capacity");
+        const std::size_t max_dynamic = (hardware.lds_per_block - static_lds_cap) & ~std::size_t(15u);
+
+        const std::size_t H = static_cast<std::size_t>(hc.hidden);
+        const std::size_t F = static_cast<std::size_t>(args.routed_columns);
+        const std::size_t S = static_cast<std::size_t>(args.shared_columns);
+        // HC prefix needs up to 512 * 10 * 4 = 20,480 B (and 256 + H floats for BranchRMSNorm).
+        const std::size_t hc_lds_bytes = std::max<std::size_t>(20480u, ((256u + H) * sizeof(float) + 15u) & ~std::size_t(15u));
+        const std::size_t h2_bytes = ((H * 2u) + 15u) & ~std::size_t(15u);
+        const std::size_t hidden_q8_bytes = (H / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48);
+        const std::size_t down_q8_bytes = (std::max(F, S) / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48);
+        const std::size_t dynamic_bytes = std::max({hc_lds_bytes, h2_bytes, hidden_q8_bytes, down_q8_bytes});
+        if (!dynamic_bytes || dynamic_bytes > max_dynamic || (dynamic_bytes & 15u))
+            throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN dynamic LDS exceeds device capacity");
+
+        NativeEmbeddingIQTables iq_tables{};
+        if (!rocmNativeEmbeddingIQTableView(device.ordinal, &iq_tables))
+            throw std::runtime_error("ROCm mapped grouped verifier HC/FFN could not resolve cold IQ grid addresses");
+        args.iq_tables = iq_tables;
+
+        const unsigned cus = static_cast<unsigned>(hardware.compute_units);
+        const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
+            cus > 8u ? 6u : (cus > 4u ? 4u : 0u));
+
+        const auto adm = NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
+            device, kernel_fn, 256u, dynamic_bytes, generation,
+            NativeResidentLaunchPolicy::Ordinary, co_residency);
+        if (adm.resources().private_bytes != 0u)
+            throw std::logic_error("ROCm mapped grouped verifier HC/FFN requires zero-spill resident kernels");
+
+        const unsigned max_resident = std::min(adm.maximumGrid(), adm.availableProcessors() * 2u);
+        const unsigned grid = std::max(1u, std::min(max_resident, 128u));
+
+        PreparedMappedGroupedVerifierHCFFN out{};
+        out.device = device;
+        out.generation = generation;
+        out.kernel_fn = kernel_fn;
+        out.grid = grid;
+        out.dynamic_bytes = static_cast<unsigned>(dynamic_bytes);
+        out.resources = adm.resources();
+        out.iq_tables = iq_tables;
+        out.is_compat = is_compat;
+        return out;
+    }
+
+    void launchMappedGroupedVerifierHCFFN(
+        const PreparedMappedGroupedVerifierHCFFN &program,
+        const MappedGroupedVerifierHCFFNArgs &args,
+        void *stream,
+        std::uint64_t generation)
+    {
+        if (!program.kernel_fn || !program.grid || generation != program.generation || !stream ||
+            stream == hipStreamLegacy || stream == hipStreamPerThread)
+        {
+            throw std::logic_error("ROCm mapped grouped verifier HC/FFN launch contract or stream is invalid");
+        }
+        auto hip_stream = static_cast<hipStream_t>(stream);
+        MappedGroupedVerifierHCFFNArgs copy = args;
+        copy.iq_tables = program.iq_tables;
+        void *argv[]{&copy};
+        const hipError_t status = hipLaunchKernel(
+            program.kernel_fn, dim3(program.grid), dim3(256u),
+            argv, program.dynamic_bytes, hip_stream);
+        if (status != hipSuccess)
+        {
+            throw std::runtime_error(
+                std::string("ROCm mapped grouped verifier HC/FFN launch failed: ") + hipGetErrorString(status));
+        }
+    }
+
+} // namespace llaminar2::rocm

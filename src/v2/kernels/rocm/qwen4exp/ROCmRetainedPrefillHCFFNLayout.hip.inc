@@ -31,6 +31,7 @@
 #include "kernels/common/DeviceFP32NumericalContract.h"
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "kernels/common/GPUHCDownPublication.cuh"
+#include "kernels/common/MoEIntermediateShardRowExecution.h"
 #include "kernels/common/NativeQuantisedScaleLoad.h"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
 #include "kernels/rocm/common/ROCmSignedDot4.h"

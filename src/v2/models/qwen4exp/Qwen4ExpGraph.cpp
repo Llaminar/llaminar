@@ -127,19 +127,40 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
                 }
             }
             bool lowered_post = false;
+            bool lowered_mapped_post = false;
             if (trimmed_terminal_m1)
             {
-                lowerRetainedM1HCFFNMainInference(graph, composition.attention_terminal);
-                lowered_post = true;
+                if (lowerROCmMappedRetainedGroupedVerifierHCFFN(graph, composition.attention_terminal))
+                {
+                    (void)lowerROCmMappedOverlayReturnFoldGate(graph, layer_prefix);
+                    lowered_post = true;
+                    lowered_mapped_post = true;
+                }
+                else
+                {
+                    lowerRetainedM1HCFFNMainInference(graph, composition.attention_terminal);
+                    lowered_post = true;
+                }
             }
             else
             {
                 lowered_post = lowerROCmRetainedPrefillHCFFN(graph, composition.attention_terminal);
+                if (!lowered_post)
+                {
+                    lowered_post = lowerROCmMappedRetainedPrefillHCFFN(graph, composition.attention_terminal);
+                    if (lowered_post)
+                    {
+                        lowered_mapped_post = true;
+                        (void)lowerROCmMappedOverlayReturnFoldGate(graph, layer_prefix);
+                    }
+                }
             }
             if (!lowered_pre)
                 (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
             if (!lowered_post)
                 (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+            if (lowered_pre && lowered_mapped_post)
+                graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
             return;
         }
 #endif
@@ -228,11 +249,23 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
                 "layer" + std::to_string(composition.layer) + "_",
                 composition.input_boundary);
         }
-        const bool lowered_post = lowerROCmGroupedVerifierHCFFN(graph, composition.attention_terminal);
+        bool lowered_post = lowerROCmGroupedVerifierHCFFN(graph, composition.attention_terminal);
+        bool lowered_mapped_post = false;
+        if (!lowered_post)
+        {
+            lowered_post = lowerROCmMappedRetainedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+            if (lowered_post)
+            {
+                lowered_mapped_post = true;
+                (void)lowerROCmMappedOverlayReturnFoldGate(graph, "layer" + std::to_string(composition.layer) + "_");
+            }
+        }
         if (!lowered_pre)
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
         if (!lowered_post)
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        if (lowered_pre && lowered_mapped_post)
+            graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
         return;
     }
 #endif

@@ -1,0 +1,184 @@
+/**
+ * @file ROCmMappedOverlayReturnFoldGate.h
+ * @brief Persistent cooperative ROCm Region-2 Return + Peer Sparse Fold + SharedGate megakernel ABI.
+ *
+ * Collapses the entire post-return mapped-overlay completion chain into ONE
+ * O(1)-in-lanes persistent cooperative HIP kernel per layer across M=1..512:
+ *   - 0..L mapped remote GPU return lanes (timeline wait + validate + materialize
+ *     in FP32 or FixedPoint32Adaptive16 + final-stage native retirement)
+ *   - 0..T colocated CPU canonical-route return tickets (await + materialize +
+ *     acknowledge in FP32 or FixedPoint32Adaptive16)
+ *   - 0..P node-local continuation peer sparse lanes (acquire + stage + validate
+ *     + exact ascending 0..top_k-1 FP32 / ContinuationCohort / FixedPoint32 fold
+ *     + release-acknowledge)
+ *   - Optional fused SharedExpertGate (exact 256-lane `gateValue256` +
+ *     `device_fp32_contract::multiply/add` -> `combined_output`)
+ *
+ * Also exposes:
+ *   - `launchROCmMappedOverlayBeginOriginalInvocationBatch`: 1-kernel Stage-0
+ *     rearm across all remote mapped lanes (O(1) across 48 layers).
+ *   - `launchROCmMappedOverlayDispatchPackBatch`: 1-kernel O(1)-in-lanes
+ *     cooperative multi-lane mapped dispatch pack + release for ROCm -> CUDA.
+ *   - `prepareROCmMappedOverlayPeerPublish` / `launchROCmMappedOverlayPeerPublish`:
+ *     1-kernel cooperative NonRootParticipant peer sparse route publish
+ *     (collapsing begin + payload + finish from 3 kernels/layer to 1).
+ */
+#pragma once
+
+#include "backends/DeviceId.h"
+#include "execution/moe/MoEOverlayActivationPacketABI.h"
+#include "execution/moe/MoEOverlayNativeInvocationABI.h"
+#include "execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace llaminar2::rocm::mapped_overlay_return_fold_gate
+{
+    inline constexpr std::uint32_t kMaxInlineCanonicalTickets = 8u;
+    inline constexpr std::size_t kBarrierStateBytes = 512u; ///< 16 phases * 4 uint32 words + margin.
+
+    /** @brief Frozen invocation for ONE O(1)-in-lanes ROCm Region-2 ReturnFoldGate layer. */
+    struct MappedOverlayReturnFoldGateInvocation
+    {
+        // Geometry & live row authority
+        std::uint32_t physical_rows = 0u;
+        const std::int32_t *live_rows = nullptr; ///< Optional device live-row scalar (for SharedGate).
+        std::uint32_t top_k = 0u;
+        std::uint32_t d_model = 0u;
+
+        // 0..L mapped remote GPU return lanes (device array of MoEOverlayActivationSingleRowReturnConsumeLaunch
+        // carrying both `packet` and `acquire` timeline binding, valid for M=1..512!)
+        const MoEOverlayActivationSingleRowReturnConsumeLaunch *remote_lanes = nullptr;
+        std::int32_t *remote_lane_valid = nullptr;
+        std::uint32_t remote_lane_count = 0u;
+        bool retire_remote_lanes_on_final_stage = false;
+
+        // 0..T colocated CPU canonical-route return tickets (inline fixed array <= 8)
+        MoEOverlayCanonicalRouteTicketConsumeLaunch canonical_tickets[kMaxInlineCanonicalTickets]{};
+        std::uint32_t canonical_ticket_count = 0u;
+
+        // 0..P node-local continuation peer sparse lanes (RootOwner)
+        const MoENodeLocalRoutePeerDeviceBinding *peers = nullptr;
+        std::uint32_t peer_count = 0u;
+        MoEDomainRouteAssignmentLedger domain_assignment{};
+        MoEExternalCanonicalRouteSource external_route_source =
+            MoEExternalCanonicalRouteSource::Unspecified;
+        std::int32_t root_participant = -1;
+        MoENodeLocalRouteOwnership ownership =
+            MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        const float *cohort_route_weights = nullptr;
+        std::uint32_t cohort_route_capacity = 0u;
+        MoENodeLocalRoutePayloadPrecision payload_precision =
+            MoENodeLocalRoutePayloadPrecision::FP32;
+        std::int32_t *validation_status = nullptr;
+
+        // Canonical bank & routed fold output
+        float *canonical_route_contributions = nullptr; ///< [physical_rows, top_k, d_model]
+        float *routed_output = nullptr;                 ///< [physical_rows, d_model]
+
+        // Optional fused SharedExpertGate (when adjacent after ordered_reduce, e.g. ROCm -> CUDA)
+        bool fuse_shared_expert_gate = false;
+        const float *shared_gate_input = nullptr;       ///< [physical_rows, d_model] normalized hidden
+        const float *shared_gate_weights = nullptr;     ///< [d_model] FP32 gate_inp
+        float *shared_output = nullptr;                 ///< [physical_rows, d_model] gated in-place
+        float *combined_output = nullptr;               ///< [physical_rows, d_model] routed + gated shared
+
+        // Persistent zero-initialized barrier words (>= kBarrierStateBytes)
+        std::uint32_t *barrier_state = nullptr;
+    };
+
+    /** @brief Prepared cold launch admission for Region-2 ReturnFoldGate. */
+    struct MappedOverlayReturnFoldGateAdmission
+    {
+        DeviceId device = DeviceId::invalid();
+        std::uint64_t generation = 0u;
+        MappedOverlayReturnFoldGateInvocation invocation{};
+        unsigned grid_blocks = 0u;
+        unsigned block_threads = 256u;
+    };
+
+    /** @brief Prepared cold launch admission for NonRootParticipant 1-kernel peer sparse publish. */
+    struct MappedOverlayPeerPublishAdmission
+    {
+        DeviceId device = DeviceId::invalid();
+        std::uint64_t generation = 0u;
+        MoENodeLocalRoutePublishLaunch launch{};
+        std::uint32_t *barrier_state = nullptr;
+        unsigned grid_blocks = 0u;
+        unsigned block_threads = 256u;
+    };
+
+    /** @brief Frozen multi-lane mapped dispatch batch descriptor (1-kernel O(1) in L). */
+    struct MappedOverlayDispatchBatchLane
+    {
+        MoEOverlayActivationDispatchPackLaunch pack{};
+        MoEOverlayActivationTimelinePublishDeviceBinding publish{};
+        MoEOverlayActivationTimelineWaitDeviceBinding stage0_admission_wait{};
+        bool wait_stage0_admission = false;
+    };
+
+    /** @brief Prepared cold launch admission for 1-kernel O(1)-in-lanes dispatch pack batch. */
+    struct MappedOverlayDispatchBatchAdmission
+    {
+        DeviceId device = DeviceId::invalid();
+        std::uint64_t generation = 0u;
+        const MappedOverlayDispatchBatchLane *lanes = nullptr;
+        std::uint32_t lane_count = 0u;
+        std::uint32_t physical_rows = 0u;
+        std::uint32_t *barrier_state = nullptr;
+        unsigned grid_blocks = 0u;
+        unsigned block_threads = 256u;
+    };
+
+    /** @brief Admit and size the Region-2 ReturnFoldGate cooperative megakernel cold. */
+    MappedOverlayReturnFoldGateAdmission prepareROCmMappedOverlayReturnFoldGate(
+        DeviceId device,
+        const MappedOverlayReturnFoldGateInvocation &invocation,
+        std::uint64_t workspace_generation);
+
+    /** @brief Launch the prepared Region-2 ReturnFoldGate megakernel on an exact non-null stream. */
+    void launchROCmMappedOverlayReturnFoldGate(
+        const MappedOverlayReturnFoldGateAdmission &admission,
+        void *stream,
+        std::uint64_t workspace_generation);
+
+    /** @brief Admit and size the 1-kernel NonRootParticipant peer sparse publish megakernel cold. */
+    MappedOverlayPeerPublishAdmission prepareROCmMappedOverlayPeerPublish(
+        DeviceId device,
+        const MoENodeLocalRoutePublishLaunch &launch,
+        std::uint32_t *barrier_state,
+        std::uint64_t workspace_generation);
+
+    /** @brief Launch the prepared 1-kernel NonRootParticipant peer sparse publish megakernel. */
+    void launchROCmMappedOverlayPeerPublish(
+        const MappedOverlayPeerPublishAdmission &admission,
+        void *stream,
+        std::uint64_t workspace_generation);
+
+    /** @brief Admit and size the 1-kernel O(1)-in-lanes mapped dispatch pack batch megakernel cold. */
+    MappedOverlayDispatchBatchAdmission prepareROCmMappedOverlayDispatchPackBatch(
+        DeviceId device,
+        const MappedOverlayDispatchBatchLane *lanes,
+        std::uint32_t lane_count,
+        std::uint32_t physical_rows,
+        std::uint32_t *barrier_state,
+        std::uint64_t workspace_generation);
+
+    /** @brief Launch the prepared 1-kernel O(1)-in-lanes mapped dispatch pack batch megakernel. */
+    void launchROCmMappedOverlayDispatchPackBatch(
+        const MappedOverlayDispatchBatchAdmission &admission,
+        void *stream,
+        std::uint64_t workspace_generation);
+
+    /**
+     * @brief Launch 1-kernel Stage-0 batch rearm across all remote mapped lanes.
+     * @param device_launches Device pointer to @p lane_count `MoEOverlayOriginalNativeBeginLaunch` items.
+     */
+    bool launchROCmMappedOverlayBeginOriginalInvocationBatch(
+        const MoEOverlayOriginalNativeBeginLaunch *device_launches,
+        std::uint32_t lane_count,
+        int device_ordinal,
+        void *stream);
+
+} // namespace llaminar2::rocm::mapped_overlay_return_fold_gate

@@ -914,8 +914,16 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQc.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard2.hip
         kernels/rocm/gemm/ROCmFastMappedHCFFNPrefix.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard0.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard1.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2a.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2b.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard3.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard0.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard1.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard0.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard1.hip
+        kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.hip
         kernels/rocm/moe/ROCmMoEOverlayActivationPacketKernels.hip # Device-owned node-local sparse activation packets
         kernels/rocm/moe/ROCmMoEOverlayDeviceControllerKernels.hip # Node-local sole-controller lifecycle
         backends/rocm/PlanningGPUClockMarker.hip # Bounded startup fixed-clock timing

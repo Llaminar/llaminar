@@ -297,6 +297,27 @@ namespace llaminar2
         /** @return Whether this GPU ticket owns a complete mapped publication edge. */
         bool hasCapturedPublicationContract() const noexcept;
 
+        /** @brief Immutable device aliases for zero-node inline megakernel ticket publication. */
+        struct CapturedDeviceAliases
+        {
+            std::int32_t *logical_row_count = nullptr;
+            std::uint64_t *residency_epoch = nullptr;
+            const std::uint64_t *captured_request_epoch = nullptr;
+            float *routing_indices = nullptr;
+            float *routing_weights = nullptr;
+            float *hidden_rows = nullptr;
+            std::uint64_t *publication_signal = nullptr;
+
+            [[nodiscard]] bool valid() const noexcept
+            {
+                return routing_indices != nullptr && routing_weights != nullptr &&
+                       hidden_rows != nullptr && publication_signal != nullptr;
+            }
+        };
+
+        /** @return Immutable mapped device aliases for this ticket's source GPU (invalid if unbound). */
+        [[nodiscard]] CapturedDeviceAliases capturedDeviceAliases() const noexcept;
+
     private:
         /** Borrowed from the model-owned runtime table; it outlives every captured replay. */
         const DeviceMoEOverlayEpochTicket *captured_request_epoch_ = nullptr;

@@ -346,6 +346,97 @@
         return &durable[bank];
     }
 
+    /** @brief Publish device runtime route assignment/weights for mapped continuation reducers. */
+    __device__ __forceinline__ void phase4bPublishMappedRuntimeRoutes(
+        const PrefillHCFFNInvocation &inv,
+        int live_rows) noexcept
+    {
+        DeviceMoELayerRuntime *rt = inv.runtime_layer;
+        if (!rt)
+            return;
+        const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(rt);
+        const unsigned total_slots = static_cast<unsigned>(inv.row_capacity * inv.top_k);
+        const unsigned live_slots = static_cast<unsigned>(live_rows * inv.top_k);
+        const unsigned global_tid =
+            static_cast<unsigned>(blockIdx.x) * static_cast<unsigned>(kThreads) +
+            static_cast<unsigned>(freshTid());
+        const unsigned global_stride =
+            static_cast<unsigned>(gridDim.x) * static_cast<unsigned>(kThreads);
+
+        for (unsigned slot = global_tid; slot < total_slots; slot += global_stride)
+        {
+            if (slot >= live_slots || !bank)
+            {
+                if (rt->route_expert_ids) rt->route_expert_ids[slot] = -1;
+                if (rt->route_weights) rt->route_weights[slot] = 0.0f;
+                if (rt->route_participant_ids) rt->route_participant_ids[slot] = -1;
+                continue;
+            }
+            const int eid = static_cast<int>(inv.routing_indices_out[slot]);
+            const float w = inv.routing_weights_out[slot];
+            int participant_id = -1;
+            bool local_ok = false;
+            if (eid >= 0 && eid < inv.num_experts)
+            {
+                if (inv.mapped_intermediate_shard_runtime)
+                {
+                    const auto sel = selectMoEIntermediateShardRow(
+                        rt->intermediate_shard, *bank, eid, static_cast<int>(rt->participant_id));
+                    participant_id = sel.participant;
+                    local_ok = (sel.disposition == MoEIntermediateShardRowDisposition::Local);
+                }
+                else
+                {
+                    participant_id = bank->experts[eid].owner_participant;
+                    local_ok = (participant_id == static_cast<int>(rt->participant_id)) &&
+                               (bank->local_compute_mask[eid] != 0u);
+                }
+            }
+            if (rt->route_expert_ids) rt->route_expert_ids[slot] = eid;
+            if (rt->route_weights) rt->route_weights[slot] = local_ok ? w : 0.0f;
+            if (rt->route_participant_ids) rt->route_participant_ids[slot] = participant_id;
+        }
+    }
+
+    /** @brief Zero unowned/remote route_partials slots and inactive padded rows in mapped mode. */
+    __device__ __forceinline__ void phase9MappedFinalize(
+        const PrefillHCFFNInvocation &inv,
+        int live_rows,
+        const uint8_t *__restrict__ local_mask) noexcept
+    {
+        using f32x4 = float __attribute__((ext_vector_type(4)));
+        const int tid = freshTid();
+        const int vh = inv.hidden >> 2;
+        auto *rp4 = reinterpret_cast<f32x4 *>(inv.route_partials);
+        auto *sh4 = reinterpret_cast<f32x4 *>(inv.shared_output);
+        const int total_slots = inv.row_capacity * inv.top_k;
+        const int live_slots = live_rows * inv.top_k;
+
+        for (int slot = static_cast<int>(blockIdx.x); slot < total_slots; slot += static_cast<int>(gridDim.x))
+        {
+            bool zero_slot = (slot >= live_slots);
+            if (!zero_slot && local_mask)
+            {
+                const int eid = static_cast<int>(inv.routing_indices_out[slot]);
+                zero_slot = (eid < 0 || eid >= inv.num_experts || local_mask[eid] == 0u);
+            }
+            if (!zero_slot)
+                continue;
+            f32x4 *dst = rp4 + static_cast<unsigned>(slot * vh);
+            for (int i = tid; i < vh; i += kThreads)
+                __builtin_nontemporal_store(f32x4{0.0f, 0.0f, 0.0f, 0.0f}, &dst[i]);
+        }
+
+        for (int row = live_rows + static_cast<int>(blockIdx.x);
+             row < inv.row_capacity;
+             row += static_cast<int>(gridDim.x))
+        {
+            f32x4 *dst = sh4 + static_cast<unsigned>(row * vh);
+            for (int i = tid; i < vh; i += kThreads)
+                __builtin_nontemporal_store(f32x4{0.0f, 0.0f, 0.0f, 0.0f}, &dst[i]);
+        }
+    }
+
     // =========================================================================
     // Main Persistent Cooperative Megakernel Entry Point
     // =========================================================================
@@ -360,24 +451,27 @@
         __shared__ PrefillHCFFNShared smem;
         const int raw_live = inv.live_rows ? __builtin_amdgcn_readfirstlane(*inv.live_rows) : inv.row_capacity;
         const int live_rows = __builtin_amdgcn_readfirstlane(max(0, min(inv.row_capacity, raw_live)));
-        if (live_rows <= 0)
+        if (live_rows <= 0 && !inv.mapped_route_slots_mode)
             return;
 
         auto sp = [&](int idx) __attribute__((always_inline)) -> std::uint8_t * {
             return static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[idx];
         };
-
-        // Phase 1: HC Write + BranchRMSNorm + SingleQ8 + FP32 Injection Partials
-        auto *inj_partials = reinterpret_cast<float *>(sp(kOffInjPartials));
-        auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.row_capacity) * 16u;
-        auto *shared_gate_sc = reinterpret_cast<float *>(sp(kOffSharedGateSc));
-        auto *gdot_partials = shared_gate_sc + static_cast<std::size_t>(inv.row_capacity);
         constexpr bool kAllowIQ4NLHC =
 #if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
             (!GeneralCodebooks && GateUpCB == 4 && DownCB == 4);
 #else
             false;
 #endif
+
+        if (live_rows > 0)
+        {
+
+        // Phase 1: HC Write + BranchRMSNorm + SingleQ8 + FP32 Injection Partials
+        auto *inj_partials = reinterpret_cast<float *>(sp(kOffInjPartials));
+        auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.row_capacity) * 16u;
+        auto *shared_gate_sc = reinterpret_cast<float *>(sp(kOffSharedGateSc));
+        auto *gdot_partials = shared_gate_sc + static_cast<std::size_t>(inv.row_capacity);
         const bool use_fused_p3 = (!GeneralCodebooks || inv.hc_up.quantised.codebook_id == 19) && ((inv.hidden & 63) == 0);
         // Phase 1b reads FP32 hc_normalized_out for FP16/BF16 injection weights on every shard
         // (specialized and universal alike), so never suppress normalized-row publication for them.
@@ -774,7 +868,21 @@
                 reinterpret_cast<float *>(sp(kOffSharedActScales)));
         }
         prefillGridSync<6u>(inv.scratch);
+        }
 
+        if (inv.mapped_route_slots_mode)
+        {
+            phase4bPublishMappedRuntimeRoutes(inv, live_rows);
+            if (inv.mapped_ticket_publish.valid())
+            {
+                rocm::mapped_overlay_device::cooperativePublishMappedDispatchTicket(
+                    inv.mapped_ticket_publish, live_rows,
+                    [&]() { prefillGridSync<12u>(inv.scratch); });
+            }
+        }
+
+        if (live_rows > 0)
+        {
         // Phase 4c + Shared Down in parallel: CTA 0 builds compact directory while CTAs 1..179 compute Shared Down!
         //   Shifting Shared Down tile_begin=1 gives CTA 0 one fewer tile so phase4c is 100% hidden behind Shared Down!
         {
@@ -960,14 +1068,23 @@
 #endif
         }
         prefillGridSync<11u>(inv.scratch);
+        }
 
-        // Phase 9: Deterministic RouteFold (0..top_k-1) + SharedGateAdd -> routed_out & combined_out
+        // Phase 9: Deterministic RouteFold (0..top_k-1) + SharedGateAdd (or Mapped Finalize)
         {
-            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const DeviceMoEPlacementBank *bank =
+                live_rows > 0 ? resolveRuntimePlacementBank(inv.runtime_layer) : nullptr;
             const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
-            phase9FoldAndSharedGateAdd(
-                inv, smem, live_rows, local_mask,
-                reinterpret_cast<const float *>(sp(kOffSharedGateSc)));
+            if (inv.mapped_route_slots_mode)
+            {
+                phase9MappedFinalize(inv, live_rows, local_mask);
+            }
+            else
+            {
+                phase9FoldAndSharedGateAdd(
+                    inv, smem, live_rows, local_mask,
+                    reinterpret_cast<const float *>(sp(kOffSharedGateSc)));
+            }
         }
     }
 

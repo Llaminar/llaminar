@@ -394,6 +394,43 @@ namespace llaminar2
                 (alignof(std::uint64_t) - 1u)) == 0u;
     }
 
+    MoEOverlayDispatchTicketStorage::CapturedDeviceAliases
+    MoEOverlayDispatchTicketStorage::capturedDeviceAliases() const noexcept
+    {
+        CapturedDeviceAliases out{};
+        if (!hasCapturedPublicationContract() || !allocation_ || !ticket_.header ||
+            !ticket_.routing_indices_fp32 || !ticket_.routing_weights_fp32 || !ticket_.hidden_rows_fp32)
+        {
+            return out;
+        }
+        auto *const payload_dev = static_cast<std::uint8_t *>(payload_region_->deviceAlias(source_device_));
+        auto *const pub_dev = static_cast<std::uint64_t *>(publication_region_->deviceAlias(source_device_));
+        if (!payload_dev || !pub_dev)
+            return out;
+        const auto base = reinterpret_cast<std::uintptr_t>(allocation_);
+        const auto aliasAt = [&](const void *host_ptr, size_t bytes) -> std::uint8_t * {
+            const auto target = reinterpret_cast<std::uintptr_t>(host_ptr);
+            if (target < base || target - base > allocation_bytes_ ||
+                bytes > allocation_bytes_ - static_cast<size_t>(target - base))
+                return nullptr;
+            return payload_dev + static_cast<size_t>(target - base);
+        };
+        const size_t route_bytes =
+            static_cast<size_t>(bucket_rows_) * static_cast<size_t>(top_k_) * sizeof(float);
+        const size_t hidden_bytes =
+            static_cast<size_t>(bucket_rows_) * static_cast<size_t>(d_model_) * sizeof(float);
+        out.logical_row_count = reinterpret_cast<std::int32_t *>(
+            aliasAt(&ticket_.header->logical_row_count, sizeof(ticket_.header->logical_row_count)));
+        out.residency_epoch = reinterpret_cast<std::uint64_t *>(
+            aliasAt(&ticket_.header->residency_epoch, sizeof(ticket_.header->residency_epoch)));
+        out.captured_request_epoch = captured_request_epoch_ ? &captured_request_epoch_->epoch : nullptr;
+        out.routing_indices = reinterpret_cast<float *>(aliasAt(ticket_.routing_indices_fp32, route_bytes));
+        out.routing_weights = reinterpret_cast<float *>(aliasAt(ticket_.routing_weights_fp32, route_bytes));
+        out.hidden_rows = reinterpret_cast<float *>(aliasAt(ticket_.hidden_rows_fp32, hidden_bytes));
+        out.publication_signal = pub_dev;
+        return out;
+    }
+
     bool MoEOverlayDispatchTicketStorage::enqueueCapturedPayload(
         const CapturedDevicePayload &payload,
         void *stream,

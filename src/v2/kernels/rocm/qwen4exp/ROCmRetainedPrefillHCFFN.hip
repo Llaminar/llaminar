@@ -136,9 +136,15 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
     if (!invocation.trunk_out || !invocation.hc_norm_gain || !invocation.hc_normalized_out ||
         !invocation.hc_activated_down_out || !invocation.hc_read_logits_out ||
         !invocation.hc_mixed_out || !invocation.routing_indices_out ||
-        !invocation.routing_weights_out || !invocation.shared_gate_inp ||
-        !invocation.shared_output || !invocation.route_partials || !invocation.combined_out ||
-        !invocation.scratch)
+        !invocation.routing_weights_out || !invocation.shared_output ||
+        !invocation.route_partials || !invocation.scratch)
+        return hipErrorInvalidValue;
+    if (!invocation.mapped_route_slots_mode &&
+        (!invocation.shared_gate_inp || !invocation.combined_out))
+        return hipErrorInvalidValue;
+    if (invocation.mapped_route_slots_mode &&
+        (invocation.hc_mixed_internal_fp16 || invocation.route_partials_internal_fp16 ||
+         !invocation.runtime_layer))
         return hipErrorInvalidValue;
 
     if (invocation.has_previous_write &&

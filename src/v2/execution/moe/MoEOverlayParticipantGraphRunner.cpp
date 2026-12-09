@@ -2693,13 +2693,21 @@ namespace llaminar2
                         target_device);
                     std::shared_ptr<TensorBase> rocm_follower_scratch;
 #ifdef HAVE_ROCM
-                    if (physical_rows == 1 && target_device.is_rocm() &&
+                    if (physical_rows >= 1 &&
+                        physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
+                        target_device.is_rocm() &&
                         (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
-                        top_k > 0 && top_k <= 16)
+                        top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK)
                     {
-                        const std::size_t scratch_bytes =
+                        const int max_grouped_rows = std::max(
+                            physical_rows,
+                            std::min(rocm::kMaxMappedFollowerGroupedRows,
+                                     config_.max_graph_activation_rows));
+                        const std::size_t scratch_bytes = std::max(
                             rocm::MappedFollowerScratchLayout::totalBytes(
-                                d_model, top_k, expert_intermediate);
+                                d_model, top_k, expert_intermediate),
+                            rocm::MappedFollowerGroupedScratchLayout::totalBytes(
+                                max_grouped_rows, d_model, top_k, expert_intermediate));
                         const std::size_t scratch_words =
                             (scratch_bytes + sizeof(std::int32_t) - 1u) /
                             sizeof(std::int32_t);
@@ -3056,10 +3064,13 @@ namespace llaminar2
 #ifdef HAVE_ROCM
                         if (rocm_follower_scratch && hasActiveMask(expert_mask))
                         {
-                            const auto single_payload = lane.dispatchPayload(1);
-                            if (single_payload.valid() &&
-                                single_payload.selection.physical_rows == 1 &&
-                                single_payload.selection.usesCompactRows())
+                            const auto mapped_payload = lane.dispatchPayload(physical_rows);
+                            if (mapped_payload.valid() &&
+                                mapped_payload.selection.physical_rows == physical_rows &&
+                                (physical_rows == 1
+                                     ? mapped_payload.selection.usesCompactRows()
+                                     : (physical_rows >= 2 &&
+                                        physical_rows <= rocm::kMaxMappedFollowerGroupedRows)))
                             {
                                 bool all_native = true;
                                 std::uint32_t gate_mask = 0u;
@@ -3083,8 +3094,10 @@ namespace llaminar2
                                                  (std::uint32_t{1u} << desc.up.codebook_id);
                                     down_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
                                 }
-                                if (all_native &&
-                                    rocm::fastMappedFollowerMoEKernelFunction(gate_mask, down_mask) != nullptr)
+                                const bool has_fused_kernel = physical_rows == 1
+                                    ? (rocm::fastMappedFollowerMoEKernelFunction(gate_mask, down_mask) != nullptr)
+                                    : (rocm::fastMappedFollowerMoEGroupedKernelFunction(gate_mask, down_mask) != nullptr);
+                                if (all_native && has_fused_kernel)
                                 {
                                     const std::string fused_name =
                                         stem + "_fused_mapped_follower";
@@ -3106,6 +3119,7 @@ namespace llaminar2
                                     fused_params.routing_indices = tensor_family->routing_indices.get();
                                     fused_params.routing_weights = tensor_family->routing_weights.get();
                                     fused_params.local_canonical_route_contributions = canonical_routes.get();
+                                    fused_params.physical_rows = physical_rows;
                                     fused_params.d_model = d_model;
                                     fused_params.expert_intermediate = expert_intermediate;
                                     fused_params.num_experts = num_experts;

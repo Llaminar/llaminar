@@ -102,6 +102,35 @@ if(TARGET v2_integration_rocm_retained_prefill_codebook_replay)
     endif()
 endif()
 
+add_executable(v2_unit_rocm_tiered_overlay_megakernel_dispatch
+    unit/moe/Test__ROCmTieredOverlayMegakernelDispatch.cpp)
+if(TARGET v2_unit_rocm_tiered_overlay_megakernel_dispatch)
+    target_link_libraries(v2_unit_rocm_tiered_overlay_megakernel_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    add_v2_test(V2_Unit_ROCmTieredOverlayMegakernelDispatch
+        COMMAND $<TARGET_FILE:v2_unit_rocm_tiered_overlay_megakernel_dispatch>
+        LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;ROCm;MoE;NativeQuantised;MTP;Prefill;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    if(TEST V2_Unit_ROCmTieredOverlayMegakernelDispatch)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_ROCmTieredOverlayMegakernelDispatch)
+    endif()
+endif()
+
+add_executable(v2_integration_rocm_tiered_overlay_megakernel_replay
+    integration/kernels/rocm/Test__ROCmTieredOverlayMegakernelReplay.cpp)
+if(TARGET v2_integration_rocm_tiered_overlay_megakernel_replay)
+    target_link_libraries(v2_integration_rocm_tiered_overlay_megakernel_replay PRIVATE llaminar2_core GTest::gtest GTest::gtest_main hip::host)
+    v2_test_device_scope(v2_integration_rocm_tiered_overlay_megakernel_replay FullInventory)
+    add_v2_test(V2_Integration_ROCmTieredOverlayMegakernelReplay
+        COMMAND $<TARGET_FILE:v2_integration_rocm_tiered_overlay_megakernel_replay>
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;NativeQuantised;MTP;Prefill;Replay;Regression;Devices1"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_PERF_STATS_SUMMARY=1")
+    if(TEST V2_Integration_ROCmTieredOverlayMegakernelReplay)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmTieredOverlayMegakernelReplay)
+    endif()
+endif()
+
 set(LLAMINAR_QFN_RETAINED_TP_GGUF "" CACHE FILEPATH
     "Optional local first QFN GGUF split for the canonical real-source TP1/2/4/8 replay")
 if(NOT LLAMINAR_QFN_RETAINED_TP_GGUF STREQUAL "" AND NOT EXISTS "${LLAMINAR_QFN_RETAINED_TP_GGUF}")

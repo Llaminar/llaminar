@@ -20,6 +20,7 @@
 
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
+#include "kernels/rocm/moe/ROCmMappedOverlayDeviceHelpers.cuh"
 
 #include <hip/hip_runtime_api.h>
 
@@ -130,6 +131,15 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
 
         // IQ lookup tables for IQ1/IQ2/IQ3/IQ4 codebooks in the general entry point
         NativeEmbeddingIQTables iq_tables{};
+
+        // Optional mapped-overlay continuation mode (ROCm+CPU IntermediateShard & ROCm->CUDA CompleteExpert):
+        // skips Phase-9 local fold+shared gate, publishes device runtime route_participant_ids/weights,
+        // optionally publishes early CPU dispatch ticket inline right after Top-K, and leaves
+        // unweighted (IntermediateShard) or preweighted (CompleteExpert) slots in route_partials.
+        bool mapped_route_slots_mode = false;
+        bool route_partials_unweighted = false;
+        bool mapped_intermediate_shard_runtime = false;
+        rocm::mapped_overlay_device::MappedTicketPublishDeviceArgs mapped_ticket_publish{};
     };
 
     /** @brief Compiled kernel shard selected for one ROCm prefill HC+FFN layer. */
