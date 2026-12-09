@@ -14,6 +14,7 @@
 #include "planning/PlanningAdmissionPreparation.h"
 #include "config/OrchestrationStartupPolicy.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "planning/LMHeadShadowAdmission.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
@@ -264,6 +265,12 @@ namespace llaminar2
                 placements.push_back(std::move(selected.placement));
                 final_plan=std::move(selected.physical_plan);
             }
+            {
+                auto shadow_sel = selectLMHeadShadowAdmission(profile, memory.device_inputs, final_plan);
+                for (auto &rank : ranks)
+                    rank.runtime.lm_head_shadow_screen_policy = shadow_sel.policy;
+                final_plan = std::move(shadow_sel.physical_plan);
+            }
             auto certificate=std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(final_plan);
             publishCandidateTables(placements,ranks,memory.device_inputs);
             for (auto &rank : ranks)
@@ -370,11 +377,14 @@ namespace llaminar2
         // This extension is outside every row/quota catch. No incomplete PMA
         // certificate exists and a table rejection cannot change the frozen draft.
         const auto requests=candidateTableRequests(profile,ranks,devices);
-        auto capacities=selected_draft->admit(requests);
+        const auto shadow_req=buildLMHeadShadowAdmissionRequest(profile,devices);
+        auto capacities=selected_draft->admit(requests, shadow_req.eligible() ? std::optional<LMHeadShadowAdmissionRequest>(shadow_req) : std::nullopt);
         if(capacities.size()!=1u)
             throw std::logic_error("Candidate overlay final admission lost its exact stage");
         auto capacity=std::move(capacities.front());
         publishCandidateTables(capacity.ngram_table_placements,ranks,devices);
+        for (auto &rank : ranks)
+            rank.runtime.lm_head_shadow_screen_policy = capacity.lm_head_shadow_screen_policy;
         for (auto &rank : ranks)
             rank.runtime.attention_participants =
                 projectAdmittedQwenSparseAttentionPrograms(profile, devices, rank.rank);

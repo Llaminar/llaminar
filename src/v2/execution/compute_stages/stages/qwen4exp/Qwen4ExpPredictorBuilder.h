@@ -117,7 +117,9 @@ public:
     static std::string appendVocabulary(ComputeGraph &graph,BufferArena &arena,
         const Qwen4ExpPredictorContext &context,const Qwen4ExpPredictorGlobalBindings &globals,
         PreparedWeightStore &store,int serial_partition_width,const std::string &head_ready,
-        std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_local_argmax = std::nullopt);
+        std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_local_argmax = std::nullopt,
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass,
+        const std::string &stage_name_override = {});
     /**
      * @brief Append per-branch hidden norm, embedding norm, branch concat and native original FC.
      * @param graph Participant-local graph already containing the canonical embedding producer.

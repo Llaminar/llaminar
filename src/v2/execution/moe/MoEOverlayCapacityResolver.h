@@ -28,6 +28,7 @@
 #include "backends/DeviceId.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "planning/ImmutableRowTablePlacementPlanner.h"
+#include "planning/LMHeadShadowAdmission.h"
 #include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
 
 #include <cstddef>
@@ -419,6 +420,8 @@ namespace llaminar2
         int num_experts = 0;
         /** Concrete setup decisions for each rank that actually owns PLE. */
         std::vector<std::shared_ptr<const ResolvedImmutableRowTablePlacement>> ngram_table_placements;
+        /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy. */
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
         /** Rank-local ingress geometry; reused with retained prepared-weight admission. */
         std::optional<MoEOverlayHostDemandMemoryPlan> host_demand_memory;
         /** Bounded native-directory cache grant, carried into retained plans. */
@@ -465,7 +468,8 @@ namespace llaminar2
          * @throws std::overflow_error If final canonical owner arithmetic overflows.
          */
         std::vector<MoEOverlayResolvedCapacityPlan> admit(
-            std::span<const ImmutableRowTableAdmissionRequest> tables = {}) const;
+            std::span<const ImmutableRowTableAdmissionRequest> tables = {},
+            const std::optional<LMHeadShadowAdmissionRequest> &lm_head_shadow = std::nullopt) const;
     private:
         friend class MoEOverlayCapacityResolver;
         friend class MoEOverlayCapacityAdmission;

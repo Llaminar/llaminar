@@ -1245,7 +1245,8 @@ namespace llaminar2
         return MoEOverlayCapacityDraft(std::move(next));
     }
     std::vector<MoEOverlayResolvedCapacityPlan> MoEOverlayCapacityDraft::admit(
-        std::span<const ImmutableRowTableAdmissionRequest> tables) const
+        std::span<const ImmutableRowTableAdmissionRequest> tables,
+        const std::optional<LMHeadShadowAdmissionRequest> &lm_head_shadow) const
     {
         auto complete = physicalPlan();
         std::vector<std::shared_ptr<const ResolvedImmutableRowTablePlacement>> placements;
@@ -1258,6 +1259,13 @@ namespace llaminar2
             placements.push_back(std::move(selected.placement));
             complete=std::move(selected.physical_plan);
         }
+        LMHeadShadowScreenPolicy shadow_policy = LMHeadShadowScreenPolicy::Standard1Pass;
+        if (lm_head_shadow.has_value() && lm_head_shadow->eligible())
+        {
+            auto shadow_sel = selectLMHeadShadowAdmission(*lm_head_shadow, complete);
+            shadow_policy = shadow_sel.policy;
+            complete = std::move(shadow_sel.physical_plan);
+        }
         const auto authority=std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(complete);
         std::vector<MoEOverlayResolvedCapacityPlan> results;
         for (const auto &stage:impl_->stages)
@@ -1268,6 +1276,7 @@ namespace llaminar2
             result.tiers=stage.tiers;
             result.replica_cache_capacity=stage.replica_cache_capacity;
             result.ngram_table_placements=placements;
+            result.lm_head_shadow_screen_policy=shadow_policy;
             result.physical_memory_admission=authority;
             for (const auto &resource:stage.resources)
                 result.physical_resources.emplace_back(resource.name,authority,resource.identity,resource.live,resource.shadows);

@@ -33,6 +33,7 @@
 #include "../mtp/MTPConditionForwardPurpose.h"
 #include "../mtp/MTPVerifierGraphFamily.h"
 #include "../moe/DeviceMoERebalancePolicyShared.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -2254,6 +2255,8 @@ namespace llaminar2
         std::shared_ptr<const ResolvedImmutableRowTablePlacement> ngram_table_placement;
         /** Rank-local immutable pre-quota declarations only; never a live owner or wire pointer. */
         std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
+        /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy (sealed before certificate minting). */
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
         /// Multi-token prediction speculative decode configuration.
         MTPRuntimeConfig mtp;

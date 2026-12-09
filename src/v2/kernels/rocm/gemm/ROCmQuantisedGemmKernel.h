@@ -102,6 +102,7 @@
 #include "kernels/rocm/gdn/ROCmGatedNormSingleQ8.h"
 #include "../../../tensors/BlockStructures.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 
 #include <limits>
 #include <memory>
@@ -337,7 +338,7 @@ namespace llaminar2
          * Future: DeviceGemmXdl for gfx908+ (MFMA instructions).
          */
 
-        class ROCmQuantisedGemmKernel : public ITensorGemm, public IWorkspaceConsumer
+        class ROCmQuantisedGemmKernel : public ITensorGemm, public IWorkspaceConsumer, public ILMHeadShadowProvider
         {
         public:
             /**
@@ -809,6 +810,40 @@ namespace llaminar2
                 int partial_capacity,
                 uint32_t *completion_counter_device,
                 DeviceWorkspaceManager *workspace);
+
+            // =========================================================================
+            // ILMHeadShadowProvider interface (Track 70 Certified Q4_0_L2opt Screen)
+            // =========================================================================
+
+            [[nodiscard]] std::optional<LMHeadShadowSourceDescriptor> queryLMHeadShadowSource() override;
+
+            bool buildLMHeadShadowWeights(
+                const LMHeadShadowMutableDeviceView &dst_view,
+                void *stream) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowScreenAndSeed(
+                const TensorBase *hidden_states,
+                TensorBase *seed_pair_out,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowCompactAndRefine(
+                const TensorBase *gathered_seed_pairs,
+                TensorBase *final_pair_out,
+                int n,
+                int k,
+                int seed_participants,
+                int gather_offset_floats,
+                int vocab_offset,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
 
             /**
              * @brief Prepare weights for efficient execution (ITensorGemm interface)

@@ -315,6 +315,7 @@ namespace llaminar2
             ImmutableLookupSchedule ngram_lookup_schedule=ImmutableLookupSchedule::ConsumerScheduled; ///< Original planned phase policy.
             std::shared_ptr<const ResolvedImmutableRowTablePlacement> ngram_table_placement; ///< Exact PMA-selected rank placement.
             std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services; ///< SAME pre-quota rank declaration retained by every TP/PP child.
+            LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass; ///< Track 70 PMA-admitted M=1 LMHead shadow screen policy.
 
             /// Multi-token prediction feature gates and verification mode.
             MTPRuntimeConfig mtp;

@@ -783,6 +783,7 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI.hip    # INT8 VNNI direct/blockwise/LDS/prefill GEMV/GEMM kernels (gfx906)
         kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI_fused.hip # INT8 VNNI fused/scatter/self-reduce/batched GEMV kernels (gfx906)
         kernels/rocm/gemm/ROCmGemvKernel_native_quantised.hip         # NativeQuantised M=1 GEMV + policy/IQ fanout
+        kernels/rocm/gemm/ROCmLMHeadShadowScreen.hip                  # Track 70 Certified Q4_0_L2opt M=1 LMHead shadow screen (0-ULP)
         kernels/rocm/gemm/ROCmGemvKernel_native_quantised_small_m.hip # NativeQuantised small-M & batched verifier GEMV
         kernels/rocm/gemm/ROCmMoEGroupedDecodeKernels.hip             # NativeQuantised grouped MoE decode kernels
         kernels/rocm/gemm/ROCmResidentMoEFFNShard0.hip                # Resident MoE FFN shard 0 (groups 1..8)

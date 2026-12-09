@@ -475,7 +475,9 @@ namespace llaminar2
                         throw std::runtime_error(table_inputs.diagnostic("Final ngram local metadata admission"));
                     const auto table_result=capacity_phase({0,"overlay.final-ngram-admission"},[&] {
                         const auto complete_requests=gatherOverlayImmutableTableRequests(*local_table_frame,overlay_world,profile);
-                        auto admitted=selected_capacity_draft->admit(complete_requests);
+                        const auto shadow_req=buildLMHeadShadowAdmissionRequest(profile,selected_local_capacity->device_inputs);
+                        auto admitted=selected_capacity_draft->admit(complete_requests,
+                            shadow_req.eligible() ? std::optional<LMHeadShadowAdmissionRequest>(shadow_req) : std::nullopt);
                         if(admitted.size()!=1u)throw std::logic_error("Standalone overlay finalization lost its exact stage");
                         selected_capacity=std::move(admitted.front());
                         return true;
@@ -485,6 +487,7 @@ namespace llaminar2
                 }
                 plan_.runtime.attention_participants = projectAdmittedQwenSparseAttentionPrograms(
                     profile, selected_local_capacity->device_inputs, plan_.rank);
+                plan_.runtime.lm_head_shadow_screen_policy = selected_capacity->lm_head_shadow_screen_policy;
                 for (const auto &placement : selected_capacity->ngram_table_placements)
                     if (placement->worldRank() == plan_.rank)
                         plan_.runtime.ngram_table_placement = placement;

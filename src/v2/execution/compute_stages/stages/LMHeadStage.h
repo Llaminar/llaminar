@@ -6,6 +6,7 @@
 #pragma once
 
 #include "kernels/common/DeviceRowRange.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "tensors/TensorKernels.h"
 
 #include "../IComputeStage.h"
@@ -44,6 +45,15 @@ namespace llaminar2
     class LMHeadStage : public IComputeStage, public IWorkspaceConsumerStage
     {
     public:
+        /** @brief Track 70 Certified Q4_0_L2opt shadow screen execution phase for M=1 greedy shard argmax. */
+        enum class ShadowScreenPhase : std::uint8_t
+        {
+            Disabled = 0,         ///< Standard 1-pass fused/general shard-local argmax.
+            SingleStageFull = 1,  ///< TP==1 single-stage: Phase A (Screen+Seed) immediately followed by Phase B (Compact+Refine).
+            ScreenAndSeed = 2,    ///< TP>1 Phase A: Q4_0_L2opt Pass 1 ub + Seed1 exact pair -> pairs_output[0..1].
+            CompactAndRefine = 3, ///< TP>1 Phase B: Compact(ub >= max_r tau_r) + Row-Major Native Pass 2 (0-ULP) -> pairs_output[0..1].
+        };
+
         /**
          * @brief Optional participant-local M=1 shard argmax fusion contract.
          *
@@ -62,7 +72,24 @@ namespace llaminar2
             int32_t *argmax_partial_indices_device = nullptr;///< Admitted device partial-index scratch.
             int argmax_partial_capacity = 0;                 ///< Capacity in entries of the partial scratch arrays.
             BufferId pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED;
+            ShadowScreenPhase shadow_phase = ShadowScreenPhase::Disabled; ///< Track 70 two-phase shadow screen selector.
+            int shadow_seed_participants = 1;                ///< TP participant count gathered before CompactAndRefine.
+            int shadow_gather_offset_floats = 0;             ///< FP32 offset in pairs_output where gathered seed pairs start.
         };
+
+        /**
+         * @brief Query whether a prepared LM-head weight is eligible for Track 70 shadow screening.
+         *
+         * Single authority shared by graph builders and `getWorkspaceRequirements` so
+         * `WorkspaceDeclaration` preflight and live graph capture always emit identical
+         * `SerialGraphFamily` workspace schemas without fallbacks.
+         */
+        [[nodiscard]] static bool isPreparedWeightEligibleForShadowScreen(
+            LMHeadShadowScreenPolicy policy,
+            PreparedWeightStore *store,
+            const std::optional<PreparedWeightRef> &ref,
+            int serial_equivalent_partition_width,
+            const TensorBase *bias_tensor);
 
         struct Params
         {
@@ -110,6 +137,9 @@ namespace llaminar2
 
             /// Optional single-row compact shard-local argmax fusion contract.
             std::optional<FusedShardLocalArgmax> fused_shard_local_argmax;
+
+            /// PMA-sealed Track 70 shadow-screen admission policy (aligned across preflight & capture).
+            LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
             // Optional BufferIds for contract-based coherence
             std::optional<BufferId> input_buffer_id;

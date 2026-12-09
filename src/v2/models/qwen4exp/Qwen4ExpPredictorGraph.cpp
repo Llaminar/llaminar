@@ -10,6 +10,7 @@
 #include "Qwen4ExpGraph.h"
 #include "Qwen4ExpSidecarManifest.h"
 #include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
@@ -222,12 +223,49 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             .pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED,
         };
     }
-    const auto logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(graph, *arena_, context,
-        globals, *prepared_weight_store_, serialEquivalentLMHeadPartitionWidth(
-            globals.selection().terminal_layout == MTPTerminalLogitsLayout::VocabularyShardPerParticipant,
-            globals.selection().mirrored_head ? FinalHeadPolicy::MirroredMTPFullVocabulary
-                                             : FinalHeadPolicy::PrimaryFullVocabulary),
-        head_ready, std::move(fused_shard_argmax));
+    const int serial_lm_width = serialEquivalentLMHeadPartitionWidth(
+        globals.selection().terminal_layout == MTPTerminalLogitsLayout::VocabularyShardPerParticipant,
+        globals.selection().mirrored_head ? FinalHeadPolicy::MirroredMTPFullVocabulary
+                                         : FinalHeadPolicy::PrimaryFullVocabulary);
+    const bool use_shadow_screen =
+        use_fused_lm_head_argmax &&
+        !rows.tokens().countOwner() &&
+        config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+        LMHeadStage::isPreparedWeightEligibleForShadowScreen(
+            config_.lm_head_shadow_screen_policy,
+            prepared_weight_store_,
+            globals.head().prepared,
+            serial_lm_width,
+            nullptr);
+    std::string logits_ready;
+    if (use_shadow_screen)
+    {
+        auto phase_a = *fused_shard_argmax;
+        phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+        const auto screen_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            head_ready, phase_a, config_.lm_head_shadow_screen_policy,
+            context.prefix + "lm_head_shadow_screen");
+        const auto seed_gathered = addTerminalLogitsCollectiveToGraph(graph, screen_ready, {
+            .collective = collective, .local_logits = output.logits, .full_logits = output.gathered_logits,
+            .rows = rows.tokens(), .input_id = BufferId::MTP_LOGITS, .output_id = BufferId::MTP_LOGITS_GATHERED,
+            .device = device, .stage_name = context.prefix + "lm_head_shadow_seed_allgather",
+            .compact_shard_argmax = true});
+        auto phase_b = *fused_shard_argmax;
+        phase_b.shadow_phase = LMHeadStage::ShadowScreenPhase::CompactAndRefine;
+        phase_b.shadow_seed_participants = config_.tp_ctx->degree();
+        phase_b.shadow_gather_offset_floats = static_cast<int>(
+            NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(rows.tokens().capacity()));
+        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            seed_gathered, phase_b, config_.lm_head_shadow_screen_policy);
+    }
+    else
+    {
+        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            head_ready, std::move(fused_shard_argmax), config_.lm_head_shadow_screen_policy);
+    }
     std::string terminal_dep = logits_ready;
     if (use_compact_shard_argmax && !use_fused_lm_head_argmax)
     {

@@ -3,6 +3,9 @@
 #include "execution/moe/ExpertShardSourceSelection.h"
 #include "loaders/PreparedWeightIdentityContract.h"
 #include "planning/PhysicalMemoryAuthority.h"
+#include "backends/BackendManager.h"
+#include "backends/IBackend.h"
+#include "utils/Logger.h"
 #include "GPUVramPreflight.h"
 #include "transfer/TransferEngine.h"
 #include "../tensors/TensorClasses.h"
@@ -679,6 +682,118 @@ namespace llaminar2
         return std::shared_ptr<ITensorGemm>(handle,handle->prepared_weights->kernel);
     }
 
+    struct PreparedWeightStore::LMHeadShadowEntry
+    {
+        DeviceId device = DeviceId::invalid();
+        IBackend *backend = nullptr;
+        void *slab_ptr = nullptr;
+        std::optional<PhysicalMemoryAllocationLease> memory_lease;
+        LMHeadShadowDeviceView view{};
+
+        ~LMHeadShadowEntry()
+        {
+            if (slab_ptr && backend && device.is_gpu())
+            {
+                backend->free(slab_ptr, device.gpu_ordinal());
+                slab_ptr = nullptr;
+            }
+            // Release PMA lease strictly after freeing the device allocation.
+            memory_lease.reset();
+        }
+    };
+
+    std::optional<LMHeadShadowDeviceView> PreparedWeightStore::findLMHeadShadow(
+        const PreparedWeightRef &ref) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = lm_head_shadows_.find(keyFor(ref));
+        if (it == lm_head_shadows_.end() || !it->second || !it->second->view.valid())
+            return std::nullopt;
+        return it->second->view;
+    }
+
+    std::optional<LMHeadShadowDeviceView> PreparedWeightStore::getOrBuildLMHeadShadow(
+        const PreparedWeightRef &ref,
+        void *stream)
+    {
+        if (!stream || !ref.device.is_gpu())
+            return std::nullopt;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto key = keyFor(ref);
+        if (const auto existing = lm_head_shadows_.find(key);
+            existing != lm_head_shadows_.end() && existing->second && existing->second->view.valid())
+        {
+            return existing->second->view;
+        }
+
+        const auto entry_it = entries_.find(key);
+        if (entry_it == entries_.end() || !samePreparedRef(entry_it->second.ref, ref))
+            return std::nullopt;
+        const auto *handle = entry_it->second.activeHandle();
+        if (!handle || !handle->prepared_weights || !handle->prepared_weights->kernel)
+            return std::nullopt;
+
+        auto *provider = dynamic_cast<ILMHeadShadowProvider *>(handle->prepared_weights->kernel);
+        if (!provider)
+            return std::nullopt;
+
+        const auto source_opt = provider->queryLMHeadShadowSource();
+        if (!source_opt.has_value() || !source_opt->eligible())
+            return std::nullopt;
+
+        const auto geom = computeLMHeadShadowMemoryGeometry(
+            source_opt->N,
+            source_opt->K,
+            source_opt->native_codebook_id,
+            source_opt->native_meta_coded,
+            source_opt->superblock_phase);
+        if (!geom.valid())
+            return std::nullopt;
+
+        IBackend *backend = getBackendFor(ref.device);
+        if (!backend)
+            return std::nullopt;
+
+        auto shadow = std::make_shared<LMHeadShadowEntry>();
+        shadow->device = ref.device;
+        shadow->backend = backend;
+
+        if (physical_memory_authority_)
+        {
+            shadow->memory_lease.emplace(
+                physical_memory_authority_->claimNewAllocation(
+                    ref.device,
+                    PhysicalMemoryOwner::AdditionalModelWeights,
+                    geom.total_device_bytes));
+        }
+
+        shadow->slab_ptr = backend->allocate(geom.total_device_bytes, ref.device.gpu_ordinal());
+        if (!shadow->slab_ptr)
+        {
+            LOG_ERROR("[PreparedWeightStore] Failed to allocate " << geom.total_device_bytes
+                      << " B LMHead shadow slab on " << ref.device.toString());
+            return std::nullopt;
+        }
+
+        const auto mutable_view = makeLMHeadShadowMutableView(shadow->slab_ptr, *source_opt, geom);
+        if (!provider->buildLMHeadShadowWeights(mutable_view, stream))
+        {
+            LOG_ERROR("[PreparedWeightStore] Failed to build LMHead shadow weights on "
+                      << ref.device.toString());
+            return std::nullopt;
+        }
+
+        shadow->view = mutable_view.asConstView();
+        lm_head_shadows_[key] = shadow;
+        LOG_INFO("[PreparedWeightStore] Built Track 70 Q4_0_L2opt LMHead shadow slab on "
+                 << ref.device.toString() << " (N=" << source_opt->N << ", K=" << source_opt->K
+                 << ", cb=" << static_cast<unsigned>(source_opt->native_codebook_id)
+                 << ", coded=" << (source_opt->native_meta_coded ? 1 : 0)
+                 << ", slab=" << (geom.total_device_bytes / (1024u * 1024u)) << " MiB)");
+        return shadow->view;
+    }
+
     std::optional<PreparedWeightRef> PreparedWeightStore::preparedRefForBinding(
         uint64_t binding_id,
         DeviceId device) const
@@ -1157,13 +1272,14 @@ namespace llaminar2
 
         if (entries_.empty() && fused_cache_.empty() &&
             embedding_entries_.empty() && sliced_cache_.empty() &&
-            expert_slabs_.empty())
+            expert_slabs_.empty() && lm_head_shadows_.empty())
             return;
 
         // This store owns prepared handles directly via shared_ptr. Clearing entries_
         // releases owned kernels through PreparedGemmWeights::owned_kernel. Expert
         // slabs own MoE expert GEMM engines through ExpertEntry::engine_lifetime.
 
+        lm_head_shadows_.clear();
         adoption_names_.clear();
         adoption_tensors_.clear();
         entries_.clear();

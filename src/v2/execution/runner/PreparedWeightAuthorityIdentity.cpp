@@ -116,6 +116,7 @@ namespace llaminar2
         current.attention_participants=original.attention_participants;
         current.cpu_serial_expert_storage=std::move(cpu_storage);
         current.retained_host_services=original.retained_host_services;
+        current.lm_head_shadow_screen_policy=original.lm_head_shadow_screen_policy;
     }
 
     /**

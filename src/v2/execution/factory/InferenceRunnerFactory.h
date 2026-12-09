@@ -157,6 +157,7 @@ namespace llaminar2
         /** Rank-local immutable pre-quota declarations only; never a live owner or wire pointer. */
         std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
         std::shared_ptr<const class Qwen4ExpReplicatedPLECohort> ngram_replicated_ple_cohort; ///< Borrowed actual Rank source/cohort declaration. ///< Exact PMA-selected rank placement.
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
         /// Multi-token prediction feature gates and verification mode.
         MTPRuntimeConfig mtp;
@@ -363,6 +364,7 @@ namespace llaminar2
             config.ngram_lookup_schedule = runtime.ngram_lookup_schedule;
             config.ngram_table_placement = runtime.ngram_table_placement;
             config.retained_host_services = runtime.retained_host_services;
+            config.lm_head_shadow_screen_policy = runtime.lm_head_shadow_screen_policy;
             config.mtp = runtime.mtp;
             return config;
         }

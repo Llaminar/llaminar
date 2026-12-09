@@ -148,23 +148,27 @@ ActivationBuffers Qwen4ExpPredictorBuilder::activationBuffers(BufferArena &arena
 std::string Qwen4ExpPredictorBuilder::appendVocabulary(ComputeGraph &graph,BufferArena &arena,
     const Qwen4ExpPredictorContext &c,const Qwen4ExpPredictorGlobalBindings &globals,PreparedWeightStore &store,
     int serial_partition_width,const std::string &head_ready,
-    std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_local_argmax)
+    std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_local_argmax,
+    LMHeadShadowScreenPolicy lm_head_shadow_screen_policy,
+    const std::string &stage_name_override)
 {
     c.rows.requireCompactCPUQuery();
     if (head_ready.empty() || (serial_partition_width!=0 && !globals.selection().mirrored_head))
         throw std::invalid_argument("Dense0 vocabulary stage requires its dedicated HC read and canonical mirrored arithmetic policy");
     const auto &head=globals.head();
-    graph.addNode(c.prefix+"lm_head",ComputeStageFactory::createLMHead({.device_id=c.device,.mpi_ctx=c.mpi,
+    const std::string node_name = stage_name_override.empty() ? (c.prefix+"lm_head") : stage_name_override;
+    graph.addNode(node_name,ComputeStageFactory::createLMHead({.device_id=c.device,.mpi_ctx=c.mpi,
         .hidden_states=buffer(arena,BufferId::MTP_NORM_EMBEDDING,c.device).tensor,.lm_head_weight=head.tensor,
         .logits=buffer(arena,BufferId::MTP_LOGITS,c.device).tensor,.seq_len=c.rows.tokens().physicalRows(),
         .d_model=c.hidden,.vocab_size=globals.headRows(),.serial_equivalent_partition_width=serial_partition_width,
         .use_prefill_replay_row_offset=false,.compute_all_positions=true,
         .force_decode_equivalent_verifier_prefill=c.rows.tokens().physicalRows()>1,
         .fused_shard_local_argmax=std::move(fused_shard_local_argmax),
+        .lm_head_shadow_screen_policy=lm_head_shadow_screen_policy,
         .input_buffer_id=BufferId::MTP_NORM_EMBEDDING,.output_buffer_id=BufferId::MTP_LOGITS,
         .prepared_ref=head.prepared,.prepared_store=&store}),c.device);
-    graph.addDependency(c.prefix+"lm_head",head_ready);
-    return c.prefix+"lm_head";
+    graph.addDependency(node_name,head_ready);
+    return node_name;
 }
 std::string Qwen4ExpPredictorBuilder::appendInputMix(ComputeGraph &graph,BufferArena &arena,
     const Qwen4ExpPredictorContext &c,const MTPDepthWeightBindings &weights,PreparedWeightStore &store,

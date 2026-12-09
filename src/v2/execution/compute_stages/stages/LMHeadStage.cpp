@@ -58,9 +58,35 @@ namespace llaminar2
         uint64_t generation = 0;
         uint32_t *counter_device = nullptr;
         std::shared_ptr<const WorkspaceBufferLease> lease;
+        uint32_t *shadow_control_device = nullptr;
+        std::shared_ptr<const WorkspaceBufferLease> shadow_control_lease;
+        LMHeadShadowDeviceView shadow_view{};
+        bool shadow_ready = false;
     };
 
     LMHeadStage::~LMHeadStage() = default;
+
+    bool LMHeadStage::isPreparedWeightEligibleForShadowScreen(
+        LMHeadShadowScreenPolicy policy,
+        PreparedWeightStore *store,
+        const std::optional<PreparedWeightRef> &ref,
+        int serial_equivalent_partition_width,
+        const TensorBase *bias_tensor)
+    {
+        if (policy != LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt ||
+            serial_equivalent_partition_width != 0 ||
+            bias_tensor != nullptr ||
+            !store || !ref.has_value() || !store->contains(*ref))
+        {
+            return false;
+        }
+        ITensorGemm *gemm = store->gemmKernel(*ref);
+        auto *provider = dynamic_cast<ILMHeadShadowProvider *>(gemm);
+        if (!provider)
+            return false;
+        const auto src = provider->queryLMHeadShadowSource();
+        return src.has_value() && src->eligible();
+    }
 
     GraphLaunchPreparationPolicy LMHeadStage::graphLaunchPreparationPolicy() const
     {
@@ -127,27 +153,83 @@ namespace llaminar2
             return false;
         }
 
+        const auto &fused_cfg = *params_.fused_shard_local_argmax;
+        const bool need_shadow = (fused_cfg.shadow_phase != ShadowScreenPhase::Disabled);
+
         const uint64_t generation = bound_workspace_->id();
-        if (fused_completion_state_ &&
+        const bool base_ready =
+            fused_completion_state_ &&
             fused_completion_state_->workspace == bound_workspace_ &&
             fused_completion_state_->generation == generation &&
             fused_completion_state_->counter_device == counter_device &&
-            fused_completion_state_->lease)
+            fused_completion_state_->lease != nullptr;
+        if (base_ready && (!need_shadow || fused_completion_state_->shadow_ready))
         {
             return true;
         }
 
-        auto lease = bound_workspace_->retainBuffer(
-            GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION, 0, sizeof(uint32_t));
-        const std::vector<std::byte> zeros(sizeof(uint32_t), std::byte{0});
-        // One-time cold zero-publication; every fused launch self-resets the counter on its last arriving CTA.
-        TransferEngine::instance().initializeWorkspaceMetadata(*lease, zeros, effective_stream);
+        std::unique_ptr<FusedCompletionState> state =
+            base_ready ? std::move(fused_completion_state_) : std::make_unique<FusedCompletionState>();
+        if (!base_ready)
+        {
+            auto lease = bound_workspace_->retainBuffer(
+                GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION, 0, sizeof(uint32_t));
+            const std::vector<std::byte> zeros(sizeof(uint32_t), std::byte{0});
+            // One-time cold zero-publication; every fused launch self-resets the counter on its last arriving CTA.
+            TransferEngine::instance().initializeWorkspaceMetadata(*lease, zeros, effective_stream);
 
-        auto state = std::make_unique<FusedCompletionState>();
-        state->workspace = bound_workspace_;
-        state->generation = generation;
-        state->counter_device = counter_device;
-        state->lease = std::move(lease);
+            state->workspace = bound_workspace_;
+            state->generation = generation;
+            state->counter_device = counter_device;
+            state->lease = std::move(lease);
+        }
+
+        if (need_shadow)
+        {
+            const auto ws_bytes = computeLMHeadShadowWorkspaceBytes(params_.vocab_size);
+            if (!params_.prepared_store || !params_.prepared_ref.has_value())
+            {
+                LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Track 70 shadow screen requires PreparedWeightStore and PreparedWeightRef");
+                return false;
+            }
+            if (!bound_workspace_->hasBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_UB) ||
+                bound_workspace_->getBufferSize(GemmWorkspaceBuffers::LM_HEAD_SHADOW_UB) < ws_bytes.ub_bytes ||
+                !bound_workspace_->hasBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_SURVIVOR_IDS) ||
+                bound_workspace_->getBufferSize(GemmWorkspaceBuffers::LM_HEAD_SHADOW_SURVIVOR_IDS) < ws_bytes.survivor_ids_bytes ||
+                !bound_workspace_->hasBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL) ||
+                bound_workspace_->getBufferSize(GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL) < ws_bytes.control_bytes)
+            {
+                LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Bound workspace missing admitted Track 70 shadow buffers (vocab="
+                          << params_.vocab_size << ")");
+                return false;
+            }
+
+            auto *shadow_ctrl = static_cast<uint32_t *>(
+                bound_workspace_->getBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL));
+            if (!shadow_ctrl)
+            {
+                LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Null Track 70 shadow control pointer");
+                return false;
+            }
+            auto shadow_lease = bound_workspace_->retainBuffer(
+                GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL, 0, ws_bytes.control_bytes);
+            const std::vector<std::byte> ctrl_zeros(ws_bytes.control_bytes, std::byte{0});
+            TransferEngine::instance().initializeWorkspaceMetadata(*shadow_lease, ctrl_zeros, effective_stream);
+
+            const auto shadow_view = params_.prepared_store->getOrBuildLMHeadShadow(
+                *params_.prepared_ref, effective_stream);
+            if (!shadow_view.has_value() || !shadow_view->valid())
+            {
+                LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Failed to materialize PMA-owned Track 70 shadow weights");
+                return false;
+            }
+
+            state->shadow_control_device = shadow_ctrl;
+            state->shadow_control_lease = std::move(shadow_lease);
+            state->shadow_view = *shadow_view;
+            state->shadow_ready = true;
+        }
+
         fused_completion_state_ = std::move(state);
         return true;
 #else
@@ -181,6 +263,15 @@ namespace llaminar2
         mix(reinterpret_cast<std::uintptr_t>(fused.argmax_partial_indices_device));
         mix(static_cast<uint64_t>(fused.argmax_partial_capacity));
         mix(static_cast<uint64_t>(fused.pairs_output_buffer_id));
+        mix(static_cast<uint64_t>(params_.lm_head_shadow_screen_policy));
+        mix(static_cast<uint64_t>(fused.shadow_phase));
+        mix(static_cast<uint64_t>(fused.shadow_seed_participants));
+        mix(static_cast<uint64_t>(fused.shadow_gather_offset_floats));
+        if (fused_completion_state_ && fused_completion_state_->shadow_ready)
+        {
+            mix(reinterpret_cast<std::uintptr_t>(fused_completion_state_->shadow_view.shadow_q4_qs));
+            mix(reinterpret_cast<std::uintptr_t>(fused_completion_state_->shadow_control_device));
+        }
         return signature ? signature : 1ULL;
     }
 
@@ -400,6 +491,125 @@ namespace llaminar2
             void *const stream = requireGPUStream();
             if (!stream)
                 return false;
+
+            if (fused.shadow_phase != ShadowScreenPhase::Disabled)
+            {
+                auto *provider = dynamic_cast<ILMHeadShadowProvider *>(lm_gemm);
+                if (!provider)
+                {
+                    LOG_ERROR("[LMHeadStage] Track 70 shadow phase wired for kernel without ILMHeadShadowProvider");
+                    return false;
+                }
+                const bool shadow_ready =
+                    fused_completion_state_ &&
+                    fused_completion_state_->shadow_ready &&
+                    bound_workspace_ &&
+                    fused_completion_state_->workspace == bound_workspace_ &&
+                    fused_completion_state_->generation == bound_workspace_->id() &&
+                    fused_completion_state_->shadow_control_device ==
+                        bound_workspace_->getBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL) &&
+                    fused_completion_state_->shadow_control_lease != nullptr &&
+                    fused_completion_state_->shadow_view.valid();
+                if (!shadow_ready)
+                {
+                    if (isGraphCaptureActive())
+                    {
+                        LOG_ERROR("[LMHeadStage] Track 70 shadow weights/control were not prepared before graph capture");
+                        return false;
+                    }
+                    if (!prepareGraphLaunch(ctx, stream))
+                        return false;
+                }
+
+                LMHeadShadowLaunchWorkspace shadow_ws{};
+                shadow_ws.d_A_int8 = static_cast<std::int8_t *>(
+                    bound_workspace_->getBuffer(GemmWorkspaceBuffers::QUANT_A));
+                shadow_ws.d_scales_A_blockwise = static_cast<float *>(
+                    bound_workspace_->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
+                shadow_ws.d_ub = static_cast<float *>(
+                    bound_workspace_->getBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_UB));
+                shadow_ws.d_survivor_ids = static_cast<std::int32_t *>(
+                    bound_workspace_->getBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_SURVIVOR_IDS));
+                shadow_ws.d_control = fused_completion_state_->shadow_control_device;
+                shadow_ws.d_partial_vals = fused.argmax_partial_values_device;
+                shadow_ws.d_partial_idxs = fused.argmax_partial_indices_device;
+                shadow_ws.partial_capacity = fused.argmax_partial_capacity;
+                if (!shadow_ws.valid())
+                {
+                    LOG_ERROR("[LMHeadStage] Incomplete Track 70 shadow workspace pointers");
+                    return false;
+                }
+
+                const auto &shadow_view = fused_completion_state_->shadow_view;
+                if (fused.shadow_phase == ShadowScreenPhase::ScreenAndSeed ||
+                    fused.shadow_phase == ShadowScreenPhase::SingleStageFull)
+                {
+                    const auto st = provider->launchLMHeadShadowScreenAndSeed(
+                        hidden_states,
+                        pairs_output,
+                        params_.vocab_size,
+                        params_.d_model,
+                        lm_activation_offset,
+                        fused.vocab_offset,
+                        params_.bias_tensor,
+                        shadow_view,
+                        shadow_ws,
+                        bound_workspace_);
+                    if (st != LMHeadShadowLaunchStatus::Launched)
+                    {
+                        LOG_ERROR("[LMHeadStage] Track 70 ScreenAndSeed launch failed (status="
+                                  << static_cast<int>(st) << ")");
+                        return false;
+                    }
+                }
+                if (fused.shadow_phase == ShadowScreenPhase::CompactAndRefine ||
+                    fused.shadow_phase == ShadowScreenPhase::SingleStageFull)
+                {
+                    const int seed_participants =
+                        (fused.shadow_phase == ShadowScreenPhase::SingleStageFull)
+                            ? 1
+                            : fused.shadow_seed_participants;
+                    const int gather_offset_floats =
+                        (fused.shadow_phase == ShadowScreenPhase::SingleStageFull)
+                            ? 0
+                            : fused.shadow_gather_offset_floats;
+                    const auto st = provider->launchLMHeadShadowCompactAndRefine(
+                        pairs_output,
+                        pairs_output,
+                        params_.vocab_size,
+                        params_.d_model,
+                        seed_participants,
+                        gather_offset_floats,
+                        fused.vocab_offset,
+                        shadow_view,
+                        shadow_ws,
+                        bound_workspace_);
+                    if (st != LMHeadShadowLaunchStatus::Launched)
+                    {
+                        LOG_ERROR("[LMHeadStage] Track 70 CompactAndRefine launch failed (status="
+                                  << static_cast<int>(st) << ")");
+                        return false;
+                    }
+                }
+
+                gpuExecution().publish(pairs_output);
+                if (logits->gpu_data_ptr())
+                    gpuExecution().publish(logits);
+                const char *phase_tag =
+                    (fused.shadow_phase == ShadowScreenPhase::ScreenAndSeed)
+                        ? "screen_and_seed"
+                        : ((fused.shadow_phase == ShadowScreenPhase::CompactAndRefine)
+                               ? "compact_and_refine"
+                               : "single_stage_full");
+                PerfStatsCollector::addCounter(
+                    "lm_head",
+                    "lm_head_shadow_screen_m1",
+                    1.0,
+                    "gemm",
+                    params_.device_id.to_string(),
+                    {{"phase", phase_tag}});
+                return true;
+            }
 
 #ifdef HAVE_ROCM
             if (params_.device_id.is_rocm() &&
@@ -766,6 +976,10 @@ namespace llaminar2
         info.addScalarBool("compute_all_positions", params_.compute_all_positions);
         info.addScalarBool("has_bias", params_.bias_tensor != nullptr);
         info.addScalarBool("fused_shard_local_argmax", params_.fused_shard_local_argmax.has_value());
+        info.addScalarInt("shadow_phase",
+            params_.fused_shard_local_argmax.has_value()
+                ? static_cast<int>(params_.fused_shard_local_argmax->shadow_phase)
+                : 0);
         info.addScalarInt("device_id", params_.device_id.toKernelDeviceIndex());
 
         return info;
@@ -861,6 +1075,38 @@ namespace llaminar2
                 true,
                 WorkspaceExecutionRegime::Any,
                 WorkspaceContentLifetime::SerialGraphFamily);
+
+            if (isPreparedWeightEligibleForShadowScreen(
+                    params_.lm_head_shadow_screen_policy,
+                    params_.prepared_store,
+                    params_.prepared_ref,
+                    params_.serial_equivalent_partition_width,
+                    params_.bias_tensor) &&
+                params_.vocab_size >= kLMHeadShadowMinVocabShard)
+            {
+                const auto ws_bytes = computeLMHeadShadowWorkspaceBytes(params_.vocab_size);
+                reqs.buffers.emplace_back(
+                    GemmWorkspaceBuffers::LM_HEAD_SHADOW_UB,
+                    ws_bytes.ub_bytes,
+                    256,
+                    true,
+                    WorkspaceExecutionRegime::Any,
+                    WorkspaceContentLifetime::SerialGraphFamily);
+                reqs.buffers.emplace_back(
+                    GemmWorkspaceBuffers::LM_HEAD_SHADOW_SURVIVOR_IDS,
+                    ws_bytes.survivor_ids_bytes,
+                    256,
+                    true,
+                    WorkspaceExecutionRegime::Any,
+                    WorkspaceContentLifetime::SerialGraphFamily);
+                reqs.buffers.emplace_back(
+                    GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL,
+                    ws_bytes.control_bytes,
+                    256,
+                    true,
+                    WorkspaceExecutionRegime::Any,
+                    WorkspaceContentLifetime::SerialGraphFamily);
+            }
         }
 
         return reqs;
@@ -902,6 +1148,8 @@ namespace llaminar2
                             .addOutput(*params_.output_buffer_id);
         if (params_.fused_shard_local_argmax.has_value())
         {
+            if (params_.fused_shard_local_argmax->shadow_phase == ShadowScreenPhase::CompactAndRefine)
+                contract.addInput(params_.fused_shard_local_argmax->pairs_output_buffer_id);
             contract.addOutput(params_.fused_shard_local_argmax->pairs_output_buffer_id);
             contract.addOutput(BufferId::ARGMAX_PARTIAL_VALS);
             contract.addOutput(BufferId::ARGMAX_PARTIAL_IDXS);

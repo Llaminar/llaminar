@@ -3106,5 +3106,328 @@ namespace llaminar2
             return FusedShardLocalArgmaxStatus::Error;
         }
 
+        // =====================================================================
+        // ILMHeadShadowProvider (Track 70 Certified Q4_0_L2opt Shadow Screen)
+        // =====================================================================
+
+        std::optional<LMHeadShadowSourceDescriptor>
+        ROCmQuantisedGemmKernel::queryLMHeadShadowSource()
+        {
+            ensureWeightsConverted();
+            if (!impl_ || !impl_->has_native_quantised ||
+                !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales)
+            {
+                return std::nullopt;
+            }
+            const uint8_t cb = impl_->native_quantised_codebook_id;
+            const bool is_q8 = (cb == kLMHeadShadowCodebookQ8_0);
+            const bool is_q6 = (cb == kLMHeadShadowCodebookQ6_K);
+            if ((!is_q8 && !is_q6) || (is_q6 && !impl_->d_weights_native_mins))
+            {
+                return std::nullopt;
+            }
+            const int n = static_cast<int>(N_);
+            const int k = static_cast<int>(K_);
+            if (n < kLMHeadShadowMinVocabShard || k < kLMHeadShadowMinHiddenDim || (k & 31) != 0)
+            {
+                return std::nullopt;
+            }
+            const std::uint64_t shadow_q4_bytes =
+                static_cast<std::uint64_t>(k >> 5) * static_cast<std::uint64_t>(n) * 16ull;
+            if (shadow_q4_bytes > 0x7FFFFF00ULL)
+            {
+                return std::nullopt;
+            }
+            const auto planes = impl_->nativeMetadataPlanes();
+            const uint8_t policy_cb = requireNativeQuantisedArithmeticPolicyCodebook(
+                cb, impl_->native_source_identity);
+            const int canonical_kb = rocmGemv_queryCanonicalWideSlabKB(cb, policy_cb, n, k);
+            if (canonical_kb < 1 || canonical_kb > 16 || (canonical_kb >= 2 && (k >> 5) < canonical_kb))
+            {
+                return std::nullopt;
+            }
+
+            LMHeadShadowSourceDescriptor desc{};
+            desc.N = n;
+            desc.K = k;
+            desc.native_codebook_id = cb;
+            desc.arithmetic_policy_codebook_id = policy_cb;
+            desc.native_metadata_layout = impl_->native_metadata_layout;
+            desc.native_meta_coded = planes.coded();
+            desc.superblock_phase = planes.superblock_phase;
+            desc.code_bit_shift = planes.code_bit_shift;
+            if (!desc.eligible())
+                return std::nullopt;
+            return desc;
+        }
+
+        bool ROCmQuantisedGemmKernel::buildLMHeadShadowWeights(
+            const LMHeadShadowMutableDeviceView &dst_view,
+            void *stream)
+        {
+            if (!stream || !dst_view.asConstView().valid())
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::buildLMHeadShadowWeights] Invalid explicit stream or destination view");
+                return false;
+            }
+            ensureWeightsConverted();
+            if (!impl_ || !impl_->has_native_quantised ||
+                !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                dst_view.N != static_cast<int>(N_) || dst_view.K != static_cast<int>(K_) ||
+                dst_view.native_codebook_id != impl_->native_quantised_codebook_id)
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::buildLMHeadShadowWeights] Prepared source weight mismatch");
+                return false;
+            }
+            return rocmLMHeadShadow_buildWeights(
+                impl_->d_weights_native_quantised,
+                impl_->nativeMetadataPlanes(),
+                &dst_view,
+                rocm_device_id_,
+                stream);
+        }
+
+        LMHeadShadowLaunchStatus
+        ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed(
+            const TensorBase *hidden_states,
+            TensorBase *seed_pair_out,
+            int n,
+            int k,
+            int activation_row_offset,
+            int vocab_offset,
+            const TensorBase *bias,
+            const LMHeadShadowDeviceView &shadow,
+            const LMHeadShadowLaunchWorkspace &ws,
+            DeviceWorkspaceManager *workspace)
+        {
+            auto execution_stream = static_cast<hipStream_t>(requireGPUStream());
+            ROCM_KERNEL_PROFILE_SCOPE_STREAM(ROCmKernelType::GEMM, execution_stream);
+
+            DeviceWorkspaceManager *effective_ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (effective_ws && effective_ws != workspace_)
+                workspace_ = effective_ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (effective_ws && effective_ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (effective_ws && effective_ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!hidden_states || !seed_pair_out || !shadow.valid() || !ws.valid() ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                shadow.N != n || shadow.K != k ||
+                activation_row_offset < 0 || vocab_offset < 0)
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Invalid arguments");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            if (!validateROCmWorkspaceBinding(
+                    effective_ws, rocm_device_id_, "ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed"))
+            {
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            const auto *A_fp32 = dynamic_cast<const FP32Tensor *>(hidden_states);
+            auto *pairs_fp32 = dynamic_cast<FP32Tensor *>(seed_pair_out);
+            if (!A_fp32 || !pairs_fp32)
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Requires FP32 hidden and seed pair tensors");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            const size_t need_input_bytes =
+                (static_cast<size_t>(activation_row_offset) + 1u) * static_cast<size_t>(k) * sizeof(float);
+            if (A_fp32->size_bytes() < need_input_bytes || pairs_fp32->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Tensor storage smaller than declared geometry");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            if (bias != nullptr || pairs_fp32->isMapped() ||
+                countedVerifierRows(1) ||
+                llaminar2::rocm::currentNativeQ8SerialGeometry().has_value())
+            {
+                return LMHeadShadowLaunchStatus::Ineligible;
+            }
+
+            const int partitions = rocmGemv_queryCanonicalWideSlabKB(
+                shadow.native_codebook_id, shadow.arithmetic_policy_codebook_id, n, k);
+            if (partitions < 1 || partitions > 16 || (partitions >= 2 && (k >> 5) < partitions))
+                return LMHeadShadowLaunchStatus::Ineligible;
+
+            const DeviceId target_device = DeviceId::rocm(rocm_device_id_);
+            TransferEngine::requireDeviceInput(
+                const_cast<FP32Tensor *>(A_fp32), target_device, gpu_stream_);
+            TransferEngine::requireDeviceOutput(
+                pairs_fp32, target_device, gpu_stream_);
+
+            const float *d_input = static_cast<const float *>(A_fp32->gpu_data_ptr());
+            float *d_seed_pair = static_cast<float *>(pairs_fp32->gpu_data_ptr());
+            if (activation_row_offset > 0 && d_input != nullptr)
+                d_input += static_cast<size_t>(activation_row_offset) * static_cast<size_t>(k);
+
+            if (!d_input || !d_seed_pair ||
+                !validatePointerDeviceOrLog(d_input, rocm_device_id_, "d_input",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed") ||
+                !validatePointerDeviceOrLog(d_seed_pair, rocm_device_id_, "d_seed_pair",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed") ||
+                !validatePointerDeviceOrLog(ws.d_A_int8, rocm_device_id_, "ws.d_A_int8",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed") ||
+                !validatePointerDeviceOrLog(ws.d_scales_A_blockwise, rocm_device_id_, "ws.d_scales_A_blockwise",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed") ||
+                !validatePointerDeviceOrLog(ws.d_ub, rocm_device_id_, "ws.d_ub",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed") ||
+                !validatePointerDeviceOrLog(ws.d_control, rocm_device_id_, "ws.d_control",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed"))
+            {
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            const bool fused_leader_quant =
+                ((reinterpret_cast<std::uintptr_t>(d_input) & 15u) == 0u) &&
+                ((reinterpret_cast<std::uintptr_t>(ws.d_A_int8) & 15u) == 0u);
+            if (!fused_leader_quant)
+            {
+                if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
+                        d_input, ws.d_A_int8, ws.d_scales_A_blockwise, 1, k,
+                        rocm_device_id_, gpu_stream_))
+                {
+                    LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Blockwise activation quantization failed");
+                    return LMHeadShadowLaunchStatus::Error;
+                }
+            }
+
+            const int rc = rocmLMHeadShadow_screenAndSeed(
+                fused_leader_quant ? d_input : nullptr,
+                fused_leader_quant,
+                &shadow,
+                &ws,
+                partitions,
+                vocab_offset,
+                d_seed_pair,
+                rocm_device_id_,
+                gpu_stream_);
+            if (rc == 1)
+            {
+                publishROCmTensorWrite(*pairs_fp32, rocm_device_id_, gpu_stream_);
+                return LMHeadShadowLaunchStatus::Launched;
+            }
+            LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Shadow Phase A launch failed (rc=" << rc << ")");
+            return LMHeadShadowLaunchStatus::Error;
+        }
+
+        LMHeadShadowLaunchStatus
+        ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine(
+            const TensorBase *gathered_seed_pairs,
+            TensorBase *final_pair_out,
+            int n,
+            int k,
+            int seed_participants,
+            int gather_offset_floats,
+            int vocab_offset,
+            const LMHeadShadowDeviceView &shadow,
+            const LMHeadShadowLaunchWorkspace &ws,
+            DeviceWorkspaceManager *workspace)
+        {
+            auto execution_stream = static_cast<hipStream_t>(requireGPUStream());
+            ROCM_KERNEL_PROFILE_SCOPE_STREAM(ROCmKernelType::GEMM, execution_stream);
+
+            DeviceWorkspaceManager *effective_ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (effective_ws && effective_ws != workspace_)
+                workspace_ = effective_ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (effective_ws && effective_ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (effective_ws && effective_ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!gathered_seed_pairs || !final_pair_out || !shadow.valid() || !ws.valid() ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                shadow.N != n || shadow.K != k ||
+                seed_participants < 1 || gather_offset_floats < 0 || vocab_offset < 0)
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Invalid arguments");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            if (!validateROCmWorkspaceBinding(
+                    effective_ws, rocm_device_id_, "ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine"))
+            {
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            const auto *seed_fp32 = dynamic_cast<const FP32Tensor *>(gathered_seed_pairs);
+            auto *final_fp32 = dynamic_cast<FP32Tensor *>(final_pair_out);
+            if (!seed_fp32 || !final_fp32)
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Requires FP32 seed and final pair tensors");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            const size_t need_seed_bytes =
+                (static_cast<size_t>(gather_offset_floats) +
+                 static_cast<size_t>(seed_participants) * 2u) * sizeof(float);
+            if (seed_fp32->size_bytes() < need_seed_bytes || final_fp32->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Tensor storage smaller than declared pair layout");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            if (final_fp32->isMapped())
+                return LMHeadShadowLaunchStatus::Ineligible;
+
+            const int partitions = rocmGemv_queryCanonicalWideSlabKB(
+                shadow.native_codebook_id, shadow.arithmetic_policy_codebook_id, n, k);
+            if (partitions < 1 || partitions > 16 || (partitions >= 2 && (k >> 5) < partitions))
+                return LMHeadShadowLaunchStatus::Ineligible;
+
+            const DeviceId target_device = DeviceId::rocm(rocm_device_id_);
+            TransferEngine::requireDeviceInput(
+                const_cast<FP32Tensor *>(seed_fp32), target_device, gpu_stream_);
+            if (static_cast<const TensorBase *>(final_fp32) != static_cast<const TensorBase *>(seed_fp32))
+            {
+                TransferEngine::requireDeviceOutput(final_fp32, target_device, gpu_stream_);
+            }
+
+            const float *d_gathered = static_cast<const float *>(seed_fp32->gpu_data_ptr());
+            float *d_final_pair = static_cast<float *>(final_fp32->gpu_data_ptr());
+            if (!d_gathered || !d_final_pair ||
+                !validatePointerDeviceOrLog(d_gathered, rocm_device_id_, "d_gathered_seed_pairs",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine") ||
+                !validatePointerDeviceOrLog(d_final_pair, rocm_device_id_, "d_final_pair_out",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine") ||
+                !validatePointerDeviceOrLog(ws.d_survivor_ids, rocm_device_id_, "ws.d_survivor_ids",
+                    "ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine"))
+            {
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            const int rc = rocmLMHeadShadow_compactAndRefine(
+                d_gathered,
+                gather_offset_floats,
+                seed_participants,
+                &shadow,
+                &ws,
+                partitions,
+                vocab_offset,
+                d_final_pair,
+                rocm_device_id_,
+                gpu_stream_);
+            if (rc == 1)
+            {
+                publishROCmTensorWrite(*final_fp32, rocm_device_id_, gpu_stream_);
+                return LMHeadShadowLaunchStatus::Launched;
+            }
+            LOG_ERROR("[ROCmQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Shadow Phase B launch failed (rc=" << rc << ")");
+            return LMHeadShadowLaunchStatus::Error;
+        }
+
     } // namespace rocm
 } // namespace llaminar2

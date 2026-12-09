@@ -2811,6 +2811,7 @@ namespace llaminar2
             throw std::logic_error(
                 "Ordinary compact shard-argmax requested but graph terminal layout is ineligible");
         }
+        lm_params.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
         const bool use_fused_ordinary_lm_head_argmax =
             use_ordinary_shard_argmax && !lm_layout.compute_all_positions;
         if (use_fused_ordinary_lm_head_argmax)
@@ -2826,10 +2827,53 @@ namespace llaminar2
             };
         }
 
-        graph.addNode("lm_head",
-                      ComputeStageFactory::createLMHead(lm_params),
-                      device);
-        graph.addDependency("lm_head", lm_head_dependency);
+        const bool use_ordinary_shadow_screen =
+            use_fused_ordinary_lm_head_argmax &&
+            (!lm_layout.verifier_rows.has_value() || !lm_layout.verifier_rows->countOwner()) &&
+            config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+            LMHeadStage::isPreparedWeightEligibleForShadowScreen(
+                config_.lm_head_shadow_screen_policy,
+                prepared_weight_store_,
+                lm_params.prepared_ref,
+                lm_params.serial_equivalent_partition_width,
+                lm_params.bias_tensor);
+        if (use_ordinary_shadow_screen)
+        {
+            auto screen_params = lm_params;
+            screen_params.fused_shard_local_argmax->shadow_phase =
+                LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+            graph.addNode("lm_head_shadow_screen",
+                          ComputeStageFactory::createLMHead(screen_params),
+                          device);
+            graph.addDependency("lm_head_shadow_screen", lm_head_dependency);
+            const std::string seed_gathered = addTerminalLogitsCollectiveToGraph(graph, "lm_head_shadow_screen", {
+                .collective = lm_terminal_collective,
+                .local_logits = buffers_.logits_local,
+                .full_logits = buffers_.logits,
+                .rows = lm_gather_rows,
+                .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
+                .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                .device = device,
+                .stage_name = "lm_head_shadow_seed_allgather",
+                .compact_shard_argmax = true,
+            });
+            lm_params.fused_shard_local_argmax->shadow_phase =
+                LMHeadStage::ShadowScreenPhase::CompactAndRefine;
+            lm_params.fused_shard_local_argmax->shadow_seed_participants = config_.tp_ctx->degree();
+            lm_params.fused_shard_local_argmax->shadow_gather_offset_floats = static_cast<int>(
+                NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(lm_gather_rows.capacity()));
+            graph.addNode("lm_head",
+                          ComputeStageFactory::createLMHead(lm_params),
+                          device);
+            graph.addDependency("lm_head", seed_gathered);
+        }
+        else
+        {
+            graph.addNode("lm_head",
+                          ComputeStageFactory::createLMHead(lm_params),
+                          device);
+            graph.addDependency("lm_head", lm_head_dependency);
+        }
         prev_node = "lm_head";
 
         const bool use_shard_argmax = use_verifier_shard_argmax || use_ordinary_shard_argmax;
@@ -3241,6 +3285,7 @@ namespace llaminar2
                 throw std::logic_error(
                     "Ordinary compact shard-argmax requested but partial graph terminal layout is ineligible");
             }
+            lm_params.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
             const bool use_fused_ordinary_lm_head_argmax =
                 use_ordinary_shard_argmax && !lm_layout.compute_all_positions;
             if (use_fused_ordinary_lm_head_argmax)
@@ -3256,10 +3301,53 @@ namespace llaminar2
                 };
             }
 
-            graph.addNode("lm_head",
-                          ComputeStageFactory::createLMHead(lm_params),
-                          device);
-            graph.addDependency("lm_head", lm_head_dependency);
+            const bool use_ordinary_shadow_screen =
+                use_fused_ordinary_lm_head_argmax &&
+                (!lm_layout.verifier_rows.has_value() || !lm_layout.verifier_rows->countOwner()) &&
+                config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+                LMHeadStage::isPreparedWeightEligibleForShadowScreen(
+                    config_.lm_head_shadow_screen_policy,
+                    prepared_weight_store_,
+                    lm_params.prepared_ref,
+                    lm_params.serial_equivalent_partition_width,
+                    lm_params.bias_tensor);
+            if (use_ordinary_shadow_screen)
+            {
+                auto screen_params = lm_params;
+                screen_params.fused_shard_local_argmax->shadow_phase =
+                    LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+                graph.addNode("lm_head_shadow_screen",
+                              ComputeStageFactory::createLMHead(screen_params),
+                              device);
+                graph.addDependency("lm_head_shadow_screen", lm_head_dependency);
+                const std::string seed_gathered = addTerminalLogitsCollectiveToGraph(graph, "lm_head_shadow_screen", {
+                    .collective = lm_terminal_collective,
+                    .local_logits = buffers_.logits_local,
+                    .full_logits = buffers_.logits,
+                    .rows = lm_gather_rows,
+                    .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
+                    .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                    .device = device,
+                    .stage_name = "lm_head_shadow_seed_allgather",
+                    .compact_shard_argmax = true,
+                });
+                lm_params.fused_shard_local_argmax->shadow_phase =
+                    LMHeadStage::ShadowScreenPhase::CompactAndRefine;
+                lm_params.fused_shard_local_argmax->shadow_seed_participants = config_.tp_ctx->degree();
+                lm_params.fused_shard_local_argmax->shadow_gather_offset_floats = static_cast<int>(
+                    NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(lm_gather_rows.capacity()));
+                graph.addNode("lm_head",
+                              ComputeStageFactory::createLMHead(lm_params),
+                              device);
+                graph.addDependency("lm_head", seed_gathered);
+            }
+            else
+            {
+                graph.addNode("lm_head",
+                              ComputeStageFactory::createLMHead(lm_params),
+                              device);
+                graph.addDependency("lm_head", lm_head_dependency);
+            }
             prev_node = "lm_head";
 
             const bool use_shard_argmax = use_verifier_shard_argmax || use_ordinary_shard_argmax;
@@ -3702,6 +3790,7 @@ namespace llaminar2
                         config_,
                         stage_device,
                         lm_layout);
+                lm_params.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
 
                 graph.addNode("lm_head",
                               ComputeStageFactory::createLMHead(lm_params),
@@ -4115,6 +4204,7 @@ namespace llaminar2
                 config_,
                 device,
                 lm_layout);
+        lm_params.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
 
         graph.addNode("lm_head",
                       ComputeStageFactory::createLMHead(lm_params),

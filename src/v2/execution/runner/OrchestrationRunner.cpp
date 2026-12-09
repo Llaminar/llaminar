@@ -3061,6 +3061,18 @@ namespace llaminar2
                 final_plan=std::move(selected.physical_plan);
             }
         }
+        if (!imported_model_context_reuse_authority_)
+        {
+            auto shadow_sel = selectLMHeadShadowAdmission(profile, device_configs, final_plan);
+            plan_.runtime.lm_head_shadow_screen_policy = shadow_sel.policy;
+            final_plan = std::move(shadow_sel.physical_plan);
+        }
+        else if (plan_.runtime.lm_head_shadow_screen_policy == LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt)
+        {
+            auto shadow_sel = selectLMHeadShadowAdmission(profile, device_configs, final_plan);
+            if (shadow_sel.policy == LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt)
+                final_plan = std::move(shadow_sel.physical_plan);
+        }
 
         if (imported_model_context_reuse_authority_)
         {

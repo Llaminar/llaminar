@@ -267,6 +267,10 @@ namespace llaminar2
         constexpr const char *ROCM_SELFREDUCE_COUNTERS = "rocm_selfreduce_counters"; ///< [ceil(N/128)] INT32 self-reduce counters
         constexpr const char *ROCM_PERSISTENT_HC_BARRIER = "rocm_persistent_hc_barrier"; ///< [8] UINT32 4-phase resident grid barrier state
         constexpr const char *ROCM_LM_HEAD_ARGMAX_COMPLETION = "rocm_lm_head_argmax_completion"; ///< [1] UINT32 self-resetting last-CTA completion counter for fused LMHead+ShardLocalArgmax
+        // Track 70 Certified Q4_0_L2opt M=1 LMHead shadow screen scratch (overlaid across non-concurrent graphs)
+        constexpr const char *LM_HEAD_SHADOW_UB = "lm_head_shadow_ub";                         ///< [N] FP32 Pass 1 certified upper bounds
+        constexpr const char *LM_HEAD_SHADOW_SURVIVOR_IDS = "lm_head_shadow_survivor_ids";     ///< [N] INT32 compacted survivor local row indices
+        constexpr const char *LM_HEAD_SHADOW_CONTROL = "lm_head_shadow_control";               ///< [16] UINT32 device control block (norm/seed/count/self-resetting retire ctrs)
 
         // ROCm FP32 hipBLAS batched pointer arrays for graph-capturable fused projections
         constexpr const char *ROCM_FP32_BATCH_A_PTRS = "rocm_fp32_batch_a_ptrs"; ///< [batch] device pointers to A matrices

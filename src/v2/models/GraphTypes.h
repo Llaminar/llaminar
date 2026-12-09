@@ -300,6 +300,8 @@ namespace llaminar2
         /** Rank-local immutable pre-quota declarations only; never a live owner or wire pointer. */
         std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
         std::shared_ptr<const class Qwen4ExpReplicatedPLECohort> ngram_replicated_ple_cohort; ///< Actual Rank-owned fixed-head producer composition; no live state.
+        /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy. */
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
         /// Multi-token prediction feature gates and verification mode.
         MTPRuntimeConfig mtp;

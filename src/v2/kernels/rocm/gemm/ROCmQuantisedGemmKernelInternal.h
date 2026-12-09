@@ -503,6 +503,51 @@ namespace llaminar2
                 float *d_out_pairs,
                 int device_id, void *stream);
 
+            /**
+             * @brief Query the exact canonical serial-M1 K-partition count (`kb` in 1..16) for ROCm wide-N Q8_0/Q6_K.
+             *
+             * Shared by `launchWideSlabArgmaxImpl` and Track 70 `ROCmLMHeadShadowScreen` so Pass 2 exact
+             * refinement matches the 1-pass production accumulation tree to 0-ULP across every (N, K).
+             */
+            int rocmGemv_queryCanonicalWideSlabKB(
+                uint8_t codebook_id,
+                uint8_t arithmetic_policy_codebook_id,
+                int N,
+                int K);
+
+            /** @brief Track 70 cold shadow builder (Q4_0_L2opt + outward FP16 radii + row-major native copy). */
+            bool rocmLMHeadShadow_buildWeights(
+                const std::uint8_t *d_bm_payload,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_bm_meta,
+                const ::llaminar2::LMHeadShadowMutableDeviceView *dst_view,
+                int device_id,
+                void *stream);
+
+            /** @brief Track 70 Phase A: blk32-Q8 activation + Q4_0_L2opt Pass 1 ub + Seed1 exact pair. */
+            int rocmLMHeadShadow_screenAndSeed(
+                const float *d_input_fp32,
+                bool fused_leader_quant,
+                const ::llaminar2::LMHeadShadowDeviceView *shadow,
+                const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+                int partitions,
+                int vocab_offset,
+                float *d_seed_pair_out,
+                int device_id,
+                void *stream);
+
+            /** @brief Track 70 Phase B: Compact(ub >= max_r tau_r) + Row-Major Native Pass 2 (0-ULP). */
+            int rocmLMHeadShadow_compactAndRefine(
+                const float *d_gathered_seed_pairs,
+                int gather_offset_floats,
+                int seed_participants,
+                const ::llaminar2::LMHeadShadowDeviceView *shadow,
+                const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+                int partitions,
+                int vocab_offset,
+                float *d_final_pair_out,
+                int device_id,
+                void *stream);
+
             bool rocmGemv_native_quantised_small_m_fp32(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,

@@ -4368,6 +4368,79 @@ bool rocmInitIQGridTables(
     return true;
 }
 
+int rocmGemv_queryCanonicalWideSlabKB(
+    uint8_t codebook_id,
+    uint8_t arithmetic_policy_codebook_id,
+    int N,
+    int K)
+{
+    if (N <= 0 || K <= 0 || (K & 31) != 0)
+        return 0;
+    const bool is_q8 = (codebook_id == NATIVE_QUANTISED_Q8_0);
+    const bool is_q6 = (codebook_id == NATIVE_QUANTISED_Q6_K);
+    if (!is_q8 && !is_q6)
+        return 0;
+
+    constexpr int NUM_CUS = 60;
+    constexpr int MIN_BLOCKS_PER_WAVE = 1;
+    constexpr int KB_CAP =
+        llaminar2::NativeQuantisedGroupedDecodePolicy::maximum_k_partitions;
+    const int blocks_per_row = K >> 5;
+
+    const auto &rocm_env = llaminar2::debugEnv().rocm;
+    const int api_kb_override =
+        g_native_quantised_kb_override.load(std::memory_order_relaxed);
+    const int api_waves_override =
+        g_native_quantised_target_waves_override.load(std::memory_order_relaxed);
+    const int explicit_kb_override =
+        (api_kb_override > 0) ? api_kb_override : rocm_env.native_quantised_gemv_kb;
+    const int explicit_waves_override =
+        (api_waves_override > 0)
+            ? api_waves_override
+            : rocm_env.native_quantised_gemv_target_waves;
+    const NativeQuantisedDecodeGeneratedRuntimeConfig generated_cfg =
+        resolveNativeQuantisedSerialM1RuntimeConfigForPolicy(
+            arithmetic_policy_codebook_id, N, K);
+
+    const int policy_kb =
+        (explicit_kb_override > 0) ? explicit_kb_override : generated_cfg.kb;
+    const int policy_target_waves =
+        (explicit_waves_override > 0)
+            ? explicit_waves_override
+            : generated_cfg.target_waves_per_cu;
+
+    constexpr int TN = 128;
+    const int grid_n = 1 + (N - 1) / TN;
+    constexpr int DEFAULT_TARGET_WAVES_PER_CU = 24;
+    constexpr int Q8_0_TARGET_WAVES_PER_CU = 4;
+    const int default_waves = is_q8 ? Q8_0_TARGET_WAVES_PER_CU : DEFAULT_TARGET_WAVES_PER_CU;
+    const int TARGET_WAVES_PER_CU =
+        (policy_target_waves > 0) ? policy_target_waves : default_waves;
+    const int target_total_waves = TARGET_WAVES_PER_CU * NUM_CUS;
+    int kb_raw = std::max(1, (target_total_waves + grid_n - 1) / grid_n);
+    int kb_max = std::min(std::max(1, blocks_per_row / MIN_BLOCKS_PER_WAVE), KB_CAP);
+    kb_raw = std::min(kb_raw, kb_max);
+
+    int kb = kb_raw;
+    if (blocks_per_row % kb_raw != 0)
+    {
+        for (int d = 1; d < kb_raw; ++d)
+        {
+            if (kb_raw - d >= 1 && blocks_per_row % (kb_raw - d) == 0) { kb = kb_raw - d; break; }
+            if (kb_raw + d <= kb_max && blocks_per_row % (kb_raw + d) == 0) { kb = kb_raw + d; break; }
+        }
+    }
+    if (kb < 1) kb = 1;
+    if (policy_kb > 0)
+    {
+        kb = std::min(policy_kb, KB_CAP);
+        if (kb > blocks_per_row) kb = blocks_per_row;
+    }
+    if (kb < 1 || kb > 16 || (kb >= 2 && blocks_per_row < kb))
+        return 0;
+    return kb;
+}
+
 static int launchWideSlabArgmaxImpl(
     const float *d_input_fp32,
     int8_t *d_A_int8_mut,
@@ -4427,67 +4500,23 @@ static int launchWideSlabArgmaxImpl(
     if (!aligned_nt || !slc_32bit_ok)
         return 0;
 
-    constexpr int NUM_CUS = 60;
-    constexpr int MIN_BLOCKS_PER_WAVE = 1;
-    constexpr int KB_CAP =
-        llaminar2::NativeQuantisedGroupedDecodePolicy::maximum_k_partitions;
-    const int blocks_per_row = K >> 5;
-
+    const int kb = rocmGemv_queryCanonicalWideSlabKB(
+        codebook_id, arithmetic_policy_codebook_id, N, K);
     const auto &rocm_env = llaminar2::debugEnv().rocm;
     const int api_kb_override =
         g_native_quantised_kb_override.load(std::memory_order_relaxed);
     const int api_waves_override =
         g_native_quantised_target_waves_override.load(std::memory_order_relaxed);
-    const int explicit_kb_override =
-        (api_kb_override > 0) ? api_kb_override : rocm_env.native_quantised_gemv_kb;
-    const int explicit_waves_override =
-        (api_waves_override > 0)
-            ? api_waves_override
-            : rocm_env.native_quantised_gemv_target_waves;
     const bool has_explicit_tuning =
-        explicit_kb_override > 0 || explicit_waves_override > 0;
+        ((api_kb_override > 0) ? api_kb_override : rocm_env.native_quantised_gemv_kb) > 0 ||
+        ((api_waves_override > 0) ? api_waves_override : rocm_env.native_quantised_gemv_target_waves) > 0;
     const NativeQuantisedDecodeGeneratedRuntimeConfig generated_cfg =
         resolveNativeQuantisedSerialM1RuntimeConfigForPolicy(
             arithmetic_policy_codebook_id, N, K);
     if (!has_explicit_tuning && !generated_cfg.has_generated)
         return 0;
 
-    const int policy_kb =
-        (explicit_kb_override > 0) ? explicit_kb_override : generated_cfg.kb;
-    const int policy_target_waves =
-        (explicit_waves_override > 0)
-            ? explicit_waves_override
-            : generated_cfg.target_waves_per_cu;
-
-    constexpr int TN = 128;
-    const int grid_n = 1 + (N - 1) / TN;
-    constexpr int DEFAULT_TARGET_WAVES_PER_CU = 24;
-    constexpr int Q8_0_TARGET_WAVES_PER_CU = 4;
-    const int default_waves = is_q8 ? Q8_0_TARGET_WAVES_PER_CU : DEFAULT_TARGET_WAVES_PER_CU;
-    const int TARGET_WAVES_PER_CU =
-        (policy_target_waves > 0) ? policy_target_waves : default_waves;
-    const int target_total_waves = TARGET_WAVES_PER_CU * NUM_CUS;
-    int kb_raw = std::max(1, (target_total_waves + grid_n - 1) / grid_n);
-    int kb_max = std::min(std::max(1, blocks_per_row / MIN_BLOCKS_PER_WAVE), KB_CAP);
-    kb_raw = std::min(kb_raw, kb_max);
-
-    int kb = kb_raw;
-    if (blocks_per_row % kb_raw != 0)
-    {
-        for (int d = 1; d < kb_raw; ++d)
-        {
-            if (kb_raw - d >= 1 && blocks_per_row % (kb_raw - d) == 0) { kb = kb_raw - d; break; }
-            if (kb_raw + d <= kb_max && blocks_per_row % (kb_raw + d) == 0) { kb = kb_raw + d; break; }
-        }
-    }
-    if (kb < 1) kb = 1;
-    if (policy_kb > 0)
-    {
-        kb = std::min(policy_kb, KB_CAP);
-        if (kb > blocks_per_row) kb = blocks_per_row;
-    }
-
-    if (kb < 1 || kb > 16 || (kb >= 2 && blocks_per_row < kb))
+    if (kb < 1 || kb > 16 || (kb >= 2 && (K >> 5) < kb))
         return 0;
 
     const auto &hw = llaminar2::rocmHardwareMetadata().at(device_id);

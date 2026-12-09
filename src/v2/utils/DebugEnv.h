@@ -225,6 +225,22 @@ namespace llaminar2
         return enabled.value_or(qualified_default);
     }
 
+    /** @brief Enable Track 70 PMA-admitted Q4_0_L2opt certified M=1 LMHead shadow screening (0 disables for A/B). */
+    inline bool lmHeadShadowScreenEnabled(bool qualified_default = true)
+    {
+        static const std::optional<bool> enabled = []() -> std::optional<bool> {
+            const auto *value = std::getenv("LLAMINAR_LM_HEAD_SHADOW_SCREEN");
+            if (!value)
+                return std::nullopt;
+            if (std::strcmp(value, "0") == 0)
+                return false;
+            if (std::strcmp(value, "1") == 0)
+                return true;
+            throw std::invalid_argument("LLAMINAR_LM_HEAD_SHADOW_SCREEN accepts 0 or 1");
+        }();
+        return enabled.value_or(qualified_default);
+    }
+
     /**
      * @brief Tracks whether selected environment variables were present at the last reload.
      *

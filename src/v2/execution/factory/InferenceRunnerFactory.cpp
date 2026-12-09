@@ -3292,6 +3292,7 @@ namespace llaminar2
         graph_config.ngram_table_placement = config.ngram_table_placement;
         graph_config.retained_host_services = config.retained_host_services;
         graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+        graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
         graph_config.cpu_serial_expert_storage = config.cpu_serial_expert_storage;
 
@@ -4309,6 +4310,7 @@ namespace llaminar2
         graph_config.ngram_table_placement = config.ngram_table_placement;
         graph_config.retained_host_services = config.retained_host_services;
         graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+        graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
         graph_config.cpu_serial_expert_storage = config.cpu_serial_expert_storage;
 

@@ -33003,6 +33003,7 @@ if(V2_PERF_TESTS_ONLY)
     include(cmake/V2CUDAVerifierDispatchTableTests.cmake)
     include(cmake/V2ROCmGroupedFFNArchitectureTests.cmake)
     include(cmake/V2ROCmRetainedM1NumericsTests.cmake)
+include(cmake/V2ROCmLMHeadShadowScreenTests.cmake)
 endif()
 
 # =============================================================================
@@ -42362,6 +42363,7 @@ include(cmake/V2RetainedM1HCFFNTests.cmake)
 include(cmake/V2CUDAVerifierDispatchTableTests.cmake)
 include(cmake/V2ROCmGroupedFFNArchitectureTests.cmake)
 include(cmake/V2ROCmRetainedM1NumericsTests.cmake)
+include(cmake/V2ROCmLMHeadShadowScreenTests.cmake)
 
 add_v2_test(V2_Integration_MoEOverlayInferenceEpochRoster
     COMMAND $<TARGET_FILE:v2_test_moe_overlay_device_epoch_protocol>

@@ -21,6 +21,7 @@
 #include "ExpertSlabTypes.h"
 #include "WeightPlan.h"
 #include "kernels/common/OriginalOutputSlice.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "../kernels/KernelFactory.h"
 #include "../kernels/common/PreparedEmbeddingWeights.h"
 
@@ -249,6 +250,26 @@ namespace llaminar2
         ITensorFusedGateUpGemm *fusedGateUpKernel(
             const PreparedWeightRef &gate_ref,
             const PreparedWeightRef &up_ref) const;
+
+        // =========================================================================
+        // Track 70 Certified M=1 LMHead Shadow Screen Storage (PMA-Owned)
+        // =========================================================================
+
+        /**
+         * @brief Materialize (cold, before graph capture) or borrow the PMA-owned Track 70 LMHead shadow slab.
+         *
+         * Claims `PhysicalMemoryOwner::AdditionalModelWeights` from the installed
+         * `PhysicalMemoryAuthority`, allocates one 256B-aligned device slab, and invokes
+         * `ILMHeadShadowProvider::buildLMHeadShadowWeights` on @p stream once per `(ref, device)`.
+         * Shared automatically between main M=1 decode and all sequential MTP draft steps.
+         */
+        std::optional<LMHeadShadowDeviceView> getOrBuildLMHeadShadow(
+            const PreparedWeightRef &ref,
+            void *stream);
+
+        /** @brief Lock-protected read-only lookup of an already-materialized LMHead shadow slab (capture-safe). */
+        std::optional<LMHeadShadowDeviceView> findLMHeadShadow(
+            const PreparedWeightRef &ref) const;
 
         // =========================================================================
         // Embedding Preparation & Resolution
@@ -674,5 +695,9 @@ namespace llaminar2
         // Note: expert_slabs_ itself is protected by the existing mutex_ for insert/erase.
         // Per-slab reads/writes use slab_mutex inside ExpertSlabEntry.
         // shared_ptr ensures slab entries outlive concurrent readers even during erase.
+
+        struct LMHeadShadowEntry;
+        std::unordered_map<PreparedBindingKey, std::shared_ptr<LMHeadShadowEntry>, PreparedBindingKeyHash>
+            lm_head_shadows_;
     };
 }
