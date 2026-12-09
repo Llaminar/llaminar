@@ -4430,7 +4430,7 @@ namespace
         return (off + k_bytes + v_bytes <= inv.scratch_bytes) ? off : 0u;
     }
 
-    template <bool StageKOnly>
+    template <bool StageKOnly, bool AllowStagedKV = true>
     __device__ __forceinline__ void phase5QKNormRoPEKVAppend(
         const PrefillQSAPreInvocation &inv,
         int live_rows)
@@ -4442,7 +4442,8 @@ namespace
         const int old_head = __builtin_amdgcn_readfirstlane((origin + prefix) % cap);
         const int n_q = __builtin_amdgcn_readfirstlane(inv.local_q_heads);
         const int n_kv = __builtin_amdgcn_readfirstlane(inv.local_kv_heads);
-        const std::size_t kv_stage_off = computeOverlayBKVStageOffset<StageKOnly>(inv, live_rows);
+        const std::size_t kv_stage_off = AllowStagedKV
+            ? computeOverlayBKVStageOffset<StageKOnly>(inv, live_rows) : 0u;
         const bool staged_kv = (kv_stage_off != 0u);
         const float *const k_stage_ptr = staged_kv
             ? reinterpret_cast<const float *>(static_cast<const std::uint8_t *>(inv.scratch) + kv_stage_off) : nullptr;
@@ -5204,7 +5205,7 @@ namespace
         }
 
         // Phase 5: Q/K RMSNorm + RoPE + FP16 KV Ring Append + ring_head/cached_tokens advance
-        phase5QKNormRoPEKVAppend<Mode == detail::QSAKernelMode::Q8Only>(inv, live_rows);
+        phase5QKNormRoPEKVAppend<Mode == detail::QSAKernelMode::Q8Only, !GeneralCodebooks>(inv, live_rows);
     }
 
     // =========================================================================
