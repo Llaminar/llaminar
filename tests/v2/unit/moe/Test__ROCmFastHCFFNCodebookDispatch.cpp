@@ -252,16 +252,17 @@ TEST(ROCmFastHCFFNCodebookDispatch, CoversAllUnslothGDNAndQSADecodeModesWithoutC
 
     // Every quantized Unsloth QFN GDN (qkv, z, ssm_out) combination resolves to a specialized mode.
     struct GdnCase { std::uint8_t qkv; std::uint8_t z; std::uint8_t out; GDNCodebookMode expected; };
-    const std::array<GdnCase, 9> gdn_cases{{
+    const std::array<GdnCase, 10> gdn_cases{{
         {19u, 19u, 19u, GDNCodebookMode::AllQ8},        // Q8_0, UD-Q6_K_XL, UD-Q5_K_XL, UD-Q4_K_XL
-        {8u,  8u,  19u, GDNCodebookMode::Q6K_Q8Out},    // UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS
+        {8u,  8u,  19u, GDNCodebookMode::Q6K_Q8Out},    // UD-IQ4_XS, UD-Q3_K_XL
         {8u,  8u,  8u,  GDNCodebookMode::Q6K_Q6K},      // UD-IQ3_XXS (35L)
         {19u, 19u, 8u,  GDNCodebookMode::Q8_Q6K},       // UD-IQ3_XXS (1L)
-        {7u,  7u,  19u, GDNCodebookMode::Q5K_Q8Out},    // UD-Q2_0, UD-IQ1_M
-        {7u,  7u,  7u,  GDNCodebookMode::Q5K_Q5K},      // UD-IQ1_S
-        {8u,  8u,  7u,  GDNCodebookMode::Q6K_Q5K},      // UD-IQ1_S
-        {7u,  8u,  19u, GDNCodebookMode::Q5K_Q6K_Q8Out},// UD-IQ1_M mixed qkv=Q5_K, z=Q6_K, out=Q8_0
+        {7u,  7u,  19u, GDNCodebookMode::Q5K_Q8Out},    // Q5_K+Q8_0
+        {7u,  7u,  7u,  GDNCodebookMode::Q5K_Q5K},      // Q5_K+Q5_K
+        {8u,  8u,  7u,  GDNCodebookMode::Q6K_Q5K},      // Q6_K+Q5_K
+        {7u,  8u,  19u, GDNCodebookMode::Q5K_Q6K_Q8Out},// UD-IQ1_M, UD-Q2_0 mixed qkv=Q5_K, z=Q6_K, out=Q8_0
         {7u,  8u,  7u,  GDNCodebookMode::Q5K_Q6K_Q5K},  // UD-IQ1_S mixed qkv=Q5_K, z=Q6_K, out=Q5_K
+        {19u, 8u,  19u, GDNCodebookMode::Q8_Q6K_Q8Out}, // UD-IQ2_XS, UD-Q2_K_XL mixed qkv=Q8_0, z=Q6_K, out=Q8_0
     }};
     for (const auto &c : gdn_cases)
     {

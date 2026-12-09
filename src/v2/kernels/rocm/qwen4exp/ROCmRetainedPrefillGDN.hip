@@ -48,7 +48,8 @@ namespace
         case PrefillGDNCodebookMode::Q8Only: return detail::getGDNKernelFnQ8(short_chunk);
         case PrefillGDNCodebookMode::Q6_Q8:  return detail::getGDNKernelFnQ6(short_chunk);
         case PrefillGDNCodebookMode::Q6_Q6:
-        case PrefillGDNCodebookMode::Q8_Q6:  return detail::getGDNKernelFnQ6Out(mode, short_chunk);
+        case PrefillGDNCodebookMode::Q8_Q6:
+        case PrefillGDNCodebookMode::Q8Q6_Q8: return detail::getGDNKernelFnQ6Out(mode, short_chunk);
         case PrefillGDNCodebookMode::Q5_Q8:
         case PrefillGDNCodebookMode::Q5_Q5:  return detail::getGDNKernelFnQ5(mode, short_chunk);
         case PrefillGDNCodebookMode::Q6_Q5:

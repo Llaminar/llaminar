@@ -2125,12 +2125,14 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__GFX9__)
     constexpr bool kIsGeneral = (Mode == GDNCodebookMode::GeneralAll19);
     constexpr bool kMixedQkvQ5Z6 = (Mode == GDNCodebookMode::Q5K_Q6K_Q8Out || Mode == GDNCodebookMode::Q5K_Q6K_Q5K);
+    constexpr bool kMixedQkvQ8Z6 = (Mode == GDNCodebookMode::Q8_Q6K_Q8Out);
     constexpr bool kQkvIsQ8 = (Mode == GDNCodebookMode::AllQ8 || Mode == GDNCodebookMode::Q8_Q6K);
     constexpr bool kQkvIsQ6K = (Mode == GDNCodebookMode::Q6K_Q8Out || Mode == GDNCodebookMode::Q6K_Q6K ||
                                 Mode == GDNCodebookMode::Q6K_Q5K);
     constexpr bool kQkvIsQ5K = (Mode == GDNCodebookMode::Q5K_Q8Out || Mode == GDNCodebookMode::Q5K_Q5K);
     constexpr bool kOutIsQ8 = (Mode == GDNCodebookMode::AllQ8 || Mode == GDNCodebookMode::Q6K_Q8Out ||
-                               Mode == GDNCodebookMode::Q5K_Q8Out || Mode == GDNCodebookMode::Q5K_Q6K_Q8Out);
+                               Mode == GDNCodebookMode::Q5K_Q8Out || Mode == GDNCodebookMode::Q5K_Q6K_Q8Out ||
+                               Mode == GDNCodebookMode::Q8_Q6K_Q8Out);
     constexpr bool kOutIsQ6K = (Mode == GDNCodebookMode::Q6K_Q6K || Mode == GDNCodebookMode::Q8_Q6K);
     constexpr bool kOutIsQ5K = (Mode == GDNCodebookMode::Q5K_Q5K || Mode == GDNCodebookMode::Q6K_Q5K ||
                                 Mode == GDNCodebookMode::Q5K_Q6K_Q5K);
@@ -2235,6 +2237,18 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
             if constexpr (kMixedQkvQ5Z6) {
                 if (is_qkv) {
                     completeProjectionFlatQ5K<FullGDN, CompactPath>(
+                        proj, cb, ce, shared.activation, E,
+                        tile_lds, terms_lds_floats, true,
+                        full.conv_weight, full.conv_bias, full.conv_state, full.gdn_recurrence_in);
+                } else {
+                    completeProjectionFlatQ6K<FullGDN, CompactPath>(
+                        proj, cb, ce, shared.activation, E,
+                        tile_lds, terms_lds_floats, false,
+                        full.conv_weight, full.conv_bias, full.conv_state, full.gdn_recurrence_in);
+                }
+            } else if constexpr (kMixedQkvQ8Z6) {
+                if (is_qkv) {
+                    completeProjectionFlatQ8<FullGDN, CompactPath>(
                         proj, cb, ce, shared.activation, E,
                         tile_lds, terms_lds_floats, true,
                         full.conv_weight, full.conv_bias, full.conv_state, full.gdn_recurrence_in);
@@ -2531,6 +2545,7 @@ static const void* selectFunction(
         LLAMINAR_GDN_MODE_CASE(Q6K_Q5K)
         LLAMINAR_GDN_MODE_CASE(Q5K_Q6K_Q8Out)
         LLAMINAR_GDN_MODE_CASE(Q5K_Q6K_Q5K)
+        LLAMINAR_GDN_MODE_CASE(Q8_Q6K_Q8Out)
         LLAMINAR_GDN_MODE_CASE(GeneralAll19)
 #undef LLAMINAR_GDN_MODE_CASE
         }

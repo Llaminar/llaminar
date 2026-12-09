@@ -27,6 +27,7 @@
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
@@ -1027,6 +1028,8 @@ TEST(ROCmRetainedPrefillCodebookReplay, GDNAllSpecializedShardsParityAndCompatCo
             {"GDN_Q6_Q5", "Q6_K", "Q6_K", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative},
             {"GDN_Q5Q6_Q8", "Q5_K", "Q6_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
             {"GDN_Q5Q6_Q5", "Q5_K", "Q6_K", "Q5_K", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q8Q6_Q8", "Q8_0", "Q6_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
+            {"GDN_Q8Q6_Q8_PBP", "Q8_0", "Q6_K", "Q8_0", GPUPreparedWeightPoolLayout::MigrationReusable},
             {"GDN_Q4_Q8", "Q4_K", "Q4_K", "Q8_0", GPUPreparedWeightPoolLayout::SourceNative},
             {"GDN_Q4_Q4", "Q4_K", "Q4_K", "Q4_K", GPUPreparedWeightPoolLayout::SourceNative},
             {"GDN_Q5_Q5_PBP", "Q5_K", "Q5_K", "Q5_K", GPUPreparedWeightPoolLayout::MigrationReusable},
@@ -3050,6 +3053,241 @@ TEST(ROCmRetainedPrefillCodebookReplay, HCFFNDualOutQ2_0ZeroULPBitExactVs1ColAnd
         }
     });
 }
+
+/**
+ * @test 0-ULP bit-exact grouped MTP verifier GDN replay across UD-IQ2_XS / UD-Q2_K_XL
+ *       `(Q8_0, Q6_K, Q8_0)` and UD-IQ3_XXS `(Q6_K, Q6_K, Q6_K)` / `(Q8_0, Q8_0, Q6_K)`
+ *       fast paths (`Compact8Fast`, `Compact16Fast`, and arbitrary-TP `Compact8/1024`) vs `ShardGen`.
+ */
+TEST(ROCmRetainedPrefillCodebookReplay, GroupedVerifierGDNUDCodebooksZeroULPReplay)
+{
+    if (!ensureROCmDevice0Ready()) GTEST_SKIP() << "No ROCm device 0 available";
+    namespace vgdn = llaminar2::rocm::grouped_verifier_gdn;
+    const DeviceId device = DeviceId::rocm(kTestDeviceOrdinal);
+    auto worker = GPUDeviceContextPool::instance().retainAMDContext(kTestDeviceOrdinal);
+    worker->submitAndWait([&] {
+        ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+        ScopedHipStream stream;
+
+        struct VerifierGDNCase
+        {
+            const char *label;
+            const char *qkv;
+            const char *z;
+            const char *out;
+            int cap_M;
+            int live_m;
+            int nk;
+            int nv;
+            bool ab_fp16;
+            GPUPreparedWeightPoolLayout layout;
+        };
+        const std::vector<VerifierGDNCase> cases = {
+            // UD-IQ2_XS / UD-Q2_K_XL (36L): (Q8_0, Q6_K, Q8_0) across Compact8Fast, Compact16Fast, arbitrary-TP
+            {"VGDN_Q8Q6_Q8_C8F_FP16",  "Q8_0", "Q6_K", "Q8_0", 8,  5,  4, 12, true,  GPUPreparedWeightPoolLayout::SourceNative},
+            {"VGDN_Q8Q6_Q8_C8F_FP32",  "Q8_0", "Q6_K", "Q8_0", 8,  5,  4, 12, false, GPUPreparedWeightPoolLayout::SourceNative},
+            {"VGDN_Q8Q6_Q8_C8F_PBP",   "Q8_0", "Q6_K", "Q8_0", 8,  5,  4, 12, true,  GPUPreparedWeightPoolLayout::MigrationReusable},
+            {"VGDN_Q8Q6_Q8_C16F_FP16", "Q8_0", "Q6_K", "Q8_0", 16, 11, 4, 12, true,  GPUPreparedWeightPoolLayout::SourceNative},
+            {"VGDN_Q8Q6_Q8_C16F_FP32", "Q8_0", "Q6_K", "Q8_0", 16, 11, 4, 12, false, GPUPreparedWeightPoolLayout::SourceNative},
+            {"VGDN_Q8Q6_Q8_ArbTP",     "Q8_0", "Q6_K", "Q8_0", 6,  4,  2, 6,  true,  GPUPreparedWeightPoolLayout::SourceNative},
+            // UD-IQ3_XXS (35L): (Q6_K, Q6_K, Q6_K) Compact8Fast + Compact16Fast
+            {"VGDN_Q6Q6_Q6_C8F_FP16",  "Q6_K", "Q6_K", "Q6_K", 8,  5,  4, 12, true,  GPUPreparedWeightPoolLayout::SourceNative},
+            {"VGDN_Q6Q6_Q6_C16F_FP16", "Q6_K", "Q6_K", "Q6_K", 16, 11, 4, 12, true,  GPUPreparedWeightPoolLayout::SourceNative},
+            // UD-IQ3_XXS (1L): (Q8_0, Q8_0, Q6_K) Compact8Fast + Compact16Fast
+            {"VGDN_Q8Q8_Q6_C8F_FP16",  "Q8_0", "Q8_0", "Q6_K", 8,  5,  4, 12, true,  GPUPreparedWeightPoolLayout::SourceNative},
+            {"VGDN_Q8Q8_Q6_C16F_FP16", "Q8_0", "Q8_0", "Q6_K", 16, 11, 4, 12, true,  GPUPreparedWeightPoolLayout::SourceNative},
+        };
+
+        constexpr int H = 2560;
+        constexpr int R = 320;
+        const auto hc_dn = prepareMatrix("Q8_0", R, 4 * H, 77001u, device, "vgdn.hcdn", GPUPreparedWeightPoolLayout::SourceNative);
+        const auto hc_up = prepareMatrix("Q8_0", 4 * H, R, 77002u, device, "vgdn.hcup", GPUPreparedWeightPoolLayout::SourceNative);
+        const auto zero_inj = prepareZeroQ4_0Matrix(4, 4 * H, device, "vgdn.zeroinj");
+
+        for (const auto &c : cases)
+        {
+            const int N_z = c.nv * 128;
+            const int N_qkv = (2 * c.nk + c.nv) * 128;
+            const uint32_t sb = static_cast<uint32_t>(std::hash<std::string>{}(c.label) & 0xFFFFFFu);
+            auto w_qkv = prepareMatrix(c.qkv, N_qkv, H, sb + 11u, device, std::string(c.label) + ".qkv", c.layout);
+            auto w_z   = prepareMatrix(c.z,   N_z,   H, sb + 12u, device, std::string(c.label) + ".z",   c.layout);
+            auto w_out = prepareMatrix(c.out, H,   N_z, sb + 13u, device, std::string(c.label) + ".out", c.layout);
+
+            DeviceBuf<float> d_trunk(static_cast<std::size_t>(c.cap_M) * 4u * H);
+            DeviceBuf<float> d_norm_gain(4u * H);
+            DeviceBuf<float> d_norm_out(static_cast<std::size_t>(c.cap_M) * 4u * H);
+            DeviceBuf<float> d_inj_out(static_cast<std::size_t>(c.cap_M) * 4u);
+            DeviceBuf<float> d_raw_down(static_cast<std::size_t>(c.cap_M) * R);
+            DeviceBuf<float> d_act_down(static_cast<std::size_t>(c.cap_M) * R);
+            DeviceBuf<float> d_read_logits(static_cast<std::size_t>(c.cap_M) * 4u * H);
+            DeviceBuf<float> d_mixed(static_cast<std::size_t>(c.cap_M) * H);
+            DeviceBuf<float> d_qkv_out(static_cast<std::size_t>(c.cap_M) * N_qkv);
+            DeviceBuf<float> d_z_out(static_cast<std::size_t>(c.cap_M) * N_z);
+            DeviceBuf<float> d_a_out(static_cast<std::size_t>(c.cap_M) * c.nv);
+            DeviceBuf<float> d_b_out(static_cast<std::size_t>(c.cap_M) * c.nv);
+            DeviceBuf<float> d_conv_w(static_cast<std::size_t>(N_qkv) * 4u);
+            DeviceBuf<float> d_conv_state(static_cast<std::size_t>(N_qkv) * 3u);
+            const int conv_snap_stride = N_qkv * 3;
+            DeviceBuf<float> d_conv_snap(static_cast<std::size_t>(c.cap_M) * conv_snap_stride);
+            DeviceBuf<float> d_gdn_in(static_cast<std::size_t>(c.cap_M) * N_qkv);
+            DeviceBuf<float> d_a_log(c.nv);
+            DeviceBuf<float> d_dt_bias(c.nv);
+            DeviceBuf<float> d_init_state(static_cast<std::size_t>(c.nv) * 128u * 128u);
+            const llaminar2::gdn::GDNDenseCompactGeometry cgeom(c.nv, 128, 128, 1, c.cap_M);
+            DeviceBuf<float> d_compact_storage(cgeom.bankFloats());
+            DeviceBuf<float> d_attn_out(static_cast<std::size_t>(c.cap_M) * N_z);
+            DeviceBuf<float> d_ssm_gamma(128u);
+            DeviceBuf<float> d_attn_proj_out(static_cast<std::size_t>(c.cap_M) * H);
+            DeviceBuf<std::int32_t> d_live_rows(1u);
+            const std::size_t scratch_bytes = vgdn::groupedVerifierGDNScratchBytes(c.cap_M, H, R, c.nv);
+            DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+
+            DeviceBuf<std::uint16_t> d_wa_h(static_cast<std::size_t>(c.nv) * H);
+            DeviceBuf<std::uint16_t> d_wb_h(static_cast<std::size_t>(c.nv) * H);
+            DeviceBuf<float> d_wa_f(static_cast<std::size_t>(c.nv) * H);
+            DeviceBuf<float> d_wb_f(static_cast<std::size_t>(c.nv) * H);
+
+            d_trunk.upload(makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * 4u * H, sb + 100u, 0.5f), stream.stream);
+            d_norm_gain.upload(makeDeterministicFloats(4u * H, sb + 101u, 0.4f), stream.stream);
+            d_conv_w.upload(makeDeterministicFloats(static_cast<std::size_t>(N_qkv) * 4u, sb + 102u, 0.15f), stream.stream);
+            d_conv_state.upload(makeDeterministicFloats(static_cast<std::size_t>(N_qkv) * 3u, sb + 103u, 0.25f), stream.stream);
+            d_init_state.upload(makeDeterministicFloats(static_cast<std::size_t>(c.nv) * 128u * 128u, sb + 104u, 0.05f), stream.stream);
+            {
+                std::vector<float> a_log(c.nv), dt_b(c.nv), gam(128u);
+                for (int i = 0; i < c.nv; ++i) { a_log[i] = -0.3f - 0.02f * float(i); dt_b[i] = 0.04f * float(i - c.nv / 2); }
+                for (int i = 0; i < 128; ++i) gam[i] = 0.85f + 0.002f * float(i);
+                d_a_log.upload(a_log, stream.stream);
+                d_dt_bias.upload(dt_b, stream.stream);
+                d_ssm_gamma.upload(gam, stream.stream);
+            }
+            const auto wa_f = makeDeterministicFloats(static_cast<std::size_t>(c.nv) * H, sb + 105u, 0.1f);
+            const auto wb_f = makeDeterministicFloats(static_cast<std::size_t>(c.nv) * H, sb + 106u, 0.1f);
+            if (c.ab_fp16)
+            {
+                d_wa_h.upload(floatToFp16Bits(wa_f), stream.stream);
+                d_wb_h.upload(floatToFp16Bits(wb_f), stream.stream);
+            }
+            else
+            {
+                d_wa_f.upload(wa_f, stream.stream);
+                d_wb_f.upload(wb_f, stream.stream);
+            }
+            const std::vector<std::int32_t> h_live{c.live_m};
+            d_live_rows.upload(h_live, stream.stream);
+
+            auto makeQOp = [](const DeviceNativeQuantisedMatrixDesc &desc, int n, int k, int kp) {
+                vgdn::VerifierMatrixOperand op{};
+                op.encoding = vgdn::WeightEncoding::NativeQuantised;
+                op.quantised = desc;
+                op.n = n;
+                op.k = k;
+                op.k_partitions = kp;
+                return op;
+            };
+
+            vgdn::GroupedVerifierGDNInvocation inv{};
+            inv.row_capacity = c.cap_M;
+            inv.live_rows = d_live_rows.ptr;
+            inv.hc.has_previous_write = false;
+            inv.hc.trunk_out = d_trunk.ptr;
+            inv.hc.norm_gain = d_norm_gain.ptr;
+            inv.hc.normalized_out = d_norm_out.ptr;
+            inv.hc.hc_down = makeQOp(hc_dn.desc, R, 4 * H, 16);
+            inv.hc.raw_down_out = d_raw_down.ptr;
+            inv.hc.activated_down_out = d_act_down.ptr;
+            inv.hc.hc_up = makeQOp(hc_up.desc, 4 * H, R, 1);
+            inv.hc.read_logits_out = d_read_logits.ptr;
+            inv.hc.mixed_out = d_mixed.ptr;
+            inv.hc.hidden = H;
+            inv.hc.low_rank = R;
+            inv.hc.hc_eps = 1e-6f;
+            inv.hc.optional_read_logits_omittable = true;
+
+            inv.w_qkv = makeQOp(w_qkv.desc, N_qkv, H, 16);
+            inv.w_z   = makeQOp(w_z.desc,   N_z,   H, 16);
+            inv.w_a.encoding = c.ab_fp16 ? vgdn::WeightEncoding::FP16 : vgdn::WeightEncoding::FP32;
+            inv.w_a.floating_weights = c.ab_fp16 ? static_cast<const void *>(d_wa_h.ptr) : static_cast<const void *>(d_wa_f.ptr);
+            inv.w_a.n = c.nv; inv.w_a.k = H; inv.w_a.k_partitions = 1; inv.w_a.fp16_rne_activation = c.ab_fp16;
+            inv.w_b.encoding = c.ab_fp16 ? vgdn::WeightEncoding::FP16 : vgdn::WeightEncoding::FP32;
+            inv.w_b.floating_weights = c.ab_fp16 ? static_cast<const void *>(d_wb_h.ptr) : static_cast<const void *>(d_wb_f.ptr);
+            inv.w_b.n = c.nv; inv.w_b.k = H; inv.w_b.k_partitions = 1; inv.w_b.fp16_rne_activation = c.ab_fp16;
+            inv.qkv_out = d_qkv_out.ptr;
+            inv.z_out = d_z_out.ptr;
+            inv.a_out = d_a_out.ptr;
+            inv.b_out = d_b_out.ptr;
+
+            inv.conv_weight = d_conv_w.ptr;
+            inv.conv_state = d_conv_state.ptr;
+            inv.conv_snapshots = d_conv_snap.ptr;
+            inv.conv_snapshot_stride = conv_snap_stride;
+            inv.gdn_recurrence_in = d_gdn_in.ptr;
+
+            inv.A_log = d_a_log.ptr;
+            inv.dt_bias = d_dt_bias.ptr;
+            inv.compact_transaction.geometry = cgeom;
+            inv.compact_transaction.initial_state = d_init_state.ptr;
+            inv.compact_transaction.storage = d_compact_storage.ptr;
+            inv.compact_transaction.storage_floats = cgeom.bankFloats();
+            inv.compact_transaction.generation = 1u;
+            inv.attn_output = d_attn_out.ptr;
+            inv.ssm_norm_gamma = d_ssm_gamma.ptr;
+            inv.ssm_norm_eps = 1e-6f;
+            inv.ssm_norm_subtract_one = true;
+            inv.ssm_norm_activation = GatedNormActivation::Sigmoid;
+            inv.n_k_heads = c.nk;
+            inv.n_v_heads = c.nv;
+            inv.global_v_offset = 0;
+            inv.use_qk_l2norm = true;
+
+            inv.w_out = makeQOp(w_out.desc, H, N_z, 16);
+            inv.attn_proj_out = d_attn_proj_out.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+
+            vgdn::GroupedVerifierGDNAdmission fast_adm{};
+            ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(inv, kTestDeviceOrdinal, fast_adm), hipSuccess) << c.label;
+            EXPECT_EQ(fast_adm.block_threads, 1024u) << c.label << " fell back to 256t ShardGen!";
+
+            // Run twice for 0-ULP replay determinism.
+            d_scratch.zero(stream.stream);
+            d_compact_storage.zero(stream.stream);
+            d_attn_proj_out.zero(stream.stream);
+            ASSERT_EQ(vgdn::launchROCmGroupedVerifierGDN(fast_adm, stream.stream), hipSuccess) << c.label;
+            const auto fast_out_1 = d_attn_proj_out.download(stream.stream);
+
+            d_compact_storage.zero(stream.stream);
+            d_attn_proj_out.zero(stream.stream);
+            ASSERT_EQ(vgdn::launchROCmGroupedVerifierGDN(fast_adm, stream.stream), hipSuccess) << c.label;
+            const auto fast_out_2 = d_attn_proj_out.download(stream.stream);
+            const std::size_t live_elems = static_cast<std::size_t>(c.live_m) * H;
+            EXPECT_EQ(std::memcmp(fast_out_1.data(), fast_out_2.data(), live_elems * sizeof(float)), 0)
+                << c.label << " failed 0-ULP replay determinism";
+
+            // Force ShardGen compat oracle via Q4_0 zero-weight injection (mathematically identical attn_proj_out).
+            vgdn::GroupedVerifierGDNInvocation oracle_inv = inv;
+            oracle_inv.hc.injection = makeQOp(zero_inj.desc, 4, 4 * H, 1);
+            oracle_inv.hc.injection_out = d_inj_out.ptr;
+            vgdn::GroupedVerifierGDNAdmission oracle_adm{};
+            ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(oracle_inv, kTestDeviceOrdinal, oracle_adm), hipSuccess) << c.label;
+            EXPECT_EQ(oracle_adm.block_threads, 256u) << c.label << " oracle did not select ShardGen";
+
+            d_scratch.zero(stream.stream);
+            d_compact_storage.zero(stream.stream);
+            d_attn_proj_out.zero(stream.stream);
+            ASSERT_EQ(vgdn::launchROCmGroupedVerifierGDN(oracle_adm, stream.stream), hipSuccess) << c.label;
+            const auto oracle_out = d_attn_proj_out.download(stream.stream);
+
+            const std::vector<float> fast_live(fast_out_1.begin(), fast_out_1.begin() + static_cast<std::ptrdiff_t>(live_elems));
+            const std::vector<float> oracle_live(oracle_out.begin(), oracle_out.begin() + static_cast<std::ptrdiff_t>(live_elems));
+            const ParityStats st = computeParity(fast_live, oracle_live);
+            EXPECT_TRUE(st.all_finite) << c.label;
+            EXPECT_GT(st.ref_l2, 1e-4) << c.label;
+            EXPECT_EQ(std::memcmp(fast_live.data(), oracle_live.data(), live_elems * sizeof(float)), 0)
+                << c.label << " differed from ShardGen oracle (max_abs=" << st.max_abs << " rel_l2=" << st.rel_l2 << ")";
+        }
+    });
+}
+
 
 
 

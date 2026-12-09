@@ -15,17 +15,21 @@ namespace llaminar2::rocm::grouped_verifier_gdn
 {
 namespace detail
 {
-    const void *getGDNVerifierKernelShardQ8(int qkv, int out) noexcept;
+    const void *getGDNVerifierKernelShardQ8(int qkv, int z, int out) noexcept;
     const void *getGDNVerifierKernelShardQ5(int qkv, int z, int out) noexcept;
     const void *getGDNVerifierKernelShardQ4(int qkv, int out) noexcept;
-    const void *getGDNVerifierCompact8KernelShardQ8(int qkv, int out) noexcept;
+    const void *getGDNVerifierCompact8KernelShardQ8(int qkv, int z, int out) noexcept;
     const void *getGDNVerifierCompact8Q8FastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact8Q8FastQ8ABKernel() noexcept;
-    const void *getGDNVerifierCompact8Q6KFastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact8Q6KFastKernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact8Q8Q6FastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact8Q8OutQ6FastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact8Q5Q6FastKernel(int out, bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact16Q8FastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact16Q8FastQ8ABKernel() noexcept;
-    const void *getGDNVerifierCompact16Q6KFastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact16Q6KFastKernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact16Q8Q6FastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact16Q8OutQ6FastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact16Q5Q6FastKernel(int out, bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ5(int qkv, int z, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ4(int qkv, int out) noexcept;
@@ -38,14 +42,13 @@ namespace
 
     const void *selectGroupedVerifierGDNCompact8Kernel(int qkv, int z, int out) noexcept
     {
+        if (const void *fn = detail::getGDNVerifierCompact8KernelShardQ8(qkv, z, out)) return fn;
+        if (const void *fn = detail::getGDNVerifierCompact8KernelShardQ5(qkv, z, out)) return fn;
         if (qkv == z)
         {
-            if (const void *fn = detail::getGDNVerifierCompact8KernelShardQ8(qkv, out)) return fn;
-            if (const void *fn = detail::getGDNVerifierCompact8KernelShardQ5(qkv, z, out)) return fn;
             if (const void *fn = detail::getGDNVerifierCompact8KernelShardQ4(qkv, out)) return fn;
-            return nullptr;
         }
-        return detail::getGDNVerifierCompact8KernelShardQ5(qkv, z, out);
+        return nullptr;
     }
 
     const void *selectGroupedVerifierGDNKernel(
@@ -85,15 +88,11 @@ namespace
         const int out = inv.w_out.quantised.codebook_id;
         if (aux_ok && hc_d == 19 && hc_u == 19)
         {
+            if (const void *fn = detail::getGDNVerifierKernelShardQ8(qkv, z, out)) return fn;
+            if (const void *fn = detail::getGDNVerifierKernelShardQ5(qkv, z, out)) return fn;
             if (qkv == z)
             {
-                if (const void *fn = detail::getGDNVerifierKernelShardQ8(qkv, out)) return fn;
-                if (const void *fn = detail::getGDNVerifierKernelShardQ5(qkv, z, out)) return fn;
                 if (const void *fn = detail::getGDNVerifierKernelShardQ4(qkv, out)) return fn;
-            }
-            else if (const void *fn = detail::getGDNVerifierKernelShardQ5(qkv, z, out))
-            {
-                return fn;
             }
         }
         needs_iq = true;
@@ -204,8 +203,12 @@ hipError_t prepareROCmGroupedVerifierGDN(
                     fast_fn = detail::getGDNVerifierCompact8Q8FastKernel(ab_fp16);
                 else if (ab_q8 && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
                     fast_fn = detail::getGDNVerifierCompact8Q8FastQ8ABKernel();
-                else if (ab_float && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
-                    fast_fn = detail::getGDNVerifierCompact8Q6KFastKernel(ab_fp16);
+                else if (ab_float && qkv_cb == 8 && z_cb == 8 && (out_cb == 19 || out_cb == 8))
+                    fast_fn = detail::getGDNVerifierCompact8Q6KFastKernel(out_cb, ab_fp16);
+                else if (ab_float && qkv_cb == 19 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact8Q8Q6FastKernel(ab_fp16);
+                else if (ab_float && qkv_cb == 19 && z_cb == 19 && out_cb == 8)
+                    fast_fn = detail::getGDNVerifierCompact8Q8OutQ6FastKernel(ab_fp16);
                 else if (ab_float && qkv_cb == 7 && z_cb == 8 && (out_cb == 19 || out_cb == 7))
                     fast_fn = detail::getGDNVerifierCompact8Q5Q6FastKernel(out_cb, ab_fp16);
             }
@@ -255,8 +258,12 @@ hipError_t prepareROCmGroupedVerifierGDN(
             fast16_fn = detail::getGDNVerifierCompact16Q8FastKernel(ab_fp16);
         else if (ab_q8 && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
             fast16_fn = detail::getGDNVerifierCompact16Q8FastQ8ABKernel();
-        else if (ab_float && qkv_cb == 8 && z_cb == 8 && out_cb == 19)
-            fast16_fn = detail::getGDNVerifierCompact16Q6KFastKernel(ab_fp16);
+        else if (ab_float && qkv_cb == 8 && z_cb == 8 && (out_cb == 19 || out_cb == 8))
+            fast16_fn = detail::getGDNVerifierCompact16Q6KFastKernel(out_cb, ab_fp16);
+        else if (ab_float && qkv_cb == 19 && z_cb == 8 && out_cb == 19)
+            fast16_fn = detail::getGDNVerifierCompact16Q8Q6FastKernel(ab_fp16);
+        else if (ab_float && qkv_cb == 19 && z_cb == 19 && out_cb == 8)
+            fast16_fn = detail::getGDNVerifierCompact16Q8OutQ6FastKernel(ab_fp16);
         else if (ab_float && qkv_cb == 7 && z_cb == 8 && (out_cb == 19 || out_cb == 7))
             fast16_fn = detail::getGDNVerifierCompact16Q5Q6FastKernel(out_cb, ab_fp16);
         if (fast16_fn)

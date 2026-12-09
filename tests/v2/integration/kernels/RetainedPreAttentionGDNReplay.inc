@@ -345,8 +345,10 @@ static std::unique_ptr<TensorBase> makeGDNReplayWeights(std::uint8_t cb, int n, 
 /** @brief Replay the full GDN attention megakernel (HC + QKV/Z/A/B + conv + recurrence + gated_norm + ssm_out) against staged ROCm. */
 static void proveRetainedFullGDNMegakernel(
     DeviceId device, int n_k_heads, int n_v_heads,
-    std::uint8_t qkv_cb = 19u, std::uint8_t out_cb = 19u, bool run_timing = true)
+    std::uint8_t qkv_cb = 19u, std::uint8_t out_cb = 19u, bool run_timing = true,
+    std::uint8_t z_cb_override = 0u)
 {
+    const std::uint8_t z_cb = (z_cb_override != 0u) ? z_cb_override : qkv_cb;
     constexpr int H=2560,K=4*H,R=320,D=128;
     const int QKV=2*n_k_heads*D+n_v_heads*D;
     const int Z=n_v_heads*D;
@@ -358,11 +360,11 @@ static void proveRetainedFullGDNMegakernel(
     worker.submitAndWait([&] {
         Storage storage{device,backend,ExplicitGPUStream(worker.getOrCreateAuxiliaryStream("full_gdn_mk_replay")).get()};
         const std::array shapes{std::array{R,K},std::array{K,R},std::array{QKV,H},std::array{Z,H},std::array{H,Z}};
-        const std::array<std::uint8_t,5> role_cbs{19u, 19u, qkv_cb, qkv_cb, out_cb};
+        const std::array<std::uint8_t,5> role_cbs{19u, 19u, qkv_cb, z_cb, out_cb};
         std::array<std::unique_ptr<TensorBase>,5> sources;
         std::array<test::GpuPreparedGemm,5> prepared;
         std::array<DeviceNativeQuantisedMatrixDesc,5> weights;
-        const unsigned ctx_salt = unsigned(n_v_heads) * 1024u + unsigned(qkv_cb) * 32u + unsigned(out_cb);
+        const unsigned ctx_salt = unsigned(n_v_heads) * 8192u + unsigned(qkv_cb) * 256u + unsigned(z_cb) * 16u + unsigned(out_cb);
         for(unsigned role=0;role<shapes.size();++role) {
             const auto n=shapes[role][0],k=shapes[role][1];
             sources[role]=makeGDNReplayWeights(role_cbs[role], n, k, role * 17u + ctx_salt);
@@ -507,6 +509,7 @@ static void proveRetainedFullGDNMegakernel(
                      <<" rec_in_align="<<(reinterpret_cast<std::uintptr_t>(fg.gdn_recurrence_in)%16)<<'\n';
         }
         require(prep_err==hipSuccess,"Prepare Full GDN megakernel");
+        require(!cand.general_codebooks,"Prepare Full GDN megakernel selected unexpected slow compat mode");
 
         const auto stream=static_cast<hipStream_t>(storage.stream);
         const auto run=[&](int side) {
@@ -714,6 +717,9 @@ TEST(Q8ResidualCorrectionDevice, ROCmRetainedFullGDNUnslothCodebooksReplay)
         proveRetainedFullGDNMegakernel(dev, 4, 12, 7u, 19u, false); // Q5K_Q8Out
         proveRetainedFullGDNMegakernel(dev, 4, 12, 7u, 7u,  false); // Q5K_Q5K
         proveRetainedFullGDNMegakernel(dev, 4, 12, 8u, 7u,  false); // Q6K_Q5K
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 19u, 19u, false, 8u); // Q8_Q6K_Q8Out (UD-IQ2_XS / UD-Q2_K_XL)
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 7u, 19u, false, 8u);  // Q5K_Q6K_Q8Out (UD-IQ1_M / UD-Q2_0)
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 7u, 7u,  false, 8u);  // Q5K_Q6K_Q5K (UD-IQ1_S)
         return;
     }
     GTEST_SKIP()<<"The retained full GDN megakernel requires a native 60-CU gfx906 participant";

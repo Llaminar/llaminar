@@ -35,6 +35,7 @@ enum class GDNCodebookMode : std::uint8_t {
     Q6K_Q5K,
     Q5K_Q6K_Q8Out,
     Q5K_Q6K_Q5K,
+    Q8_Q6K_Q8Out,
     GeneralAll19,
 };
 
@@ -46,6 +47,7 @@ constexpr GDNCodebookMode selectGDNCodebookMode(
         return (qkv_cb == 19u && z_cb == 19u) ? GDNCodebookMode::AllQ8 : GDNCodebookMode::GeneralAll19;
     if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 19u) return GDNCodebookMode::Q5K_Q6K_Q8Out;
     if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 7u)  return GDNCodebookMode::Q5K_Q6K_Q5K;
+    if (qkv_cb == 19u && z_cb == 8u && ssm_out_cb == 19u) return GDNCodebookMode::Q8_Q6K_Q8Out;
     if (qkv_cb != z_cb)
         return GDNCodebookMode::GeneralAll19;
     if (qkv_cb == 19u && ssm_out_cb == 19u) return GDNCodebookMode::AllQ8;

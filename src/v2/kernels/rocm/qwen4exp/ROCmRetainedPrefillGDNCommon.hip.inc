@@ -4954,19 +4954,22 @@ namespace
         // --- Phase 4: Fused GDN_Proj (QKV + Z + LDS-cached alpha/beta) with zero inter-GEMM barrier ---
         {
             constexpr int kQkvCB =
-                (Mode == detail::GDNKernelMode::Q8Only || Mode == detail::GDNKernelMode::Q8_Q6) ? 19 :
+                (Mode == detail::GDNKernelMode::Q8Only || Mode == detail::GDNKernelMode::Q8_Q6 ||
+                 Mode == detail::GDNKernelMode::Q8Q6_Q8) ? 19 :
                 (Mode == detail::GDNKernelMode::Q6Fast || Mode == detail::GDNKernelMode::Q6_Q6 || Mode == detail::GDNKernelMode::Q6_Q5) ? 8 :
                 (Mode == detail::GDNKernelMode::Q5_Q8 || Mode == detail::GDNKernelMode::Q5_Q5 ||
                  Mode == detail::GDNKernelMode::Q5Q6_Q8 || Mode == detail::GDNKernelMode::Q5Q6_Q5) ? 7 :
                 (Mode == detail::GDNKernelMode::Q4_Q8 || Mode == detail::GDNKernelMode::Q4_Q4) ? 5 : 0;
             constexpr int kZCB =
-                (Mode == detail::GDNKernelMode::Q5Q6_Q8 || Mode == detail::GDNKernelMode::Q5Q6_Q5) ? 8 : kQkvCB;
+                (Mode == detail::GDNKernelMode::Q5Q6_Q8 || Mode == detail::GDNKernelMode::Q5Q6_Q5 ||
+                 Mode == detail::GDNKernelMode::Q8Q6_Q8) ? 8 : kQkvCB;
             auto *mixed_q8 = reinterpret_cast<int8_t *>(sp(kOffMixedQ8));
             auto *mixed_scales = reinterpret_cast<float *>(sp(kOffMixedScales));
             const int mTiles = q8MTiles<ShortChunk>(live_rows);
-            const bool bn64_short = (ShortChunk && (kQkvCB == 8 || kQkvCB == 7 || kQkvCB == 5));
-            const int qkv_tiles = mTiles * (bn64_short ? ((inv.w_qkv.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_qkv.n));
-            const int z_tiles = mTiles * (bn64_short ? ((inv.w_z.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_z.n));
+            const bool qkv_bn64_short = (ShortChunk && (kQkvCB == 8 || kQkvCB == 7 || kQkvCB == 5));
+            const bool z_bn64_short = (ShortChunk && (kZCB == 8 || kZCB == 7 || kZCB == 5));
+            const int qkv_tiles = mTiles * (qkv_bn64_short ? ((inv.w_qkv.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_qkv.n));
+            const int z_tiles = mTiles * (z_bn64_short ? ((inv.w_z.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_z.n));
             GDNDecoder decoder = makeGDNDecoder(inv.iq_tables);
             const int mixed_bpr_stride = (inv.hidden >> 5) + static_cast<int>(mixed_pad_blocks);
             int p4_tile = static_cast<int>(blockIdx.x);
@@ -4979,6 +4982,28 @@ namespace
                 phaseQ8GemmDispatch<ShortChunk, true>(smem, mixed_q8, mixed_scales, inv.w_z.quantised,
                     inv.z_out, live_rows, inv.w_z.n, inv.hidden, 1, qkv_tiles, qkv_tiles + z_tiles, inv.row_capacity,
                     mixed_bpr_stride, ShortChunk ? nullptr : inv.scratch, 0u, ShortChunk ? nullptr : &p4_tile);
+            }
+            else if constexpr (kQkvCB == 19 && kZCB == 8)
+            {
+#if defined(LLAMINAR_PREFILL_GDN_ENABLE_Q6K) && LLAMINAR_PREFILL_GDN_ENABLE_Q6K
+                // Mixed Q8_0 w_qkv + Q6_K w_z (UD-IQ2_XS / UD-Q2_K_XL 36L): share dynamic tile queue cleanly.
+                phaseQ8GemmDispatch<ShortChunk, false>(smem, mixed_q8, mixed_scales, inv.w_qkv.quantised,
+                    inv.qkv_out, live_rows, inv.w_qkv.n, inv.hidden, 1, 0, qkv_tiles, inv.row_capacity,
+                    mixed_bpr_stride, ShortChunk ? nullptr : inv.scratch, 0u, ShortChunk ? nullptr : &p4_tile);
+                if constexpr (ShortChunk)
+                {
+                    prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
+                        &smem, mixed_q8, mixed_scales, inv.w_z.quantised,
+                        inv.z_out, nullptr, live_rows, inv.w_z.n, inv.hidden, 1, qkv_tiles, qkv_tiles + z_tiles, inv.row_capacity);
+                }
+                else
+                {
+                    phaseGDNQ6KGemm64x64Dyn<false>(
+                        &smem, mixed_q8, mixed_scales, inv.w_z.quantised,
+                        inv.z_out, nullptr, live_rows, inv.w_z.n, inv.hidden, 1, qkv_tiles, qkv_tiles + z_tiles, inv.row_capacity,
+                        -1, -1, inv.scratch, 0u, &p4_tile, mixed_bpr_stride, true);
+                }
+#endif
             }
             else if constexpr (kQkvCB == 7 && kZCB == 8)
             {
@@ -5210,7 +5235,7 @@ namespace
             constexpr int kOutCB =
                 (Mode == detail::GDNKernelMode::Q8Only || Mode == detail::GDNKernelMode::Q6Fast ||
                  Mode == detail::GDNKernelMode::Q5_Q8 || Mode == detail::GDNKernelMode::Q4_Q8 ||
-                 Mode == detail::GDNKernelMode::Q5Q6_Q8) ? 19 :
+                 Mode == detail::GDNKernelMode::Q5Q6_Q8 || Mode == detail::GDNKernelMode::Q8Q6_Q8) ? 19 :
                 (Mode == detail::GDNKernelMode::Q6_Q6 || Mode == detail::GDNKernelMode::Q8_Q6) ? 8 :
                 (Mode == detail::GDNKernelMode::Q5_Q5 || Mode == detail::GDNKernelMode::Q6_Q5 ||
                  Mode == detail::GDNKernelMode::Q5Q6_Q5) ? 7 :

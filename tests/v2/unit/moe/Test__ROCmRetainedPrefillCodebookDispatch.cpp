@@ -147,16 +147,17 @@ TEST(ROCmRetainedPrefillCodebookDispatch, CoversAllUnslothGDNAndQSAPrefillModesW
         int out;
         PrefillGDNCodebookMode expected;
     };
-    const std::array<GdnCase, 11> gdn_cases{{
+    const std::array<GdnCase, 12> gdn_cases{{
         {19, 19, 19, PrefillGDNCodebookMode::Q8Only},   // Q8_0, UD-Q6_K_XL, UD-Q5_K_XL, UD-Q4_K_XL, IQ4_NL
-        {8,  8,  19, PrefillGDNCodebookMode::Q6_Q8},    // UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS
+        {8,  8,  19, PrefillGDNCodebookMode::Q6_Q8},    // UD-IQ4_XS, UD-Q3_K_XL
         {8,  8,  8,  PrefillGDNCodebookMode::Q6_Q6},    // UD-IQ3_XXS (35L)
         {19, 19, 8,  PrefillGDNCodebookMode::Q8_Q6},    // UD-IQ3_XXS (1L)
-        {7,  7,  19, PrefillGDNCodebookMode::Q5_Q8},    // UD-Q2_0, UD-IQ1_M
-        {7,  7,  7,  PrefillGDNCodebookMode::Q5_Q5},    // UD-IQ1_S
-        {8,  8,  7,  PrefillGDNCodebookMode::Q6_Q5},    // UD-IQ1_S
-        {7,  8,  19, PrefillGDNCodebookMode::Q5Q6_Q8},  // UD-IQ1_M mixed qkv=Q5_K, z=Q6_K, out=Q8_0
+        {7,  7,  19, PrefillGDNCodebookMode::Q5_Q8},    // Q5_K+Q8_0
+        {7,  7,  7,  PrefillGDNCodebookMode::Q5_Q5},    // Q5_K+Q5_K
+        {8,  8,  7,  PrefillGDNCodebookMode::Q6_Q5},    // Q6_K+Q5_K
+        {7,  8,  19, PrefillGDNCodebookMode::Q5Q6_Q8},  // UD-IQ1_M, UD-Q2_0 mixed qkv=Q5_K, z=Q6_K, out=Q8_0
         {7,  8,  7,  PrefillGDNCodebookMode::Q5Q6_Q5},  // UD-IQ1_S mixed qkv=Q5_K, z=Q6_K, out=Q5_K
+        {19, 8,  19, PrefillGDNCodebookMode::Q8Q6_Q8},  // UD-IQ2_XS, UD-Q2_K_XL mixed qkv=Q8_0, z=Q6_K, out=Q8_0
         {5,  5,  19, PrefillGDNCodebookMode::Q4_Q8},    // Q4_K bonus
         {5,  5,  5,  PrefillGDNCodebookMode::Q4_Q4},    // Q4_K bonus
     }};

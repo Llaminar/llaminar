@@ -57,6 +57,7 @@ namespace detail
         Q4_Q4 = 9,
         Q5Q6_Q8 = 10,
         Q5Q6_Q5 = 11,
+        Q8Q6_Q8 = 12,
     };
 
     const void *getGDNKernelFnQ8(bool short_chunk) noexcept;
