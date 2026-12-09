@@ -131,13 +131,14 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
     }
 
     const void *entry = nullptr;
-    if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat &&
-        shard != PrefillHCFFNCodebookShard::ShardIQd && hc_allwarp_ok)
+    bool uses_m1_kernel = false;
+    if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat && hc_allwarp_ok)
     {
         entry = detail::lookupVerifierHCFFNM1Shard1Entry(shard);
         if (!entry) entry = detail::lookupVerifierHCFFNM1Shard2Entry(shard);
         if (!entry) entry = detail::lookupVerifierHCFFNM1Shard3Entry(shard);
         if (!entry) entry = detail::lookupVerifierHCFFNM1Shard4Entry(shard);
+        uses_m1_kernel = (entry != nullptr);
     }
     if (!entry) entry = detail::lookupVerifierHCFFNShard1Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShard2Entry(shard);
@@ -176,6 +177,7 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
     if (shard != PrefillHCFFNCodebookShard::GeneralCompat && admitted.maximumGrid() <= 32u)
     {
         shard = PrefillHCFFNCodebookShard::GeneralCompat;
+        uses_m1_kernel = false;
         entry = detail::lookupVerifierHCFFNShardCompatEntry();
         admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
             device, entry, kThreads, 0u, workspace_generation,
@@ -187,7 +189,7 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
     if (grid < 4u)
         throw std::invalid_argument("CUDAGroupedVerifierHCFFN requires at least 4 resident CTAs");
 
-    return {inv, admitted, grid, shard};
+    return {inv, admitted, grid, shard, uses_m1_kernel};
 }
 
 void launchCUDAGroupedVerifierHCFFN(

@@ -713,6 +713,18 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 }
                 else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                 {
+                    if (w.codebook_id == 13u && grouped_verifier::verifierUsesPrimaryMetadataForm<13>(w))
+                    {
+                        grouped_verifier::verifierTile16BestRaw<13, false, true, true, false, false, false>(
+                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
+                        return;
+                    }
+                    if (w.codebook_id == 12u && grouped_verifier::verifierUsesPrimaryMetadataForm<12>(w))
+                    {
+                        grouped_verifier::verifierTile16BestRaw<12, false, true, true, false, false, false>(
+                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
+                        return;
+                    }
                     if (w.codebook_id == 4u)
                     {
                         grouped_verifier::verifierTile16BestRaw<4, false, true, true, false, false, false>(
@@ -948,10 +960,27 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 if (w.codebook_id == 4u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<4, true, false, (Shard != PrefillHCFFNCodebookShard::ShardIQd)>(
+                    grouped_verifier::verifierDirectDownMma256FromF32<4, true, false, true>(
                         w, col_base256, r_cnt, packed_rows,
                         act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
                     return;
+                }
+                if (w.codebook_id == 6u)
+                {
+                    grouped_verifier::verifierDirectDownMma256FromF32<6, true, false, true>(
+                        w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    return;
+                }
+                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                {
+                    if (w.codebook_id == 26u)
+                    {
+                        grouped_verifier::verifierDirectDownMma256FromF32<26, true, true, true>(
+                            w, col_base256, r_cnt, packed_rows,
+                            act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                        return;
+                    }
                 }
             }
             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ6)
@@ -962,6 +991,12 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
                     return;
                 }
+                if (w.codebook_id == 19u)
+                {
+                    grouped_verifier::verifierDirectDownMma256FromF32<19, true>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    return;
+                }
             }
 
             // Fallback path for non-specialized Down codebooks (uses pre-quantized Q8 when available!)
@@ -969,47 +1004,38 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             for (int r0 = 0; r0 < r_cnt; r0 += 4)
             {
                 const int rc = min(4, r_cnt - r0);
-                if constexpr (Shard != PrefillHCFFNCodebookShard::ShardIQd)
+                if (act_is_pre_q8)
                 {
-                    if (act_is_pre_q8)
-                    {
-                        const auto *q8_c = static_cast<const int8_t *>(act_p0);
-                        const auto *q8_s = static_cast<const float *>(act_p1);
-                        const unsigned warp = threadIdx.x >> 5;
-                        const unsigned lane = threadIdx.x & 31u;
-                        const unsigned total_blks = static_cast<unsigned>(rc) * blocks;
+                    const auto *q8_c = static_cast<const int8_t *>(act_p0);
+                    const auto *q8_s = static_cast<const float *>(act_p1);
+                    const unsigned warp = threadIdx.x >> 5;
+                    const unsigned lane = threadIdx.x & 31u;
+                    const unsigned total_blks = static_cast<unsigned>(rc) * blocks;
 #pragma unroll 1
-                        for (unsigned bi = warp; bi < total_blks; bi += 8u)
+                    for (unsigned bi = warp; bi < total_blks; bi += 8u)
+                    {
+                        const unsigned ri = bi / blocks;
+                        const unsigned b = bi - ri * blocks;
+                        const unsigned row_i = row_base + static_cast<unsigned>(r0) + ri;
+                        int8_t *dst_c = sh.dn_f32.codes[ri] + b * 32u;
+                        dst_c[lane] = __ldg(q8_c + static_cast<std::size_t>(row_i) * static_cast<unsigned>(inter_dim) + b * 32u + lane);
+                        if (lane == 0u)
+                            sh.dn_f32.scales[ri][b] = __ldg(q8_s + static_cast<std::size_t>(row_i) * blocks + b);
+                        if constexpr (kAllowSums)
                         {
-                            const unsigned ri = bi / blocks;
-                            const unsigned b = bi - ri * blocks;
-                            const unsigned row_i = row_base + static_cast<unsigned>(r0) + ri;
-                            int8_t *dst_c = sh.dn_f32.codes[ri] + b * 32u;
-                            dst_c[lane] = __ldg(q8_c + static_cast<std::size_t>(row_i) * static_cast<unsigned>(inter_dim) + b * 32u + lane);
+                            __syncwarp();
                             if (lane == 0u)
-                                sh.dn_f32.scales[ri][b] = __ldg(q8_s + static_cast<std::size_t>(row_i) * blocks + b);
-                            if constexpr (kAllowSums)
                             {
-                                __syncwarp();
-                                if (lane == 0u)
-                                {
-                                    const int4 *a4 = reinterpret_cast<const int4 *>(dst_c);
-                                    const int4 lo = a4[0], hi = a4[1];
-                                    sh.dn_f32.s0[ri][b] = static_cast<int16_t>(__dp4a(lo.y, 0x01010101, __dp4a(lo.x, 0x01010101, 0)));
-                                    sh.dn_f32.s1[ri][b] = static_cast<int16_t>(__dp4a(lo.w, 0x01010101, __dp4a(lo.z, 0x01010101, 0)));
-                                    sh.dn_f32.s2[ri][b] = static_cast<int16_t>(__dp4a(hi.y, 0x01010101, __dp4a(hi.x, 0x01010101, 0)));
-                                    sh.dn_f32.s3[ri][b] = static_cast<int16_t>(__dp4a(hi.w, 0x01010101, __dp4a(hi.z, 0x01010101, 0)));
-                                }
+                                const int4 *a4 = reinterpret_cast<const int4 *>(dst_c);
+                                const int4 lo = a4[0], hi = a4[1];
+                                sh.dn_f32.s0[ri][b] = static_cast<int16_t>(__dp4a(lo.y, 0x01010101, __dp4a(lo.x, 0x01010101, 0)));
+                                sh.dn_f32.s1[ri][b] = static_cast<int16_t>(__dp4a(lo.w, 0x01010101, __dp4a(lo.z, 0x01010101, 0)));
+                                sh.dn_f32.s2[ri][b] = static_cast<int16_t>(__dp4a(hi.y, 0x01010101, __dp4a(hi.x, 0x01010101, 0)));
+                                sh.dn_f32.s3[ri][b] = static_cast<int16_t>(__dp4a(hi.w, 0x01010101, __dp4a(hi.z, 0x01010101, 0)));
                             }
                         }
-                        __syncthreads();
                     }
-                    else
-                    {
-                        stageDnF32SwigluRows<kAllowSums>(
-                            sh, static_cast<const float *>(act_p0), static_cast<const float *>(act_p1),
-                            row_base, r0, rc, inter_dim, blocks);
-                    }
+                    __syncthreads();
                 }
                 else
                 {
@@ -2821,7 +2847,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         // ---------------------------------------------------------------------
         if constexpr (!kCompat)
         {
-            constexpr bool kUsePreQ8 = (Shard != PrefillHCFFNCodebookShard::ShardIQd);
+            constexpr bool kUsePreQ8 = true;
             if constexpr (kUsePreQ8)
             {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860

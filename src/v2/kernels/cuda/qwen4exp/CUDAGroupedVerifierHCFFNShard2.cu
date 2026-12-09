@@ -34,6 +34,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn::detail
             return reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNM1Kernel<PrefillHCFFNCodebookShard::ShardIQb>);
         case PrefillHCFFNCodebookShard::ShardIQc:
             return reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNM1Kernel<PrefillHCFFNCodebookShard::ShardIQc>);
+        case PrefillHCFFNCodebookShard::ShardIQd:
+            return reinterpret_cast<const void *>(&cudaGroupedVerifierHCFFNM1Kernel<PrefillHCFFNCodebookShard::ShardIQd>);
         default:
             return nullptr;
         }

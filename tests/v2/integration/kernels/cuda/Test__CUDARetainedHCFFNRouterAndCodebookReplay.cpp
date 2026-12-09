@@ -784,3 +784,306 @@ TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, PrefillQ20AndIQ2AndQ8ZeroCo
             << "Combined output diverged from GeneralCompat non-contracted mul+add contract on " << tc.label;
     }
 }
+
+TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, VerifierAllHFCodebookFastPathsZeroUlpReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+
+    // Exact production QFN geometry (`H=2560, R=320, E=512, top_k=10, Fr=160, Fs=256`) covering all 4
+    // newly closed internal CUDA HCFFN fast-path gaps across M=1, M=3, M=8 (f7), and M=16 (f15):
+    //   - Gap #1: ShardQ6 Down CB=19 (Q8_0) for UD-Q6_K_XL (47L) & UD-Q5_K_XL (1L)
+    //   - Gap #2: ShardIQd M=1 admission + IQ2_S(13)/IQ3_XXS(12)/IQ4_NL(4) GU + Q5_0(6)/Q2_0(26)/IQ4_NL(4) Down
+    //             for UD-Q2_K_XL (7L), UD-IQ2_XS (1L), UD-Q3_K_XL (1L), plus safe non-M1 fallback for IQ4_NL HC
+    //   - Gap #3: ShardIQa/ShardIQb Down CB=6 (Q5_0) for UD-IQ4_XS (33L) & UD-Q3_K_XL (19L)
+    //   - Gap #4: ShardIQ2/ShardIQc M=1 Down CB=4 (IQ4_NL) for UD-IQ2_XS/IQ3_XXS/Q2_K_XL/Q2_0/IQ1_M
+    constexpr int kCap = 16;
+    constexpr int kH = 2560;
+    constexpr int kR = 320;
+    constexpr int kE = 512;
+    constexpr int kTopK = 10;
+    constexpr int kFr = 160;
+    constexpr int kFs = 256;
+
+    auto hc_down_q8  = prepareQuantMatrix("Q8_0",   kR,     4 * kH, 65001, device, "udfp.hc_down_q8");
+    auto hc_up_q8    = prepareQuantMatrix("Q8_0",   4 * kH, kR,     65002, device, "udfp.hc_up_q8");
+    auto hc_down_iq4 = prepareQuantMatrix("IQ4_NL", kR,     4 * kH, 65003, device, "udfp.hc_down_iq4");
+    auto hc_up_iq4   = prepareQuantMatrix("IQ4_NL", 4 * kH, kR,     65004, device, "udfp.hc_up_iq4");
+    auto sh_g_q8     = prepareQuantMatrix("Q8_0",   kFs,    kH,     65005, device, "udfp.sh_g_q8");
+    auto sh_u_q8     = prepareQuantMatrix("Q8_0",   kFs,    kH,     65006, device, "udfp.sh_u_q8");
+    auto sh_g_q6     = prepareQuantMatrix("Q6_K",   kFs,    kH,     65007, device, "udfp.sh_g_q6");
+    auto sh_u_q6     = prepareQuantMatrix("Q6_K",   kFs,    kH,     65008, device, "udfp.sh_u_q6");
+    auto sh_d_q8     = prepareQuantMatrix("Q8_0",   kH,     kFs,    65009, device, "udfp.sh_d_q8");
+
+    // Deterministic non-trivial trunk across 16 rows + structured FP16 router weights creating a mix of:
+    //   - Hot experts (r_cnt = 10..16 >= 5: exercises IMMA/TMMA gathered GU & IMMA Q2_0 Down)
+    //   - Medium experts (r_cnt = 2..4: exercises DP4A pipelined IQ2_S & Q2_0 r_cnt>=2 IMMA)
+    //   - Cold experts (r_cnt = 1: exercises r_cnt=1 fast paths alongside multi-row experts)
+    std::vector<float> h_trunk(static_cast<std::size_t>(kCap) * 4 * kH);
+    for (int r = 0; r < kCap; ++r)
+    {
+        for (int b = 0; b < 4; ++b)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                const uint32_t h = static_cast<uint32_t>((r * 257 + b * 31 + c * 13 + 7) * 2654435761u);
+                float v = (static_cast<int>(h & 0xFFu) - 128) * 0.0078125f;
+                // Distinct row-group markers on channels 0..3 for controlled expert hit-count distribution.
+                if (c == 0) v = 2.0f;
+                if (c == 1) v = (r < 10) ? 2.0f : -2.0f;
+                if (c == 2) v = (r >= 10 && r < 14) ? 2.0f : -2.0f;
+                if (c == 3) v = (r == 15) ? 2.0f : -2.0f;
+                h_trunk[(static_cast<std::size_t>(r) * 4 + b) * kH + c] = v;
+            }
+        }
+    }
+    std::vector<float> h_gain(4 * kH, 1.0f);
+    std::vector<float> h_sh_gate(kH, 0.015625f);
+    std::vector<std::uint16_t> h_router_fp16(static_cast<std::size_t>(kE) * kH, floatToHalfBits(0.0f));
+    for (int e = 0; e < 6; ++e)
+        h_router_fp16[static_cast<std::size_t>(e) * kH + 0] = floatToHalfBits(6.0f - 0.25f * static_cast<float>(e));
+    for (int e = 6; e < 10; ++e)
+        h_router_fp16[static_cast<std::size_t>(e) * kH + 1] = floatToHalfBits(5.0f - 0.25f * static_cast<float>(e - 6));
+    for (int e = 10; e < 14; ++e)
+        h_router_fp16[static_cast<std::size_t>(e) * kH + 2] = floatToHalfBits(5.0f - 0.25f * static_cast<float>(e - 10));
+    for (int e = 14; e < 18; ++e)
+        h_router_fp16[static_cast<std::size_t>(e) * kH + 3] = floatToHalfBits(5.5f - 0.25f * static_cast<float>(e - 14));
+
+    DeviceArray<float> d_trunk(static_cast<std::size_t>(kCap) * 4 * kH);
+    DeviceArray<float> d_gain(4 * kH);
+    DeviceArray<float> d_norm(static_cast<std::size_t>(kCap) * 4 * kH);
+    DeviceArray<float> d_down(static_cast<std::size_t>(kCap) * kR);
+    DeviceArray<float> d_act_down(static_cast<std::size_t>(kCap) * kR);
+    DeviceArray<float> d_read_logits(static_cast<std::size_t>(kCap) * 4 * kH);
+    DeviceArray<float> d_mixed(static_cast<std::size_t>(kCap) * kH);
+    DeviceArray<std::uint16_t> d_router(static_cast<std::size_t>(kE) * kH);
+    DeviceArray<float> d_r_idx(static_cast<std::size_t>(kCap) * kTopK);
+    DeviceArray<float> d_r_wts(static_cast<std::size_t>(kCap) * kTopK);
+    DeviceArray<float> d_sh_gate(kH);
+    DeviceArray<float> d_sh_out(static_cast<std::size_t>(kCap) * kH);
+    DeviceArray<float> d_partials(static_cast<std::size_t>(kCap) * kTopK * kH);
+    DeviceArray<float> d_routed(static_cast<std::size_t>(kCap) * kH);
+    DeviceArray<float> d_combined(static_cast<std::size_t>(kCap) * kH);
+    DeviceArray<std::int32_t> d_live_rows(1);
+
+    const std::size_t scratch_bytes = gv::groupedVerifierHCFFNScratchBytes(kCap, kH, kR, kE, kTopK, kFr, kFs);
+    DeviceArray<uint8_t> d_scratch(scratch_bytes);
+    d_gain.upload(h_gain, s.stream);
+    d_router.upload(h_router_fp16, s.stream);
+    d_sh_gate.upload(h_sh_gate, s.stream);
+
+    struct VerifierFastPathCase
+    {
+        const char *label;
+        const char *gu_fmt;
+        const char *dn_fmt;
+        int gu_cb;
+        int dn_cb;
+        bool sh_gu_q6;
+        bool hc_iq4;
+        gv::PrefillHCFFNCodebookShard expected_shard;
+        bool expect_m1_kernel;
+    };
+    const std::array<VerifierFastPathCase, 9> cases = {{
+        {"Gap1_ShardQ6_Q6K_Q8_0",      "Q6_K",    "Q8_0",   8,  19, false, false, gv::PrefillHCFFNCodebookShard::ShardQ6,  true},
+        {"Gap2_ShardIQd_IQ2S_Q5_0",    "IQ2_S",   "Q5_0",   13, 6,  false, false, gv::PrefillHCFFNCodebookShard::ShardIQd, true},
+        {"Gap2_ShardIQd_IQ3XXS_Q2_0",  "IQ3_XXS", "Q2_0",   12, 26, false, false, gv::PrefillHCFFNCodebookShard::ShardIQd, true},
+        {"Gap2_ShardIQd_IQ4NL_Q8HC",   "IQ4_NL",  "IQ4_NL", 4,  4,  false, false, gv::PrefillHCFFNCodebookShard::ShardIQd, true},
+        {"Gap2_ShardIQd_IQ4NL_IQ4HC",  "IQ4_NL",  "IQ4_NL", 4,  4,  false, true,  gv::PrefillHCFFNCodebookShard::ShardIQd, false},
+        {"Gap3_ShardIQa_IQ3XXS_Q5_0",  "IQ3_XXS", "Q5_0",   12, 6,  true,  false, gv::PrefillHCFFNCodebookShard::ShardIQa, true},
+        {"Gap3_ShardIQb_IQ4XS_Q5_0",   "IQ4_XS",  "Q5_0",   24, 6,  true,  false, gv::PrefillHCFFNCodebookShard::ShardIQb, true},
+        {"Gap4_ShardIQ2_IQ2XXS_IQ4NL", "IQ2_XXS", "IQ4_NL", 15, 4,  false, false, gv::PrefillHCFFNCodebookShard::ShardIQ2, true},
+        {"Gap4_ShardIQc_IQ2S_IQ4NL",   "IQ2_S",   "IQ4_NL", 13, 4,  false, false, gv::PrefillHCFFNCodebookShard::ShardIQc, true},
+    }};
+
+    std::uint64_t next_gen = 3001u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const uint32_t base_seed = 66000u + static_cast<uint32_t>(ci) * 100u;
+
+        // Prepare 4 distinct expert matrices and tile across all 512 slots so every routed expert has valid weights.
+        std::array<PreparedCUDAQuantMatrix, 4> g_mats, u_mats, d_mats;
+        for (int e = 0; e < 4; ++e)
+        {
+            g_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, base_seed + e * 3 + 0, device,
+                                           std::string("udfp.g.") + std::to_string(ci) + "." + std::to_string(e));
+            u_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, base_seed + e * 3 + 1, device,
+                                           std::string("udfp.u.") + std::to_string(ci) + "." + std::to_string(e));
+            d_mats[e] = prepareQuantMatrix(tc.dn_fmt, kH, kFr, base_seed + e * 3 + 2, device,
+                                           std::string("udfp.d.") + std::to_string(ci) + "." + std::to_string(e));
+        }
+        std::vector<DeviceNativeQuantisedMatrixDesc> h_gd(kE), h_ud(kE), h_dd(kE);
+        for (int e = 0; e < kE; ++e)
+        {
+            h_gd[e] = g_mats[e & 3].desc;
+            h_ud[e] = u_mats[e & 3].desc;
+            h_dd[e] = d_mats[e & 3].desc;
+        }
+        DeviceArray<DeviceNativeQuantisedMatrixDesc> d_gd(kE), d_ud(kE), d_dd(kE);
+        d_gd.upload(h_gd, s.stream);
+        d_ud.upload(h_ud, s.stream);
+        d_dd.upload(h_dd, s.stream);
+
+        const auto &hc_dn = tc.hc_iq4 ? hc_down_iq4 : hc_down_q8;
+        const auto &hc_up = tc.hc_iq4 ? hc_up_iq4   : hc_up_q8;
+        const auto &sh_g  = tc.sh_gu_q6 ? sh_g_q6 : sh_g_q8;
+        const auto &sh_u  = tc.sh_gu_q6 ? sh_u_q6 : sh_u_q8;
+
+        auto makeInv = [&](int row_cap, bool force_compat) -> gv::GroupedVerifierHCFFNInvocation {
+            gv::GroupedVerifierHCFFNInvocation inv{};
+            inv.row_capacity = row_cap;
+            inv.live_rows = d_live_rows.ptr;
+            inv.hidden = kH;
+            inv.low_rank = kR;
+            inv.num_experts = kE;
+            inv.top_k = kTopK;
+            inv.routed_intermediate = kFr;
+            inv.shared_intermediate = kFs;
+            inv.hc_eps = 1e-6f;
+            inv.norm_topk_prob = true;
+            inv.trunk_out = d_trunk.ptr;
+            inv.hc_norm_gain = d_gain.ptr;
+            inv.hc_normalized_out = d_norm.ptr;
+            inv.hc_down = makeVerifierProj(hc_dn.desc, d_down.ptr, 16);
+            inv.hc_activated_down_out = d_act_down.ptr;
+            inv.hc_up_weights = hc_up.desc;
+            inv.hc_read_logits_out = d_read_logits.ptr;
+            inv.hc_mixed_out = d_mixed.ptr;
+            inv.router_weights_alt.encoding = gv::WeightEncoding::FP16;
+            inv.router_weights_alt.floating_weights = d_router.ptr;
+            inv.router_weights_alt.n = kE;
+            inv.router_weights_alt.k = kH;
+            inv.routing_indices_out = d_r_idx.ptr;
+            inv.routing_weights_out = d_r_wts.ptr;
+            inv.shared_gate = makeVerifierProj(sh_g.desc, nullptr, 16);
+            inv.shared_up   = makeVerifierProj(sh_u.desc, nullptr, 16);
+            inv.shared_down = makeVerifierProj(sh_d_q8.desc, d_sh_out.ptr, kFs / 32);
+            inv.shared_gate_inp = d_sh_gate.ptr;
+            inv.shared_output = d_sh_out.ptr;
+            inv.direct_gate_descs = d_gd.ptr;
+            inv.direct_up_descs = d_ud.ptr;
+            inv.direct_down_descs = d_dd.ptr;
+            // Adding unreferenced codebook bit 0 (Q4_0) forces GeneralCompat while keeping bps=1 & descriptors identical.
+            inv.routed_gate_up_codebook_mask = (std::uint64_t{1} << tc.gu_cb) | (force_compat ? std::uint64_t{1} : 0u);
+            inv.routed_down_codebook_mask = (std::uint64_t{1} << tc.dn_cb);
+            inv.routed_gate_up_k_partitions = 16;
+            inv.routed_down_k_partitions = kFr / 32;
+            inv.route_partials = d_partials.ptr;
+            inv.routed_out = d_routed.ptr;
+            inv.combined_out = d_combined.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+            return inv;
+        };
+
+        // 1. Capture & run specialized M=1 serial replay across all 16 rows.
+        std::vector<float> m1_comb(static_cast<std::size_t>(kCap) * kH);
+        std::vector<float> m1_routed(static_cast<std::size_t>(kCap) * kH);
+        std::vector<float> m1_shared(static_cast<std::size_t>(kCap) * kH);
+        {
+            const std::uint64_t gen1 = next_gen++;
+            const auto adm1 = gv::prepareCUDAGroupedVerifierHCFFN(device, makeInv(1, false), gen1);
+            ASSERT_EQ(adm1.shard, tc.expected_shard);
+            ASSERT_NE(adm1.shard, gv::PrefillHCFFNCodebookShard::GeneralCompat);
+            ASSERT_EQ(adm1.uses_m1_kernel, tc.expect_m1_kernel);
+
+            ScopedCUDAGraphExec g1;
+            requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeRelaxed), "beginCapture M1 fastpath");
+            gv::launchCUDAGroupedVerifierHCFFN(adm1, s.stream, gen1);
+            requireCUDA(cudaStreamEndCapture(s.stream, &g1.graph), "endCapture M1 fastpath");
+            requireCUDA(cudaGraphInstantiate(&g1.exec, g1.graph, nullptr, nullptr, 0), "instantiate M1 fastpath");
+
+            d_live_rows.upload(std::vector<std::int32_t>{1}, s.stream);
+            for (int r = 0; r < kCap; ++r)
+            {
+                requireCUDA(cudaMemcpyAsync(
+                    d_trunk.ptr,
+                    h_trunk.data() + static_cast<std::size_t>(r) * 4 * kH,
+                    static_cast<std::size_t>(4 * kH) * sizeof(float),
+                    cudaMemcpyHostToDevice, s.stream), "upload M1 row trunk");
+                d_sh_out.zero(s.stream);
+                d_routed.zero(s.stream);
+                d_combined.zero(s.stream);
+                requireCUDA(cudaGraphLaunch(g1.exec, s.stream), "launch M1 fastpath");
+                const auto row_sh   = d_sh_out.download(s.stream);
+                const auto row_rt   = d_routed.download(s.stream);
+                const auto row_comb = d_combined.download(s.stream);
+                std::copy_n(row_sh.begin(),   kH, m1_shared.begin() + static_cast<std::size_t>(r) * kH);
+                std::copy_n(row_rt.begin(),   kH, m1_routed.begin() + static_cast<std::size_t>(r) * kH);
+                std::copy_n(row_comb.begin(), kH, m1_comb.begin()   + static_cast<std::size_t>(r) * kH);
+            }
+        }
+
+        // Non-vacuity guard: outputs must be finite and materially non-zero.
+        double rt_l2 = 0.0, comb_l2 = 0.0;
+        for (std::size_t i = 0; i < m1_comb.size(); ++i)
+        {
+            ASSERT_TRUE(std::isfinite(m1_shared[i]) && std::isfinite(m1_routed[i]) && std::isfinite(m1_comb[i]))
+                << "Non-finite output on " << tc.label << " at idx " << i;
+            rt_l2   += static_cast<double>(m1_routed[i]) * m1_routed[i];
+            comb_l2 += static_cast<double>(m1_comb[i]) * m1_comb[i];
+        }
+        ASSERT_GT(rt_l2, 1e-3) << "Non-vacuity guard: routed_out must be non-zero on " << tc.label;
+        ASSERT_GT(comb_l2, 1e-3) << "Non-vacuity guard: combined_out must be non-zero on " << tc.label;
+
+        // 2. Capture & replay BOTH specialized grouped verifier (`M = 16 -> 8 (f7) -> 3 -> 1 -> 16`)
+        //    and GeneralCompat oracle (`M = 16`), asserting strict 0-ULP bit-for-bit equality!
+        d_trunk.upload(h_trunk, s.stream);
+        for (const bool compat : {false, true})
+        {
+            const std::uint64_t gen = next_gen++;
+            const auto adm = gv::prepareCUDAGroupedVerifierHCFFN(device, makeInv(kCap, compat), gen);
+            if (compat)
+            {
+                ASSERT_EQ(adm.shard, gv::PrefillHCFFNCodebookShard::GeneralCompat);
+                ASSERT_FALSE(adm.uses_m1_kernel);
+            }
+            else
+            {
+                ASSERT_EQ(adm.shard, tc.expected_shard);
+                ASSERT_FALSE(adm.uses_m1_kernel);
+            }
+
+            ScopedCUDAGraphExec g;
+            requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeRelaxed), "beginCapture grouped fastpath");
+            gv::launchCUDAGroupedVerifierHCFFN(adm, s.stream, gen);
+            requireCUDA(cudaStreamEndCapture(s.stream, &g.graph), "endCapture grouped fastpath");
+            requireCUDA(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "instantiate grouped fastpath");
+
+            const std::vector<int> replay_rows = compat ? std::vector<int>{16} : std::vector<int>{16, 8, 3, 1, 16};
+            std::vector<float> first_m16_comb;
+            for (std::size_t ri = 0; ri < replay_rows.size(); ++ri)
+            {
+                const int live = replay_rows[ri];
+                d_live_rows.upload(std::vector<std::int32_t>{live}, s.stream);
+                d_sh_out.zero(s.stream);
+                d_routed.zero(s.stream);
+                d_combined.zero(s.stream);
+                requireCUDA(cudaGraphLaunch(g.exec, s.stream), "launch grouped fastpath");
+                const auto got_sh   = d_sh_out.download(s.stream);
+                const auto got_rt   = d_routed.download(s.stream);
+                const auto got_comb = d_combined.download(s.stream);
+
+                const std::size_t rh_bytes = static_cast<std::size_t>(live) * kH * sizeof(float);
+                EXPECT_EQ(std::memcmp(got_sh.data(), m1_shared.data(), rh_bytes), 0)
+                    << "shared_output 0-ULP mismatch vs serial M=1 on " << tc.label
+                    << " (compat=" << compat << ", live=" << live << ")";
+                EXPECT_EQ(std::memcmp(got_rt.data(), m1_routed.data(), rh_bytes), 0)
+                    << "routed_out 0-ULP mismatch vs serial M=1 on " << tc.label
+                    << " (compat=" << compat << ", live=" << live << ")";
+                EXPECT_EQ(std::memcmp(got_comb.data(), m1_comb.data(), rh_bytes), 0)
+                    << "combined_out 0-ULP mismatch vs serial M=1 on " << tc.label
+                    << " (compat=" << compat << ", live=" << live << ")";
+
+                if (!compat && ri == 0)
+                    first_m16_comb = got_comb;
+                else if (!compat && ri + 1 == replay_rows.size())
+                    EXPECT_EQ(std::memcmp(got_comb.data(), first_m16_comb.data(), rh_bytes), 0)
+                        << "Non-deterministic reset replay on " << tc.label;
+            }
+        }
+    }
+}

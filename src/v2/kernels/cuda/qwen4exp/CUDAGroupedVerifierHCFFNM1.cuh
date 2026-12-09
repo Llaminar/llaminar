@@ -1377,6 +1377,24 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         return;
                     }
                 }
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                {
+                    if (w.codebook_id == 13u && grouped_verifier::verifierUsesPrimaryMetadataForm<13>(w))
+                    {
+                        m1Tile16Iq2Pipelined<13>(w, kb, bps, col_base16, act_codes, act_scales, sh, dst, dst_row_base, sh.dp16.iq2_s_lut);
+                        return;
+                    }
+                    if (w.codebook_id == 12u && grouped_verifier::verifierUsesPrimaryMetadataForm<12>(w))
+                    {
+                        m1Tile16Fast<12, true>(w, kb, bps, col_base16, act_codes, act_scales, sh, dst, dst_row_base);
+                        return;
+                    }
+                    if (w.codebook_id == 4u)
+                    {
+                        m1Tile16Fast<4, true>(w, kb, bps, col_base16, act_codes, act_scales, sh, dst, dst_row_base);
+                        return;
+                    }
+                }
                 m1Tile16Fallback<Shard>(w, kb, bps, col_base16, act_codes, act_scales, sh, dst, dst_row_base);
             }
         }
@@ -1616,7 +1634,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /** @brief M=1 256-col Down shard dispatcher (`bps == 1`, zero multi-row bloat, 0-ULP!). */
-        template <PrefillHCFFNCodebookShard Shard>
+        template <PrefillHCFFNCodebookShard Shard, bool IsShared = false>
         __device__ __forceinline__ void m1DispatchDirectDown(
             const DeviceNativeQuantisedMatrixDesc &w,
             unsigned col_base256,
@@ -1627,57 +1645,96 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             VerifierHCFFNM1Shared &sh,
             float *__restrict__ dst_row_out)
         {
-            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
-                          Shard == PrefillHCFFNCodebookShard::ShardIQc ||
-                          Shard == PrefillHCFFNCodebookShard::ShardHomA2)
+            if constexpr (!IsShared)
             {
-                if (w.codebook_id == 26u)
+                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
+                              Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                              Shard == PrefillHCFFNCodebookShard::ShardHomA2)
                 {
-                    m1DirectDownFast<26, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
-                    return;
+                    if (w.codebook_id == 26u)
+                    {
+                        m1DirectDownFast<26, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
+                    if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
+                                  Shard == PrefillHCFFNCodebookShard::ShardIQc)
+                    {
+                        if (w.codebook_id == 4u)
+                        {
+                            m1DirectDownFast<4, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                            return;
+                        }
+                    }
+                }
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ1)
+                {
+                    if (w.codebook_id == 16u && grouped_verifier::verifierUsesPrimaryMetadataForm<16>(w))
+                    {
+                        m1DirectDownFast<16, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
+                    if (w.codebook_id == 17u && grouped_verifier::verifierUsesPrimaryMetadataForm<17>(w))
+                    {
+                        m1DirectDownFast<17, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
+                }
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
+                                   Shard == PrefillHCFFNCodebookShard::ShardQ45b)
+                {
+                    if (w.codebook_id == 7u && grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w))
+                    {
+                        m1DirectDownFast<7, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
+                    if (w.codebook_id == 19u)
+                    {
+                        m1DirectDownFast<19, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
+                }
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa ||
+                                   Shard == PrefillHCFFNCodebookShard::ShardIQb ||
+                                   Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                {
+                    if (w.codebook_id == 4u)
+                    {
+                        m1DirectDownFast<4, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
+                    if (w.codebook_id == 6u)
+                    {
+                        m1DirectDownFast<6, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
+                    if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                    {
+                        if (w.codebook_id == 26u)
+                        {
+                            m1DirectDownFast<26, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                            return;
+                        }
+                    }
+                }
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ6)
+                {
+                    if (w.codebook_id == 8u && grouped_verifier::verifierUsesPrimaryMetadataForm<8>(w))
+                    {
+                        m1DirectDownFast<8, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
+                    if (w.codebook_id == 19u)
+                    {
+                        m1DirectDownFast<19, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
+                        return;
+                    }
                 }
             }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ1)
-            {
-                if (w.codebook_id == 16u && grouped_verifier::verifierUsesPrimaryMetadataForm<16>(w))
-                {
-                    m1DirectDownFast<16, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
-                    return;
-                }
-                if (w.codebook_id == 17u && grouped_verifier::verifierUsesPrimaryMetadataForm<17>(w))
-                {
-                    m1DirectDownFast<17, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
-                    return;
-                }
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
-                               Shard == PrefillHCFFNCodebookShard::ShardQ45b)
-            {
-                if (w.codebook_id == 7u && grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w))
-                {
-                    m1DirectDownFast<7, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
-                    return;
-                }
-                if (w.codebook_id == 19u)
-                {
-                    m1DirectDownFast<19, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
-                    return;
-                }
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa ||
-                               Shard == PrefillHCFFNCodebookShard::ShardIQb)
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
             {
                 if (w.codebook_id == 4u)
                 {
                     m1DirectDownFast<4, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
-                    return;
-                }
-            }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ6)
-            {
-                if (w.codebook_id == 8u && grouped_verifier::verifierUsesPrimaryMetadataForm<8>(w))
-                {
-                    m1DirectDownFast<8, true>(w, col_base256, g_f32, u_f32, row_base, inter_dim, sh, dst_row_out);
                     return;
                 }
             }
@@ -2231,7 +2288,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 if ((inv.routed_gate_up_codebook_mask & (1ULL << 13)) != 0u)
                     grouped_verifier::stageVerifierIq2SLutNoSync(sh.dp16.iq2_s_lut, tid);
             }
-            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                               Shard == PrefillHCFFNCodebookShard::ShardIQd)
             {
                 if ((inv.routed_gate_up_codebook_mask & (1ULL << 13)) != 0u)
                     grouped_verifier::stageVerifierIq2SLutNoSync(sh.dp16.iq2_s_lut, tid);
@@ -2296,7 +2354,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     }
                     else
                     {
-                        m1_detail::m1DispatchDirectDown<Shard>(
+                        m1_detail::m1DispatchDirectDown<Shard, true>(
                             inv.shared_down.weights, static_cast<unsigned>(sh_task * 256),
                             sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output);
                     }
@@ -2336,24 +2394,87 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const int n_act = sh.loop_meta[3];
             const int d256 = static_cast<int>((static_cast<unsigned>(inv.hidden) + 255u) >> 8);
             const int d128 = static_cast<int>((static_cast<unsigned>(inv.hidden) + 127u) >> 7);
-            const bool use_q2_128 =
+            constexpr bool kCanQ2_128 =
                 (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
                  Shard == PrefillHCFFNCodebookShard::ShardIQc ||
-                 Shard == PrefillHCFFNCodebookShard::ShardHomA2) &&
-                (inv.routed_down_codebook_mask == (1ULL << 26)) &&
-                (n_act > 0) && ((inv.hidden & 127) == 0);
-            const int col_tiles = use_q2_128 ? d128 : d256;
-            const bool use_atomic_fold = (n_act > 0) && (col_tiles <= inv.num_experts);
-            const int total_dn_tasks = n_act * col_tiles;
+                 Shard == PrefillHCFFNCodebookShard::ShardIQd ||
+                 Shard == PrefillHCFFNCodebookShard::ShardHomA2);
             const int gd = static_cast<int>(gridDim.x);
+
+            if constexpr (kCanQ2_128)
+            {
+                if ((inv.routed_down_codebook_mask == (1ULL << 26)) &&
+                    (n_act > 0) && ((inv.hidden & 127) == 0) && (d128 <= inv.num_experts))
+                {
+                    const int total_q2_tasks = n_act * d128;
+#pragma unroll 1
+                    for (int task = detail::readCtaIdFresh(); task < total_q2_tasks; task += gd)
+                    {
+                        auto *sb = static_cast<unsigned char *>(inv.scratch);
+                        const int ae = task / d128;
+                        const int col_tile = task - ae * d128;
+                        const unsigned col_b = static_cast<unsigned>(col_tile) << 7;
+                        const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
+                        const int32_t slot = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[8 + ae];
+                        const auto *rt_exp = inv.runtime_layer
+                            ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                        const DeviceNativeQuantisedMatrixDesc *d_ptr = rt_exp ? &rt_exp[eid].down : &inv.direct_down_descs[eid];
+                        const std::size_t rt_half_floats =
+                            static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate);
+                        const float *g_v = reinterpret_cast<const float *>(sb + inv.scratch_off[17]);
+                        const float *u_v = g_v + rt_half_floats;
+                        float *dst_row_out = inv.route_partials + static_cast<std::size_t>(slot) * inv.hidden;
+
+                        m1_detail::m1DirectDownQ2_0_128(
+                            *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+
+                        auto *dn_done = reinterpret_cast<std::uint32_t *>(static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[11]);
+                        if (tid == 0u)
+                            sh.dn1.col_finished = atomicAdd(dn_done + col_tile, 1u) + 1u;
+                        __syncthreads();
+                        if (sh.dn1.col_finished == static_cast<unsigned>(n_act))
+                        {
+                            if (tid < 128u)
+                            {
+                                const int col = static_cast<int>(col_b) + static_cast<int>(tid);
+                                if (col < inv.hidden)
+                                {
+                                    float sum = 0.0f;
+                                    for (int s = 0; s < inv.top_k; ++s)
+                                    {
+                                        const float wv = inv.routing_weights_out[s];
+                                        const float pv = __ldcg(inv.route_partials + static_cast<std::size_t>(s) * inv.hidden + col);
+                                        sum = __fadd_rn(sum, __fmul_rn(wv, pv));
+                                    }
+                                    if (inv.routed_out != nullptr)
+                                        inv.routed_out[col] = sum;
+                                    if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
+                                    {
+                                        const auto *sh_gate_fac = reinterpret_cast<const float *>(
+                                            static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[9]);
+                                        sum = __fadd_rn(sum, __fmul_rn(sh_gate_fac[0], __ldcg(inv.shared_output + col)));
+                                    }
+                                    inv.combined_out[col] = sum;
+                                }
+                            }
+                        }
+                        if (task + gd < total_q2_tasks)
+                            __syncthreads();
+                    }
+                    return;
+                }
+            }
+
+            const bool use_atomic_fold = (n_act > 0) && (d256 <= inv.num_experts);
+            const int total_dn_tasks = n_act * d256;
 
 #pragma unroll 1
             for (int task = detail::readCtaIdFresh(); task < total_dn_tasks; task += gd)
             {
                 auto *sb = static_cast<unsigned char *>(inv.scratch);
-                const int ae = task / col_tiles;
-                const int col_tile = task - ae * col_tiles;
-                const unsigned col_b = static_cast<unsigned>(col_tile * (use_q2_128 ? 128 : 256));
+                const int ae = task / d256;
+                const int col_tile = task - ae * d256;
+                const unsigned col_b = static_cast<unsigned>(col_tile) << 8;
                 const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
                 const int32_t slot = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[8 + ae];
                 const auto *rt_exp = inv.runtime_layer
@@ -2365,59 +2486,37 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 const float *u_v = g_v + rt_half_floats;
                 float *dst_row_out = inv.route_partials + static_cast<std::size_t>(slot) * inv.hidden;
 
-                if (use_q2_128)
-                {
-                    if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
-                                  Shard == PrefillHCFFNCodebookShard::ShardIQc ||
-                                  Shard == PrefillHCFFNCodebookShard::ShardHomA2)
-                    {
-                        m1_detail::m1DirectDownQ2_0_128(
-                            *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out,
-                            use_atomic_fold);
-                    }
-                }
-                else
-                {
-                    m1_detail::m1DispatchDirectDown<Shard>(
-                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out);
-                    if (use_atomic_fold)
-                    {
-                        __threadfence();
-                        __syncthreads();
-                    }
-                }
-
+                m1_detail::m1DispatchDirectDown<Shard>(
+                    *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out);
                 if (use_atomic_fold)
                 {
+                    __threadfence();
+                    __syncthreads();
                     auto *dn_done = reinterpret_cast<std::uint32_t *>(static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[11]);
                     if (tid == 0u)
                         sh.dn1.col_finished = atomicAdd(dn_done + col_tile, 1u) + 1u;
                     __syncthreads();
                     if (sh.dn1.col_finished == static_cast<unsigned>(n_act))
                     {
-                        const int tile_w = use_q2_128 ? 128 : 256;
-                        if (static_cast<int>(tid) < tile_w)
+                        const int col = static_cast<int>(col_b) + static_cast<int>(tid);
+                        if (col < inv.hidden)
                         {
-                            const int col = static_cast<int>(col_b) + static_cast<int>(tid);
-                            if (col < inv.hidden)
+                            float sum = 0.0f;
+                            for (int s = 0; s < inv.top_k; ++s)
                             {
-                                float sum = 0.0f;
-                                for (int s = 0; s < inv.top_k; ++s)
-                                {
-                                    const float wv = inv.routing_weights_out[s];
-                                    const float pv = __ldcg(inv.route_partials + static_cast<std::size_t>(s) * inv.hidden + col);
-                                    sum = __fadd_rn(sum, __fmul_rn(wv, pv));
-                                }
-                                if (inv.routed_out != nullptr)
-                                    inv.routed_out[col] = sum;
-                                if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
-                                {
-                                    const auto *sh_gate_fac = reinterpret_cast<const float *>(
-                                        static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[9]);
-                                    sum = __fadd_rn(sum, __fmul_rn(sh_gate_fac[0], __ldcg(inv.shared_output + col)));
-                                }
-                                inv.combined_out[col] = sum;
+                                const float wv = inv.routing_weights_out[s];
+                                const float pv = __ldcg(inv.route_partials + static_cast<std::size_t>(s) * inv.hidden + col);
+                                sum = __fadd_rn(sum, __fmul_rn(wv, pv));
                             }
+                            if (inv.routed_out != nullptr)
+                                inv.routed_out[col] = sum;
+                            if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
+                            {
+                                const auto *sh_gate_fac = reinterpret_cast<const float *>(
+                                    static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[9]);
+                                sum = __fadd_rn(sum, __fmul_rn(sh_gate_fac[0], __ldcg(inv.shared_output + col)));
+                            }
+                            inv.combined_out[col] = sum;
                         }
                     }
                     if (task + gd < total_dn_tasks)
