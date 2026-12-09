@@ -49,6 +49,8 @@ class BoundedGPUExpertSource final : public TensorBase {
             for (size_t i = 0; i < matrices.size(); ++i) {
                 const auto &matrix = matrices[i];
                 if (matrix.matrix_count != 1 || matrix.assembly || matrix.original != first.original ||
+                    matrix.columns != first.columns ||
+                    (matrix.columns && size_t(matrix.columns->sourceColumns()) != matrix.range.columns) ||
                     matrix.range.rows != first.range.rows || matrix.range.columns != first.range.columns ||
                     matrix.range.first_row != first.range.first_row || matrix.range.first_column != first.range.first_column ||
                     matrix.range.native_row_bytes != first.range.native_row_bytes ||
@@ -148,13 +150,14 @@ public:
     /** @brief Project exactly one original expert identity without materializing its bytes. */
     std::shared_ptr<TensorBase> create_view(const std::vector<size_t> &shape, size_t elements = 0) override
     {
-        const auto &range = reader_->matrices().front().range;
-        const size_t matrix_elements = range.rows * range.columns;
-        if (shape_.size() != 3 || shape != std::vector<size_t>{range.rows, range.columns} ||
+        const auto &first = reader_->matrices().front();
+        const size_t logical_columns = first.finalColumns();
+        const size_t matrix_elements = first.range.rows * logical_columns;
+        if (shape_.size() != 3 || shape != std::vector<size_t>{first.range.rows, logical_columns} ||
             elements % matrix_elements || elements / matrix_elements >= reader_->matrices().size())
             throw std::invalid_argument("Bounded GPU view must name one complete original expert matrix");
         return std::shared_ptr<TensorBase>(new BoundedGPUExpertSource(reader_, shape, device_,
-            elements / matrix_elements * range.nativeBytes()));
+            elements / matrix_elements * first.range.nativeBytes(), columns_));
     }
     /** @brief All conversions must consume bounded source windows instead. */
     void to_fp32(float *) const override { reject(); }
@@ -220,9 +223,9 @@ private:
     {
         if (!device.is_gpu()) throw std::invalid_argument("Bounded GPU source requires its original GPU target");
         auto reader = std::make_shared<const Reader>(loader, name, std::move(matrices));
-        const auto &range = reader->matrices().front().range;
+        const auto &first = reader->matrices().front();
         return std::shared_ptr<TensorBase>(new BoundedGPUExpertSource(reader,
-            {range.columns, range.rows, reader->matrices().size()}, device, 0));
+            {first.finalColumns(), first.range.rows, reader->matrices().size()}, device, 0, first.columns));
     }
     /** @brief Retain metadata and an original reader, never physical source storage. */
     BoundedGPUExpertSource(std::shared_ptr<const Reader> reader, std::vector<size_t> shape, DeviceId device, size_t offset,

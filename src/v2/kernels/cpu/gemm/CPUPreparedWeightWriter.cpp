@@ -101,6 +101,13 @@ struct CPUPreparedWeightWriter::Impl {
    throw std::invalid_argument("CPU resident outer population must preserve complete original shape");
   if(spec.assembly && spec.matrix_count!=1)
    throw std::invalid_argument("CPU source assembly requires one declared final matrix/vector");
+  if(spec.columns) {
+   if(spec.assembly || spec.matrix_count!=1 || !original_format ||
+      nativeQuantisedPreparedCutElements(*original_format)>=g.native_group_elements ||
+      size_t(spec.columns->sourceColumns())!=r.columns ||
+      spec.destination_precision!=WeightPrecision::NATIVE || spec.consumer!=CPUWeightConsumer::PreparedGemm)
+    throw std::invalid_argument("CPU sub-group column selection requires a native prepared GEMM matrix cover");
+  }
   size_t maximum_stripe_bytes=0;
   forEachNativeWeightSourceStripe(g,r,spec.assembly,[&](const auto& stripe,size_t,size_t destination_column){
    maximum_stripe_bytes=std::max(maximum_stripe_bytes,stripe.nativeBytes());
@@ -109,9 +116,9 @@ struct CPUPreparedWeightWriter::Impl {
     throw std::invalid_argument("Q8_0 source stripes must preserve complete final quantizer groups");
   });
   final_rows=spec.assembly?spec.assembly->final_rows:r.rows;
-  final_columns=spec.assembly?spec.assembly->final_columns:r.columns;
+  final_columns=spec.assembly?spec.assembly->final_columns:(spec.columns?size_t(spec.columns->columns()):r.columns);
   native_group=g.native_group_elements;native_group_bytes=g.native_group_bytes;
-  quote=quoteCPUWeightPreparation(g.original_type,final_rows,final_columns,spec.destination_precision,spec.consumer,spec.operand_precision);
+  quote=quoteCPUWeightPreparation(g.original_type,final_rows,spec.columns?r.columns:final_columns,spec.destination_precision,spec.consumer,spec.operand_precision);
   if(quote && spec.assembly) {
    if(maximum_stripe_bytes%quote->native_bytes_per_unit)
     throw std::invalid_argument("CPU source stripe splits its consumer's indivisible native unit");
@@ -312,11 +319,23 @@ void CPUPreparedWeightWriter::append(const NativeWeightSourceWindow& w,std::span
    impl_->advance(w);return;
   }
   const auto* format=native_quantised_formats::forQuantType(tensorTypeName(impl_->spec.original.original_type));
+  size_t source_kb=0, blocks=w.columns/32, destination_kb=impl_->destinationColumn()/32;
+  if(impl_->spec.columns) {
+   const size_t logical_first=impl_->spec.range.first_column+size_t(impl_->spec.columns->firstColumn());
+   const size_t logical_end=logical_first+size_t(impl_->spec.columns->columns());
+   const size_t window_first=w.first_column, window_end=w.first_column+w.columns;
+   const size_t inter_first=std::max(window_first,logical_first);
+   const size_t inter_end=std::min(window_end,logical_end);
+   if(inter_first>=inter_end) { impl_->advance(w); return; }
+   source_kb=(inter_first-window_first)/32;
+   blocks=(inter_end-inter_first)/32;
+   destination_kb=(inter_first-logical_first)/32;
+  }
   TensorFactory::visitNativeWeightWindow(impl_->spec.original.original_type,w.rows,w.columns,native,[&](const TensorBase& source){
    auto* codec=dynamic_cast<const IINT8Unpackable*>(&source);
    if(!codec)throw std::logic_error("Original native window has no canonical codec");
-   cpu::native_quantised::appendNativeWeightGroups(*codec,*format,int(w.columns),0,0,int(w.rows),int(w.columns/32),
-    int(impl_->destinationRow()),int(impl_->destinationColumn()/32),scratch,impl_->packed);
+   cpu::native_quantised::appendNativeWeightGroups(*codec,*format,int(w.columns),0,int(source_kb),int(w.rows),int(blocks),
+    int(impl_->destinationRow()),int(destination_kb),scratch,impl_->packed);
   });
   impl_->advance(w);
  }catch(...) {impl_->failed=true;throw;}

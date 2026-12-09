@@ -611,6 +611,15 @@ TEST(Test__NativeQuantisedFormatInfo, Q2_0ExactDequantAndVnniPackMatchesReferenc
     EXPECT_FALSE(info.is_asymmetric);
     EXPECT_FALSE(info.is_superblock);
     EXPECT_EQ(nativeQuantisedSourceBlockElements(info), 64u);
+    EXPECT_EQ(nativeQuantisedPreparedCutElements(info), 32u);
+    for (const auto &entry : native_quantised_formats::kAllSourceFormats)
+    {
+        if (entry.metadata->codebook_id == kNativeQuantisedQ2_0Codebook)
+            EXPECT_EQ(nativeQuantisedPreparedCutElements(*entry.metadata), 32u);
+        else
+            EXPECT_EQ(nativeQuantisedPreparedCutElements(*entry.metadata),
+                      nativeQuantisedSourceBlockElements(*entry.metadata));
+    }
 
     // Exhaustively check all 256 byte values (all 4^4 2-bit tuples) across both halves of a 64-element block.
     std::vector<uint8_t> raw(4u * sizeof(Q2_0Block));

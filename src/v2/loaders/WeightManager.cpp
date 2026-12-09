@@ -1937,7 +1937,7 @@ namespace llaminar2
         if (!store->bindModelIdIfUnset(original.identity.model_id))
             throw std::invalid_argument("CPU source population belongs to another original model store");
         auto source_scope = memory->acquireCPUWeightSourceTransaction(original.residency.home_device);
-        original.native_source = NativeWeightSourceProjection{source.original,source.range,source.matrix_count,source.assembly};
+        original.native_source = NativeWeightSourceProjection{source.original,source.range,source.matrix_count,source.assembly,source.columns};
         const auto kind = source.consumer == CPUWeightConsumer::PreparedGemm ?
             PreparedWeightKind::CpuPackedGemm : PreparedWeightKind::CPUResidentTensor;
         const PreparedWeightRef expected_ref{original.identity.model_id,original.binding_id,kind,original.residency.home_device};
@@ -2143,7 +2143,7 @@ namespace llaminar2
                 if (projection.range.selected_expert_ordinal >= selected->expertIds().size() ||
                     projection.range.original_expert != size_t(selected->expertIds()[projection.range.selected_expert_ordinal]) ||
                     projection.range.first_row != size_t(expected.first_row) || projection.range.rows != size_t(expected.rows) ||
-                    projection.range.first_column != size_t(expected.first_column) || projection.range.columns != size_t(expected.columns))
+                    projection.logicalFirstColumn() != size_t(expected.first_column) || projection.finalColumns() != size_t(expected.columns))
                     throw std::invalid_argument("Retained CPU projection changed its exact original source rectangle");
             }
             WeightBinding original;
@@ -2170,12 +2170,12 @@ namespace llaminar2
             original.slice = requirement.slice;
             if (geometry.original_shape.size() == 1) {
                 original.slice.source_rows = geometry.original_shape[0]; original.slice.source_cols = 1;
-                original.slice.row_start = projection.range.first_column; original.slice.row_count = projection.finalColumns();
+                original.slice.row_start = projection.logicalFirstColumn(); original.slice.row_count = projection.finalColumns();
                 original.slice.col_start = 0; original.slice.col_count = 1;
             } else {
                 original.slice.source_rows = geometry.original_shape[1]; original.slice.source_cols = geometry.original_shape[0];
                 original.slice.row_start = projection.range.first_row; original.slice.row_count = projection.finalRows();
-                original.slice.col_start = projection.range.first_column; original.slice.col_count = projection.finalColumns();
+                original.slice.col_start = projection.logicalFirstColumn(); original.slice.col_count = projection.finalColumns();
             }
             if (expert) {
                 original.slice.expert_start = projection.range.original_expert;
@@ -2199,7 +2199,7 @@ namespace llaminar2
                 .half_conversion=precision==WeightPrecision::CONVERT_TO_FP16 && geometry.original_type!=TensorType::FP16 &&
                     (representation==ModelPreparedWeightRepresentation::FP16 || operand==FloatingActivationOperandPrecision::FP16RNE) ?
                     CPUPreparedHalfConversion::ModelPreparedHalf : CPUPreparedHalfConversion::GenericTensor,
-                .assembly=projection.assembly};
+                .assembly=projection.assembly,.columns=projection.columns};
             auto committed = [&]() -> WeightBinding {
                 if (!tied_owner)
                     return prepareCPUWeightSource(std::move(original),name,std::move(consumer),memory_owner,placement,budget);

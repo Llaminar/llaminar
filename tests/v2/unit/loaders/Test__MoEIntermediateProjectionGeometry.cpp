@@ -11,8 +11,14 @@
  * model, or kernel submission is needed.
  */
 #include "execution/moe/MoEExpertProjectionOwnership.h"
+#include "execution/moe/MoEExpertShardCohort.h"
+#include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "execution/moe/ExpertPreparedMemoryGeometry.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "kernels/cpu/gemm/CPUPreparedWeightWriter.h"
+#include "kernels/cpu/gemm/CPUWeightPreparationMemory.h"
 #include "loaders/BoundedGPUExpertSource.h"
+#include "loaders/WeightPlan.h"
 #include "mocks/MockBackend.h"
 #include "execution/moe/DeviceMoEExpertDescriptorBuilder.h"
 #include "loaders/MoEExpertSourceView.h"
@@ -21,6 +27,7 @@
 #include "planning/ModelMemoryProfile.h"
 #include "planning/PlanningForwardWeightWork.h"
 #include "planning/WeightShardGeometry.h"
+#include "tensors/NativeWeightSourceRange.h"
 #include "tensors/Tensors.h"
 #include "tensors/TensorKernels.h"
 #include "utils/QuantizedVerifierFormats.h"
@@ -470,5 +477,204 @@ TEST(MoEIntermediateProjectionGeometry, PreparedPoolLayoutsMatchActualPoolPlans)
     EXPECT_THROW((void)resolveExpertPreparedProjectionMemoryGeometry(128, 256,
         ExpertWeightFormat::nativeQuantised({native_quantised_formats::Q5_0.codebook_id, false, true}),
         static_cast<Layout>(99)), std::invalid_argument);
+}
+
+/**
+ * @test Q2_0 (64-element source block) partitions cleanly on K32 cuts ([160x4] for F=640, TP=4),
+ *       resolves minimal 64-element covers, and packs byte-identically to the whole tensor.
+ */
+TEST(MoEIntermediateProjectionGeometry, Q2_0PreparedK32IntermediateShardingBalancesAndMatchesWholePack)
+{
+    const auto q2_0 = ExpertWeightFormat::nativeQuantised(
+        {native_quantised_formats::Q2_0.codebook_id, native_quantised_formats::Q2_0.is_superblock, true});
+    const auto q4_k = ExpertWeightFormat::nativeQuantised(
+        {native_quantised_formats::Q4_K.codebook_id, native_quantised_formats::Q4_K.is_superblock, true});
+    MoEOverlayLayerWeightManifest manifest{};
+    manifest.layer_idx = 0;
+    manifest.projections = {{
+        {.projection = ExpertTierWeightProjection::Gate, .N = 640, .K = 2560, .format = q4_k},
+        {.projection = ExpertTierWeightProjection::Up, .N = 640, .K = 2560, .format = q4_k},
+        {.projection = ExpertTierWeightProjection::Down, .N = 2560, .K = 640, .format = q2_0},
+    }};
+    EXPECT_TRUE(MoEExpertShardCohort::supportsIntermediateDegree(640, q2_0, 4, true));
+    EXPECT_TRUE(MoEExpertShardCohort::supportsIntermediateDegree(640, q2_0, 4, false));
+    EXPECT_FALSE(MoEExpertShardCohort::supportsIntermediateDegree(160, q2_0, 4, true)); // Whole source must respect 64-elem block.
+    const auto cpu_cuts = MoEExpertShardCohort::balancedIntervals(manifest, 4);
+    ASSERT_EQ(cpu_cuts.size(), 4u);
+    for (int p = 0; p < 4; ++p)
+    {
+        EXPECT_EQ(cpu_cuts[p].first_column, p * 160);
+        EXPECT_EQ(cpu_cuts[p].columns, 160);
+    }
+    for (int rot = 0; rot < 4; ++rot)
+    {
+        const auto gpu_cuts = MoEExpertShardCohort::gpuIntervals(manifest, 4, rot, 32);
+        EXPECT_EQ(gpu_cuts, cpu_cuts) << "rotation=" << rot;
+    }
+
+    // Arena geometry for Q2_0 F=640 TP=4 shrinks routed scratch from 192 to 160.
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen4exp";
+    profile.n_layers = 1;
+    profile.d_model = 2560;
+    profile.expert_count = 512;
+    profile.expert_used_count = 10;
+    profile.expert_feed_forward_length = 640;
+    const auto add_tensor = [&](const char *name, const char *fmt, size_t n, size_t k, size_t e) {
+        profile.tensors.push_back({.name = name, .quant_type = fmt, .elements = n * k * e, .K = k, .layer_index = 0});
+    };
+    add_tensor("blk.0.ffn_gate_exps.weight", "Q4_K", 640, 2560, 512);
+    add_tensor("blk.0.ffn_up_exps.weight", "Q4_K", 640, 2560, 512);
+    add_tensor("blk.0.ffn_down_exps.weight", "Q2_0", 2560, 640, 512);
+    add_tensor("blk.0.ffn_gate_shexp.weight", "Q8_0", 640, 2560, 1);
+    add_tensor("blk.0.ffn_up_shexp.weight", "Q8_0", 640, 2560, 1);
+    add_tensor("blk.0.ffn_down_shexp.weight", "Q8_0", 2560, 640, 1);
+    for (int p = 0; p < 4; ++p)
+    {
+        DeviceShardingAssignment shared{};
+        shared.local_rank = p;
+        shared.device = DeviceId::rocm(p);
+        shared.d_ff_start = p * 160;
+        shared.d_ff_count = 160;
+        const auto arena = MoEIntermediateShardArenaGeometry::resolve(
+            profile, 4, p, shared, 0, 0, GPUExpertIntermediateTiling::BalancedNativeK32);
+        EXPECT_EQ(arena.routedIntermediate(), 160);
+    }
+
+    // Minimal 64-elem encoded covers & CPU writer K32 packing match whole-tensor pack byte-for-byte.
+    constexpr size_t N = 67, K = 640, E = 2;
+    const NativeWeightSourceGeometry q2_geom{
+        .original_shape = {K, N, E},
+        .original_type = TensorType::Q2_0,
+        .native_group_elements = Q2_0Block::BLOCK_SIZE,
+        .native_group_bytes = sizeof(Q2_0Block)};
+    std::vector<uint8_t> raw(N * (K / Q2_0Block::BLOCK_SIZE) * sizeof(Q2_0Block));
+    auto *blocks = reinterpret_cast<Q2_0Block *>(raw.data());
+    for (size_t row = 0; row < N; ++row)
+    {
+        for (size_t b = 0; b < K / Q2_0Block::BLOCK_SIZE; ++b)
+        {
+            auto &blk = blocks[row * (K / Q2_0Block::BLOCK_SIZE) + b];
+            blk.d = fp32_to_fp16(0.125f * static_cast<float>(1 + ((row * 7 + b * 3) % 13)));
+            for (size_t j = 0; j < 16; ++j)
+                blk.qs[j] = static_cast<uint8_t>((row * 31 + b * 17 + j * 11 + 5) & 0xFFu);
+        }
+    }
+    const auto whole_tensor = std::make_shared<Q2_0Tensor>(std::vector<size_t>{N, K}, raw);
+    const cpu::native_quantised::CPUNativeQuantisedGemmKernel whole_kernel(whole_tensor.get());
+    const auto &whole_packed = whole_kernel.packedWeights();
+
+    // Superblocks (Q4_K) still reject sub-256 cuts.
+    const NativeWeightSourceGeometry q4k_geom{
+        .original_shape = {K, N, E},
+        .original_type = TensorType::Q4_K,
+        .native_group_elements = 256,
+        .native_group_bytes = sizeof(Q4_KBlock)};
+    WeightRequirement bad_req{};
+    bad_req.canonical_name = "blk.0.ffn_down_exps.weight";
+    bad_req.role = WeightRole::MoEExpertDown;
+    bad_req.slice = {.source_rows = K, .source_cols = N, .row_start = 0, .row_count = 160,
+        .col_start = 0, .col_count = N, .expert_start = 0, .expert_count = E, .inner_is_presliced = true};
+    EXPECT_THROW((void)projectNativeWeightSource(bad_req, q4k_geom), std::invalid_argument);
+
+    // TP=2 aligned [0,320) / [320,320) keeps columns absent (already 64-elem aligned).
+    for (const size_t start : {size_t(0), size_t(320)})
+    {
+        WeightRequirement tp2{};
+        tp2.canonical_name = "blk.0.ffn_down_exps.weight";
+        tp2.role = WeightRole::MoEExpertDown;
+        tp2.slice = {.source_rows = K, .source_cols = N, .row_start = start, .row_count = 320,
+            .col_start = 0, .col_count = N, .expert_start = 0, .expert_count = E, .inner_is_presliced = true};
+        const auto projs = projectNativeWeightSource(tp2, q2_geom);
+        ASSERT_EQ(projs.size(), E);
+        EXPECT_FALSE(projs.front().columns.has_value());
+        EXPECT_EQ(projs.front().range.first_column, start);
+        EXPECT_EQ(projs.front().range.columns, 320u);
+    }
+
+    // Check CPU preparation memory/staging quotes accept K=160 for Q2_0.
+    const auto mem_q2 = CPUWeightPreparationMemory::sourceNative("Q2_0", N, 160);
+    EXPECT_GT(mem_q2.persistent_bytes, 0u);
+    const auto quote_q2 = quoteCPUWeightPreparation(TensorType::Q2_0, N, 160,
+        WeightPrecision::NATIVE, CPUWeightConsumer::PreparedGemm);
+    ASSERT_TRUE(quote_q2.has_value());
+    EXPECT_EQ(quote_q2->maximum_units, N * 3u); // Minimal 64-elem cover for K=160 is 192 = 3 blocks/row.
+
+    const std::array<size_t, 4> expected_cover_start{0, 128, 320, 448};
+    const std::array<int, 4> expected_first_col{0, 32, 0, 32};
+    for (int p = 0; p < 4; ++p)
+    {
+        WeightRequirement req{};
+        req.canonical_name = "blk.0.ffn_down_exps.weight";
+        req.role = WeightRole::MoEExpertDown;
+        req.slice = {.source_rows = K, .source_cols = N,
+            .row_start = static_cast<size_t>(p * 160), .row_count = 160,
+            .col_start = 0, .col_count = N,
+            .expert_start = 0, .expert_count = 1, .expert_ids = {0}, .inner_is_presliced = true};
+        const auto projs = projectNativeWeightSource(req, q2_geom);
+        ASSERT_EQ(projs.size(), 1u);
+        const auto &proj = projs.front();
+        ASSERT_TRUE(proj.columns.has_value());
+        EXPECT_EQ(proj.range.first_column, expected_cover_start[p]);
+        EXPECT_EQ(proj.range.columns, 192u);
+        EXPECT_EQ(proj.range.native_row_bytes, 3u * sizeof(Q2_0Block));
+        EXPECT_EQ(proj.columns->sourceColumns(), 192);
+        EXPECT_EQ(proj.columns->firstColumn(), expected_first_col[p]);
+        EXPECT_EQ(proj.columns->columns(), 160);
+        EXPECT_EQ(proj.logicalFirstColumn(), static_cast<size_t>(p * 160));
+        EXPECT_EQ(proj.finalColumns(), 160u);
+
+        // Stream both as full-row cover windows and as single-64-elem-block strips.
+        for (const size_t window_cap : {proj.range.nativeBytes(), sizeof(Q2_0Block)})
+        {
+            SCOPED_TRACE(::testing::Message() << "shard=" << p << " window_cap=" << window_cap);
+            CPUPreparedWeightSource src{
+                .original = proj.original,
+                .range = proj.range,
+                .matrix_count = 1,
+                .destination_precision = WeightPrecision::NATIVE,
+                .consumer = CPUWeightConsumer::PreparedGemm,
+                .columns = proj.columns};
+            auto writer = CPUPreparedWeightWriter::begin(src, CPUWeightStoragePlacement::local());
+            const auto staging = writer->stagingRequest();
+            ASSERT_TRUE(staging.has_value());
+            EXPECT_EQ(staging->maximum_units, N * 3u);
+            std::vector<std::byte> scratch(N * 3u * staging->scratch_bytes_per_unit + 64u);
+            const size_t full_row_bytes = (K / Q2_0Block::BLOCK_SIZE) * sizeof(Q2_0Block);
+            forEachNativeWeightSourceWindow(proj.original, proj.range, window_cap,
+                [&](const NativeWeightSourceWindow &w) {
+                    std::vector<std::byte> buf(w.nativeBytes());
+                    const size_t col_off = (w.first_column / Q2_0Block::BLOCK_SIZE) * sizeof(Q2_0Block);
+                    for (size_t r = 0; r < w.rows; ++r)
+                    {
+                        std::memcpy(buf.data() + r * w.native_row_bytes,
+                            raw.data() + (w.first_row + r) * full_row_bytes + col_off,
+                            w.native_row_bytes);
+                    }
+                    const size_t scratch_off = (64u - (reinterpret_cast<uintptr_t>(scratch.data()) & 63u)) & 63u;
+                    const size_t needed = (w.rows * (w.columns / Q2_0Block::BLOCK_SIZE)) * staging->scratch_bytes_per_unit;
+                    writer->append(w, buf, std::span<std::byte>(scratch).subspan(scratch_off, needed));
+                });
+            auto result = writer->finish();
+            ASSERT_NE(result.kernel, nullptr);
+            auto *shard_kernel = dynamic_cast<const cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(result.kernel.get());
+            ASSERT_NE(shard_kernel, nullptr);
+            const auto &shard_packed = shard_kernel->packedWeights();
+            EXPECT_EQ(shard_packed.N, static_cast<int>(N));
+            EXPECT_EQ(shard_packed.K, 160);
+            EXPECT_EQ(shard_packed.blocks_per_row, 5);
+            const int chunks = shard_packed.N_padded / 64;
+            for (int c = 0; c < chunks; ++c)
+            {
+                for (int b = 0; b < 5; ++b)
+                {
+                    const auto *shard_blk = shard_packed.native_interleaved.data() + shard_packed.blockOffset(c, b);
+                    const auto *whole_blk = whole_packed.native_interleaved.data() + whole_packed.blockOffset(c, p * 5 + b);
+                    EXPECT_EQ(std::memcmp(shard_blk, whole_blk, shard_packed.interleaved_block_stride), 0)
+                        << "shard=" << p << " chunk=" << c << " block=" << b;
+                }
+            }
+        }
+    }
 }
 } // namespace llaminar2::test

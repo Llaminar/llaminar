@@ -49,8 +49,9 @@ public:
         const auto axes=sourceAxes(layer);
         if(participants<2)throw std::invalid_argument("CPU expert shard cohort requires multiple original participants");
         const auto& down=projection(layer,ExpertTierWeightProjection::Down);
-        const int unit=sourceBlock(down.format);
-        if(axes.second%unit || axes.second/unit<participants)
+        const int source_unit=sourceBlock(down.format);
+        const int unit=sourceCutBlock(down.format);
+        if(axes.second%source_unit || axes.second%unit || axes.second/unit<participants)
             throw std::invalid_argument("CPU expert F cannot form positive source-native shard intervals");
         const int blocks=axes.second/unit;
         std::vector<Interval> result;int frontier=0;
@@ -71,9 +72,11 @@ public:
         if (!down_format.valid() || participants < 2 ||
             intermediate_columns > static_cast<std::size_t>(std::numeric_limits<int>::max()))
             return false;
-        const auto block = sourceBlock(down_format);
-        const auto grain = static_cast<std::size_t>(gpu ? std::lcm(block, 32) : block);
-        return intermediate_columns % grain == 0 &&
+        const auto source_block = sourceBlock(down_format);
+        const auto cut_block = sourceCutBlock(down_format);
+        const auto grain = static_cast<std::size_t>(gpu ? std::lcm(cut_block, 32) : cut_block);
+        return intermediate_columns % static_cast<std::size_t>(source_block) == 0 &&
+            intermediate_columns % grain == 0 &&
             intermediate_columns / grain >= static_cast<std::size_t>(participants);
     }
 
@@ -117,8 +120,11 @@ public:
         int participants, int rotation, int preferred_grain = qfnGPUExpertPreferredIntermediateGrain())
     {
         const auto axes = sourceAxes(layer);
+        const auto &down_format = projection(layer, ExpertTierWeightProjection::Down).format;
+        if (axes.second % sourceBlock(down_format))
+            throw std::invalid_argument("GPU expert F splits an original native source block");
         return MoEExpertProjectionOwnership::nativeIntermediateIntervals(axes.second, participants,
-            sourceBlock(projection(layer, ExpertTierWeightProjection::Down).format), rotation, preferred_grain);
+            sourceCutBlock(down_format), rotation, preferred_grain);
     }
     /**
      * @brief Seal homogeneous GPU fragments owned by one original MPI rank.
@@ -237,7 +243,8 @@ private:
             {
                 const auto local = ownership.projection(weightRole(source.projection));
                 const int block = sourceBlock(source.format);
-                if (source.K % block || local.first_column % block || local.columns % block)
+                const int cut = sourceCutBlock(source.format);
+                if (source.K % block || local.first_column % cut || local.columns % cut)
                     throw std::invalid_argument("Expert shard source K cut requires unsupported native codebook repacking");
             }
             fragments.push_back(std::move(ownership));
@@ -278,6 +285,18 @@ private:
         // The canonical source catalog declares two block families. Their POD
         // source traits own the widths; no shard codec/size table is maintained.
         return static_cast<int>(nativeQuantisedSourceBlockElements(*original));
+    }
+    /**
+     * @param format Original immutable source format identity.
+     * @return Smallest prepared K-cut quantum (32 for Q2_0; sourceBlock for all other formats).
+     * @throws std::invalid_argument For an absent or uncatalogued source format.
+     */
+    static int sourceCutBlock(const ExpertWeightFormat& format){
+        if(!format.valid())throw std::invalid_argument("Unknown expert shard source format");
+        if(format.isFloating())return 1;
+        const auto* original=native_quantised_formats::forSourceIdentity(format.native_quantised.codebook_id,format.native_quantised.is_superblock);
+        if(!original)throw std::invalid_argument("Unknown original expert source codebook");
+        return static_cast<int>(nativeQuantisedPreparedCutElements(*original));
     }
     /**
      * @param layer Original complete gate/up/down source metadata.

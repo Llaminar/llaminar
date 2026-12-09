@@ -118,8 +118,10 @@ namespace llaminar2
                 if (!format)
                     return false;
                 const auto sourceBlock = nativeQuantisedSourceBlockElements(*format);
-                const auto grain = static_cast<std::size_t>(std::lcm(sourceBlock, 32));
-                if (tensor.K == 0 || tensor.K % degree != 0 || (tensor.K / degree) % grain != 0)
+                const auto cutBlock = nativeQuantisedPreparedCutElements(*format);
+                const auto grain = static_cast<std::size_t>(std::lcm(cutBlock, 32));
+                if (tensor.K == 0 || tensor.K % sourceBlock != 0 ||
+                    tensor.K % degree != 0 || (tensor.K / degree) % grain != 0)
                     return false;
             }
             return foundDown;

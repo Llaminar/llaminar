@@ -2047,6 +2047,7 @@ namespace llaminar2
             {
                 logical_job.bounded_source = bounded->source();
                 logical_job.source_offset_bytes = bounded->sourceOffset();
+                logical_job.columns = bounded->columns();
             }
             if ((!logical_job.host_raw_data && !logical_job.bounded_source) || logical_job.raw_bytes == 0)
             {

@@ -468,6 +468,23 @@ namespace llaminar2
         return source.is_superblock ? 256u : 32u;
     }
 
+    /**
+     * @brief Return the smallest legal K-column cut quantum for prepared native storage.
+     *
+     * Raw GGUF reads still obey `nativeQuantisedSourceBlockElements(source)`.
+     * Prepared CPU/CUDA/ROCm storage expands each 64-element Q2_0 source block into
+     * two independent 32-element K32 execution blocks sharing `Q2_0Block::d`, so Q2_0
+     * can cut on 32-element boundaries from a minimal 64-element encoded cover without
+     * padding or requantization. Every other codebook cuts at its source block width.
+     */
+    [[nodiscard]] inline constexpr size_t nativeQuantisedPreparedCutElements(
+        const NativeQuantisedFormatInfo &source) noexcept
+    {
+        if (source.codebook_id == kNativeQuantisedQ2_0Codebook)
+            return 32u;
+        return nativeQuantisedSourceBlockElements(source);
+    }
+
     /** @return Exact reusable payload and planes of native expert storage. */
     [[nodiscard]] inline constexpr NativeQuantisedReusableDeviceAllocationFormat
     reusableDeviceVnniAllocationFormat(const NativeQuantisedFormatInfo &source) noexcept

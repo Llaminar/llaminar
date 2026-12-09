@@ -16,6 +16,7 @@
 #include "ExpertGemmRegistry.h"
 #include "WeightPlan.h"
 #include "loaders/BoundedGPUExpertSource.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include "tensors/NativeWeightSourceRange.h"
 #include <limits>
 #include "execution/moe/ExpertShardSourceSelection.h"
@@ -495,15 +496,35 @@ namespace llaminar2
             first_n = slice.row_start; count_n = slice.row_count ? slice.row_count : n;
             first_k = slice.col_start; count_k = slice.col_count ? slice.col_count : k;
         }
+        const auto *native_format = native_quantised_formats::forQuantType(tensorTypeName(source.original_type));
+        const size_t cut_elements = native_format ? nativeQuantisedPreparedCutElements(*native_format) : source.native_group_elements;
         if (!count_k || !count_n || first_k > k || count_k > k-first_k || first_n > n || count_n > n-first_n ||
-            first_k % source.native_group_elements || count_k % source.native_group_elements ||
-            count_k/source.native_group_elements > std::numeric_limits<size_t>::max()/source.native_group_bytes)
+            k % source.native_group_elements)
             throw std::invalid_argument("Native weight projection splits source groups or exceeds original coordinates");
         NativeWeightSourceProjection projection{.original=source,
             .range={.original_expert=0,.selected_expert_ordinal=0,.first_row=first_n,.rows=count_n,
-                .first_column=first_k,.columns=count_k,
-                .native_row_bytes=count_k/source.native_group_elements*source.native_group_bytes},
+                .first_column=first_k,.columns=count_k,.native_row_bytes=0},
             .matrix_count=1};
+        if (first_k % source.native_group_elements == 0 && count_k % source.native_group_elements == 0) {
+            if (count_k/source.native_group_elements > std::numeric_limits<size_t>::max()/source.native_group_bytes)
+                throw std::invalid_argument("Native weight projection splits source groups or exceeds original coordinates");
+            projection.range.native_row_bytes = count_k/source.native_group_elements*source.native_group_bytes;
+        } else if (cut_elements < source.native_group_elements && source.original_shape.size() >= 2 &&
+                   first_k % cut_elements == 0 && count_k % cut_elements == 0 &&
+                   k <= size_t(std::numeric_limits<int>::max()) &&
+                   source.native_group_elements <= size_t(std::numeric_limits<int>::max())) {
+            const auto cover = NativeQuantisedColumnSourceCover::resolve(
+                int(k), int(first_k), int(count_k), int(source.native_group_elements));
+            const size_t cover_columns = size_t(cover.selected.sourceColumns());
+            if (cover_columns/source.native_group_elements > std::numeric_limits<size_t>::max()/source.native_group_bytes)
+                throw std::invalid_argument("Native weight projection splits source groups or exceeds original coordinates");
+            projection.range.first_column = size_t(cover.first_source_column);
+            projection.range.columns = cover_columns;
+            projection.range.native_row_bytes = cover_columns/source.native_group_elements*source.native_group_bytes;
+            projection.columns = cover.selected;
+        } else {
+            throw std::invalid_argument("Native weight projection splits source groups or exceeds original coordinates");
+        }
         if (!experts) {
             if (source.original_shape.size() > 2 && (first_k || count_k != k || first_n || count_n != n || slice.expert_count || !slice.expert_ids.empty()))
                 throw std::invalid_argument("Resident outer tensors require their complete original declared shape");

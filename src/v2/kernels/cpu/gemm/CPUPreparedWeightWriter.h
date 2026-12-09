@@ -32,6 +32,7 @@ struct CPUPreparedWeightSource {
     CPUProjectionNumericalPolicy numerical_policy=CPUProjectionNumericalPolicy::BackendNative;
     CPUPreparedHalfConversion half_conversion=CPUPreparedHalfConversion::GenericTensor; ///< Model overrides retain canonical half bits/validation; generic conversion retains its Tensor arithmetic.
     std::optional<NativeWeightSourceAssembly> assembly; ///< Exact original stripes, with cumulative destinations validated before final allocation.
+    std::optional<NativeQuantisedRepackColumns> columns; ///< Optional logical K32 cut inside `range` when source groups exceed the cut quantum (e.g. Q2_0 64->32).
 };
 /** @brief Committed actual final roots; native-packed metadata is created by Store after this result. */
 struct CPUPreparedWeightResult {

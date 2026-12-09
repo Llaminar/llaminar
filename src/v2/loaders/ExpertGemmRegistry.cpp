@@ -70,7 +70,8 @@ namespace llaminar2
                     range.original_expert != size_t(expert) ||
                     range.selected_expert_ordinal != size_t(std::lower_bound(selected->expertIds().begin(),selected->expertIds().end(),expert)-selected->expertIds().begin()) ||
                     range.first_row != size_t(projection.first_row) || range.rows != size_t(projection.rows) ||
-                    range.first_column != size_t(projection.first_column) || range.columns != size_t(projection.columns) ||
+                    native.logicalFirstColumn() != size_t(projection.first_column) || native.finalColumns() != size_t(projection.columns) ||
+                    (native.columns && (native.assembly || size_t(native.columns->sourceColumns()) != range.columns)) ||
                     slice.source_rows != size_t(projection.source_rows) || slice.source_cols != size_t(projection.source_columns) ||
                     slice.row_start != size_t(projection.first_row) || slice.row_count != size_t(projection.rows) ||
                     slice.col_start != size_t(projection.first_column) || slice.col_count != size_t(projection.columns) ||

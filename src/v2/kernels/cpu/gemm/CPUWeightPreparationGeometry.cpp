@@ -45,15 +45,19 @@ std::optional<NativeWeightLoadStagingRequest> quoteCPUWeightPreparation(
     const auto* format=native_quantised_formats::forQuantType(tensorTypeName(type));
     if(!format)throw std::invalid_argument("CPU weight quote has unsupported original native format");
     const auto elements=nativeQuantisedSourceBlockElements(*format);
-    if(k%elements)throw std::invalid_argument("CPU native source K must preserve original group boundaries");
-    if(n>std::numeric_limits<size_t>::max()/(k/elements))throw std::overflow_error("CPU native group population overflows");
+    const auto cut_elements=nativeQuantisedPreparedCutElements(*format);
+    const bool subblock_cut=precision==WeightPrecision::NATIVE && consumer==CPUWeightConsumer::PreparedGemm && cut_elements<elements;
+    const auto required_alignment=subblock_cut?cut_elements:elements;
+    if(k%required_alignment)throw std::invalid_argument("CPU native source K must preserve original group boundaries");
+    const size_t units_per_row=(k%elements==0)?(k/elements):((k+elements-cut_elements)/elements);
+    if(n>std::numeric_limits<size_t>::max()/units_per_row)throw std::overflow_error("CPU native group population overflows");
     const auto bytes=cpu::native_quantised::native_block_bytes_for_format(format->codebook_id,format->is_superblock);
     if(precision==WeightPrecision::NATIVE) {
         if(consumer==CPUWeightConsumer::ResidentTensor)return std::nullopt;
-        return NativeWeightLoadStagingRequest{bytes,cpu::native_quantised::NativePackGroupScratch::checked(*format).bytes,0,n*(k/elements)};
+        return NativeWeightLoadStagingRequest{bytes,cpu::native_quantised::NativePackGroupScratch::checked(*format).bytes,0,n*units_per_row};
     }
     if(precision==WeightPrecision::CONVERT_TO_INT8)
         throw std::invalid_argument("Original native quantized CPU weights cannot be requantized");
-    return NativeWeightLoadStagingRequest{bytes,precision==WeightPrecision::CONVERT_TO_FP32?0:elements*sizeof(float),0,n*(k/elements)};
+    return NativeWeightLoadStagingRequest{bytes,precision==WeightPrecision::CONVERT_TO_FP32?0:elements*sizeof(float),0,n*units_per_row};
 }
 }
