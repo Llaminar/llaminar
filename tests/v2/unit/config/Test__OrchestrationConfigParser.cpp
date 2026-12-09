@@ -274,11 +274,17 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_EmptyArgs_ReturnsDefaults)
             256, /*dynamic_rebalance_enabled=*/true),
         0);
     EXPECT_EQ(config.moe_rebalance.mode, MoERebalanceRuntimeMode::Dynamic);
-    EXPECT_EQ(config.moe_rebalance.window_size, 256);
+    EXPECT_EQ(
+        config.moe_rebalance.window_size,
+        static_cast<int>(moe_rebalance_policy::kDefaultMaintenanceWindowTokens));
+    EXPECT_EQ(
+        config.moe_rebalance.max_window_size,
+        static_cast<int>(
+            moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens));
     EXPECT_EQ(
         config.moe_rebalance.migration_payoff_horizon_tokens,
         moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens);
-    EXPECT_EQ(config.moe_rebalance.migration_payoff_horizon_tokens, 65'536u);
+    EXPECT_EQ(config.moe_rebalance.migration_payoff_horizon_tokens, 256u);
     EXPECT_EQ(
         config.moe_rebalance.migration_transfer_slots,
         moe_rebalance_policy::kDefaultMigrationTransferSlots);

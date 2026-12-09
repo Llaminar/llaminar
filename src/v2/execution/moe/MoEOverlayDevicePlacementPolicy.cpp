@@ -313,6 +313,7 @@ namespace llaminar2
             const std::vector<std::int32_t> &desired,
             const std::vector<std::int32_t> &candidate,
             const std::vector<std::uint64_t> &combined_counts,
+            const std::vector<std::int32_t> &priorities,
             const std::vector<std::uint32_t> &cycle,
             std::uint32_t layer)
         {
@@ -441,6 +442,44 @@ namespace llaminar2
             {
                 return score;
             }
+            if (economy.score_margin_permille > 1000u)
+            {
+                std::uint64_t promoted_mass = 0u;
+                std::uint64_t demoted_mass = 0u;
+                for (const std::uint32_t expert : cycle)
+                {
+                    const auto src_rank = priorityRank(
+                        priorities,
+                        input.targets[static_cast<std::size_t>(current[expert])]
+                            .tier_priority);
+                    const auto dst_rank = priorityRank(
+                        priorities,
+                        input.targets[static_cast<std::size_t>(desired[expert])]
+                            .tier_priority);
+                    if (dst_rank < src_rank)
+                    {
+                        promoted_mass = saturatingAdd(
+                            promoted_mass,
+                            saturatingMultiply(
+                                combined_counts[expert], src_rank - dst_rank));
+                    }
+                    else if (dst_rank > src_rank)
+                    {
+                        demoted_mass = saturatingAdd(
+                            demoted_mass,
+                            saturatingMultiply(
+                                combined_counts[expert], dst_rank - src_rank));
+                    }
+                }
+                if ((promoted_mass > 0u || demoted_mass > 0u) &&
+                    !moe_rebalance_policy::crossTierScoreMarginMetPerMille(
+                        promoted_mass,
+                        demoted_mass,
+                        economy.score_margin_permille))
+                {
+                    return score;
+                }
+            }
             score.improvement_floor_met = true;
             const std::uint64_t gain =
                 score.service_before_ns - score.service_after_ns;
@@ -483,14 +522,19 @@ namespace llaminar2
 
         /**
          * Build the full hottest-first target while retaining every participant
-         * quota. The target is planning scratch; only complete improving cycles
-         * are later admitted into the candidate epoch.
+         * quota and enforcing 2-hit promotion admission eligibility. Experts
+         * with `admission_eligible[e] == 0` may remain at their current (or
+         * lower) priority tier, but can never be promoted into a strictly
+         * higher priority tier. Because every incumbent already resident at
+         * priority `<= p` is eligible for priority `p`, every tier's quota is
+         * always satisfiable without deadlock.
          */
         std::vector<std::int32_t> desiredOwners(
             const MoEOverlayDevicePlacementPolicyInput &input,
             const std::vector<std::int32_t> &current,
             const std::vector<std::uint64_t> &expert_counts,
-            const std::vector<std::int32_t> &priorities)
+            const std::vector<std::int32_t> &priorities,
+            const std::vector<std::uint8_t> &admission_eligible)
         {
             std::vector<std::uint32_t> quotas(
                 input.targets.size(), 0u);
@@ -510,7 +554,7 @@ namespace llaminar2
 
             std::vector<std::int32_t> desired(
                 input.num_experts, -1);
-            std::size_t expert_cursor = 0u;
+            std::size_t assigned_total = 0u;
             for (const std::int32_t priority : priorities)
             {
                 std::vector<std::uint32_t> targets;
@@ -534,15 +578,23 @@ namespace llaminar2
                 for (const std::uint32_t participant : targets)
                     remaining.push_back(quotas[participant]);
 
-                for (std::uint32_t slot = 0u; slot < group_quota; ++slot)
+                std::uint32_t assigned_in_group = 0u;
+                for (std::size_t scan = 0u;
+                     scan < ordered_experts.size() &&
+                     assigned_in_group < group_quota;
+                     ++scan)
                 {
-                    if (expert_cursor >= ordered_experts.size())
+                    const std::uint32_t expert = ordered_experts[scan];
+                    if (desired[expert] != -1)
+                        continue;
+                    const std::int32_t current_priority =
+                        input.targets[static_cast<std::size_t>(current[expert])]
+                            .tier_priority;
+                    if (current_priority > priority &&
+                        admission_eligible[expert] == 0u)
                     {
-                        throw std::logic_error(
-                            "ExpertOverlay policy priority quotas exceed the expert set");
+                        continue;
                     }
-                    const std::uint32_t expert =
-                        ordered_experts[expert_cursor++];
                     std::size_t selected = targets.size();
                     for (std::size_t index = 0u;
                          index < targets.size();
@@ -568,9 +620,16 @@ namespace llaminar2
                     --remaining[selected];
                     load[selected] = saturatingAdd(
                         load[selected], expert_counts[expert]);
+                    ++assigned_in_group;
+                    ++assigned_total;
+                }
+                if (assigned_in_group != group_quota)
+                {
+                    throw std::logic_error(
+                        "ExpertOverlay policy priority quotas exceed eligible experts");
                 }
             }
-            if (expert_cursor != ordered_experts.size() ||
+            if (assigned_total != ordered_experts.size() ||
                 std::find(desired.begin(), desired.end(), -1) != desired.end())
             {
                 throw std::logic_error(
@@ -630,7 +689,23 @@ namespace llaminar2
         if (phase_expert_demand.size() != history_words ||
             service_costs.size() != service_words ||
             migration_costs.size() != migration_entries ||
-            last_moved_generation.size() != movement_words)
+            last_moved_generation.size() != movement_words ||
+            current_window_weight == 0u ||
+            static_cast<std::uint64_t>(historical_window_weight) +
+                    static_cast<std::uint64_t>(current_window_weight) >
+                std::numeric_limits<std::uint32_t>::max() ||
+            admission_min_seen > 3u)
+        {
+            return false;
+        }
+        const std::size_t filter_bytes =
+            static_cast<std::size_t>(num_layers) *
+            moe_rebalance_policy::moeOverlayAdmissionFilterLayerBytes(
+                num_experts);
+        if ((!admission_filter_state.empty() &&
+             admission_filter_state.size() != filter_bytes) ||
+            (!admission_wave_counters.empty() &&
+             admission_wave_counters.size() != num_layers))
         {
             return false;
         }
@@ -749,7 +824,46 @@ namespace llaminar2
         plan.candidate_vertex.assign(
             static_cast<std::size_t>(input.num_layers) * input.num_experts,
             -1);
+        const std::uint32_t layer_filter_bytes =
+            moe_rebalance_policy::moeOverlayAdmissionFilterLayerBytes(
+                input.num_experts);
+        const std::size_t total_filter_bytes =
+            static_cast<std::size_t>(input.num_layers) * layer_filter_bytes;
+        plan.next_admission_filter_state =
+            input.economy->admission_filter_state.empty()
+                ? std::vector<std::uint8_t>(total_filter_bytes, 0u)
+                : input.economy->admission_filter_state;
+        plan.next_admission_wave_counters =
+            input.economy->admission_wave_counters.empty()
+                ? std::vector<std::uint32_t>(input.num_layers, 0u)
+                : input.economy->admission_wave_counters;
+
         const auto priorities = priorityOrder(input);
+        bool has_multi_participant_tier = false;
+        for (std::size_t lhs = 0u;
+             lhs < input.targets.size() && !has_multi_participant_tier;
+             ++lhs)
+        {
+            for (std::size_t rhs = lhs + 1u; rhs < input.targets.size(); ++rhs)
+            {
+                if (input.targets[lhs].tier_priority ==
+                    input.targets[rhs].tier_priority)
+                {
+                    has_multi_participant_tier = true;
+                    break;
+                }
+            }
+        }
+        const std::uint32_t effective_maximum_cycles_per_layer =
+            (input.demand_phase == MoEOverlayDeviceDemandPhase::Prefill &&
+             input.dynamic_maximum_cycles_per_layer > 0u &&
+             input.economy->prefill_prime_max_cycles_per_layer > 0u)
+                ? std::min(
+                      input.maximum_cycles_per_wave,
+                      std::max(
+                          input.dynamic_maximum_cycles_per_layer,
+                          input.economy->prefill_prime_max_cycles_per_layer))
+                : input.dynamic_maximum_cycles_per_layer;
         plan.evidence.layer_scan_start = input.layer_start_cursor;
         plan.evidence.layer_scan_next =
             (input.layer_start_cursor + 1u) % input.num_layers;
@@ -762,13 +876,16 @@ namespace llaminar2
             const std::uint32_t layer =
                 (input.layer_start_cursor + layer_offset) % input.num_layers;
             std::vector<std::uint64_t> counts(input.num_experts, 0u);
+            std::vector<std::uint64_t> window_deltas(input.num_experts, 0u);
             std::vector<std::int32_t> current(input.num_experts, -1);
             std::uint64_t observations = 0u;
             for (std::uint32_t expert = 0u;
                  expert < input.num_experts;
                  ++expert)
             {
-                counts[expert] = input.selected_demand[ownerOffset(input, layer, expert)];
+                window_deltas[expert] =
+                    input.selected_demand[ownerOffset(input, layer, expert)];
+                counts[expert] = window_deltas[expert];
                 std::uint32_t owner_count = 0u;
                 for (std::uint32_t participant = 0u;
                      participant < input.targets.size();
@@ -801,14 +918,59 @@ namespace llaminar2
             }
             plan.evidence.snapshot_observations = saturatingAdd(
                 plan.evidence.snapshot_observations, observations);
+            std::vector<std::uint8_t> admission_eligible(input.num_experts, 1u);
+            if (observations > 0u)
+            {
+                const std::uint32_t next_wave =
+                    ++plan.next_admission_wave_counters[layer];
+                const bool do_decay =
+                    input.economy->admission_decay_wave_period > 0u &&
+                    (next_wave % input.economy->admission_decay_wave_period) ==
+                        0u;
+                const std::size_t filter_base =
+                    static_cast<std::size_t>(layer) * layer_filter_bytes;
+                for (std::uint32_t byte_idx = 0u;
+                     byte_idx < layer_filter_bytes;
+                     ++byte_idx)
+                {
+                    std::uint8_t packed =
+                        plan.next_admission_filter_state[filter_base + byte_idx];
+                    const std::uint32_t e_base = byte_idx * 4u;
+                    for (std::uint32_t lane = 0u;
+                         lane < 4u && e_base + lane < input.num_experts;
+                         ++lane)
+                    {
+                        const std::uint32_t e = e_base + lane;
+                        packed = moe_rebalance_policy::
+                            moeOverlayAdmissionFilterUpdateLane(
+                                packed, lane, window_deltas[e] > 0u);
+                        const std::uint32_t seen = moe_rebalance_policy::
+                            moeOverlayAdmissionFilterGetSeen(packed, lane);
+                        admission_eligible[e] =
+                            moe_rebalance_policy::moeOverlayAdmissionEligible(
+                                window_deltas[e],
+                                seen,
+                                input.economy->admission_min_hits,
+                                input.economy->admission_min_seen)
+                                ? 1u
+                                : 0u;
+                    }
+                    if (do_decay)
+                    {
+                        packed = moe_rebalance_policy::
+                            moeOverlayAdmissionFilterDecayByte(packed);
+                    }
+                    plan.next_admission_filter_state[filter_base + byte_idx] =
+                        packed;
+                }
+            }
             if (observations < input.minimum_window_activations)
                 continue;
 
             /* The snapshot supplies this phase's delta and durable owner. The
              * measured-economy input represents the device's already-updated
-             * model-lifetime phase histories, which are the actual planning
-             * demand. A history smaller than the current window cannot have
-             * been produced by the monotonic device accumulator. */
+             * phase histories (cumulative when historical_window_weight == 0,
+             * Q8 fixed-point EWMA when historical_window_weight > 0). */
             for (std::uint32_t expert = 0u;
                  expert < input.num_experts;
                  ++expert)
@@ -823,7 +985,8 @@ namespace llaminar2
                         input.economy->phase_expert_demand[demandOffset(
                             input, phase, layer, expert)]);
                 }
-                if (historical < counts[expert])
+                if (input.economy->historical_window_weight == 0u &&
+                    historical < counts[expert])
                 {
                     throw std::invalid_argument(
                         "ExpertOverlay measured demand predates the current device snapshot");
@@ -832,7 +995,7 @@ namespace llaminar2
             }
 
             const auto desired = desiredOwners(
-                input, current, counts, priorities);
+                input, current, counts, priorities, admission_eligible);
             PlacementScore working_score = scoreLayer(
                 input, current, counts, priorities);
             plan.evidence.priority_cost_before = saturatingAdd(
@@ -853,7 +1016,7 @@ namespace llaminar2
                           input.dynamic_maximum_commands_per_wave);
             while (plan.evidence.accepted_cycles <
                        input.maximum_cycles_per_wave &&
-                   layer_cycles < input.dynamic_maximum_cycles_per_layer)
+                   layer_cycles < effective_maximum_cycles_per_layer)
             {
                 const auto preferred_objective =
                     axis_progress.nextObjective(
@@ -910,6 +1073,7 @@ namespace llaminar2
                         desired,
                         candidate,
                         counts,
+                        priorities,
                         cycle,
                         layer);
                     plan.evidence.residency_rejected_cycles +=
@@ -952,15 +1116,24 @@ namespace llaminar2
                     }
                 }
 
-                /* Reservation is wave-wide: inspect the remaining layers
-                 * before allowing this layer's ordinary economy fallback to
-                 * consume the independent-axis slot. */
+                /* Reservation is wave-wide on the final remaining slot: inspect
+                 * later layers before spending the last cycle on fallback, but
+                 * never starve TierResidency across earlier layers while extra
+                 * slots remain available. */
+                const std::uint32_t remaining_cycles =
+                    input.maximum_cycles_per_wave >
+                            plan.evidence.accepted_cycles
+                        ? input.maximum_cycles_per_wave -
+                              plan.evidence.accepted_cycles
+                        : 0u;
                 if (moe_rebalance_policy::DynamicPlacementAxisProgress::
                         searchesLaterLayerBeforeFallback(
                             preferred_objective,
                             !best_cycle.empty(),
                             layer_offset,
-                            input.num_layers))
+                            input.num_layers,
+                            remaining_cycles,
+                            has_multi_participant_tier))
                 {
                     break;
                 }
@@ -1096,5 +1269,80 @@ namespace llaminar2
             plan.commands[ordinal].payload_slot = ordinal;
         }
         return plan;
+    }
+
+    std::vector<std::uint64_t>
+    MoEOverlayDevicePlacementPolicyReference::advancePhaseDemandHistory(
+        MoEOverlayDevicePlacementEconomyInput &economy,
+        std::uint32_t num_layers,
+        std::uint32_t num_experts,
+        const std::vector<std::uint64_t> &phase_window_deltas,
+        std::uint32_t active_source_bits)
+    {
+        const std::size_t plane_words =
+            static_cast<std::size_t>(num_layers) * num_experts;
+        const std::size_t total_words =
+            static_cast<std::size_t>(
+                kMoEOverlayDeviceControllerDemandPhaseCount) *
+            plane_words;
+        if (num_layers == 0u || num_experts == 0u ||
+            economy.phase_expert_demand.size() != total_words ||
+            phase_window_deltas.size() != total_words ||
+            economy.current_window_weight == 0u)
+        {
+            throw std::invalid_argument(
+                "ExpertOverlay phase demand history update geometry is invalid");
+        }
+        std::vector<std::uint64_t> selected_demand(plane_words, 0u);
+        for (std::uint32_t layer = 0u; layer < num_layers; ++layer)
+        {
+            const std::size_t layer_base =
+                static_cast<std::size_t>(layer) * num_experts;
+            std::uint64_t layer_observations = 0u;
+            for (std::uint32_t expert = 0u; expert < num_experts; ++expert)
+            {
+                std::uint64_t expert_delta = 0u;
+                for (std::uint32_t phase = 0u;
+                     phase < kMoEOverlayDeviceControllerDemandPhaseCount;
+                     ++phase)
+                {
+                    if ((active_source_bits & (1u << phase)) == 0u)
+                        continue;
+                    const std::size_t offset =
+                        static_cast<std::size_t>(phase) * plane_words +
+                        layer_base + expert;
+                    expert_delta =
+                        saturatingAdd(expert_delta, phase_window_deltas[offset]);
+                }
+                selected_demand[layer_base + expert] = expert_delta;
+                layer_observations =
+                    saturatingAdd(layer_observations, expert_delta);
+            }
+            if (layer_observations == 0u)
+                continue;
+            for (std::uint32_t expert = 0u; expert < num_experts; ++expert)
+            {
+                std::uint64_t combined = 0u;
+                for (std::uint32_t phase = 0u;
+                     phase < kMoEOverlayDeviceControllerDemandPhaseCount;
+                     ++phase)
+                {
+                    const std::size_t offset =
+                        static_cast<std::size_t>(phase) * plane_words +
+                        layer_base + expert;
+                    const auto update = moeOverlayUpdateDeviceDemandHistoryEwma(
+                        economy.phase_expert_demand[offset],
+                        combined,
+                        phase_window_deltas[offset],
+                        economy.historical_window_weight,
+                        economy.current_window_weight);
+                    economy.phase_expert_demand[offset] =
+                        update.updated_phase_count;
+                    if ((active_source_bits & (1u << phase)) != 0u)
+                        combined = update.combined_count;
+                }
+            }
+        }
+        return selected_demand;
     }
 } // namespace llaminar2

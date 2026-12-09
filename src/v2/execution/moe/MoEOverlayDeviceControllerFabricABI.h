@@ -40,7 +40,7 @@ namespace llaminar2
 
     /** Version of every fixed-width fabric record in this header. */
     inline constexpr std::uint32_t kMoEOverlayDeviceControllerFabricVersion =
-        22u;
+        23u;
 
     /** Snapshot and durable history planes: decode, prefill, grouped verifier. */
     inline constexpr std::uint32_t
@@ -148,7 +148,18 @@ namespace llaminar2
         std::uint64_t minimum_residency_generations = 0u;
         std::uint64_t payoff_horizon_tokens = 0u;
         std::uint64_t minimum_net_benefit_ns = 0u;
-        std::uint64_t reserved[3] = {};
+        /** Minimum single-window hits to admit a cold expert immediately (<=1 disables). */
+        std::uint32_t admission_min_hits = 0u;
+        /** Minimum 2-bit saturating seen-window count to admit a cold expert (<=1 disables). */
+        std::uint32_t admission_min_seen = 0u;
+        /** Layer wave interval for 2-bit seen-window right-shift decay (`>>= 1`; 0 disables). */
+        std::uint32_t admission_decay_wave_period = 0u;
+        /** Minimum promoted/demoted demand ratio per mille for cross-tier cycles (<=1000 disables). */
+        std::uint32_t score_margin_permille = 0u;
+        /** Per-layer cycle cap during Prefill shadow priming (0 uses layout default). */
+        std::uint32_t prefill_prime_max_cycles_per_layer = 0u;
+        /** Reserved economy policy flags; must remain zero. */
+        std::uint32_t policy_flags = 0u;
     };
 
     /** Device-readable role bits for one immutable participant. */
@@ -279,7 +290,13 @@ namespace llaminar2
         std::uint32_t reserved_target0 = 0u;
         /** Immutable original-target records, each reusing its group's member roster. */
         std::uint64_t logical_target_metadata_offset = 0u;
-        std::uint64_t reserved[1] = {};
+        /** Leader-owned `[layer][(num_experts + 3) / 4]` packed 2-bit admission filter. */
+        std::uint64_t admission_filter_offset = 0u;
+        /** Exact packed byte extent of @ref admission_filter_offset. */
+        std::uint64_t admission_filter_bytes = 0u;
+        /** Leader-owned `[layer]` observed-wave counters driving periodic filter decay. */
+        std::uint64_t admission_wave_counters_offset = 0u;
+        std::uint64_t reserved[6] = {};
     };
 
     /**

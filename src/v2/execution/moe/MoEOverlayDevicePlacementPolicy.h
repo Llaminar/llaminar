@@ -56,6 +56,35 @@ namespace llaminar2
         std::uint64_t minimum_residency_generations = 0u;
         std::uint64_t payoff_horizon_tokens = 0u;
         std::uint64_t minimum_net_benefit_ns = 0u;
+        /** Historical EWMA weight (0 selects legacy cumulative demand mode). */
+        std::uint32_t historical_window_weight = 0u;
+        /** Current-window EWMA weight (positive whenever EWMA is active). */
+        std::uint32_t current_window_weight = 1u;
+        /** Minimum single-window hits to admit a cold expert (<=1 disables). */
+        std::uint32_t admission_min_hits =
+            moe_rebalance_policy::kDefaultAdmissionMinHits;
+        /** Minimum 2-bit saturating seen-window count to admit a cold expert (<=1 disables). */
+        std::uint32_t admission_min_seen =
+            moe_rebalance_policy::kDefaultAdmissionMinSeen;
+        /** Layer wave interval for 2-bit seen-window right-shift decay (0 disables). */
+        std::uint32_t admission_decay_wave_period =
+            moe_rebalance_policy::kDefaultAdmissionDecayWavePeriod;
+        /** Minimum promoted/demoted demand ratio per mille for cross-tier cycles (<=1000 disables). */
+        std::uint32_t score_margin_permille =
+            moe_rebalance_policy::kDefaultDynamicScoreMarginPerMille;
+        /** Per-layer cycle cap during Prefill shadow priming (0 uses layout default). */
+        std::uint32_t prefill_prime_max_cycles_per_layer =
+            moe_rebalance_policy::kDefaultPrefillPrimeMaxCyclesPerLayer;
+        /**
+         * Optional pre-wave packed 2-bit admission filter `[layer][(E+3)/4]`.
+         * Empty means a freshly initialized all-zero filter (wave 1).
+         */
+        std::vector<std::uint8_t> admission_filter_state;
+        /**
+         * Optional pre-wave per-layer observed-wave counters `[layer]`.
+         * Empty means all-zero counters (wave 1).
+         */
+        std::vector<std::uint32_t> admission_wave_counters;
 
         /** @return Whether every measured coordinate matches policy geometry. */
         [[nodiscard]] bool valid(
@@ -101,6 +130,9 @@ namespace llaminar2
         std::uint32_t dynamic_maximum_commands_per_wave =
             moe_rebalance_policy::kDefaultDynamicMaxPlanEntriesPerWave;
         std::uint32_t command_capacity = 0u;
+        /** Inference phase that triggered this wave (Prefill unlocks priming cap). */
+        MoEOverlayDeviceDemandPhase demand_phase =
+            MoEOverlayDeviceDemandPhase::Decode;
         /** Required for measured-economy differential certification. */
         std::optional<MoEOverlayDevicePlacementEconomyInput> economy;
 
@@ -148,6 +180,10 @@ namespace llaminar2
         std::vector<MoEOverlayDeviceMovementCommand> commands;
         /** Layer-major/expert-major private target vertex after accepted cycles. */
         std::vector<std::int32_t> candidate_vertex;
+        /** Post-wave packed 2-bit admission filter `[layer][(E+3)/4]`. */
+        std::vector<std::uint8_t> next_admission_filter_state;
+        /** Post-wave per-layer observed-wave counters `[layer]`. */
+        std::vector<std::uint32_t> next_admission_wave_counters;
         MoEOverlayDevicePlacementPolicyEvidence evidence;
 
         /** @return Whether a non-empty capacity-preserving candidate was found. */
@@ -179,5 +215,29 @@ namespace llaminar2
          */
         [[nodiscard]] static MoEOverlayDevicePlacementPolicyPlan planDynamic(
             const MoEOverlayDevicePlacementPolicyInput &input);
+
+        /**
+         * @brief Advance CPU-oracle phase demand history identically to the GPU.
+         *
+         * Applies @ref moeOverlayUpdateDeviceDemandHistoryEwma per layer/expert
+         * when the layer has positive priced observations, and returns the
+         * priced-phase window delta vector suitable for @ref
+         * MoEOverlayDevicePlacementPolicyInput::selected_demand.
+         *
+         * @param economy Mutable economy input whose `phase_expert_demand` is updated.
+         * @param num_layers Exact layer count.
+         * @param num_experts Exact expert count.
+         * @param phase_window_deltas `[phase][layer][expert]` observed deltas.
+         * @param active_source_bits Bitmask of economy-priced phases (default all 3).
+         * @return `[layer][expert]` priced window observation deltas.
+         */
+        [[nodiscard]] static std::vector<std::uint64_t>
+        advancePhaseDemandHistory(
+            MoEOverlayDevicePlacementEconomyInput &economy,
+            std::uint32_t num_layers,
+            std::uint32_t num_experts,
+            const std::vector<std::uint64_t> &phase_window_deltas,
+            std::uint32_t active_source_bits =
+                (1u << kMoEOverlayDeviceControllerDemandPhaseCount) - 1u);
     };
 } // namespace llaminar2

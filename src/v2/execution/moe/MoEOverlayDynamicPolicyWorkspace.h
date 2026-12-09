@@ -53,6 +53,7 @@
  X(dfs_next_expert, std::uint32_t, Targets) \
  X(excluded, std::uint8_t, Experts) \
  X(enumerated, std::uint8_t, Experts) \
+ X(admission_eligible, std::uint8_t, Experts) \
  X(visited, std::uint8_t, Targets)
 
 namespace llaminar2
@@ -86,7 +87,7 @@ namespace llaminar2
     struct alignas(8) MoEOverlayDynamicPolicyWorkspaceHeader
     {
         static constexpr std::uint32_t kMagic = 0x57504f4du; // MOPW
-        static constexpr std::uint32_t kVersion = 2u;
+        static constexpr std::uint32_t kVersion = 3u;
         static constexpr std::uint32_t kPhases = moe_runtime_abi::kHistogramSourceCount;
         static constexpr std::uint32_t kFields = static_cast<std::uint32_t>(MoEOverlayDynamicPolicyField::Count);
         std::uint32_t magic = kMagic;

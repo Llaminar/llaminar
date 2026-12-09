@@ -156,8 +156,14 @@ namespace llaminar2
     } // namespace
 
     MoEOverlayMaintenanceBoundaryGate::MoEOverlayMaintenanceBoundaryGate(
-        std::uint64_t required_tokens)
-        : required_tokens_(required_tokens)
+        std::uint64_t required_tokens,
+        std::uint64_t prefill_required_tokens,
+        bool reset_cooldown_on_prefill_boundary)
+        : initial_required_tokens_(required_tokens),
+          prefill_required_tokens_(prefill_required_tokens),
+          reset_cooldown_on_prefill_boundary_(
+              reset_cooldown_on_prefill_boundary),
+          required_tokens_(required_tokens)
     {
         if (required_tokens_ == 0u)
         {
@@ -174,6 +180,13 @@ namespace llaminar2
         if (completed_tokens == 0u ||
             phase_index >= pending_tokens_.size())
             return;
+
+        if (phase == MoEOverlayInferencePhase::Prefill &&
+            reset_cooldown_on_prefill_boundary_)
+        {
+            required_tokens_.store(
+                initial_required_tokens_, std::memory_order_release);
+        }
 
         auto &pending = pending_tokens_[phase_index];
         std::uint64_t observed = pending.load(
@@ -200,16 +213,8 @@ namespace llaminar2
 
     bool MoEOverlayMaintenanceBoundaryGate::ready() const noexcept
     {
-        const std::uint64_t required_tokens =
-            required_tokens_.load(std::memory_order_acquire);
-        return std::any_of(
-            pending_tokens_.begin(),
-            pending_tokens_.end(),
-            [required_tokens](const auto &pending)
-            {
-                return pending.load(std::memory_order_acquire) >=
-                    required_tokens;
-            });
+        return readyForPhase(MoEOverlayInferencePhase::Prefill) ||
+               readyForPhase(MoEOverlayInferencePhase::Decode);
     }
 
     bool MoEOverlayMaintenanceBoundaryGate::readyForPhase(
@@ -220,7 +225,7 @@ namespace llaminar2
             return false;
         return pending_tokens_[phase_index].load(
                    std::memory_order_acquire) >=
-            required_tokens_.load(std::memory_order_acquire);
+            requiredTokensForPhase(phase);
     }
 
     MoEOverlayMaintenanceBoundaryGate::ReadyWindow
@@ -235,8 +240,7 @@ namespace llaminar2
         // This mutex never participates in inference notification. It prevents
         // a diagnostic reader from pairing a reset counter with its old epoch.
         std::lock_guard lock(observation_mutex_);
-        const std::uint64_t required_tokens =
-            required_tokens_.load(std::memory_order_acquire);
+        const std::uint64_t required_tokens = requiredTokensForPhase(phase);
         auto &pending = pending_tokens_[phase_index];
         std::uint64_t observed = pending.load(std::memory_order_acquire);
         while (observed >= required_tokens)
@@ -280,6 +284,14 @@ namespace llaminar2
         return {};
     }
 
+    std::uint64_t MoEOverlayMaintenanceBoundaryGate::resetCooldown() noexcept
+    {
+        std::lock_guard lock(observation_mutex_);
+        required_tokens_.store(
+            initial_required_tokens_, std::memory_order_release);
+        return initial_required_tokens_;
+    }
+
     std::uint64_t MoEOverlayMaintenanceBoundaryGate::advanceAfterReceipt(
         std::uint64_t maximum_tokens,
         double growth_factor,
@@ -288,6 +300,18 @@ namespace llaminar2
         std::lock_guard lock(observation_mutex_);
         const std::uint64_t current =
             required_tokens_.load(std::memory_order_acquire);
+        // Active placement movement certifies that demand shifted or is still
+        // converging: immediately snap any grown cooldown back to the initial
+        // interactive window so shift bursts finish rapidly.
+        if (receipt.snapshotObservations() > 0u && !receipt.permitsCooldown())
+        {
+            if (current != initial_required_tokens_)
+            {
+                required_tokens_.store(
+                    initial_required_tokens_, std::memory_order_release);
+            }
+            return initial_required_tokens_;
+        }
         if (!receipt.permitsCooldown() || maximum_tokens == 0u ||
             maximum_tokens <= current ||
             !std::isfinite(growth_factor) || growth_factor <= 1.0)
@@ -460,9 +484,14 @@ namespace llaminar2
             MoEOverlayDeviceControllerGraphService *service,
             std::uint64_t maintenance_window_tokens,
             std::uint64_t maintenance_max_window_tokens,
-            double maintenance_window_growth_factor)
+            double maintenance_window_growth_factor,
+            std::uint64_t maintenance_prefill_prime_min_tokens,
+            bool maintenance_reset_cooldown_on_prefill)
             : owner(service),
-              boundary_gate(maintenance_window_tokens),
+              boundary_gate(
+                  maintenance_window_tokens,
+                  maintenance_prefill_prime_min_tokens,
+                  maintenance_reset_cooldown_on_prefill),
               maximum_window_tokens(maintenance_max_window_tokens),
               window_growth_factor(maintenance_window_growth_factor)
         {
@@ -950,7 +979,9 @@ namespace llaminar2
                 this,
                 config_.maintenance_window_tokens,
                 config_.maintenance_max_window_tokens,
-                config_.maintenance_window_growth_factor);
+                config_.maintenance_window_growth_factor,
+                config_.maintenance_prefill_prime_min_tokens,
+                config_.maintenance_reset_cooldown_on_prefill);
             for (const auto &endpoint : endpoints_)
             {
                 if (!endpoint || !endpoint->binding.group_root)

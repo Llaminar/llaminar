@@ -2059,6 +2059,17 @@ add_v2_routed_expert_policy_unit(
     unit/execution/moe/Test__MoEOverlayDevicePlacementPolicy.cpp
 )
 add_v2_routed_expert_policy_unit(
+    v2_unit_moe_overlay_track66_and_72_residency_replay
+    V2_Unit_MoEOverlayTrack66And72ResidencyReplay
+    unit/execution/moe/Test__MoEOverlayTrack66And72ResidencyReplay.cpp
+)
+add_v2_test(V2_Integration_MoEOverlayTrack66And72ResidencyReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_track66_and_72_residency_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Dynamic;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayTrack66And72ResidencyReplay)
+add_v2_routed_expert_policy_unit(
     v2_unit_moe_overlay_residency_authority
     V2_Unit_MoEOverlayResidencyAuthority
     unit/execution/moe/Test__MoEOverlayResidencyAuthority.cpp
@@ -13344,6 +13355,19 @@ add_v2_test(V2_Integration_CUDA_MoEOverlayEpoch
     NO_MODELS
     TIMEOUT 30
 )
+add_executable(v2_integration_cuda_moe_overlay_track66_controller_replay
+    integration/kernels/cuda/Test__CUDAMoEOverlayTrack66ControllerReplay.cpp)
+target_link_libraries(v2_integration_cuda_moe_overlay_track66_controller_replay
+    llaminar2_core GTest::gtest GTest::gtest_main CUDA::cudart)
+add_v2_test(V2_Integration_CUDA_MoEOverlayTrack66ControllerReplay
+    COMMAND $<TARGET_FILE:v2_integration_cuda_moe_overlay_track66_controller_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;MoE;ExpertOverlay;GraphCapture;Dynamic;Replay;ExplicitStream;NoBlocking;Regression"
+    MPI_PROCS 1
+    NO_MPI
+    NO_MODELS
+    TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_MoEOverlayTrack66ControllerReplay)
 add_v2_test(V2_Integration_CUDA_ExpertTierAsyncOverlap
     COMMAND $<TARGET_FILE:v2_integration_cuda_expert_tier_weight_kernels>
             --gtest_filter=CUDAExpertTierWeightKernelsTest.PersistentBackgroundLaneRoundTripsWithoutBlockingSynchronization:CUDAExpertTierWeightKernelsTest.ProductionInferenceCompletesByteExactlyWhileMigrationIsPending

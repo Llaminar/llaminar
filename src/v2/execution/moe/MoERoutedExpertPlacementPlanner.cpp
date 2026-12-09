@@ -1459,6 +1459,230 @@ namespace llaminar2
         return result;
     }
 
+    std::vector<RoutedExpertInitialLayerOrder>
+    MoERoutedExpertPlacementPlanner::buildMultiDomainStartupLayerOrderOverrides(
+        const std::vector<MoERoutedExpertDomainSeedEvidence> &domains,
+        const MoERoutedExpertStartupSeedingOptions &options)
+    {
+        if (domains.empty())
+        {
+            throw std::invalid_argument(
+                "Multi-domain startup seeding requires at least one domain");
+        }
+        if (options.num_layers <= 0 || options.first_model_layer < 0 ||
+            options.num_layers >
+                std::numeric_limits<int>::max() - options.first_model_layer ||
+            options.num_experts <= 0)
+        {
+            throw std::invalid_argument(
+                "Multi-domain startup seeding requires valid positive layer/expert geometry");
+        }
+        const std::size_t num_layers = static_cast<std::size_t>(options.num_layers);
+        const std::size_t num_experts = static_cast<std::size_t>(options.num_experts);
+        if (num_layers > std::numeric_limits<std::size_t>::max() / num_experts)
+        {
+            throw std::invalid_argument(
+                "Multi-domain startup seeding layer*expert geometry overflows");
+        }
+        const std::size_t expected_scores = num_layers * num_experts;
+        if (options.policy ==
+            MoERoutedExpertStartupSeedingPolicy::BalancedDomainUnion)
+        {
+            if (options.hot_tier_capacity_per_layer.size() != num_layers)
+            {
+                throw std::invalid_argument(
+                    "BalancedDomainUnion startup seeding requires hot_tier_capacity_per_layer for every layer");
+            }
+            for (const int cap : options.hot_tier_capacity_per_layer)
+            {
+                if (cap < 0 || cap > options.num_experts)
+                {
+                    throw std::invalid_argument(
+                        "BalancedDomainUnion hot_tier_capacity_per_layer entry is out of range");
+                }
+            }
+        }
+
+        double total_weight = 0.0;
+        for (const auto &domain : domains)
+        {
+            if (!std::isfinite(domain.weight) || domain.weight <= 0.0)
+            {
+                throw std::invalid_argument(
+                    "Multi-domain startup seeding domain weight must be finite and positive");
+            }
+            if (domain.layer_expert_scores.size() != expected_scores)
+            {
+                throw std::invalid_argument(
+                    "Multi-domain startup seeding domain score count does not match num_layers * num_experts");
+            }
+            for (const double score : domain.layer_expert_scores)
+            {
+                if (!std::isfinite(score) || score < 0.0)
+                {
+                    throw std::invalid_argument(
+                        "Multi-domain startup seeding scores must be finite and non-negative");
+                }
+            }
+            total_weight += domain.weight;
+        }
+        if (!std::isfinite(total_weight) || total_weight <= 0.0)
+        {
+            throw std::invalid_argument(
+                "Multi-domain startup seeding total domain weight is invalid");
+        }
+
+        const std::size_t domain_count = domains.size();
+        std::vector<double> normalized_weights(domain_count, 0.0);
+        for (std::size_t d = 0u; d < domain_count; ++d)
+            normalized_weights[d] = domains[d].weight / total_weight;
+
+        std::vector<RoutedExpertInitialLayerOrder> overrides;
+        overrides.reserve(num_layers);
+
+        std::vector<double> pooled(num_experts, 0.0);
+        std::vector<std::vector<double>> domain_probs(
+            domain_count, std::vector<double>(num_experts, 0.0));
+        std::vector<int> scratch_ids(num_experts, 0);
+
+        for (std::size_t layer = 0u; layer < num_layers; ++layer)
+        {
+            std::fill(pooled.begin(), pooled.end(), 0.0);
+            const std::size_t row_base = layer * num_experts;
+            for (std::size_t d = 0u; d < domain_count; ++d)
+            {
+                double sum = 0.0;
+                for (std::size_t e = 0u; e < num_experts; ++e)
+                    sum += domains[d].layer_expert_scores[row_base + e];
+                const double inv_sum =
+                    sum > 0.0 ? (1.0 / sum) : (1.0 / static_cast<double>(num_experts));
+                for (std::size_t e = 0u; e < num_experts; ++e)
+                {
+                    const double prob =
+                        sum > 0.0
+                            ? domains[d].layer_expert_scores[row_base + e] * inv_sum
+                            : inv_sum;
+                    domain_probs[d][e] = prob;
+                    pooled[e] += normalized_weights[d] * prob;
+                }
+            }
+
+            const auto pooled_desc = [&pooled](int lhs, int rhs) noexcept
+            {
+                const double lp = pooled[static_cast<std::size_t>(lhs)];
+                const double rp = pooled[static_cast<std::size_t>(rhs)];
+                return lp != rp ? lp > rp : lhs < rhs;
+            };
+
+            std::vector<int> order;
+            order.reserve(num_experts);
+            if (options.policy ==
+                MoERoutedExpertStartupSeedingPolicy::PooledWeightedMixture)
+            {
+                order.resize(num_experts);
+                std::iota(order.begin(), order.end(), 0);
+                std::sort(order.begin(), order.end(), pooled_desc);
+            }
+            else
+            {
+                const std::size_t hot_capacity = static_cast<std::size_t>(
+                    options.hot_tier_capacity_per_layer[layer]);
+                const std::size_t per_domain_quota = hot_capacity / domain_count;
+                std::vector<std::uint8_t> in_union(num_experts, 0u);
+                if (per_domain_quota > 0u)
+                {
+                    for (std::size_t d = 0u; d < domain_count; ++d)
+                    {
+                        std::iota(scratch_ids.begin(), scratch_ids.end(), 0);
+                        const auto &probs = domain_probs[d];
+                        std::sort(
+                            scratch_ids.begin(),
+                            scratch_ids.end(),
+                            [&probs](int lhs, int rhs) noexcept
+                            {
+                                const double lp =
+                                    probs[static_cast<std::size_t>(lhs)];
+                                const double rp =
+                                    probs[static_cast<std::size_t>(rhs)];
+                                return lp != rp ? lp > rp : lhs < rhs;
+                            });
+                        for (std::size_t slot = 0u;
+                             slot < per_domain_quota;
+                             ++slot)
+                        {
+                            in_union[static_cast<std::size_t>(
+                                scratch_ids[slot])] = 1u;
+                        }
+                    }
+                }
+                std::vector<int> union_ids;
+                std::vector<int> rest_ids;
+                union_ids.reserve(hot_capacity);
+                rest_ids.reserve(num_experts);
+                for (int e = 0; e < options.num_experts; ++e)
+                {
+                    if (in_union[static_cast<std::size_t>(e)] != 0u)
+                        union_ids.push_back(e);
+                    else
+                        rest_ids.push_back(e);
+                }
+                std::sort(union_ids.begin(), union_ids.end(), pooled_desc);
+                std::sort(rest_ids.begin(), rest_ids.end(), pooled_desc);
+                order.insert(order.end(), union_ids.begin(), union_ids.end());
+                order.insert(order.end(), rest_ids.begin(), rest_ids.end());
+            }
+
+            overrides.push_back(RoutedExpertInitialLayerOrder{
+                .layer = options.first_model_layer + static_cast<int>(layer),
+                .expert_ids = std::move(order),
+            });
+        }
+        return overrides;
+    }
+
+    double MoERoutedExpertPlacementPlanner::expectedLayerHitRate(
+        std::span<const double> domain_layer_scores,
+        std::span<const int> expert_order,
+        int hot_capacity)
+    {
+        if (domain_layer_scores.empty() ||
+            domain_layer_scores.size() != expert_order.size() ||
+            hot_capacity < 0 ||
+            static_cast<std::size_t>(hot_capacity) > domain_layer_scores.size())
+        {
+            throw std::invalid_argument(
+                "expectedLayerHitRate requires matching non-empty scores/order and valid hot_capacity");
+        }
+        double total = 0.0;
+        for (const double s : domain_layer_scores)
+        {
+            if (!std::isfinite(s) || s < 0.0)
+            {
+                throw std::invalid_argument(
+                    "expectedLayerHitRate scores must be finite and non-negative");
+            }
+            total += s;
+        }
+        if (total <= 0.0 || hot_capacity == 0)
+            return 0.0;
+        std::vector<std::uint8_t> seen(domain_layer_scores.size(), 0u);
+        double hit = 0.0;
+        for (std::size_t i = 0u; i < expert_order.size(); ++i)
+        {
+            const int e = expert_order[i];
+            if (e < 0 || static_cast<std::size_t>(e) >= domain_layer_scores.size() ||
+                seen[static_cast<std::size_t>(e)] != 0u)
+            {
+                throw std::invalid_argument(
+                    "expectedLayerHitRate expert_order must be an exact permutation");
+            }
+            seen[static_cast<std::size_t>(e)] = 1u;
+            if (i < static_cast<std::size_t>(hot_capacity))
+                hit += domain_layer_scores[static_cast<std::size_t>(e)];
+        }
+        return hit / total;
+    }
+
     size_t MoERoutedExpertPlacementPlanner::estimateRoutedExpertBytesPerExpert(const MoERoutedExpertModelMetadata &metadata)
     {
         validateMetadata(metadata);

@@ -2007,8 +2007,10 @@ namespace llaminar2
     struct MoERebalanceRuntimeConfig
     {
         MoERebalanceRuntimeMode mode = MoERebalanceRuntimeMode::Dynamic;
-        int window_size = 256;
-        int max_window_size = 4096;
+        int window_size = static_cast<int>(
+            moe_rebalance_policy::kDefaultMaintenanceWindowTokens);
+        int max_window_size = static_cast<int>(
+            moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens);
         float window_growth_factor = 1.5f;
         /**
          * @brief Expected routed-token lifetime available to repay one move.

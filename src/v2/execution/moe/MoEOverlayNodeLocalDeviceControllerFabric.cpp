@@ -300,6 +300,8 @@ namespace llaminar2
             !moeOverlayExtentContains<std::uint64_t>(leader_owned_end, header.economy_service_cost_offset, header.economy_service_cost_words) ||
             !moeOverlayExtentContains<MoEOverlayDeviceControllerMigrationCost>(leader_owned_end, header.economy_migration_cost_offset, header.economy_migration_cost_entries) ||
             !moeOverlayExtentContains<std::uint64_t>(leader_owned_end, header.economy_last_moved_offset, header.economy_last_moved_words) ||
+            !moeOverlayExtentContains<std::uint8_t>(leader_owned_end, header.admission_filter_offset, header.admission_filter_bytes) ||
+            !moeOverlayExtentContains<std::uint32_t>(leader_owned_end, header.admission_wave_counters_offset, header.num_layers) ||
             header.participant_metadata_offset < leader_owned_begin + sizeof(header) ||
             header.logical_target_metadata_offset < header.participant_metadata_offset + std::uint64_t(header.participant_count) * sizeof(MoEOverlayDeviceControllerParticipantMetadata) ||
             header.group_layout_offset < header.logical_target_metadata_offset + std::uint64_t(header.logical_target_count) * sizeof(MoEOverlayDeviceControllerLogicalTargetMetadata) ||
@@ -413,6 +415,25 @@ namespace llaminar2
             header.economy_last_moved_offset +
                     header.economy_last_moved_words *
                         sizeof(std::uint64_t) >
+                leader_owned_end ||
+            header.admission_filter_offset <
+                header.economy_last_moved_offset +
+                    header.economy_last_moved_words *
+                        sizeof(std::uint64_t) ||
+            header.admission_filter_offset % 64u != 0u ||
+            header.admission_filter_bytes !=
+                static_cast<std::uint64_t>(header.num_layers) *
+                    moe_rebalance_policy::moeOverlayAdmissionFilterLayerBytes(
+                        header.num_experts) ||
+            header.admission_filter_offset + header.admission_filter_bytes >
+                leader_owned_end ||
+            header.admission_wave_counters_offset <
+                header.admission_filter_offset + header.admission_filter_bytes ||
+            header.admission_wave_counters_offset % alignof(std::uint32_t) !=
+                0u ||
+            header.admission_wave_counters_offset +
+                    static_cast<std::uint64_t>(header.num_layers) *
+                        sizeof(std::uint32_t) >
                 leader_owned_end ||
             header.inference_epoch_record_offset < leader_owned_begin ||
             header.inference_epoch_record_offset %
@@ -550,6 +571,7 @@ namespace llaminar2
                initial_route_targets && demand_history &&
                economy && economy_service_costs &&
                economy_migration_costs && economy_last_moved &&
+               admission_filter && admission_wave_counters &&
                local_group &&
                local_transport &&
                group_participant_records && local_participant_record &&
@@ -587,6 +609,8 @@ namespace llaminar2
             .economy_service_costs = economy_service_costs,
             .economy_migration_costs = economy_migration_costs,
             .economy_last_moved = economy_last_moved,
+            .admission_filter = admission_filter,
+            .admission_wave_counters = admission_wave_counters,
             .local_group = local_group,
             .local_transport = local_transport,
             .group_participant_records = group_participant_records,
@@ -813,6 +837,26 @@ namespace llaminar2
                 sizeof(std::uint64_t),
                 "economy movement history bytes"),
             "economy movement history");
+        cursor = checkedAlignUp(cursor, 64u, "admission filter");
+        const std::size_t admission_filter_offset = cursor;
+        const std::size_t admission_filter_bytes = checkedMultiply(
+            num_layers,
+            moe_rebalance_policy::moeOverlayAdmissionFilterLayerBytes(
+                num_experts),
+            "admission filter bytes");
+        cursor = checkedAdd(
+            cursor,
+            admission_filter_bytes,
+            "admission filter");
+        cursor = checkedAlignUp(cursor, 64u, "admission wave counters");
+        const std::size_t admission_wave_counters_offset = cursor;
+        cursor = checkedAdd(
+            cursor,
+            checkedMultiply(
+                num_layers,
+                sizeof(std::uint32_t),
+                "admission wave counter bytes"),
+            "admission wave counters");
         result.leader_owned_end =
             checkedAlignUp(cursor, page_bytes, "leader page range");
         cursor = result.leader_owned_end;
@@ -957,6 +1001,9 @@ namespace llaminar2
             .demand_publisher_participant_id = static_cast<std::uint32_t>(topology.leader_participant_id),
             .demand_publisher_group_id = static_cast<std::uint32_t>(topology.leader_group_id),
             .logical_target_metadata_offset = logical_target_metadata_offset,
+            .admission_filter_offset = admission_filter_offset,
+            .admission_filter_bytes = admission_filter_bytes,
+            .admission_wave_counters_offset = admission_wave_counters_offset,
         };
         if (layout_header_offset != result.leader_owned_begin || !result.valid())
         {
@@ -1531,6 +1578,23 @@ namespace llaminar2
                 static_cast<std::size_t>(
                     layout_.header.economy_last_moved_words),
                 kMoEOverlayDeviceControllerNeverMovedGeneration);
+            auto *const admission_filter = at<std::uint8_t>(
+                base,
+                static_cast<std::size_t>(
+                    layout_.header.admission_filter_offset));
+            std::fill_n(
+                admission_filter,
+                static_cast<std::size_t>(
+                    layout_.header.admission_filter_bytes),
+                std::uint8_t{0u});
+            auto *const admission_wave_counters = at<std::uint32_t>(
+                base,
+                static_cast<std::size_t>(
+                    layout_.header.admission_wave_counters_offset));
+            std::fill_n(
+                admission_wave_counters,
+                static_cast<std::size_t>(layout_.header.num_layers),
+                std::uint32_t{0u});
 
             // Idle is the release edge authenticating every immutable record,
             // including group records initialized on their owning ranks.
@@ -1941,6 +2005,14 @@ namespace llaminar2
                 base,
                 static_cast<std::size_t>(
                     layout_.header.economy_last_moved_offset)),
+            .admission_filter = at<std::uint8_t>(
+                base,
+                static_cast<std::size_t>(
+                    layout_.header.admission_filter_offset)),
+            .admission_wave_counters = at<std::uint32_t>(
+                base,
+                static_cast<std::size_t>(
+                    layout_.header.admission_wave_counters_offset)),
             .local_group = at<MoEOverlayDeviceControllerGroupRecord>(
                 base,
                 static_cast<std::size_t>(group.group_record_offset)),
@@ -2331,6 +2403,17 @@ namespace llaminar2
             profiles.policy.payoff_horizon_tokens;
         economy->minimum_net_benefit_ns =
             profiles.policy.minimum_net_benefit_ns;
+        economy->admission_min_hits =
+            profiles.policy.admission_min_hits;
+        economy->admission_min_seen =
+            profiles.policy.admission_min_seen;
+        economy->admission_decay_wave_period =
+            profiles.policy.admission_decay_wave_period;
+        economy->score_margin_permille =
+            profiles.policy.score_margin_permille;
+        economy->prefill_prime_max_cycles_per_layer =
+            profiles.policy.prefill_prime_max_cycles_per_layer;
+        economy->policy_flags = 0u;
 
         /* This is the sole host-to-device evidence edge. All placement and
          * epoch state remains untouched; the leader kernel acquires `state`

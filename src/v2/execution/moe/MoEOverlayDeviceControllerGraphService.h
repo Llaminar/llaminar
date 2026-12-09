@@ -191,10 +191,19 @@ namespace llaminar2
 
         /**
          * @brief Construct one exact token window.
+         * @param required_tokens Initial decode cadence window (positive).
+         * @param prefill_required_tokens Optional phase-specific prefill priming
+         *        threshold (`0` shares @p required_tokens; `1` enables immediate
+         *        `DynamicPrefill` priming on any retired prefill chunk).
+         * @param reset_cooldown_on_prefill_boundary When true, any non-empty
+         *        prefill notification resets adaptive decode cooldown back to
+         *        @p required_tokens immediately so domain shifts never stall.
          * @throws std::invalid_argument when @p required_tokens is zero.
          */
         explicit MoEOverlayMaintenanceBoundaryGate(
-            std::uint64_t required_tokens);
+            std::uint64_t required_tokens,
+            std::uint64_t prefill_required_tokens = 0u,
+            bool reset_cooldown_on_prefill_boundary = false);
 
         /**
          * @brief Publish completed inference tokens without blocking.
@@ -300,13 +309,47 @@ namespace llaminar2
         [[nodiscard]] MoEOptimizationDemandWindow demandWindow(
             std::array<std::uint64_t, 2> queued_tokens = {}) const;
 
-        /** @return Immutable minimum boundary count for one transaction. */
+        /**
+         * @brief Reset adaptive decode cooldown back to the initial window.
+         *
+         * Called on explicit domain-shift / demand-surge detection or prefill
+         * boundaries so maintenance returns immediately to rapid convergence.
+         *
+         * @return Effective required-token window after reset.
+         */
+        [[nodiscard]] std::uint64_t resetCooldown() noexcept;
+
+        /** @return Immutable initial boundary count configured at setup. */
+        [[nodiscard]] std::uint64_t initialRequiredTokens() const noexcept
+        {
+            return initial_required_tokens_;
+        }
+
+        /** @return Effective boundary count for @p phase. */
+        [[nodiscard]] std::uint64_t requiredTokensForPhase(
+            MoEOverlayInferencePhase phase) const noexcept
+        {
+            if (phase == MoEOverlayInferencePhase::Prefill &&
+                prefill_required_tokens_ > 0u)
+            {
+                return prefill_required_tokens_;
+            }
+            return required_tokens_.load(std::memory_order_acquire);
+        }
+
+        /** @return Current adaptive decode boundary count. */
         [[nodiscard]] std::uint64_t requiredTokens() const noexcept
         {
             return required_tokens_.load(std::memory_order_acquire);
         }
 
     private:
+        /** Setup-configured floor restored on prefill / shift cooldown reset. */
+        std::uint64_t initial_required_tokens_;
+        /** Optional prefill priming threshold (`0` uses `required_tokens_`). */
+        std::uint64_t prefill_required_tokens_ = 0u;
+        /** Whether retired prefill tokens immediately reset decode cooldown. */
+        bool reset_cooldown_on_prefill_boundary_ = false;
         /** Worker-authored adaptive threshold read by inference notifiers. */
         std::atomic<std::uint64_t> required_tokens_;
         /** Independent counters prevent prefill and decode demand from mixing. */
@@ -366,6 +409,14 @@ namespace llaminar2
             std::uint64_t maintenance_max_window_tokens = 0u;
             /** Recurring cadence multiplier; values at most one disable growth. */
             double maintenance_window_growth_factor = 1.0;
+            /**
+             * Minimum prefill tokens to trigger immediate DynamicPrefill priming
+             * (`1` primes immediately on any retired prefill chunk without
+             * waiting behind grown decode cadence; `0` shares decode cadence).
+             */
+            std::uint64_t maintenance_prefill_prime_min_tokens = 1u;
+            /** Reset adaptive decode cooldown on every prefill boundary. */
+            bool maintenance_reset_cooldown_on_prefill = true;
             /** Required physical-only transport authority in Dynamic mode. */
             std::shared_ptr<MoEOverlayPhysicalResidencyFabric>
                 physical_fabric;

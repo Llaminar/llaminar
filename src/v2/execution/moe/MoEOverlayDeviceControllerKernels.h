@@ -142,6 +142,72 @@ namespace llaminar2
         };
     }
 
+    /** Fixed-point fractional precision (Q8 = x256) used by EWMA demand history. */
+    inline constexpr std::uint32_t kMoEOverlayDemandHistoryEwmaFracBits = 8u;
+
+    /**
+     * @brief Update one phase demand word using Q8 fixed-point EWMA or cumulative add.
+     *
+     * When @p historical_window_weight is zero, this reduces identically to
+     * @ref moeOverlayAccumulateDeviceDemandHistory so callers/tests selecting
+     * raw cumulative windows retain exact historical semantics.
+     *
+     * When @p historical_window_weight is positive (production EWMA-LFU, e.g.
+     * `3:1`), @p selected_phase_count is stored in Q8 fixed-point (`value * 256`).
+     * The new delta is scaled to Q8 before weighted blending so small counts
+     * (`delta == 1`) never truncate to zero under integer division while stale
+     * domain demand decays exponentially every wave. Overflow-safe quotient and
+     * remainder arithmetic guarantees exact results across the full uint64 range
+     * identically on CPU, CUDA, and ROCm.
+     */
+    LLAMINAR_MOE_CONTROLLER_HD MoEOverlayDeviceDemandHistoryUpdate
+    moeOverlayUpdateDeviceDemandHistoryEwma(
+        std::uint64_t selected_phase_count,
+        std::uint64_t retained_other_phase_count,
+        std::uint64_t phase_delta,
+        std::uint32_t historical_window_weight,
+        std::uint32_t current_window_weight) noexcept
+    {
+        if (historical_window_weight == 0u || current_window_weight == 0u)
+        {
+            return moeOverlayAccumulateDeviceDemandHistory(
+                selected_phase_count,
+                retained_other_phase_count,
+                phase_delta);
+        }
+        constexpr std::uint64_t maximum = ~std::uint64_t{0};
+        const std::uint64_t w_hist = historical_window_weight;
+        const std::uint64_t w_curr = current_window_weight;
+        const std::uint64_t total_w = w_hist + w_curr;
+        const std::uint64_t delta_q8 =
+            phase_delta > (maximum >> kMoEOverlayDemandHistoryEwmaFracBits)
+                ? maximum
+                : (phase_delta << kMoEOverlayDemandHistoryEwmaFracBits);
+
+        const std::uint64_t q_hist = selected_phase_count / total_w;
+        const std::uint64_t r_hist = selected_phase_count % total_w;
+        const std::uint64_t q_curr = delta_q8 / total_w;
+        const std::uint64_t r_curr = delta_q8 % total_w;
+
+        const std::uint64_t base = q_hist * w_hist + q_curr * w_curr;
+        // Policy validation guarantees total_w <= UINT32_MAX, so r * w < 2^64.
+        const std::uint64_t p_hist = r_hist * w_hist;
+        const std::uint64_t p_curr = r_curr * w_curr;
+        const std::uint64_t rem_q = (p_hist / total_w) + (p_curr / total_w);
+        const std::uint64_t rem_r =
+            (p_hist % total_w) + (p_curr % total_w) + (total_w / 2u);
+        const std::uint64_t carry = rem_q + (rem_r / total_w);
+        const std::uint64_t updated =
+            carry > maximum - base ? maximum : base + carry;
+        return {
+            .updated_phase_count = updated,
+            .combined_count =
+                retained_other_phase_count > maximum - updated
+                    ? maximum
+                    : updated + retained_other_phase_count,
+        };
+    }
+
     /** Semantic result of one participant-local command application. */
     enum class MoEOverlayDeviceRuntimeApplyCode : std::uint32_t
     {
@@ -298,6 +364,10 @@ namespace llaminar2
             nullptr;
         /** Sole device authority's committed-movement hysteresis history. */
         std::uint64_t *economy_last_moved = nullptr;
+        /** Leader-owned `[layer][(num_experts + 3) / 4]` packed 2-bit admission filter. */
+        std::uint8_t *admission_filter = nullptr;
+        /** Leader-owned `[layer]` observed-wave counters driving filter decay. */
+        std::uint32_t *admission_wave_counters = nullptr;
         MoEOverlayDeviceControllerGroupRecord *local_group = nullptr;
         MoEOverlayDeviceControllerTransportRecord *local_transport = nullptr;
         MoEOverlayDeviceControllerParticipantRecord *group_participant_records =
@@ -322,6 +392,7 @@ namespace llaminar2
                    initial_route_targets &&
                    demand_history && economy && economy_service_costs &&
                    economy_migration_costs && economy_last_moved &&
+                   admission_filter && admission_wave_counters &&
                    local_group &&
                    local_transport &&
                    group_participant_records && local_participant_record &&

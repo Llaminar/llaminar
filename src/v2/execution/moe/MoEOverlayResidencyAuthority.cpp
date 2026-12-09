@@ -128,7 +128,8 @@ namespace llaminar2
                static_cast<uint64_t>(historical_window_weight) +
                        static_cast<uint64_t>(current_window_weight) <=
                    std::numeric_limits<uint32_t>::max() &&
-               payoff_horizon_tokens > 0;
+               payoff_horizon_tokens > 0 &&
+               admission_min_seen <= 3u;
     }
 
     bool MoEOverlayMigrationEconomyEvidence::valid(

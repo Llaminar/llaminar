@@ -28,48 +28,72 @@ namespace llaminar2::moe_rebalance_policy
     /** Mathematical floor of a max/min ratio expressed per mille (1.0). */
     constexpr uint32_t kMinimumDynamicImbalanceThresholdPerMille = 1000u;
     constexpr uint32_t kDefaultDynamicImbalanceThresholdPerMille = 1300u;
-    constexpr uint32_t kDefaultDynamicMinImprovementPerMille = 50u;
+    /**
+     * Legacy layer-wide relative makespan reduction floor per mille.
+     *
+     * In large MoE models (e.g. 512 experts, top-k 10), a single capacity-
+     * preserving swap improves the complete layer makespan by ~1-3%, so a 5%
+     * (50 per mille) single-cycle floor rejected nearly all profitable moves.
+     * Calibrated Track 66 economics replaces the blanket layer-wide floor with
+     * the per-cycle pair score margin (@ref kDefaultDynamicScoreMarginPerMille)
+     * plus the measured token payoff test; callers may still configure a
+     * positive layer-wide floor explicitly.
+     */
+    constexpr uint32_t kDefaultDynamicMinImprovementPerMille = 0u;
+    /**
+     * Minimum promoted/demoted demand ratio per mille for cross-tier cycles.
+     *
+     * 1250 per mille (1.25x) suppresses marginal swap churn while admitting
+     * genuine hot/cold exchanges whose layer-wide delta is 1-3%.
+     */
+    constexpr uint32_t kDefaultDynamicScoreMarginPerMille = 1250u;
+    /** Default 2-hit admission filter: minimum hits in the current window. */
+    constexpr uint32_t kDefaultAdmissionMinHits = 2u;
+    /** Default 2-hit admission filter: minimum saturating seen-window count. */
+    constexpr uint32_t kDefaultAdmissionMinSeen = 2u;
+    /** Default wave interval for 2-bit seen-window right-shift decay (`>>= 1`). */
+    constexpr uint32_t kDefaultAdmissionDecayWavePeriod = 4u;
+    /** Default per-layer cycle cap during Prefill shadow priming waves. */
+    constexpr uint32_t kDefaultPrefillPrimeMaxCyclesPerLayer = 8u;
+    /** Default initial decode maintenance cadence window in completed tokens. */
+    constexpr uint32_t kDefaultMaintenanceWindowTokens = 16u;
+    /** Default interactive adaptive cadence ceiling in completed tokens. */
+    constexpr uint32_t kDefaultMaintenanceMaxWindowTokens = 128u;
     /**
      * Maximum paired ownership swaps considered for one routed layer.
      *
-     * Four gives the device authority enough candidates to address both tier
-     * residency and participant skew without letting one layer monopolize a
-     * five-cycle physical wave. Keep this policy default independent of the
-     * separately tunable physical transfer-slot capacity.
+     * Eight allows prefill priming and domain-shift bursts to promote multiple
+     * hot experts per layer within the shared 16-slot shadow pool while still
+     * bounding single-layer dominance across a wave.
      */
-    constexpr uint32_t kDefaultDynamicMaxSwapsPerLayer = 4u;
+    constexpr uint32_t kDefaultDynamicMaxSwapsPerLayer = 8u;
     /**
      * Maximum device-authored command records retained for one wave.
      *
-     * A paired ownership swap can publish two records. Sixteen therefore
-     * leaves room for the ordinary four-swap search plus cross-tier arrival
-     * and ownership records while keeping the captured command bank bounded.
+     * Each paired swap publishes two durable commands; 32 records match the
+     * 16-slot shared migration shadow pool without artificially truncating
+     * waves before their physical slot budget is spent.
      */
-    constexpr uint32_t kDefaultDynamicMaxPlanEntriesPerWave = 16u;
+    constexpr uint32_t kDefaultDynamicMaxPlanEntriesPerWave = 32u;
     constexpr uint64_t kDefaultDynamicMinWindowActivations = 64u;
     /**
-     * Expected routed-token lifetime used by the migration payoff test.
+     * Expected interactive routed-token horizon used by the payoff test.
      *
-     * This is a service-residency lifetime, not the length of one request or
-     * histogram window: accepted ownership remains useful across requests.
-     * A measured mixed-vendor Qwen-122B placement needed roughly 46K routed
-     * tokens to repay its first complete promotion/demotion wave, so the old
-     * 2K default rejected movement that was profitable within an ordinary
-     * long-lived service. Keep the default finite so marginal cycles cannot
-     * claim an unbounded future, and retain the runtime override for shorter-
-     * lived or rapidly changing deployments.
+     * Calibrated for interactive and multi-domain serving (Track 66): hot
+     * domain experts clear transfer cost easily over 256 tokens while noisy
+     * low-frequency tail experts are rejected instead of polluting residency.
+     * Deployments may still override the value explicitly via CLI/config.
      */
-    constexpr uint64_t kDefaultMigrationPayoffHorizonTokens = 65'536u;
+    constexpr uint64_t kDefaultMigrationPayoffHorizonTokens = 256u;
     /**
      * Portable physical migration-cycle capacity retained by default.
      *
-     * Exact-geometry shadow arenas are shared across routed layers, so this is
-     * a participant-wide concurrency ceiling rather than a per-layer memory
-     * multiplier. Five lanes preserved useful four-cycle waves on the
-     * Qwen-122B ROCm/CPU production topology while avoiding the residency loss
-     * of wider arenas. Deployments may still override the value explicitly.
+     * Exact-geometry shadow arenas are shared across routed layers, so 16 slots
+     * occupy a bounded ~50 MB shared pool while providing enough bandwidth per
+     * wave to converge rapidly across 48+ routed layers during prefill priming
+     * and domain shifts. Deployments may still override the value explicitly.
      */
-    constexpr uint32_t kDefaultMigrationTransferSlots = 5u;
+    constexpr uint32_t kDefaultMigrationTransferSlots = 16u;
     /**
      * Portable default for the per-GPU background migration stream pool.
      *
@@ -163,22 +187,38 @@ namespace llaminar2::moe_rebalance_policy
          * @param found_preferred Whether this layer exposed a matching cycle.
          * @param layer_offset Zero-based position in the current cursor scan.
          * @param layer_count Total number of layers in the scan.
+         * @param remaining_cycles Remaining cycle slots in the current wave.
+         * @param has_multi_participant_tier Whether any priority tier has >= 2
+         *        logical targets (without which ParticipantPlacement is impossible).
          * @return True when ordinary economy fallback must remain deferred.
          *
-         * Axis reservation is wave-wide rather than layer-local.  Spending a
-         * reserved slot on the first layer's fallback before inspecting later
-         * layers can permanently starve a profitable independent objective.
-         * The final layer may use its ordinary fallback when the complete scan
-         * proves that no later layer can satisfy the reservation.
+         * Axis reservation only needs to protect the *last* remaining slot in
+         * the wave (`remaining_cycles <= 1u`). Deferring fallback while
+         * multiple slots remain starved TierResidency across Layers 1..N-2
+         * whenever no layer had same-tier skew. Keeping the reservation on the
+         * final slot (when a multi-participant tier actually exists) guarantees
+         * independent axis coverage in 2-cycle waves while letting 16-cycle
+         * shift waves fill every layer continuously.
          */
         LLAMINAR_MOE_REBALANCE_HD static bool searchesLaterLayerBeforeFallback(
             DynamicPlacementAxisObjective objective,
             bool found_preferred,
             uint32_t layer_offset,
-            uint32_t layer_count) noexcept
+            uint32_t layer_count,
+            uint32_t remaining_cycles = 1u,
+            bool has_multi_participant_tier = true) noexcept
         {
-            return objective != DynamicPlacementAxisObjective::Any &&
-                   !found_preferred && layer_offset + 1u < layer_count;
+            if (objective == DynamicPlacementAxisObjective::Any ||
+                found_preferred || layer_offset + 1u >= layer_count)
+            {
+                return false;
+            }
+            if (objective == DynamicPlacementAxisObjective::ParticipantPlacement &&
+                !has_multi_participant_tier)
+            {
+                return false;
+            }
+            return remaining_cycles <= 1u;
         }
 
         /**
@@ -195,6 +235,122 @@ namespace llaminar2::moe_rebalance_policy
                 participant_placement || advances_participant;
         }
     };
+
+    /**
+     * @brief Packed 2-bit saturating seen-window byte count for one layer.
+     *
+     * Four experts share one byte (2 bits each, saturating counter 0..3). For
+     * 512 experts this occupies exactly 128 B/layer (6,144 B across 48 layers).
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr uint32_t
+    moeOverlayAdmissionFilterLayerBytes(uint32_t expert_count) noexcept
+    {
+        return (expert_count + 3u) / 4u;
+    }
+
+    /** @brief Extract one expert's 2-bit saturating seen-window count (0..3). */
+    LLAMINAR_MOE_REBALANCE_HD constexpr uint32_t
+    moeOverlayAdmissionFilterGetSeen(
+        uint8_t packed_byte,
+        uint32_t lane) noexcept
+    {
+        return (static_cast<uint32_t>(packed_byte) >> ((lane & 3u) * 2u)) & 0x3u;
+    }
+
+    /**
+     * @brief Decay all four 2-bit saturating seen counters in one byte (`>>= 1`).
+     *
+     * Maps `3 -> 1`, `2 -> 1`, `1 -> 0`, `0 -> 0` lane-wise without carry.
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr uint8_t
+    moeOverlayAdmissionFilterDecayByte(uint8_t packed_byte) noexcept
+    {
+        return static_cast<uint8_t>((packed_byte >> 1u) & 0x55u);
+    }
+
+    /**
+     * @brief Increment one 2-bit saturating lane when an expert was observed.
+     * @param packed_byte Current packed 4-lane byte (after any scheduled decay).
+     * @param lane Expert index mod 4 (`0..3`).
+     * @param observed_hit True when the expert had `delta > 0` in this window.
+     * @return Updated packed byte with saturating counter capped at 3.
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr uint8_t
+    moeOverlayAdmissionFilterUpdateLane(
+        uint8_t packed_byte,
+        uint32_t lane,
+        bool observed_hit) noexcept
+    {
+        if (!observed_hit)
+            return packed_byte;
+        const uint32_t shift = (lane & 3u) * 2u;
+        const uint32_t current = (static_cast<uint32_t>(packed_byte) >> shift) & 0x3u;
+        const uint32_t next = current < 3u ? current + 1u : 3u;
+        const uint32_t cleared =
+            static_cast<uint32_t>(packed_byte) & ~(0x3u << shift);
+        return static_cast<uint8_t>(cleared | (next << shift));
+    }
+
+    /**
+     * @brief Decide whether an expert clears the 2-hit admission filter.
+     *
+     * When `min_hits <= 1` and `min_seen <= 1`, filtering is disabled and every
+     * expert is admission-eligible (preserving legacy single-wave tests).
+     * Otherwise an expert must either be hit `>= min_hits` times in the current
+     * window OR have accumulated `>= min_seen` saturating seen windows.
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr bool moeOverlayAdmissionEligible(
+        uint64_t window_delta,
+        uint32_t seen_windows,
+        uint32_t min_hits,
+        uint32_t min_seen) noexcept
+    {
+        if (min_hits <= 1u && min_seen <= 1u)
+            return true;
+        const bool hits_ok = min_hits > 0u && window_delta >= min_hits;
+        const bool seen_ok = min_seen > 0u && seen_windows >= min_seen;
+        return hits_ok || seen_ok;
+    }
+
+    /**
+     * @brief Exact overflow-safe 64x32 -> 96-bit unsigned product.
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr void moeOverlayMul64x32(
+        uint64_t a,
+        uint32_t b,
+        uint64_t &hi,
+        uint64_t &lo) noexcept
+    {
+        const uint64_t a_lo = a & 0xffffffffULL;
+        const uint64_t a_hi = a >> 32u;
+        const uint64_t p_lo = a_lo * b;
+        const uint64_t p_hi = a_hi * b + (p_lo >> 32u);
+        hi = p_hi >> 32u;
+        lo = (p_hi << 32u) | (p_lo & 0xffffffffULL);
+    }
+
+    /**
+     * @brief Test whether cross-tier promoted demand beats demoted demand by margin.
+     *
+     * Checks `promoted_mass * 1000 >= demoted_mass * score_margin_permille`
+     * with exact overflow-free arithmetic. When `score_margin_permille <= 1000`,
+     * requires only strict improvement (`promoted_mass > demoted_mass`).
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr bool crossTierScoreMarginMetPerMille(
+        uint64_t promoted_mass,
+        uint64_t demoted_mass,
+        uint32_t score_margin_permille) noexcept
+    {
+        if (promoted_mass <= demoted_mass)
+            return false;
+        if (score_margin_permille <= 1000u)
+            return true;
+        uint64_t lhs_hi = 0u, lhs_lo = 0u;
+        uint64_t rhs_hi = 0u, rhs_lo = 0u;
+        moeOverlayMul64x32(promoted_mass, 1000u, lhs_hi, lhs_lo);
+        moeOverlayMul64x32(demoted_mass, score_margin_permille, rhs_hi, rhs_lo);
+        return lhs_hi > rhs_hi || (lhs_hi == rhs_hi && lhs_lo >= rhs_lo);
+    }
 
     /**
      * @brief Bit layout for one all-gathered rebalance-state word.

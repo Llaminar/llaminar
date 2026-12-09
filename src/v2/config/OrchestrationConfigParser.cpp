@@ -1996,7 +1996,12 @@ namespace llaminar2
             .long_name = "--moe-residency-maintenance-window",
             .category = "MoE Configuration",
             .value_label = "<tokens>",
-            .description = "Decode histogram window size for durable expert residency maintenance (default: 256)",
+            .description =
+                std::string(
+                    "Decode histogram window size for durable expert residency maintenance (default: ") +
+                std::to_string(
+                    moe_rebalance_policy::kDefaultMaintenanceWindowTokens) +
+                ")",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
@@ -2007,7 +2012,12 @@ namespace llaminar2
             .long_name = "--moe-residency-maintenance-max-window",
             .category = "MoE Configuration",
             .value_label = "<tokens>",
-            .description = "Maximum adaptive expert residency maintenance window (default: 4096; 0 disables growth)",
+            .description =
+                std::string(
+                    "Maximum adaptive expert residency maintenance window (default: ") +
+                std::to_string(
+                    moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens) +
+                "; 0 disables growth)",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
