@@ -138,6 +138,18 @@ namespace llaminar2::rocm::grouped_verifier_qsa
     [[nodiscard]] std::size_t groupedVerifierQSAPostScratchBytes(
         int row_capacity, int feature_dim) noexcept;
 
+    /** @brief Device-free pure host QSA Pre-Attention kernel selector shared by admission and unit tests. */
+    [[nodiscard]] const void *resolveROCmGroupedVerifierQSAPreKernel(
+        const GroupedVerifierQSAPreInvocation &invocation,
+        bool &needs_iq,
+        bool &uses_compat) noexcept;
+
+    /** @brief Device-free pure host QSA Post-Attention kernel selector shared by admission and unit tests. */
+    [[nodiscard]] const void *resolveROCmGroupedVerifierQSAPostKernel(
+        const GroupedVerifierQSAPostInvocation &invocation,
+        bool &needs_iq,
+        bool &uses_compat) noexcept;
+
     [[nodiscard]] hipError_t prepareROCmGroupedVerifierQSAPre(
         const GroupedVerifierQSAPreInvocation &invocation,
         int device_ordinal,

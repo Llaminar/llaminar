@@ -14,16 +14,18 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 if (sh_gu == 19 && r_dn == 6)  return reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 19, 19, 13, 6>);
                 if (sh_gu == 8  && r_dn == 26) return reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 8, 19, 13, 26>);
                 if (sh_gu == 8  && r_dn == 4)  return reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 8, 19, 13, 4>);
+                if (sh_gu == 8  && r_dn == 6)  return reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 8, 19, 13, 6>);
             }
             if (sh_gu == 19 && r_dn == 26) return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 19, 19, 13, 26>);
             if (sh_gu == 19 && r_dn == 4)  return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 19, 19, 13, 4>);
             if (sh_gu == 19 && r_dn == 6)  return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 19, 19, 13, 6>);
             if (sh_gu == 8  && r_dn == 26) return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 8, 19, 13, 26>);
             if (sh_gu == 8  && r_dn == 4)  return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 8, 19, 13, 4>);
+            if (sh_gu == 8  && r_dn == 6)  return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 8, 19, 13, 6>);
         }
-        if (sh_gu == 19 && sh_dn == 19)
+        if (sh_dn == 19 && r_gu == 15)
         {
-            if (r_gu == 15)
+            if (sh_gu == 19)
             {
                 if (r_dn == 26)
                 {
@@ -38,6 +40,24 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         : reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 19, 19, 15, 4>);
                 }
             }
+            if (sh_gu == 8)
+            {
+                if (r_dn == 26)
+                {
+                    return compact8
+                        ? reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 8, 19, 15, 26>)
+                        : reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 8, 19, 15, 26>);
+                }
+                if (r_dn == 4)
+                {
+                    return compact8
+                        ? reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 8, 19, 15, 4>)
+                        : reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 8, 19, 15, 4>);
+                }
+            }
+        }
+        if (sh_gu == 19 && sh_dn == 19)
+        {
             if (r_gu == 14 && r_dn == 26)
             {
                 return compact8

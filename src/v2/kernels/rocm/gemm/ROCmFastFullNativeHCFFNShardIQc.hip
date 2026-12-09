@@ -18,7 +18,20 @@ const void* fastFullNativeHCFFNShardIQcFunction(const ResidentMoEFFNExecutionMas
         k.shared_gate_cb == 19u && k.shared_down_cb == 19u)
         return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<13u, 26u, 19u, false, false, 19u, 15u>);
 
-    if (k.gate_cb != k.up_cb || k.shared_gate_cb != k.shared_down_cb)
+    if (k.gate_cb != k.up_cb)
+        return nullptr;
+
+    if (k.shared_gate_cb == 8u && k.shared_down_cb == 19u)
+    {
+        if (k.gate_cb == 12u && k.down_cb == 26u)
+            return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<12u, 26u, 8u, false, false, 19u>);
+        if (k.gate_cb == 15u && k.down_cb == 26u)
+            return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<15u, 26u, 8u, false, false, 19u>);
+        if (k.gate_cb == 15u && k.down_cb == 4u)
+            return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<15u, 4u, 8u, false, false, 19u>);
+    }
+
+    if (k.shared_gate_cb != k.shared_down_cb)
         return nullptr;
 
 #define LLAMINAR_FAST_IQC(G, D, S) \
@@ -48,7 +61,20 @@ const void* fastFullNativeHCFFNShardIQcCompactFunction(const ResidentMoEFFNExecu
         k.shared_gate_cb == 19u && k.shared_down_cb == 19u)
         return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<13u, 26u, 19u, false, true, 19u, 15u>);
 
-    if (k.gate_cb != k.up_cb || k.shared_gate_cb != k.shared_down_cb)
+    if (k.gate_cb != k.up_cb)
+        return nullptr;
+
+    if (k.shared_gate_cb == 8u && k.shared_down_cb == 19u)
+    {
+        if (k.gate_cb == 12u && k.down_cb == 26u)
+            return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<12u, 26u, 8u, false, true, 19u>);
+        if (k.gate_cb == 15u && k.down_cb == 26u)
+            return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<15u, 26u, 8u, false, true, 19u>);
+        if (k.gate_cb == 15u && k.down_cb == 4u)
+            return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<15u, 4u, 8u, false, true, 19u>);
+    }
+
+    if (k.shared_gate_cb != k.shared_down_cb)
         return nullptr;
 
 #define LLAMINAR_FAST_IQC_COMPACT(G, D, S) \
@@ -78,7 +104,20 @@ const void* fastMappedFFNSuffixShardIQcFunction(const ResidentMoEFFNExecutionMas
         k.shared_gate_cb == 19u && k.shared_down_cb == 19u)
         return reinterpret_cast<const void*>(&fastMappedFFNSuffixKernel<13u, 26u, 19u, false, 19u, 15u>);
 
-    if (k.gate_cb != k.up_cb || k.shared_gate_cb != k.shared_down_cb)
+    if (k.gate_cb != k.up_cb)
+        return nullptr;
+
+    if (k.shared_gate_cb == 8u && k.shared_down_cb == 19u)
+    {
+        if (k.gate_cb == 12u && k.down_cb == 26u)
+            return reinterpret_cast<const void*>(&fastMappedFFNSuffixKernel<12u, 26u, 8u, false, 19u>);
+        if (k.gate_cb == 15u && k.down_cb == 26u)
+            return reinterpret_cast<const void*>(&fastMappedFFNSuffixKernel<15u, 26u, 8u, false, 19u>);
+        if (k.gate_cb == 15u && k.down_cb == 4u)
+            return reinterpret_cast<const void*>(&fastMappedFFNSuffixKernel<15u, 4u, 8u, false, 19u>);
+    }
+
+    if (k.shared_gate_cb != k.shared_down_cb)
         return nullptr;
 
 #define LLAMINAR_FAST_MAPPED_IQC(G, D, S) \

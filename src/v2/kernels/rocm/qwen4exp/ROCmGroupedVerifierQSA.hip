@@ -3,11 +3,15 @@
  * @brief Host dispatch and admission for persistent ROCm Grouped MTP Verifier QSA Pre/Post megakernels.
  */
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
 
@@ -66,6 +70,26 @@ namespace
     }
 } // namespace
 
+const void *resolveROCmGroupedVerifierQSAPreKernel(
+    const GroupedVerifierQSAPreInvocation &invocation,
+    bool &needs_iq,
+    bool &uses_compat) noexcept
+{
+    const void *fn = selectQSAPreKernel(invocation, needs_iq);
+    uses_compat = (fn == detail::getQSAPreVerifierKernelGen());
+    return fn;
+}
+
+const void *resolveROCmGroupedVerifierQSAPostKernel(
+    const GroupedVerifierQSAPostInvocation &invocation,
+    bool &needs_iq,
+    bool &uses_compat) noexcept
+{
+    const void *fn = selectQSAPostKernel(invocation, needs_iq);
+    uses_compat = (fn == detail::getQSAPostVerifierKernelGen());
+    return fn;
+}
+
 std::size_t groupedVerifierQSAPreScratchBytes(int row_capacity, int hidden, int low_rank) noexcept
 {
     return hcPrefixScratchBytes(row_capacity, hidden, low_rank);
@@ -102,6 +126,35 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     if (st != hipSuccess) return st;
 
     const bool uses_gen = (fn == detail::getQSAPreVerifierKernelGen());
+    if (uses_gen)
+    {
+        static std::atomic<bool> warned_qsa_pre_compat{false};
+        if (!warned_qsa_pre_compat.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN(
+                "ROCmGroupedVerifierQSA: entering guarded ShardGen Pre-Attention compatibility path "
+                "(hc_down/hc_up/wq/wk/wv=" +
+                std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
+                std::to_string(invocation.hc.hc_up.quantised.codebook_id) + "/" +
+                std::to_string(invocation.wq.quantised.codebook_id) + "/" +
+                std::to_string(invocation.wk.quantised.codebook_id) + "/" +
+                std::to_string(invocation.wv.quantised.codebook_id) +
+                "). Add a specialized grouped verifier QSA Pre shard for production performance.");
+        }
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks",
+            std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wq.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wk.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wv.quantised.codebook_id));
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph",
+            "rocm_grouped_verifier_qsa_compat_codebook_dispatches",
+            1.0,
+            "prepare_pre",
+            "ROCm:" + std::to_string(device_ordinal),
+            std::move(tags));
+    }
     const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
     int warp_size = 0;
@@ -235,6 +288,26 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     if (st != hipSuccess) return st;
 
     const bool uses_gen = (fn == detail::getQSAPostVerifierKernelGen());
+    if (uses_gen)
+    {
+        static std::atomic<bool> warned_qsa_post_compat{false};
+        if (!warned_qsa_post_compat.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN(
+                "ROCmGroupedVerifierQSA: entering guarded ShardGen Post-Attention compatibility path "
+                "(wo=" + std::to_string(invocation.wo.quantised.codebook_id) +
+                "). Add a specialized grouped verifier QSA Post shard for production performance.");
+        }
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebook", std::to_string(invocation.wo.quantised.codebook_id));
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph",
+            "rocm_grouped_verifier_qsa_compat_codebook_dispatches",
+            1.0,
+            "prepare_post",
+            "ROCm:" + std::to_string(device_ordinal),
+            std::move(tags));
+    }
     int launch_threads = uses_gen ? kThreads : 1024;
     bool use_densefa_m1_post = false;
     int cu_count = 0;

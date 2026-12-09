@@ -3,12 +3,17 @@
  * @brief Host dispatch and admission for the persistent ROCm Grouped MTP Verifier HC+FFN+MoE megakernel.
  */
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
 
@@ -168,6 +173,17 @@ namespace
     }
 } // namespace
 
+const void *resolveROCmGroupedVerifierHCFFNKernel(
+    const GroupedVerifierHCFFNInvocation &invocation,
+    int arch_major,
+    int warp_size,
+    int cu_count,
+    bool &needs_iq,
+    bool &uses_compat) noexcept
+{
+    return selectHCFFNVerifierKernel(invocation, arch_major, warp_size, cu_count, needs_iq, uses_compat);
+}
+
 std::size_t groupedVerifierHCFFNScratchBytes(
     int row_capacity,
     int hidden,
@@ -245,6 +261,40 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
     const void *fn = (st == hipSuccess && cu_count > 0)
         ? selectHCFFNVerifierKernel(invocation, arch_major, warp_size, cu_count, needs_iq, uses_compat)
         : nullptr;
+    if (fn && uses_compat)
+    {
+        static std::atomic<bool> warned_verifier_hcffn_compat{false};
+        if (!warned_verifier_hcffn_compat.exchange(true, std::memory_order_relaxed))
+        {
+            char gu_buf[24];
+            char dn_buf[24];
+            std::snprintf(gu_buf, sizeof(gu_buf), "0x%llx",
+                          static_cast<unsigned long long>(invocation.routed_gate_up_codebook_mask));
+            std::snprintf(dn_buf, sizeof(dn_buf), "0x%llx",
+                          static_cast<unsigned long long>(invocation.routed_down_codebook_mask));
+            LOG_WARN(
+                "ROCmGroupedVerifierHCFFN: entering guarded ShardGen compatibility path "
+                "(hc_down_cb=" + std::to_string(invocation.hc.hc_down.quantised.codebook_id) +
+                ", hc_up_cb=" + std::to_string(invocation.hc.hc_up.quantised.codebook_id) +
+                ", sh_gate_cb=" + std::to_string(invocation.shared_gate.quantised.codebook_id) +
+                ", sh_up_cb=" + std::to_string(invocation.shared_up.quantised.codebook_id) +
+                ", sh_down_cb=" + std::to_string(invocation.shared_down.quantised.codebook_id) +
+                ", gu_mask=" + std::string(gu_buf) +
+                ", dn_mask=" + std::string(dn_buf) +
+                "). Add a compile-time specialized verifier HCFFN shard for production performance.");
+        }
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("hc_down_cb", std::to_string(invocation.hc.hc_down.quantised.codebook_id));
+        tags.emplace("sh_gate_cb", std::to_string(invocation.shared_gate.quantised.codebook_id));
+        tags.emplace("sh_down_cb", std::to_string(invocation.shared_down.quantised.codebook_id));
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph",
+            "rocm_grouped_verifier_hcffn_compat_codebook_dispatches",
+            1.0,
+            "prepare",
+            "ROCm:" + std::to_string(device_ordinal),
+            std::move(tags));
+    }
     const int launch_threads = uses_compat ? kThreads : 1024;
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && fn && cu_count > 0)

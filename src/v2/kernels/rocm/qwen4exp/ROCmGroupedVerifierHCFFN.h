@@ -105,6 +105,20 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
         int routed_intermediate,
         int shared_intermediate) noexcept;
 
+    /**
+     * @brief Device-free pure host kernel selector shared by admission and unit tests.
+     *
+     * Resolves the exact compiled specialized (1024-thread Compact8 / HCFFN16 / M1Q8) or
+     * guarded compatibility-layer (`ShardGen`) kernel pointer without touching any GPU.
+     */
+    [[nodiscard]] const void *resolveROCmGroupedVerifierHCFFNKernel(
+        const GroupedVerifierHCFFNInvocation &invocation,
+        int arch_major,
+        int warp_size,
+        int cu_count,
+        bool &needs_iq,
+        bool &uses_compat) noexcept;
+
     /** @brief Validate, bind IQ tables, resolve occupancy-capped grid, and seal launch admission. */
     [[nodiscard]] hipError_t prepareROCmGroupedVerifierHCFFN(
         const GroupedVerifierHCFFNInvocation &invocation,

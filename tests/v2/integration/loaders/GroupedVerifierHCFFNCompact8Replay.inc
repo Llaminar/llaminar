@@ -423,5 +423,68 @@ namespace
             }, "gfx906", addresses.front().empty() ? std::span<const std::string_view>{} : std::span<const std::string_view>{addresses});
         }
     }
+
+    /**
+     * @test Focused Compact8 (`row_capacity <= 8`) captured-graph replay covering the HF UD-*
+     *       codebook closure tuples: UD-Q3_K_XL (`IQ2_S/Q5_0 + Sh Q6_K/Q8_0`), defensive
+     *       `Sh Q6_K/Q8_0` symmetry (`IQ3_XXS/Q2_0`, `IQ2_XXS/Q2_0`, `IQ2_XXS/IQ4_NL`),
+     *       UD-Q5_K_XL (`Q5_K/Q8_0`), and UD-Q6_K_XL (`Q6_K/Q8_0`), proving `!uses_general_compat_shard`
+     *       and 0-ULP strict bit-identity vs `HCFFN16`, serial `live = 1`, and reset replays.
+     */
+    TEST(FullNativeHCFFN, ROCmGroupedVerifierCompact8UDQuantSweepReplay)
+    {
+        struct Compact8Case
+        {
+            FullNativeHCFFNFamilyCase recipe;
+            int routed_width;
+        };
+        const std::array<Compact8Case, 6> cases{{
+            {{0, "Compact8_UDQ3KXL_IQ2S_DownQ5_0_ShQ6K_Q80", "IQ2_S", "Q5_0", "Q6_K", "Q8_0"}, 160},
+            {{0, "Compact8_Sym_IQ3XXS_DownQ2_0_ShQ6K_Q80", "IQ3_XXS", "Q2_0", "Q6_K", "Q8_0"}, 128},
+            {{0, "Compact8_Sym_IQ2XXS_DownQ2_0_ShQ6K_Q80", "IQ2_XXS", "Q2_0", "Q6_K", "Q8_0"}, 128},
+            {{0, "Compact8_Sym_IQ2XXS_DownIQ4NL_ShQ6K_Q80", "IQ2_XXS", "IQ4_NL", "Q6_K", "Q8_0"}, 160},
+            {{0, "Compact8_UDQ5KXL_Q5K_DownQ8_0_ShQ80", "Q5_K", "Q8_0", "Q8_0", nullptr}, 160},
+            {{0, "Compact8_UDQ6KXL_Q6K_DownQ8_0_ShQ80", "Q6_K", "Q8_0", "Q8_0", nullptr}, 160},
+        }};
+        for (const auto &entry : cases)
+        {
+            const auto &recipe = entry.recipe;
+            SCOPED_TRACE(recipe.name);
+            const OriginalFFNFixtureGeometry shape{
+                .hidden = 2560,
+                .routed = entry.routed_width,
+                .shared = 160,
+                .experts = 512,
+                .top_k = 10,
+                .router_source = OriginalFFNRouterSource::Dense,
+            };
+            const auto &gate = quantizedVerifierFormat(recipe.gate);
+            const auto &down = quantizedVerifierFormat(recipe.down);
+            const auto &shared = quantizedVerifierFormat(recipe.shared);
+            const auto &shared_down = recipe.shared_down ? quantizedVerifierFormat(recipe.shared_down) : shared;
+            requireQuantizedVerifierSourceShape(shared_down, shape.hidden, shape.shared);
+            requireQuantizedVerifierSourceShape(gate, shape.routed, shape.hidden);
+            requireQuantizedVerifierSourceShape(down, shape.hidden, shape.routed);
+            requireQuantizedVerifierSourceShape(shared, shape.shared, shape.hidden);
+            const auto sources = sourceFormats(OriginalSourceQualification::ResidentFFN);
+            const auto original = std::find_if(sources.begin(), sources.end(),
+                                               [&](const auto &s) { return s.type == gate.tensor_type; });
+            require(original != sources.end(), "Compact8 UD sweep replay source factory");
+            auto source = *original;
+            source.name = recipe.name;
+            source.down_quantized = &down;
+            source.shared_quantized = &shared;
+            if (recipe.shared_down) source.shared_down_quantized = &shared_down;
+            source.expected_native_layout_groups = 0;
+
+            const char *requested = std::getenv("LLAMINAR_TEST_RETAINED_HC_FFN_PCI");
+            const std::array<std::string_view, 1> addresses{requested ? requested : ""};
+            originalRankLocalReplay(DeviceType::ROCm, 1, [&](const auto &devices) {
+                proveOriginalFinalization(
+                    devices, false, OriginalSourceQualification::GroupedVerifierCompact8Replay, &source,
+                    LocalFFNProgram::Original, shape);
+            }, "gfx906", addresses.front().empty() ? std::span<const std::string_view>{} : std::span<const std::string_view>{addresses});
+        }
+    }
 } // namespace
 } // namespace llaminar2::test

@@ -59,6 +59,20 @@ if(TARGET v2_unit_rocm_fast_hcffn_codebook_dispatch)
     endif()
 endif()
 
+add_executable(v2_unit_rocm_grouped_verifier_codebook_dispatch
+    unit/moe/Test__ROCmGroupedVerifierCodebookDispatch.cpp)
+if(TARGET v2_unit_rocm_grouped_verifier_codebook_dispatch)
+    target_link_libraries(v2_unit_rocm_grouped_verifier_codebook_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    add_v2_test(V2_Unit_ROCmGroupedVerifierCodebookDispatch
+        COMMAND $<TARGET_FILE:v2_unit_rocm_grouped_verifier_codebook_dispatch>
+        LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;ROCm;MoE;NativeQuantised;MTP;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    if(TEST V2_Unit_ROCmGroupedVerifierCodebookDispatch)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_ROCmGroupedVerifierCodebookDispatch)
+    endif()
+endif()
+
 add_executable(v2_unit_rocm_retained_prefill_codebook_dispatch
     unit/moe/Test__ROCmRetainedPrefillCodebookDispatch.cpp)
 if(TARGET v2_unit_rocm_retained_prefill_codebook_dispatch)
@@ -159,6 +173,16 @@ if(TARGET v2_integration_moe_intermediate_ffn_finalization)
         ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
     if(TEST V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm)
+    endif()
+
+    add_v2_test(V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8UDQuantSweepReplay_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
+            --gtest_filter=FullNativeHCFFN.ROCmGroupedVerifierCompact8UDQuantSweepReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906"
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 180
+        ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
+    if(TEST V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8UDQuantSweepReplay_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8UDQuantSweepReplay_ROCm)
     endif()
 
     add_v2_test(V2_Integration_FullNativeHCFFN_GroupedQ8DownReplay_ROCm
