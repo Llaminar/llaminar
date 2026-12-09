@@ -1,8 +1,24 @@
 # DeepSeek-V4 prefill: status, engineering backlog and open decisions
 
-Status 2026-12-06, revision 4. Written by the ds-perf session (PCAI host, 2× H100 NVL, 2× Xeon Gold 6530).
-Measurements cite receipts under `~/ds-perf-findings/prefill-lane/receipts/` on the PCAI host; those receipts are
-host-local evidence, not repository files. Estimates and projections are labeled as such.
+## Dec 9 measured update
+
+**Use the [Dec 9 measurement dashboard](DEEPSEEK_V4_PREFILL_DEC09_DASHBOARD.md) for current evidence and priorities.**
+On stock M17 Release (`da70b7ff0`), explicit 4,096-row buckets and segments cut engine prefill from about
+5.13 to 4.34 s on the 4K-A ABBA and from 44.56 to 38.60 s in one 32K-A pair, at **+3,614 MiB sampled
+request peak per GPU**. Both stock bucket pairs matched all 129,280 terminal FP32 words on their respective
+fixed tapes. This does not qualify a default change or hosted use. The old **~18× seam inference is invalid**:
+historical TP2 compared b512/b4096 on `f924bd93`; hosted compared b512/b1024 on `304c4142`.
+
+Prioritize the resident **post-FFN**, then **ingress**, and track **long-context attention** as its late-chunk
+cost rises. Private router and shortlist candidates now have narrow real-request results, not shipping
+changes or fleet qualification. The owner-attested vLLM reference is client streaming TTFT, not Llaminar
+engine prefill; no matched cross-engine run or vLLM 32K point exists in this record.
+
+---
+
+**Historical record follows:** Dec 6, 2026, revision 4 (PCAI host, 2× H100 NVL, 2× Xeon Gold 6530), with later
+arithmetic-identity notes in §7. Old rankings, proposals and projected savings in §§1–6 are retained for
+context, not current measurements or a work order. Receipt names refer to host-local evidence, not repository files.
 
 **What changed in revision 2.**
 - Revision 1 (commit `0097f538c`) concluded that the prefill gap is mainly caused by project policy. That
@@ -61,33 +77,19 @@ Bracket totals in the same run: post-attention about 1.71 s, ingress 0.84 s, out
 
 ## 2a. External reference: vLLM on the same hardware
 
-Historical PCAI serving reference, supplied by the PCAI LLM serving session (receipts in `pcai-llm-serving`
-`.state/vision-vram/results/prodcombo/bench.json`). This is no new run.
+Historical PCAI vLLM 0.33 deployment reference, Nov 4–5; the serving owner inspected the original results.
+See the [dashboard](DEEPSEEK_V4_PREFILL_DEC09_DASHBOARD.md#external-reference) for the time boundary,
+reported model format, and archived configuration versus what was observed. This was not a new run.
 
-**Setup**
-- vLLM 0.33 "prodcombo", Nov 4–5, on 2× H100 NVL with TP2.
-- Native DeepSeek-V4-Flash-Vision-Exp safetensors, **FP8 weights**, MXFP4 routed experts, block-FP8 MoE
-  activations.
-- 4,096-token batch budget with chunked prefill. FP8 MLA KV cache. CUDA graphs (FULL_AND_PIECEWISE). FP8
-  indexer.
-- DSpark speculative decoding. No routed-expert CPU offload.
-
-**Requests.** Sequential, one at a time, warmed process, cold unique prefixes (0 cached tokens).
-
-| Input tokens | vLLM TTFT | ≈ input tok/s (input / TTFT) |
+| Actual input tokens | Client streaming TTFT | Reported cached tokens |
 |---:|---:|---:|
-| 4,325 | 0.414 s | ~10,400 |
-| 17,177 | 1.228 s | ~14,000 |
-| 68,687 | 4.687 s | ~14,700 |
+| 4,325 | 0.414 s | 0 |
+| 17,177 | 1.228 s | 0 |
+| 68,687 | 4.687 s | 0 |
 
-Decode is 217 tok/s with DSpark (27-token prompt, 1,024 output tokens).
-
-**Caveats.** This is not an engine-only ratio: the model representation differs (FP8 weights versus our BF16
-dense GGUF), and so do speculation, harness and expert residency. TTFT includes HTTP overhead. There is no
-measured 32K point.
-
-**Order of magnitude at 4K:** vLLM 0.41 s, Llaminar published 6.13 s (about 15×), newest diagnostic 3.69 s
-(about 9×).
+There is no measured 32K point. These are not matched to Llaminar's prefill or full-response timings.
+The historical 217 tok/s DSpark decode figure (27 input, 1,024 output) was a separate test, not the shape
+of the TTFT rows.
 
 ## 2. The five issues, reclassified
 
@@ -220,8 +222,9 @@ The follow-up already recommends this split. The numerical contract is not affec
 
 **Measured.**
 - 4,096-row chunks are about 1.2 s faster at 4K on the same build: 5.20 s → 3.99 s (`diag-phase-stamps-6ba6`).
-- 512-row and 4,096-row chunks give different final rows: at most 1.70e-4 on TP2 and 9.5e-6 hosted
-  (`roofline-exact-service-3ab/bucket-native-b4096`).
+- Historical terminal prefill differences: up to 1.70e-4 for TP2 **b512 vs b4096** on `f924bd93`;
+  up to 9.54e-6 for hosted **b512 vs b1024** on `304c4142`. Both saved teacher decode rows were equal
+  within each pair. The two comparisons do not control for topology.
 - The parameter exists: `--prefill-max-bucket-size`, `--moe-overlay-prefill-segment-rows`.
 
 **Correction.** `FixedKProjectionContract.h` promises that prompt bytes are independent of chunking and bucket
@@ -232,9 +235,13 @@ size. The difference is therefore a defect, not a rule to relax. Its cause is no
 2. the attention KV boundary between cached and in-chunk tokens;
 3. a schedule threshold that switches reduction order with row count.
 
-The 18× difference between TP2 and hosted points at a TP2-specific cause first.
+**Dec 9 correction.** The old ~18× comparison of maxima was not a topology control and does not implicate
+NCCL. The historical mismatch is real, but the first unequal intermediate is unknown. On stock M17, the
+4096-A and 32768-A CUDA TP2 tapes did not reproduce a terminal mismatch across the two bucket sizes; see
+[R24/R31 in the dashboard](DEEPSEEK_V4_PREFILL_DEC09_DASHBOARD.md#stock-m17-bucket-measurements).
 
-**Second blocker.** At 4,096-row chunks the hosted lane has only about 2.6 MB of modeled memory headroom.
+**Separate hosted concern.** The old ~2.6 MB headroom was a model estimate, not a b4096 hosted run or a
+current fit guarantee.
 
 ### Issue 5 — Accuracy gate
 
@@ -295,12 +302,13 @@ from a real accuracy loss, the failing cells stay on FP32 CUDA cores, whatever t
 | 12 | Roofline target not fully defined | Denominator incomplete (per-expert visits, causal overlap) | Agree the denominator. |
 | 13 | Six-target zero-spill rule on shared megakernels | H100-only paths compile as traps elsewhere | Fine as is; per-op kernels (Issue 3) would remove the shared register budget. |
 | 14 | GB10 (Spark) as development platform | Model is 151 GB against 128 GB per Spark; FP64 is weak; ARM CPU | Use for MoE kernels, integer-sliced dense (option C), the ARM lane and single-layer replays. Certify on H100. |
-| 15 | Attention and collectives not yet examined | About 0.5 s at 4K, more than vLLM's whole TTFT | Attribute and tune. The follow-up proposes last-layer row trimming. |
+| 15 | Attention and collectives (Dec 6 open) | Dec 9 traces separated their envelopes on TP2; see the dashboard. | Qualify long-context attention changes; do not compare a phase directly with vLLM TTFT. |
 | 16 | Hosted lane is the larger absolute gap | 83 s at 4K on `be959e9d6` against 6.13 s on TP2 | Needs its own plan; CPU expert service dominates. |
 
 ## 4. Odds, cost and benefit
 
-Benefits are for a 4K prompt on TP2 and are estimates unless marked measured.
+**Dec 6 planning estimates, not current targets.** Values are for a 4K prompt on TP2 and are estimates
+unless marked measured on the historical build. Do not combine them with the Dec 9 timings.
 
 | Step | Benefit | Cost | Odds | Rule change |
 |---|---|---|---|---|
@@ -314,9 +322,9 @@ Benefits are for a 4K prompt on TP2 and are estimates unless marked measured.
 | Attention attribution (15) | up to ~0.3 s | days | unknown | none |
 | BF16/FP8 dense or FP8 model format (1) | ~1.6 s minus what A–D deliver | weeks | low on the current panel | yes |
 
-Starting from the measured 6.13 s, the seam fix, a 2–3× routed speedup and option A would give about
-3.5–4.5 s at 4K with no rule change. Getting below that depends on the MoE and dense leaf results. The follow-up
-projects 0.75–0.95 s if all its paths hold.
+The Dec 6 plan combined a seam fix, a hypothetical routed speedup and option A. Those were proposed levers,
+not additive measured savings; neither that projection nor the follow-up’s aggregate estimate is a current
+request forecast.
 
 ## 5. Decisions requested from the project owner
 
@@ -330,7 +338,9 @@ projects 0.75–0.95 s if all its paths hold.
 6. **Targets (Issues 11, 12).** Adopt the PCAI vLLM deployment as reference and approve a same-prompt run.
 7. **Deferred: dense arithmetic (Issue 1).** Only if options A–D fall short.
 
-## 6. Suggested order of work
+## 6. Suggested order of work (Dec 6)
+
+For current priorities use the [Dec 9 dashboard](DEEPSEEK_V4_PREFILL_DEC09_DASHBOARD.md#issue-disposition-and-next-gates).
 
 1. Bisect the chunk seam, TP2 first.
 2. Start the larger panel in parallel. The CPU reference runs are slow, and step 5 needs the panel for most
@@ -699,7 +709,7 @@ contract through that path. Admitted-with-prefix-caching: NOT DETERMINED.
 
 - Follow-up with kernel-level proposals: [`DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md`](DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md)
 - Fixed-K contract: `src/v2/kernels/common/FixedKProjectionContract.h`
-- Lane notes on the PCAI host (`~/ds-perf-findings/prefill-lane/`): `PREFILL-HANDOFF-2026-12-06.md`,
+- Host-local historical notes and receipts: `PREFILL-HANDOFF-2026-12-06.md`,
   `STRUCTURAL-GAP.md`, `FIXED-K-OUTPUT-DESIGN.md`, `PREFILL-ROOFLINE-GOAL.md`, `HOSTED-PREFILL-EVIDENCE.md`,
   `fixed-k-panel-gate.json`
 - Published commits on `feat/deepseek-v4-flash-vision`: `fa47965ee`, `adb825d29`, `be959e9d6`
