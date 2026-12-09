@@ -2329,9 +2329,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 sb0 = (static_cast<std::uint32_t>(b0) + p1_up.sb_phase) >> 3u;
                 sb1_m = (static_cast<std::uint32_t>(b0 + 4) + p1_up.sb_phase) >> 3u;
                 const auto r_wm = fast_cb::makeSlcBufferRsrc(p1_up.mins);
-                raw_df0 = fast_cb::loadBufL1D16(r_wm, (sb0 * p1_up.n + col_u) << 1u);
+                raw_df0 = fast_cb::loadBufSlc16(r_wm, (sb0 * p1_up.n + col_u) << 1u);
                 if (sb1_m != sb0)
-                    raw_df1 = fast_cb::loadBufL1D16(r_wm, (sb1_m * p1_up.n + col_u) << 1u);
+                    raw_df1 = fast_cb::loadBufSlc16(r_wm, (sb1_m * p1_up.n + col_u) << 1u);
                 ld6(b0, w0A, q6p1A, sA);
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -2395,8 +2395,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 p0v = fast_cb::loadBufSlc4(r_wp, off);
                 qhv = fast_cb::loadBufSlc32(r_wp, off + 16u);
                 // With code_shift == 0, every 12-bit packed scale/min code starts at bit offset 0 or 4
-                // of byte `(lin * 12) >> 3`, fitting completely inside a 2-byte `loadBufL1D16` with zero over-read.
-                scw = fast_cb::loadBufL1D16(r_ws, (lin * 12u) >> 3u);
+                // of byte `(lin * 12) >> 3`, fitting completely inside a 2-byte `loadBufSlc16` with zero over-read.
+                scw = fast_cb::loadBufSlc16(r_ws, (lin * 12u) >> 3u);
             };
             uint4 w0A{}, w0B{};
             std::uint32_t qhA = 0u, qhB = 0u, raw_sb0 = 0u, raw_sb1 = 0u;
@@ -2407,9 +2407,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 sb0 = (static_cast<std::uint32_t>(b0) + p1_up.sb_phase) >> 3u;
                 sb1_m = (static_cast<std::uint32_t>(b0 + 4) + p1_up.sb_phase) >> 3u;
                 const auto r_wm = fast_cb::makeSlcBufferRsrc(p1_up.mins);
-                raw_sb0 = fast_cb::loadBufL1D32(r_wm, (sb0 * p1_up.n + col_u) << 2u);
+                raw_sb0 = fast_cb::loadBufSlc32(r_wm, (sb0 * p1_up.n + col_u) << 2u);
                 if (sb1_m != sb0)
-                    raw_sb1 = fast_cb::loadBufL1D32(r_wm, (sb1_m * p1_up.n + col_u) << 2u);
+                    raw_sb1 = fast_cb::loadBufSlc32(r_wm, (sb1_m * p1_up.n + col_u) << 2u);
                 ld5(b0, w0A, qhA, sA);
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -2923,17 +2923,17 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     const std::uint32_t zsb0 = (static_cast<std::uint32_t>(zb0) + up_z.sb_phase) >> 3u;
                     const std::uint32_t zsb1 = (static_cast<std::uint32_t>(zb0 + 4) + up_z.sb_phase) >> 3u;
                     const auto rwm = fast_cb::makeSlcBufferRsrc(up_z.mins);
-                    const std::uint16_t raw_zdf0 = fast_cb::loadBufL1D16(rwm, (zsb0 * 1536u + zcu) << 1u);
+                    const std::uint16_t raw_zdf0 = fast_cb::loadBufSlc16(rwm, (zsb0 * 1536u + zcu) << 1u);
                     const std::uint16_t raw_zdf1 = (zsb1 != zsb0)
-                        ? fast_cb::loadBufL1D16(rwm, (zsb1 * 1536u + zcu) << 1u)
+                        ? fast_cb::loadBufSlc16(rwm, (zsb1 * 1536u + zcu) << 1u)
                         : 0u;
                     float zdf0 = 0.0f, zdf1 = 0.0f;
                     auto ldz6 = [&](int bk, uint4 &p0v, uint2 &p1v, std::uint16_t &cw) __attribute__((always_inline)) {
                         const std::uint32_t lin = static_cast<std::uint32_t>(bk) * 1536u + zcu;
                         const std::uint32_t off = lin * 24u;
-                        p0v = fast_cb::loadBufL1D4(zrwp, off);
-                        p1v = fast_cb::loadBufL1D2(zrwp, off + 16u);
-                        const std::uint32_t sw = fast_cb::loadBufL1D32(zrws, (lin & ~1u) << 1u);
+                        p0v = fast_cb::loadBufSlc4(zrwp, off);
+                        p1v = fast_cb::loadBufSlc2(zrwp, off + 16u);
+                        const std::uint32_t sw = fast_cb::loadBufSlc32(zrws, (lin & ~1u) << 1u);
                         cw = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
                                         : static_cast<std::uint16_t>(sw & 0xFFFFu);
                     };
@@ -3414,8 +3414,106 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             std::int8_t *lds_q8 = nullptr;
             float2 *lds_meta = nullptr;
             stageActQ8Chunk1024(gdn_out_q8, gdn_out_meta, 0, live, Nz, lds_raw, lds_q8, lds_meta);
-            denseQuantisedProj1x16Compact8<OutCB>(
-                up_out, 16, c0, c1 - c0, live, Nz, lds_q8, lds_meta, decoder, lds_fold, st);
+            if constexpr (OutCB == 7)
+            {
+                if (__builtin_expect(up_out.is_sb != 0u && up_out.code_shift == 0u, 1))
+                {
+                    // All-3-blocks-in-flight Pipe=3 SLC Q5_K ssm_out (1 HBM2 RTT instead of 3 serial RTTs;
+                    // exact 0-ULP ascending K-partition fold matching denseQuantisedProj1x16Compact8<7>).
+                    constexpr int kBprOut = Nz >> 5;
+                    constexpr std::uint32_t kColsOut = static_cast<std::uint32_t>(H);
+                    const int chunk_n = c1 - c0;
+                    const std::uint32_t col_u = static_cast<std::uint32_t>(c0 + lane);
+                    const int b0 = __builtin_amdgcn_readfirstlane(wave * 3);
+                    const auto *lq8 = reinterpret_cast<const int4 *>(lds_q8);
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+                    if (lane < chunk_n)
+                    {
+                        const auto r_wp = fast_cb::makeSlcBufferRsrc(up_out.payload);
+                        const auto r_ws = fast_cb::makeSlcBufferRsrc(up_out.scales);
+                        const auto r_wm = fast_cb::makeSlcBufferRsrc(up_out.mins);
+                        const std::uint32_t sb0 = (static_cast<std::uint32_t>(b0) + up_out.sb_phase) >> 3u;
+                        const std::uint32_t sb1 = (static_cast<std::uint32_t>(b0 + 2) + up_out.sb_phase) >> 3u;
+                        const std::uint32_t rsb0 = fast_cb::loadBufSlc32(r_wm, (sb0 * kColsOut + col_u) << 2u);
+                        const std::uint32_t rsb1 = (sb1 != sb0)
+                            ? fast_cb::loadBufSlc32(r_wm, (sb1 * kColsOut + col_u) << 2u)
+                            : rsb0;
+                        auto ld5 = [&](int bk, uint4 &p0v, std::uint32_t &qhv, std::uint16_t &scw) __attribute__((always_inline)) {
+                            const std::uint32_t lin = static_cast<std::uint32_t>(bk) * kColsOut + col_u;
+                            const std::uint32_t off = lin * 20u;
+                            p0v = fast_cb::loadBufSlc4(r_wp, off);
+                            qhv = fast_cb::loadBufSlc32(r_wp, off + 16u);
+                            scw = fast_cb::loadBufSlc16(r_ws, (lin * 12u) >> 3u);
+                        };
+                        uint4 pA{}, pB{}, pC{};
+                        std::uint32_t qA = 0u, qB = 0u, qC = 0u;
+                        std::uint16_t sA = 0u, sB = 0u, sC = 0u;
+                        ld5(b0 + 0, pA, qA, sA);
+                        ld5(b0 + 1, pB, qB, sB);
+                        ld5(b0 + 2, pC, qC, sC);
+                        const float d0 = __half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb0 & 0xFFFFu)));
+                        const float dm0 = -__half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb0 >> 16u)));
+                        const float d1 = __half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb1 & 0xFFFFu)));
+                        const float dm1 = -__half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb1 >> 16u)));
+                        auto cs5 = [&](int bk, const uint4 &p0v, std::uint32_t qhv, std::uint16_t scw) __attribute__((always_inline)) {
+                            const std::int32_t w0 = static_cast<std::int32_t>((p0v.x & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast(qhv & 0xFu));
+                            const std::int32_t w1 = static_cast<std::int32_t>((p0v.y & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 4u) & 0xFu));
+                            const std::int32_t w2 = static_cast<std::int32_t>((p0v.z & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 8u) & 0xFu));
+                            const std::int32_t w3 = static_cast<std::int32_t>((p0v.w & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 12u) & 0xFu));
+                            const std::int32_t w4 = static_cast<std::int32_t>(((p0v.x >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 16u) & 0xFu));
+                            const std::int32_t w5 = static_cast<std::int32_t>(((p0v.y >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 20u) & 0xFu));
+                            const std::int32_t w6 = static_cast<std::int32_t>(((p0v.z >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 24u) & 0xFu));
+                            const std::int32_t w7 = static_cast<std::int32_t>(((p0v.w >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 28u) & 0xFu));
+                            const std::uint32_t lin = static_cast<std::uint32_t>(bk) * kColsOut + col_u;
+                            const std::uint32_t code = (static_cast<std::uint32_t>(scw) >> ((lin & 1u) << 2u)) & 0xFFFu;
+                            const bool in0 = (((static_cast<std::uint32_t>(bk) + up_out.sb_phase) >> 3u) == sb0);
+                            const float d = in0 ? d0 : d1;
+                            const float dm = in0 ? dm0 : dm1;
+                            const float s_lo = __fadd_rn(__half2float(__float2half_rn(d * static_cast<float>(code & 63u))), 0.0f);
+                            const float s_min = __fadd_rn(__half2float(__float2half_rn(dm * static_cast<float>((code >> 6u) & 63u))), 0.0f);
+                            gdn1024AccumQ5KFast8(bk, kBprOut, live, lq8, lds_meta,
+                                                 w0, w1, w2, w3, w4, w5, w6, w7, s_lo, s_min,
+                                                 a0, a1, a2, a3, a4, a5, a6, a7);
+                        };
+                        cs5(b0 + 0, pA, qA, sA);
+                        cs5(b0 + 1, pB, qB, sB);
+                        cs5(b0 + 2, pC, qC, sC);
+                        float *dst = lds_fold + wave * 64 + lane;
+                        if (0 < live) dst[0 * 1024] = a0;
+                        if (1 < live) dst[1 * 1024] = a1;
+                        if (2 < live) dst[2 * 1024] = a2;
+                        if (3 < live) dst[3 * 1024] = a3;
+                        if (4 < live) dst[4 * 1024] = a4;
+                        if (5 < live) dst[5 * 1024] = a5;
+                        if (6 < live) dst[6 * 1024] = a6;
+                        if (7 < live) dst[7 * 1024] = a7;
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    const int total_rc = live * chunk_n;
+                    if (tid < total_rc)
+                    {
+                        const int r = tid / chunk_n;
+                        const int cl = tid - r * chunk_n;
+                        const float *fp = lds_fold + r * 1024 + cl;
+                        float s = 0.0f;
+#pragma unroll
+                        for (int p = 0; p < 16; ++p)
+                            s = device_fp32_contract::add(s, fp[p * 64]);
+                        st(r, c0 + cl, s);
+                    }
+                }
+                else
+                {
+                    denseQuantisedProj1x16Compact8<OutCB>(
+                        up_out, 16, c0, c1 - c0, live, Nz, lds_q8, lds_meta, decoder, lds_fold, st);
+                }
+            }
+            else
+            {
+                denseQuantisedProj1x16Compact8<OutCB>(
+                    up_out, 16, c0, c1 - c0, live, Nz, lds_q8, lds_meta, decoder, lds_fold, st);
+            }
         }
 #else
         (void)inv;
@@ -3464,7 +3562,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
     /**
      * @brief Exact `1.00x`-HBM2 L1D-coalesced K-half block projection (`p_local = wave >> 1`, `r_half = wave & 1`)
      *        for `M <= 16`: adjacent waves `(2k, 2k+1)` fetch the identical weight block concurrently via L1D
-     *        (`loadBufL1D*`) and reuse it across rows `[0..7]` and `[8..15]` with only 8 accumulator VGPRs/wave.
+     *        (`loadBufSlc*`, L1D-cached / L2-bypass) and reuse it across rows `[0..7]` and `[8..15]` with only 8 accumulator VGPRs/wave.
      *
      * Supports `kNumBlocks == 5` (Phase 4 `QKV`/`Z1`, `bpr_lds = 40`, `kFoldStride = 64`) and
      * `kNumBlocks == 3` (Phase 7 `ssm_out`, `bpr_lds = 48`, `kFoldStride = 44`), across `Q8_0 (19)`,
@@ -3498,9 +3596,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         {
             auto ld8 = [&](int bk_g, uint4 &w0, uint4 &w1, std::uint16_t &sv) __attribute__((always_inline)) {
                 const std::uint32_t lin = static_cast<std::uint32_t>(bk_g) * up.n + col_u;
-                w0 = fast_cb::loadBufL1D4(r_wp, lin << 5u);
-                w1 = fast_cb::loadBufL1D4(r_wp, (lin << 5u) | 16u);
-                const std::uint32_t sw = fast_cb::loadBufL1D32(r_ws, (lin & ~1u) << 1u);
+                w0 = fast_cb::loadBufSlc4(r_wp, lin << 5u);
+                w1 = fast_cb::loadBufSlc4(r_wp, (lin << 5u) | 16u);
+                const std::uint32_t sw = fast_cb::loadBufSlc32(r_ws, (lin & ~1u) << 1u);
                 sv = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
                                 : static_cast<std::uint16_t>(sw & 0xFFFFu);
             };
@@ -3551,9 +3649,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             auto ld6 = [&](int bk_g, uint4 &p0v, uint2 &p1v, std::uint16_t &cw) __attribute__((always_inline)) {
                 const std::uint32_t lin = static_cast<std::uint32_t>(bk_g) * up.n + col_u;
                 const std::uint32_t off = lin * 24u;
-                p0v = fast_cb::loadBufL1D4(r_wp, off);
-                p1v = fast_cb::loadBufL1D2(r_wp, off + 16u);
-                const std::uint32_t sw = fast_cb::loadBufL1D32(r_ws, (lin & ~1u) << 1u);
+                p0v = fast_cb::loadBufSlc4(r_wp, off);
+                p1v = fast_cb::loadBufSlc2(r_wp, off + 16u);
+                const std::uint32_t sw = fast_cb::loadBufSlc32(r_ws, (lin & ~1u) << 1u);
                 cw = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
                                 : static_cast<std::uint16_t>(sw & 0xFFFFu);
             };
@@ -3566,9 +3664,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 sb0 = (static_cast<std::uint32_t>(b0_g) + up.sb_phase) >> 3u;
                 sb1_m = (static_cast<std::uint32_t>(b0_g + kNumBlocks - 1) + up.sb_phase) >> 3u;
                 const auto r_wm = fast_cb::makeSlcBufferRsrc(up.mins);
-                raw_df0 = fast_cb::loadBufL1D16(r_wm, (sb0 * up.n + col_u) << 1u);
+                raw_df0 = fast_cb::loadBufSlc16(r_wm, (sb0 * up.n + col_u) << 1u);
                 if (sb1_m != sb0)
-                    raw_df1 = fast_cb::loadBufL1D16(r_wm, (sb1_m * up.n + col_u) << 1u);
+                    raw_df1 = fast_cb::loadBufSlc16(r_wm, (sb1_m * up.n + col_u) << 1u);
                 ld6(b0_g, w0A, q6p1A, sA);
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -3633,9 +3731,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             auto ld5 = [&](int bk_g, uint4 &p0v, std::uint32_t &qhv, std::uint16_t &scw) __attribute__((always_inline)) {
                 const std::uint32_t lin = static_cast<std::uint32_t>(bk_g) * up.n + col_u;
                 const std::uint32_t off = lin * 20u;
-                p0v = fast_cb::loadBufL1D4(r_wp, off);
-                qhv = fast_cb::loadBufL1D32(r_wp, off + 16u);
-                scw = fast_cb::loadBufL1D16(r_ws, (lin * 12u) >> 3u);
+                p0v = fast_cb::loadBufSlc4(r_wp, off);
+                qhv = fast_cb::loadBufSlc32(r_wp, off + 16u);
+                scw = fast_cb::loadBufSlc16(r_ws, (lin * 12u) >> 3u);
             };
             uint4 w0A{}, w0B{};
             std::uint32_t qhA = 0u, qhB = 0u, raw_sb0 = 0u, raw_sb1 = 0u;
@@ -3646,9 +3744,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 sb0 = (static_cast<std::uint32_t>(b0_g) + up.sb_phase) >> 3u;
                 sb1_m = (static_cast<std::uint32_t>(b0_g + kNumBlocks - 1) + up.sb_phase) >> 3u;
                 const auto r_wm = fast_cb::makeSlcBufferRsrc(up.mins);
-                raw_sb0 = fast_cb::loadBufL1D32(r_wm, (sb0 * up.n + col_u) << 2u);
+                raw_sb0 = fast_cb::loadBufSlc32(r_wm, (sb0 * up.n + col_u) << 2u);
                 if (sb1_m != sb0)
-                    raw_sb1 = fast_cb::loadBufL1D32(r_wm, (sb1_m * up.n + col_u) << 2u);
+                    raw_sb1 = fast_cb::loadBufSlc32(r_wm, (sb1_m * up.n + col_u) << 2u);
                 ld5(b0_g, w0A, qhA, sA);
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -3865,9 +3963,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 {
                     auto ld = [&](int bk_g, uint4 &w0, uint4 &w1, std::uint16_t &sv) __attribute__((always_inline)) {
                         const std::uint32_t lin = static_cast<std::uint32_t>(bk_g) * 1536u + zcu;
-                        w0 = fast_cb::loadBufL1D4(zrwp, lin << 5u);
-                        w1 = fast_cb::loadBufL1D4(zrwp, (lin << 5u) | 16u);
-                        const std::uint32_t sw = fast_cb::loadBufL1D32(zrws, (lin & ~1u) << 1u);
+                        w0 = fast_cb::loadBufSlc4(zrwp, lin << 5u);
+                        w1 = fast_cb::loadBufSlc4(zrwp, (lin << 5u) | 16u);
+                        const std::uint32_t sw = fast_cb::loadBufSlc32(zrws, (lin & ~1u) << 1u);
                         sv = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
                                         : static_cast<std::uint16_t>(sw & 0xFFFFu);
                     };
@@ -3905,16 +4003,16 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     const std::uint32_t zsb0 = (static_cast<std::uint32_t>(zb0_g) + up_z.sb_phase) >> 3u;
                     const std::uint32_t zsb1 = (static_cast<std::uint32_t>(zb0_g + 4) + up_z.sb_phase) >> 3u;
                     const auto rwm = fast_cb::makeSlcBufferRsrc(up_z.mins);
-                    const std::uint16_t raw_zdf0 = fast_cb::loadBufL1D16(rwm, (zsb0 * 1536u + zcu) << 1u);
+                    const std::uint16_t raw_zdf0 = fast_cb::loadBufSlc16(rwm, (zsb0 * 1536u + zcu) << 1u);
                     const std::uint16_t raw_zdf1 = (zsb1 != zsb0)
-                        ? fast_cb::loadBufL1D16(rwm, (zsb1 * 1536u + zcu) << 1u)
+                        ? fast_cb::loadBufSlc16(rwm, (zsb1 * 1536u + zcu) << 1u)
                         : 0u;
                     auto ldz6 = [&](int bk_g, uint4 &p0v, uint2 &p1v, std::uint16_t &cw) __attribute__((always_inline)) {
                         const std::uint32_t lin = static_cast<std::uint32_t>(bk_g) * 1536u + zcu;
                         const std::uint32_t off = lin * 24u;
-                        p0v = fast_cb::loadBufL1D4(zrwp, off);
-                        p1v = fast_cb::loadBufL1D2(zrwp, off + 16u);
-                        const std::uint32_t sw = fast_cb::loadBufL1D32(zrws, (lin & ~1u) << 1u);
+                        p0v = fast_cb::loadBufSlc4(zrwp, off);
+                        p1v = fast_cb::loadBufSlc2(zrwp, off + 16u);
+                        const std::uint32_t sw = fast_cb::loadBufSlc32(zrws, (lin & ~1u) << 1u);
                         cw = (lin & 1u) ? static_cast<std::uint16_t>(sw >> 16u)
                                         : static_cast<std::uint16_t>(sw & 0xFFFFu);
                     };
