@@ -93,8 +93,17 @@ def verify_report(report, library, receipt):
 
 
 def disable_core():
-    """Retain the negative's exit/diagnostic without generating a core artifact."""
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    """Retain the negative's exit/diagnostic without generating a core artifact.
+
+    The limit is one byte, not zero. Linux ignores a zero RLIMIT_CORE when
+    kernel.core_pattern pipes to a crash handler (systemd-coredump, apport), so
+    every intentionally aborting replay would block on that handler; sixty such
+    children exceed the thirty second probe budget. A limit of exactly one is
+    the kernel's documented opt-out for piped handlers and is below the minimum
+    ELF core size for file patterns, so no artifact is produced either way. The
+    limit survives fork and exec, unlike PR_SET_DUMPABLE.
+    """
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
 
 
 def compile_report(args):
