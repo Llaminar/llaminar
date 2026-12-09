@@ -708,34 +708,23 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
     {
         const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
         const bool use_multi_cta = (select_rows <= 16) && (p.block_capacity >= 2048);
-        const bool aligned_k = (reinterpret_cast<std::uintptr_t>(p.pooled_keys) % 16 == 0);
-        const bool use_track56_prefill =
-            (!p.terminal_row_only) && (p.row_capacity > 16) && (p.block_capacity >= 2048) && aligned_k;
         if (use_multi_cta)
+        {
+            // Decode / grouped MTP (M <= 16, block_capacity >= 2048): FP16 interval + P-way parallel slices.
             cuda_sparse_detail::prepareQueryQ8Kernel<true><<<select_rows, 128, 0, stream>>>(p);
-        else
-            cuda_sparse_detail::prepareQueryQ8Kernel<false><<<select_rows, 128, 0, stream>>>(p);
-        checkLaunch();
-        if (p.terminal_row_only || p.row_capacity == 1)
-        {
-            const int grid_x = (p.block_capacity + 255) / 256;
-            cuda_sparse_detail::screenPoolsQ8SingleRow256<<<grid_x, 256, 0, stream>>>(p);
-        }
-        else if (p.row_capacity <= 32)
-        {
-            constexpr int KChunk = 128;
-            const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
-            cuda_sparse_detail::screenPoolsQ8Tiled16x16<KChunk><<<grid, 256, 0, stream>>>(p);
-        }
-        else
-        {
-            constexpr int KChunk = 256;
-            const dim3 grid((p.row_capacity + 31) / 32, (p.block_capacity + KChunk - 1) / KChunk);
-            cuda_sparse_detail::screenPoolsQ8Tiled32x32<KChunk><<<grid, 256, 0, stream>>>(p);
-        }
-        checkLaunch();
-        if (use_multi_cta)
-        {
+            checkLaunch();
+            if (p.terminal_row_only || p.row_capacity == 1)
+            {
+                const int grid_x = (p.block_capacity + 255) / 256;
+                cuda_sparse_detail::screenPoolsQ8SingleRow256<<<grid_x, 256, 0, stream>>>(p);
+            }
+            else
+            {
+                constexpr int KChunk = 128;
+                const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+                cuda_sparse_detail::screenPoolsQ8Tiled16x16<KChunk><<<grid, 256, 0, stream>>>(p);
+            }
+            checkLaunch();
             const int P = std::min(16, p.block_capacity / 1024);
             const int slice_cap = (p.block_capacity / P) & ~1;
             cuda_sparse_detail::histLo9MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
@@ -745,19 +734,16 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
             cuda_sparse_detail::mergeSlicesMultiCTAKernel<<<select_rows, 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
         }
-        else if (use_track56_prefill)
-        {
-            constexpr int RefineKChunk = 512;
-            cuda_sparse_detail::histLo9PrefillKernel<<<select_rows, 256, 0, stream>>>(p);
-            checkLaunch();
-            const dim3 refineGrid((p.row_capacity + 31) / 32, (p.block_capacity + RefineKChunk - 1) / RefineKChunk);
-            cuda_sparse_detail::refineActiveRowSparse32Kernel<RefineKChunk><<<refineGrid, 256, 0, stream>>>(p);
-            checkLaunch();
-            cuda_sparse_detail::selectRefinedSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
-            checkLaunch();
-        }
         else
         {
+            // Prefill (M > 16) and small block_capacity (< 2048): IMMA m16n8k32 BF16 interval +
+            // fused 1-CTA/row 2048-bin dual-cutoff (t_L, t_H) DefIn + dyn_tL exact refinement.
+            cuda_sparse_detail::prepareQueryQ8Kernel<false><<<select_rows, 128, 0, stream>>>(p);
+            checkLaunch();
+            constexpr int KChunk = 256;
+            const dim3 grid((select_rows + 31) / 32, (p.block_capacity + KChunk - 1) / KChunk);
+            cuda_sparse_detail::screenPoolsQ8Imma32x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+            checkLaunch();
             cuda_sparse_detail::refineAndSelectSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
             checkLaunch();
         }

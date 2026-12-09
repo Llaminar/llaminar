@@ -1069,19 +1069,22 @@ void selectedAttentionFP16Tiles(
  * @brief Dedicated SM80+ Tensor Core 1-row/CTA proven-sparse (`prefix_tokens >= 2051`) FP16 FA2 kernel.
  *
  * Mirrors ROCm's `selectedAttentionFP16PrefillFA2Sparse1Row` using native Ampere `mma.sync.aligned.m16n8k16`
- * for BOTH `QK^T` and `PV`:
- * - Grid: `dim3(numKvGroups, p.row_capacity, 1)`, Block: `128` threads (4 warps), `__launch_bounds__(128, 4)`.
+ * for BOTH `QK^T` and `PV` with full 128B cacheline coalescing and XOR-swizzled bank-conflict-free SMEM:
+ * - Grid: `dim3(numKvGroups, p.row_capacity, 1)`, Block: `128` threads (4 warps), `__launch_bounds__(128, 3)`.
  * - Shares every 64-token selected KV tile across all up to 12 sibling Q heads of one KV group (`1x` KV reads).
- * - Uses `cp.async` double-buffered `sK[2][64][20]` for `QK^T` and register-prefetched `sV[16][132]` with
- *   `ldmatrix.x4.trans` for `PV` (zero SMEM transpose, 19.3 KB SMEM -> 4 CTAs/SM, 0B spills).
+ * - Uses 4-stage 128B-wide `cp.async.cg` double-buffered XOR-swizzled `sK[2][64][8]` `uint4` (4 barriers/tile
+ *   vs 8) and `cp.async.cg` double-buffered XOR-swizzled `sV[2][16][32]` `uint4` with `ldmatrix.x4.trans`
+ *   (1 barrier/chunk vs 2, zero SMEM bank conflicts, **27,200 B SMEM** -> 3 CTAs/SM on SM86, 0B spills).
+ * - Full 64-bit `keyTokStride`/`valTokStride` addressing (`IMAD.WIDE`) supporting `> 4 GiB` banks and
+ *   asymmetric K/V strides.
  * - Overflow-safe no-cutoff local-max online softmax (`m_old - 64.0f` anchor clamp + `any_nz` ballot,
- *   passing the `-41` cold-tile witness `0x1ee6a405` and extreme cold tiles without NaN/Inf).
+ *   bit-identical `memcmp == 0` vs the prior 64B-K / register-staged-V implementation).
  * - Direct single-pass (`Parts = 1`) output with optional sigmoid gate and exact traffic observations
  *   (zero `gpu_partials` writes and zero `reduceAttentionPartitions` launch).
  * - Dynamic capture-safe guard: exits immediately when `r.prefix_tokens < QwenSparseSelected` so a single
  *   captured graph seamlessly transitions across short (`<=2051`) and long (`>2051`) contexts.
  */
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, 3)
 void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSparseAttention p)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1121,26 +1124,26 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
     struct alignas(16) SharedSoftmaxPhase
     {
         alignas(16) float sS[16][68];          // 0 .. 4,352 B
-        alignas(16) std::uint8_t pad[4096];    // 4,352 .. 8,448 B
-        alignas(16) half2 sP[16][36];          // 8,448 .. 10,752 B
+        alignas(16) std::uint8_t pad[12032];   // 4,352 .. 16,384 B
+        alignas(16) uint4 sP[16][8];           // 16,384 .. 18,432 B (XOR swizzled: col ^ (hi & 7))
     };
     struct alignas(16) SharedPVPhase
     {
-        alignas(16) half2 sV[16][132];         // 0 .. 8,448 B
-        alignas(16) half2 sP[16][36];          // 8,448 .. 10,752 B
+        alignas(16) uint4 sV[2][16][32];       // 0 .. 16,384 B (XOR swizzled: vec ^ (tok & 7))
+        alignas(16) uint4 sP[16][8];           // 16,384 .. 18,432 B
     };
     static_assert(offsetof(SharedSoftmaxPhase, sP) == offsetof(SharedPVPhase, sP),
                   "sP must stay disjoint from both sS and sV at identical byte offset");
 
-    __shared__ __align__(16) half2 sQ[16][132];  // 8,448 B
-    __shared__ int sPhys[BN];                    // 256 B
-    __shared__ float sM_old[16];                 // 64 B
-    __shared__ float sML[16][4];                 // 256 B
+    __shared__ __align__(16) uint4 sQ[16][32]; // 8,192 B (XOR swizzled: c4 ^ (hi & 7))
+    __shared__ int sPhys[BN];                  // 256 B
+    __shared__ float sM_old[16];               // 64 B
+    __shared__ float sML[16][4];               // 256 B
     __shared__ __align__(16) union
     {
-        struct { alignas(16) half2 sK[2][64][20]; } qk;  // 10,240 B
-        SharedSoftmaxPhase sm;                            // 10,752 B
-        SharedPVPhase pv;                                 // 10,752 B
+        struct { alignas(16) uint4 sK[2][64][8]; } qk; // 16,384 B (XOR swizzled: v8 ^ (tok & 7))
+        SharedSoftmaxPhase sm;                         // 18,432 B
+        SharedPVPhase pv;                              // 18,432 B
     } u;
 
     // Load 1..12 scaled Q heads (rows gSize..15 zeroed) and initialize online-softmax state.
@@ -1152,17 +1155,36 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
         sML[tid][2] = 1.0f;
         sML[tid][3] = 1.0f;
     }
-    for (int idx = tid; idx < 16 * 128; idx += 128)
+    const bool qAligned16 = (reinterpret_cast<std::uintptr_t>(p.query) & 15u) == 0u;
+#pragma unroll
+    for (int it = 0; it < 4; ++it)
     {
-        const int hi = idx >> 7;
-        const int pair = idx & 127;
-        half2 q = __float2half2_rn(0.0f);
+        const int idx = it * 128 + tid;
+        const int hi = idx >> 5;
+        const int c4 = idx & 31;
+        uint4 pk = make_uint4(0u, 0u, 0u, 0u);
         if (hi < gSize)
         {
-            const float* src = p.query + (std::size_t(row) * p.query_heads + (grpLo + hi)) * 256 + pair * 2;
-            q = __floats2half2_rn(src[0] * 0.0625f, src[1] * 0.0625f);
+            const float* src = p.query + (std::size_t(row) * p.query_heads + (grpLo + hi)) * 256 + c4 * 8;
+            auto* hp = reinterpret_cast<half2*>(&pk);
+            if (qAligned16)
+            {
+                const float4 a = *reinterpret_cast<const float4*>(src);
+                const float4 b = *reinterpret_cast<const float4*>(src + 4);
+                hp[0] = __floats2half2_rn(a.x * 0.0625f, a.y * 0.0625f);
+                hp[1] = __floats2half2_rn(a.z * 0.0625f, a.w * 0.0625f);
+                hp[2] = __floats2half2_rn(b.x * 0.0625f, b.y * 0.0625f);
+                hp[3] = __floats2half2_rn(b.z * 0.0625f, b.w * 0.0625f);
+            }
+            else
+            {
+                hp[0] = __floats2half2_rn(src[0] * 0.0625f, src[1] * 0.0625f);
+                hp[1] = __floats2half2_rn(src[2] * 0.0625f, src[3] * 0.0625f);
+                hp[2] = __floats2half2_rn(src[4] * 0.0625f, src[5] * 0.0625f);
+                hp[3] = __floats2half2_rn(src[6] * 0.0625f, src[7] * 0.0625f);
+            }
         }
-        sQ[hi][pair] = q;
+        sQ[hi][c4 ^ (hi & 7)] = pk;
     }
     __syncthreads();
 
@@ -1180,11 +1202,19 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
     float rowL[2] = {0.0f, 0.0f};
     const int r0 = lane >> 2;
     const int r1 = r0 + 8;
+    const int q_ar = lane & 15;
+    const int q_ac = lane >> 4;
+    const int k_br0 = warp * 16 + (lane & 7);
+    const int k_br1 = k_br0 + 8;
+    const int k_bc = (lane >> 3) & 1;
+    const int v_vr = lane & 15;
+    const int v_vc = lane >> 4;
 
 #pragma unroll 1
     for (int begin = 0; begin < total; begin += BN)
     {
         const int count = min(BN, total - begin);
+        const bool full = (count == BN);
         if (tid < BN)
         {
             if (tid < count)
@@ -1201,59 +1231,51 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
         }
         __syncthreads();
 
-        // --- Phase 1: QK^T = [16, 256] @ [64, 256]^T -> [16, 64] via mma.m16n8k16 ---
+        // --- Phase 1: QK^T = [16, 256] @ [64, 256]^T -> [16, 64] via 4 x 128B cp.async.cg stages ---
         float sc[2][4]{};
-        auto issueKChunk = [&](int buf, int dc) __attribute__((always_inline)) {
-            const std::size_t byteBase = std::size_t(dc) * 64u;
+        auto issueK128 = [&](int buf, int dc) __attribute__((always_inline)) {
+            const std::size_t byteBase = std::size_t(dc) * 128u;
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter)
+            for (int iter = 0; iter < 4; ++iter)
             {
                 const int idx = tid + iter * 128;
-                const int tok = idx >> 2;
-                const int vec4 = idx & 3;
-                half2* dst = &u.qk.sK[buf][tok][vec4 * 4];
-                if (tok < count)
+                const int tok = idx >> 3;
+                const int v8 = idx & 7;
+                uint4* dst = &u.qk.sK[buf][tok][v8 ^ (tok & 7)];
+                if (full || tok < count)
                 {
                     sparseCpAsync16(
                         dst,
-                        keyHeadBase + std::size_t(sPhys[tok]) * keyTokStride + byteBase + std::size_t(vec4) * 16u);
+                        keyHeadBase + std::size_t(sPhys[tok]) * keyTokStride + byteBase + std::size_t(v8) * 16u);
                 }
                 else
                 {
-                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                    *dst = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
             sparseCpAsyncCommit();
         };
 
-        issueKChunk(0, 0);
+        issueK128(0, 0);
         sparseCpAsyncWaitAll();
         __syncthreads();
 
-        const int q_ar = lane & 15;
-        const int q_ac_h2 = (lane >> 4) * 4;
-        const int k_br0 = warp * 16 + (lane & 7);
-        const int k_br1 = k_br0 + 8;
-        const int k_bc_h2 = ((lane >> 3) & 1) * 4;
-
 #pragma unroll 1
-        for (int dc = 0; dc < 8; ++dc)
+        for (int dc = 0; dc < 4; ++dc)
         {
             const int cur = dc & 1;
-            const int nxt = cur ^ 1;
-            if (dc + 1 < 8)
-                issueKChunk(nxt, dc + 1);
+            if (dc + 1 < 4)
+                issueK128(cur ^ 1, dc + 1);
 
 #pragma unroll
-            for (int kh = 0; kh < 2; ++kh)
+            for (int kh = 0; kh < 4; ++kh)
             {
-                const int kh_h2 = kh * 8;
                 const unsigned pq = static_cast<unsigned>(
-                    __cvta_generic_to_shared(&sQ[q_ar][dc * 16 + kh_h2 + q_ac_h2]));
+                    __cvta_generic_to_shared(&sQ[q_ar][(dc * 8 + kh * 2 + q_ac) ^ (q_ar & 7)]));
                 const unsigned pk0 = static_cast<unsigned>(
-                    __cvta_generic_to_shared(&u.qk.sK[cur][k_br0][kh_h2 + k_bc_h2]));
+                    __cvta_generic_to_shared(&u.qk.sK[cur][k_br0][(kh * 2 + k_bc) ^ (k_br0 & 7)]));
                 const unsigned pk1 = static_cast<unsigned>(
-                    __cvta_generic_to_shared(&u.qk.sK[cur][k_br1][kh_h2 + k_bc_h2]));
+                    __cvta_generic_to_shared(&u.qk.sK[cur][k_br1][(kh * 2 + k_bc) ^ (k_br1 & 7)]));
                 unsigned qf[4], kf0[2], kf1[2];
                 asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                              : "=r"(qf[0]), "=r"(qf[1]), "=r"(qf[2]), "=r"(qf[3]) : "r"(pq));
@@ -1273,7 +1295,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
                     : "r"(qf[0]), "r"(qf[1]), "r"(qf[2]), "r"(qf[3]), "r"(kf1[0]), "r"(kf1[1]));
             }
 
-            if (dc + 1 < 8)
+            if (dc + 1 < 4)
             {
                 sparseCpAsyncWaitAll();
                 __syncthreads();
@@ -1295,7 +1317,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
         }
         __syncthreads();
 
-        // --- Phase 2: Exact no-cutoff local-max online softmax (4 warps x 3 heads) ---
+        // --- Phase 2: Exact no-cutoff local-max online softmax -> XOR-swizzled sP[16][8] uint4 ---
         {
             const int t0 = lane * 2;
             const int t1 = t0 + 1;
@@ -1306,8 +1328,8 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
                 half2 packed = __float2half2_rn(0.0f);
                 if (hi < gSize)
                 {
-                    const float v0 = (t0 < count) ? u.sm.sS[hi][t0] : -INFINITY;
-                    const float v1 = (t1 < count) ? u.sm.sS[hi][t1] : -INFINITY;
+                    const float v0 = (full || t0 < count) ? u.sm.sS[hi][t0] : -INFINITY;
+                    const float v1 = (full || t1 < count) ? u.sm.sS[hi][t1] : -INFINITY;
                     float tm = fmaxf(v0, v1);
 #pragma unroll
                     for (int d = 16; d > 0; d >>= 1)
@@ -1316,8 +1338,8 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
                     if (isfinite(m_old) && tm < m_old)
                     {
                         const float eff_tm = fmaxf(tm, m_old - 64.0f);
-                        const float e0 = (t0 < count) ? expf(v0 - eff_tm) : 0.0f;
-                        const float e1 = (t1 < count) ? expf(v1 - eff_tm) : 0.0f;
+                        const float e0 = (full || t0 < count) ? expf(v0 - eff_tm) : 0.0f;
+                        const float e1 = (full || t1 < count) ? expf(v1 - eff_tm) : 0.0f;
                         const half h0 = __float2half_rn(e0);
                         const half h1 = __float2half_rn(e1);
                         packed = __halves2half2(h0, h1);
@@ -1348,8 +1370,8 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
                     }
                     else
                     {
-                        const float e0 = (t0 < count) ? expf(v0 - tm) : 0.0f;
-                        const float e1 = (t1 < count) ? expf(v1 - tm) : 0.0f;
+                        const float e0 = (full || t0 < count) ? expf(v0 - tm) : 0.0f;
+                        const float e1 = (full || t1 < count) ? expf(v1 - tm) : 0.0f;
                         packed = __floats2half2_rn(e0, e1);
                         float td = e0 + e1;
 #pragma unroll
@@ -1372,45 +1394,38 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
                     sML[hi][2] = 1.0f;
                     sML[hi][3] = 1.0f;
                 }
-                u.sm.sP[hi][lane] = packed;
+                reinterpret_cast<half2*>(&u.sm.sP[hi][(lane >> 2) ^ (hi & 7)])[lane & 3] = packed;
             }
-            u.sm.sP[12 + warp][lane] = __float2half2_rn(0.0f);
+            reinterpret_cast<half2*>(&u.sm.sP[12 + warp][(lane >> 2) ^ ((12 + warp) & 7)])[lane & 3] =
+                __float2half2_rn(0.0f);
         }
         __syncthreads();
 
-        // --- Phase 3: PV = [16, 64] @ [64, 256] -> O[16, 256] via mma.m16n8k16 + ldmatrix.trans ---
-        uint4 vp[4];
-        auto issueVChunk = [&](int tc) __attribute__((always_inline)) {
+        // --- Phase 3: PV = [16, 64] @ [64, 256] via cp.async.cg double-buffered XOR-swizzled sV ---
+        auto issueV = [&](int buf, int tc) __attribute__((always_inline)) {
 #pragma unroll
             for (int iter = 0; iter < 4; ++iter)
             {
                 const int idx = tid + iter * 128;
                 const int tok = idx >> 5;
                 const int vec = idx & 31;
-                if (tc + tok < count)
+                uint4* dst = &u.pv.sV[buf][tok][vec ^ (tok & 7)];
+                if (full || tc + tok < count)
                 {
-                    vp[iter] = *reinterpret_cast<const uint4*>(
+                    sparseCpAsync16(
+                        dst,
                         valHeadBase + std::size_t(sPhys[tc + tok]) * valTokStride + std::size_t(vec) * 16u);
                 }
                 else
                 {
-                    vp[iter] = make_uint4(0u, 0u, 0u, 0u);
+                    *dst = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
-        };
-        auto stageVChunk = [&]() __attribute__((always_inline)) {
-#pragma unroll
-            for (int iter = 0; iter < 4; ++iter)
-            {
-                const int idx = tid + iter * 128;
-                const int tok = idx >> 5;
-                const int vec = idx & 31;
-                *reinterpret_cast<uint4*>(&u.pv.sV[tok][vec * 4]) = vp[iter];
-            }
+            sparseCpAsyncCommit();
         };
 
-        // Issue V(0) global loads overlapped with O[8][4] online rescale!
-        issueVChunk(0);
+        // Issue V(0) async loads overlapped with O[8][4] online rescale.
+        issueV(0, 0);
 #pragma unroll
         for (int ri = 0; ri < 2; ++ri)
         {
@@ -1454,19 +1469,19 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
                 }
             }
         }
-        stageVChunk();
+        sparseCpAsyncWaitAll();
         __syncthreads();
 
-        const int v_vr = lane & 15;
-        const int v_vc_off_h2 = (lane >> 4) * 4;
+        int vi = 0;
 #pragma unroll 1
-        for (int tc = 0; tc < count; tc += 16)
+        for (int tc = 0; tc < count; tc += 16, ++vi)
         {
+            const int cur = vi & 1;
             if (tc + 16 < count)
-                issueVChunk(tc + 16);
+                issueV(cur ^ 1, tc + 16);
 
             const unsigned pp = static_cast<unsigned>(
-                __cvta_generic_to_shared(&u.pv.sP[q_ar][(tc >> 1) + q_ac_h2]));
+                __cvta_generic_to_shared(&u.pv.sP[q_ar][((tc >> 3) + q_ac) ^ (q_ar & 7)]));
             unsigned pf[4];
             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                          : "=r"(pf[0]), "=r"(pf[1]), "=r"(pf[2]), "=r"(pf[3]) : "r"(pp));
@@ -1474,9 +1489,9 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
 #pragma unroll
             for (int pair = 0; pair < 4; ++pair)
             {
-                const int n0_h2 = warp * 32 + pair * 8;
+                const int col = warp * 8 + pair * 2 + v_vc;
                 const unsigned pv_addr = static_cast<unsigned>(
-                    __cvta_generic_to_shared(&u.pv.sV[v_vr][n0_h2 + v_vc_off_h2]));
+                    __cvta_generic_to_shared(&u.pv.sV[cur][v_vr][col ^ (v_vr & 7)]));
                 unsigned vf[4];
                 asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                              : "=r"(vf[0]), "=r"(vf[1]), "=r"(vf[2]), "=r"(vf[3]) : "r"(pv_addr));
@@ -1496,8 +1511,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
 
             if (tc + 16 < count)
             {
-                __syncthreads();
-                stageVChunk();
+                sparseCpAsyncWaitAll();
                 __syncthreads();
             }
         }
