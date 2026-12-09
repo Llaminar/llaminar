@@ -1032,17 +1032,195 @@ void proveStaticPreparation(DeviceId first)
     }
 }
 
+/**
+ * @brief Real-GPU proof of Q2_0 K32 [160x4] static preparation and bit-exact VNNI repack.
+ *
+ * Exercises all four F=640 TP=4 shards ([0,160), [160,160), [320,160), [480,160))
+ * through BoundedGPUExpertSource -> WeightManager::prepareWeightsForDevice ->
+ * LoadOrchestrator -> DeviceLoadPipeline -> repack_q2_0_to_vnni ->
+ * ExpertGemmRegistry::registerStaticProjection -> acquireStaticProjectionLayer,
+ * asserting every device payload byte and scale word matches the whole-K=640 GPU oracle.
+ */
+void proveStaticQ2_0K32Preparation(DeviceId device)
+{
+    auto *backend = getBackendFor(device);
+    ASSERT_NE(backend, nullptr);
+    ASSERT_GE(backend->deviceCount(), device.ordinal + 1);
+    const auto all_formats = formats();
+    const auto q2_it = std::find_if(all_formats.begin(), all_formats.end(),
+        [](const Format &f) { return f.type == TensorType::Q2_0; });
+    ASSERT_NE(q2_it, all_formats.end());
+    const auto &format = *q2_it;
+    const auto *metadata = native_quantised_formats::forQuantType(format.name);
+    ASSERT_NE(metadata, nullptr);
+
+    constexpr MoEExpertProjectionOwnership::Geometry geometry{8, 256, 640};
+    const std::vector<MoEExpertProjectionOwnership::IntermediateInterval> intervals{
+        {0, 160}, {160, 160}, {320, 160}, {480, 160}};
+    PlanningGGUFFixture file(true, false, PlanningGGUFFixture::sourceType(format.type), 640);
+    const auto complete = MoEExpertProjectionOwnership::completeExperts(geometry);
+    std::array<std::shared_ptr<TensorBase>, 3> original;
+    std::array<GpuPreparedGemm, 3> whole_oracles;
+    for (size_t role = 0; role < kRoles.size(); ++role)
+    {
+        const auto shape = complete.projection(kRoles[role]);
+        original[role] = format.create({size_t(geometry.experts * shape.rows), size_t(shape.columns)}, 6100 + role);
+        file.writePayload(kNames[role], 0, {static_cast<const uint8_t *>(original[role]->raw_data()),
+            original[role]->size_bytes()});
+        whole_oracles[role] = makeGpuPreparedGemm(original[role].get(), device);
+    }
+
+    const std::array<size_t, 4> expected_cover_start{0, 128, 320, 448};
+    const std::array<int, 4> expected_first_col{0, 32, 0, 32};
+    ScopedGPUStream observation_stream(device);
+    for (int participant = 0; participant < 4; ++participant)
+    {
+        SCOPED_TRACE(::testing::Message() << device.to_string() << " Q2_0 shard=" << participant);
+        const auto ownership = MoEExpertProjectionOwnership::withinExpertIntermediateSlices(
+            geometry, participant, intervals);
+        std::optional<ExpertGemmRegistry::StaticProjectionLayer> retained;
+        std::shared_ptr<PhysicalMemoryAuthority> authority;
+        size_t planned_bytes = 0;
+        {
+            MockMPIContext mpi;
+            TensorFactory factory(mpi);
+            ModelLoader loader(&factory);
+            ASSERT_TRUE(loader.loadModel(file.path()));
+            WeightManager manager(loader);
+            auto store = std::make_shared<PreparedWeightStore>(ModelContextId{8155});
+            manager.setPreparedWeightStore(store);
+            const auto parents = manager.materialize(staticProjectionPlan(ownership, device));
+            const auto frozen = parents.projectedExpertMatrices();
+            ASSERT_EQ(frozen.bindings().size(), size_t(geometry.experts * 3));
+
+            size_t max_raw = 0;
+            for (size_t role = 0; role < kRoles.size(); ++role)
+            {
+                const auto shape = ownership.projection(kRoles[role]);
+                planned_bytes += size_t(geometry.experts) * resolveExpertPreparedProjectionMemoryGeometry(
+                    shape.rows, shape.columns, format.identity,
+                    GPUPreparedWeightPoolLayout::SourceNative).gpu_live_bytes;
+                const auto *source = dynamic_cast<const BoundedGPUExpertSource *>(parents.bindings()[role].tensor);
+                ASSERT_NE(source, nullptr);
+                max_raw = std::max(max_raw, source->sourceBytes());
+                if (kRoles[role] == WeightRole::MoEExpertDown)
+                {
+                    ASSERT_TRUE(source->columns().has_value());
+                    EXPECT_EQ(source->columns()->sourceColumns(), 192);
+                    EXPECT_EQ(source->columns()->firstColumn(), expected_first_col[participant]);
+                    EXPECT_EQ(source->columns()->columns(), 160);
+                    EXPECT_EQ(source->sourceBytes(), size_t(geometry.experts) * 256u * 3u * sizeof(Q2_0Block));
+                }
+            }
+
+            const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
+                .total_bytes = 256u << 20, .admission_available_bytes = 256u << 20};
+            const PhysicalMemoryResource host{.world_rank = 0, .device = DeviceId::cpu(),
+                .total_bytes = 256u << 20, .admission_available_bytes = 256u << 20};
+            const auto staging = resolveGPUWeightLoadMemoryGeometry(max_raw, configuredGPUWeightLoadMemoryPolicy());
+            PhysicalMemoryPlanBuilder builder;
+            builder.add(resource, PhysicalMemoryOwner::RoutedExpertWeights, planned_bytes)
+                .add(resource, PhysicalMemoryOwner::WeightLoadStaging, staging.staging_bytes)
+                .add(host, PhysicalMemoryOwner::WeightLoadStaging, staging.host_staging_bytes);
+            authority = std::make_shared<PhysicalMemoryAuthority>(
+                std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+            manager.installPhysicalMemoryAuthority(authority);
+
+            ASSERT_TRUE(manager.prepareWeightsForDevice(frozen, device));
+            const auto scope = ExpertGemmRegistry::staticProjectionScope(frozen.bindings().front());
+            retained = manager.expertGemmRegistry().acquireStaticProjectionLayer(scope, ownership, frozen.bindings());
+            ASSERT_TRUE(retained.has_value());
+            ASSERT_EQ(retained->experts.size(), size_t(geometry.experts));
+
+            for (const auto &binding : frozen.bindings())
+            {
+                const size_t role = binding.identity.role == kRoles[0] ? 0 : binding.identity.role == kRoles[1] ? 1 : 2;
+                const auto shape = ownership.projection(binding.identity.role);
+                const auto *bounded = dynamic_cast<const BoundedGPUExpertSource *>(binding.tensor);
+                ASSERT_NE(bounded, nullptr);
+                if (role == 2)
+                {
+                    EXPECT_EQ(bounded->matrixSource().range.first_column, expected_cover_start[participant]);
+                    EXPECT_EQ(bounded->matrixSource().range.columns, 192u);
+                }
+                const auto &triplet = retained->experts[binding.identity.expert];
+                auto engine = role == 0 ? triplet.gate : role == 1 ? triplet.up : triplet.down;
+                ASSERT_NE(engine, nullptr);
+                DeviceNativeQuantisedMatrixDesc actual{};
+                ASSERT_TRUE(engine->exportNativeQuantisedMatrixDesc(actual));
+                EXPECT_EQ(actual.n, shape.rows);
+                EXPECT_EQ(actual.k, shape.columns);
+                EXPECT_EQ(actual.blocks_per_row, static_cast<uint32_t>(shape.columns / 32));
+                EXPECT_TRUE(actual.source_identity_present);
+                EXPECT_EQ(actual.source_codebook_id, kNativeQuantisedQ2_0Codebook);
+                EXPECT_FALSE(actual.source_is_superblock);
+
+                DeviceNativeQuantisedMatrixDesc oracle{};
+                ASSERT_TRUE(whole_oracles[role].kernel->exportNativeQuantisedMatrixDesc(oracle));
+                const size_t oracle_rows = size_t(geometry.experts) * size_t(shape.source_rows);
+                const size_t oracle_blocks = size_t(shape.source_columns / 32);
+                const size_t first_block = size_t(shape.first_column / 32);
+                const size_t local_blocks = size_t(shape.columns / 32);
+                const size_t row_base = size_t(binding.identity.expert) * size_t(shape.source_rows) + size_t(shape.first_row);
+
+                const auto act_payload = download(device, observation_stream.get(), actual.payload,
+                    local_blocks * size_t(shape.rows) * metadata->payload_bytes);
+                const auto exp_payload = download(device, observation_stream.get(), oracle.payload,
+                    oracle_blocks * oracle_rows * metadata->payload_bytes);
+                const size_t scale_bytes = nativeQuantisedScalePlaneBytes(kNativeQuantisedQ2_0Codebook);
+                const auto act_scales = download(device, observation_stream.get(), actual.scales,
+                    local_blocks * size_t(shape.rows) * scale_bytes);
+                const auto exp_scales = download(device, observation_stream.get(), oracle.scales,
+                    oracle_blocks * oracle_rows * scale_bytes);
+                ASSERT_TRUE(backend->synchronizeStream(observation_stream.get(), device.ordinal));
+
+                for (size_t b = 0; b < local_blocks; ++b)
+                {
+                    ASSERT_EQ(std::memcmp(
+                        act_payload.data() + b * size_t(shape.rows) * metadata->payload_bytes,
+                        exp_payload.data() + ((first_block + b) * oracle_rows + row_base) * metadata->payload_bytes,
+                        size_t(shape.rows) * metadata->payload_bytes), 0)
+                        << "role=" << role << " expert=" << binding.identity.expert << " b=" << b;
+                    ASSERT_EQ(std::memcmp(
+                        act_scales.data() + b * size_t(shape.rows) * scale_bytes,
+                        exp_scales.data() + ((first_block + b) * oracle_rows + row_base) * scale_bytes,
+                        size_t(shape.rows) * scale_bytes), 0)
+                        << "role=" << role << " expert=" << binding.identity.expert << " b=" << b;
+                }
+            }
+            manager.expertGemmRegistry().clear();
+            store->clear();
+        }
+        bool found = false;
+        for (const auto &line : authority->rankAttestation())
+            if (line.identity.device == device && line.owner == PhysicalMemoryOwner::RoutedExpertWeights)
+            {
+                found = true;
+                EXPECT_LE(line.materialized_new_bytes, planned_bytes);
+                EXPECT_GT(line.materialized_new_bytes, 0u);
+            }
+        EXPECT_TRUE(found);
+        retained.reset();
+        for (const auto &line : authority->rankAttestation())
+            EXPECT_EQ(line.materialized_new_bytes, 0u);
+    }
+}
+
 #ifdef HAVE_CUDA
 /** @test All model expert formats retain exact CUDA planes and allocation bounds. */
 TEST(MoEProjectionPreparationGPU, CUDA) { prove(DeviceId::cuda(0)); }
 /** @test Actual CUDA static original-source preparation and acquired GEMM retirement. */
-TEST(StaticExpertProjectionPreparationGPU, CUDA) { proveStaticPreparation(DeviceId::cuda(0)); }
+TEST(StaticExpertProjectionPreparationGPU, CUDA) { proveStaticPreparation(DeviceId::cuda(0)); proveStaticQ2_0K32Preparation(DeviceId::cuda(0)); }
+/** @test Single-GPU CUDA proof of Q2_0 K32 [160x4] static preparation and VNNI repack. */
+TEST(StaticExpertProjectionPreparationQ2_0K32, CUDA) { proveStaticQ2_0K32Preparation(DeviceId::cuda(0)); }
 #endif
 #ifdef HAVE_ROCM
 /** @test ROCm consumes the same source ownership and canonical memory geometry. */
 TEST(MoEProjectionPreparationGPU, ROCm) { prove(DeviceId::rocm(0)); }
 /** @test Actual ROCm static preparation uses the identical original N/K/E contract. */
-TEST(StaticExpertProjectionPreparationGPU, ROCm) { proveStaticPreparation(DeviceId::rocm(0)); }
+TEST(StaticExpertProjectionPreparationGPU, ROCm) { proveStaticPreparation(DeviceId::rocm(0)); proveStaticQ2_0K32Preparation(DeviceId::rocm(0)); }
+/** @test Single-GPU ROCm proof of Q2_0 K32 [160x4] static preparation and VNNI repack. */
+TEST(StaticExpertProjectionPreparationQ2_0K32, ROCm) { proveStaticQ2_0K32Preparation(DeviceId::rocm(0)); }
 #endif
 } // namespace
 } // namespace llaminar2::test

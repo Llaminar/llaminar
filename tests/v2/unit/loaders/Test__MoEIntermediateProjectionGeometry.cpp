@@ -18,8 +18,11 @@
 #include "kernels/cpu/gemm/CPUPreparedWeightWriter.h"
 #include "kernels/cpu/gemm/CPUWeightPreparationMemory.h"
 #include "loaders/BoundedGPUExpertSource.h"
+#include "loaders/ModelLoader.h"
+#include "loaders/WeightManager.h"
 #include "loaders/WeightPlan.h"
 #include "mocks/MockBackend.h"
+#include "mocks/MockMPIContext.h"
 #include "execution/moe/DeviceMoEExpertDescriptorBuilder.h"
 #include "loaders/MoEExpertSourceView.h"
 #include "loaders/ExpertGemmRegistry.h"
@@ -28,8 +31,10 @@
 #include "planning/PlanningForwardWeightWork.h"
 #include "planning/WeightShardGeometry.h"
 #include "tensors/NativeWeightSourceRange.h"
+#include "tensors/TensorFactory.h"
 #include "tensors/Tensors.h"
 #include "tensors/TensorKernels.h"
+#include "utils/PlanningGGUFFixture.h"
 #include "utils/QuantizedVerifierFormats.h"
 
 #include <gtest/gtest.h>
@@ -674,6 +679,165 @@ TEST(MoEIntermediateProjectionGeometry, Q2_0PreparedK32IntermediateShardingBalan
                         << "shard=" << p << " chunk=" << c << " block=" << b;
                 }
             }
+        }
+    }
+}
+
+TEST(MoEIntermediateProjectionGeometry, Q2_0BoundedGPUExpertSourceStaticRegistryValidatesMinimalK32Cover)
+{
+    /** @brief Metadata-only Q2_0 engine exposing exact prepared dimensions/identity without GPU memory. */
+    class MockQ2_0PreparedEngine final : public ITensorGemm
+    {
+    public:
+        MockQ2_0PreparedEngine(int n, int k) : n_(n), k_(k) {}
+        bool weights_converted() const override { return true; }
+        int get_n() const override { return n_; }
+        int get_k() const override { return k_; }
+        bool exportNativeQuantisedMatrixDesc(DeviceNativeQuantisedMatrixDesc &out) override
+        {
+            out = {};
+            out.n = n_;
+            out.k = k_;
+            out.blocks_per_row = static_cast<uint32_t>(k_ / 32);
+            out.allocation_payload_bytes_per_block = 8;
+            out.codebook_id = kNativeQuantisedQ2_0Codebook;
+            out.payload = reinterpret_cast<const uint8_t *>(uintptr_t{0x1000});
+            out.scales = reinterpret_cast<const void *>(uintptr_t{0x2000});
+            out.source_identity_present = 1;
+            out.source_codebook_id = kNativeQuantisedQ2_0Codebook;
+            out.source_is_superblock = 0;
+            return true;
+        }
+        bool exportNativeQuantisedSourceIdentity(NativeQuantisedSourceIdentity &out) const override
+        {
+            out = {.codebook_id = kNativeQuantisedQ2_0Codebook, .is_superblock = false, .present = true};
+            return true;
+        }
+        bool supports_device(int) const override { return true; }
+        bool multiply_tensor(const TensorBase *, TensorBase *, int, int, int,
+            bool, float, float, const TensorBase *, const IMPIContext *, int,
+            DeviceWorkspaceManager *, int) override { return false; }
+    private:
+        int n_;
+        int k_;
+    };
+
+    constexpr Ownership::Geometry geometry{8, 256, 640};
+    constexpr std::array<WeightRole, 3> roles{
+        WeightRole::MoEExpertGate, WeightRole::MoEExpertUp, WeightRole::MoEExpertDown};
+    constexpr std::array<const char *, 3> names{
+        "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"};
+    const std::vector<Ownership::IntermediateInterval> tp4_intervals{
+        {0, 160}, {160, 160}, {320, 160}, {480, 160}};
+    const std::array<size_t, 4> expected_cover_start{0, 128, 320, 448};
+    const std::array<int, 4> expected_first_col{0, 32, 0, 32};
+
+    PlanningGGUFFixture file(true, false, PlanningGGUFFixture::sourceType(TensorType::Q2_0), 640);
+    MockMPIContext mpi;
+    TensorFactory factory(mpi);
+    ModelLoader loader(&factory);
+    ASSERT_TRUE(loader.loadModel(file.path()));
+
+    auto makePlan = [&](const Ownership &ownership, DeviceId device) {
+        WeightPlan plan(InferenceStrategy{.model_id = ModelContextId{9201}},
+            PhysicalMemoryOwner::RoutedExpertWeights);
+        for (size_t role = 0; role < roles.size(); ++role)
+        {
+            WeightRequirement req;
+            req.canonical_name = names[role];
+            req.role = roles[role];
+            req.derivation = WeightDerivationKind::ExpertSlice;
+            req.layer = 0;
+            req.lookup_device = DeviceId::cpu();
+            req.target_device = device;
+            req.bypass_tensor_parallel = true;
+            req.tp_rank_or_device_index = ownership.participant();
+            req.overlay_domain = "static_q2_0_k32";
+            req.overlay_participant_world_rank = 0;
+            req.overlay_participant_index = ownership.participant();
+            req.host_policy = WeightHostPolicy::RequiredUntilGraphMaterialized;
+            req.projection_ownership = ownership;
+            plan.add(std::move(req));
+        }
+        return plan;
+    };
+
+    for (const auto device : {DeviceId::rocm(0), DeviceId::cuda(0)})
+    {
+        for (int p = 0; p < 4; ++p)
+        {
+            SCOPED_TRACE(::testing::Message() << device.to_string() << " shard=" << p);
+            WeightManager manager(loader);
+            const auto ownership = Ownership::withinExpertIntermediateSlices(geometry, p, tp4_intervals);
+            const auto parents = manager.materialize(makePlan(ownership, device));
+            const auto frozen = parents.projectedExpertMatrices();
+            ASSERT_EQ(frozen.bindings().size(), size_t(geometry.experts * 3));
+
+            const auto scope = ExpertGemmRegistry::staticProjectionScope(frozen.bindings().front());
+            ExpertGemmRegistry registry;
+            EXPECT_FALSE(registry.acquireStaticProjectionLayer(scope, ownership, frozen.bindings()).has_value());
+
+            for (const auto &binding : frozen.bindings())
+            {
+                EXPECT_NO_THROW(ExpertGemmRegistry::validateStaticProjectionSource(binding));
+                const auto *bounded = dynamic_cast<const BoundedGPUExpertSource *>(binding.tensor);
+                ASSERT_NE(bounded, nullptr);
+                if (binding.identity.role == WeightRole::MoEExpertDown)
+                {
+                    ASSERT_TRUE(bounded->columns().has_value());
+                    EXPECT_EQ(bounded->shape(), (std::vector<size_t>{256u, 160u}));
+                    EXPECT_EQ(bounded->sourceBytes(), 256u * 3u * sizeof(Q2_0Block));
+                    EXPECT_EQ(bounded->matrixSource().range.first_column, expected_cover_start[p]);
+                    EXPECT_EQ(bounded->matrixSource().range.columns, 192u);
+                    EXPECT_EQ(bounded->columns()->sourceColumns(), 192);
+                    EXPECT_EQ(bounded->columns()->firstColumn(), expected_first_col[p]);
+                    EXPECT_EQ(bounded->columns()->columns(), 160);
+                }
+                else
+                {
+                    EXPECT_FALSE(bounded->columns().has_value());
+                }
+                auto engine = std::make_shared<MockQ2_0PreparedEngine>(
+                    static_cast<int>(binding.tensor->shape()[0]),
+                    static_cast<int>(binding.tensor->shape()[1]));
+                EXPECT_NO_THROW(registry.registerStaticProjection(binding, engine.get(), engine));
+            }
+
+            const auto acquired = registry.acquireStaticProjectionLayer(scope, ownership, frozen.bindings());
+            ASSERT_TRUE(acquired.has_value());
+            ASSERT_EQ(acquired->experts.size(), size_t(geometry.experts));
+            for (const auto &triplet : acquired->experts)
+            {
+                ASSERT_TRUE(triplet.complete());
+                EXPECT_EQ(triplet.gate->get_n(), 160);
+                EXPECT_EQ(triplet.gate->get_k(), 256);
+                EXPECT_EQ(triplet.up->get_n(), 160);
+                EXPECT_EQ(triplet.up->get_k(), 256);
+                EXPECT_EQ(triplet.down->get_n(), 256);
+                EXPECT_EQ(triplet.down->get_k(), 160);
+            }
+
+            // Mismatched ownership interval must still be rejected by static source validation.
+            if (p == 0)
+            {
+                auto tampered = frozen.bindings().back(); // Down binding for shard 0
+                ASSERT_EQ(tampered.identity.role, WeightRole::MoEExpertDown);
+                tampered.projection_ownership = Ownership::withinExpertIntermediateSlices(
+                    geometry, 0, {{0, 128}, {128, 128}, {256, 192}, {448, 192}});
+                EXPECT_THROW(ExpertGemmRegistry::validateStaticProjectionSource(tampered), std::invalid_argument);
+            }
+        }
+
+        // 64-element-aligned TP=2 [0,320)/[320,320) keeps columns absent and validates cleanly.
+        WeightManager tp2_manager(loader);
+        const auto tp2_own = Ownership::withinExpertIntermediateSlices(geometry, 1, {{0, 320}, {320, 320}});
+        const auto tp2_frozen = tp2_manager.materialize(makePlan(tp2_own, device)).projectedExpertMatrices();
+        for (const auto &binding : tp2_frozen.bindings())
+        {
+            EXPECT_NO_THROW(ExpertGemmRegistry::validateStaticProjectionSource(binding));
+            const auto *bounded = dynamic_cast<const BoundedGPUExpertSource *>(binding.tensor);
+            ASSERT_NE(bounded, nullptr);
+            EXPECT_FALSE(bounded->columns().has_value());
         }
     }
 }

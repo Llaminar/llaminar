@@ -11,9 +11,11 @@
 
 #include "ExpertGemmRegistry.h"
 #include "loaders/BoundedGPUExpertSource.h"
+#include "loaders/gpu_pipeline/NativeQuantisedRepackColumns.h"
 #include "PreparedWeightStore.h"
 #include "utils/FNV1a.h"
 #include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include "tensors/NativeWeightSourceRange.h"
 #include "execution/moe/ExpertShardSourceSelection.h"
 #include "tensors/TensorKernels.h"
@@ -40,6 +42,54 @@ namespace llaminar2
             if (role == llaminar2::WeightRole::MoEExpertUp) return ExpertGemmRegistry::WeightRole::UP;
             if (role == llaminar2::WeightRole::MoEExpertDown) return ExpertGemmRegistry::WeightRole::DOWN;
             throw std::invalid_argument("Static expert source has a foreign semantic role");
+        }
+
+        /**
+         * @brief Verify @p native matches @p projection's exact logical column interval.
+         *
+         * Group-aligned cuts require exact source coordinates with no column sub-slice.
+         * Sub-group prepared cuts (e.g., Q2_0 K32 cuts inside 64-element source blocks)
+         * require the exact minimal encoded cover from NativeQuantisedColumnSourceCover
+         * and matching logical sub-slice bounds.
+         */
+        bool matchesOriginalColumnProjection(
+            const NativeWeightSourceProjection &native,
+            const MoEExpertProjectionOwnership::Projection &projection)
+        {
+            if (native.assembly || projection.source_columns <= 0 ||
+                projection.first_column < 0 || projection.columns <= 0 ||
+                projection.first_column > projection.source_columns ||
+                projection.columns > projection.source_columns - projection.first_column)
+                return false;
+            const size_t source_group = native.original.native_group_elements;
+            if (!source_group || size_t(projection.source_columns) % source_group != 0)
+                return false;
+            const size_t first_col = size_t(projection.first_column);
+            const size_t col_count = size_t(projection.columns);
+            if (first_col % source_group == 0 && col_count % source_group == 0)
+            {
+                return !native.columns &&
+                       native.range.first_column == first_col &&
+                       native.range.columns == col_count;
+            }
+            const auto *format = native_quantised_formats::forQuantType(
+                tensorTypeName(native.original.original_type));
+            if (!format)
+                return false;
+            const size_t cut_elements = nativeQuantisedPreparedCutElements(*format);
+            if (cut_elements >= source_group ||
+                first_col % cut_elements != 0 || col_count % cut_elements != 0 ||
+                source_group > size_t(std::numeric_limits<int>::max()) ||
+                !native.columns)
+                return false;
+            const auto expected = NativeQuantisedColumnSourceCover::resolve(
+                projection.source_columns, projection.first_column,
+                projection.columns, int(source_group));
+            return native.range.first_column == size_t(expected.first_source_column) &&
+                   native.range.columns == size_t(expected.selected.sourceColumns()) &&
+                   *native.columns == expected.selected &&
+                   native.logicalFirstColumn() == first_col &&
+                   native.finalColumns() == col_count;
         }
 
         /** @brief Check the exact native matrix/source rectangle before reading or publishing an engine. */
@@ -70,8 +120,7 @@ namespace llaminar2
                     range.original_expert != size_t(expert) ||
                     range.selected_expert_ordinal != size_t(std::lower_bound(selected->expertIds().begin(),selected->expertIds().end(),expert)-selected->expertIds().begin()) ||
                     range.first_row != size_t(projection.first_row) || range.rows != size_t(projection.rows) ||
-                    native.logicalFirstColumn() != size_t(projection.first_column) || native.finalColumns() != size_t(projection.columns) ||
-                    (native.columns && (native.assembly || size_t(native.columns->sourceColumns()) != range.columns)) ||
+                    !matchesOriginalColumnProjection(native, projection) ||
                     slice.source_rows != size_t(projection.source_rows) || slice.source_cols != size_t(projection.source_columns) ||
                     slice.row_start != size_t(projection.first_row) || slice.row_count != size_t(projection.rows) ||
                     slice.col_start != size_t(projection.first_column) || slice.col_count != size_t(projection.columns) ||
@@ -127,7 +176,8 @@ namespace llaminar2
                         size_t(projection.source_rows), size_t(ownership.geometry().experts)} ||
                     native.range.original_expert != size_t(expert) || native.range.selected_expert_ordinal != ordinal ||
                     native.range.first_row != size_t(projection.first_row) || native.range.rows != size_t(projection.rows) ||
-                    native.range.first_column != size_t(projection.first_column) || native.range.columns != size_t(projection.columns))
+                    !matchesOriginalColumnProjection(native, projection) ||
+                    bounded_parent->columns() != native.columns || bounded_matrix->columns() != native.columns)
                     throw std::invalid_argument("Bounded GPU matrix changed its original source rectangle");
                 return;
             }
