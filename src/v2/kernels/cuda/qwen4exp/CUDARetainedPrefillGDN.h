@@ -35,6 +35,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
         Q5_Q6_Q8,
         Q5_Q6_Q5,
         Q5_Q6_Q6,
+        Q8_Q6_Q8,
         GeneralCompat,
     };
 
@@ -56,6 +57,8 @@ namespace llaminar2::cuda::retained_prefill_gdn
             if (ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q5_Q6_Q6;
             return PrefillGDNCodebookMode::GeneralCompat;
         }
+        if (qkv_cb == 19u && z_cb == 8u && ssm_out_cb == 19u)
+            return PrefillGDNCodebookMode::Q8_Q6_Q8;
         if (qkv_cb != z_cb)
             return PrefillGDNCodebookMode::GeneralCompat;
         if (qkv_cb == 19u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q8Only;

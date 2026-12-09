@@ -103,12 +103,66 @@ namespace llaminar2::cuda::qwen4exp
     /** @return Exact scratch byte size required in workspace bank for CUDARetainedGDN. */
     [[nodiscard]] std::size_t retainedCUDAGDNScratchBytes() noexcept;
 
+    /** @brief Compile-time codebook specialization for M = 1 CUDA Retained GDN megakernels. */
+    enum class RetainedGDNCodebookMode : std::uint8_t
+    {
+        Q8Only = 0,
+        Q6_Q8 = 1,
+        Q5_Q8 = 2,
+        Q6_Q6 = 3,
+        Q5_Q5 = 4,
+        Q5_Q6_Q8 = 5,
+        Q5_Q6_Q5 = 6,
+        Q5_Q6_Q6 = 7,
+        Q8_Q6 = 8,
+        Q8_Q6_Q8 = 9,
+        General = 10,
+    };
+
+    /** @brief Classify (hc_down, hc_up, qkv, z, ssm_out) codebooks into a specialized or compat M=1 GDN mode. */
+    [[nodiscard]] constexpr RetainedGDNCodebookMode selectRetainedGDNCodebookMode(
+        std::uint8_t hc_down_cb,
+        std::uint8_t hc_up_cb,
+        std::uint8_t qkv_cb,
+        std::uint8_t z_cb,
+        std::uint8_t ssm_out_cb,
+        bool common_fast_ok = true) noexcept
+    {
+        if (!common_fast_ok || hc_down_cb != 19u || hc_up_cb != 19u)
+            return RetainedGDNCodebookMode::General;
+        if (qkv_cb == 7u && z_cb == 8u)
+        {
+            if (ssm_out_cb == 19u) return RetainedGDNCodebookMode::Q5_Q6_Q8;
+            if (ssm_out_cb == 7u)  return RetainedGDNCodebookMode::Q5_Q6_Q5;
+            if (ssm_out_cb == 8u)  return RetainedGDNCodebookMode::Q5_Q6_Q6;
+            return RetainedGDNCodebookMode::General;
+        }
+        if (qkv_cb == 19u && z_cb == 8u && ssm_out_cb == 19u)
+            return RetainedGDNCodebookMode::Q8_Q6_Q8;
+        if (qkv_cb != z_cb)
+            return RetainedGDNCodebookMode::General;
+        if (qkv_cb == 19u && ssm_out_cb == 19u) return RetainedGDNCodebookMode::Q8Only;
+        if (qkv_cb == 19u && ssm_out_cb == 8u)  return RetainedGDNCodebookMode::Q8_Q6;
+        if (qkv_cb == 8u  && ssm_out_cb == 19u) return RetainedGDNCodebookMode::Q6_Q8;
+        if (qkv_cb == 7u  && ssm_out_cb == 19u) return RetainedGDNCodebookMode::Q5_Q8;
+        if (qkv_cb == 8u  && ssm_out_cb == 8u)  return RetainedGDNCodebookMode::Q6_Q6;
+        if (qkv_cb == 7u  && ssm_out_cb == 7u)  return RetainedGDNCodebookMode::Q5_Q5;
+        return RetainedGDNCodebookMode::General;
+    }
+
+    /** @brief Return whether @p mode uses the explicit guarded all-19 compatibility path. */
+    [[nodiscard]] constexpr bool isRetainedGDNCompatCodebookMode(RetainedGDNCodebookMode mode) noexcept
+    {
+        return mode == RetainedGDNCodebookMode::General;
+    }
+
     /** @brief Admitted cooperative CUDA Full GDN megakernel ready for graph capture. */
     struct CUDARetainedGDNAdmission
     {
         CUDARetainedGDNInvocation invocation;
         NativeCooperativeKernelAdmission native;
         unsigned grid = 0;
+        RetainedGDNCodebookMode mode = RetainedGDNCodebookMode::General;
     };
 
     /**

@@ -18,14 +18,18 @@
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedQuantisedSubTile.cuh"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace llaminar2::cuda::qwen4exp
 {
@@ -98,18 +102,7 @@ namespace
         dst_codes[lane] = static_cast<int8_t>(q);
     }
 
-    enum class GDNCodebookMode : uint8_t
-    {
-        Q8Only = 0,
-        Q6_Q8 = 1,
-        Q5_Q8 = 2,
-        Q6_Q6 = 3,
-        Q5_Q5 = 4,
-        Q5_Q6_Q8 = 5,
-        Q5_Q6_Q5 = 6,
-        Q5_Q6_Q6 = 7,
-        General = 8
-    };
+    using GDNCodebookMode = RetainedGDNCodebookMode;
 
     /**
      * @brief Zero-imbalance 32-column Q8_0 / Q6_K / Q5_K projection (4 sub-tiles x kb partitions across 8 warps).
@@ -675,13 +668,15 @@ namespace
     {
         constexpr bool kGeneral = (Mode == GDNCodebookMode::General);
         constexpr uint8_t kQkvCb =
-            (Mode == GDNCodebookMode::Q8Only) ? 19u :
+            (Mode == GDNCodebookMode::Q8Only || Mode == GDNCodebookMode::Q8_Q6 ||
+             Mode == GDNCodebookMode::Q8_Q6_Q8) ? 19u :
             (Mode == GDNCodebookMode::Q6_Q8 || Mode == GDNCodebookMode::Q6_Q6) ? 8u : 7u;
         constexpr uint8_t kZCb =
             (Mode == GDNCodebookMode::Q5_Q6_Q8 || Mode == GDNCodebookMode::Q5_Q6_Q5 ||
-             Mode == GDNCodebookMode::Q5_Q6_Q6) ? 8u : kQkvCb;
+             Mode == GDNCodebookMode::Q5_Q6_Q6 || Mode == GDNCodebookMode::Q8_Q6_Q8) ? 8u : kQkvCb;
         constexpr uint8_t kOutCb =
-            (Mode == GDNCodebookMode::Q6_Q6 || Mode == GDNCodebookMode::Q5_Q6_Q6) ? 8u :
+            (Mode == GDNCodebookMode::Q6_Q6 || Mode == GDNCodebookMode::Q8_Q6 ||
+             Mode == GDNCodebookMode::Q5_Q6_Q6) ? 8u :
             (Mode == GDNCodebookMode::Q5_Q5 || Mode == GDNCodebookMode::Q5_Q6_Q5) ? 7u : 19u;
 
         __shared__ CUDARetainedGDNShared shared;
@@ -1403,28 +1398,28 @@ CUDARetainedGDNAdmission prepareCUDARetainedGDN(
     const uint8_t qkv_cb = invocation.qkv.weights.codebook_id;
     const uint8_t z_cb = invocation.z.weights.codebook_id;
     const uint8_t out_cb = invocation.ssm_out.weights.codebook_id;
-    const bool qkv_z_q8 = isCanonicalQ8Matrix(invocation.qkv.weights) && isCanonicalQ8Matrix(invocation.z.weights);
-    const bool out_q8 = isCanonicalQ8Matrix(invocation.ssm_out.weights);
+    const bool qkv_q8_ok = (qkv_cb != 19u) || isCanonicalQ8Matrix(invocation.qkv.weights);
+    const bool z_q8_ok = (z_cb != 19u) || isCanonicalQ8Matrix(invocation.z.weights);
+    const bool out_q8_ok = (out_cb != 19u) || isCanonicalQ8Matrix(invocation.ssm_out.weights);
+    const bool common_fast_ok = hc_q8 && qkv_q8_ok && z_q8_ok && out_q8_ok;
 
-    GDNCodebookMode mode = GDNCodebookMode::General;
-    if (hc_q8)
+    const GDNCodebookMode mode = selectRetainedGDNCodebookMode(
+        hc.down.codebook_id, hc.up.weights.codebook_id, qkv_cb, z_cb, out_cb, common_fast_ok);
+
+    if (isRetainedGDNCompatCodebookMode(mode))
     {
-        if (qkv_z_q8 && out_q8)
-            mode = GDNCodebookMode::Q8Only;
-        else if (qkv_cb == 8u && z_cb == 8u && out_q8)
-            mode = GDNCodebookMode::Q6_Q8;
-        else if (qkv_cb == 7u && z_cb == 7u && out_q8)
-            mode = GDNCodebookMode::Q5_Q8;
-        else if (qkv_cb == 8u && z_cb == 8u && out_cb == 8u)
-            mode = GDNCodebookMode::Q6_Q6;
-        else if (qkv_cb == 7u && z_cb == 7u && out_cb == 7u)
-            mode = GDNCodebookMode::Q5_Q5;
-        else if (qkv_cb == 7u && z_cb == 8u && out_q8)
-            mode = GDNCodebookMode::Q5_Q6_Q8;
-        else if (qkv_cb == 7u && z_cb == 8u && out_cb == 7u)
-            mode = GDNCodebookMode::Q5_Q6_Q5;
-        else if (qkv_cb == 7u && z_cb == 8u && out_cb == 8u)
-            mode = GDNCodebookMode::Q5_Q6_Q6;
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN("[CUDARetainedGDN] Dispatching guarded General compat mode for codebooks "
+                     << "hc_down=" << int(hc.down.codebook_id) << " hc_up=" << int(hc.up.weights.codebook_id)
+                     << " qkv=" << int(qkv_cb) << " z=" << int(z_cb) << " ssm_out=" << int(out_cb));
+        }
+        PerfStatsCollector::addCounter("qfn_cuda_megakernel",
+            "cuda_retained_gdn_compat_codebook_dispatches", 1.0,
+            "setup", device.toString(),
+            {{"qkv_cb", std::to_string(qkv_cb)}, {"z_cb", std::to_string(z_cb)},
+             {"out_cb", std::to_string(out_cb)}});
     }
 
     const bool value_major = (invocation.state_layout == GDNRecurrenceStateLayout::ValueMajorKeyContiguous);
@@ -1447,6 +1442,10 @@ CUDARetainedGDNAdmission prepareCUDARetainedGDN(
             return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q5_Q6_Q5>);
         case GDNCodebookMode::Q5_Q6_Q6:
             return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q5_Q6_Q6>);
+        case GDNCodebookMode::Q8_Q6:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q8_Q6>);
+        case GDNCodebookMode::Q8_Q6_Q8:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q8_Q6_Q8>);
         default:
             return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::General>);
         }
@@ -1470,7 +1469,7 @@ CUDARetainedGDNAdmission prepareCUDARetainedGDN(
     if (grid < 4u)
         throw std::invalid_argument("CUDARetainedGDN requires at least 4 resident CTAs");
 
-    return {invocation, admitted, grid};
+    return {invocation, admitted, grid, mode};
 }
 
 void launchCUDARetainedGDN(

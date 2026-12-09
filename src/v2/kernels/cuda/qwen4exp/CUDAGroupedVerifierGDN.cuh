@@ -880,8 +880,10 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 return;
             const unsigned blk = EvenOdd ? (cta_id >> 1) : cta_id; // 0..79
             const unsigned ch0 = blk * 32u;
-            const unsigned tid = threadIdx.x;
-            const unsigned warp = tid >> 5;
+            const unsigned tid = detail::readTidFresh();
+            // Break cross-phase ptxas CSE of `warp`/`tid` from P2 fastQ8Tile32Pref into P4 fastQ56Tile16Kb16 (0B spills on E8 Q8_Q6).
+            unsigned warp;
+            asm volatile("shr.u32 %0, %1, 5;" : "=r"(warp) : "r"(tid));
             const unsigned lane = tid & 31u;
             const unsigned br = warp & 3u;
             const unsigned hi16 = warp >> 2;
@@ -1225,6 +1227,18 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 eval_row(static_cast<int>(or0 + 8u));
         }
 
+        /** @brief Fast-path eligibility for block-major 1-ahead coalesced uint4 Q8_0 (19u) 32-col tiles. */
+        __device__ __forceinline__ bool q8FastEligible32(const DeviceNativeQuantisedMatrixDesc &w)
+        {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            return ((static_cast<unsigned>(w.n) & 31u) == 0u) &&
+                   ((reinterpret_cast<std::uintptr_t>(w.payload) & 15u) == 0u);
+#else
+            (void)w;
+            return false;
+#endif
+        }
+
         /** @brief Fast-path eligibility for coalesced uint4 superblock-coded Q5_K (7u) / Q6_K (8u) tiles. */
         template <std::uint8_t CB, unsigned CPT>
         __device__ __forceinline__ bool q56FastEligible(const DeviceNativeQuantisedMatrixDesc &w)
@@ -1279,8 +1293,10 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             constexpr unsigned kVec32 = (32u * kPayB) >> 4; // 40 (Q5_K) or 48 (Q6_K)
             const auto &w = proj.weights;
             const unsigned n = static_cast<unsigned>(w.n);
-            const unsigned tid = threadIdx.x;
-            const unsigned warp = tid >> 5;
+            const unsigned tid = detail::readTidFresh();
+            // Break cross-phase ptxas CSE of `warp`/`tid` from P2 fastQ8Tile32Pref into P4 fastQ56Tile16Kb16 (0B spills on E8 Q8_Q6).
+            unsigned warp;
+            asm volatile("shr.u32 %0, %1, 5;" : "=r"(warp) : "r"(tid));
             const unsigned lane = tid & 31u;
             const unsigned lr = lane >> 2;
             const unsigned kw = lane & 3u;
@@ -1620,8 +1636,10 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             namespace nq_ns = ::llaminar2::cuda_native_quantised;
             const auto &w = proj.weights;
             const unsigned n = static_cast<unsigned>(w.n);
-            const unsigned tid = threadIdx.x;
-            const unsigned warp = tid >> 5;
+            const unsigned tid = detail::readTidFresh();
+            // Break cross-phase ptxas CSE of `warp`/`tid` from P2 fastQ8Tile32Pref into P4 fastQ56Tile16Kb16 (0B spills on E8 Q8_Q6).
+            unsigned warp;
+            asm volatile("shr.u32 %0, %1, 5;" : "=r"(warp) : "r"(tid));
             const unsigned lane = tid & 31u;
             const unsigned hl = lane & 15u;
             const unsigned hi_hw = lane >> 4;
@@ -2183,13 +2201,15 @@ namespace llaminar2::cuda::grouped_verifier_gdn
     {
         constexpr bool kCompat = (Mode == VerifierGDNCodebookMode::GeneralCompat);
         constexpr uint8_t kQkvCb =
-            (Mode == VerifierGDNCodebookMode::Q8Only) ? 19u :
+            (Mode == VerifierGDNCodebookMode::Q8Only || Mode == VerifierGDNCodebookMode::Q8_Q6 ||
+             Mode == VerifierGDNCodebookMode::Q8_Q6_Q8) ? 19u :
             (Mode == VerifierGDNCodebookMode::Q6_Q8 || Mode == VerifierGDNCodebookMode::Q6_Q6) ? 8u : 7u;
         constexpr uint8_t kZCb =
             (Mode == VerifierGDNCodebookMode::Q5_Q6_Q8 || Mode == VerifierGDNCodebookMode::Q5_Q6_Q5 ||
-             Mode == VerifierGDNCodebookMode::Q5_Q6_Q6) ? 8u : kQkvCb;
+             Mode == VerifierGDNCodebookMode::Q5_Q6_Q6 || Mode == VerifierGDNCodebookMode::Q8_Q6_Q8) ? 8u : kQkvCb;
         constexpr uint8_t kOutCb =
-            (Mode == VerifierGDNCodebookMode::Q6_Q6 || Mode == VerifierGDNCodebookMode::Q5_Q6_Q6) ? 8u :
+            (Mode == VerifierGDNCodebookMode::Q6_Q6 || Mode == VerifierGDNCodebookMode::Q8_Q6 ||
+             Mode == VerifierGDNCodebookMode::Q5_Q6_Q6) ? 8u :
             (Mode == VerifierGDNCodebookMode::Q5_Q5 || Mode == VerifierGDNCodebookMode::Q5_Q6_Q5) ? 7u : 19u;
 
         const int live_rows = inv.live_rows ? *inv.live_rows : inv.row_capacity;
@@ -2372,10 +2392,14 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 if constexpr (kQkvCb == 19u && kZCb == 19u)
                 {
                     bm_p2_w = (live_rows >= 2) &&
-                        ((static_cast<unsigned>(inv.qkv.weights.n) & 31u) == 0u) &&
-                        ((static_cast<unsigned>(inv.z.weights.n) & 31u) == 0u) &&
-                        ((reinterpret_cast<std::uintptr_t>(inv.qkv.weights.payload) & 15u) == 0u) &&
-                        ((reinterpret_cast<std::uintptr_t>(inv.z.weights.payload) & 15u) == 0u);
+                        detail::q8FastEligible32(inv.qkv.weights) &&
+                        detail::q8FastEligible32(inv.z.weights);
+                }
+                else if constexpr (kQkvCb == 19u && (kZCb == 7u || kZCb == 8u))
+                {
+                    bm_p2_w = (live_rows >= 2) &&
+                        detail::q8FastEligible32(inv.qkv.weights) &&
+                        detail::q56FastEligible<kZCb, 32u>(inv.z.weights);
                 }
                 else if constexpr ((kQkvCb == 7u || kQkvCb == 8u) && (kZCb == 7u || kZCb == 8u))
                 {
@@ -2585,6 +2609,96 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     const unsigned qkv_tiles = (static_cast<unsigned>(inv.qkv.weights.n) + 31u) >> 5;
                     const unsigned z_tiles = (static_cast<unsigned>(inv.z.weights.n) + 31u) >> 5;
                     qz_rem = (qkv_tiles + z_tiles) % gd2;
+                }
+                else if constexpr (kQkvCb == 19u && (kZCb == 7u || kZCb == 8u))
+                {
+                    // Mixed QKV=Q8_0 (19u) + Z=Q5_K/Q6_K (7u/8u), e.g. UD-IQ2_XS & UD-Q2_K_XL (36/36 GDN layers).
+                    // Separate lexical scopes keep QKV live state disjoint from Z (0B spills, 160 CTAs on sm_86).
+                    {
+                        auto *sb_q = static_cast<unsigned char *>(inv.scratch);
+                        auto *q8_codes  = reinterpret_cast<int8_t *>(sb_q + inv.scratch_off[6]);
+                        auto *q8_scales = reinterpret_cast<float *>(sb_q + inv.scratch_off[7]);
+                        const bool bm_q8 =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                            (lr2 >= 2) &&
+                            detail::q8FastEligible32(inv.qkv.weights) &&
+                            detail::q56FastEligible<kZCb, 32u>(inv.z.weights);
+#else
+                            false;
+#endif
+                        if (bm_q8)
+                        {
+#pragma unroll 1
+                            for (unsigned col0 = blockIdx.x << 5;
+                                 col0 < static_cast<unsigned>(inv.qkv.weights.n);
+                                 col0 += (gridDim.x << 5))
+                            {
+                                detail::fastQ8Tile32Pref<true>(inv, inv.qkv, col0, lr2, q8_codes, q8_scales, sh);
+                                __syncthreads();
+                            }
+                        }
+                        else
+                        {
+#pragma unroll 1
+                            for (unsigned col_base = blockIdx.x << 4;
+                                 col_base < static_cast<unsigned>(inv.qkv.weights.n);
+                                 col_base += (gridDim.x << 4))
+                            {
+                                grouped_verifier::verifierTile16Dp4aRow8<19u, false, false>(
+                                    inv.qkv, col_base, lr2, q8_codes, q8_scales, sh.proj);
+                                __syncthreads();
+                                detail::shortConv1dSiluTileColsParallel<false>(
+                                    inv, col_base, 16u, lr2, sh.s32.part);
+                                __syncthreads();
+                            }
+                        }
+                    }
+                    {
+                        const bool q_ok =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                            detail::q8FastEligible32(inv.qkv.weights);
+#else
+                            false;
+#endif
+                        const bool z_ok = detail::q56FastEligible<kZCb, 32u>(inv.z.weights);
+                        const unsigned z_n = static_cast<unsigned>(inv.z.weights.n);
+                        if (z_ok)
+                        {
+                            const unsigned qt = (static_cast<unsigned>(inv.qkv.weights.n) + 31u) >> 5;
+                            unsigned t = blockIdx.x;
+#pragma unroll 1
+                            while (t < qt)
+                                t += gridDim.x;
+                            unsigned z_state = ((t - qt) << 5) | (((lr2 >= 2) && q_ok) ? 2u : 0u);
+#pragma unroll 1
+                            while ((z_state & ~7u) < static_cast<unsigned>(inv.z.weights.n))
+                            {
+                                const unsigned col0 = z_state & ~7u;
+                                const bool is_bm = (z_state & 2u) != 0u;
+                                detail::fastQ56Tile32Pref<kZCb, false>(
+                                    inv, inv.z, col0, is_bm, lr2, nullptr, nullptr, sh);
+                                __syncthreads();
+                                z_state += (gridDim.x << 5);
+                            }
+                        }
+                        else
+                        {
+#pragma unroll 1
+                            for (unsigned col_base = blockIdx.x << 4;
+                                 col_base < static_cast<unsigned>(inv.z.weights.n);
+                                 col_base += (gridDim.x << 4))
+                            {
+                                const auto *sb_z = static_cast<const unsigned char *>(inv.scratch);
+                                grouped_verifier::verifierTile16Dp4aRow8<kZCb, false, false>(
+                                    inv.z, col_base, lr2,
+                                    reinterpret_cast<const int8_t *>(sb_z + inv.scratch_off[6]),
+                                    reinterpret_cast<const float *>(sb_z + inv.scratch_off[7]),
+                                    sh.proj);
+                                __syncthreads();
+                            }
+                        }
+                        qz_rem = (((static_cast<unsigned>(inv.qkv.weights.n) + 31u) >> 5) + ((z_n + 31u) >> 5)) % gridDim.x;
+                    }
                 }
                 else
                 {

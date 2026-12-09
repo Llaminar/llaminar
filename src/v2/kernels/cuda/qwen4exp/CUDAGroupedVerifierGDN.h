@@ -33,6 +33,8 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         Q5_Q6_Q8,
         Q5_Q6_Q5,
         Q5_Q6_Q6,
+        Q8_Q6,
+        Q8_Q6_Q8,
         GeneralCompat,
     };
 
@@ -54,9 +56,12 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             if (ssm_out_cb == 8u)  return VerifierGDNCodebookMode::Q5_Q6_Q6;
             return VerifierGDNCodebookMode::GeneralCompat;
         }
+        if (qkv_cb == 19u && z_cb == 8u && ssm_out_cb == 19u)
+            return VerifierGDNCodebookMode::Q8_Q6_Q8;
         if (qkv_cb != z_cb)
             return VerifierGDNCodebookMode::GeneralCompat;
         if (qkv_cb == 19u && ssm_out_cb == 19u) return VerifierGDNCodebookMode::Q8Only;
+        if (qkv_cb == 19u && ssm_out_cb == 8u)  return VerifierGDNCodebookMode::Q8_Q6;
         if (qkv_cb == 8u  && ssm_out_cb == 19u) return VerifierGDNCodebookMode::Q6_Q8;
         if (qkv_cb == 7u  && ssm_out_cb == 19u) return VerifierGDNCodebookMode::Q5_Q8;
         if (qkv_cb == 8u  && ssm_out_cb == 8u)  return VerifierGDNCodebookMode::Q6_Q6;

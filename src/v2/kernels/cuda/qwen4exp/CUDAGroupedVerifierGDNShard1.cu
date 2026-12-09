@@ -26,6 +26,10 @@ namespace llaminar2::cuda::grouped_verifier_gdn::detail
             return reinterpret_cast<const void *>(&cudaGroupedVerifierGDNKernel<VerifierGDNCodebookMode::Q5_Q6_Q5>);
         case VerifierGDNCodebookMode::Q5_Q6_Q6:
             return reinterpret_cast<const void *>(&cudaGroupedVerifierGDNKernel<VerifierGDNCodebookMode::Q5_Q6_Q6>);
+        case VerifierGDNCodebookMode::Q8_Q6:
+            return reinterpret_cast<const void *>(&cudaGroupedVerifierGDNKernel<VerifierGDNCodebookMode::Q8_Q6>);
+        case VerifierGDNCodebookMode::Q8_Q6_Q8:
+            return reinterpret_cast<const void *>(&cudaGroupedVerifierGDNKernel<VerifierGDNCodebookMode::Q8_Q6_Q8>);
         default:
             return nullptr;
         }

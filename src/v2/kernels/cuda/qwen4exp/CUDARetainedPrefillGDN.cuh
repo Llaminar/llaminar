@@ -1806,14 +1806,15 @@ namespace llaminar2::cuda::retained_prefill_gdn
     {
         constexpr bool kCompat = (Mode == PrefillGDNCodebookMode::GeneralCompat);
         constexpr uint8_t kQkvCb =
-            (Mode == PrefillGDNCodebookMode::Q8Only || Mode == PrefillGDNCodebookMode::Q8_Q6) ? 19u :
+            (Mode == PrefillGDNCodebookMode::Q8Only || Mode == PrefillGDNCodebookMode::Q8_Q6 ||
+             Mode == PrefillGDNCodebookMode::Q8_Q6_Q8) ? 19u :
             (Mode == PrefillGDNCodebookMode::Q6_Q8 || Mode == PrefillGDNCodebookMode::Q6_Q6 || Mode == PrefillGDNCodebookMode::Q6_Q5) ? 8u :
             (Mode == PrefillGDNCodebookMode::Q5_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q5 ||
              Mode == PrefillGDNCodebookMode::Q5_Q6_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q6_Q5 ||
              Mode == PrefillGDNCodebookMode::Q5_Q6_Q6) ? 7u : 5u;
         constexpr uint8_t kZCb =
             (Mode == PrefillGDNCodebookMode::Q5_Q6_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q6_Q5 ||
-             Mode == PrefillGDNCodebookMode::Q5_Q6_Q6) ? 8u : kQkvCb;
+             Mode == PrefillGDNCodebookMode::Q5_Q6_Q6 || Mode == PrefillGDNCodebookMode::Q8_Q6_Q8) ? 8u : kQkvCb;
         constexpr uint8_t kOutCb =
             (Mode == PrefillGDNCodebookMode::Q6_Q6 || Mode == PrefillGDNCodebookMode::Q8_Q6 ||
              Mode == PrefillGDNCodebookMode::Q5_Q6_Q6) ? 8u :
