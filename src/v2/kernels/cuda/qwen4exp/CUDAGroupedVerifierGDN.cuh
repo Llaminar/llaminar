@@ -2072,7 +2072,9 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
                 const std::size_t rc_s = static_cast<std::size_t>(inv.row_capacity);
                 const unsigned tid = threadIdx.x;
-                const unsigned warp = tid >> 5;
+                // Break cross-phase ptxas CSE of `warp << 10` across P1..P4 (0B spills on E0/E5 with P3-M4v2/M5 Common.cuh).
+                unsigned warp;
+                asm volatile("shr.u32 %0, %1, 5;" : "=r"(warp) : "r"(tid));
                 const unsigned lane = tid & 31u;
                 const unsigned lr = lane >> 2;
                 const unsigned kw = lane & 3u;
