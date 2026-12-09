@@ -338,7 +338,8 @@ namespace llaminar2::cuda::retained_prefill_gdn
             const int warp = tid >> 5;
             const int lane = tid & 31;
             const int n_ch_blocks = (n_qkv + 255) / 256;
-            const int chunk_len = (live_rows >= 128) ? 64 : ((live_rows >= 64) ? 32 : live_rows);
+            // M=83 -> chunk_len=16 gives 6*20=120 CTAs (2x occupancy vs 60 CTAs at chunk_len=32), 0-ULP!
+            const int chunk_len = (live_rows >= 128) ? 64 : ((live_rows >= 64) ? 16 : live_rows);
             const int n_tchunks = (live_rows + chunk_len - 1) / chunk_len;
             const int total_tasks = n_tchunks * n_ch_blocks;
 
@@ -367,9 +368,10 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     }
                     else
                     {
-                        s0 = (t0 >= 3) ? __ldg(inv.qkv_out + static_cast<std::size_t>(t0 - 3) * n_qkv + ch) : cs[t0];
-                        s1 = (t0 >= 2) ? __ldg(inv.qkv_out + static_cast<std::size_t>(t0 - 2) * n_qkv + ch) : cs[t0 + 1];
-                        s2 = __ldg(inv.qkv_out + static_cast<std::size_t>(t0 - 1) * n_qkv + ch);
+                        // Coherent direct reads (never __ldg): qkv_out was written in Phase 4 of this kernel!
+                        s0 = (t0 >= 3) ? inv.qkv_out[static_cast<std::size_t>(t0 - 3) * n_qkv + ch] : cs[t0];
+                        s1 = (t0 >= 2) ? inv.qkv_out[static_cast<std::size_t>(t0 - 2) * n_qkv + ch] : cs[t0 + 1];
+                        s2 = inv.qkv_out[static_cast<std::size_t>(t0 - 1) * n_qkv + ch];
                     }
                 }
 
@@ -382,11 +384,14 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     const int wb = (tid >> 7) * 4;
                     float *qk_dst = is_q ? q_norm_out : k_norm_out;
                     const bool do_l2 = inv.use_qk_l2norm;
+                    // 1-row-ahead prefetch overlaps qkv_out GDDR6X latency behind expf/L2Norm barrier (0-ULP).
+                    float x_cur = (t0 < t1) ? inv.qkv_out[static_cast<std::size_t>(t0) * n_qkv + ch] : 0.0f;
 #pragma unroll 1
                     for (int t = t0; t < t1; ++t)
                     {
-                        const std::size_t idx = static_cast<std::size_t>(t) * n_qkv + ch;
-                        const float x = __ldg(inv.qkv_out + idx);
+                        const float x = x_cur;
+                        if (t + 1 < t1)
+                            x_cur = inv.qkv_out[static_cast<std::size_t>(t + 1) * n_qkv + ch];
                         const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(x, w3, bias))));
                         const float silu_y = y / (1.0f + expf(-y));
                         // Track 8: skip dead Q/K write to gdn_recurrence_in when fuse_qk=true (recurrence reads q_norm/k_norm + V only!)
@@ -417,11 +422,14 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 }
                 else if (valid_ch)
                 {
+                    float x_cur = (t0 < t1) ? inv.qkv_out[static_cast<std::size_t>(t0) * n_qkv + ch] : 0.0f;
 #pragma unroll 1
                     for (int t = t0; t < t1; ++t)
                     {
                         const std::size_t idx = static_cast<std::size_t>(t) * n_qkv + ch;
-                        const float x = __ldg(inv.qkv_out + idx);
+                        const float x = x_cur;
+                        if (t + 1 < t1)
+                            x_cur = inv.qkv_out[static_cast<std::size_t>(t + 1) * n_qkv + ch];
                         const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(x, w3, bias))));
                         inv.gdn_recurrence_in[idx] = y / (1.0f + expf(-y));
                         s0 = s1; s1 = s2; s2 = x;
@@ -452,9 +460,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 for (int ch = cta_id * 256 + tid; ch < n_qkv; ch += total_threads)
                 {
                     float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
-                    cs[0] = __ldg(inv.qkv_out + static_cast<std::size_t>(live_rows - 3) * n_qkv + ch);
-                    cs[1] = __ldg(inv.qkv_out + static_cast<std::size_t>(live_rows - 2) * n_qkv + ch);
-                    cs[2] = __ldg(inv.qkv_out + static_cast<std::size_t>(live_rows - 1) * n_qkv + ch);
+                    cs[0] = inv.qkv_out[static_cast<std::size_t>(live_rows - 3) * n_qkv + ch];
+                    cs[1] = inv.qkv_out[static_cast<std::size_t>(live_rows - 2) * n_qkv + ch];
+                    cs[2] = inv.qkv_out[static_cast<std::size_t>(live_rows - 1) * n_qkv + ch];
                 }
             }
             constexpr float kQueryScale = 0x1.6a09e6p-4f; // Exact 1/sqrt(128)
@@ -660,8 +668,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         const int r_ld = tid >> 4;
                         const int c_ld = (tid & 15) * 4;
                         const int gr = rb + r_ld;
+                        // Coherent direct read (never __ldg): x (mixed_out) was written in Phase 3b of this kernel!
                         const float4 xv = (gr < M && k0 + c_ld + 3 < K)
-                            ? __ldg(reinterpret_cast<const float4 *>(x + static_cast<std::size_t>(gr) * K + k0 + c_ld))
+                            ? *reinterpret_cast<const float4 *>(x + static_cast<std::size_t>(gr) * K + k0 + c_ld)
                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                         *reinterpret_cast<float4 *>(&sh.ab_work.x[r_ld][c_ld]) = xv;
                     }
@@ -1498,11 +1507,16 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         for (int ni = 0; ni < 2; ++ni)
                         {
                             const int c0 = wn32 + ni * 8 + tid_in_group * 2;
-                            const int c1 = c0 + 1;
-                            sh.wy_tc.mem.post.u_eff[r0][c0] = (r0 < clen) ? (u0_chunk[r0 * 128 + v_base + c0] - acc_ws[ni][0]) : 0.0f;
-                            sh.wy_tc.mem.post.u_eff[r0][c1] = (r0 < clen) ? (u0_chunk[r0 * 128 + v_base + c1] - acc_ws[ni][1]) : 0.0f;
-                            sh.wy_tc.mem.post.u_eff[r1][c0] = (r1 < clen) ? (u0_chunk[r1 * 128 + v_base + c0] - acc_ws[ni][2]) : 0.0f;
-                            sh.wy_tc.mem.post.u_eff[r1][c1] = (r1 < clen) ? (u0_chunk[r1 * 128 + v_base + c1] - acc_ws[ni][3]) : 0.0f;
+                            const float2 u0_r0 = (r0 < clen)
+                                ? *reinterpret_cast<const float2 *>(u0_chunk + r0 * 128 + v_base + c0)
+                                : make_float2(0.0f, 0.0f);
+                            const float2 u0_r1 = (r1 < clen)
+                                ? *reinterpret_cast<const float2 *>(u0_chunk + r1 * 128 + v_base + c0)
+                                : make_float2(0.0f, 0.0f);
+                            *reinterpret_cast<float2 *>(&sh.wy_tc.mem.post.u_eff[r0][c0]) =
+                                (r0 < clen) ? make_float2(u0_r0.x - acc_ws[ni][0], u0_r0.y - acc_ws[ni][1]) : make_float2(0.0f, 0.0f);
+                            *reinterpret_cast<float2 *>(&sh.wy_tc.mem.post.u_eff[r1][c0]) =
+                                (r1 < clen) ? make_float2(u0_r1.x - acc_ws[ni][2], u0_r1.y - acc_ws[ni][3]) : make_float2(0.0f, 0.0f);
                             acc_qs[ni][0] *= eg0; acc_qs[ni][1] *= eg0;
                             acc_qs[ni][2] *= eg1; acc_qs[ni][3] *= eg1;
                         }
@@ -1570,6 +1584,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                         __syncthreads();
                         const int r0 = wm64 + group_id;
                         const int r1 = r0 + 8;
+                        const bool stream_o = (live_rows > 128);
                         if (r0 < clen)
                         {
                             float *o0 = inv.attn_output + static_cast<std::size_t>(t0 + r0) * n_z + h * 128 + v_base;
@@ -1577,7 +1592,10 @@ namespace llaminar2::cuda::retained_prefill_gdn
                             for (int ni = 0; ni < 2; ++ni)
                             {
                                 const int c0 = wn32 + ni * 8 + tid_in_group * 2;
-                                *reinterpret_cast<float2 *>(o0 + c0) = make_float2(acc_qs[ni][0], acc_qs[ni][1]);
+                                if (stream_o)
+                                    retained_prefill::stcs_f2(o0 + c0, acc_qs[ni][0], acc_qs[ni][1]);
+                                else
+                                    *reinterpret_cast<float2 *>(o0 + c0) = make_float2(acc_qs[ni][0], acc_qs[ni][1]);
                             }
                         }
                         if (r1 < clen)
@@ -1587,7 +1605,10 @@ namespace llaminar2::cuda::retained_prefill_gdn
                             for (int ni = 0; ni < 2; ++ni)
                             {
                                 const int c0 = wn32 + ni * 8 + tid_in_group * 2;
-                                *reinterpret_cast<float2 *>(o1 + c0) = make_float2(acc_qs[ni][2], acc_qs[ni][3]);
+                                if (stream_o)
+                                    retained_prefill::stcs_f2(o1 + c0, acc_qs[ni][2], acc_qs[ni][3]);
+                                else
+                                    *reinterpret_cast<float2 *>(o1 + c0) = make_float2(acc_qs[ni][2], acc_qs[ni][3]);
                             }
                         }
                     }
@@ -1882,10 +1903,12 @@ namespace llaminar2::cuda::retained_prefill_gdn
             }
             else
             {
-                hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19>(
+                static_assert(sizeof(sh.two_term) >= 20480u, "BK=64 HCDown requires >= 20 KB overlaid SMEM");
+                hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19, true>(
                     sh.imma, reinterpret_cast<int8_t *>(sptr(0)), reinterpret_cast<float *>(sptr(1)),
                     inv.hc_down.quantised, live_rows,
-                    inv.raw_down_out, inv.read_logits_out, inv.hidden * 4, cta_id, num_ctas);
+                    inv.raw_down_out, inv.read_logits_out, inv.hidden * 4, cta_id, num_ctas,
+                    nullptr, reinterpret_cast<uint8_t *>(&sh.two_term));
             }
             if (retained_prefill::localTid() == 0) s_gdn_ctx[3] = hc_dn_sk;
             __syncthreads();
@@ -2106,9 +2129,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 for (int ch = cta_id * 256 + tid; ch < n_qkv; ch += total_threads)
                 {
                     float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
-                    cs[0] = __ldg(inv.qkv_out + static_cast<std::size_t>(live_rows - 3) * n_qkv + ch);
-                    cs[1] = __ldg(inv.qkv_out + static_cast<std::size_t>(live_rows - 2) * n_qkv + ch);
-                    cs[2] = __ldg(inv.qkv_out + static_cast<std::size_t>(live_rows - 1) * n_qkv + ch);
+                    cs[0] = inv.qkv_out[static_cast<std::size_t>(live_rows - 3) * n_qkv + ch];
+                    cs[1] = inv.qkv_out[static_cast<std::size_t>(live_rows - 2) * n_qkv + ch];
+                    cs[2] = inv.qkv_out[static_cast<std::size_t>(live_rows - 1) * n_qkv + ch];
                 }
             }
 
@@ -2179,27 +2202,29 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     }
                 }
                 __syncthreads();
+                // Keep exact same `sk` factor for 0-ULP K-reduction order, but write ks=0 directly to
+                // attn_proj_out (sk_mode=2 in-place Split-K), cutting 1 full partial buffer write + read!
                 if (s_gdn_ctx[7] != 0)
                 {
-                    retained_prefill::persistentImma128x128<kOutCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 128>(
+                    retained_prefill::persistentImma128x128<kOutCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 128, retained_prefill::imma128_detail::kSkInPlace>(
                         sh.imma128, reinterpret_cast<const int8_t *>(sptr(7)), reinterpret_cast<const float *>(sptr(8)),
                         inv.ssm_out.quantised, live_rows,
-                        inv.attn_proj_out, reinterpret_cast<float *>(sptr(0)), inv.hidden,
-                        cta_id, num_ctas, s_gdn_ctx[3]);
+                        inv.attn_proj_out, nullptr, inv.hidden,
+                        cta_id, num_ctas, s_gdn_ctx[3], 2, reinterpret_cast<float *>(sptr(0)));
                 }
                 else
                 {
-                    retained_prefill::persistentImma128x128<kOutCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 64>(
+                    retained_prefill::persistentImma128x128<kOutCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 64, retained_prefill::imma128_detail::kSkInPlace>(
                         sh.imma128, reinterpret_cast<const int8_t *>(sptr(7)), reinterpret_cast<const float *>(sptr(8)),
                         inv.ssm_out.quantised, live_rows,
-                        inv.attn_proj_out, reinterpret_cast<float *>(sptr(0)), inv.hidden,
-                        cta_id, num_ctas, s_gdn_ctx[3]);
+                        inv.attn_proj_out, nullptr, inv.hidden,
+                        cta_id, num_ctas, s_gdn_ctx[3], 2, reinterpret_cast<float *>(sptr(0)));
                 }
                 if (s_gdn_ctx[3] > 1)
                 {
                     grid_sync();
-                    retained_prefill::foldHCDownSplitK(
-                        reinterpret_cast<float *>(sptr(0)), inv.attn_proj_out, live_rows, inv.hidden,
+                    retained_prefill::foldImma128SplitKInPlace(
+                        inv.attn_proj_out, reinterpret_cast<const float *>(sptr(0)), live_rows, inv.hidden,
                         s_gdn_ctx[3], cta_id, num_ctas);
                 }
             }

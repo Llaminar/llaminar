@@ -185,9 +185,11 @@ namespace llaminar2::cuda::retained_prefill_qsa
                     else
                         __trap();
                 }
-                const int dn_sk = retained_prefill::persistentHCDownImmaGemm<19>(
+                static_assert(sizeof(sh.two_term) >= 20480u, "BK=64 HCDown requires >= 20 KB overlaid SMEM");
+                const int dn_sk = retained_prefill::persistentHCDownImmaGemm<19, true>(
                     sh.imma, norm_codes, norm_scales, inv.hc_down.quantised, live_rows,
-                    inv.raw_down_out, inv.read_logits_out, inv.hidden * 4, cta_id, num_ctas);
+                    inv.raw_down_out, inv.read_logits_out, inv.hidden * 4, cta_id, num_ctas,
+                    nullptr, reinterpret_cast<uint8_t *>(&sh.two_term));
                 if (retained_prefill::localTid() == 0) s_qsa_ctx[5] = dn_sk;
                 __syncthreads();
             }
@@ -242,6 +244,10 @@ namespace llaminar2::cuda::retained_prefill_qsa
 
         // Phase 4: Wq/Wk/Wv + qsa_key + optional qsa_query on canonical 328 TOPS Q8_0 IMMA
         {
+            __shared__ volatile int s_prev_t;
+            if (retained_prefill::localTid() == 0)
+                s_prev_t = 0;
+            __syncthreads();
             if constexpr (kCompat)
             {
                 const bool term_only = inv.terminal_row_only;
@@ -272,9 +278,9 @@ namespace llaminar2::cuda::retained_prefill_qsa
             else
             {
                 // Barrier-free CTA-rotated 328 TOPS Q8_0 IMMA128 across Wq -> Wk -> Wv -> qsa_key -> qsa_query!
-                // Scoped Wq offsets prevent ptxas from keeping 64-bit Q/gate/h/blk offsets live across BM=128 IMMA!
+                // Scoped Wq offsets keep 64-bit Q/gate offsets out of BM=128 live ranges; s_prev_t tracks exact
+                // cumulative tiles (including terminal_row_only=true -> fixes L11 rotation bug, -50.6 us B83!).
                 __shared__ volatile int s_kv;
-                __shared__ volatile int s_prev_t;
                 if (!inv.terminal_row_only && live_rows >= 128)
                 {
                     retained_prefill::persistentImma128x128<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate, 128>(
@@ -336,7 +342,8 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         const float *in_scales = reinterpret_cast<const float *>(sptr(8)) + kv_r_off * static_cast<std::size_t>(inv.hidden >> 5);
                         const int out_ld = (kv < 2) ? (inv.local_kv_heads * 256) : w_mat->n;
                         const int rot_cta = (cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas;
-                        retained_prefill::persistentImma128x128<kProjCb, retained_prefill::PrefillEpilogueKind::DirectStore, 64>(
+                        // Reuse single BM=64 QSASplitQGate instance (dst1==nullptr selects DirectStore -> -45 KB .text!).
+                        retained_prefill::persistentImma128x128<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate, 64>(
                             sh.imma128, in_codes, in_scales, *w_mat, kv_rows, out_mat,
                             nullptr, out_ld, rot_cta, num_ctas);
                         if (retained_prefill::localTid() == 0)
@@ -378,12 +385,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         (w_idx.quantised.codebook_id == kProjCb);
                     if (!already_done)
                     {
-                        const int prev_t = !kCompat
-                            ? (((live_rows + 127) / 128) *
-                               (((inv.wq.quantised.n + 127) / 128) + ((inv.wk.quantised.n + 127) / 128) +
-                                ((inv.wv.quantised.n + 127) / 128) + which))
-                            : 0;
-                        const int idx_cta = !kCompat ? ((cta_id + num_ctas - (prev_t % num_ctas)) % num_ctas) : cta_id;
+                        const int idx_cta = !kCompat ? ((cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas) : cta_id;
                         if (w_idx.encoding == WeightEncoding::NativeQuantised)
                         {
                             if constexpr (kCompat)
@@ -420,6 +422,8 @@ namespace llaminar2::cuda::retained_prefill_qsa
                             retained_prefill::persistentFloatingProjection<false>(
                                 inv.mixed_out + idx_h_off, w_idx, out_idx, idx_rows, idx_cta, num_ctas, &sh.imma);
                         }
+                        if (!kCompat && retained_prefill::localTid() == 0)
+                            s_prev_t = s_prev_t + ((idx_rows + 63) / 64) * ((w_idx.n + 127) / 128);
                     }
                 }
                 __syncthreads();
@@ -594,7 +598,10 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 const std::size_t off = static_cast<std::size_t>(blk) * 32u + lane;
                 const float g = 1.0f / (1.0f + expf(-gate_base[off]));
                 const float y = attn_base[off] * g;
-                attn_base[off] = y;
+                if (post_rows > 128)
+                    retained_prefill::stcs_f32(attn_base + off, y);
+                else
+                    attn_base[off] = y;
                 retained_prefill::quantizeWarp32BlockQ8(
                     y,
                     q8_codes + static_cast<std::size_t>(blk) * 32u,
@@ -662,32 +669,33 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 }
             }
             __syncthreads();
+            // Keep exact same `post_sk` factor (0-ULP K-reduction order!), writing ks=0 directly to wo_out!
             if (s_post_ctx[3] != 0 && !inv.terminal_row_only)
             {
-                retained_prefill::persistentImma128x128<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 128>(
+                retained_prefill::persistentImma128x128<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 128, retained_prefill::imma128_detail::kSkInPlace>(
                     sh.imma128,
                     reinterpret_cast<const int8_t *>(post_sptr(0)),
                     reinterpret_cast<const float *>(post_sptr(1)),
                     inv.wo.quantised, v_live_rows,
-                    inv.wo_out, reinterpret_cast<float *>(post_sptr(2)),
-                    inv.hidden, cta_id, num_ctas, s_post_ctx[4]);
+                    inv.wo_out, nullptr,
+                    inv.hidden, cta_id, num_ctas, s_post_ctx[4], 2, reinterpret_cast<float *>(post_sptr(2)));
             }
             else
             {
-                retained_prefill::persistentImma128x128<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 64>(
+                retained_prefill::persistentImma128x128<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 64, retained_prefill::imma128_detail::kSkInPlace>(
                     sh.imma128,
                     reinterpret_cast<const int8_t *>(post_sptr(0)),
                     reinterpret_cast<const float *>(post_sptr(1)),
                     inv.wo.quantised, inv.terminal_row_only ? 1 : v_live_rows,
-                    inv.wo_out, reinterpret_cast<float *>(post_sptr(2)),
-                    inv.hidden, cta_id, num_ctas, s_post_ctx[4]);
+                    inv.wo_out, nullptr,
+                    inv.hidden, cta_id, num_ctas, s_post_ctx[4], 2, reinterpret_cast<float *>(post_sptr(2)));
             }
             if (s_post_ctx[4] > 1)
             {
                 grid_sync();
-                retained_prefill::foldHCDownSplitK(
-                    reinterpret_cast<float *>(post_sptr(2)),
-                    inv.wo_out, inv.terminal_row_only ? 1 : v_live_rows, inv.hidden, s_post_ctx[4], cta_id, num_ctas);
+                retained_prefill::foldImma128SplitKInPlace(
+                    inv.wo_out, reinterpret_cast<const float *>(post_sptr(2)),
+                    inv.terminal_row_only ? 1 : v_live_rows, inv.hidden, s_post_ctx[4], cta_id, num_ctas);
             }
         }
     }

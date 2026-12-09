@@ -298,8 +298,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             {
                 if (M >= 32 && w.codebook_id == 19u && epilogue.ld == w.n)
                 {
-                    retained_prefill::persistentHCDownImmaGemm<19>(
-                        sh, A_codes, A_scales, w, M, epilogue.dst, nullptr, 0, tile_start, tile_stride);
+                    retained_prefill::persistentHCDownImmaGemm<19, true>(
+                        sh, A_codes, A_scales, w, M, epilogue.dst, nullptr, 0, tile_start, tile_stride,
+                        nullptr, reinterpret_cast<uint8_t *>(&sh));
                     return;
                 }
             }
@@ -462,6 +463,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     else
                         __trap();
                 }
+                static_assert(sizeof(sh.two_term) >= 20480u, "BK=64 HCDown requires >= 20 KB overlaid SMEM");
                 if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                 {
                     if (inv.hc_down.quantised.codebook_id == 4u)
@@ -469,15 +471,17 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                             sh.imma, norm_codes, norm_scales, inv.hc_down.quantised, live_rows,
                             inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas);
                     else
-                        hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19>(
+                        hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19, true>(
                             sh.imma, norm_codes, norm_scales, inv.hc_down.quantised, live_rows,
-                            inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas);
+                            inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas,
+                            nullptr, reinterpret_cast<uint8_t *>(&sh.two_term));
                 }
                 else
                 {
-                    hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19>(
+                    hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19, true>(
                         sh.imma, norm_codes, norm_scales, inv.hc_down.quantised, live_rows,
-                        inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas);
+                        inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas,
+                        nullptr, reinterpret_cast<uint8_t *>(&sh.two_term));
                 }
             }
             if (retained_prefill::localTid() == 0) sh.moe.loop_state[7] = hc_dn_sk;
@@ -520,9 +524,6 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 (!kCompat && hc_dn_sk > 1) ? inv.hc_read_logits_out : nullptr, hc_dn_sk);
             grid_sync();
 
-            const bool apply_ffn_norm = (inv.ffn_norm_gain != nullptr);
-            const float *ffn_in = apply_ffn_norm ? inv.ffn_normalized_out : inv.hc_mixed_out;
-
             if (use_fused_hc_up)
             {
                 retained_prefill::persistentFusedHCUpReadQ8(
@@ -562,11 +563,13 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 grid_sync();
                 retained_prefill::phasePrefillHCReadNormQ8(
                     sh.norm_work.red, live_rows, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
-                    apply_ffn_norm, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
+                    inv.ffn_norm_gain != nullptr, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
                     ffn_codes, ffn_scales, ffn_sums, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas,
                     sh.norm_work.row);
                 grid_sync();
             }
+
+            const float *ffn_in = (inv.ffn_norm_gain != nullptr) ? inv.ffn_normalized_out : inv.hc_mixed_out;
 
             int r_sk_out = 1;
             if (inv.router_weights.encoding == WeightEncoding::NativeQuantised)
@@ -1548,12 +1551,13 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 ok[j] = true;
                                 if (local_mask != nullptr)
                                 {
-                                    const int32_t eid = static_cast<int32_t>(__ldg(inv.routing_indices_out + r_slot_base + sl));
+                                    // Coherent direct read (never __ldg): routing_indices_out written in Phase 4b!
+                                    const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[r_slot_base + sl]);
                                     ok[j] = (__ldg(local_mask + eid) != 0u);
                                 }
                                 if (ok[j])
                                 {
-                                    w[j] = __ldg(inv.routing_weights_out + r_slot_base + sl);
+                                    w[j] = inv.routing_weights_out[r_slot_base + sl];
                                     const float *pp = inv.route_partials + (r_slot_base + sl) * inv.hidden + col;
                                     asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
                                         : "=f"(p0[j]), "=f"(p1[j]), "=f"(p2[j]), "=f"(p3[j]) : "l"(pp));

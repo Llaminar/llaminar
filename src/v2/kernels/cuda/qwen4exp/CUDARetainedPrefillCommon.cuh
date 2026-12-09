@@ -347,13 +347,15 @@ namespace llaminar2::cuda::retained_prefill
         return static_cast<const float *>(base)[idx];
     }
 
-    /** @brief Exact CUDA warp32 blockwise Q8 quantization + optional 4-subgroup int16 sums. */
+    /** @brief Exact CUDA warp32 blockwise Q8 quantization + optional 4-subgroup int16 sums & 4B-packed store. */
+    template <bool kPack32 = false>
     __device__ __forceinline__ void quantizeWarp32BlockQ8(
         float val,
         int8_t *__restrict__ dst_codes,
         float *__restrict__ dst_scale,
         int16_t *__restrict__ dst_sub_sums,
-        unsigned lane)
+        unsigned lane,
+        bool stream_out = false)
     {
         float amax = fabsf(val);
 #pragma unroll
@@ -362,9 +364,44 @@ namespace llaminar2::cuda::retained_prefill
         const float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
         const float inv = 1.0f / scale;
         const int32_t q = static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, val * inv))));
-        dst_codes[lane] = static_cast<int8_t>(q);
-        if (lane == 0u)
-            *dst_scale = scale;
+        if constexpr (kPack32)
+        {
+            // Keep warp shuffles unconditional so -rdc=true emits zero BRA.DIV / CALL.ABS stubs.
+            const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(q));
+            const uint32_t b1 = ptxShflBfly32(b0, 1);
+            const uint32_t b2 = ptxShflBfly32(b0, 2);
+            const uint32_t b3 = ptxShflBfly32(b1, 2);
+            if ((reinterpret_cast<std::uintptr_t>(dst_codes) & 3u) == 0u)
+            {
+                if ((lane & 3u) == 0u)
+                {
+                    const uint32_t pk = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    auto *dp = reinterpret_cast<uint32_t *>(dst_codes) + (lane >> 2);
+                    if (stream_out)
+                        asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(dp), "r"(pk));
+                    else
+                        asm volatile("st.global.u32 [%0], %1;" :: "l"(dp), "r"(pk));
+                }
+            }
+            else
+            {
+                dst_codes[lane] = static_cast<int8_t>(q);
+            }
+            if (lane == 0u)
+            {
+                if (stream_out)
+                    stcs_f32(dst_scale, scale);
+                else
+                    *dst_scale = scale;
+            }
+        }
+        else
+        {
+            (void)stream_out;
+            dst_codes[lane] = static_cast<int8_t>(q);
+            if (lane == 0u)
+                *dst_scale = scale;
+        }
         if (dst_sub_sums != nullptr)
         {
             int32_t sg = q;
@@ -2774,7 +2811,7 @@ namespace llaminar2::cuda::retained_prefill
      *        x `sk=4` = `160` exact CTAs, 0% column waste, `57.3 us` vs `86.9 us`!).
      *        Returns `sk`; when `sk > 1`, caller does top-level `grid.sync()` + `foldHCDownSplitK`.
      */
-    template <uint8_t CodebookId>
+    template <uint8_t CodebookId, bool kUseBK64 = false>
     __device__ __forceinline__ int persistentHCDownImmaGemm(
         PrefillImmaShared &sh,
         const int8_t *__restrict__ A_codes,
@@ -2786,7 +2823,8 @@ namespace llaminar2::cuda::retained_prefill
         int partials_stride_floats_per_row,
         int cta_id,
         int num_ctas,
-        const int16_t *__restrict__ A_sub_sums = nullptr)
+        const int16_t *__restrict__ A_sub_sums = nullptr,
+        uint8_t *smem_20k = nullptr)
     {
         const int N = w.n;
         const int blocks = static_cast<int>(w.blocks_per_row);
@@ -2820,6 +2858,174 @@ namespace llaminar2::cuda::retained_prefill
             const int co0 = (lane & 3) * 2;
             const uint16_t *wsc = static_cast<const uint16_t *>(w.scales);
             const bool sc_aligned16 = ((N & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(wsc) & 15u) == 0u);
+            const int row_ld = wm * 16 + (lane & 15);
+            const int swz_a  = ((row_ld & 1) ^ (lane >> 4)) * 4;
+            const int col_ld_off = lane & 7;
+            const int bhalf_ld   = (lane >> 3) & 1;
+
+            if constexpr (kUseBK64)
+            {
+                // 2-stage BK=64 (2x BK=32) XOR-swizzled double-buffered cp.async.cg (17,920 B <= 20,480 B).
+                // Halves __syncthreads() barriers & cp.async_commit groups (-9.22 us/L on HCDown, 0-ULP exact!).
+                //   s_a[2][2][64][8]    = 8,192 B (offset      0)
+                //   s_b[2][2][64][8]    = 8,192 B (offset  8,192)
+                //   s_sa[2][64][2]      = 1,024 B (offset 16,384)
+                //   s_ws16[2][2][64]    =   512 B (offset 17,408 -> end 17,920 B)
+                auto *s_a    = reinterpret_cast<int32_t  (*)[2][64][8]>(smem_20k);
+                auto *s_b    = reinterpret_cast<int32_t  (*)[2][64][8]>(smem_20k + 8192u);
+                auto *s_sa   = reinterpret_cast<float    (*)[64][2]>(smem_20k + 16384u);
+                auto *s_ws16 = reinterpret_cast<uint16_t (*)[2][64]>(smem_20k + 17408u);
+                const bool as_even_row = ((blocks & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(A_scales) & 7u) == 0u);
+
+                auto issue2 = [&](int stg, int rb, int cb, int blk0, int b1) __attribute__((always_inline)) {
+                    const int r = tid >> 2;
+                    const int q = tid & 3;
+                    const int kk = q >> 1;
+                    const int h = q & 1;
+                    const int blk = blk0 + kk;
+                    const bool vk = (blk < b1);
+                    const int gr = rb + r;
+                    const bool vr = vk && (gr < M);
+                    cp_async_cg_16_zfill_128(
+                        &s_a[stg][kk][r][((r & 1) ^ h) * 4],
+                        vr ? (A_codes + (static_cast<std::size_t>(gr) * blocks + blk) * 32u + h * 16) : A_codes,
+                        vr ? 16 : 0);
+                    const int gc = cb + r;
+                    const bool vc = vk && (gc < N);
+                    cp_async_cg_16_zfill_128(
+                        &s_b[stg][kk][r][((r & 1) ^ h) * 4],
+                        vc ? (w.payload + (static_cast<std::size_t>(blk) * N + gc) * 32u + h * 16) : w.payload,
+                        vc ? 16 : 0);
+                    if (tid < 16)
+                    {
+                        const int skk = tid >> 3;
+                        const int sq = tid & 7;
+                        const int sblk = blk0 + skk;
+                        const bool svk = (sblk < b1);
+                        if (svk && sc_aligned16 && cb + sq * 8 + 7 < N)
+                        {
+                            cp_async_cg_16_zfill_128(
+                                &s_ws16[stg][skk][sq * 8],
+                                wsc + static_cast<std::size_t>(sblk) * N + cb + sq * 8, 16);
+                        }
+                        else
+                        {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j)
+                            {
+                                const int gcj = cb + sq * 8 + j;
+                                s_ws16[stg][skk][sq * 8 + j] =
+                                    (svk && gcj < N) ? __ldg(wsc + static_cast<std::size_t>(sblk) * N + gcj) : uint16_t{0};
+                            }
+                        }
+                    }
+                    if (as_even_row && ((blk0 & 1) == 0) && (blk0 + 1 < b1))
+                    {
+                        if (tid < 64)
+                        {
+                            const int sgr = rb + tid;
+                            const bool svr = (sgr < M);
+                            cp_async_ca_8_zfill(
+                                &s_sa[stg][tid][0],
+                                svr ? (A_scales + static_cast<std::size_t>(sgr) * blocks + blk0) : A_scales,
+                                svr ? 8 : 0);
+                        }
+                    }
+                    else if (tid < 128)
+                    {
+                        const int sr = tid >> 1;
+                        const int skk = tid & 1;
+                        const int sgr = rb + sr;
+                        const int sblk = blk0 + skk;
+                        const bool svr = (sgr < M) && (sblk < b1);
+                        cp_async_ca_4_zfill(
+                            &s_sa[stg][sr][skk],
+                            svr ? (A_scales + static_cast<std::size_t>(sgr) * blocks + sblk) : A_scales,
+                            svr ? 4 : 0);
+                    }
+                    cp_async_commit();
+                };
+
+#pragma unroll 1
+                for (int tile = cta_id; tile < total; tile += num_ctas)
+                {
+                    const int ks = tile / tmn, rem = tile - ks * tmn;
+                    const int tm = rem / tn_cnt, tn = rem - tm * tn_cnt;
+                    const int rb = tm * 64, cb = tn * 64;
+                    const int b0 = (ks * blocks) / sk, b1 = ((ks + 1) * blocks) / sk;
+                    const int n_blks = b1 - b0;
+                    if (n_blks <= 0)
+                        continue;
+                    const int n_pairs = (n_blks + 1) >> 1;
+                    float acc[4][4] = {};
+                    issue2(0, rb, cb, b0, b1);
+                    cp_async_wait<0>();
+                    __syncthreads();
+#pragma unroll 1
+                    for (int pi = 0; pi < n_pairs; ++pi)
+                    {
+                        const int cur = pi & 1;
+                        const int blk0 = b0 + (pi << 1);
+                        if (pi + 1 < n_pairs)
+                            issue2(cur ^ 1, rb, cb, blk0 + 2, b1);
+#pragma unroll
+                        for (int kk = 0; kk < 2; ++kk)
+                        {
+                            if (kk == 0 || blk0 + 1 < b1)
+                            {
+                                uint32_t af[4];
+                                const uint32_t pa = static_cast<uint32_t>(__cvta_generic_to_shared(&s_a[cur][kk][row_ld][swz_a]));
+                                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                    : "=r"(af[0]), "=r"(af[1]), "=r"(af[2]), "=r"(af[3]) : "r"(pa));
+                                const float sa0 = s_sa[cur][r0][kk], sa1 = s_sa[cur][r1][kk];
+#pragma unroll
+                                for (int nf = 0; nf < 4; ++nf)
+                                {
+                                    const int col_off = wn * 32 + nf * 8;
+                                    const int bc = col_off + col_ld_off;
+                                    uint32_t bf[2];
+                                    const uint32_t pb = static_cast<uint32_t>(__cvta_generic_to_shared(&s_b[cur][kk][bc][((bc & 1) ^ bhalf_ld) * 4]));
+                                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];" : "=r"(bf[0]), "=r"(bf[1]) : "r"(pb));
+                                    int32_t dot[4] = {0, 0, 0, 0};
+                                    mma_m16n8k32_s8(dot, af, bf);
+                                    const uint32_t spair = *reinterpret_cast<const uint32_t *>(&s_ws16[cur][kk][col_off + co0]);
+                                    const float2 ws01 = __half22float2(*reinterpret_cast<const __half2 *>(&spair));
+                                    acc[nf][0] = __fadd_rn(acc[nf][0], device_native_quantised_contract::singleScaleBlock(dot[0], ws01.x, sa0));
+                                    acc[nf][1] = __fadd_rn(acc[nf][1], device_native_quantised_contract::singleScaleBlock(dot[1], ws01.y, sa0));
+                                    acc[nf][2] = __fadd_rn(acc[nf][2], device_native_quantised_contract::singleScaleBlock(dot[2], ws01.x, sa1));
+                                    acc[nf][3] = __fadd_rn(acc[nf][3], device_native_quantised_contract::singleScaleBlock(dot[3], ws01.y, sa1));
+                                }
+                            }
+                        }
+                        if (pi + 1 < n_pairs)
+                        {
+                            cp_async_wait<0>();
+                            __syncthreads();
+                        }
+                    }
+                    float *dst = (sk > 1) ? (partials_buf + static_cast<std::size_t>(ks) * M * N) : out;
+                    const int gr0 = rb + r0, gr1 = rb + r1;
+#pragma unroll
+                    for (int nf = 0; nf < 4; ++nf)
+                    {
+                        const int gc0 = cb + wn * 32 + nf * 8 + co0;
+                        if (((N & 1) == 0) && gc0 + 1 < N)
+                        {
+                            if (gr0 < M) *reinterpret_cast<float2 *>(dst + static_cast<std::size_t>(gr0) * N + gc0) = make_float2(acc[nf][0], acc[nf][1]);
+                            if (gr1 < M) *reinterpret_cast<float2 *>(dst + static_cast<std::size_t>(gr1) * N + gc0) = make_float2(acc[nf][2], acc[nf][3]);
+                        }
+                        else
+                        {
+                            if (gr0 < M) { if (gc0 < N) dst[static_cast<std::size_t>(gr0) * N + gc0] = acc[nf][0]; if (gc0 + 1 < N) dst[static_cast<std::size_t>(gr0) * N + gc0 + 1] = acc[nf][1]; }
+                            if (gr1 < M) { if (gc0 < N) dst[static_cast<std::size_t>(gr1) * N + gc0] = acc[nf][2]; if (gc0 + 1 < N) dst[static_cast<std::size_t>(gr1) * N + gc0 + 1] = acc[nf][3]; }
+                        }
+                    }
+                    __syncthreads();
+                }
+                return sk;
+            }
+            (void)smem_20k;
+
             // 3-stage XOR-swizzled SMEM layout (13,440 B <= 15,872 B pre-args -> 2 stages in flight, 0 bank conflicts!):
             //   s_a[3][64][8]  (int32_t)  = 6,144 B (offset      0)
             //   s_b[3][64][8]  (int32_t)  = 6,144 B (offset  6,144)
@@ -2869,11 +3075,6 @@ namespace llaminar2::cuda::retained_prefill
                 }
                 cp_async_commit();
             };
-
-            const int row_ld = wm * 16 + (lane & 15);
-            const int swz_a  = ((row_ld & 1) ^ (lane >> 4)) * 4;
-            const int col_ld_off = lane & 7;
-            const int bhalf_ld   = (lane >> 3) & 1;
 
 #pragma unroll 1
             for (int tile = cta_id; tile < total; tile += num_ctas)
@@ -4400,6 +4601,133 @@ namespace llaminar2::cuda::retained_prefill
                                   (injection_out != nullptr);
         const bool split_branches = (!do_float_inj) || (inj_branch_partials != nullptr);
 
+        // Dedicated branch-free 0-ULP H=2560 FP32-injection fast path (PreparedWeightRepresentationContract
+        // promotes all hc_{attn,ffn}_inject.weight matrices to FP32 on device): overlaps 3-way float4 residual
+        // loads (exact 0->1->2 FMA order) and pre-issues norm_gain + 4x FP32 injection __ldg loads BEFORE warp32
+        // amax/pack32 shuffles & 4B-packed global stores (-23.6 us/L M=512, -6.1 us/L M=83, compact .text!).
+        if (hidden == 2560 && split_branches && has_previous_write && row_cache_2560 != nullptr &&
+            normalized_out == nullptr && norm_q8_sums == nullptr && do_float_inj &&
+            injection.encoding == WeightEncoding::FP32 &&
+            ((reinterpret_cast<std::uintptr_t>(trunk_out) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(prev_residual) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(prev_block) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(norm_q8_codes) & 3u) == 0u))
+        {
+            constexpr int kH = 2560;
+            constexpr int kW = 10240;
+            constexpr int kBlks = 80;
+            const int total_tasks = live_rows * 4;
+            const bool stream_io = (live_rows > 128);
+            const auto *wf = static_cast<const float *>(injection.floating_weights);
+            const int c0 = static_cast<int>(tid) << 2;
+            const int c1 = (static_cast<int>(tid) + 256) << 2;
+            const int c2 = (static_cast<int>(tid) + 512) << 2;
+            const bool v2 = (tid < 128u);
+#pragma unroll 1
+            for (int task = cta_id; task < total_tasks; task += num_ctas)
+            {
+                const int row = task >> 2;
+                const int br = task & 3;
+                const std::size_t r1 = static_cast<std::size_t>(row) * kH;
+                const std::size_t br_base = static_cast<std::size_t>(row) * kW + static_cast<std::size_t>(br) * kH;
+                const float gb = qwen4exp::branch_norm_native::residualGate(
+                    prev_gates[static_cast<std::size_t>(row) * 4u + br]);
+                const float4 pr0 = stream_io ? ldcs_f4(prev_residual + br_base + c0)
+                                             : *reinterpret_cast<const float4 *>(prev_residual + br_base + c0);
+                const float4 pb0 = __ldg(reinterpret_cast<const float4 *>(prev_block + r1 + c0));
+                const float4 pr1 = stream_io ? ldcs_f4(prev_residual + br_base + c1)
+                                             : *reinterpret_cast<const float4 *>(prev_residual + br_base + c1);
+                const float4 pb1 = __ldg(reinterpret_cast<const float4 *>(prev_block + r1 + c1));
+                float4 pr2{}, pb2{};
+                if (v2)
+                {
+                    pr2 = stream_io ? ldcs_f4(prev_residual + br_base + c2)
+                                    : *reinterpret_cast<const float4 *>(prev_residual + br_base + c2);
+                    pb2 = __ldg(reinterpret_cast<const float4 *>(prev_block + r1 + c2));
+                }
+                float sq_sum = 0.0f;
+                auto apply3 = [&](float4 pr, float4 pb, int ch) __attribute__((always_inline)) {
+                    float4 o;
+                    o.x = qwen4exp::branch_norm_native::residualValue(pr.x, gb, pb.x);
+                    o.y = qwen4exp::branch_norm_native::residualValue(pr.y, gb, pb.y);
+                    o.z = qwen4exp::branch_norm_native::residualValue(pr.z, gb, pb.z);
+                    o.w = qwen4exp::branch_norm_native::residualValue(pr.w, gb, pb.w);
+                    if (stream_io) stcs_f4(trunk_out + br_base + ch, o);
+                    else           *reinterpret_cast<float4 *>(trunk_out + br_base + ch) = o;
+                    *reinterpret_cast<float4 *>(row_cache_2560 + ch) = o;
+                    sq_sum = fmaf(o.x, o.x, fmaf(o.y, o.y, fmaf(o.z, o.z, fmaf(o.w, o.w, sq_sum))));
+                };
+                apply3(pr0, pb0, c0);
+                apply3(pr1, pb1, c1);
+                if (v2) apply3(pr2, pb2, c2);
+
+                const float total_sq = qwen4exp::branch_norm_native::squareSum(sq_sum, norm_smem_256);
+                const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total_sq, kH, hc_eps);
+                if (inv_rms_out != nullptr && tid == 0u)
+                    inv_rms_out[task] = inv_rms;
+
+                float ia0 = 0.0f, ia1 = 0.0f, ia2 = 0.0f, ia3 = 0.0f;
+                const std::size_t q_row_base = static_cast<std::size_t>(task) * kBlks;
+                const int c_br = br * kH;
+#pragma unroll 1
+                for (int i = 0; i < 10; ++i)
+                {
+                    const int blk = warp + i * 8;
+                    const int ch = blk * 32 + static_cast<int>(lane);
+                    const int c = c_br + ch;
+                    const float v = row_cache_2560[ch];
+                    const float ng_v = __ldg(norm_gain + c);
+                    const float iw0 = __ldg(wf + c);
+                    const float iw1 = __ldg(wf + kW + c);
+                    const float iw2 = __ldg(wf + 2 * kW + c);
+                    const float iw3 = __ldg(wf + 3 * kW + c);
+                    const float nval = qwen4exp::branch_norm_native::normalizedElement(v, inv_rms, ng_v);
+                    float amax = fabsf(nval);
+#pragma unroll
+                    for (int m = 16; m > 0; m >>= 1)
+                        amax = fmaxf(amax, ptxShflBflyF32(amax, m));
+                    const float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                    const int32_t q = static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, nval * (1.0f / scale)))));
+                    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(q));
+                    const uint32_t b1 = ptxShflBfly32(b0, 1);
+                    const uint32_t b2 = ptxShflBfly32(b0, 2);
+                    const uint32_t b3 = ptxShflBfly32(b1, 2);
+                    const std::size_t q_blk = q_row_base + blk;
+                    if ((lane & 3u) == 0u)
+                    {
+                        const uint32_t pk = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                        reinterpret_cast<uint32_t *>(norm_q8_codes + q_blk * 32u)[lane >> 2] = pk;
+                    }
+                    if (lane == 0u)
+                        norm_q8_scales[q_blk] = scale;
+                    ia0 = fmaf(nval, iw0, ia0);
+                    ia1 = fmaf(nval, iw1, ia1);
+                    ia2 = fmaf(nval, iw2, ia2);
+                    ia3 = fmaf(nval, iw3, ia3);
+                }
+                __syncthreads();
+                auto red = [&](int idx, float s) __attribute__((always_inline)) {
+#pragma unroll
+                    for (int m = 16; m > 0; m >>= 1)
+                        s = __fadd_rn(s, ptxShflBflyF32(s, m));
+                    if (lane == 0u)
+                        norm_smem_256[idx * 8 + warp] = s;
+                };
+                red(0, ia0); red(1, ia1); red(2, ia2); red(3, ia3);
+                __syncthreads();
+                if (tid < 4u)
+                {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w)
+                        s = __fadd_rn(s, norm_smem_256[tid * 8 + w]);
+                    inj_branch_partials[static_cast<std::size_t>(task) * 4u + tid] = s;
+                }
+                __syncthreads();
+            }
+            return;
+        }
+
         auto accum_inj = [&](float nval, int c, float &ia0, float &ia1, float &ia2, float &ia3) __attribute__((always_inline)) {
             if (injection.encoding == WeightEncoding::BF16)
             {
@@ -4437,6 +4765,7 @@ namespace llaminar2::cuda::retained_prefill
                 : 0.0f;
 
             float sq_sum = 0.0f;
+            const bool stream_io = (live_rows > 128);
             if (((hidden & 3) == 0) &&
                 ((reinterpret_cast<std::uintptr_t>(trunk_out) & 15u) == 0u) &&
                 (!has_previous_write ||
@@ -4444,7 +4773,6 @@ namespace llaminar2::cuda::retained_prefill
                   ((reinterpret_cast<std::uintptr_t>(prev_block) & 15u) == 0u))))
             {
                 const int hidden4 = hidden >> 2;
-                const bool stream_io = (live_rows > 128);
 #pragma unroll 1
                 for (int ch4 = static_cast<int>(tid); ch4 < hidden4; ch4 += 256)
                 {
@@ -4514,12 +4842,13 @@ namespace llaminar2::cuda::retained_prefill
                     stcs_f32(normalized_out + br_base + ch, nval);
                 const std::size_t q_blk =
                     (static_cast<std::size_t>(row) * 4u + br) * blocks_per_branch + blk;
-                quantizeWarp32BlockQ8(
+                quantizeWarp32BlockQ8<true>(
                     nval,
                     norm_q8_codes + q_blk * 32u,
                     norm_q8_scales + q_blk,
                     norm_q8_sums ? (norm_q8_sums + q_blk * 4u) : nullptr,
-                    lane);
+                    lane,
+                    false);
                 if (do_float_inj)
                     accum_inj(nval, c, ia0, ia1, ia2, ia3);
             }

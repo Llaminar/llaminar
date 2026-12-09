@@ -6,20 +6,16 @@
  * 20.97 MB `normalized_out` read + Phase 3b `grid_sync()` across all 48 HCFFN + 36 GDN + 12 QSA layers
  * (`-6.04 GB` DRAM traffic per PF595 pass!).
  *
- * Wave D2-C1 Roofline Geometry:
- *  - Double-buffered `s_b[2][128][8]` (`16,384 B`) + `s_sb[2][128]` (`512 B`) hides 100% of `hc_up` weight
- *    latency while reusing each loaded weight tile across **`BM = 64` rows** for `M >= 128` (`640` tiles =
- *    `4.0` exact waves on `160` CTAs, **2x fewer weight DRAM reads**!) and **`BM = 32` rows** for `M < 128`
- *    (`240` tiles = `1.5` waves with cached L2 `trunk_out` reads).
- *  - Total SMEM = `21,504 B + sizeof(FusedHCUpArgs) <= 22,768 B` (`PrefillTwoTermImmaShared`, `0B` spills,
- *    `2 CTAs/SM` in 48 KB SMEM!).
- *
- * Arithmetic contract:
- *  - Preserves exact two-term Q8 IMMA separation (`sum0` primary + `sum1` residual -> `__fadd_rn(sum0, sum1)`).
- *  - Recomputes `normalizedElement(trunk_out[r, br, ch], inv_rms[r, br], norm_gain[br, ch])` on the fly
- *    using Phase 1's 8 KB `inv_rms` table stored in unused `sptr(2)`.
- *  - Folds branches in exact canonical `0 -> 1 -> 2 -> 3` `appendReadBranch` order, scales by `0.25f`, and
- *    emits `mixed_out` and/or warp-32 Q8 `(codes, scales, sums)` directly from registers.
+ * Wave D2-C1 / PF-M2v5 Roofline Geometry:
+ *  - Double-buffered `s_b[2][128][8]` (`8,192 B`) + `s_ap/s_ar` (`8,192 B`) + `s_sp/s_sr/s_sb` (`1,536 B`)
+ *    hides 100% of `hc_up` weight latency while reusing each loaded weight tile across **`BM = 64` rows**
+ *    for `M > 64` (`640` tiles at `M=512`, `160` tiles = `1.0` wave at `M=83`) and **`BM = 32` rows** for `M <= 64`.
+ *  - Read-only 1-arg `FusedHCUpArgs` pocket at `sh + 21,504 B` (written ONCE before the tile loop) kills
+ *    all caller `sptr(2..8)` live ranges before `sum0`/`sum1` (`0B` spills across ALL 40 prefill kernels!),
+ *    while contiguous per-CTA `(tn, tm)` column-major partitioning (`[t_beg, t_end)`) removes per-tile
+ *    `if (tid==0)` SMEM updates (`9 -> 5 BAR.SYNC`), keeps each 40 KB `hc_up` column tile hot in the exact
+ *    same SM's L1/L2 across sibling CTAs, and explicit `ld.global` / `st.global` PTX removes generic `LD.E/ST.E`
+ *    with branch-free 4B-packed Q8 stores (`0 BRA.DIV` stubs, `-10..-13 us/L`, `0-ULP`!).
  */
 #pragma once
 
@@ -46,106 +42,80 @@ namespace llaminar2::cuda::retained_prefill
         int hidden;
         int blocks;
         int N;
-        int cta_id;
-        int num_ctas;
         int tiles_n;
-        int total_tiles;
-        int use64;
+        int tiles_m;
+        int t_beg;
+        int t_end;
         int bm;
-        int cur_tile;
-        int cur_tn;
-        int cur_rb;
-        int cur_cb;
+        uint32_t flags; ///< bit0=use64, bit1=sc_al16, bit2=stream_tr
     };
 
-    /**
-     * @brief Inlined 1-arg body for Fused Two-Term HC Up (`Q8_0`) + ResidualRead + FP16/SingleQ8.
-     *
-     * Args live in `sh` offset `21,504` (outside both the `21,504 B` compute overlay and the `16,384 B`
-     * `s_rl[4][32][32]` epilogue overlay) so 20+ base pointers and loop state stay in SMEM -> `0B` spills.
-     */
+    /** @brief Separate mutable 2-slot SMEM handshake so `FusedHCUpArgs` stays 100% read-only (0 per-blk int-div!). */
+    struct alignas(16) FusedHCUpCtrl
+    {
+        int tile_a;
+        int tn_a;
+        int rb_a;
+        int tile_e;
+        int tn_e;
+        int rb_e;
+        int mc_a;
+        int mc_b;
+    };
+
     static __device__ __forceinline__ void persistentFusedHCUpReadQ8Body(PrefillTwoTermImmaShared &sh)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        constexpr std::size_t kArgsOffset = 21504u;
-        static_assert(sizeof(PrefillTwoTermImmaShared) >= kArgsOffset + sizeof(FusedHCUpArgs),
-            "PrefillTwoTermImmaShared must fit 21,504 B double-buffered B overlay + FusedHCUpArgs");
-
         using namespace ::llaminar2::cuda::prefill;
-        auto *raw  = reinterpret_cast<uint8_t *>(&sh);
-        auto &a = *reinterpret_cast<FusedHCUpArgs *>(raw + kArgsOffset);
-        if (a.M <= 0 || a.hidden <= 0 || a.blocks <= 0 || a.N != 4 * a.hidden)
-            return;
+        constexpr std::size_t kCtrlOff = 21504u + 192u;
+        static_assert(sizeof(FusedHCUpArgs) <= 192u && kCtrlOff + sizeof(FusedHCUpCtrl) <= sizeof(PrefillTwoTermImmaShared),
+            "FusedHCUpArgs + FusedHCUpCtrl must fit in tail of PrefillTwoTermImmaShared (21504..22768)");
 
-        // True full double-buffered A+B SMEM layout (17,920 B <= 21,504 B pre-args, 0 overlap with FusedHCUpArgs):
-        //   s_b[2][128][8]  (int32_t)  = 8,192 B (offset      0)
-        //   s_ap[2][64][8]  (int32_t)  = 4,096 B (offset  8,192)
-        //   s_ar[2][64][8]  (int32_t)  = 4,096 B (offset 12,288)
-        //   s_sp[2][64]     (float)    =   512 B (offset 16,384)
-        //   s_sr[2][64]     (float)    =   512 B (offset 16,896)
-        //   s_sb[2][128]    (uint16_t) =   512 B (offset 17,408 -> end 17,920 B <= 21,504 B!)
-        auto *s_b  = reinterpret_cast<int32_t  (*)[128][8]>(raw);            // 8,192 B
-        auto *s_ap = reinterpret_cast<int32_t  (*)[64][8]>(raw + 8192u);     // 4,096 B
+        uint8_t *raw = reinterpret_cast<uint8_t *>(&sh);
+        const auto &a = *reinterpret_cast<const FusedHCUpArgs *>(raw + 21504u);
+        auto &cm = *reinterpret_cast<FusedHCUpCtrl *>(raw + kCtrlOff);
+        const volatile FusedHCUpCtrl &vc = cm;
+        auto *s_b  = reinterpret_cast<int32_t  (*)[128][8]>(raw);            // 8,192 B (XOR swizzled 16B)
+        auto *s_ap = reinterpret_cast<int32_t  (*)[64][8]>(raw + 8192u);     // 4,096 B (XOR swizzled 16B)
         auto *s_ar = reinterpret_cast<int32_t  (*)[64][8]>(raw + 12288u);    // 4,096 B
         auto *s_sp = reinterpret_cast<float    (*)[64]>(raw + 16384u);       //   512 B
         auto *s_sr = reinterpret_cast<float    (*)[64]>(raw + 16896u);       //   512 B
         auto *s_sb = reinterpret_cast<uint16_t (*)[128]>(raw + 17408u);      //   512 B
         auto *s_rl = reinterpret_cast<float    (*)[32][32]>(raw);            // 16,384 B epilogue overlay
 
-        if (localTid() == 0)
-        {
-            const int tn_all = a.hidden >> 5;
-            const int u64 = (a.M > 64) ? 1 : 0; // M=83 -> 2*80 = 160 exact CTAs (1.0 wave vs 2 waves!)
-            const int bm_v = u64 ? 64 : 32;
-            a.tiles_n = tn_all;
-            a.use64 = u64;
-            a.bm = bm_v;
-            a.total_tiles = ((a.M + bm_v - 1) / bm_v) * tn_all;
-            a.cur_tile = a.cta_id;
-        }
-        __syncthreads();
-
 #pragma unroll 1
         for (;;)
         {
-            const int tile = static_cast<const volatile int &>(a.cur_tile);
-            if (tile >= a.total_tiles)
+            if (vc.tile_a >= a.t_end)
                 break;
-            if (localTid() == 0)
-            {
-                const int tm = tile / a.tiles_n;
-                const int tn = tile - tm * a.tiles_n;
-                a.cur_tn = tn;
-                a.cur_rb = tm * a.bm;
-                a.cur_cb = tn * 32;
-            }
-            __syncthreads();
 
             auto issue_ab = [&](int stg, int blk) __attribute__((always_inline)) {
                 int l_tid;
                 asm volatile("mov.u32 %0, %%tid.x;" : "=r"(l_tid));
+                const int rb = vc.rb_a;
+                const int cb = vc.tn_a * 32;
                 const int hidden = a.hidden;
                 const int N = a.N;
-                const int cb = a.cur_cb;
+                const uint32_t fl = a.flags;
                 const int cf = l_tid >> 1;    // 0..127 (br*32 + c)
                 const int br = cf >> 5;       // 0..3
                 const int c  = cf & 31;       // 0..31
                 const int h  = l_tid & 1;     // 0..1
                 const int gc = br * hidden + cb + c;
-                const std::size_t elem = static_cast<std::size_t>(blk) * N + gc;
                 cp_async_cg_16_zfill_128(
                     &s_b[stg][cf][((cf & 1) ^ h) * 4],
-                    a.w_payload + elem * 32u + h * 16u, 16);
+                    a.w_payload + (static_cast<std::size_t>(blk) * N + gc) * 32u + h * 16u, 16);
                 if (l_tid < 16)
                 {
                     const int br2 = l_tid >> 2;
                     const int q   = l_tid & 3;
                     const int gc2 = br2 * hidden + cb + q * 8;
                     const uint16_t *wsc = a.w_scales;
-                    const bool sc_aligned16 = ((hidden & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(wsc) & 15u) == 0u);
-                    if (sc_aligned16)
+                    if ((fl & 2u) != 0u)
                     {
-                        cp_async_cg_16_zfill_128(&s_sb[stg][br2 * 32 + q * 8], wsc + static_cast<std::size_t>(blk) * N + gc2, 16);
+                        cp_async_cg_16_zfill_128(
+                            &s_sb[stg][br2 * 32 + q * 8],
+                            wsc + static_cast<std::size_t>(blk) * N + gc2, 16);
                     }
                     else
                     {
@@ -154,21 +124,25 @@ namespace llaminar2::cuda::retained_prefill
                             s_sb[stg][br2 * 32 + q * 8 + j] = __ldg(wsc + static_cast<std::size_t>(blk) * N + gc2 + j);
                     }
                 }
-                const int n_threads_a = a.use64 ? 128 : 64;
+                const int n_threads_a = ((fl & 1u) != 0u) ? 128 : 64;
                 if (l_tid < n_threads_a)
                 {
-                    const int r = l_tid >> 1, ah = l_tid & 1, gr = a.cur_rb + r;
+                    const int r = l_tid >> 1, ah = l_tid & 1, gr = rb + r;
                     const bool vr = gr < a.M;
                     const int blocks = a.blocks;
                     const std::size_t off = (static_cast<std::size_t>(gr) * blocks + blk) * 32u + ah * 16u;
                     const int sw = ((r & 1) ^ ah) * 4;
-                    cp_async_cg_16_zfill_128(&s_ap[stg][r][sw], vr ? (a.prim_codes + off) : a.prim_codes, vr ? 16 : 0);
-                    cp_async_cg_16_zfill_128(&s_ar[stg][r][sw], vr ? (a.res_codes + off) : a.res_codes, vr ? 16 : 0);
+                    const int8_t *pc = a.prim_codes;
+                    const int8_t *rc = a.res_codes;
+                    cp_async_cg_16_zfill_128(&s_ap[stg][r][sw], vr ? (pc + off) : pc, vr ? 16 : 0);
+                    cp_async_cg_16_zfill_128(&s_ar[stg][r][sw], vr ? (rc + off) : rc, vr ? 16 : 0);
                     if (ah == 0)
                     {
                         const std::size_t soff = static_cast<std::size_t>(gr) * blocks + blk;
-                        cp_async_ca_4_zfill(&s_sp[stg][r], vr ? (a.prim_scales + soff) : a.prim_scales, vr ? 4 : 0);
-                        cp_async_ca_4_zfill(&s_sr[stg][r], vr ? (a.res_scales + soff) : a.res_scales, vr ? 4 : 0);
+                        const float *ps = a.prim_scales;
+                        const float *rs = a.res_scales;
+                        cp_async_ca_4_zfill(&s_sp[stg][r], vr ? (ps + soff) : ps, vr ? 4 : 0);
+                        cp_async_ca_4_zfill(&s_sr[stg][r], vr ? (rs + soff) : rs, vr ? 4 : 0);
                     }
                 }
                 cp_async_commit();
@@ -184,9 +158,8 @@ namespace llaminar2::cuda::retained_prefill
             for (int blk = 0; blk < a.blocks; ++blk)
             {
                 const int cur = blk & 1;
-                const int nxt = cur ^ 1;
                 if (blk + 1 < a.blocks)
-                    issue_ab(nxt, blk + 1);
+                    issue_ab(cur ^ 1, blk + 1);
 
                 int l_tid;
                 asm volatile("mov.u32 %0, %%tid.x;" : "=r"(l_tid));
@@ -202,101 +175,77 @@ namespace llaminar2::cuda::retained_prefill
                 const int r0 = wm * 16 + (lane >> 2);
                 const int r1 = r0 + 8;
 
-                // Load B fragments & scales ONCE and reuse across BOTH 32-row chunks (2x fewer ldmatrix & 1 barrier/blk!)
                 uint32_t bf_all[4][2];
                 float2 ws_all[4];
 #pragma unroll
                 for (int nf = 0; nf < 4; ++nf)
                 {
                     const int bc = br_w * 32 + nf * 8 + col_ld_off;
-                    const uint32_t pb = static_cast<uint32_t>(__cvta_generic_to_shared(&s_b[cur][bc][((bc & 1) ^ bhalf_ld) * 4]));
-                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];" : "=r"(bf_all[nf][0]), "=r"(bf_all[nf][1]) : "r"(pb));
-                    const int sc_off = br_w * 32 + nf * 8 + c0;
-                    const uint32_t spair = *reinterpret_cast<const uint32_t *>(&s_sb[cur][sc_off]);
+                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                        : "=r"(bf_all[nf][0]), "=r"(bf_all[nf][1])
+                        : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_b[cur][bc][((bc & 1) ^ bhalf_ld) * 4]))));
+                    const uint32_t spair = *reinterpret_cast<const uint32_t *>(&s_sb[cur][br_w * 32 + nf * 8 + c0]);
                     ws_all[nf] = __half22float2(*reinterpret_cast<const __half2 *>(&spair));
                 }
 
-                // Chunk 0 (rows 0..31)
-                {
+                auto do_chunk = [&](int ro, float (&sm)[4][4]) __attribute__((always_inline)) {
                     uint32_t ap[4], ar[4];
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                         : "=r"(ap[0]), "=r"(ap[1]), "=r"(ap[2]), "=r"(ap[3])
-                        : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_ap[cur][row_ld0][swz_a]))));
+                        : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_ap[cur][ro + row_ld0][swz_a]))));
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                         : "=r"(ar[0]), "=r"(ar[1]), "=r"(ar[2]), "=r"(ar[3])
-                        : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_ar[cur][row_ld0][swz_a]))));
-                    const float sp0 = s_sp[cur][r0], sp1 = s_sp[cur][r1];
-                    const float sr0 = s_sr[cur][r0], sr1 = s_sr[cur][r1];
+                        : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_ar[cur][ro + row_ld0][swz_a]))));
+                    const float sp0 = s_sp[cur][ro + r0], sp1 = s_sp[cur][ro + r1];
+                    const float sr0 = s_sr[cur][ro + r0], sr1 = s_sr[cur][ro + r1];
 #pragma unroll
                     for (int nf = 0; nf < 4; ++nf)
                     {
                         int32_t dp[4] = {0, 0, 0, 0};
-                        mma_m16n8k32_s8(dp, ap, bf_all[nf]);
                         int32_t dr[4] = {0, 0, 0, 0};
+                        mma_m16n8k32_s8(dp, ap, bf_all[nf]);
                         mma_m16n8k32_s8(dr, ar, bf_all[nf]);
-                        sum0[nf][0] = __fadd_rn(sum0[nf][0], __fadd_rn(
+                        sm[nf][0] = __fadd_rn(sm[nf][0], __fadd_rn(
                             device_native_quantised_contract::singleScaleBlock(dp[0], ws_all[nf].x, sp0),
                             device_native_quantised_contract::singleScaleBlock(dr[0], ws_all[nf].x, sr0)));
-                        sum0[nf][1] = __fadd_rn(sum0[nf][1], __fadd_rn(
+                        sm[nf][1] = __fadd_rn(sm[nf][1], __fadd_rn(
                             device_native_quantised_contract::singleScaleBlock(dp[1], ws_all[nf].y, sp0),
                             device_native_quantised_contract::singleScaleBlock(dr[1], ws_all[nf].y, sr0)));
-                        sum0[nf][2] = __fadd_rn(sum0[nf][2], __fadd_rn(
+                        sm[nf][2] = __fadd_rn(sm[nf][2], __fadd_rn(
                             device_native_quantised_contract::singleScaleBlock(dp[2], ws_all[nf].x, sp1),
                             device_native_quantised_contract::singleScaleBlock(dr[2], ws_all[nf].x, sr1)));
-                        sum0[nf][3] = __fadd_rn(sum0[nf][3], __fadd_rn(
+                        sm[nf][3] = __fadd_rn(sm[nf][3], __fadd_rn(
                             device_native_quantised_contract::singleScaleBlock(dp[3], ws_all[nf].y, sp1),
                             device_native_quantised_contract::singleScaleBlock(dr[3], ws_all[nf].y, sr1)));
                     }
-                }
-                if (a.use64 != 0)
-                {
-                    uint32_t ap[4], ar[4];
-                    const int row_ld1 = 32 + row_ld0;
-                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(ap[0]), "=r"(ap[1]), "=r"(ap[2]), "=r"(ap[3])
-                        : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_ap[cur][row_ld1][swz_a]))));
-                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(ar[0]), "=r"(ar[1]), "=r"(ar[2]), "=r"(ar[3])
-                        : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_ar[cur][row_ld1][swz_a]))));
-                    const float sp0 = s_sp[cur][32 + r0], sp1 = s_sp[cur][32 + r1];
-                    const float sr0 = s_sr[cur][32 + r0], sr1 = s_sr[cur][32 + r1];
-#pragma unroll
-                    for (int nf = 0; nf < 4; ++nf)
-                    {
-                        int32_t dp[4] = {0, 0, 0, 0};
-                        mma_m16n8k32_s8(dp, ap, bf_all[nf]);
-                        int32_t dr[4] = {0, 0, 0, 0};
-                        mma_m16n8k32_s8(dr, ar, bf_all[nf]);
-                        sum1[nf][0] = __fadd_rn(sum1[nf][0], __fadd_rn(
-                            device_native_quantised_contract::singleScaleBlock(dp[0], ws_all[nf].x, sp0),
-                            device_native_quantised_contract::singleScaleBlock(dr[0], ws_all[nf].x, sr0)));
-                        sum1[nf][1] = __fadd_rn(sum1[nf][1], __fadd_rn(
-                            device_native_quantised_contract::singleScaleBlock(dp[1], ws_all[nf].y, sp0),
-                            device_native_quantised_contract::singleScaleBlock(dr[1], ws_all[nf].y, sr0)));
-                        sum1[nf][2] = __fadd_rn(sum1[nf][2], __fadd_rn(
-                            device_native_quantised_contract::singleScaleBlock(dp[2], ws_all[nf].x, sp1),
-                            device_native_quantised_contract::singleScaleBlock(dr[2], ws_all[nf].x, sr1)));
-                        sum1[nf][3] = __fadd_rn(sum1[nf][3], __fadd_rn(
-                            device_native_quantised_contract::singleScaleBlock(dp[3], ws_all[nf].y, sp1),
-                            device_native_quantised_contract::singleScaleBlock(dr[3], ws_all[nf].y, sr1)));
-                    }
-                }
+                };
+                do_chunk(0, sum0);
+                if ((a.flags & 1u) != 0u)
+                    do_chunk(32, sum1);
                 if (blk + 1 < a.blocks)
                 {
                     cp_async_wait<0>();
                     __syncthreads();
                 }
             }
+            // Race-free 2-slot SMEM handshake: 0 extra barriers, 0 live loop regs, 0 per-K-block int-div!
+            if (localTid() == 0)
+                cm.mc_a = 0;
             __syncthreads();
 
-            // Fused ResidualRead (exact 0->1->2->3 appendReadBranch) + FP16 / SingleQ8 publication.
-            // Uses zero-CALL `quantizeWarp32BlockQ8Bar` + local tid recompute so `sum0`/`sum1` stay 100% in regs!
-            const int n_chunks = a.use64 ? 2 : 1;
 #pragma unroll 1
-            for (int mc = 0; mc < n_chunks; ++mc)
+            for (;;)
             {
                 int e_tid;
                 asm volatile("mov.u32 %0, %%tid.x;" : "=r"(e_tid));
+                const int mc_s = vc.mc_a;
+                if (e_tid == 0)
+                {
+                    cm.mc_b = mc_s;
+                    cm.tile_e = cm.tile_a;
+                    cm.tn_e = cm.tn_a;
+                    cm.rb_e = cm.rb_a;
+                }
                 const int e_warp = e_tid >> 5;
                 const int e_lane = e_tid & 31;
                 const int e_wm = e_warp >> 2;
@@ -308,72 +257,113 @@ namespace llaminar2::cuda::retained_prefill
                 for (int nf = 0; nf < 4; ++nf)
                 {
                     const int cc = nf * 8 + e_c0;
-                    const float v0 = (mc == 0) ? sum0[nf][0] : sum1[nf][0];
-                    const float v1 = (mc == 0) ? sum0[nf][1] : sum1[nf][1];
-                    const float v2 = (mc == 0) ? sum0[nf][2] : sum1[nf][2];
-                    const float v3 = (mc == 0) ? sum0[nf][3] : sum1[nf][3];
-                    s_rl[e_br][r0][cc]     = v0;
-                    s_rl[e_br][r0][cc + 1] = v1;
-                    s_rl[e_br][r1][cc]     = v2;
-                    s_rl[e_br][r1][cc + 1] = v3;
+                    s_rl[e_br][r0][cc]     = (mc_s == 0) ? sum0[nf][0] : sum1[nf][0];
+                    s_rl[e_br][r0][cc + 1] = (mc_s == 0) ? sum0[nf][1] : sum1[nf][1];
+                    s_rl[e_br][r1][cc]     = (mc_s == 0) ? sum0[nf][2] : sum1[nf][2];
+                    s_rl[e_br][r1][cc + 1] = (mc_s == 0) ? sum0[nf][3] : sum1[nf][3];
                 }
                 __syncthreads();
+
+                // Single compact epilogue loop: branch-free incremental (tn, rb) update (0 integer division!),
+                // 0 live loop regs across sum0/sum1, explicit ld.global/st.global PTX.
+                const int mc_e = vc.mc_b;
+                const uint32_t fl = a.flags;
+                if (e_tid == 0)
+                {
+                    const int mc_next = mc_e + 1;
+                    cm.mc_a = mc_next;
+                    if (mc_next >= (((fl & 1u) != 0u) ? 2 : 1))
+                    {
+                        cm.tile_a = cm.tile_e + 1;
+                        const int next_rb = cm.rb_e + a.bm;
+                        if (next_rb < a.tiles_m * a.bm)
+                        {
+                            cm.tn_a = cm.tn_e;
+                            cm.rb_a = next_rb;
+                        }
+                        else
+                        {
+                            cm.tn_a = cm.tn_e + 1;
+                            cm.rb_a = 0;
+                        }
+                    }
+                }
+                const int tn = vc.tn_e;
+                const int gr_base = vc.rb_e + mc_e * 32;
+                const int hidden_c = a.hidden;
+                const int N_c = a.N;
+                const int M_c = a.M;
+                const int tn_cnt = a.tiles_n;
+                const bool stream_tr = (fl & 4u) != 0u;
+                const int ch = tn * 32 + e_lane;
+                const float *ng_p = a.norm_gain + ch;
+                const float ng0 = __ldg(ng_p);
+                const float ng1 = __ldg(ng_p + hidden_c);
+                const float ng2 = __ldg(ng_p + 2 * hidden_c);
+                const float ng3 = __ldg(ng_p + 3 * hidden_c);
 #pragma unroll 1
                 for (int r = e_warp; r < 32; r += 8)
                 {
-                    const int gr = a.cur_rb + mc * 32 + r;
-                    if (gr < a.M)
+                    const int gr = gr_base + r;
+                    if (gr < M_c)
                     {
-                        const int hidden = a.hidden;
-                        const int ch = a.cur_cb + e_lane;
-                        const bool stream_tr = (a.M > 128);
-                        const std::size_t r4 = static_cast<std::size_t>(gr) * a.N;
-                        const std::size_t r1_off = static_cast<std::size_t>(gr) * hidden + ch;
-                        const float *tp0 = a.trunk_out + r4 + ch;
-                        const float tr0 = stream_tr ? ldcs_f32(tp0)                                         : *tp0;
-                        const float tr1 = stream_tr ? ldcs_f32(tp0 + static_cast<std::size_t>(hidden))      : *(tp0 + static_cast<std::size_t>(hidden));
-                        const float tr2 = stream_tr ? ldcs_f32(tp0 + static_cast<std::size_t>(hidden) * 2u) : *(tp0 + static_cast<std::size_t>(hidden) * 2u);
-                        const float tr3 = stream_tr ? ldcs_f32(tp0 + static_cast<std::size_t>(hidden) * 3u) : *(tp0 + static_cast<std::size_t>(hidden) * 3u);
-                        const float *ir_p = a.inv_rms_buf + static_cast<std::size_t>(gr) * 4u;
-                        const float *ng_p = a.norm_gain + ch;
-                        float sum_v = 0.0f;
-                        sum_v = qwen4exp::branch_norm_native::appendReadBranch(
-                            sum_v, s_rl[0][r][e_lane], qwen4exp::branch_norm_native::normalizedElement(tr0, ir_p[0], __ldg(ng_p)));
-                        sum_v = qwen4exp::branch_norm_native::appendReadBranch(
-                            sum_v, s_rl[1][r][e_lane], qwen4exp::branch_norm_native::normalizedElement(tr1, ir_p[1], __ldg(ng_p + hidden)));
-                        sum_v = qwen4exp::branch_norm_native::appendReadBranch(
-                            sum_v, s_rl[2][r][e_lane], qwen4exp::branch_norm_native::normalizedElement(tr2, ir_p[2], __ldg(ng_p + 2 * hidden)));
-                        sum_v = qwen4exp::branch_norm_native::appendReadBranch(
-                            sum_v, s_rl[3][r][e_lane], qwen4exp::branch_norm_native::normalizedElement(tr3, ir_p[3], __ldg(ng_p + 3 * hidden)));
-                        sum_v = __fmul_rn(sum_v, 0.25f);
-                        if (a.mixed_out != nullptr)
+                        const float *tp = a.trunk_out + static_cast<std::size_t>(gr) * N_c + ch;
+                        float t0, t1, t2, t3;
+                        if (stream_tr)
                         {
-                            if (stream_tr) stcs_f32(a.mixed_out + r1_off, sum_v);
-                            else           a.mixed_out[r1_off] = sum_v;
+                            t0 = ldcs_f32(tp);
+                            t1 = ldcs_f32(tp + hidden_c);
+                            t2 = ldcs_f32(tp + static_cast<std::size_t>(hidden_c) * 2u);
+                            t3 = ldcs_f32(tp + static_cast<std::size_t>(hidden_c) * 3u);
+                        }
+                        else
+                        {
+                            asm volatile("ld.global.f32 %0, [%1];" : "=f"(t0) : "l"(tp));
+                            asm volatile("ld.global.f32 %0, [%1];" : "=f"(t1) : "l"(tp + hidden_c));
+                            asm volatile("ld.global.f32 %0, [%1];" : "=f"(t2) : "l"(tp + static_cast<std::size_t>(hidden_c) * 2u));
+                            asm volatile("ld.global.f32 %0, [%1];" : "=f"(t3) : "l"(tp + static_cast<std::size_t>(hidden_c) * 3u));
+                        }
+                        const float *ir_p = a.inv_rms_buf + static_cast<std::size_t>(gr) * 4u;
+                        float sv = 0.0f;
+                        sv = qwen4exp::branch_norm_native::appendReadBranch(
+                            sv, s_rl[0][r][e_lane], qwen4exp::branch_norm_native::normalizedElement(t0, ir_p[0], ng0));
+                        sv = qwen4exp::branch_norm_native::appendReadBranch(
+                            sv, s_rl[1][r][e_lane], qwen4exp::branch_norm_native::normalizedElement(t1, ir_p[1], ng1));
+                        sv = qwen4exp::branch_norm_native::appendReadBranch(
+                            sv, s_rl[2][r][e_lane], qwen4exp::branch_norm_native::normalizedElement(t2, ir_p[2], ng2));
+                        sv = qwen4exp::branch_norm_native::appendReadBranch(
+                            sv, s_rl[3][r][e_lane], qwen4exp::branch_norm_native::normalizedElement(t3, ir_p[3], ng3));
+                        sv = __fmul_rn(sv, 0.25f);
+                        float *mix_p = a.mixed_out;
+                        if (mix_p != nullptr)
+                        {
+                            float *mp = mix_p + static_cast<std::size_t>(gr) * hidden_c + ch;
+                            if (stream_tr) stcs_f32(mp, sv);
+                            else           asm volatile("st.global.f32 [%0], %1;" :: "l"(mp), "f"(sv));
                         }
                         if (a.q8_codes_out != nullptr)
                         {
-                            const std::size_t q_blk = static_cast<std::size_t>(gr) * a.tiles_n + a.cur_tn;
-                            quantizeWarp32BlockQ8(
-                                sum_v,
+                            const std::size_t q_blk = static_cast<std::size_t>(gr) * tn_cnt + tn;
+                            quantizeWarp32BlockQ8<true>(
+                                sv,
                                 a.q8_codes_out + q_blk * 32u,
                                 a.q8_scales_out + q_blk,
                                 a.q8_sums_out ? (a.q8_sums_out + q_blk * 4u) : nullptr,
-                                static_cast<unsigned>(e_lane));
+                                static_cast<unsigned>(e_lane),
+                                false);
                         }
                     }
                 }
                 __syncthreads();
+                if (vc.mc_a >= (((a.flags & 1u) != 0u) ? 2 : 1))
+                    break;
             }
-            if (localTid() == 0)
-                a.cur_tile = a.cur_tile + a.num_ctas;
-            __syncthreads();
         }
 #endif
     }
 
     /**
-     * @brief Fused Two-Term HC Up (`Q8_0`) + ResidualRead + SingleQ8 publication wrapper.
+     * @brief Fused Two-Term HC Up (`Q8_0`) + ResidualRead + SingleQ8 publication wrapper (`0-ULP` exact).
      */
     static __device__ __forceinline__ void persistentFusedHCUpReadQ8(
         PrefillTwoTermImmaShared &sh,
@@ -394,15 +384,25 @@ namespace llaminar2::cuda::retained_prefill
         int cta_id,
         int num_ctas)
     {
+        if (M <= 0 || hidden <= 0 || w.blocks_per_row == 0u || w.n <= 0 || num_ctas <= 0)
+            return;
         if (localTid() == 0)
         {
             auto &a = *reinterpret_cast<FusedHCUpArgs *>(reinterpret_cast<uint8_t *>(&sh) + 21504u);
+            const auto *wsc = static_cast<const uint16_t *>(w.scales);
+            const bool use64 = (M > 64);
+            const int bm = use64 ? 64 : 32;
+            const int tn_all = hidden >> 5;
+            const int tm_all = (M + bm - 1) / bm;
+            const int total = tm_all * tn_all;
+            const bool sc_al = ((hidden & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(wsc) & 15u) == 0u);
+            const int t_beg = (cta_id * total) / num_ctas;
             a.prim_codes = prim_codes;
             a.prim_scales = prim_scales;
             a.res_codes = res_codes;
             a.res_scales = res_scales;
             a.w_payload = w.payload;
-            a.w_scales = static_cast<const uint16_t *>(w.scales);
+            a.w_scales = wsc;
             a.trunk_out = trunk_out;
             a.norm_gain = norm_gain;
             a.inv_rms_buf = inv_rms_buf;
@@ -414,8 +414,17 @@ namespace llaminar2::cuda::retained_prefill
             a.hidden = hidden;
             a.blocks = static_cast<int>(w.blocks_per_row);
             a.N = w.n;
-            a.cta_id = cta_id;
-            a.num_ctas = num_ctas;
+            a.tiles_n = tn_all;
+            a.tiles_m = tm_all;
+            a.t_beg = t_beg;
+            a.t_end = ((cta_id + 1) * total) / num_ctas;
+            a.bm = bm;
+            a.flags = (use64 ? 1u : 0u) | (sc_al ? 2u : 0u) | ((M > 128) ? 4u : 0u);
+            auto &cm = *reinterpret_cast<FusedHCUpCtrl *>(reinterpret_cast<uint8_t *>(&sh) + 21504u + 192u);
+            const int tn0 = t_beg / tm_all;
+            cm.tile_a = t_beg;
+            cm.tn_a = tn0;
+            cm.rb_a = (t_beg - tn0 * tm_all) * bm;
         }
         __syncthreads();
         persistentFusedHCUpReadQ8Body(sh);
