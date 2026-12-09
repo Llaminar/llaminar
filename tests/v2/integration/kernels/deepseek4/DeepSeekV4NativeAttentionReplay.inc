@@ -7,10 +7,17 @@
  * competitive CSA with several scratch passes, partial head tiles, and a
  * shrinking suffix after an overwriting long raw-ring publication. Fixed
  * decode additionally checks exact live partials and poison in every
- * unsubmitted partition, preserving the original partition arithmetic.
+ * unsubmitted partition, preserving the original partition arithmetic and
+ * the score-dominant fixed-decode launch extent.
  */
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4FixedDecodeGrid.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
+
+namespace llaminar2::deepseek4::cuda::test_detail
+{
+void *submittedGridProbeEntry() noexcept;
+}
 
 /** @test W, HCA and CSA native attention chains preserve the original outputs and compact bank bytes. */
 TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
@@ -22,9 +29,24 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
     // This isolated replay has no inference runner. Admit physical facts at
     // its startup boundary before the cooperative CSA resource check.
     llaminar2::initializeCUDAHardwareMetadata();
-    constexpr int heads = 17, width = 128, idxHeads = 3, idxWidth = 128, window = 8, capacity = 19;
-    constexpr int scoreRows = 4, poolRows = 1088, topK = 64;
+    // 33 indexer heads cross two complete IMMA cohorts and require an
+    // opt-in shared-memory row group, with one live head in the final cohort.
+    constexpr int heads = 17, width = 128, idxHeads = 33, idxWidth = 128, window = 8, capacity = 19;
+    constexpr int scoreRows = 4, poolRows = 4096, topK = 64;
     constexpr int groups = 1 + (heads - 1) / kDeepSeekV4SparseAttentionHeadTile;
+    constexpr int scoreDominantStart = 16379;
+    const llaminar2::OrderedVisibleTileWork decodeScore{4, kDeepSeekV4IndexerScoreThreads,
+        deepSeekV4IndexerScoreGridX(poolRows)};
+    // The admitted row sees 4095 keys (16 score CTAs) while the sparse
+    // partitions issue only six. Reusing the counted row bound here would
+    // reduce the width to six without changing the result of grid striding.
+    constexpr unsigned sparseBlocks = 6, stockBlocks = 16;
+    EXPECT_EQ(backend::fixedSelectedDecodeBlocks(decodeScore, scoreDominantStart,
+        (topK + 1) * 4 - 1, sparseBlocks, 132), stockBlocks);
+    EXPECT_EQ(backend::fixedSelectedDecodeBlocks(decodeScore, scoreDominantStart,
+        (topK + 1) * 4 - 1, sparseBlocks, 3), 3u);
+    EXPECT_EQ(backend::fixedSelectedDecodeBlocks(decodeScore, 255,
+        (topK + 1) * 4 - 1, sparseBlocks, 132), sparseBlocks);
     const PackedKVEntryFormat kvFormat{width, 64};
     const PackedIndexerKeyFormat idxFormat{idxWidth};
     const auto rope = RopePolicy::make(64, 10000.f, 0, 1.f, 32.f, 1.f);
@@ -119,14 +141,62 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
         EXPECT_EQ(graph.computeNodeCount(), decode ? 2u : 1u + countedSites);
         EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), decode ? 1u : countedSites);
         for (const auto [recordedRows, start] : {std::pair{19, 0}, {7, 2037}, {0, 8}, {1, 23}, {19, 4087},
-                                                {3, 125}, {0, 0}, {19, 0}})
+                                                {7, 255}, {3, 125}, {0, 0}, {19, 0}, {1, scoreDominantStart}})
         {
+            if (start == scoreDominantStart && (!decode || ratio != 4)) continue;
             const int rows = decode ? 1 : recordedRows;
             SCOPED_TRACE(rows);
             SCOPED_TRACE(start);
             auto pos = std::vector<std::int32_t>(capacity, -1);
             for (int r = 0; r < rows; ++r) pos[r] = start + r;
             upload(dPositions, pos);
+            if (start == scoreDominantStart)
+            {
+                // Preserve the production selector and native graph lowering.
+                // Substitute only the private test graph's leaf so the exact
+                // device-submitted width is observable, without a profiler or
+                // any observer argument in the production decode kernel.
+                DeviceBuffer<unsigned> submitted(6);
+                upload(submitted, std::vector<unsigned>(6, 0));
+                llaminar2::CUDAGraphCapture probe(stream_, ordinal);
+                ASSERT_TRUE(probe.beginCapture());
+                program.record(stream_, 7u);
+                ASSERT_TRUE(probe.endCapture());
+                cudaGraphNode_t anchor{}, selector{}, leaf{};
+                cudaGraph_t chain{};
+                std::size_t count = 1u;
+                CUDA_OK(cudaGraphGetRootNodes(probe.graph(), &anchor, &count));
+                ASSERT_EQ(count, 1u);
+                CUDA_OK(cudaGraphChildGraphNodeGetGraph(anchor, &chain));
+                count = 1u;
+                CUDA_OK(cudaGraphGetRootNodes(chain, &selector, &count));
+                ASSERT_EQ(count, 1u);
+                count = 1u;
+                CUDA_OK(cudaGraphNodeGetDependentNodes(selector, &leaf, nullptr, &count));
+                ASSERT_EQ(count, 1u);
+                cudaKernelNodeParams work{};
+                CUDA_OK(cudaGraphKernelNodeGetParams(leaf, &work));
+                int residentBlocks = 0;
+                CUDA_OK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&residentBlocks, work.func,
+                    static_cast<int>(work.blockDim.x), work.sharedMemBytes));
+                ASSERT_GT(residentBlocks, 0);
+                const auto sms = llaminar2::cudaHardwareMetadata().at(ordinal).sm_count;
+                ASSERT_GT(sms, 1); // The original program reserves one SM in this fixture.
+                const auto resident = static_cast<unsigned>(residentBlocks * (sms - 1));
+                void *arguments[]{&submitted.data};
+                work.func = backend::test_detail::submittedGridProbeEntry();
+                work.sharedMemBytes = 0;
+                work.kernelParams = arguments;
+                CUDA_OK(cudaGraphKernelNodeSetParams(leaf, &work));
+                cudaKernelNodeAttrValue cooperative{};
+                CUDA_OK(cudaGraphKernelNodeGetAttribute(leaf, cudaKernelNodeAttributeCooperative, &cooperative));
+                ASSERT_EQ(cooperative.cooperative, 1);
+                ASSERT_TRUE(probe.instantiate());
+                ASSERT_EQ(probe.loweredLiveLaunchSiteCount(), 1u);
+                ASSERT_TRUE(probe.launch());
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                EXPECT_EQ(download(submitted), (std::vector<unsigned>{std::min(resident, stockBlocks), 1, 1, 256, 1, 1}));
+            }
             const auto reset = [&] {
                 upload(dOut, std::vector<float>(dOut.count, poison));
                 upload(dScores, std::vector<float>(dScores.count, poison));
@@ -151,6 +221,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
             const auto out = download(dOut);
             const auto raw = download(dRaw);
             const auto selected = download(dSelected);
+            const auto referenceScores = download(dScores);
             const auto fullPartials = download(dPartial);
             reset();
             upload(dLive, std::vector<std::int32_t>{guard, rows, guard});
@@ -170,6 +241,21 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
             EXPECT_EQ(download(dLive), (std::vector<std::int32_t>{guard, rows, guard}));
             const auto scores = download(dScores);
             EXPECT_EQ(scores.front(), poison); EXPECT_EQ(scores.back(), poison);
+            if (ratio == 4)
+                for (int slot = 0; slot < scoreRows; ++slot)
+                {
+                    const int last = slot < rows ? slot + ((rows - 1 - slot) / scoreRows) * scoreRows : -1;
+                    const int visible = last >= 0 ? std::min((start + last + 1) / ratio, poolRows) : 0;
+                    const int writes = visible > topK ? visible : 0;
+                    const auto *actualScore = scores.data() + 1 + slot * poolRows;
+                    const auto *referenceScore = referenceScores.data() + 1 + slot * poolRows;
+                    // The standalone scorer writes all-fit scores, whereas
+                    // the native path must bypass them. Only the latest
+                    // competitive writer owns readable scores in each slot.
+                    EXPECT_EQ(std::memcmp(actualScore, referenceScore, writes * sizeof(float)), 0);
+                    EXPECT_TRUE(std::all_of(actualScore + writes, actualScore + poolRows,
+                        [&](float x) { return x == poison; }));
+                }
             if (decode)
             {
                 const int rawKeys = std::min(start + 1, window);
@@ -180,6 +266,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                 const int fullTiles = 1 + (nominal - 1) / tile;
                 const int partitionTiles = 1 + (fullTiles - 1) / partitionCount;
                 const int issued = 1 + (live - 1) / tile / partitionTiles;
+                if (start == scoreDominantStart) EXPECT_EQ(unsigned(groups * issued), sparseBlocks);
                 constexpr int words = (2 + width) * kDeepSeekV4SparseAttentionHeadTile;
                 const auto partials = download(dPartial);
                 EXPECT_EQ(partials.front(), poison);

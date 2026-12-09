@@ -31,10 +31,10 @@ namespace
         cudaGraphDeviceNode_t postNode)
     {
         const auto rows = static_cast<unsigned>(a.attention.rows.activeRows());
-        const auto start = rows ? checkedStart(a.attention.positions, rows) : 0u;
+        if (rows) (void)checkedStart(a.attention.positions, rows);
         setAttentionWork(ingress, prefillIngressGrid(a.ingress, rows, a.ingressResident));
         if constexpr (Selected)
-            setAttentionWork(shortlist, cooperativeShortlistBlocks(a.shortlist, start, rows, a.shortlistResident));
+            setAttentionWork(shortlist, countedShortlistBlocks(a.shortlist, rows, a.shortlistResident));
         setAttentionWork(sparse, rows * a.attention.groups);
         setAttentionWork(projection, post::nativePrefillProjectionBlocks(a.projection, a.projectionResident));
         setAttentionWork(postNode, post::nativePrefillPostBlocks(a.postArgs, rows, a.postResident));
@@ -178,7 +178,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         const auto work = denseCooperativeWork(p.ingress->native, workArgs);
         DensePrefillGridImage image{args, p.attention->rows, p.attention->indexed.value_or(CompetitiveShortlist{}),
             p.projection->args, p.post->program.args, resident,
-            p.selected ? p.attention->cooperative->maximumGrid() : 0u,
+            p.selected ? p.attention->cooperative->availableProcessors() : 0u,
             p.projection->admission.maximumGrid(), p.post->program.admission.maximumGrid()};
         cudaGraphDeviceNode_t handles[5]{};
         void *controlArgs[]{&handles[0], &handles[1], &handles[2], &handles[3], &handles[4], &image};
@@ -197,7 +197,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         if (p.selected)
         {
             auto shortlist = *p.attention->indexed;
-            unsigned resident = p.attention->cooperative->maximumGrid();
+            unsigned resident = p.attention->cooperative->availableProcessors();
             void *arguments[]{&shortlist, &resident};
             const std::array chain{denseCooperativeWork(*p.attention->cooperative, arguments), sparse};
             status = appendCUDASharedDeferredKernelChain(native, p.group, 1, nullptr, 0, chain);

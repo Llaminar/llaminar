@@ -720,6 +720,27 @@ __device__ inline std::uint32_t e2m1TwiceX4(std::uint32_t nibbles)
     return __vsub4(magnitude ^ sign, sign);
 }
 
+/** @brief Stage the original exact FP4 query integers and exponent bases.
+ * The owning CTA publishes all requested rows with its own barrier. */
+__device__ __forceinline__ void stageIndexerIntegerQuery(const float *query, int heads,
+    int dim, int blocks, int paddedHeads, int stride, std::int8_t *integers, int *basis)
+{
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    for (int hb = warp; hb < paddedHeads * blocks; hb += static_cast<int>(kWarps))
+    {
+        const int h = hb / blocks, blk = hb % blocks;
+        const float v = h < heads ? query[static_cast<std::size_t>(h) * dim + blk * kFP4BlockSize + lane] : 0.0f;
+        const int maxClass = static_cast<int>(__reduce_max_sync(0xffffffffu,
+            static_cast<unsigned>(qat::indexerExponentClass(v))));
+        const int b = qat::indexerQueryBasis(maxClass);
+        int integer = 0;
+        if (!qat::indexerQueryInteger(v, b, integer)) invalidDeviceState();
+        integers[h * stride + blk * kFP4BlockSize + lane] = static_cast<std::int8_t>(integer);
+        if (lane == 0) basis[hb] = b;
+    }
+}
+
 /** @brief CTA-owned IMMA dot publication, separate from the variable query bank. */
 struct alignas(16) IndexerDotScratch { float dots[kIndexerHeadTile][kIndexerDotStride]; };
 
@@ -760,18 +781,7 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, in
 
     // Stage the row's query: one warp per (head, FP4 block), one value per lane.
     const float *q = a.query + static_cast<std::size_t>(r) * a.heads * dim;
-    for (int hb = warp; hb < heads16 * blocks; hb += static_cast<int>(kWarps))
-    {
-        const int h = hb / blocks, blk = hb % blocks;
-        const float v = h < a.heads ? q[static_cast<std::size_t>(h) * dim + blk * kFP4BlockSize + lane] : 0.0f;
-        const int maxClass =
-            static_cast<int>(__reduce_max_sync(0xffffffffu, static_cast<unsigned>(qat::indexerExponentClass(v))));
-        const int b = qat::indexerQueryBasis(maxClass);
-        int integer = 0;
-        if (!qat::indexerQueryInteger(v, b, integer)) invalidDeviceState();
-        qInt[h * qStride + blk * kFP4BlockSize + lane] = static_cast<std::int8_t>(integer);
-        if (lane == 0) basis[h * blocks + blk] = b;
-    }
+    stageIndexerIntegerQuery(q, a.heads, dim, blocks, heads16, qStride, qInt, basis);
     __syncthreads();
 
     const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;

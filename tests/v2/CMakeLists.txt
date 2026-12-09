@@ -1163,6 +1163,7 @@ if(HAVE_CUDA)
         integration/kernels/deepseek4/Test__CUDADeepSeekV4VerifierIndexer.cpp
         integration/kernels/deepseek4/Test__CUDADeepSeekV4VerifierCompressor.cpp
         integration/kernels/deepseek4/Test__CUDADeepSeekV4VerifierSparse.cpp
+        integration/kernels/deepseek4/DeepSeekV4NativeAttentionGridProbe.cu
         integration/kernels/deepseek4/DeepSeekV4PrefillTileReplay.cu
         integration/kernels/deepseek4/DeepSeekV4PrefillFloatingTileReplay.cu)
     target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)

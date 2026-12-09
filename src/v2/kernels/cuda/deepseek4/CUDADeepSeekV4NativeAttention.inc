@@ -7,9 +7,10 @@
  * compact CTA coordinates neither allocate nor traverse padded score tiles.
  */
 #include "CUDADeepSeekV4NativeAttention.h"
+#include "CUDADeepSeekV4CountedIndexer.cuh"
+#include "CUDADeepSeekV4FixedDecodeGrid.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
-#include "kernels/common/OrderedVisibleTileWork.h"
 
 #include <cooperative_groups.h>
 #include <array>
@@ -34,8 +35,9 @@ namespace
     struct CompetitiveShortlist
     {
         IndexerTopKArgs indexer;
-        OrderedVisibleTileWork work;
+        OrderedVisibleTileWork work; ///< Fixed-row decode keeps its original score tile domain.
         unsigned firstCompetitivePosition;
+        counted_indexer::TileLayout tile; ///< Only for counted prefill's adjacent row groups.
     };
 
     /** @brief Reject foreign original position/count pairs before any unsigned prefix arithmetic. */
@@ -47,54 +49,35 @@ namespace
         return static_cast<unsigned>(start);
     }
 
-    /** @brief Largest useful score/selection wave across full passes and the possibly shorter final pass. */
-    __device__ __forceinline__ unsigned cooperativeShortlistBlocks(const CompetitiveShortlist &s,
-        unsigned start, unsigned rows, unsigned resident)
+    /** @brief Selection has one task per live row; the score producer has
+     * at most one group per row. The former bounds both live waves. */
+    __device__ __forceinline__ unsigned countedShortlistBlocks(const CompetitiveShortlist &s,
+        unsigned rows, unsigned resident)
     {
-        if (!rows) return 0u;
-        const auto cap = static_cast<unsigned>(s.indexer.scoreRows);
-        const auto last = (rows - 1u) / cap * cap;
-        auto peak = s.work.count(OrderedVisibleTileSpan::atOrAfter(start + last, rows - last,
-            s.firstCompetitivePosition));
-        if (last)
-        {
-            const auto prior = s.work.count(OrderedVisibleTileSpan::atOrAfter(start + last - cap, cap,
-                s.firstCompetitivePosition));
-            if (prior > peak) peak = prior;
-        }
-        const auto selection = rows < cap ? rows : cap;
-        if (selection > peak) peak = selection;
-        return peak < resident ? static_cast<unsigned>(peak) : resident;
+        return min(resident, min(rows, static_cast<unsigned>(s.indexer.scoreRows)));
     }
 
-    /** @brief Original IMMA score tiles and ordered radix shortlists with one reused score window. */
-    __global__ __launch_bounds__(backend::kThreads) void competitiveShortlistKernel(
+    /** @brief Resident row-group IMMA scoring and original ordered radix selection. */
+    __global__ __launch_bounds__(backend::kThreads, 1) void competitiveShortlistKernel(
         const __grid_constant__ CompetitiveShortlist s, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(backend::liveRows(s.indexer.extent));
         if (!rows) backend::invalidDeviceState();
         const auto start = checkedStart(s.indexer.positions, rows);
-        if (gridDim.x != cooperativeShortlistBlocks(s, start, rows, resident)) backend::invalidDeviceState();
+        if (gridDim.x != countedShortlistBlocks(s, rows, resident)) backend::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
         const auto cap = static_cast<unsigned>(s.indexer.scoreRows);
+        extern __shared__ __align__(16) std::uint8_t scoreShared[];
         for (unsigned base = 0u; base < rows;)
         {
             const auto count = min(cap, rows - base);
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
-            const auto tiles = s.work.count(span);
-            // CTA ownership is uniform. Compute these small index proofs once
-            // per CTA and retain the exact original score scratch row pitch.
-            __shared__ unsigned row, keyTile;
-            for (std::uint64_t task = blockIdx.x; task < tiles; task += gridDim.x)
+            const auto tiles = (span.rows + s.tile.rows - 1u) / s.tile.rows;
+            for (unsigned task = blockIdx.x; task < tiles; task += gridDim.x)
             {
-                if (threadIdx.x == 0u && !s.work.locate(span, task, row, keyTile)) backend::invalidDeviceState();
-                __syncthreads();
-                const auto visible = min((start + base + row + 1u) / s.work.interval,
-                    static_cast<unsigned>(s.indexer.poolRows));
-                const auto stride = deepSeekV4IndexerScoreGridX(static_cast<int>(visible)) * backend::kThreads;
-                backend::scoreVisibleIndexerTile(s.indexer, static_cast<int>(base + row), static_cast<int>(row),
-                    static_cast<int>(visible), static_cast<int>(keyTile * backend::kThreads), static_cast<int>(stride));
-                __syncthreads();
+                const auto row = task * s.tile.rows;
+                counted_indexer::scoreRows(s.indexer, s.tile, start, base, span.skipped + row,
+                    min(s.tile.rows, span.rows - row), scoreShared);
             }
             // No score has a reader before the whole pass is complete. An
             // all-fit pass needs neither score writes nor this dependency.
@@ -136,10 +119,11 @@ namespace
     __device__ unsigned residentSparseDecodeBlocks(const ResidentSparseDecode &a, unsigned start, unsigned resident)
     {
         const auto chunks = backend::sparseDecodeSplitWork(a.attention).activeChunks(start, backend::kAttentionKeyTile);
-        auto work = a.groups * chunks;
+        const auto sparseBlocks = a.groups * chunks;
         if constexpr (Selected)
-            work = max(work, cooperativeShortlistBlocks(a.shortlist, start, 1, resident));
-        return min(work, resident);
+            return fixedSelectedDecodeBlocks(a.shortlist.work, start, a.shortlist.firstCompetitivePosition,
+                sparseBlocks, resident);
+        return min(sparseBlocks, resident);
     }
 
     /** @brief Publish the CSA shortlist, original nonempty split partials and ordered combine in one resident attention program. */
@@ -219,8 +203,8 @@ namespace
         cudaGraphDeviceNode_t raw, AttentionRows a, CompetitiveShortlist s, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        const auto start = rows ? checkedStart(a.positions, rows) : 0u;
-        setAttentionWork(shortlist, cooperativeShortlistBlocks(s, start, rows, resident));
+        if (rows) (void)checkedStart(a.positions, rows);
+        setAttentionWork(shortlist, countedShortlistBlocks(s, rows, resident));
         setAttentionWork(attention, rows * a.groups);
         setAttentionWork(raw, min(rows, a.window));
     }
@@ -236,8 +220,8 @@ namespace
         cudaGraphDeviceNode_t attention, AttentionRows a, CompetitiveShortlist s, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        const auto start = rows ? checkedStart(a.positions, rows) : 0u;
-        setAttentionWork(shortlist, cooperativeShortlistBlocks(s, start, rows, resident));
+        if (rows) (void)checkedStart(a.positions, rows);
+        setAttentionWork(shortlist, countedShortlistBlocks(s, rows, resident));
         setAttentionWork(attention, rows * a.groups);
     }
 
@@ -312,8 +296,25 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
         p.indexed = CompetitiveShortlist{i, {static_cast<unsigned>(i.ratio), backend::kThreads,
             static_cast<unsigned>(deepSeekV4IndexerScoreGridX(i.poolRows))}, threshold};
         if (prefill)
-            p.cooperative.emplace(Native::prepare(device, reinterpret_cast<const void *>(competitiveShortlistKernel),
-                backend::kThreads, scratch, generation, NativeResidentLaunchPolicy::Cooperative, reserve));
+        {
+            if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 counted indexer requires cold shared-memory admission");
+            const auto check = [](cudaError_t status, const char *operation) {
+                if (status != cudaSuccess)
+                    throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+            };
+            int current = -1;
+            check(cudaGetDevice(&current), "DeepSeek-V4 counted indexer current device");
+            if (current != device.ordinal) throw std::logic_error("DeepSeek-V4 counted indexer has a foreign device worker");
+            const auto *entry = reinterpret_cast<const void *>(competitiveShortlistKernel);
+            cudaFuncAttributes attr{};
+            check(cudaFuncGetAttributes(&attr, entry), "DeepSeek-V4 counted indexer resources");
+            const auto limit = cudaHardwareMetadata().at(current).shared_memory_optin_per_block;
+            if (limit <= attr.sharedSizeBytes) throw std::invalid_argument("DeepSeek-V4 counted indexer has no dynamic shared budget");
+            p.indexed->tile = counted_indexer::quote(i, limit - attr.sharedSizeBytes);
+            const auto bytes = p.indexed->tile.bytes(i.format);
+            p.cooperative.emplace(Native::prepare(device, entry, backend::kThreads, bytes, generation,
+                NativeResidentLaunchPolicy::Cooperative, reserve));
+        }
     }
     if (!prefill)
     {
@@ -379,7 +380,9 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
         if (impl_->indexed)
         {
             auto indexed = *impl_->indexed;
-            auto resident = impl_->cooperative->maximumGrid();
+            // Bound the counted grid to one CTA per available processor even
+            // when smaller admitted tiles permit higher native occupancy.
+            auto resident = impl_->cooperative->availableProcessors();
             void *scoreArgs[]{&indexed, &resident};
             void *controlArgs[]{&shortlist, &sparseHandle, &rows, &indexed, &resident};
             control.func = reinterpret_cast<void *>(selectPrefillCSAProjectionOwnedRawGrids);
@@ -399,7 +402,7 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     else if (impl_->indexed)
     {
         auto indexed = *impl_->indexed;
-        auto resident = impl_->cooperative->maximumGrid();
+        auto resident = impl_->cooperative->availableProcessors();
         void *scoreArgs[]{&indexed, &resident};
         void *controlArgs[]{&shortlist, &sparseHandle, &rawHandle, &rows, &indexed, &resident};
         control.func = reinterpret_cast<void *>(selectPrefillCSAGrids);
