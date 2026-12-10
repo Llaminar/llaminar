@@ -6,7 +6,7 @@
 
 namespace llaminar2::cuda::retained_prefill_hc_ffn::detail
 {
-    const void *lookupPrefillHCFFNShard2Entry(PrefillHCFFNCodebookShard shard) noexcept
+    const void *lookupPrefillHCFFNShard2Entry(PrefillHCFFNCodebookShard shard, int iqd_sub_mode) noexcept
     {
         switch (shard)
         {
@@ -17,7 +17,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn::detail
         case PrefillHCFFNCodebookShard::ShardIQc:
             return reinterpret_cast<const void *>(&cudaRetainedPrefillHCFFNKernel<PrefillHCFFNCodebookShard::ShardIQc>);
         case PrefillHCFFNCodebookShard::ShardIQd:
-            return reinterpret_cast<const void *>(&cudaRetainedPrefillHCFFNKernel<PrefillHCFFNCodebookShard::ShardIQd>);
+            return (iqd_sub_mode == 1)
+                ? reinterpret_cast<const void *>(&cudaRetainedPrefillHCFFNKernel<PrefillHCFFNCodebookShard::ShardIQd, 1>)
+                : reinterpret_cast<const void *>(&cudaRetainedPrefillHCFFNKernel<PrefillHCFFNCodebookShard::ShardIQd, 0>);
         default:
             return nullptr;
         }

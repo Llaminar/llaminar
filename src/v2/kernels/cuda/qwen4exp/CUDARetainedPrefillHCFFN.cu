@@ -28,7 +28,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 namespace detail
 {
     const void *lookupPrefillHCFFNShard1Entry(PrefillHCFFNCodebookShard shard) noexcept;
-    const void *lookupPrefillHCFFNShard2Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupPrefillHCFFNShard2Entry(PrefillHCFFNCodebookShard shard, int iqd_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard shard, int iq2_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupPrefillHCFFNShardCompatEntry() noexcept;
@@ -127,8 +127,11 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
             else if (inv.routed_gate_up_codebook_mask == ((std::uint64_t{1} << 13) | (std::uint64_t{1} << 15)))
                 iq2_sub_mode = 2;
         }
+        const int iqd_sub_mode =
+            (shard == PrefillHCFFNCodebookShard::ShardIQd &&
+             inv.routed_gate_up_codebook_mask != (std::uint64_t{1} << 4)) ? 1 : 0;
         entry = detail::lookupPrefillHCFFNShard1Entry(shard);
-        if (!entry) entry = detail::lookupPrefillHCFFNShard2Entry(shard);
+        if (!entry) entry = detail::lookupPrefillHCFFNShard2Entry(shard, iqd_sub_mode);
         if (!entry) entry = detail::lookupPrefillHCFFNShard3Entry(shard, iq2_sub_mode);
         if (!entry) entry = detail::lookupPrefillHCFFNShard4Entry(shard);
         if (!entry) entry = detail::lookupPrefillHCFFNShardCompatEntry();

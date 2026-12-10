@@ -185,6 +185,20 @@ namespace
         return out;
     }
 
+    PreparedCUDAQuantMatrix prepareZeroIQ4NLMatrix(int n, int k, DeviceId device, const std::string &name, uint32_t id)
+    {
+        const std::size_t bpr = static_cast<std::size_t>(k) / IQ4_NLBlock::BLOCK_SIZE;
+        std::vector<uint8_t> raw(static_cast<std::size_t>(n) * bpr * sizeof(IQ4_NLBlock), 0u);
+        PreparedCUDAQuantMatrix out;
+        out.host_tensor = std::make_unique<IQ4_NLTensor>(
+            std::vector<size_t>{static_cast<size_t>(n), static_cast<size_t>(k)}, raw);
+        out.prepared = makeGpuPreparedGemm(
+            out.host_tensor.get(), device, name, ModelContextId{id}, GPUPreparedWeightPoolLayout::SourceNative);
+        if (!out.prepared.kernel || !out.prepared.kernel->exportNativeQuantisedMatrixDesc(out.desc))
+            throw std::runtime_error("exportNativeQuantisedMatrixDesc failed for zero IQ4_NL " + name);
+        return out;
+    }
+
     PreparedCUDAQuantMatrix prepareQuantMatrix(
         const char *format_label,
         int n,
@@ -890,7 +904,7 @@ TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, VerifierAllHFCodebookFastPa
         {"Gap2_ShardIQd_IQ2S_Q5_0",    "IQ2_S",   "Q5_0",   13, 6,  false, false, gv::PrefillHCFFNCodebookShard::ShardIQd, true},
         {"Gap2_ShardIQd_IQ3XXS_Q2_0",  "IQ3_XXS", "Q2_0",   12, 26, false, false, gv::PrefillHCFFNCodebookShard::ShardIQd, true},
         {"Gap2_ShardIQd_IQ4NL_Q8HC",   "IQ4_NL",  "IQ4_NL", 4,  4,  false, false, gv::PrefillHCFFNCodebookShard::ShardIQd, true},
-        {"Gap2_ShardIQd_IQ4NL_IQ4HC",  "IQ4_NL",  "IQ4_NL", 4,  4,  false, true,  gv::PrefillHCFFNCodebookShard::ShardIQd, false},
+        {"Gap2_ShardIQd_IQ4NL_IQ4HC",  "IQ4_NL",  "IQ4_NL", 4,  4,  false, true,  gv::PrefillHCFFNCodebookShard::ShardIQd, true},
         {"Gap3_ShardIQa_IQ3XXS_Q5_0",  "IQ3_XXS", "Q5_0",   12, 6,  true,  false, gv::PrefillHCFFNCodebookShard::ShardIQa, true},
         {"Gap3_ShardIQb_IQ4XS_Q5_0",   "IQ4_XS",  "Q5_0",   24, 6,  true,  false, gv::PrefillHCFFNCodebookShard::ShardIQb, true},
         {"Gap4_ShardIQ2_IQ2XXS_IQ4NL", "IQ2_XXS", "IQ4_NL", 15, 4,  false, false, gv::PrefillHCFFNCodebookShard::ShardIQ2, true},
@@ -1088,6 +1102,242 @@ TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, VerifierAllHFCodebookFastPa
     }
 }
 
+TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, PrefillWorkStealingMultiTileZeroUlpStressReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+
+    // Stress multi-iteration Phase 6 / Phase 8 work-stealing (hundreds of tiles across 80 CTAs),
+    // hot experts with cnt > 64 (multiple M-tiles tm=0,1), partial non-multiple-of-32 tail M=95,
+    // and sparse TieredOverlay-style direct_local_mask on ShardIQa / ShardIQc / ShardIQd<0> / ShardIQd<1>.
+    constexpr int kM = 192;
+    constexpr int kH = 2560;
+    constexpr int kR = 320;
+    constexpr int kE = 64;
+    constexpr int kTopK = 6;
+    constexpr int kFr = 160;
+    constexpr int kFs = 128; // TP=2 shared_intermediate width
+
+    auto hc_down     = prepareZeroQ8Matrix(kR, 4 * kH, device, "ws.hc_down", 81001);
+    auto hc_up       = prepareZeroQ8Matrix(4 * kH, kR, device, "ws.hc_up", 81002);
+    auto hc_down_iq4 = prepareZeroIQ4NLMatrix(kR, 4 * kH, device, "ws.hc_down_iq4", 81011);
+    auto hc_up_iq4   = prepareZeroIQ4NLMatrix(4 * kH, kR, device, "ws.hc_up_iq4", 81012);
+    auto sh_g_q8 = prepareQuantMatrix("Q8_0", kFs, kH, 81004, device, "ws.sh_g_q8");
+    auto sh_u_q8 = prepareQuantMatrix("Q8_0", kFs, kH, 81005, device, "ws.sh_u_q8");
+    auto sh_d_q8 = prepareQuantMatrix("Q8_0", kH, kFs, 81006, device, "ws.sh_d_q8");
+    auto sh_g_q6 = prepareQuantMatrix("Q6_K", kFs, kH, 81007, device, "ws.sh_g_q6");
+    auto sh_u_q6 = prepareQuantMatrix("Q6_K", kFs, kH, 81008, device, "ws.sh_u_q6");
+
+    std::vector<float> h_trunk(static_cast<std::size_t>(kM) * 4 * kH);
+    for (int r = 0; r < kM; ++r)
+    {
+        for (int b = 0; b < 4; ++b)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                const uint32_t h = static_cast<uint32_t>((r * 193 + b * 29 + c * 13 + 7) * 2654435761u);
+                float v = (static_cast<int>(h & 0xFFu) - 128) * 0.0078125f;
+                // Spread routing across many active experts while giving experts 0, 2 hot cnt = 96 (> 64!)
+                if (c < 16)
+                    v = (c == (r & 15)) ? 3.0f : -0.25f;
+                if (c == 16)
+                    v = (r < 96) ? 4.0f : -4.0f;
+                h_trunk[(static_cast<std::size_t>(r) * 4 + b) * kH + c] = v;
+            }
+        }
+    }
+    std::vector<float> h_gain(4 * kH, 1.0f);
+    std::vector<float> h_sh_gate(kH, 0.0f);
+    // Use a Q8_0 NativeQuantised router so specialized shards and GeneralCompat run the exact same
+    // integer IMMA router contraction (0-ULP identical r_idx & r_wts), isolating Phase 5a-scatter,
+    // Phase 6/8 multi-tile work-stealing (cnt=96 > 64), and Phase 9 fold to strict 0-ULP memcmp!
+    PreparedCUDAQuantMatrix router_q8;
+    {
+        const std::size_t bpr = static_cast<std::size_t>(kH) / Q8_0Block::BLOCK_SIZE;
+        std::vector<uint8_t> raw(static_cast<std::size_t>(kE) * bpr * sizeof(Q8_0Block), 0u);
+        auto *blks = reinterpret_cast<Q8_0Block *>(raw.data());
+        for (int e = 0; e < kE; ++e)
+        {
+            Q8_0Block &b = blks[static_cast<std::size_t>(e) * bpr + 0u];
+            b.d = floatToHalfBits(0.125f);
+            b.qs[e & 15] = static_cast<int8_t>(20 + (e >> 4) * 8);
+            if (e == 0 || e == 2)
+                b.qs[16] = static_cast<int8_t>(e == 0 ? 64 : 48);
+        }
+        router_q8.host_tensor = std::make_unique<Q8_0Tensor>(
+            std::vector<size_t>{static_cast<size_t>(kE), static_cast<size_t>(kH)}, raw);
+        router_q8.prepared = makeGpuPreparedGemm(
+            router_q8.host_tensor.get(), device, "ws.router_q8", ModelContextId{81020u},
+            GPUPreparedWeightPoolLayout::SourceNative);
+        if (!router_q8.prepared.kernel || !router_q8.prepared.kernel->exportNativeQuantisedMatrixDesc(router_q8.desc))
+            throw std::runtime_error("exportNativeQuantisedMatrixDesc failed for ws.router_q8");
+    }
+    // Sparse TieredOverlay-like local mask (3/4 of experts local, including hot experts 0 & 2)
+    std::vector<std::uint8_t> h_local_mask(kE, 1u);
+    for (int e = 0; e < kE; ++e)
+        if ((e & 3) == 3) h_local_mask[e] = 0u;
+
+    DeviceArray<float> d_trunk(static_cast<std::size_t>(kM) * 4 * kH);
+    DeviceArray<float> d_gain(4 * kH);
+    DeviceArray<float> d_norm(static_cast<std::size_t>(kM) * 4 * kH);
+    DeviceArray<float> d_raw_down(static_cast<std::size_t>(kM) * kR);
+    DeviceArray<float> d_act_down(static_cast<std::size_t>(kM) * kR);
+    DeviceArray<float> d_read_logits(static_cast<std::size_t>(kM) * 4 * kH);
+    DeviceArray<float> d_mixed(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<float> d_r_idx(static_cast<std::size_t>(kM) * kTopK);
+    DeviceArray<float> d_r_wts(static_cast<std::size_t>(kM) * kTopK);
+    DeviceArray<float> d_sh_gate(kH);
+    DeviceArray<float> d_sh_out(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<float> d_partials(static_cast<std::size_t>(kM) * kTopK * kH);
+    DeviceArray<float> d_routed(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<float> d_combined(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<std::uint8_t> d_local_mask(kE);
+    DeviceArray<std::int32_t> d_live_rows(1);
+
+    const std::size_t scratch_bytes = pf::retainedCUDAPrefillHCFFNScratchBytes(kM, kH, kR, kE, kTopK, kFr, kFs);
+    DeviceArray<uint8_t> d_scratch(scratch_bytes);
+    d_trunk.upload(h_trunk, s.stream);
+    d_gain.upload(h_gain, s.stream);
+    d_sh_gate.upload(h_sh_gate, s.stream);
+    d_local_mask.upload(h_local_mask, s.stream);
+
+    struct StressCase
+    {
+        const char *label;
+        const char *gu_fmt;
+        const char *dn_fmt;
+        int gu_cb;
+        int dn_cb;
+        bool sh_gu_q6;
+        bool hc_iq4;
+        bool pow2_iq2;
+        pf::PrefillHCFFNCodebookShard expected_shard;
+    };
+    const std::array<StressCase, 4> cases = {{
+        {"Stress_ShardIQa_IQ3XXS_IQ4NL_ShQ6", "IQ3_XXS", "IQ4_NL", 12, 4,  true,  false, false, pf::PrefillHCFFNCodebookShard::ShardIQa},
+        {"Stress_ShardIQc_IQ2S_IQ4NL_ShQ6",   "IQ2_S",   "IQ4_NL", 13, 4,  true,  false, true,  pf::PrefillHCFFNCodebookShard::ShardIQc},
+        {"Stress_ShardIQd0_IQ4NL_IQ4NL",      "IQ4_NL",  "IQ4_NL", 4,  4,  false, true,  false, pf::PrefillHCFFNCodebookShard::ShardIQd},
+        {"Stress_ShardIQd1_IQ3XXS_Q2_0",      "IQ3_XXS", "Q2_0",   12, 26, false, false, false, pf::PrefillHCFFNCodebookShard::ShardIQd},
+    }};
+
+    std::uint64_t next_gen = 8001u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const uint32_t base_seed = 82000u + static_cast<uint32_t>(ci) * 100u;
+
+        std::array<PreparedCUDAQuantMatrix, 4> g_mats, u_mats, d_mats;
+        for (int e = 0; e < 4; ++e)
+        {
+            g_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, base_seed + e * 3 + 0, device,
+                                           std::string("ws.g.") + std::to_string(ci) + "." + std::to_string(e), tc.pow2_iq2);
+            u_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, base_seed + e * 3 + 1, device,
+                                           std::string("ws.u.") + std::to_string(ci) + "." + std::to_string(e), tc.pow2_iq2);
+            d_mats[e] = prepareQuantMatrix(tc.dn_fmt, kH, kFr, base_seed + e * 3 + 2, device,
+                                           std::string("ws.d.") + std::to_string(ci) + "." + std::to_string(e));
+        }
+        std::vector<DeviceNativeQuantisedMatrixDesc> h_gd(kE), h_ud(kE), h_dd(kE);
+        for (int e = 0; e < kE; ++e)
+        {
+            h_gd[e] = g_mats[e & 3].desc;
+            h_ud[e] = u_mats[e & 3].desc;
+            h_dd[e] = d_mats[e & 3].desc;
+        }
+        DeviceArray<DeviceNativeQuantisedMatrixDesc> d_gd(kE), d_ud(kE), d_dd(kE);
+        d_gd.upload(h_gd, s.stream);
+        d_ud.upload(h_ud, s.stream);
+        d_dd.upload(h_dd, s.stream);
+
+        const bool all_coded = (g_mats[0].desc.metadata_layout & 0x80u) != 0u;
+        auto makeInv = [&](bool force_compat) -> pf::PrefillHCFFNInvocation {
+            pf::PrefillHCFFNInvocation inv{};
+            inv.row_capacity = kM;
+            inv.live_rows = d_live_rows.ptr;
+            inv.hidden = kH;
+            inv.low_rank = kR;
+            inv.num_experts = kE;
+            inv.top_k = kTopK;
+            inv.routed_intermediate = kFr;
+            inv.shared_intermediate = kFs;
+            inv.hc_eps = 1e-6f;
+            inv.norm_topk_prob = true;
+            inv.trunk_out = d_trunk.ptr;
+            inv.hc_norm_gain = d_gain.ptr;
+            inv.hc_normalized_out = d_norm.ptr;
+            inv.hc_down = makePrefillQuantOp(tc.hc_iq4 ? hc_down_iq4.desc : hc_down.desc);
+            inv.hc_raw_down_out = d_raw_down.ptr;
+            inv.hc_activated_down_out = d_act_down.ptr;
+            inv.hc_up = makePrefillQuantOp(tc.hc_iq4 ? hc_up_iq4.desc : hc_up.desc);
+            inv.hc_read_logits_out = d_read_logits.ptr;
+            inv.hc_mixed_out = d_mixed.ptr;
+            inv.router_weights = makePrefillQuantOp(router_q8.desc);
+            inv.routing_indices_out = d_r_idx.ptr;
+            inv.routing_weights_out = d_r_wts.ptr;
+            inv.shared_gate = makePrefillQuantOp(tc.sh_gu_q6 ? sh_g_q6.desc : sh_g_q8.desc);
+            inv.shared_up   = makePrefillQuantOp(tc.sh_gu_q6 ? sh_u_q6.desc : sh_u_q8.desc);
+            inv.shared_down = makePrefillQuantOp(sh_d_q8.desc);
+            inv.shared_gate_inp = d_sh_gate.ptr;
+            inv.shared_output = d_sh_out.ptr;
+            inv.direct_gate_descs = d_gd.ptr;
+            inv.direct_up_descs = d_ud.ptr;
+            inv.direct_down_descs = d_dd.ptr;
+            inv.direct_local_mask = d_local_mask.ptr;
+            inv.routed_gate_up_codebook_mask = (std::uint64_t{1} << tc.gu_cb) | (force_compat ? std::uint64_t{1} : 0u);
+            inv.routed_down_codebook_mask = (std::uint64_t{1} << tc.dn_cb);
+            inv.routed_gate_up_all_coded = all_coded;
+            inv.route_partials = d_partials.ptr;
+            inv.routed_out = d_routed.ptr;
+            inv.combined_out = d_combined.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+            return inv;
+        };
+
+        auto runOnce = [&](bool force_compat, int live, std::vector<float> &sh_out, std::vector<float> &comb_out) {
+            const std::uint64_t gen = next_gen++;
+            const auto adm = pf::prepareCUDARetainedPrefillHCFFN(device, makeInv(force_compat), gen);
+            ASSERT_EQ(adm.shard, force_compat ? pf::PrefillHCFFNCodebookShard::GeneralCompat : tc.expected_shard);
+            ScopedCUDAGraphExec g;
+            requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeRelaxed), "beginCapture ws");
+            pf::launchCUDARetainedPrefillHCFFN(adm, s.stream, gen);
+            requireCUDA(cudaStreamEndCapture(s.stream, &g.graph), "endCapture ws");
+            requireCUDA(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "instantiate ws");
+            d_live_rows.upload(std::vector<std::int32_t>{live}, s.stream);
+            d_sh_out.zero(s.stream);
+            d_combined.zero(s.stream);
+            requireCUDA(cudaGraphLaunch(g.exec, s.stream), "launch ws #1");
+            sh_out   = d_sh_out.download(s.stream);
+            comb_out = d_combined.download(s.stream);
+            if (!force_compat)
+            {
+                // Repeated back-to-back replays prove zero work-stealing / loop_state WAR races!
+                for (int rep = 0; rep < 3; ++rep)
+                {
+                    d_combined.zero(s.stream);
+                    requireCUDA(cudaGraphLaunch(g.exec, s.stream), "launch ws repeat");
+                    const auto comb_rep = d_combined.download(s.stream);
+                    EXPECT_EQ(std::memcmp(comb_out.data(), comb_rep.data(), static_cast<std::size_t>(live) * kH * sizeof(float)), 0)
+                        << "Non-deterministic work-stealing replay on " << tc.label << " live=" << live << " rep=" << rep;
+                }
+            }
+        };
+
+        for (const int live : {kM, 95})
+        {
+            std::vector<float> sh_fast, comb_fast, sh_ref, comb_ref;
+            runOnce(false, live, sh_fast, comb_fast);
+            runOnce(true,  live, sh_ref,  comb_ref);
+            const std::size_t row_bytes = static_cast<std::size_t>(live) * kH * sizeof(float);
+            EXPECT_EQ(std::memcmp(sh_fast.data(),   sh_ref.data(),   row_bytes), 0)
+                << "Shared 0-ULP stress mismatch on " << tc.label << " live=" << live;
+            EXPECT_EQ(std::memcmp(comb_fast.data(), comb_ref.data(), row_bytes), 0)
+                << "Combined 0-ULP stress mismatch on " << tc.label << " live=" << live;
+        }
+    }
+}
+
 TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, PrefillLargeQuantMoeAndQ8HcInjZeroUlpReplay)
 {
     const int ordinal = selectVisibleCUDA0();
@@ -1110,9 +1360,11 @@ TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, PrefillLargeQuantMoeAndQ8Hc
     constexpr int kFr = 160;
     constexpr int kFs = 256;
 
-    auto hc_down = prepareZeroQ8Matrix(kR, 4 * kH, device, "lqp.hc_down", 71001);
-    auto hc_up   = prepareZeroQ8Matrix(4 * kH, kR, device, "lqp.hc_up", 71002);
-    auto hc_inj  = prepareQuantMatrix("Q8_0", 4, 4 * kH, 71003, device, "lqp.hc_inj");
+    auto hc_down     = prepareZeroQ8Matrix(kR, 4 * kH, device, "lqp.hc_down", 71001);
+    auto hc_up       = prepareZeroQ8Matrix(4 * kH, kR, device, "lqp.hc_up", 71002);
+    auto hc_down_iq4 = prepareZeroIQ4NLMatrix(kR, 4 * kH, device, "lqp.hc_down_iq4", 71011);
+    auto hc_up_iq4   = prepareZeroIQ4NLMatrix(4 * kH, kR, device, "lqp.hc_up_iq4", 71012);
+    auto hc_inj      = prepareQuantMatrix("Q8_0", 4, 4 * kH, 71003, device, "lqp.hc_inj");
     auto sh_g_q8 = prepareQuantMatrix("Q8_0", kFs, kH, 71004, device, "lqp.sh_g_q8");
     auto sh_u_q8 = prepareQuantMatrix("Q8_0", kFs, kH, 71005, device, "lqp.sh_u_q8");
     auto sh_d_q8 = prepareQuantMatrix("Q8_0", kH, kFs, 71006, device, "lqp.sh_d_q8");
@@ -1177,17 +1429,23 @@ TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, PrefillLargeQuantMoeAndQ8Hc
         int dn_cb;
         bool sh_gu_q6;
         bool sh_dn_q6;
+        bool hc_iq4;
         pf::PrefillHCFFNCodebookShard expected_shard;
     };
-    const std::array<LargeQuantPrefillCase, 8> cases = {{
-        {"ShardQ45a_Q4K_Q5_1PerBlock",     "Q4_K",    "Q5_1",   5,  7,  false, false, pf::PrefillHCFFNCodebookShard::ShardQ45a},
-        {"ShardQ45b_Q5K_Q5_1PerBlock",     "Q5_K",    "Q5_1",   7,  7,  false, false, pf::PrefillHCFFNCodebookShard::ShardQ45b},
-        {"ShardQ45b_Q5_1_Q5_1PerBlock",    "Q5_1",    "Q5_1",   7,  7,  false, false, pf::PrefillHCFFNCodebookShard::ShardQ45b},
-        {"ShardQ45b_Q8_0_Q8_0",            "Q8_0",    "Q8_0",   19, 19, false, false, pf::PrefillHCFFNCodebookShard::ShardQ45b},
-        {"ShardQ6_Q6K_Q6K_ShQ6",           "Q6_K",    "Q6_K",   8,  8,  true,  true,  pf::PrefillHCFFNCodebookShard::ShardQ6},
-        {"ShardQ6_Q6K_Q8_0",               "Q6_K",    "Q8_0",   8,  19, false, false, pf::PrefillHCFFNCodebookShard::ShardQ6},
-        {"ShardIQa_IQ3XXS_IQ4NL_ShQ6",     "IQ3_XXS", "IQ4_NL", 12, 4,  true,  false, pf::PrefillHCFFNCodebookShard::ShardIQa},
-        {"ShardIQb_IQ4XS_Q5_0_ShQ6",       "IQ4_XS",  "Q5_0",   24, 6,  true,  false, pf::PrefillHCFFNCodebookShard::ShardIQb},
+    const std::array<LargeQuantPrefillCase, 13> cases = {{
+        {"ShardQ45a_Q4K_Q5_1PerBlock",     "Q4_K",    "Q5_1",   5,  7,  false, false, false, pf::PrefillHCFFNCodebookShard::ShardQ45a},
+        {"ShardQ45b_Q5K_Q5_1PerBlock",     "Q5_K",    "Q5_1",   7,  7,  false, false, false, pf::PrefillHCFFNCodebookShard::ShardQ45b},
+        {"ShardQ45b_Q5_1_Q5_1PerBlock",    "Q5_1",    "Q5_1",   7,  7,  false, false, false, pf::PrefillHCFFNCodebookShard::ShardQ45b},
+        {"ShardQ45b_Q8_0_Q8_0",            "Q8_0",    "Q8_0",   19, 19, false, false, false, pf::PrefillHCFFNCodebookShard::ShardQ45b},
+        {"ShardQ6_Q6K_Q6K_ShQ6",           "Q6_K",    "Q6_K",   8,  8,  true,  true,  false, pf::PrefillHCFFNCodebookShard::ShardQ6},
+        {"ShardQ6_Q6K_Q8_0",               "Q6_K",    "Q8_0",   8,  19, false, false, false, pf::PrefillHCFFNCodebookShard::ShardQ6},
+        {"ShardIQa_IQ3XXS_IQ4NL_ShQ6",     "IQ3_XXS", "IQ4_NL", 12, 4,  true,  false, false, pf::PrefillHCFFNCodebookShard::ShardIQa},
+        {"ShardIQb_IQ4XS_Q5_0_ShQ6",       "IQ4_XS",  "Q5_0",   24, 6,  true,  false, false, pf::PrefillHCFFNCodebookShard::ShardIQb},
+        {"ShardIQc_IQ2S_IQ4NL_ShQ6",       "IQ2_S",   "IQ4_NL", 13, 4,  true,  false, false, pf::PrefillHCFFNCodebookShard::ShardIQc},
+        {"ShardIQ2_IQ2XXS_IQ4NL",          "IQ2_XXS", "IQ4_NL", 15, 4,  false, false, false, pf::PrefillHCFFNCodebookShard::ShardIQ2},
+        {"ShardIQd_IQ4NL_IQ4NL_IQ4HC",     "IQ4_NL",  "IQ4_NL", 4,  4,  false, false, true,  pf::PrefillHCFFNCodebookShard::ShardIQd},
+        {"ShardIQd_IQ3XXS_Q2_0_ShQ6",      "IQ3_XXS", "Q2_0",   12, 26, true,  false, false, pf::PrefillHCFFNCodebookShard::ShardIQd},
+        {"ShardIQd_IQ2S_Q5_0_ShQ6",        "IQ2_S",   "Q5_0",   13, 6,  true,  false, false, pf::PrefillHCFFNCodebookShard::ShardIQd},
     }};
 
     std::uint64_t next_gen = 5001u;
@@ -1198,12 +1456,16 @@ TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, PrefillLargeQuantMoeAndQ8Hc
         const uint32_t base_seed = 72000u + static_cast<uint32_t>(ci) * 100u;
 
         std::array<PreparedCUDAQuantMatrix, 4> g_mats, u_mats, d_mats;
+        const bool pow2_iq2 =
+            (tc.expected_shard == pf::PrefillHCFFNCodebookShard::ShardIQc ||
+             tc.expected_shard == pf::PrefillHCFFNCodebookShard::ShardIQ2) &&
+            (tc.gu_cb == 13 || tc.gu_cb == 15);
         for (int e = 0; e < 4; ++e)
         {
             g_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, base_seed + e * 3 + 0, device,
-                                           std::string("lqp.g.") + std::to_string(ci) + "." + std::to_string(e));
+                                           std::string("lqp.g.") + std::to_string(ci) + "." + std::to_string(e), pow2_iq2);
             u_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, base_seed + e * 3 + 1, device,
-                                           std::string("lqp.u.") + std::to_string(ci) + "." + std::to_string(e));
+                                           std::string("lqp.u.") + std::to_string(ci) + "." + std::to_string(e), pow2_iq2);
             d_mats[e] = prepareQuantMatrix(tc.dn_fmt, kH, kFr, base_seed + e * 3 + 2, device,
                                            std::string("lqp.d.") + std::to_string(ci) + "." + std::to_string(e));
         }
@@ -1237,10 +1499,10 @@ TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, PrefillLargeQuantMoeAndQ8Hc
             inv.hc_normalized_out = d_norm.ptr;
             inv.hc_injection = makePrefillQuantOp(hc_inj.desc);
             inv.hc_injection_out = d_inj_out.ptr;
-            inv.hc_down = makePrefillQuantOp(hc_down.desc);
+            inv.hc_down = makePrefillQuantOp(tc.hc_iq4 ? hc_down_iq4.desc : hc_down.desc);
             inv.hc_raw_down_out = d_raw_down.ptr;
             inv.hc_activated_down_out = d_act_down.ptr;
-            inv.hc_up = makePrefillQuantOp(hc_up.desc);
+            inv.hc_up = makePrefillQuantOp(tc.hc_iq4 ? hc_up_iq4.desc : hc_up.desc);
             inv.hc_read_logits_out = d_read_logits.ptr;
             inv.hc_mixed_out = d_mixed.ptr;
             inv.router_weights.encoding = pf::WeightEncoding::FP16;

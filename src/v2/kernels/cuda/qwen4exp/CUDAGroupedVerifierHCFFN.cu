@@ -107,9 +107,14 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
     const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
     const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
-    const bool hc_allwarp_ok = (inv.hc_down.weights.codebook_id == 19u) && (inv.hc_up_weights.codebook_id == 19u) &&
+    const bool hc_q8_ok = (inv.hc_down.weights.codebook_id == 19u) && (inv.hc_up_weights.codebook_id == 19u);
+    const bool hc_iq4_ok =
+        (inv.hc_down.weights.codebook_id == 19u || inv.hc_down.weights.codebook_id == 4u) &&
+        (inv.hc_up_weights.codebook_id == 19u || inv.hc_up_weights.codebook_id == 4u);
+    const bool hc_allwarp_shape_ok =
         (!inj_quant || inj_cb == 19) && !router_quant && (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
         (hd_kb <= hd_slots0 + hd_slots1) && (hardware.sm_count >= 24);
+    const bool hc_allwarp_ok = hc_q8_ok && hc_allwarp_shape_ok;
     const bool fast_fp32_gu_ok =
         (inv.routed_intermediate <= 1024) && ((inv.routed_intermediate & 31) == 0) &&
         (!has_shared || (inv.shared_intermediate <= 1024 && (inv.shared_intermediate & 31) == 0 &&
@@ -130,9 +135,11 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
         shard = PrefillHCFFNCodebookShard::GeneralCompat;
     }
 
+    const bool hc_m1_ok = hc_allwarp_shape_ok &&
+        (hc_q8_ok || (shard == PrefillHCFFNCodebookShard::ShardIQd && hc_iq4_ok));
     const void *entry = nullptr;
     bool uses_m1_kernel = false;
-    if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat && hc_allwarp_ok)
+    if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat && hc_m1_ok)
     {
         entry = detail::lookupVerifierHCFFNM1Shard1Entry(shard);
         if (!entry) entry = detail::lookupVerifierHCFFNM1Shard2Entry(shard);

@@ -207,7 +207,7 @@ namespace llaminar2::cuda::retained_prefill
 
     /**
      * @brief Roofline `BN=32`, dynamic `BM=16..64`, `BK=64` (2-Kblock double-buffered `cp.async`)
-     *        Zero-Copy Fused Gate+Up+SwiGLU-Q8 IMMA for large/medium quants (`CB in {19, 8, 7, 5, 24, 12}`).
+     *        Zero-Copy Fused Gate+Up+SwiGLU-Q8 IMMA for large/medium quants (`CB in {19, 8, 7, 5, 24, 12, 4}`).
      *
      * Handles both Routed MoE (`sh.args.ep_idx != nullptr` zero-copy gather, `max_bm = 64`) and
      * Shared Expert (`sh.args.ep_idx == nullptr`, `max_bm = 32` when `M <= 512` for 128 tiles!).
@@ -221,8 +221,8 @@ namespace llaminar2::cuda::retained_prefill
         int max_bm = 64)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 5u || CB == 24u || CB == 12u,
-            "persistentRoutedGateUpLargeQuant supports Q8_0, Q6_K, Q5_K/Q5_1, Q4_K, IQ4_XS, IQ3_XXS");
+        static_assert(CB == 19u || CB == 8u || CB == 7u || CB == 5u || CB == 24u || CB == 12u || CB == 4u,
+            "persistentRoutedGateUpLargeQuant supports Q8_0, Q6_K, Q5_K/Q5_1, Q4_K, IQ4_XS, IQ3_XXS, IQ4_NL");
         using namespace ::llaminar2::cuda_native_quantised;
         using namespace ::llaminar2::cuda::prefill;
         using Traits = CodebookTraits<CB>;
@@ -652,6 +652,7 @@ namespace llaminar2::cuda::retained_prefill
                 sh.loop_state[0] += sh.args.tile_stride;
             __syncthreads();
         }
+        __syncthreads();
 #endif
     }
 
@@ -1126,6 +1127,7 @@ namespace llaminar2::cuda::retained_prefill
                 sh.loop_state[0] += sh.args.tile_stride;
             __syncthreads();
         }
+        __syncthreads();
 #endif
     }
 } // namespace llaminar2::cuda::retained_prefill
