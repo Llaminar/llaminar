@@ -1112,6 +1112,65 @@ namespace llaminar2
         enqueueCapturedTransferBatchImpl(bindings, stream, nullptr);
     }
 
+    void TransferEngine::enqueueCapturedTransferPacked(
+        std::span<const CapturedTransferBinding> bindings,
+        CapturedTransferMessage packed_message, void *stream) const
+    {
+        if (bindings.empty() || bindings.size() > CapturedTransferPackedMessage::kMaxFields || !stream)
+            throw std::invalid_argument("Captured packed transfer requires 1..8 bindings and an explicit stream");
+        const auto &first = bindings.front();
+        if (!first.channel_ || !packed_message.fits(first.channel_->capacityBytes()))
+            throw std::invalid_argument("Captured packed transfer exceeds channel capacity");
+        const auto device = first.device_;
+        const auto role = first.native_.role;
+        auto *const backend = resolveBackend(device);
+        if (!backend)
+            throw std::logic_error("Captured packed transfer lost its GPU backend authority");
+
+        CapturedTransferPackedMessage packet{};
+        packet.mapped_payload = first.channel_->mapped_->deviceAlias(device, CapturedTransferChannel::payload_offset);
+        std::uint64_t running_offset = 0;
+        for (size_t i = 0; i < bindings.size(); ++i)
+        {
+            const auto &b = bindings[i];
+            if (b.device_ != device || b.native_.role != role || b.channel_.get() != first.channel_.get() ||
+                b.native_.extent_source != CapturedTransferExtentSource::FixedMessage || b.native_.source_slice)
+                throw std::invalid_argument("Captured packed transfer requires fixed same-channel bindings");
+            const auto resolved = resolveCapturedTransferEndpoint(b, stream, nullptr);
+            if (i == 0)
+            {
+                packet.binding = resolved.binding;
+                packet.binding.message = packed_message;
+            }
+            const auto field_bytes = resolved.binding.message.bytes;
+            if (field_bytes == 0 || (field_bytes % sizeof(std::uint32_t)) != 0 ||
+                field_bytes > std::numeric_limits<std::uint32_t>::max() ||
+                running_offset > std::numeric_limits<std::uint32_t>::max() - field_bytes)
+                throw std::invalid_argument("Captured packed transfer requires aligned 32-bit field extents");
+            void *dev_ptr = (role == CapturedTransferEndpoint::Producer)
+                ? const_cast<void *>(resolved.source)
+                : resolved.destination;
+            packet.fields[packet.field_count++] = CapturedTransferPackedField{
+                .device_bytes = dev_ptr,
+                .payload_offset = static_cast<std::uint32_t>(running_offset),
+                .bytes = static_cast<std::uint32_t>(field_bytes),
+            };
+            running_offset += field_bytes;
+        }
+        if (running_offset != packed_message.bytes || !packet.valid())
+            throw std::invalid_argument("Captured packed transfer total bytes do not match packed message schema");
+
+        if (!backend->enqueueCapturedTransferChannelPacked(packet, device.ordinal, stream))
+            throw std::runtime_error("Captured packed transfer native submission failed");
+
+        if (role == CapturedTransferEndpoint::Consumer)
+        {
+            for (const auto &b : bindings)
+                if (const auto *storage = std::get_if<std::shared_ptr<TensorBase>>(&b.storage_))
+                    publishDeviceWrite(storage->get(), device, stream);
+        }
+    }
+
     void TransferEngine::validateCapturedTransferBatch(
         std::span<const CapturedTransferBinding> bindings, void *stream,
         const AcquiredDeviceTransferInput *fork) const

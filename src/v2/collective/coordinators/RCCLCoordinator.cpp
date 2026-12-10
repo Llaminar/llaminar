@@ -2775,10 +2775,20 @@ namespace llaminar2
                      << " comm=" << comm);
         }
 
+        // On multi-peer ROCm cliques (>2 GPUs, e.g. 4xMI50 across PCIe+XGMI), flat
+        // 1-to-(P-1) direct star broadcast saturates the root egress link above 64 KB
+        // (measured +20..38 us slower than RCCL tree/ring at 320-640 KB), whereas
+        // <= 64 KB (all INT32 metadata & M=1 40 KB activation) wins by -3..-6.8 us.
+        constexpr std::size_t kROCmMultiPeerBroadcastMaxElements = 16384u;
+        const std::size_t peer_push_bcast_max = (num_devices_ > 2)
+            ? std::min<std::size_t>(rankOrderedPushMaxElements, kROCmMultiPeerBroadcastMaxElements)
+            : rankOrderedPushMaxElements;
         if (rank_ordered_state_ == RankOrderedPreparationState::Ready &&
             rank_ordered_attachment_ &&
-            dtype == CollectiveDataType::FLOAT32 &&
-            count > 0 && count <= rankOrderedPushMaxElements)
+            (dtype == CollectiveDataType::FLOAT32 || dtype == CollectiveDataType::INT32) &&
+            count > 0 && count <= peer_push_bcast_max &&
+            (reinterpret_cast<std::uintptr_t>(send_buf) % alignof(std::uint32_t) == 0u) &&
+            (reinterpret_cast<std::uintptr_t>(recv_buf) % alignof(std::uint32_t) == 0u))
         {
             const bool accepted = launchROCmPeerPushBroadcastFP32(
                 rank_ordered_attachment_->storage.at(device_idx)->binding(),
@@ -3000,34 +3010,51 @@ namespace llaminar2
         ScopedHipDeviceRestore restore_caller_device;
         std::lock_guard<std::mutex> lock(direct_exec_mutex_);
 
+        constexpr std::size_t kROCmMultiPeerBroadcastMaxElements = 16384u;
+        const std::size_t peer_push_bcast_max = (num_devices_ > 2)
+            ? std::min<std::size_t>(rankOrderedPushMaxElements, kROCmMultiPeerBroadcastMaxElements)
+            : rankOrderedPushMaxElements;
         if (rank_ordered_state_ == RankOrderedPreparationState::Ready &&
             rank_ordered_attachment_ &&
-            dtype == CollectiveDataType::FLOAT32 &&
-            count > 0 && count <= rankOrderedPushMaxElements)
+            (dtype == CollectiveDataType::FLOAT32 || dtype == CollectiveDataType::INT32) &&
+            count > 0 && count <= peer_push_bcast_max)
         {
+            bool aligned_ok = true;
             for (int i = 0; i < num_devices_; ++i)
             {
-                hipError_t err = selectHipDevice(device_ordinals_[i]);
-                if (err != hipSuccess)
+                if ((reinterpret_cast<std::uintptr_t>(send_buffers[i]) % alignof(std::uint32_t) != 0u) ||
+                    (reinterpret_cast<std::uintptr_t>(recv_buffers[i]) % alignof(std::uint32_t) != 0u))
                 {
-                    last_error_ = std::string("hipSetDevice failed: ") + hipGetErrorString(err);
-                    return false;
-                }
-                const bool accepted = launchROCmPeerPushBroadcastFP32(
-                    rank_ordered_attachment_->storage.at(i)->binding(),
-                    static_cast<const float *>(send_buffers[i]),
-                    static_cast<float *>(recv_buffers[i]),
-                    root,
-                    count,
-                    streams[i]);
-                if (!accepted)
-                {
-                    last_error_ = "ROCm peer-push multi-stream broadcast enqueue failed";
-                    return false;
+                    aligned_ok = false;
+                    break;
                 }
             }
-            collective_performed_.store(true);
-            return true;
+            if (aligned_ok)
+            {
+                for (int i = 0; i < num_devices_; ++i)
+                {
+                    hipError_t err = selectHipDevice(device_ordinals_[i]);
+                    if (err != hipSuccess)
+                    {
+                        last_error_ = std::string("hipSetDevice failed: ") + hipGetErrorString(err);
+                        return false;
+                    }
+                    const bool accepted = launchROCmPeerPushBroadcastFP32(
+                        rank_ordered_attachment_->storage.at(i)->binding(),
+                        static_cast<const float *>(send_buffers[i]),
+                        static_cast<float *>(recv_buffers[i]),
+                        root,
+                        count,
+                        streams[i]);
+                    if (!accepted)
+                    {
+                        last_error_ = "ROCm peer-push multi-stream broadcast enqueue failed";
+                        return false;
+                    }
+                }
+                collective_performed_.store(true);
+                return true;
+            }
         }
 
         rccl::ncclResult_t r = rccl::ncclGroupStart();
@@ -3101,6 +3128,77 @@ namespace llaminar2
         (void)dtype;
         (void)root;
         (void)streams;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
+    bool RCCLCoordinator::supportsPackedBroadcastSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_RCCL
+        return initialized_.load() &&
+               rank_ordered_state_ == RankOrderedPreparationState::Ready &&
+               rank_ordered_attachment_ != nullptr &&
+               num_devices_ >= 2;
+#else
+        return false;
+#endif
+    }
+
+    bool RCCLCoordinator::broadcastPackedSingleDeviceOnStream(
+        const PeerPushPackedBroadcastPacket &packet,
+        int root,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_RCCL
+        if (!supportsPackedBroadcastSingleDeviceOnStream())
+        {
+            last_error_ = "ROCm direct peer-push packed broadcast is not ready";
+            return false;
+        }
+        if (device_idx < 0 || device_idx >= num_devices_)
+        {
+            last_error_ = "Invalid device_idx " + std::to_string(device_idx) +
+                          " (num_devices=" + std::to_string(num_devices_) + ")";
+            return false;
+        }
+        if (root < 0 || root >= num_devices_)
+        {
+            last_error_ = "Invalid packed broadcast root " + std::to_string(root);
+            return false;
+        }
+        if (!stream)
+        {
+            last_error_ = "Null packed broadcast stream for device " + std::to_string(device_idx);
+            return false;
+        }
+        const auto binding = bindNativeDevice(device_ordinals_[device_idx],
+            [](int *observed) { return hipGetDevice(observed); },
+            [](int selected) { return selectHipDevice(selected); });
+        if (!binding.succeeded())
+        {
+            last_error_ = std::string(binding.step == NativeDeviceBindingStep::CurrentDeviceQuery
+                ? "hipGetDevice failed: " : "hipSetDevice failed: ") +
+                hipGetErrorString(static_cast<hipError_t>(binding.native_status));
+            return false;
+        }
+        if (!launchROCmPeerPushBroadcastPacked(
+                rank_ordered_attachment_->storage.at(device_idx)->binding(),
+                packet,
+                root,
+                stream))
+        {
+            last_error_ = "ROCm peer-push packed broadcast enqueue failed";
+            return false;
+        }
+        collective_performed_.store(true);
+        return true;
+#else
+        (void)packet;
+        (void)root;
+        (void)device_idx;
+        (void)stream;
         last_error_ = "RCCL not available";
         return false;
 #endif

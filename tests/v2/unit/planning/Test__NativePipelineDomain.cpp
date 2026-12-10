@@ -220,7 +220,7 @@ TEST(NativePipelineDomain, UnequalStageEndpointMemoryHasNoParticipantCap)
         }
     const auto geometry = PipelineTransferMemory::nativeForRows(13, 17, 4);
     EXPECT_EQ(geometry.activation_capacity_bytes, 13u * 17 * sizeof(float));
-    EXPECT_EQ(geometry.metadata_capacity_bytes, 4u * sizeof(std::int32_t));
+    EXPECT_EQ(geometry.metadata_capacity_bytes, 9u * sizeof(std::int32_t));
     EXPECT_EQ(geometry.host_bytes_per_boundary, 0u);
     EXPECT_EQ(geometry.device_bytes_per_boundary, 0u); // Endpoint frames have their own exact typed incidence BOM.
 }

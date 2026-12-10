@@ -2217,12 +2217,16 @@ namespace llaminar2
                     {
                         const auto &producer = reverse ? target : source;
                         const auto &consumer = reverse ? source : target;
+                        const auto producer_device = producer.devices.front().toLocalDeviceId();
+                        const auto consumer_device = consumer.devices.front().toLocalDeviceId();
+                        // Hardware-grounded cross-NUMA bounce affinity: CUDA-side NUMA on
+                        // heterogeneous CUDA<->ROCm boundaries, Consumer-NUMA on homogeneous edges.
                         declarations[boundary][reverse] = CapturedTransferRankPlan::fromInventory(*inventory,
                             {rank_transfer_session_->originalGeneration(), 2 * boundary + (reverse ? 2 : 1)},
-                            {producer.owning_rank, producer.devices.front().toLocalDeviceId()},
-                            {consumer.owning_rank, consumer.devices.front().toLocalDeviceId()},
+                            {producer.owning_rank, producer_device},
+                            {consumer.owning_rank, consumer_device},
                             reverse ? geometries.back().metadata_capacity_bytes : geometries.back().activation_capacity_bytes,
-                            reverse ? CapturedTransferEndpoint::Consumer : CapturedTransferEndpoint::Producer);
+                            preferredPipelineHostEndpoint(producer_device.type, consumer_device.type));
                     }
             }
             return std::vector<std::uint8_t>{1};

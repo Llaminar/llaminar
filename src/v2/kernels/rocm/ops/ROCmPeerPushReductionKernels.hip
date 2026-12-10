@@ -196,6 +196,53 @@ namespace llaminar2
         }
 
         /**
+         * @brief Adaptive-backoff system-scope epoch wait for rooted broadcasts.
+         *
+         * Broadcast followers at pipeline boundaries can arrive milliseconds before the
+         * root completes its cross-NUMA channel receive. Tight-spinning for the first 64
+         * iterations (~2 us) preserves zero-sleep latency when peers arrive together;
+         * thereafter each iteration sleeps via `s_sleep(2)` and polls the host-pinned
+         * abort word only once per 4,096 spins (~1/ms) so waiting CTAs across multiple
+         * GPUs never saturate the NUMA-1 PCIe root complex during cross-NUMA transfers.
+         */
+        __device__ __forceinline__ bool waitPeerBroadcastEpochSystem(
+            const std::uint64_t *flag_addr, std::uint64_t target,
+            const volatile std::uint32_t *abort_flag) noexcept
+        {
+            unsigned spins = 0u;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+            const auto *gflag = reinterpret_cast<const std::uint64_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(flag_addr));
+            const auto *gabort = reinterpret_cast<const std::uint32_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(abort_flag));
+            while (__scoped_atomic_load_n(gflag, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) < target)
+            {
+                ++spins;
+                if (spins >= 64u)
+                {
+                    __builtin_amdgcn_s_sleep(2u);
+                    if ((spins & 4095u) == 0u &&
+                        __scoped_atomic_load_n(gabort, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM))
+                        return true;
+                }
+            }
+#else
+            while (__hip_atomic_load(flag_addr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < target)
+            {
+                ++spins;
+                if (spins >= 64u && (spins & 4095u) == 0u && __atomic_load_n(abort_flag, __ATOMIC_RELAXED))
+                    return true;
+            }
+#endif
+#if defined(__gfx906__)
+            asm volatile("" ::: "memory");
+#else
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+#endif
+            return false;
+        }
+
+        /**
          * @brief Single-barrier block-wide abort join for wait loops bounded to wave 0.
          *
          * When `active_waiters <= warpSize`, only wave 0 executes the wait loop and can
@@ -310,6 +357,7 @@ namespace llaminar2
         }
 
         /** @brief Finish Mode 1 epoch resolution from a pre-issued `flag_word` (overlapped with input load). */
+        template<bool BackoffWait = false>
         __device__ __forceinline__ bool mode1FinishEpoch(
             const PeerPushBinding &binding,
             const PeerPushEndpoint &own,
@@ -370,7 +418,10 @@ namespace llaminar2
                 if (peer != binding.rank)
                 {
                     const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                    if (waitPeerEpochSystem(own.flags + index, enter_ep, binding.abort))
+                    const bool peer_aborted = BackoffWait
+                        ? waitPeerBroadcastEpochSystem(own.flags + index, enter_ep, binding.abort)
+                        : waitPeerEpochSystem(own.flags + index, enter_ep, binding.abort);
+                    if (peer_aborted)
                     {
                         aborted = true;
                         break;
@@ -393,6 +444,7 @@ namespace llaminar2
          * round-trip overlapped with populating the LDS peer pointer cache, then publish
          * both at one shared block barrier.
          */
+        template<bool BackoffWait = false>
         __device__ __forceinline__ bool mode1ResolveEpoch(
             const PeerPushBinding &binding,
             const PeerPushEndpoint &own,
@@ -404,7 +456,7 @@ namespace llaminar2
             bool &did_transition_barrier) noexcept
         {
             const std::uint64_t flag_word = prefetchMode1EpochWord(binding, own, flag_index);
-            return mode1FinishEpoch(binding, own, flag_index, flag_word, false,
+            return mode1FinishEpoch<BackoffWait>(binding, own, flag_index, flag_word, false,
                 cached_inboxes, cached_flags, shared_aborted, data_epoch, did_transition_barrier);
         }
 
@@ -1804,10 +1856,12 @@ namespace llaminar2
         }
 
         /**
-         * @brief Direct-push rooted FP32 broadcast across an arbitrary P2P clique.
+         * @brief Direct-push bit-exact 32-bit (FP32/INT32) rooted broadcast across an arbitrary P2P clique.
          *
-         * Mode 1 (+0 epoch). Root pushes live vectors, publishes its flag, and waits
-         * for every non-root completion ack so all Mode 1 ops retire symmetrically.
+         * Mode 1 (+0 epoch). Copies raw 32-bit words (`UInt4` / `uint32_t`) without FP instructions so
+         * both FP32 (including sNaN/-0) and INT32 payloads are preserved bit-for-bit. Root pushes live
+         * vectors, publishes its flag, and waits for every non-root completion ack so all Mode 1 ops
+         * retire symmetrically.
          */
         __global__ __launch_bounds__(PeerPushLayout::threads)
         void peerPushBroadcastFP32Kernel(PeerPushBinding binding, const float *input,
@@ -1819,13 +1873,15 @@ namespace llaminar2
             const std::size_t first = std::size_t(blockIdx.x) * layout.elements_per_block;
             const std::size_t count = first < total_elements ? min(layout.elements_per_block, total_elements - first) : 0;
             const std::size_t vectors = count / 4;
+            const auto *in_u32 = reinterpret_cast<const std::uint32_t *>(input);
+            auto *out_u32 = reinterpret_cast<std::uint32_t *>(output);
 
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode1ResolveEpoch(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
+            if (mode1ResolveEpoch<true>(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
             const std::size_t slot = (epoch & 1) * std::size_t(layout.participants) * layout.bank_elements;
@@ -1835,40 +1891,43 @@ namespace llaminar2
                 const std::size_t send_offset = slot + std::size_t(root) * layout.bank_elements + first;
                 if (threadIdx.x < vectors)
                 {
-                    const Vector value = loadVector(input + first + 4 * threadIdx.x);
+                    const UInt4 value = loadUInt4(in_u32 + first + 4 * threadIdx.x);
                     const std::size_t vec_off = send_offset + 4 * threadIdx.x;
                     for (int s = 1; s < layout.participants; ++s)
                     {
                         const int peer = (root + s < layout.participants)
                             ? (root + s) : (root + s - layout.participants);
-                        *reinterpret_cast<Vector *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer) + vec_off) = value;
+                        storeGlobal(reinterpret_cast<std::uint32_t *>(
+                                peerInboxPtr(binding.endpoints, cached_inboxes, peer)) + vec_off,
+                            value);
                     }
-                    if (output != input) storeVector(output + first + 4 * threadIdx.x, value);
+                    if (out_u32 != in_u32) storeUInt4(out_u32 + first + 4 * threadIdx.x, value);
                 }
                 if (4 * vectors + threadIdx.x < count)
                 {
                     const auto i = 4 * vectors + threadIdx.x;
-                    const float value = input[first + i];
+                    const std::uint32_t value = in_u32[first + i];
                     for (int s = 1; s < layout.participants; ++s)
                     {
                         const int peer = (root + s < layout.participants)
                             ? (root + s) : (root + s - layout.participants);
-                        peerInboxPtr(binding.endpoints, cached_inboxes, peer)[send_offset + i] = value;
+                        storeGlobal(reinterpret_cast<std::uint32_t *>(
+                                peerInboxPtr(binding.endpoints, cached_inboxes, peer)) + send_offset + i,
+                            value);
                     }
-                    if (output != input) output[first + i] = value;
+                    if (out_u32 != in_u32) out_u32[first + i] = value;
                 }
                 __syncthreads();
-                if (threadIdx.x == 0) *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index) = epoch;
+                if (threadIdx.x == 0) storeGlobalVolatile(own.flags + flag_index, epoch);
                 for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
                     if (peer != root)
-                        __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index, epoch,
-                            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                        releaseGlobalEpoch(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index, epoch);
                 // Wait for every non-root copy ack (symmetric completion invariant).
                 for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
                     if (peer != root)
                     {
                         const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                        if (waitPeerEpochSystem(own.flags + index, epoch, binding.abort))
+                        if (waitPeerBroadcastEpochSystem(own.flags + index, epoch, binding.abort))
                         {
                             aborted = true;
                             break;
@@ -1882,28 +1941,118 @@ namespace llaminar2
             if (threadIdx.x == 0)
             {
                 const auto root_idx = (std::size_t(root) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                if (waitPeerEpochSystem(own.flags + root_idx, epoch, binding.abort))
+                if (waitPeerBroadcastEpochSystem(own.flags + root_idx, epoch, binding.abort))
                     aborted = true;
             }
             if (blockJoinAbort(aborted, 1, shared_aborted)) return;
             const std::size_t recv_offset = slot + std::size_t(root) * layout.bank_elements + first;
+            const auto *own_u32 = reinterpret_cast<const std::uint32_t *>(own.inbox) + recv_offset;
             if (threadIdx.x < vectors)
             {
-                const Vector value = *reinterpret_cast<const volatile Vector *>(own.inbox + recv_offset + 4 * threadIdx.x);
-                storeVector(output + first + 4 * threadIdx.x, value);
+                const UInt4 value = loadUncachedInbox(reinterpret_cast<const UInt4 *>(own_u32 + 4 * threadIdx.x));
+                storeUInt4(out_u32 + first + 4 * threadIdx.x, value);
             }
             if (4 * vectors + threadIdx.x < count)
             {
                 const auto i = 4 * vectors + threadIdx.x;
-                output[first + i] = own.inbox[recv_offset + i];
+                out_u32[first + i] = loadUncachedInbox(own_u32 + i);
             }
             __syncthreads();
             if (threadIdx.x == 0)
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index) = epoch;
+                storeGlobalVolatile(own.flags + flag_index, epoch);
             for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
                 if (peer != binding.rank)
-                    __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index, epoch,
-                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    releaseGlobalEpoch(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index, epoch);
+        }
+
+        /**
+         * @brief Direct-push bit-exact packed multi-field 32-bit broadcast in one Mode 1 CTA.
+         *
+         * Collapses up to 8 small non-contiguous INT32/FP32 buffers (total <= 512 words)
+         * into one Mode 1 Block-0 epoch across an arbitrary P2P clique.
+         */
+        __global__ __launch_bounds__(PeerPushLayout::threads)
+        void peerPushBroadcastPackedKernel(PeerPushBinding binding,
+            PeerPushPackedBroadcastPacket packet, int root)
+        {
+            const auto layout = binding.layout;
+            const auto own = binding.endpoints[binding.rank];
+            const auto flag_index = (std::size_t(binding.rank) * layout.blocks) * layout.flag_stride;
+
+            __shared__ float *cached_inboxes[kCachedPeerLimit];
+            __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
+            __shared__ int shared_aborted;
+            std::uint64_t epoch = 0u;
+            bool did_transition = false;
+            if (mode1ResolveEpoch<true>(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
+                return;
+
+            const std::size_t slot = (epoch & 1) * std::size_t(layout.participants) * layout.bank_elements;
+            bool aborted = false;
+            if (binding.rank == root)
+            {
+                const std::size_t send_offset = slot + std::size_t(root) * layout.bank_elements;
+                for (std::uint32_t f = 0u; f < packet.field_count; ++f)
+                {
+                    const auto &field = packet.fields[f];
+                    const auto *src_u32 = static_cast<const std::uint32_t *>(field.send_ptr);
+                    auto *dst_u32 = static_cast<std::uint32_t *>(field.recv_ptr);
+                    for (std::uint32_t w = threadIdx.x; w < field.words; w += blockDim.x)
+                    {
+                        const std::uint32_t value = src_u32[w];
+                        const std::size_t off = send_offset + std::size_t(field.offset_words) + w;
+                        for (int s = 1; s < layout.participants; ++s)
+                        {
+                            const int peer = (root + s < layout.participants)
+                                ? (root + s) : (root + s - layout.participants);
+                            storeGlobal(reinterpret_cast<std::uint32_t *>(
+                                    peerInboxPtr(binding.endpoints, cached_inboxes, peer)) + off,
+                                value);
+                        }
+                        if (dst_u32 != src_u32) dst_u32[w] = value;
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) storeGlobalVolatile(own.flags + flag_index, epoch);
+                for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
+                    if (peer != root)
+                        releaseGlobalEpoch(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index, epoch);
+                for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
+                    if (peer != root)
+                    {
+                        const auto index = (std::size_t(peer) * layout.blocks) * layout.flag_stride;
+                        if (waitPeerBroadcastEpochSystem(own.flags + index, epoch, binding.abort))
+                        {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                (void)blockJoinAbort(aborted, layout.participants, shared_aborted);
+                return;
+            }
+
+            if (threadIdx.x == 0)
+            {
+                const auto root_idx = (std::size_t(root) * layout.blocks) * layout.flag_stride;
+                if (waitPeerBroadcastEpochSystem(own.flags + root_idx, epoch, binding.abort))
+                    aborted = true;
+            }
+            if (blockJoinAbort(aborted, 1, shared_aborted)) return;
+            const auto *own_u32 = reinterpret_cast<const std::uint32_t *>(own.inbox) +
+                slot + std::size_t(root) * layout.bank_elements;
+            for (std::uint32_t f = 0u; f < packet.field_count; ++f)
+            {
+                const auto &field = packet.fields[f];
+                auto *dst_u32 = static_cast<std::uint32_t *>(field.recv_ptr);
+                for (std::uint32_t w = threadIdx.x; w < field.words; w += blockDim.x)
+                    dst_u32[w] = loadUncachedInbox(own_u32 + std::size_t(field.offset_words) + w);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0)
+                storeGlobalVolatile(own.flags + flag_index, epoch);
+            for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
+                if (peer != binding.rank)
+                    releaseGlobalEpoch(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index, epoch);
         }
 
         using Half4Bits = std::uint32_t __attribute__((ext_vector_type(2)));
@@ -4348,7 +4497,7 @@ namespace llaminar2
         capacity = 0;
         int per_cu = 0, per_cu_p4_small = 0, per_cu_fp32_rsag4 = 0, per_cu_fp32_rsag4_dual = 0, per_cu_fp16 = 0, per_cu_fused = 0, per_cu_stream = 0;
         int per_cu_ag1 = 0, per_cu_ag_wave1 = 0, per_cu_ag_stream = 0;
-        int per_cu_small_fp16 = 0, per_cu_small_fused = 0, per_cu_wave1_rsag4 = 0;
+        int per_cu_small_fp16 = 0, per_cu_small_fused = 0, per_cu_wave1_rsag4 = 0, per_cu_bcast_packed = 0;
         int device = -1;
         if (hipGetDevice(&device) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu, peerPushFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
@@ -4364,9 +4513,10 @@ namespace llaminar2
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_small_fp16, peerPushSmallFP16Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_small_fused, peerPushSmallFP32ViaFP16Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_wave1_rsag4, peerPushWave1RSAGP4FP32ViaFP16Kernel, 64u, 0) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_bcast_packed, peerPushBroadcastPackedKernel, PeerPushLayout::threads, 0) != hipSuccess ||
             per_cu <= 0 || per_cu_p4_small <= 0 || per_cu_fp32_rsag4 <= 0 || per_cu_fp32_rsag4_dual <= 0 || per_cu_fp16 <= 0 || per_cu_fused <= 0 || per_cu_stream <= 0 ||
             per_cu_ag1 <= 0 || per_cu_ag_wave1 <= 0 || per_cu_ag_stream <= 0 ||
-            per_cu_small_fp16 <= 0 || per_cu_small_fused <= 0 || per_cu_wave1_rsag4 <= 0) return false;
+            per_cu_small_fp16 <= 0 || per_cu_small_fused <= 0 || per_cu_wave1_rsag4 <= 0 || per_cu_bcast_packed <= 0) return false;
         const std::size_t cus = rocmHardwareMetadata().at(device).compute_units;
         // Verify full co-residency of bounded streaming and Mode 2 small FP16 grids.
         if (std::size_t(per_cu_stream) * cus < kStreamingMaxBlocks) return false;
@@ -4464,11 +4614,39 @@ namespace llaminar2
             !input || !output || reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
             !count || count > binding.layout.bank_elements ||
             binding.layout.bank_elements / PeerPushLayout::elements_per_block != binding.layout.blocks ||
-            reinterpret_cast<std::uintptr_t>(input) % alignof(float) ||
-            reinterpret_cast<std::uintptr_t>(output) % alignof(float)) return false;
+            reinterpret_cast<std::uintptr_t>(input) % alignof(std::uint32_t) ||
+            reinterpret_cast<std::uintptr_t>(output) % alignof(std::uint32_t)) return false;
         hipLaunchKernelGGL(peerPushBroadcastFP32Kernel, dim3(PeerPushLayout::blocksFor(count)),
             dim3(PeerPushLayout::threads), 0, static_cast<hipStream_t>(stream),
             binding, input, output, root, count);
+        return hipGetLastError() == hipSuccess;
+    }
+
+    bool launchROCmPeerPushBroadcastPacked(const PeerPushBinding &binding,
+        const PeerPushPackedBroadcastPacket &packet, int root, void *stream)
+    {
+        if (!binding.endpoints || !binding.abort || binding.rank < 0 ||
+            binding.rank >= binding.layout.participants || binding.layout.participants < 2 ||
+            root < 0 || root >= binding.layout.participants ||
+            reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
+            binding.layout.bank_elements / PeerPushLayout::elements_per_block != binding.layout.blocks ||
+            packet.field_count == 0u || packet.field_count > PeerPushPackedBroadcastPacket::kMaxFields ||
+            packet.total_words == 0u || packet.total_words > PeerPushPackedBroadcastPacket::kMaxTotalWords ||
+            packet.total_words > binding.layout.bank_elements) return false;
+        std::uint32_t expected_offset = 0u;
+        for (std::uint32_t f = 0u; f < packet.field_count; ++f)
+        {
+            const auto &field = packet.fields[f];
+            if (!field.send_ptr || !field.recv_ptr || field.words == 0u ||
+                field.offset_words != expected_offset ||
+                reinterpret_cast<std::uintptr_t>(field.send_ptr) % alignof(std::uint32_t) ||
+                reinterpret_cast<std::uintptr_t>(field.recv_ptr) % alignof(std::uint32_t)) return false;
+            expected_offset += field.words;
+        }
+        if (expected_offset != packet.total_words) return false;
+        hipLaunchKernelGGL(peerPushBroadcastPackedKernel, dim3(1u),
+            dim3(PeerPushLayout::threads), 0, static_cast<hipStream_t>(stream),
+            binding, packet, root);
         return hipGetLastError() == hipSuccess;
     }
 

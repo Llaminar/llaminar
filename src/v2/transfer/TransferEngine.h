@@ -2008,6 +2008,17 @@ namespace llaminar2
             void *stream) const;
 
         /**
+         * @brief Pack multiple small same-channel fields into one single-RTT transfer message.
+         * @param bindings Frozen bindings on the same channel, device, and endpoint role (1..8 fields).
+         * @param packed_message Exact schema-qualified message identity covering sum(field bytes).
+         * @param stream Exact non-null execution/capture stream.
+         * @throws std::exception Before submission if any binding/owner/capacity is invalid;
+         *         native submission failure is fatal.
+         */
+        void enqueueCapturedTransferPacked(std::span<const CapturedTransferBinding> bindings,
+            CapturedTransferMessage packed_message, void *stream) const;
+
+        /**
          * @brief Submit a complete captured exchange using frozen endpoint scheduling.
          * @param producers Complete same-device producer set, before all receives.
          * @param consumers Complete same-device consumer set on the same device.

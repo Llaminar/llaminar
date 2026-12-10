@@ -299,8 +299,12 @@ protected:
                 if (test.width > 1) input.local_tp_backend = is_cuda ? CollectiveBackendType::NCCL : CollectiveBackendType::RCCL;
                 if (!member)
                 {
-                    if (domain > 0) input.captured_pipeline_boundaries.push_back(PipelineBoundarySide::LaterDomain);
-                    if (domain < terminal_domain) input.captured_pipeline_boundaries.push_back(PipelineBoundarySide::EarlierDomain);
+                    if (domain > 0)
+                        input.captured_pipeline_boundaries.push_back({PipelineBoundarySide::LaterDomain,
+                            members[domain - 1].front().toLocalDeviceId().type});
+                    if (domain < terminal_domain)
+                        input.captured_pipeline_boundaries.push_back({PipelineBoundarySide::EarlierDomain,
+                            members[domain + 1].front().toLocalDeviceId().type});
                 }
                 inputs.push_back(input);
             }
@@ -531,12 +535,17 @@ protected:
                 PhysicalMemoryMaterializationKind::NewAllocation),
                 (leader ? adjacent_boundaries * geometry.device_bytes_per_boundary : 0) +
                     (receives_native_fanout ? PipelineTransferMemory::fanoutDeviceBytes() : 0));
-            if (leader && domain < terminal_domain) expected_host_bytes += geometry.host_bytes_per_boundary;
+            const DeviceType local_type = participants[index]->primaryDeviceId().type;
+            if (leader && domain < terminal_domain)
+                expected_host_bytes += geometry.hostBytesForBoundary(
+                    {PipelineBoundarySide::EarlierDomain, members[domain + 1].front().toLocalDeviceId().type}, local_type);
+            if (leader && domain > 0)
+                expected_host_bytes += geometry.hostBytesForBoundary(
+                    {PipelineBoundarySide::LaterDomain, members[domain - 1].front().toLocalDeviceId().type}, local_type);
             if (receives_native_fanout) expected_host_bytes += PipelineTransferMemory::fanoutHostBytes();
         }
-        // Every rank owns its original source's CPU obligations. Channel
-        // pages still belong only to each earlier stage: CUDA entry and ROCm
-        // middle. Native fanout owns only its exact per-member operands.
+        // Every rank owns its original source's CPU obligations per preferredPipelineHostEndpoint()
+        // plus exact per-member native fanout operands.
         // CPU allocator presence cannot substitute for a zero transport claim.
         ASSERT_TRUE(memory->contains(DeviceId::cpu()));
         EXPECT_EQ(memory->plannedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ActivationTransportStaging), expected_host_bytes);

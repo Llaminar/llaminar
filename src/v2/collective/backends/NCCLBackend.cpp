@@ -2131,6 +2131,46 @@ namespace llaminar2
 #endif
     }
 
+    bool NCCLBackend::supportsPackedBroadcastSingleDeviceOnStream() const
+    {
+#ifdef HAVE_NCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsPackedBroadcastSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::broadcastPackedSingleDeviceOnStream(
+        const PeerPushPackedBroadcastPacket &packet,
+        int root,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not initialized for packed broadcast";
+            return false;
+        }
+        if (!coordinator_->broadcastPackedSingleDeviceOnStream(packet, root, device_idx, stream))
+        {
+            last_error_ = "NCCLCoordinator broadcastPackedSingleDeviceOnStream failed: " +
+                          coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)packet;
+        (void)root;
+        (void)device_idx;
+        (void)stream;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
     bool NCCLBackend::groupedP2PSingleDeviceOnStream(
         const std::vector<CollectiveP2POp> &ops,
         int device_idx,

@@ -4179,6 +4179,21 @@ namespace llaminar2
         return hipGetLastError() == hipSuccess;
     }
 
+    bool ROCmBackend::enqueueCapturedTransferChannelPacked(
+        const CapturedTransferPackedMessage &packet, int device_id, void *stream)
+    {
+        const auto native = requireExplicitStream(stream, "ROCmBackend::enqueueCapturedTransferChannelPacked");
+        if (!packet.valid() || device_id < 0 || device_id >= device_count_ || !setDevice(device_id))
+            return false;
+        if ((reinterpret_cast<std::uintptr_t>(packet.mapped_payload) % alignof(std::uint32_t)) != 0u)
+            return false;
+        for (unsigned i = 0; i < packet.field_count; ++i)
+            if ((reinterpret_cast<std::uintptr_t>(packet.fields[i].device_bytes) % alignof(std::uint32_t)) != 0u)
+                return false;
+        hipLaunchKernelGGL(capturedTransferPackedFusedKernel, dim3(1), dim3(kMappedHostCopyThreads), 0, native, packet);
+        return hipGetLastError() == hipSuccess;
+    }
+
     bool ROCmBackend::copyDeviceVisibleRegionByKernelOnStream(
         void *dst,
         const void *src,

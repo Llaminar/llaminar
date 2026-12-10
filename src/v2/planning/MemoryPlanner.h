@@ -436,8 +436,8 @@ struct DevicePlanConfig
     /** Native local PP lifecycle resources, independent of TP weight sharding. */
     std::optional<CollectiveBackendType> local_pipeline_backend;
 
-    /** Adjacent heterogeneous edges owned by this domain leader, never by TP nonleaders. */
-    std::vector<PipelineBoundarySide> captured_pipeline_boundaries;
+    /** Adjacent heterogeneous/cross-rank edges owned by this domain leader, never by TP nonleaders. */
+    std::vector<CapturedPipelineBoundary> captured_pipeline_boundaries;
     /** Actual receiving TP member's original live-prefix fanout bank, independent of channel leadership. */
     bool pipeline_native_activation_fanout = false;
     bool native_pipeline_maintenance_budget = false; ///< Original all-stage MTP cadence demand; separate derived scalar storage only.

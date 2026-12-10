@@ -376,6 +376,51 @@ __global__ __launch_bounds__(256) void capturedTransferBatchCopyPublishKernel(Ca
         capturedTransferCopyAndPublish<false>(entry.binding, entry.destination, entry.source, blockIdx.x, entry.copy_blocks);
 }
 
+/**
+ * @brief Acquire, gather/scatter up to 8 contiguous INT32 fields, and publish in 1 CTA / 1 RTT.
+ * @param packet Validated by-value descriptor retaining the single channel cursor and all field pointers.
+ */
+__global__ __launch_bounds__(256) void capturedTransferPackedFusedKernel(
+    CapturedTransferPackedMessage packet)
+{
+    if (threadIdx.x == 0) capturedTransferAcquire(packet.binding);
+    __syncthreads();
+    if (packet.binding.cursor->phase == CapturedTransferPhase::Cancelled &&
+        capturedTransferCancellationRequested(packet.binding))
+    {
+        if (threadIdx.x == 0) capturedTransferFail(packet.binding, CapturedTransferStatus::Cancelled);
+        return;
+    }
+    const auto bytes = packet.binding.cursor->acquired_message.bytes;
+    if (packet.binding.cursor->phase != CapturedTransferPhase::Acquired ||
+        bytes != packet.binding.message.bytes ||
+        packet.binding.cursor->acquired_message.key != packet.binding.message.key)
+    {
+        if (threadIdx.x == 0) capturedTransferFail(packet.binding, CapturedTransferStatus::MessageMismatch);
+        return;
+    }
+    const bool producer = (packet.binding.role == CapturedTransferEndpoint::Producer);
+    auto *mapped_u32 = static_cast<std::uint32_t *>(packet.mapped_payload);
+    // Ascending field order guarantees even legal same-pointer aliases (Kind::Condition pos==len)
+    // are written sequentially by the exact same lane with zero data race.
+    for (unsigned f = 0; f < packet.field_count; ++f)
+    {
+        const auto &field = packet.fields[f];
+        const unsigned words = field.bytes >> 2u;
+        const unsigned off_words = field.payload_offset >> 2u;
+        auto *dev_u32 = static_cast<std::uint32_t *>(field.device_bytes);
+        for (unsigned w = threadIdx.x; w < words; w += blockDim.x)
+        {
+            if (producer)
+                mapped_u32[off_words + w] = dev_u32[w];
+            else
+                dev_u32[w] = mapped_u32[off_words + w];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) capturedTransferPublish(packet.binding);
+}
+
 /** @brief Reject incomplete/mismatched native activation receipt before model roots.
  * @param binding Immutable original geometry and participant-local native evidence.
  * This node follows the whole completed-prefix launch, never a single channel

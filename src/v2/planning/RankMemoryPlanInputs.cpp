@@ -203,12 +203,14 @@ namespace llaminar2
             return leader.is_gpu() && other.is_gpu() && leader.type != other.type;
         };
         if (stage && cross_backend(stage - 1))
-            result.captured_boundaries_.push_back(PipelineBoundarySide::LaterDomain);
+            result.captured_boundaries_.push_back(
+                {PipelineBoundarySide::LaterDomain, devices[stage - 1].toLocalDeviceId().type});
         if (stage + 1 < devices.size() && cross_backend(stage + 1))
-            result.captured_boundaries_.push_back(PipelineBoundarySide::EarlierDomain);
+            result.captured_boundaries_.push_back(
+                {PipelineBoundarySide::EarlierDomain, devices[stage + 1].toLocalDeviceId().type});
         result.native_activation_fanout_ = members.size() > 1 &&
-            std::find(result.captured_boundaries_.begin(), result.captured_boundaries_.end(),
-                PipelineBoundarySide::LaterDomain) != result.captured_boundaries_.end();
+            std::any_of(result.captured_boundaries_.begin(), result.captured_boundaries_.end(),
+                [](const CapturedPipelineBoundary &b) { return b.side == PipelineBoundarySide::LaterDomain; });
         return result;
     }
 
@@ -252,31 +254,35 @@ namespace llaminar2
         const auto &current = topology.stages.at(static_cast<size_t>(stage_id));
         const auto gpu_edge = [&](int peer, PipelineBoundarySide side) {
             const auto &other = topology.stages.at(static_cast<size_t>(peer));
-            if (!result.participants_.front().is_gpu() || other.is_global_tp || other.devices.empty() ||
-                !other.devices.front().toLocalDeviceId().is_gpu()) return;
+            if (!result.participants_.front().is_gpu() || other.is_global_tp || other.devices.empty()) return;
+            const auto peer_device = other.devices.front().toLocalDeviceId();
+            if (!peer_device.is_gpu()) return;
             if (current.inner_mode == InnerParallelism::LOCAL_PP || other.inner_mode == InnerParallelism::LOCAL_PP)
                 throw std::invalid_argument("Global captured boundary requires actual single/native TP stage domains");
             const auto *edge = topology.transferBetween(std::min(stage_id, peer), std::max(stage_id, peer));
             if (!edge || edge->physicalConnection().locality() == RankConnectionLocality::CrossNode)
                 throw std::invalid_argument("Global captured GPU boundary requires original authenticated node-local ownership");
-            result.captured_boundaries_.push_back(side);
+            result.captured_boundaries_.push_back({side, peer_device.type});
         };
         if (stage_id > 0) gpu_edge(stage_id - 1, PipelineBoundarySide::LaterDomain);
         if (static_cast<size_t>(stage_id + 1) < topology.stages.size())
             gpu_edge(stage_id + 1, PipelineBoundarySide::EarlierDomain);
         result.native_activation_fanout_ = result.participants_.size() > 1 &&
-            std::find(result.captured_boundaries_.begin(), result.captured_boundaries_.end(),
-                PipelineBoundarySide::LaterDomain) != result.captured_boundaries_.end();
+            std::any_of(result.captured_boundaries_.begin(), result.captured_boundaries_.end(),
+                [](const CapturedPipelineBoundary &b) { return b.side == PipelineBoundarySide::LaterDomain; });
         return result;
     }
 
     bool PipelineStageTransferMemory::requiresHostMemory(DeviceId device) const noexcept
     {
+        const bool owns_channel_host = device == participants_.front() &&
+            std::any_of(captured_boundaries_.begin(), captured_boundaries_.end(),
+                [&](const CapturedPipelineBoundary &b) {
+                    return pipelineBoundaryOwnsHostMemory(b, device.type);
+                });
         return (hosted_activation_bank_owner_ && device==participants_.front()) || (native_activation_fanout_ &&
                 std::find(participants_.begin(), participants_.end(), device) != participants_.end()) ||
-            (device == participants_.front() &&
-             std::find(captured_boundaries_.begin(), captured_boundaries_.end(), PipelineBoundarySide::EarlierDomain) !=
-                captured_boundaries_.end());
+            owns_channel_host;
     }
 
     void PipelineStageTransferMemory::bind(DevicePlanConfig &config, int hosted_row_capacity) const

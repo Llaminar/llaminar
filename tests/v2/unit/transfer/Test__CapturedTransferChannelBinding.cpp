@@ -159,6 +159,29 @@ namespace
             }
             return true;
         }
+        /** @brief Observe one fused packed multi-field transfer (1 acquire/copy/publish RTT). */
+        bool enqueueCapturedTransferChannelPacked(const CapturedTransferPackedMessage &packet,
+            int, void *stream) override
+        {
+            EXPECT_TRUE(packet.valid());
+            ++complete_operations;
+            native_bindings.push_back(packet.binding);
+            calls.push_back({"acquire", stream, static_cast<size_t>(packet.binding.message.bytes)});
+            if (fail_boundary) return false;
+            calls.push_back({"packed_copy", stream, static_cast<size_t>(packet.binding.message.bytes)});
+            const bool producer = packet.binding.role == CapturedTransferEndpoint::Producer;
+            auto *mapped = static_cast<std::byte *>(packet.mapped_payload);
+            for (unsigned i = 0; i < packet.field_count; ++i)
+            {
+                const auto &f = packet.fields[i];
+                if (producer)
+                    std::memcpy(mapped + f.payload_offset, f.device_bytes, f.bytes);
+                else
+                    std::memcpy(f.device_bytes, mapped + f.payload_offset, f.bytes);
+            }
+            calls.push_back({"publish", stream, static_cast<size_t>(packet.binding.message.bytes)});
+            return true;
+        }
         /** @brief Fail a queued cold cursor initialization without manufacturing an event. */
         bool memset(void* ptr,int value,size_t bytes,int device,void* stream)override{
             if(track_initialization_lifetime){initialization_attempted=true;initialization_pointer=ptr;initialization_complete=false;}
@@ -1852,6 +1875,8 @@ namespace
                     EXPECT_EQ(layout.message(field).bytes,
                         sizeof(int32_t) * (kind == Kind::Verifier && field < 2 ? size_t(rows) : 1u));
                 }
+                EXPECT_TRUE(keys.insert(layout.packedMessage().key).second);
+                EXPECT_EQ(layout.packedMessage().bytes, layout.totalElements() * sizeof(int32_t));
                 EXPECT_THROW(layout.message(count), std::out_of_range);
             }
         }
@@ -1875,9 +1900,9 @@ namespace
         {
             const auto producer = reverse ? DeviceId::rocm(1) : DeviceId::cuda(1);
             const auto consumer = reverse ? DeviceId::cuda(5) : DeviceId::rocm(5);
-            auto authority = admission(producer, consumer, 64);
+            auto authority = admission(producer, consumer, 256);
             auto channel = transfer.createCapturedTransferChannel(*authority, DeviceId::cpu(), producer,
-                producer_stream, consumer, consumer_stream, 64);
+                producer_stream, consumer, consumer_stream, 256);
             MetadataCollective group;
             constexpr std::array ordinals{5, 1, 7, 2, 6, 3, 4, 0};
             std::vector<GlobalDeviceAddress> members;
@@ -1907,17 +1932,20 @@ namespace
                 backend.calls.clear(); backend.native_bindings.clear();
                 ASSERT_TRUE(receive.execute(&context));
                 const auto count = layout.fieldCount();
-                ASSERT_EQ(backend.calls.size(), (member == 0 ? 3 * count : 0) + (width > 1 ? count : 0));
-                for (size_t field = 0; member == 0 && field < count; ++field)
+                const bool packed = count > 1u;
+                // Multi-field schemas execute 1 packed transfer (1 RTT) instead of count serialized transfers!
+                ASSERT_EQ(backend.calls.size(), (member == 0 ? 3u : 0u) + (width > 1 ? count : 0u));
+                if (member == 0)
                 {
-                    EXPECT_EQ(backend.calls[3 * field].operation, "acquire");
-                    EXPECT_EQ(backend.calls[3 * field + 1].operation, "copy");
-                    EXPECT_EQ(backend.calls[3 * field + 2].operation, "publish");
-                    EXPECT_EQ(backend.calls[3 * field + 1].bytes, layout.message(field).bytes);
-                    EXPECT_EQ(backend.native_bindings[field].message.key, layout.message(field).key);
+                    const auto expected_msg = packed ? layout.packedMessage() : layout.message(0);
+                    EXPECT_EQ(backend.calls[0].operation, "acquire");
+                    EXPECT_EQ(backend.calls[1].operation, packed ? "packed_copy" : "copy");
+                    EXPECT_EQ(backend.calls[2].operation, "publish");
+                    EXPECT_EQ(backend.calls[1].bytes, expected_msg.bytes);
+                    EXPECT_EQ(backend.native_bindings[0].message.key, expected_msg.key);
                 }
                 for (size_t field = 0; width > 1 && field < count; ++field)
-                    EXPECT_EQ(backend.calls[(member == 0 ? 3 * count : 0) + field].operation, "metadata_broadcast");
+                    EXPECT_EQ(backend.calls[(member == 0 ? 3u : 0u) + field].operation, "metadata_broadcast");
                 for (const auto &call : backend.calls) EXPECT_EQ(call.stream, consumer_stream);
                 EXPECT_EQ(backend.getSyncCount(), 0u);
                 EXPECT_EQ(backend.getStreamSyncCount(), 0u);
@@ -1931,9 +1959,9 @@ namespace
     {
         using Layout = PipelineMetadataLayout;
         const Layout layout(Layout::Kind::Verifier, 16);
-        auto authority = admission(DeviceId::cuda(0), DeviceId::rocm(0), 64);
+        auto authority = admission(DeviceId::cuda(0), DeviceId::rocm(0), 256);
         auto channel = transfer.createCapturedTransferChannel(*authority, DeviceId::cpu(), DeviceId::cuda(0),
-            producer_stream, DeviceId::rocm(0), consumer_stream, 64);
+            producer_stream, DeviceId::rocm(0), consumer_stream, 256);
         auto owner = std::make_shared<INT32Tensor>(std::vector<size_t>{128});
         owner->setBackendForTesting(&rocm);
         TransferEngine::prepareDeviceInput(owner.get(), DeviceId::rocm(0), consumer_stream);

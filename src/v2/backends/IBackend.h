@@ -39,6 +39,7 @@ namespace llaminar2
     struct CapturedTransferChannelDeviceBinding;
     struct PipelineActivationFanoutValidation;
     struct CapturedTransferChannelBatch;
+    struct CapturedTransferPackedMessage;
     struct MappedTransferProgressClaim;
     struct MappedTransferProgressCommand;
     struct MappedTransferProgressCompletion;
@@ -4549,6 +4550,20 @@ namespace llaminar2
             const CapturedTransferChannelBatch &batch, int device_id, void *stream)
         {
             (void)batch; (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Enqueue one single-CTA packed multi-field scatter/gather transfer on a channel.
+         * @param packet Validated single-channel binding + contiguous 4-byte-aligned field table.
+         * @param device_id Exact local GPU ordinal.
+         * @param stream Exact non-null execution/capture stream.
+         * @return True only when the native fused kernel launch succeeds.
+         */
+        virtual bool enqueueCapturedTransferChannelPacked(
+            const CapturedTransferPackedMessage &packet, int device_id, void *stream)
+        {
+            (void)packet; (void)device_id; (void)stream;
             return false;
         }
 

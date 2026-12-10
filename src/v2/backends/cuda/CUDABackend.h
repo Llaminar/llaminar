@@ -1053,6 +1053,10 @@ namespace llaminar2
         bool enqueueCapturedTransferChannelBatch(const CapturedTransferChannelBatch &batch,
             int device_id, void *stream) override;
 
+        /** @copydoc IBackend::enqueueCapturedTransferChannelPacked */
+        bool enqueueCapturedTransferChannelPacked(const CapturedTransferPackedMessage &packet,
+            int device_id, void *stream) override;
+
         /** @copydoc IBackend::enqueuePipelineActivationFanoutValidation */
         bool enqueuePipelineActivationFanoutValidation(const PipelineActivationFanoutValidation &binding,
             int device_id, void *stream) override;

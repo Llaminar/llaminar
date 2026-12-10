@@ -174,18 +174,47 @@ namespace llaminar2
     bool launchROCmPeerPushReduceFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
 
+    /** @brief One 32-bit-aligned field inside a multi-field packed direct-push broadcast. */
+    struct PeerPushPackedBroadcastField
+    {
+        const void *send_ptr = nullptr; ///< Source device buffer on root (may alias recv_ptr).
+        void *recv_ptr = nullptr;       ///< Destination device buffer on every participant.
+        std::uint32_t offset_words = 0; ///< Packed 32-bit word offset within the wire packet.
+        std::uint32_t words = 0;        ///< Positive 32-bit word count for this field.
+    };
+
     /**
-     * @brief Enqueue one lossless FP32 rooted direct-push broadcast on its exact stream.
+     * @brief Bounded by-value packet collapsing up to 8 small 32-bit broadcasts into 1 launch.
+     *
+     * Used by pipeline metadata fanout (`Verifier` tok/pos/len, `CommittedState`,
+     * `Condition`) so 3–7 separate fields cross a direct-P2P clique in one epoch
+     * and one kernel launch without temporary device staging or host sync.
+     */
+    struct PeerPushPackedBroadcastPacket
+    {
+        static constexpr unsigned kMaxFields = 8u;
+        static constexpr std::uint32_t kMaxTotalWords = 512u;
+        PeerPushPackedBroadcastField fields[kMaxFields]{};
+        std::uint32_t field_count = 0u;
+        std::uint32_t total_words = 0u;
+    };
+
+    /**
+     * @brief Enqueue one bit-exact 32-bit (FP32/INT32) rooted direct-push broadcast on its exact stream.
      * @param binding Prepared original participant and storage identities.
-     * @param input Root FP32 source buffer; may alias output.
-     * @param output Participant destination buffer.
+     * @param input Root 32-bit-aligned source buffer; may alias output.
+     * @param output Participant 32-bit-aligned destination buffer.
      * @param root Original communicator index broadcasting its buffer.
-     * @param count Exact live FP32 element count (must fit admitted bank capacity).
+     * @param count Exact live 32-bit element count (must fit admitted bank capacity).
      * @param stream Exact non-default producer/consumer stream.
      * @return Whether arguments and the launch were accepted.
      */
     bool launchROCmPeerPushBroadcastFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
+
+    /** @brief Enqueue one bit-exact packed multi-field 32-bit ROCm direct-push broadcast. */
+    bool launchROCmPeerPushBroadcastPacked(const PeerPushBinding &binding,
+        const PeerPushPackedBroadcastPacket &packet, int root, void *stream);
 
     /**
      * @brief Enqueue one direct-push FP16 allreduce sum in ascending rank order.
@@ -266,9 +295,13 @@ namespace llaminar2
     bool launchCUDAPeerPushReduceFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
 
-    /** @brief Enqueue one lossless CUDA FP32 rooted direct-push broadcast (arbitrary count) on its exact stream. */
+    /** @brief Enqueue one bit-exact 32-bit (FP32/INT32) CUDA rooted direct-push broadcast (up to bank_elements) on its exact stream. */
     bool launchCUDAPeerPushBroadcastFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
+
+    /** @brief Enqueue one bit-exact packed multi-field 32-bit CUDA direct-push broadcast. */
+    bool launchCUDAPeerPushBroadcastPacked(const PeerPushBinding &binding,
+        const PeerPushPackedBroadcastPacket &packet, int root, void *stream);
 
     /** @brief Enqueue one CUDA FP16 direct-push allreduce sum in exact ascending rank order. */
     bool launchCUDAPeerPushFP16(const PeerPushBinding &binding, const void *input, void *output,

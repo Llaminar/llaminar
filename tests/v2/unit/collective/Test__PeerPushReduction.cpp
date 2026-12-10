@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <type_traits>
 
 using llaminar2::PeerPushLayout;
 
@@ -135,4 +136,29 @@ TEST(PeerPushReduction, AutomaticPushRequiresTheMeasuredCommunicatorAndEveryDire
         }
     EXPECT_TRUE(selectRankOrderedPeerPush(Request::Required, complete, true, false));
     EXPECT_THROW(selectRankOrderedPeerPush(Request::Required, complete, false, true), std::invalid_argument);
+}
+
+/** @test Packed broadcast packet fits inside one LL64/Mode-1 block and covers all PP metadata schemas. */
+TEST(PeerPushReduction, PackedBroadcastPacketBoundsAndTrivialCopy)
+{
+    using llaminar2::PeerPushPackedBroadcastField;
+    using llaminar2::PeerPushPackedBroadcastPacket;
+    static_assert(std::is_trivially_copyable_v<PeerPushPackedBroadcastField>);
+    static_assert(std::is_trivially_copyable_v<PeerPushPackedBroadcastPacket>);
+    static_assert(PeerPushPackedBroadcastPacket::kMaxFields >= 7u);
+    static_assert(PeerPushPackedBroadcastPacket::kMaxTotalWords <= 512u);
+    static_assert(sizeof(PeerPushPackedBroadcastPacket) <= 512u);
+
+    PeerPushPackedBroadcastPacket packet{};
+    std::uint32_t offset = 0u;
+    const std::array<std::uint32_t, 7> moe_fields{1u, 1u, 1u, 1u, 1u, 1u, 1u};
+    for (std::size_t i = 0; i < moe_fields.size(); ++i)
+    {
+        packet.fields[i] = {nullptr, nullptr, offset, moe_fields[i]};
+        offset += moe_fields[i];
+    }
+    packet.field_count = static_cast<std::uint32_t>(moe_fields.size());
+    packet.total_words = offset;
+    EXPECT_EQ(packet.field_count, 7u);
+    EXPECT_EQ(packet.total_words, 7u);
 }

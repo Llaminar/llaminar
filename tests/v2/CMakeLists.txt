@@ -26388,6 +26388,34 @@ if(HAVE_CUDA OR HAVE_ROCM)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_TPAllreduceFP16LiveRows_${overlap_backend})
         endif()
     endforeach()
+    if(HAVE_CUDA OR HAVE_ROCM)
+        add_executable(v2_integration_peer_push_broadcast_replay
+            integration/collective/Test__PeerPushBroadcastReplay.cpp
+            integration/mpi_gtest_main.cpp)
+        target_link_libraries(v2_integration_peer_push_broadcast_replay PRIVATE llaminar2_core GTest::gtest)
+        if(HAVE_CUDA)
+            add_v2_test(V2_Integration_PeerPushBroadcastReplay_CUDA2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_broadcast_replay>
+                    --gtest_filter=Test__PeerPushBroadcastReplay.CUDA2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;ByteExact;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushBroadcastReplay_CUDA2)
+        endif()
+        if(HAVE_ROCM)
+            add_v2_test(V2_Integration_PeerPushBroadcastReplay_ROCm2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_broadcast_replay>
+                    --gtest_filter=Test__PeerPushBroadcastReplay.ROCm2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushBroadcastReplay_ROCm2)
+            add_v2_test(V2_Integration_PeerPushBroadcastReplay_ROCm4
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_broadcast_replay>
+                    --gtest_filter=Test__PeerPushBroadcastReplay.ROCm4
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
+                GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushBroadcastReplay_ROCm4)
+        endif()
+    endif()
     set(V2_GDN_LIVE_STATE_LAYOUT_NATIVE_PREFLIGHT_TESTS)
     add_executable(v2_integration_local_tp_backend_behavior
         integration/collective/Test__LocalTPBackendBehavior.cpp

@@ -65,12 +65,24 @@ size_t PipelineMetadataLayout::elements(size_t field) const
     return kind_ == Kind::Verifier && field < 2 ? size_t(rows_) : 1u;
 }
 
+size_t PipelineMetadataLayout::totalElements() const noexcept
+{
+    return kind_ == Kind::Verifier ? (2u * size_t(rows_) + 1u) : fieldCount();
+}
+
 CapturedTransferMessage PipelineMetadataLayout::message(size_t field) const
 {
     // Disjoint bit fields: family [47:40], physical rows [39:8], field [7:0].
     // Equal extents from different graph roles cannot alias a message identity.
     return {0x5050000000000000ull | (uint64_t(kind_) << 40) | (uint64_t(rows_) << 8) | (field + 1),
         elements(field) * sizeof(int32_t)};
+}
+
+CapturedTransferMessage PipelineMetadataLayout::packedMessage() const noexcept
+{
+    // Field sentinel 0xff is disjoint from all per-field keys (1..7) and distinguishes every (kind, rows).
+    return {0x5050000000000000ull | (uint64_t(kind_) << 40) | (uint64_t(rows_) << 8) | 0xffull,
+        totalElements() * sizeof(int32_t)};
 }
 
 const char *PipelineMetadataLayout::name() const noexcept
@@ -216,9 +228,13 @@ PipelineMetadataExchange::PipelineMetadataExchange(DeviceId device, PipelineMeta
             channel->endpointDevice(CapturedTransferEndpoint::Producer).type ==
                 channel->endpointDevice(CapturedTransferEndpoint::Consumer).type)
             throw std::invalid_argument("Pipeline metadata channel must connect exact cross-backend domain leaders");
-        for (size_t i = 0; i < layout_.fieldCount(); ++i)
-            if (!layout_.message(i).fits(channel->capacityBytes()))
-                throw std::invalid_argument("Pipeline metadata exceeds admitted channel capacity");
+        if (layout_.fieldCount() > 1u)
+        {
+            if (!layout_.packedMessage().fits(channel->capacityBytes()))
+                throw std::invalid_argument("Packed pipeline metadata exceeds admitted channel capacity");
+        }
+        else if (!layout_.message(0).fits(channel->capacityBytes()))
+            throw std::invalid_argument("Pipeline metadata exceeds admitted channel capacity");
     }
     for (const auto &[edge, incoming] : std::array{std::pair{port.native_inbound, true},
              std::pair{port.native_outbound, false}}) {
@@ -268,10 +284,14 @@ bool PipelineMetadataExchange::execute(IDeviceContext *context)
 
     const auto &binding = std::get<DomainBinding>(transport_);
     for (const auto &bank : binding.banks) (void)bank.data();
-    // The slot is reused per field, under device-owned backpressure. No field
-    // can overwrite an unconsumed predecessor. Native fanout occurs after the
-    // complete schema arrives and before either local use or onward publication.
-    for (const auto &receive : binding.inbound) binding.transfer->enqueueCapturedTransfer(receive, stream);
+    // Multi-field schemas (Condition, Verifier, CommittedState, CommittedStateWithMoERounds)
+    // travel over the single-slot CapturedTransferChannel as one contiguous packed message
+    // (1 launch, 1 cross-NUMA RTT) instead of N serialized launches/RTTs. Native TP fanout
+    // follows complete receipt and packs small INT32 broadcasts into 1 PeerPush launch.
+    if (binding.inbound.size() > 1u)
+        binding.transfer->enqueueCapturedTransferPacked(binding.inbound, layout_.packedMessage(), stream);
+    else if (binding.inbound.size() == 1u)
+        binding.transfer->enqueueCapturedTransfer(binding.inbound.front(), stream);
     for (const auto &receive : binding.native_inbound) receive.enqueue(stream);
     if (binding.domain.inbound && binding.domain.context)
     {
@@ -280,7 +300,10 @@ bool PipelineMetadataExchange::execute(IDeviceContext *context)
                 binding.domain.participant, stream, layout_.name())) return false;
         for (const auto &bank : binding.banks) bank.publishOutput(stream);
     }
-    for (const auto &send : binding.outbound) binding.transfer->enqueueCapturedTransfer(send, stream);
+    if (binding.outbound.size() > 1u)
+        binding.transfer->enqueueCapturedTransferPacked(binding.outbound, layout_.packedMessage(), stream);
+    else if (binding.outbound.size() == 1u)
+        binding.transfer->enqueueCapturedTransfer(binding.outbound.front(), stream);
     for (const auto &send : binding.native_outbound) send.enqueue(stream);
     return true;
 }

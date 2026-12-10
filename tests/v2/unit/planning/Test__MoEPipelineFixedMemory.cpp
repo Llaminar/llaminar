@@ -293,7 +293,7 @@ TEST(MoEPipelineFixedMemory, SharedArchiveAndPhysicalChannelsSurviveStageProject
                         if (member == 0)
                         {
                             ASSERT_EQ(config.captured_pipeline_boundaries.size(), 1u);
-                            EXPECT_EQ(config.captured_pipeline_boundaries.front(), stage == 0
+                            EXPECT_EQ(config.captured_pipeline_boundaries.front().side, stage == 0
                                 ? PipelineBoundarySide::EarlierDomain : PipelineBoundarySide::LaterDomain);
                         }
                         else EXPECT_TRUE(config.captured_pipeline_boundaries.empty());

@@ -32,8 +32,12 @@ PipelineTransferMemory PipelineTransferMemory::nativeForRows(std::size_t width,
         return left * right;
     };
     const auto activation_bytes = multiply(multiply(width, std::max(prefill_rows, verifier_rows)), sizeof(float));
-    const auto metadata_bytes = multiply(verifier_rows, sizeof(int32_t));
-    return {activation_bytes, metadata_bytes, 0, 0};
+    if (verifier_rows > (std::numeric_limits<std::size_t>::max() - 1u) / 2u)
+        throw std::overflow_error("Pipeline metadata capacity overflow");
+    // Exact packed metadata envelope: Verifier(M) = (2M + 1) words, CommittedStateWithMoERounds = 7 words.
+    const auto packed_metadata_words = std::max<std::size_t>(2u * verifier_rows + 1u, 7u);
+    const auto metadata_bytes = multiply(packed_metadata_words, sizeof(int32_t));
+    return {activation_bytes, metadata_bytes, 0, 0, 0, 0};
 }
 
 PipelineTransferMemory PipelineTransferMemory::forRows(std::size_t width,
@@ -51,6 +55,7 @@ PipelineTransferMemory PipelineTransferMemory::forRows(std::size_t width,
     const auto metadata = CapturedTransferChannel::memoryFor(metadata_bytes);
     return {activation_bytes, metadata_bytes,
         add(activation.cursor_bytes_per_device, metadata.cursor_bytes_per_device),
-        add(activation.mapped_host_bytes, metadata.mapped_host_bytes)};
+        add(activation.mapped_host_bytes, metadata.mapped_host_bytes),
+        activation.mapped_host_bytes, metadata.mapped_host_bytes};
 }
 }

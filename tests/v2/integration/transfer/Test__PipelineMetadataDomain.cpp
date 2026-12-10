@@ -151,8 +151,8 @@ struct OriginalPopulation
 void exerciseLayout(bool cuda_first, PipelineMetadataLayout layout, OriginalPopulation &population)
 {
     using Kind = PipelineMetadataLayout::Kind;
-    constexpr size_t capacity = 16, payload_bytes = capacity * sizeof(int32_t);
-    constexpr size_t storage_words = 128, storage_bytes = storage_words * sizeof(int32_t);
+    constexpr size_t capacity = 16, payload_bytes = (2 * capacity + 1) * sizeof(int32_t);
+    constexpr size_t storage_words = 256, storage_bytes = storage_words * sizeof(int32_t);
     constexpr size_t workspace_words = 32, workspace_bytes = workspace_words * sizeof(int32_t);
     constexpr size_t snapshot_bytes = 2 * (storage_bytes + workspace_bytes);
     constexpr uint64_t forward_key = 101, backward_key = 102;
@@ -171,7 +171,8 @@ void exerciseLayout(bool cuda_first, PipelineMetadataLayout layout, OriginalPopu
     auto session = CapturedTransferRankSession::create(mpi);
     const std::array plans{
         CapturedTransferRankPlan::fromInventory(*inventory, {session->originalGeneration(), forward_key},
-            {source_rank, domains[source_rank].devices[0]}, {destination_rank, domains[destination_rank].devices[0]}, payload_bytes),
+            {source_rank, domains[source_rank].devices[0]}, {destination_rank, domains[destination_rank].devices[0]}, payload_bytes,
+            CapturedTransferEndpoint::Consumer),
         CapturedTransferRankPlan::fromInventory(*inventory, {session->originalGeneration(), backward_key},
             {destination_rank, domains[destination_rank].devices[0]}, {source_rank, domains[source_rank].devices[0]}, payload_bytes,
             CapturedTransferEndpoint::Consumer)};
@@ -213,7 +214,7 @@ void exerciseLayout(bool cuda_first, PipelineMetadataLayout layout, OriginalPopu
                 builder.add(original->resource(device), PhysicalMemoryOwner::ExecutionWorkspace, storage_bytes + workspace_bytes);
                 builder.add(original->resource(device), PhysicalMemoryOwner::LocalCollective, native.perDeviceBytes());
                 const auto graph_bom = RetainedParticipantGraphExecutable::generalBOM(
-                    original->resource(DeviceId::cpu()), original->resource(device),NativeGraphObjectGeometry::localOwner({(original->resource(device)).world_rank,(original->resource(device)).device}), 7);
+                    original->resource(DeviceId::cpu()), original->resource(device),NativeGraphObjectGeometry::localOwner({(original->resource(device)).world_rank,(original->resource(device)).device}), 8);
                 for (const auto &row : graph_bom.resources()) builder.add(row);
             }
             original->admit(builder.build()); memory = original->memory();
@@ -515,12 +516,12 @@ void exerciseLayout(bool cuda_first, PipelineMetadataLayout layout, OriginalPopu
                         {
                             const auto &channel = channels[direction];
                             const auto &control = CapturedTransferChannelReplayProbe::terminalControl(*channel);
-                            const auto final = layout.message(layout.fieldCount() - 1);
-                            require(control.producer.message.bytes == final.bytes && control.consumer.message.bytes == final.bytes &&
-                                control.producer.message.key == final.key && control.consumer.message.key == final.key &&
-                                control.producer.epoch == ordinal * layout.fieldCount() &&
-                                control.consumer.epoch == ordinal * layout.fieldCount(),
-                                "Pipeline metadata communicated capacity, stale bank identity or incomplete field epochs");
+                            const auto expected = layout.fieldCount() > 1u ? layout.packedMessage() : layout.message(0);
+                            require(control.producer.message.bytes == expected.bytes && control.consumer.message.bytes == expected.bytes &&
+                                control.producer.message.key == expected.key && control.consumer.message.key == expected.key &&
+                                control.producer.epoch == ordinal &&
+                                control.consumer.epoch == ordinal,
+                                "Pipeline metadata communicated capacity, stale bank identity or non-packed field epochs");
                             require(transfer.finishCapturedTransferInvocation(channel, active) == CapturedTransferInvocationRetirement::Completed,
                                 "Pipeline metadata original request retirement failed");
                             admitted[direction] = false;
@@ -568,7 +569,8 @@ void exerciseDomains(bool cuda_first)
     {
         for (const auto layout : {Layout(Kind::Condition, 1), Layout(Kind::Verifier, 2),
                  Layout(Kind::Verifier, 3), Layout(Kind::Verifier, 4), Layout(Kind::Verifier, 16),
-                 Layout(Kind::CommittedState, 1), Layout(Kind::NextToken, 1)})
+                 Layout(Kind::CommittedState, 1), Layout(Kind::CommittedStateWithMoERounds, 1),
+                 Layout(Kind::NextToken, 1)})
             exerciseLayout(cuda_first, layout, population);
     }
     catch (...) { failure = std::current_exception(); }

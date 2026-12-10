@@ -2988,6 +2988,52 @@ namespace llaminar2
                 std::move(result_byte_tags));
         };
 
+        if (sidebands.size() > 1u &&
+            sidebands.size() <= PeerPushPackedBroadcastPacket::kMaxFields &&
+            backend_impl_->supportsPackedBroadcastSingleDeviceOnStream())
+        {
+            PeerPushPackedBroadcastPacket packet{};
+            const int shared_root = sidebands.front().root_device_index;
+            bool packable = (shared_root >= 0 && shared_root < degree());
+            std::size_t running_words = 0u;
+            for (const auto &sideband : sidebands)
+            {
+                if (!packable)
+                    break;
+                const void *send_buf = sideband.send_buffer ? sideband.send_buffer : sideband.recv_buffer;
+                if (sideband.kind != LocalTPCollectiveSidebandKind::Broadcast ||
+                    (sideband.dtype != CollectiveDataType::INT32 &&
+                     sideband.dtype != CollectiveDataType::FLOAT32) ||
+                    sideband.root_device_index != shared_root ||
+                    sideband.element_count == 0u ||
+                    !send_buf || !sideband.recv_buffer ||
+                    (reinterpret_cast<std::uintptr_t>(send_buf) % alignof(std::uint32_t) != 0u) ||
+                    (reinterpret_cast<std::uintptr_t>(sideband.recv_buffer) % alignof(std::uint32_t) != 0u) ||
+                    sideband.element_count > PeerPushPackedBroadcastPacket::kMaxTotalWords - running_words)
+                {
+                    packable = false;
+                    break;
+                }
+                packet.fields[packet.field_count++] = PeerPushPackedBroadcastField{
+                    .send_ptr = send_buf,
+                    .recv_ptr = sideband.recv_buffer,
+                    .offset_words = static_cast<std::uint32_t>(running_words),
+                    .words = static_cast<std::uint32_t>(sideband.element_count),
+                };
+                running_words += sideband.element_count;
+            }
+            if (packable && running_words > 0u)
+            {
+                packet.total_words = static_cast<std::uint32_t>(running_words);
+                if (!backend_impl_->broadcastPackedSingleDeviceOnStream(
+                        packet, shared_root, device_index, producer_stream))
+                    return fail_backend(sidebands.front(), "packed broadcast sideband");
+                for (const auto &sideband : sidebands)
+                    record_sideband_runtime(sideband, "broadcastPackedSingleDeviceOnStream");
+                return true;
+            }
+        }
+
         for (const auto &sideband : sidebands)
         {
             if (sideband.element_count == 0)

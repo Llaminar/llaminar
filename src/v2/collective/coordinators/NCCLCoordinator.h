@@ -390,6 +390,12 @@ namespace llaminar2
                                      int root,
                                      const std::vector<void *> &streams);
 
+        bool supportsPackedBroadcastSingleDeviceOnStream() const noexcept;
+        bool broadcastPackedSingleDeviceOnStream(const PeerPushPackedBroadcastPacket &packet,
+                                                 int root,
+                                                 int device_idx,
+                                                 void *stream);
+
         /**
          * @brief Allgather across all local GPUs
          *

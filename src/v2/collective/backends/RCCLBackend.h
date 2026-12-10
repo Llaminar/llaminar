@@ -374,6 +374,12 @@ namespace llaminar2
             int device_idx,
             void *stream) override;
         bool supportsBroadcastSingleDeviceOnStream() const override;
+        bool broadcastPackedSingleDeviceOnStream(
+            const PeerPushPackedBroadcastPacket &packet,
+            int root,
+            int device_idx,
+            void *stream) override;
+        bool supportsPackedBroadcastSingleDeviceOnStream() const override;
 
         bool groupedP2PSingleDeviceOnStream(
             const std::vector<CollectiveP2POp> &ops,

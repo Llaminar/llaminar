@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include "collective/PeerPushReduction.h"
 #include "collective/RankOrderedNativeResources.h"
 
 #include "collective/NativeCollectiveBytes.h"
@@ -1464,6 +1465,30 @@ namespace llaminar2
          * @brief Whether broadcastSingleDeviceOnStream is implemented.
          */
         virtual bool supportsBroadcastSingleDeviceOnStream() const { return false; }
+
+        /**
+         * @brief Broadcast up to 8 small 32-bit fields in one direct-P2P kernel launch.
+         *
+         * Only called when supportsPackedBroadcastSingleDeviceOnStream() is true.
+         * Failure is fatal (no fallback to NCCL/RCCL).
+         */
+        virtual bool broadcastPackedSingleDeviceOnStream(
+            const PeerPushPackedBroadcastPacket &packet,
+            int root,
+            int device_idx,
+            void *stream)
+        {
+            (void)packet;
+            (void)root;
+            (void)device_idx;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Whether direct-P2P packed multi-field broadcast is ready on this communicator.
+         */
+        virtual bool supportsPackedBroadcastSingleDeviceOnStream() const { return false; }
 
         /**
          * @brief Per-device grouped P2P send/recv on a caller-provided stream.
