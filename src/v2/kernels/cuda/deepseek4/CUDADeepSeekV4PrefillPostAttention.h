@@ -17,6 +17,7 @@
 #include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/common/ExpertSwiGLUActivationPolicy.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include <memory>
 #include <optional>
 #include <span>
@@ -118,12 +119,13 @@ namespace llaminar2::deepseek4::cuda
          * @param device Participant owning the admitted workspace and original weights.
          * @param rows The exact captured device-owned live prefix and allocation geometry.
          * @param binding Whole-group projection windows and exclusively writable FP32 row bank.
+         * @param placement The graph-owned sum boundary, independent of weights and workspace presence.
          * @param workspaceGeneration The retained arena lease generation.
          * @param reserve Processor reservation for concurrent original services.
          * @return Immutable producer with no residual or expert side effects.
          */
         [[nodiscard]] static PrefillAttentionPartialProgram prepare(DeviceId device, DeviceRowRange rows,
-            const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration,
+            const AttentionOutputPartialBinding &binding, PrefillWoPlacement placement, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
 
         /** @brief Seal the original Wo pair for a fixed-width verifier child, with no raw-ring writer. */

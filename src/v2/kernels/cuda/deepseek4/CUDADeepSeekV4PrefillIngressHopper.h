@@ -3,6 +3,7 @@
  * @brief Host interface to the sm_90a counted ingress work node.
  */
 #pragma once
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #include <cuda.h>
 #include <cstdint>
 #include <span>
@@ -24,7 +25,11 @@ namespace llaminar2::deepseek4::cuda::ingress
         } normalized[7], query[2];
     };
 
-    inline constexpr unsigned kHopperIngressDynamicShared = 128u * 1024u;
+    // The wide ring owns peak CTA storage; narrower rings and the HC,
+    // head and compressor scratch overlay it at their existing joins.
+    inline constexpr unsigned kIngressWideTileN = 256, kIngressWideRingSlots = 2;
+    inline constexpr unsigned kHopperIngressDynamicShared =
+        kIngressWideRingSlots * (kIngressTileRows + kIngressWideTileN) * kIngressTileK * sizeof(std::uint16_t);
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     /** @brief Bind original immutable operands and the retained PMA plane storage before native capture. */

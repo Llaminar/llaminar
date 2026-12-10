@@ -1107,10 +1107,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // Workspace-family construction precedes the device row publication.
     // Quote the dedicated stage's bank here without inventing a live owner
     // or lowering an executable stand-in for either Wo projection.
-    if (device.is_cuda() && forward_input_construction_ && !config_.deepseek_v4_verifier &&
+    if (tp && device.is_cuda() && forward_input_construction_ && !config_.deepseek_v4_verifier &&
         modelForwardInput().graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
-        modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
-        deepseek4::deepSeekV4HasDedicatedPrefillOutput(postAttentionBoundaryFamily(device)))
+        modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
     {
         graph.markWorkspaceDeclaration();
         deepseek4::declareCountedAttentionOutputWorkspace(graph, device, rows, composer.ref(wo_a), composer.ref(wo_b));

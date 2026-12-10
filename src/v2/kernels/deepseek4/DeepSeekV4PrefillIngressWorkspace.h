@@ -12,7 +12,7 @@ namespace llaminar2::deepseek4
 {
     inline constexpr char kPrefillIngressSplitBank[] = "dsv4_prefill_ingress_split_bf16";
     inline constexpr unsigned kIngressSplitAlignment = 256;
-    inline constexpr unsigned kIngressTileRows = 64, kIngressTileK = 64, kIngressMixTileN = 16, kIngressTerms = 3;
+    inline constexpr unsigned kIngressTileRows = 64, kIngressTileK = 64, kIngressMixTileN = 16;
 
 #if defined(__CUDACC__)
     __host__ __device__
@@ -24,7 +24,7 @@ namespace llaminar2::deepseek4
 #endif
     constexpr unsigned ingressPad(unsigned x, unsigned tile) { return ingressUnits(x, tile) * tile; }
 
-    /** @brief The three phases reuse one activation bank; FP32 HC B is disjoint while the trunk phase runs. */
+    /** @brief The three phases reuse one RN-BF16 activation plane; rounded HC B is disjoint during the trunk phase. */
     struct PrefillIngressSplitLayout
     {
         std::size_t activationWords, mixerWords;
@@ -36,12 +36,12 @@ namespace llaminar2::deepseek4
     {
         constexpr auto maxDimension = static_cast<unsigned>(std::numeric_limits<int>::max()) - kIngressTileK;
         if (!rows || !trunkK || !normalizedK || !queryK || !mixerN ||
-            rows > maxDimension / kIngressTerms || trunkK > maxDimension || normalizedK > maxDimension ||
-            queryK > maxDimension || mixerN > maxDimension / kIngressTerms)
+            rows > maxDimension || trunkK > maxDimension || normalizedK > maxDimension ||
+            queryK > maxDimension || mixerN > maxDimension)
             throw std::invalid_argument("DeepSeek-V4 ingress split bank requires positive original tile dimensions");
         const auto widestK = trunkK >= normalizedK && trunkK >= queryK ? trunkK : normalizedK >= queryK ? normalizedK : queryK;
-        const auto a = std::uint64_t(kIngressTerms) * ingressPad(rows, kIngressTileRows) * ingressPad(widestK, kIngressTileK);
-        const auto b = std::uint64_t(kIngressTerms) * ingressPad(mixerN, kIngressMixTileN) * ingressPad(trunkK, kIngressTileK);
+        const auto a = std::uint64_t(ingressPad(rows, kIngressTileRows)) * ingressPad(widestK, kIngressTileK);
+        const auto b = std::uint64_t(ingressPad(mixerN, kIngressMixTileN)) * ingressPad(trunkK, kIngressTileK);
         if (a > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t) ||
             b > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t) - a)
             throw std::overflow_error("DeepSeek-V4 ingress split bank exceeds addressable size");

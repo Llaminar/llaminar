@@ -16,33 +16,15 @@ float replayBf16(float x)
     return std::bit_cast<float>((u+0x7fffu+((u>>16)&1u))&0xffff0000u);
 }
 
-std::array<float,3> replayBf16Split(float v)
+/** @brief Independent scalar FP32 oracle with one BF16 rounding per operand.
+ * The scalar FMA chain does not model the tensor reduction tree; only exactly
+ * representable fixtures compare both forms by bytes. */
+float replaySingleTermDot(const float *a,const std::uint16_t *w,int k)
 {
-    const float h=replayBf16(v), r=v-h, m=replayBf16(r);
-    return {h,m,replayBf16(r-m)};
-}
-
-/** @brief Ascending K64, then high first/second half, then mid and low.
- * Host FP32 FMA is a numerical oracle, not the hardware's internal tensor
- * reduction tree; exact binary fixtures also check individual output words. */
-float replayWoMixedDot(const float *a,const std::uint16_t *w,int k)
-{
-    double f=0;
-    for (int base=0;base<k;base+=64)
-    {
-        std::array<float,4> dot{};
-        for (int i=base;i<std::min(k,base+64);++i)
-        {
-            const auto term=replayBf16Split(a[i]);
-            const float b=std::bit_cast<float>(std::uint32_t{w[i]}<<16);
-            auto &hi=dot[(i-base)>=32?1:0];
-            hi=std::fma(term[0],b,hi);
-            dot[2]=std::fma(term[1],b,dot[2]);
-            dot[3]=std::fma(term[2],b,dot[3]);
-        }
-        for (const float v:dot) f+=double(v);
-    }
-    return static_cast<float>(f);
+    float f=0.f;
+    for (int i=0;i<k;++i)
+        f=std::fma(replayBf16(a[i]),std::bit_cast<float>(std::uint32_t{w[i]}<<16),f);
+    return f;
 }
 }
 
@@ -76,8 +58,8 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputReplay)
             std::vector<std::uint16_t> w(n);
             for (std::size_t i=0;i<n;++i)
             {
-                // Powers of two and exact zeros with varied signs. Each High
-                // and Low term fits the FP32 chunk accumulator on this tape.
+                // Small dyadic weights keep the rounded products and their
+                // whole-K sum exactly representable in FP32 on this tape.
                 const float v=float(int((i%13+s)%7)-3)*0x1p-8f;
                 w[i]=static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v)>>16);
             }
@@ -95,8 +77,13 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputReplay)
             .splitPlanes={scratch.data,scratchWords}};
         auto shortBank=binding;
         shortBank.splitPlanes=shortBank.splitPlanes.first(scratchWords-1u);
-        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device,rows,shortBank,generation),std::invalid_argument);
-        const auto program=backend::PrefillAttentionPartialProgram::prepare(device,rows,binding,generation);
+        using Placement = llaminar2::deepseek4::PrefillWoPlacement;
+        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(
+            device,rows,shortBank,Placement::LocalTensorParallel,generation),std::invalid_argument);
+        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(
+            device,rows,binding,Placement::WholeProjection,generation),std::invalid_argument);
+        const auto program=backend::PrefillAttentionPartialProgram::prepare(
+            device,rows,binding,Placement::LocalTensorParallel,generation);
         EXPECT_THROW(program.record(stream_,generation+1u),std::invalid_argument);
         llaminar2::CUDAGraphCapture graph(stream_,ordinal);
         ASSERT_TRUE(graph.beginCapture());
@@ -138,11 +125,11 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputReplay)
                     for (int n=0;n<rank;++n)
                     {
                         auto &oracle=wantLow[g*rank+n];
-                        oracle=replayWoMixedDot(x.data()+(r*groups+g)*groupWidth,a.data()+(g*rank+n)*groupWidth,groupWidth);
+                        oracle=replaySingleTermDot(x.data()+(r*groups+g)*groupWidth,a.data()+(g*rank+n)*groupWidth,groupWidth);
                         EXPECT_EQ(std::bit_cast<std::uint32_t>(actualLow[r*fullK+g*rank+n]),std::bit_cast<std::uint32_t>(oracle));
                     }
                 for (int n=0;n<columns;++n)
-                    EXPECT_NEAR(actualOut[r*columns+n],replayWoMixedDot(wantLow.data(),b.data()+n*fullK,fullK),5e-8f);
+                    EXPECT_NEAR(actualOut[r*columns+n],replaySingleTermDot(wantLow.data(),b.data()+n*fullK,fullK),5e-8f);
             }
         }
     }

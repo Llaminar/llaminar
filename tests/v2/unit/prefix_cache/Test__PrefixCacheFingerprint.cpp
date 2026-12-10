@@ -1202,9 +1202,10 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillDecisionFunctions)
     EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::ColocatedCPU, DSV4Row::CountedMainPrefill)),
         (std::array<DSV4Member, 3>{DSV4Member::CountedHopperFixedKDouble,
             DSV4Member::OriginalFP32, DSV4Member::OriginalFP32}));
-    // S2 base FFN 9.0: shared prepared, query counted; non-Hopper query original.
+    // S2 standalone counted Wo (base FFN): no local TP sum, so it uses
+    // fixed-K even when the Hopper TP objects are built.
     EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill, true)),
-        (std::array<DSV4Member, 3>{dedicatedOutput,
+        (std::array<DSV4Member, 3>{DSV4Member::CountedHopperFixedKDouble,
             DSV4Member::PreparedGeneralChain, DSV4Member::CountedHopperFixedKDouble}));
     EXPECT_EQ(member_of(cudaFact(8, 6, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill, true)),
         (std::array<DSV4Member, 3>{DSV4Member::OriginalFP32, DSV4Member::PreparedGeneralChain,
@@ -1284,11 +1285,31 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillMembersSeparateFamiliesAndLe
     const auto v_un = resolvedValues(m15Cases()[7].roster);
     constexpr auto old_output = "counted-hopper-bf16-fixed-k64-fp64-partitions-v2";
     constexpr auto old_query = "counted-hopper-bf16-fixed-k64-fp64-v2";
+    constexpr auto triple_output = "counted-hopper-bf16x3-high-k32-rest-k64-ordered-f64-v3";
+    const auto historical_key = [](const auto &values, std::string_view name, std::string_view value) {
+        auto fields = m15Material(false, values[0], values[1], values[2]);
+        // Retired values aren't valid inputs to today's append authority.
+        for (auto &field : fields)
+            if (field.name == name) field.value = value;
+        return hashPrefixFingerprintFields("runtime", fields);
+    };
+    constexpr auto output_field = "deepseek4_prefill_output_arithmetic";
+    const auto &standalone = m15Cases()[4].roster;
+    const auto v_standalone = resolvedValues(standalone);
+    EXPECT_EQ(v_standalone[0], old_output);
+    EXPECT_EQ(v_standalone[2], old_query);
+    EXPECT_EQ(key_of(standalone), hashPrefixFingerprintFields("runtime",
+        m15Material(false, old_output, "prepared-general-family-v2", old_query)));
+    EXPECT_NE(key_of(standalone), historical_key(v_standalone, output_field, triple_output));
+
     const auto published_key = hashPrefixFingerprintFields("runtime", m15Material(false, old_output, v_un[1], old_query));
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-    EXPECT_EQ(v_un[0], "counted-hopper-bf16x3-high-k32-rest-k64-ordered-f64-v3");
-    EXPECT_EQ(v_un[2], "counted-hopper-ingress-a3-hc-b3-high-k32-rest-k64-ordered-f64-v3");
+    constexpr auto triple_query = "counted-hopper-ingress-a3-hc-b3-high-k32-rest-k64-ordered-f64-v3";
+    EXPECT_EQ(v_un[0], "counted-hopper-output-bf16-rn-whole-k-fp32-v4");
+    EXPECT_EQ(v_un[2], "counted-hopper-ingress-bf16-rn-hc-bf16-rn-whole-k-fp32-v4");
     EXPECT_NE(key_of(m15Cases()[7].roster), published_key);
+    EXPECT_NE(key_of(m15Cases()[7].roster), historical_key(v_un, output_field, triple_output));
+    EXPECT_NE(key_of(m15Cases()[7].roster), historical_key(v_un, "deepseek4_prefill_query_arithmetic", triple_query));
     EXPECT_NE(key_of(m15Cases()[7].roster),
         hashPrefixFingerprintFields("runtime", m15Material(false, old_output, v_un[1], v_un[2])));
     EXPECT_NE(key_of(m15Cases()[7].roster),

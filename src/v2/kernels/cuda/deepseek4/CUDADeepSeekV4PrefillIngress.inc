@@ -153,6 +153,12 @@ struct PrefillIngressProgram::Impl
     std::optional<GroupedProjectionArgs> draftMixer;
     std::optional<HopperIngressMaps> splitMaps;
 
+    /** @brief Keep the split member at one work CTA per available processor. */
+    unsigned residentGrid() const noexcept
+    {
+        return splitMaps ? native.availableProcessors() : native.maximumGrid();
+    }
+
 #if CUDART_VERSION >= 13000
     /** @brief Same work argument image for a stand-alone or dense TP grid selector. */
     template<class Consumer> auto withWork(Consumer &&consume) const
@@ -161,7 +167,7 @@ struct PrefillIngressProgram::Impl
             .blockDim = dim3(native.threads()), .sharedMemBytes = static_cast<unsigned>(native.dynamicSharedBytes())},
             CUDACapturedKernelGrid::Cooperative};
         auto args = arguments;
-        auto resident = native.maximumGrid();
+        auto resident = residentGrid();
         if (splitMaps)
         {
             auto descriptors = *splitMaps;
@@ -339,8 +345,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     }
     auto admission = Native::prepare(device, entry, cuda_detail::kThreads, shared, workspaceGeneration,
         NativeResidentLaunchPolicy::Cooperative, reserve);
-    if (a.split && admission.resources().blocks_per_processor != 1)
-        throw std::logic_error("DeepSeek-V4 Hopper ingress requires one resident CTA per SM");
+    if (a.split && admission.maximumGrid() < admission.availableProcessors())
+        throw std::logic_error("DeepSeek-V4 Hopper ingress cannot admit one cooperative CTA per available SM");
     return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, admission,
         draftMixer ? std::optional{*draftMixer} : std::nullopt, std::move(maps)}));
 }
@@ -353,7 +359,7 @@ void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGenerati
         workspaceGeneration != impl_->native.generation())
         throw std::invalid_argument("DeepSeek-V4 prefill ingress requires its exact prepared stream and generation");
     auto arguments = impl_->arguments;
-    auto resident = impl_->native.maximumGrid();
+    auto resident = impl_->residentGrid();
     if (impl_->draftMixer)
     {
         auto mixer = *impl_->draftMixer;

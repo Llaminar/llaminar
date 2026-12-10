@@ -2445,17 +2445,16 @@ size_t WorkspaceMemoryEstimator::estimate(
     bytes = checkedAdd(bytes, metadataCUDAQFNResidualWorkspaceBytes(profile, geometry, schema),
         "metadata-only CUDA QFN residual activation requirements");
 #ifdef HAVE_CUDA
-    if (profile.deepseek_v4 && geometry.device.is_cuda() && geometry.resident_graph_rows > 0 &&
-        geometry.first_layer <= geometry.last_layer)
+    if (deepseek4::kDeepSeekV4HopperSplitCompiled && profile.deepseek_v4 && geometry.device.is_cuda() &&
+        geometry.total_shards > 1 && geometry.resident_graph_rows > 0 && geometry.first_layer <= geometry.last_layer)
     {
-        // Metadata-only planning may not yet read device policy, so quote a
-        // conservative named peak for the same possible Hopper family. The
-        // runtime graph binds only BF16 counted dedicated stages, and all
-        // such stages use exactly one overlaid bank for the two Wo phases.
+        // Without runtime hardware facts, quote for possible Hopper TP.
+        // Whole-projection Wo and builds without the objects have no bank.
         const auto hopper = [&] {
             if (!geometry.runtime_device_policy_available) return true;
             const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
-            return deepseek4::deepSeekV4OutputArithmetic(true, true, h.sm_major, h.sm_minor) ==
+            return deepseek4::deepSeekV4OutputArithmetic(true, deepseek4::PrefillWoPlacement::LocalTensorParallel,
+                h.sm_major, h.sm_minor) ==
                 deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput;
         }();
         if (hopper)
@@ -2473,7 +2472,6 @@ size_t WorkspaceMemoryEstimator::estimate(
             WorkspaceRequirements peak;
             peak.buffers.push_back({deepseek4::kPrefillOutputSplitBank, split, deepseek4::kSplitOutputAlignment, true});
             const auto denseIngress = [&] {
-                if (geometry.total_shards <= 1) return false;
                 if (!geometry.runtime_device_policy_available) return true;
                 const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
                 return deepseek4::deepSeekV4SplitIngressSelected(

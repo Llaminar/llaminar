@@ -386,10 +386,16 @@ namespace llaminar2::deepseek4::cuda
         struct SplitBinding { split_output::Arguments args; split_output::Descriptors maps; };
         std::optional<SplitBinding> split;
 
+        /** @brief Hold the counted split arm to N11's one-work-unit-per-processor grid ceiling. */
+        unsigned residentGrid() const noexcept
+        {
+            return split ? admission.availableProcessors() : admission.maximumGrid();
+        }
+
         /** @brief Publish the selected work ABI to the ordinary or shared TP capture owner. */
         template<class Consumer> auto withWork(Consumer &&consume) const
         {
-            auto resident = admission.maximumGrid();
+            auto resident = residentGrid();
             cudaKernelNodeParams params{.func = const_cast<void *>(admission.function()), .gridDim = dim3(1u),
                 .blockDim = dim3(admission.threads()),
                 .sharedMemBytes = static_cast<unsigned>(admission.dynamicSharedBytes())};
@@ -409,7 +415,8 @@ namespace llaminar2::deepseek4::cuda
     };
 
     PrefillAttentionPartialProgram PrefillAttentionPartialProgram::prepare(DeviceId device, DeviceRowRange rows,
-        const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+        const AttentionOutputPartialBinding &binding, PrefillWoPlacement placement, std::uint64_t workspaceGeneration,
+        NativeCoResidencyReservation reserve)
     {
 #if CUDART_VERSION >= 13000
         if (!rows.countOwner())
@@ -425,7 +432,7 @@ namespace llaminar2::deepseek4::cuda
         // Both affinities and encodings are cold, original prepared-weight facts.
         // Untouched original FP32/packed/mixed-format programs have their own
         // typed physical layout and do not enter this BF16-pair program.
-        if (deepSeekV4OutputArithmetic(true, true, hw.sm_major, hw.sm_minor) == splitMember &&
+        if (deepSeekV4OutputArithmetic(true, placement, hw.sm_major, hw.sm_minor) == splitMember &&
             projection.lowRank.format == WeightFormat::BF16 &&
             projection.output.projections[0].kind == post::wave::ResidentProjectionEncoding::BF16)
         {
@@ -439,8 +446,8 @@ namespace llaminar2::deepseek4::cuda
             using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
             const auto admitted = Native::prepare(device, split_output::prepareEntry(), cuda_detail::kThreads,
                 split_output::kDynamicShared, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
-            if (admitted.maximumGrid() != static_cast<unsigned>(hw.sm_count) - reserve.reserved_processors)
-                throw std::invalid_argument("DeepSeek-V4 split output requires one cooperative CTA per available SM");
+            if (admitted.maximumGrid() < admitted.availableProcessors())
+                throw std::invalid_argument("DeepSeek-V4 split output cannot admit one cooperative CTA per available SM");
             projection.splitHopper = true;
             split_output::Arguments a{rows, raw.value_or(RawStoreArgs{}),
                 {g.input, static_cast<const std::uint16_t *>(g.weight), g.output, static_cast<unsigned>(g.groups),
@@ -467,7 +474,7 @@ namespace llaminar2::deepseek4::cuda
                 cuda_detail::kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve),
             {rows, projection, raw.value_or(RawStoreArgs{})}, reinterpret_cast<const void *>(post::selectNativePrefillProjection), 1u}));
 #else
-        (void)device; (void)rows; (void)binding; (void)workspaceGeneration; (void)reserve;
+        (void)device; (void)rows; (void)binding; (void)placement; (void)workspaceGeneration; (void)reserve;
         throw std::runtime_error("DeepSeek-V4 counted prefill projection requires CUDA 13 graph work nodes");
 #endif
     }
@@ -505,7 +512,7 @@ namespace llaminar2::deepseek4::cuda
                 workspaceGeneration != p.admission.generation())
                 throw std::invalid_argument("DeepSeek-V4 counted output requires its exact stream and generation");
             auto args = p.args;
-            auto resident = p.admission.maximumGrid();
+            auto resident = p.residentGrid();
             cudaGraphDeviceNode_t handle{};
             void *controlArgs[]{&handle, &args, &resident};
             const cudaKernelNodeParams control{.func = const_cast<void *>(p.selector),

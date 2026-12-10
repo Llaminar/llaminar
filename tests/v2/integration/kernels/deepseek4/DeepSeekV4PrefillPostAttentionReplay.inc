@@ -421,13 +421,14 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
 
         const auto &originalOutput = std::get<backend::DecodeOutputBinding>(binding.attention);
         backend::AttentionOutputPartialBinding partialBinding{grouped, originalOutput.outputWeights, span(wo), width, {}, {}};
-        const bool splitWo = deepSeekV4OutputArithmetic(true, true, hardware.major, hardware.minor) ==
+        constexpr auto placement = llaminar2::deepseek4::PrefillWoPlacement::LocalTensorParallel;
+        const bool splitWo = deepSeekV4OutputArithmetic(true, placement, hardware.major, hardware.minor) ==
                 DeepSeekV4PrefillMember::CountedHopperSplitOutput && grouped.format == WeightFormat::BF16 && bf16Wave;
         DeviceBuffer<std::uint16_t> splitBank(splitWo ? prefillOutputSplitBytes(capacity, groups, groupWidth, groups*rank)/2u : 0u);
         if (splitWo) partialBinding.splitPlanes = span(splitBank);
         auto foreignCount = partialBinding;
         foreignCount.lowRank.extent.liveRows = live.data;
-        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignCount, generation, reserve),
+        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignCount, placement, generation, reserve),
             std::invalid_argument);
         constexpr int window = 11;
         const PackedKVEntryFormat rawFormat{128, 64};
@@ -448,9 +449,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         partialBinding.raw = raw;
         auto foreignRaw = partialBinding;
         foreignRaw.raw->extent.liveRows = live.data;
-        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignRaw, generation, reserve),
+        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignRaw, placement, generation, reserve),
             std::invalid_argument);
-        const auto partial = backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, generation, reserve);
+        const auto partial = backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, placement, generation, reserve);
         llaminar2::CUDAGraphCapture projectionGraph(stream_, ordinal);
         ASSERT_TRUE(projectionGraph.beginCapture());
         partial.record(stream_, generation);
@@ -855,19 +856,20 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             if (splitWo)
             {
                 const auto input = download(attention), candLow = download(low), candOut = download(wo);
-                std::vector<float> oracle(groups*rank);
                 for (int r = 0; r < active; ++r)
                 {
                     for (int g = 0; g < groups; ++g)
                         for (int c = 0; c < rank; ++c)
                         {
                             const int col = g*rank+c;
-                            oracle[col] = replayWoMixedDot(input.data()+(r*groups+g)*groupWidth,
+                            const float oracle = replaySingleTermDot(input.data()+(r*groups+g)*groupWidth,
                                 hostLowBF16.data()+(g*rank+c)*groupWidth,groupWidth);
-                            EXPECT_NEAR(candLow[r*groups*rank+col],oracle[col],3e-5f);
+                            EXPECT_NEAR(candLow[r*groups*rank+col],oracle,3e-5f);
                         }
+                    // Wo_B rounds the actual FP32 Wo_A publication, not an
+                    // oracle value potentially on the other side of a tie.
                     for (int c = 0; c < width; ++c)
-                        EXPECT_NEAR(candOut[r*width+c],replayWoMixedDot(oracle.data(),
+                        EXPECT_NEAR(candOut[r*width+c],replaySingleTermDot(candLow.data()+r*groups*rank,
                             hostOutBF16.data()+c*groups*rank,groups*rank),1e-4f);
                 }
                 EXPECT_TRUE(std::all_of(candLow.begin()+active*groups*rank,candLow.end(),[&](float v){return v==guard;}));

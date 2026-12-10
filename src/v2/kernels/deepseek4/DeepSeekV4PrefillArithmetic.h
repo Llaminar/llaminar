@@ -62,7 +62,7 @@ namespace llaminar2::deepseek4
     {
         OriginalFP32,
         CountedHopperFixedKDouble,
-        CountedHopperSplitOutput, ///< Dedicated BF16 Wo stage, high K32 / low terms K64.
+        CountedHopperSplitOutput, ///< Dedicated BF16 Wo stage, whole-K FP32 accumulation.
         PreparedGeneralChain,  ///< Base-FFN prepared GEMM chain (no packed DSV4 post program).
         ExactVerifierTriplet,  ///< Exact-verifier native triplet (FP32 kept).
         CountedHopperSplitIngress ///< All dense ingress roles; FP32 HC uses three B terms.
@@ -87,14 +87,16 @@ namespace llaminar2::deepseek4
         return count_present && deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
     }
 
-    /** @brief The separate retained Wo plane owns this arithmetic, not the
-     * output helper embedded in a hosted/device-only post-attention program. */
-    constexpr DeepSeekV4PrefillMember deepSeekV4OutputArithmetic(bool count_present, bool dedicated,
+    /** @brief Counted Wo ownership derived from the graph's explicit FP32 sum. */
+    enum class PrefillWoPlacement : std::uint8_t { LocalTensorParallel, WholeProjection };
+
+    /** @brief Only a counted Hopper TP partial uses the RN-BF16 member. */
+    constexpr DeepSeekV4PrefillMember deepSeekV4OutputArithmetic(bool count_present, PrefillWoPlacement placement,
         int sm_major, int sm_minor)
     {
         if (!deepSeekV4OutputFixedKSelected(count_present, sm_major, sm_minor))
             return DeepSeekV4PrefillMember::OriginalFP32;
-        return kDeepSeekV4HopperSplitCompiled && dedicated
+        return kDeepSeekV4HopperSplitCompiled && placement == PrefillWoPlacement::LocalTensorParallel
             ? DeepSeekV4PrefillMember::CountedHopperSplitOutput
             : DeepSeekV4PrefillMember::CountedHopperFixedKDouble;
     }
@@ -144,14 +146,6 @@ namespace llaminar2::deepseek4
         bool base_ffn = false; ///< No packed DSV4 post program (early-return family).
     };
 
-    /** @brief The counted Wo cut belongs to attention unless the resident or
-     * hosted post program embeds it. Also used by the workspace-only graph,
-     * which has no live-row owner yet. */
-    constexpr bool deepSeekV4HasDedicatedPrefillOutput(std::optional<PostAttentionBoundary> boundary)
-    {
-        return !boundary || *boundary == PostAttentionBoundary::LocalIntermediateShard;
-    }
-
     /** @brief Output member from the same rule the site calls (count present per row authority). */
     constexpr DeepSeekV4PrefillMember deepSeekV4OutputPrefillMember(const DeepSeekV4PrefillFacts &f)
     {
@@ -159,9 +153,9 @@ namespace llaminar2::deepseek4
             return DeepSeekV4PrefillMember::OriginalFP32; // no CUDA and ExactVerifier rows carry no counted owner.
         // The counted row authority supplies count_present = true; at the site
         // the per-launch owner.count pointer supplies it (OutputTiles.cuh:101).
-        return deepSeekV4OutputArithmetic(true,
-            deepSeekV4HasDedicatedPrefillOutput(f.base_ffn ? std::nullopt : std::optional{f.boundary}),
-            f.sm_major, f.sm_minor);
+        const auto placement = !f.base_ffn && f.boundary == PostAttentionBoundary::LocalIntermediateShard
+            ? PrefillWoPlacement::LocalTensorParallel : PrefillWoPlacement::WholeProjection;
+        return deepSeekV4OutputArithmetic(true, placement, f.sm_major, f.sm_minor);
     }
 
     /** @brief Shared member: verifier triplet / base-FFN prepared chain / counted or original. */
@@ -194,7 +188,7 @@ namespace llaminar2::deepseek4
     constexpr std::string_view deepSeekV4PrefillOutputValue(const DeepSeekV4PrefillMember member)
     {
         if (member == DeepSeekV4PrefillMember::CountedHopperSplitOutput)
-            return {"counted-hopper-bf16x3-high-k32-rest-k64-ordered-f64-v3"};
+            return {"counted-hopper-output-bf16-rn-whole-k-fp32-v4"};
         return member == DeepSeekV4PrefillMember::CountedHopperFixedKDouble
             ? std::string_view{"counted-hopper-bf16-fixed-k64-fp64-partitions-v2"}
             : std::string_view{"original-fp32-family-v2"};
@@ -223,7 +217,7 @@ namespace llaminar2::deepseek4
         // Preserve the historical field name for stable unaffected families.
         // This member authenticates every ingress role, including the query.
         if (member == DeepSeekV4PrefillMember::CountedHopperSplitIngress)
-            return {"counted-hopper-ingress-a3-hc-b3-high-k32-rest-k64-ordered-f64-v3"};
+            return {"counted-hopper-ingress-bf16-rn-hc-bf16-rn-whole-k-fp32-v4"};
         if (member == DeepSeekV4PrefillMember::CountedHopperFixedKDouble)
             return {"counted-hopper-bf16-fixed-k64-fp64-v2"};
         return hosted_boundary ? std::string_view{"original-fp32-colocated-cpu-family-v2"}

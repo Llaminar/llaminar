@@ -172,7 +172,7 @@ namespace
         if (grouped.weight.tensor->native_type() != TensorType::BF16 || full.tensor->native_type() != TensorType::BF16)
             return 0u;
         const auto &hw = cudaHardwareMetadata().at(device.ordinal);
-        if (deepSeekV4OutputArithmetic(true, true, hw.sm_major, hw.sm_minor) !=
+        if (deepSeekV4OutputArithmetic(true, PrefillWoPlacement::LocalTensorParallel, hw.sm_major, hw.sm_minor) !=
             DeepSeekV4PrefillMember::CountedHopperSplitOutput)
             return 0u;
         return prefillOutputSplitBytes(capacity, grouped.groups, grouped.groupWidth, full.k);
@@ -391,7 +391,10 @@ namespace
                 }
                 if (p)
                 {
-                    const auto &native = program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve));
+                    const auto placement = scope_ == Scope::PartialBeforeSum ? PrefillWoPlacement::LocalTensorParallel
+                                                                           : PrefillWoPlacement::WholeProjection;
+                    const auto &native = program_.emplace(backend::PrefillAttentionPartialProgram::prepare(
+                        device(), p->rows, binding, placement, generation_, reserve));
                     if (p->denseGrid) p->denseGrid->bind(std::get<backend::PrefillAttentionPartialProgram>(native), stream, generation_);
                 }
                 else if (std::holds_alternative<int>(rows_))
@@ -460,7 +463,8 @@ namespace
         /** @brief One typed contract for both workspace collection and cold binding. */
         std::size_t splitBankBytes() const
         {
-            return prefill() ? countedOutputSplitBytes(device(), extent().rows, grouped_, prepared_) : 0u;
+            return prefill() && scope_ == Scope::PartialBeforeSum
+                ? countedOutputSplitBytes(device(), extent().rows, grouped_, prepared_) : 0u;
         }
         /** @brief Acquire the original arena or frozen-source storage without changing coherence. */
         void *retain(const TensorBase &tensor, std::size_t bytes)

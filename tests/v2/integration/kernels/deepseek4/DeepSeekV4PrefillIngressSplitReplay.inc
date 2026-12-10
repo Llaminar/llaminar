@@ -1,6 +1,6 @@
 /**
  * @file DeepSeekV4PrefillIngressSplitReplay.inc
- * @brief Mixed-flush ingress arithmetic and dirty device-count replay on tight operand tails.
+ * @brief Single-term ingress arithmetic and dirty device-count replay on tight operand tails.
  */
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
@@ -53,11 +53,14 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitIngressReplay)
         .queryB = project(qbW,Nq,F,qb), .queryFinish = {extent,Hq,Dh,true,eps,nullptr,{.ropeDim=0},false,ActivationQuant::None,nullptr,qb.data+1},
         .rawKV = project(kvW,Dh,H,kv), .rawFinish = {extent,1,Dh,true,eps,nullptr,{.ropeDim=0},false,ActivationQuant::None,nullptr,kv.data+1}};
     const auto bytes = prefillIngressSplitLayout(M,K0,H,F,Mix).bytes();
-    DeviceBuffer<std::uint16_t> planes(bytes / sizeof(std::uint16_t));
+    const auto words = bytes / sizeof(std::uint16_t);
+    DeviceBuffer<std::uint16_t> planes(words + 128u);
     backend::PrefillIngressBinding binding{.rows=llaminar2::DeviceRowRange::deviceCounted(M,count.data+1),.operators=inv,
         .queryArithmetic=PrefillQueryArithmetic::CountedDenseTensorParallel};
     EXPECT_THROW(backend::PrefillIngressProgram::prepare(device,binding,3u),std::invalid_argument);
-    binding.splitPlanes={planes.data,planes.count};
+    binding.splitPlanes={planes.data,words-1u};
+    EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device,binding,3u),std::invalid_argument);
+    binding.splitPlanes={planes.data,words};
     const auto program=backend::PrefillIngressProgram::prepare(device,binding,3u);
     llaminar2::CUDAGraphCapture graph(stream_,ordinal);
     ASSERT_TRUE(graph.beginCapture());
@@ -75,7 +78,7 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitIngressReplay)
         SCOPED_TRACE(active);
         const std::vector<std::int32_t> counter{19,active,21};
         upload(count,counter);
-        CUDA_OK(cudaMemsetAsync(planes.data,0xff,bytes,stream_));
+        CUDA_OK(cudaMemsetAsync(planes.data,0xff,planes.count*sizeof(std::uint16_t),stream_));
         std::array<std::vector<float>,buffers.size()> poison;
         for (std::size_t i=0;i<buffers.size();++i)
         {
@@ -84,6 +87,9 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitIngressReplay)
         }
         ASSERT_TRUE(graph.launch());
         EXPECT_EQ(download(count),counter);
+        const auto scratch=download(planes);
+        EXPECT_TRUE(std::all_of(scratch.begin()+(active ? words : 0u),scratch.end(),
+            [](std::uint16_t v){return v==0xffffu;}));
         for (std::size_t i=0;i<buffers.size();++i)
         {
             const auto v=download(*buffers[i]);
@@ -94,22 +100,31 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitIngressReplay)
             EXPECT_TRUE(std::all_of(v.begin()+1+live,v.end(),[=](float x){return x==guard;})) << i;
         }
     }
-    // Exact input at each wave boundary and independent FP64 accumulation;
-    // compare full tiny matrices after their original fixed head transforms.
+    // Use the offered FP32 HC operands and round both once. Check that the
+    // fixture distinguishes rounded B from the original FP32 weight.
+    unsigned distinguishesHc=0;
     for (int r=0;r<M;++r)
         for (int n=0;n<Mix;++n)
         {
-            double sum=0;
-            for (int k=0;k<K0;++k) sum+=double(hostTrunk[r*K0+k])*hostMix[n*K0+k];
-            ASSERT_NEAR(sum,full[0][1+r*Mix+n],2.e-6);
+            float sum=0.f, unroundedB=0.f;
+            for (int k=0;k<K0;++k)
+            {
+                const float a=replayBf16(hostTrunk[r*K0+k]), b=hostMix[n*K0+k];
+                sum=std::fma(a,replayBf16(b),sum);
+                unroundedB=std::fma(a,b,unroundedB);
+            }
+            constexpr float tolerance=2.e-6f;
+            distinguishesHc+=std::abs(sum-unroundedB)>2*tolerance;
+            ASSERT_NEAR(sum,full[0][1+r*Mix+n],tolerance);
         }
+    EXPECT_GT(distinguishesHc,0u);
+    // Start from the actual received FP32 publication at each wave boundary.
+    // Compare all outputs through the original fixed head transforms.
     const auto compare=[&](const auto &x,int k,const auto &w,int n,const auto &y,HeadNormRopeArgs finish) {
         std::vector<float> z(M*n);
         for (int r=0;r<M;++r) for (int c=0;c<n;++c)
         {
-            double sum=0;
-            for (int i=0;i<k;++i) sum+=double(x[1+r*k+i])*std::bit_cast<float>(std::uint32_t(w[c*k+i])<<16);
-            z[r*n+c]=static_cast<float>(sum);
+            z[r*n+c]=replaySingleTermDot(x.data()+1+r*k,w.data()+c*k,k);
         }
         finish.extent={M,nullptr}; finish.data=z.data();
         cpu_->headNormRope(finish,nullptr);

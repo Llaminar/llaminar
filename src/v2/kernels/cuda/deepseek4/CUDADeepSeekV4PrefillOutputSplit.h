@@ -38,8 +38,11 @@ namespace llaminar2::deepseek4::cuda::split_output
     };
     struct Descriptors { Maps stripe, full; };
 
-    constexpr unsigned kDynamicShared = 2u * kSplitOutputReduction * sizeof(std::uint16_t) *
-        (kSplitOutputTerms * kSplitOutputRows + kSplitOutputColumns);
+    // One A tile and one B tile per arriving slot. Raw retirement uses
+    // this same bank before the ring is initialized.
+    constexpr unsigned kRingSlots = 2;
+    constexpr unsigned kDynamicShared = kRingSlots * kSplitOutputReduction *
+        (kSplitOutputRows + kSplitOutputColumns) * sizeof(std::uint16_t);
 
     [[nodiscard]] inline constexpr unsigned roundTiles(unsigned x, unsigned tile)
     {

@@ -173,11 +173,11 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
     if (role == Role::Ingress)
     {
         auto args = p.ingress->arguments;
-        unsigned resident = p.ingress->native.maximumGrid();
+        unsigned resident = p.ingress->residentGrid();
         DensePrefillGridImage image{args, p.attention->rows, p.attention->indexed.value_or(CompetitiveShortlist{}),
             p.projection->args, p.post->program.args, resident,
             p.selected ? p.attention->cooperative->availableProcessors() : 0u,
-            p.projection->admission.maximumGrid(), p.post->program.admission.maximumGrid()};
+            p.projection->residentGrid(), p.post->program.admission.maximumGrid()};
         cudaGraphDeviceNode_t handles[5]{};
         void *controlArgs[]{&handles[0], &handles[1], &handles[2], &handles[3], &handles[4], &image};
         controlArgs[roles] = &image;

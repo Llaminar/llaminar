@@ -16,11 +16,10 @@ namespace llaminar2::deepseek4
     inline constexpr unsigned kSplitOutputRows = 64;
     inline constexpr unsigned kSplitOutputColumns = 256;
     inline constexpr unsigned kSplitOutputReduction = 64;
-    inline constexpr unsigned kSplitOutputTerms = 3;
     inline constexpr unsigned kSplitOutputAlignment = 256;
 
     /** @return Resident backing, not the live publication extent. The two
-     * roles overlay because wo_b packing follows the completed wo_a grid. */
+     * roles overlay one BF16 plane because wo_b packing follows the completed wo_a grid. */
     [[nodiscard]] inline std::size_t prefillOutputSplitBytes(unsigned capacity, unsigned groups,
         unsigned stripeK, unsigned fullK)
     {
@@ -32,7 +31,7 @@ namespace llaminar2::deepseek4
             throw std::overflow_error("DeepSeek-V4 split output group width overflows");
         const auto width = std::max(stripe * groups, round(fullK));
         const auto rows = round(capacity);
-        constexpr auto bytesPerCell = kSplitOutputTerms * sizeof(std::uint16_t);
+        constexpr auto bytesPerCell = sizeof(std::uint16_t);
         if (width > std::numeric_limits<std::size_t>::max() / rows / bytesPerCell)
             throw std::overflow_error("DeepSeek-V4 split output capacity overflows");
         return static_cast<std::size_t>(width * rows * bytesPerCell);

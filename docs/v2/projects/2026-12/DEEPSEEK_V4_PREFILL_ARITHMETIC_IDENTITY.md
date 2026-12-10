@@ -360,42 +360,32 @@ PrefixRestore.cpp:318/:419/:634; a verifier-config graph
 (makeCUDAExactVerifier, Graph.cpp:355-366) therefore computes the verifier
 contract through that path. Admitted-with-prefix-caching: NOT DETERMINED.
 
-#### Dedicated Hopper Wo arithmetic (N6)
+#### Counted dense TP Hopper arithmetic (D18)
 
-The output family now distinguishes the dedicated counted projection cut
-(dense TP and standalone counted attention) from Wo embedded in resident or
-hosted post-attention. On sm_90, when the split code objects are built, the dedicated BF16 pair selects
-`counted-hopper-bf16x3-high-k32-rest-k64-ordered-f64-v3`. The rule is shared by
-pre-lookup resolution and cold projection preparation. As with v2, the
-prepared weight kind is an archive-scope fact; non-BF16 pairs keep their
-original format-specific readers. Embedded Wo, exact verifier, decode, and
-non-Hopper readers are unchanged. Shared and query fields are unchanged;
-ordered mixed-SM roster encoding is unchanged. Dedicated v2 and v3 pages do
-not share a prefix key, even if a particular prompt happens to produce the
-same terminal word.
+The counted BF16 Wo pair before the local TP sum selects
+`counted-hopper-output-bf16-rn-whole-k-fp32-v4`. The existing query field
+names the whole TP ingress program:
+`counted-hopper-ingress-bf16-rn-hc-bf16-rn-whole-k-fp32-v4`.
+Both replace the v3 three-term member; prefix pages cannot alias either
+prior v3 field. FP32 activation operands round once to BF16 (nearest,
+ties to even), including Wo_B's input after Wo_A publishes FP32. HC's
+original FP32 mix weights also round once; already-BF16 weights are read
+unchanged. Each tile maintains one FP32 accumulator across ascending K64
+stages, with no intermediate flush. The original FP32 publications, TP
+sum and HC write order are unchanged.
 
-### Counted dense TP Hopper ingress member (N11)
+The build, local TP sum and SM facts govern admission, ownership and
+prefix identity. Counted standalone Wo with no TP sum uses the existing
+fixed-K member (v2 key and no split bank); it no longer selects v3. Non-BF16
+weight readers, embedded Wo, non-Hopper arithmetic, verifier, draft, and
+decode do not select the new member. Without the `sm_90a` objects (CUDA 13
+and CUTLASS), Hopper TP retains the existing fixed-K v2 members and reserves
+no split banks. An invalid binding fails admission, not a runtime switch.
 
-The existing query field names the whole ingress member for this topology:
-`counted-hopper-ingress-a3-hc-b3-high-k32-rest-k64-ordered-f64-v3`. All original
-FP32 activation waves split into three BF16 terms. The HC mix retains three
-terms of its original FP32 weight; the other dense roles use their native
-BF16 weights. Between the original FP32 publications the dot products use
-ascending K64 groups, ascending B term, then high A K32 twice and middle/low
-A at K64, folding to one binary64 carry. This identity is distinct from the
-old query-only member even when individual words happen to match. The same
-build, graph-boundary and SM predicates govern PMA admission, the executable
-member, and resolution before lookup. Non-Hopper CUDA, single-participant
-and hosted ingress, exact verifier, draft, decode, and the output/shared
-fields retain their prior arithmetic families.
-
-The split members use `sm_90a` code objects (CUDA 13 and CUTLASS). When
-those objects are not built, Hopper TP keeps the published fixed-K output
-and query members, including their v2 prefix identities, and does not
-reserve the split banks. When the objects are built, an invalid split
-binding or residency budget fails admission; there is no runtime switch.
-The Wo kernel uses 64×256×64 tiles and 112 KiB opt-in dynamic shared memory. The two projections sequentially overlay
-one participant-local split bank in the physical workspace. They accumulate
-in ascending K64 chunks, high first-half then second-half, middle, and low
-into FP64 before their existing FP32 publications. The TP sum and HC write
-remain separately ordered outside the Wo stage.
+Wo retains the 64×256×64 tile. Both nodes use 80 KiB of dynamic shared
+memory for their peak two-slot A/B ring and retain the one-CTA-per-available-SM
+work ceiling. Smaller phases overlay that ring. Both Wo roles reuse a single
+BF16 activation plane in the participant workspace; ingress
+overlays one activation plane across its waves and owns a separate rounded HC
+weight plane. At TP2/B4096 the typed ingress/Wo banks are 135,266,304 and
+134,217,728 B/card, respectively, saving 538,968,064 B/card versus v3.
