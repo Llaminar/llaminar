@@ -25,8 +25,9 @@ namespace llaminar2::deepseek4::cuda
         std::optional<IngressCompactStateBinding> compressedAttention;
         std::optional<IngressCompactStateBinding> compressedIndexer;
         std::optional<HCWriteArgs> priorFFN; ///< Original reduced FFN publication at this ingress boundary.
-        /// Q_B arithmetic selected by the graph owner from the admitted topology (device-only vs hosted).
+        /// Original projection family selected by the graph owner from the admitted topology.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
+        std::span<std::uint16_t> splitPlanes; ///< Exact retained PMA bank for the Hopper dense TP member.
     };
 
     /** @brief Cold-prepared complete pre-attention CUDA prefill program. */

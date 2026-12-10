@@ -21,6 +21,7 @@
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -2471,7 +2472,26 @@ size_t WorkspaceMemoryEstimator::estimate(
                 checkedWorkspaceDimension(fullWidth, "DeepSeek-V4 wo_b K"));
             WorkspaceRequirements peak;
             peak.buffers.push_back({deepseek4::kPrefillOutputSplitBank, split, deepseek4::kSplitOutputAlignment, true});
-            bytes = checkedAdd(bytes, peak.total_bytes_with_alignment(), "DeepSeek-V4 Wo split activation workspace");
+            const auto denseIngress = [&] {
+                if (geometry.total_shards <= 1) return false;
+                if (!geometry.runtime_device_policy_available) return true;
+                const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
+                return deepseek4::deepSeekV4SplitIngressSelected(
+                    deepseek4::deepSeekV4QueryPrefillPolicy(deepseek4::PostAttentionBoundary::LocalIntermediateShard),
+                    h.sm_major, h.sm_minor);
+            }();
+            if (denseIngress)
+            {
+                const auto trunk = checkedMultiply(m.hc, m.hidden, "DeepSeek-V4 ingress trunk K");
+                const auto mixer = checkedMultiply(m.hc, 2u + m.hc, "DeepSeek-V4 ingress HC N");
+                const auto ingress = deepseek4::prefillIngressSplitLayout(
+                    checkedWorkspaceDimension(rows, "DeepSeek-V4 ingress rows"),
+                    checkedWorkspaceDimension(trunk, "DeepSeek-V4 ingress trunk K"), m.hidden, m.q_rank,
+                    checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"));
+                peak.buffers.push_back({deepseek4::kPrefillIngressSplitBank, ingress.bytes(),
+                    deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly});
+            }
+            bytes = checkedAdd(bytes, peak.total_bytes_with_alignment(), "DeepSeek-V4 split activation workspace");
         }
     }
 #endif

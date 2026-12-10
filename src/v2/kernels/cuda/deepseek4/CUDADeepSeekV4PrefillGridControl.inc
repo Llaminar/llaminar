@@ -174,8 +174,6 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
     {
         auto args = p.ingress->arguments;
         unsigned resident = p.ingress->native.maximumGrid();
-        void *workArgs[]{&args, &resident};
-        const auto work = denseCooperativeWork(p.ingress->native, workArgs);
         DensePrefillGridImage image{args, p.attention->rows, p.attention->indexed.value_or(CompetitiveShortlist{}),
             p.projection->args, p.post->program.args, resident,
             p.selected ? p.attention->cooperative->availableProcessors() : 0u,
@@ -186,7 +184,9 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         const cudaKernelNodeParams control{.func = p.selected ? reinterpret_cast<void *>(selectDensePrefillCSALayer)
                                                              : reinterpret_cast<void *>(selectDensePrefillWindowLayer),
             .gridDim = dim3(1), .blockDim = dim3(1), .kernelParams = controlArgs};
-        status = appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, roles + 1, {&work, 1});
+        status = p.ingress->withWork([&](const CUDACapturedKernelWork &work) {
+            return appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, roles + 1, {&work, 1});
+        });
     }
     else if (role == Role::Attention)
     {

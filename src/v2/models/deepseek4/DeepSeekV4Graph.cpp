@@ -949,15 +949,16 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (tp && prefill_rows)
         prefill_rows->denseGrid = std::make_shared<deepseek4::cuda::DenseTPPrefillGridControl>(
             device, prefill_rows->rows, prefill_rows->positions, policy.ratio == 4);
-    // Certified per topology by the real KLD panel: device-only forwards
-    // select the FP64 fixed-K query wave; the hosted (CPU ticket) lane keeps
-    // the original FP32 chain, matching the hosted post-attention predicate.
-    // M15 C1a: ONE hosted-boundary policy function, shared with the
-    // fingerprint resolver. Short-circuit preserved: the hosted predicate is
-    // evaluated only when prefill_rows exists; the default stays OriginalFP32.
+    // M15: the same boundary policy is used by retained admission and the
+    // prefix identity resolver. Decode, verifier and draft never enter here.
     if (prefill_rows)
-        prefill_rows->queryArithmetic = deepseek4::deepSeekV4QueryPrefillPolicy(
-            hostedDispatchTopologyForForward(device).has_value());
+        prefill_rows->queryArithmetic = deepseek4::deepSeekV4QueryPrefillPolicy(tp
+            ? deepseek4::PostAttentionBoundary::LocalIntermediateShard
+            : hostedDispatchTopologyForForward(device).has_value() ? deepseek4::PostAttentionBoundary::ColocatedCPU
+                                                                   : deepseek4::PostAttentionBoundary::DeviceOnly);
+    if (workspace_declaration && tp && modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
+        deepseek4::declareCountedAttentionIngressWorkspace(graph, modelForwardInput(), composer.ref(normalized),
+            composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b));
     std::optional<deepseek4::DecodeIngressRegion> ingress;
     std::optional<GraphNodeRef> shortlist;
     if (decode_row || prefill_rows)

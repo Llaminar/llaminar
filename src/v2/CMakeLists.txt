@@ -672,12 +672,15 @@ if(HAVE_CUDA)
         message(WARNING "V2: CUTLASS not found at ${CUTLASS_DIR} - Tensor Core kernels disabled")
     endif()
     
-    # Hopper's WGMMA/TMA output entry requires an architecture-specific code
-    # object. It exports only a host function handle and has no device links
-    # across TUs, so keep the baseline fleet device link and images unchanged.
+    # Hopper WGMMA/TMA ingress and output require architecture-specific
+    # code objects. They expose host handles, with no cross-TU device links.
     if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND LLAMINAR_HAVE_CUTLASS)
         add_library(cuda_deepseek4_hopper_output OBJECT
-            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu)
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu)
+        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_HOPPER_INGRESS=1)
         set_target_properties(cuda_deepseek4_hopper_output PROPERTIES
             CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
             CUDA_ARCHITECTURES "90a-real"

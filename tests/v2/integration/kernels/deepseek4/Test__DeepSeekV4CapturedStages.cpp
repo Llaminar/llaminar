@@ -22,6 +22,9 @@
 #include "backends/ExplicitGPUStream.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IWorkerGPUContext.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
@@ -30,6 +33,8 @@
 #include "kernels/IKVCache.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
+#include "loaders/PreparedWeightStore.h"
 #include "models/deepseek4/DeepSeekV4AuxiliaryState.h"
 #include "memory/BufferArena.h"
 #include "tensors/Tensors.h"
@@ -489,5 +494,103 @@ TEST(DeepSeekV4CapturedStages, ColdAttentionCaptureBindsOnlySplitDecodeScratch)
         const auto decode = run(1, true);
         for (std::size_t i = 0; i < decode.size(); ++i)
             EXPECT_NEAR(decode[i], scalarPrefill[i], 2e-5f * (1.0f + std::abs(scalarPrefill[i])));
+    }).get();
+}
+
+/** @test The production maximum prefill declaration already has its permanent
+ * request-length owner, but not a live chunk or an executable ingress. */
+TEST(DeepSeekV4CapturedStages, HopperIngressQuotesOriginalPrefillDeclaration)
+{
+    const auto device = DeviceId::cuda(0);
+    auto *backend = getBackendFor(device);
+    ASSERT_TRUE(backend && backend->deviceCount() > device.ordinal);
+    const auto &h = cudaHardwareMetadata().at(device.ordinal);
+    if (!deepSeekV4SplitIngressSelected(PrefillQueryArithmetic::CountedDenseTensorParallel, h.sm_major, h.sm_minor))
+        GTEST_SKIP() << "Hopper ingress member";
+    auto context = IDeviceContext::create(device, 1);
+    ASSERT_TRUE(context);
+    auto &worker = GPUDeviceContextPool::instance().getContext(device);
+    worker.submitAsync([&] {
+        constexpr int rows = 67, hc = 4, hidden = 64, rank = 32, qWidth = 128, mixWidth = hc * (2 + hc);
+        FP32Tensor trunk({rows, hc * hidden}), mixes({rows, mixWidth}), normalized({rows, hidden}),
+            post({rows, hc}), comb({rows, hc * hc}), qA({rows, rank}), qB({rows, qWidth}),
+            mixW({mixWidth, hc * hidden}), scale({3}), base({mixWidth}), gain({hidden});
+        BF16Tensor aW({rank, hidden}), bW({qWidth, rank});
+        INT32Tensor lengths({2});
+        lengths.mutable_typed_data()[0] = -19;
+        lengths.mutable_typed_data()[1] = -31; // No published/live count can be read by the declaration.
+        void *stream = ExplicitGPUStream(worker.defaultStream()).get();
+        TransferEngine::prepareDeviceInput(&lengths, device, stream);
+        const auto *count = static_cast<const std::int32_t *>(lengths.gpu_data_ptr());
+        ASSERT_NE(count, nullptr);
+        PreparedWeightStore store;
+        ComputeGraph graph;
+        graph.markWorkspaceDeclaration();
+        const auto gemm = [&](const char *name, TensorBase &a, BufferId input, TensorBase &w, TensorBase &out,
+            BufferId output, int n, int k, std::uint64_t id) {
+            graph.addNode(name, std::make_unique<GEMMStage>(GEMMStage::Params{
+                .device_id = device, .A = &a, .B = &w, .C = &out, .m = rows, .n = n, .k = k,
+                .a_buffer_id = input, .c_buffer_id = output,
+                .prepared_ref = PreparedWeightRef{.binding_id = id, .kind = PreparedWeightKind::CudaInt8PackedGemm,
+                    .device = device}, .prepared_store = &store}), device);
+        };
+        using Stage = DeepSeekV4PrimitiveStage;
+        using B = BufferId;
+        const Qwen4ExpStageRows declaredRows{rows, Qwen4ExpNativeIntInput{device, count, 1}};
+        gemm("mixes", trunk, B::HIDDEN_STATE, mixW, mixes, B::DSV4_HC_MIXES, mixWidth, hc * hidden, 1);
+        graph.addNode("normalized", std::make_unique<Stage>(Stage::Params{
+            .device_id = device, .rows = declaredRows, .operation = Stage::HCRead{
+                .hc = hc, .hidden = hidden, .head = false, .normEps = 1.e-6f, .hcEps = 1.e-6f, .outputEps = 1.e-6f,
+                .sinkhornIters = 20, .trunk = {trunk, B::HIDDEN_STATE}, .mixes = {mixes, B::DSV4_HC_MIXES},
+                .scale = Qwen4ExpImmutableWeightBinding(scale), .base = Qwen4ExpImmutableWeightBinding(base),
+                .gain = Qwen4ExpImmutableWeightBinding(gain), .output = {normalized, B::NORMALIZED},
+                .post = Qwen4ExpFloatBinding(post, B::DSV4_HC_POST), .comb = Qwen4ExpFloatBinding(comb, B::DSV4_HC_COMB)}}), device);
+        gemm("qa", normalized, B::NORMALIZED, aW, qA, B::DSV4_QR, rank, hidden, 2);
+        graph.addNode("qa_norm", std::make_unique<Stage>(Stage::Params{
+            .device_id = device, .rows = declaredRows, .operation = Stage::HeadNormRope{
+                .heads = 1, .headDim = rank, .normalize = true, .eps = 1.e-6f,
+                .rope = {.ropeDim = 0}, .inverse = false, .quant = ActivationQuant::None,
+                .data = {qA, B::DSV4_QR}}}), device);
+        gemm("qb", qA, B::DSV4_QR, bW, qB, B::DSV4_Q, qWidth, rank, 3);
+        graph.addDependency("normalized", "mixes");
+        graph.addDependency("qa", "normalized");
+        graph.addDependency("qa_norm", "qa");
+        graph.addDependency("qb", "qa_norm");
+        ForwardInput inv;
+        inv.graph_submission_intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+        inv.execution_phase = ForwardExecutionPhase::Prefill;
+        inv.execution_role = ForwardExecutionRole::MainInference;
+        inv.seq_len = rows;
+        inv.batch_size = 1;
+        inv.device = device;
+        inv.sequence_lengths_device = count;
+        EXPECT_FALSE(ExactPrefillIngressRows::from(&inv, device, declaredRows, nullptr));
+        const GraphComposer composer(graph);
+        const auto quote = [&](const ForwardInput &forward) {
+            declareCountedAttentionIngressWorkspace(graph, forward, composer.ref("normalized"),
+                composer.ref("qa"), composer.ref("qa_norm"), composer.ref("qb"));
+        };
+        auto foreign = inv;
+        foreign.sequence_lengths_device = count + 1;
+        EXPECT_THROW(quote(foreign), std::invalid_argument);
+        foreign = inv;
+        foreign.execution_phase = ForwardExecutionPhase::Decode;
+        EXPECT_THROW(quote(foreign), std::invalid_argument);
+        ASSERT_NO_THROW(quote(inv));
+        const auto name = "qb_ingress_split_workspace";
+        const auto *n = graph.getNode(name);
+        ASSERT_TRUE(n);
+        EXPECT_TRUE(graph.isWorkspaceDeclaration());
+        EXPECT_TRUE(graph.hasDependency("qb", name));
+        const auto *consumer = dynamic_cast<const IWorkspaceConsumer *>(n->stage.get());
+        ASSERT_TRUE(consumer);
+        const auto workspace = consumer->getWorkspaceRequirements(1, 1, 1);
+        ASSERT_EQ(workspace.buffers.size(), 1u);
+        const auto &bank = workspace.buffers.front();
+        EXPECT_EQ(bank.name, kPrefillIngressSplitBank);
+        EXPECT_EQ(bank.size_bytes, prefillIngressSplitLayout(rows, hc * hidden, hidden, rank, mixWidth).bytes());
+        EXPECT_EQ(bank.alignment, kIngressSplitAlignment);
+        EXPECT_EQ(bank.regime, WorkspaceExecutionRegime::PrefillOnly);
+        EXPECT_THROW(n->stage->execute(context.get()), std::logic_error);
     }).get();
 }

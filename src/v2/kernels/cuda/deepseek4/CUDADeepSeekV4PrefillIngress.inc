@@ -9,9 +9,8 @@
  * attention observes only the original completed bank frontiers.
  */
 #include "CUDADeepSeekV4PrefillIngress.h"
-#include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
-#include "CUDADeepSeekV4PrefillIndexQuery.cuh"
-#include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
+#include "CUDADeepSeekV4PrefillIngressDevice.cuh"
+#include "CUDADeepSeekV4PrefillIngressHopper.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
@@ -26,31 +25,8 @@ namespace llaminar2::deepseek4::cuda
 {
 namespace
 {
-    namespace wave = ::llaminar2::cuda::resident_projection;
+    using namespace ingress;
     using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
-    static_assert(counted_index_query::kWarpsPerCTA == counted_query::kWarpsPerCTA);
-
-    /** @brief Original fixed draft/verifier or original counted prefill query ownership. */
-    enum class QueryFinishOwner : std::uint8_t { FixedCTA, CountedWarp };
-
-    /** @brief Original insertion order of the normalized, FP32-accumulated projection wave. */
-    enum class NormalizedRole : unsigned { QueryA, RawKV, CompressorKV, CompressorGate, IndexKV, IndexGate, IndexWeight };
-
-    /** @brief Complete device operand image. Count and positions remain original device storage. */
-    struct PrefillIngressArgs
-    {
-        DeviceRowRange rows;
-        wave::ResidentProjectionWave<1> mix;
-        HCReadArgs read;
-        wave::ResidentProjectionWave<7> normalized;
-        HeadNormRopeArgs bottleneck, rawFinish;
-        wave::ResidentProjectionWave<2> query;
-        HeadNormRopeArgs queryFinish, indexFinish;
-        QueryFinishOwner queryOwner = QueryFinishOwner::FixedCTA;
-        wave::ResidentDenseK32Bank bank;
-        IngressCompactStateBinding compressedAttention, compressedIndexer;
-        HCWriteArgs priorFFN;
-    };
 
     /** @brief Every CTA reuses its native scratch only after all previous byte readers have joined. */
     union PrefillIngressScratch
@@ -61,60 +37,6 @@ namespace
         cuda_detail::HeadNormRopeTileScratch head;
         float grouped[cuda_detail::kProjectionRowTile][cuda_detail::kProjectionColumns];
     };
-
-    /** @return Largest useful wave in the positive prefix, bounded by exact compiled residency. */
-    __device__ __host__ unsigned prefillIngressGrid(const PrefillIngressArgs &a, unsigned rows, unsigned resident)
-    {
-        const auto queries = static_cast<unsigned>(a.queryFinish.heads) * rows;
-        const auto indexHeads = static_cast<unsigned>(a.indexFinish.heads) * rows;
-        const auto queryCTAs = (queries + counted_query::kWarpsPerCTA - 1) / counted_query::kWarpsPerCTA;
-        const auto indexCTAs = counted_index_query::tiles(indexHeads);
-        const auto headCTAs = a.queryOwner == QueryFinishOwner::CountedWarp
-            ? (queryCTAs > indexCTAs ? queryCTAs : indexCTAs)
-            : queries + indexHeads;
-        auto peak = headCTAs > 2u * rows ? headCTAs : 2u * rows;
-        const auto mix = wave::residentProjectionWavePeak(a.mix, rows), normalized = wave::residentProjectionWavePeak(a.normalized, rows);
-        const auto query = wave::residentProjectionWavePeak(a.query, rows);
-        if (mix > peak) peak = mix;
-        if (normalized > peak) peak = normalized;
-        if (query > peak) peak = query;
-        return peak < resident ? peak : resident;
-    }
-
-    /** @brief Publish completed intervals from old carry before any CTA overwrites a surviving slot. */
-    __device__ __forceinline__ void commitPrefillCompactState(const IngressCompactStateBinding &state,
-        unsigned rows, cooperative_groups::grid_group grid)
-    {
-        const auto &a = state.pool;
-        if (!a.pool) return; // Static role absence, uniform across the entire grid.
-        const auto &g = a.geometry;
-        const int start = a.positions[0];
-        if (start < 0 || static_cast<unsigned>(start) > 0x7fffffffu - rows)
-            cuda_detail::invalidDeviceState();
-        const int end = start + static_cast<int>(rows); // exclusive absolute position
-        const int first = start / g.ratio, after = end / g.ratio;
-        if (after > g.poolRows) cuda_detail::invalidDeviceState();
-        for (auto block = first + static_cast<int>(blockIdx.x); block < after; block += static_cast<int>(gridDim.x))
-        {
-            cuda_detail::publishCompletedCompressorInterval(a, start, block);
-            __syncthreads(); // All readers of this CTA's packed-entry scratch complete before it is reused.
-        }
-        // No carry slot is reused until every completed interval's final old-state read.
-        // If no interval completed, there is no corresponding producer/consumer edge.
-        if (after != first) grid.sync();
-        const int keep = min(static_cast<int>(rows), g.stateRows());
-        const auto width = static_cast<unsigned>(g.projectionWidth());
-        for (auto cell = blockIdx.x * blockDim.x + threadIdx.x; cell < static_cast<unsigned>(keep) * width;
-             cell += gridDim.x * blockDim.x)
-        {
-            const unsigned col = cell % width;
-            const int pos = end - keep + static_cast<int>(cell / width);
-            const auto from = static_cast<std::size_t>(pos - start) * width + col;
-            const auto into = static_cast<std::size_t>(pos % g.stateRows()) * width + col;
-            state.stateKV[into] = a.kv[from];
-            state.stateScore[into] = a.score[from] + a.ape[static_cast<std::size_t>(pos % g.ratio) * width + col];
-        }
-    }
 
     /** @brief Admit only the original normalized BF16 roles to row-vector staging.
      * @details Exact verifier ingress retains its leading q_a ownership. Counted
@@ -147,36 +69,10 @@ namespace
         hc_warp::publishRows(a.read, rows, scratch.hcWarp);
         grid.sync();
         wave::publishResidentProjectionWave(a.normalized, a.bank, rows, scratch.projection, grid, vectors);
-        for (auto task = blockIdx.x; task < 2u * rows; task += gridDim.x)
-        {
-            const bool raw = task >= rows;
-            cuda_detail::executeHeadNormRopeTile(raw ? a.rawFinish : a.bottleneck,
-                static_cast<int>(raw ? task - rows : task), scratch.head);
-            __syncthreads();
-        }
+        finishIngressBottleneckAndRaw(a, rows, scratch.head);
         grid.sync();
         wave::publishResidentProjectionWave(a.query, a.bank, rows, scratch.projection, grid);
-        const auto primary = rows * static_cast<unsigned>(a.queryFinish.heads);
-        const auto indexHeads = rows * static_cast<unsigned>(a.indexFinish.heads);
-        if (a.queryOwner == QueryFinishOwner::CountedWarp)
-        {
-            const auto first = blockIdx.x * counted_query::kWarpsPerCTA + threadIdx.x / 32u;
-            for (auto task = first; task < primary; task += gridDim.x * counted_query::kWarpsPerCTA)
-                counted_query::publishHead(a.queryFinish, task);
-            // Index QAT owns disjoint heads; no scratch reuse edge from the
-            // primary query warps, and compact state reads other projections.
-            counted_index_query::publish(a.indexFinish, indexHeads);
-        }
-        else
-        {
-            for (auto task = blockIdx.x; task < primary + indexHeads; task += gridDim.x)
-            {
-                const bool index = task >= primary;
-                cuda_detail::executeHeadNormRopeTile(index ? a.indexFinish : a.queryFinish,
-                    static_cast<int>(index ? task - primary : task), scratch.head);
-                __syncthreads();
-            }
-        }
+        finishIngressQueryHeads(a, rows, scratch.head);
     }
 
     /** @return Number of real grouped mixer column tiles for the original draft. */
@@ -226,14 +122,7 @@ namespace
         if (!rows || gridDim.x != prefillIngressGrid(a, rows, resident)) cuda_detail::invalidDeviceState();
         __shared__ PrefillIngressScratch scratch;
         const auto grid = cooperative_groups::this_grid();
-        if (a.priorFFN.output)
-        {
-            // Every HC output column is independent, including in-place trunk.
-            const auto width = static_cast<unsigned>(a.priorFFN.hidden);
-            for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * width; i += gridDim.x * blockDim.x)
-                cuda_detail::publishHCColumn(a.priorFFN, i / width, static_cast<int>(i % width), a.priorFFN.block[i]);
-            grid.sync();
-        }
+        publishPriorFFN(a, rows, grid);
         wave::publishResidentProjectionWave(a.mix, a.bank, rows, scratch.projection, grid);
         publishIngressAfterMix(a, rows, scratch, grid, normalizedVectorSlots(a));
         // Compressor operands were published by earlier completed projection
@@ -262,6 +151,29 @@ struct PrefillIngressProgram::Impl
     PrefillIngressArgs arguments;
     NativeCooperativeKernelAdmission native;
     std::optional<GroupedProjectionArgs> draftMixer;
+    std::optional<HopperIngressMaps> splitMaps;
+
+#if CUDART_VERSION >= 13000
+    /** @brief Same work argument image for a stand-alone or dense TP grid selector. */
+    template<class Consumer> auto withWork(Consumer &&consume) const
+    {
+        CUDACapturedKernelWork work{{.func = const_cast<void *>(native.function()), .gridDim = dim3(1),
+            .blockDim = dim3(native.threads()), .sharedMemBytes = static_cast<unsigned>(native.dynamicSharedBytes())},
+            CUDACapturedKernelGrid::Cooperative};
+        auto args = arguments;
+        auto resident = native.maximumGrid();
+        if (splitMaps)
+        {
+            auto descriptors = *splitMaps;
+            void *params[]{&args, &resident, &descriptors};
+            work.params.kernelParams = params;
+            return consume(work);
+        }
+        void *params[]{&args, &resident};
+        work.params.kernelParams = params;
+        return consume(work);
+    }
+#endif
 };
 
 PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const PrefillIngressBinding &inv,
@@ -363,15 +275,13 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         bind(a.query, b.indexer->query);
         a.indexFinish = b.indexer->queryFinish;
     }
-    if (extent.count && !draftMixer && inv.queryArithmetic == PrefillQueryArithmetic::CountedHopperFixedKDouble)
+    if (extent.count)
     {
-        // Counted device-only prefill only; the hosted lane, fixed draft and
-        // exact verifier keep the original FP32 chain (the hosted lane failed
-        // the unchanged real KLD gates with this policy). Mixed packed/BF16
-        // waves keep packs for Q8.
         const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
-        a.query.fixedKDouble = deepseek4::deepSeekV4QueryFixedKSelected(
-            inv.queryArithmetic, hardware.sm_major, hardware.sm_minor);
+        a.split = deepSeekV4SplitIngressSelected(inv.queryArithmetic, hardware.sm_major, hardware.sm_minor);
+        a.query.fixedKDouble = deepSeekV4QueryFixedKSelected(inv.queryArithmetic, hardware.sm_major, hardware.sm_minor);
+        if (!a.split && !inv.splitPlanes.empty())
+            throw std::invalid_argument("DeepSeek-V4 ingress split bank belongs only to the Hopper dense TP family");
     }
     const auto bindState = [&](const std::optional<IngressCompactStateBinding> &state,
         const DecodeCompressorInputs *original, CompressedStream kind)
@@ -412,11 +322,26 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             throw std::invalid_argument("DeepSeek-V4 ingress cannot consume a foreign reduced FFN publication");
         a.priorFFN = h;
     }
-    const auto *entry = draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
+    auto *entry = draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
         reinterpret_cast<const void *>(prefillAttentionIngressKernel);
-    return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, Native::prepare(device,
-        entry, cuda_detail::kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve),
-        draftMixer ? std::optional{*draftMixer} : std::nullopt}));
+    unsigned shared = 0;
+    std::optional<HopperIngressMaps> maps;
+    if (a.split)
+    {
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_INGRESS)
+        maps.emplace(bindHopperIngressMaps(a, inv.splitPlanes));
+        shared = kHopperIngressDynamicShared;
+        entry = hopperIngressEntry();
+#else
+        throw std::runtime_error("DeepSeek-V4 counted Hopper dense TP ingress requires the sm_90a split code object");
+#endif
+    }
+    auto admission = Native::prepare(device, entry, cuda_detail::kThreads, shared, workspaceGeneration,
+        NativeResidentLaunchPolicy::Cooperative, reserve);
+    if (a.split && admission.resources().blocks_per_processor != 1)
+        throw std::logic_error("DeepSeek-V4 Hopper ingress requires one resident CTA per SM");
+    return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, admission,
+        draftMixer ? std::optional{*draftMixer} : std::nullopt, std::move(maps)}));
 }
 
 void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGeneration) const
@@ -446,16 +371,13 @@ void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGenerati
     }
     cudaGraphDeviceNode_t handle{};
     void *controlArgs[]{&handle, &arguments, &resident};
-    void *workArgs[]{&arguments, &resident};
-    cudaKernelNodeParams control{}, work{};
+    cudaKernelNodeParams control{};
     control.func = reinterpret_cast<void *>(selectPrefillIngressGrid);
     control.gridDim = control.blockDim = dim3(1u);
     control.kernelParams = controlArgs;
-    work.func = const_cast<void *>(impl_->native.function());
-    work.gridDim = dim3(1u);
-    work.blockDim = dim3(impl_->native.threads());
-    work.kernelParams = workArgs;
-    const auto status = appendCUDADeferredKernelLaunch(native, control, 3u, work, CUDACapturedKernelGrid::Cooperative);
+    const auto status = impl_->withWork([&](const CUDACapturedKernelWork &work) {
+        return appendCUDADeferredKernelLaunch(native, control, 3u, work.params, work.grid);
+    });
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("DeepSeek-V4 prefill ingress native recording: ") + cudaGetErrorString(status));
 #else

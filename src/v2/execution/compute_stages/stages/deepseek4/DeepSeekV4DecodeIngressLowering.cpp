@@ -19,6 +19,9 @@
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
+#include "utils/PerfStatsCollector.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
@@ -79,6 +82,52 @@ namespace
             !p.verifier_row_range && !p.force_decode_equivalent_verifier_prefill &&
             p.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8;
     }
+
+    /** @brief Quote the same original operands before count materialization and before capture. */
+    std::size_t ingressSplitBytes(DeviceId device, PrefillQueryArithmetic policy, int rows,
+        const Projection &mix, const Projection &queryA, const Projection &queryB)
+    {
+        if (policy != PrefillQueryArithmetic::CountedDenseTensorParallel) return 0;
+        const auto &h = cudaHardwareMetadata().at(device.ordinal);
+        if (!deepSeekV4SplitIngressSelected(policy, h.sm_major, h.sm_minor)) return 0;
+        require(originalProjection(mix, rows) && originalProjection(queryA, rows) && originalProjection(queryB, rows) &&
+            mix.B->native_type() == TensorType::FP32 && queryA.B->native_type() == TensorType::BF16 &&
+            queryB.B->native_type() == TensorType::BF16 && queryA.n == queryB.k,
+            "DeepSeek-V4 Hopper ingress requires original FP32 HC and BF16 query projections");
+        return prefillIngressSplitLayout(rows, mix.k, queryA.k, queryB.k, mix.n).bytes();
+    }
+
+    /** @brief The named PMA quote is prefill-only; every layer overlays the same physical capacity. */
+    WorkspaceDescriptor ingressSplitBank(std::size_t bytes)
+    {
+        return {kPrefillIngressSplitBank, bytes, kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
+    }
+
+    /** @brief Declaration graphs cannot manufacture a live row pointer or record a work node. */
+    class IngressWorkspaceDeclaration final : public IComputeStage, public IWorkspaceConsumer
+    {
+    public:
+        IngressWorkspaceDeclaration(DeviceId device, std::size_t bytes) : IComputeStage(device), bytes_(bytes) {}
+        WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+        {
+            WorkspaceRequirements out;
+            out.buffers.push_back(ingressSplitBank(bytes_));
+            return out;
+        }
+        void bindWorkspace(DeviceWorkspaceManager *workspace) override { workspace_ = workspace; }
+        DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+        bool hasWorkspace() const override { return workspace_ != nullptr; }
+        ComputeStageType type() const override { return ComputeStageType::GEMM; }
+        bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+        StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+        bool execute(IDeviceContext *) override
+        {
+            throw std::logic_error("DeepSeek-V4 ingress split workspace declaration is not executable");
+        }
+    private:
+        const std::size_t bytes_;
+        DeviceWorkspaceManager *workspace_ = nullptr;
+    };
 
     /** @brief Two original projections and their optional exact prefill state pair. */
     struct Compressor
@@ -269,6 +318,7 @@ namespace
             if (codes)
                 out.buffers = {{GemmWorkspaceBuffers::QUANT_A, codes, 256u, true},
                     {GemmWorkspaceBuffers::SCALES_A_BLOCKWISE, codes / 32u * sizeof(float), 256u, true}};
+            if (const auto bytes = splitBankBytes()) out.buffers.push_back(ingressSplitBank(bytes));
             return out;
         }
         /** @brief Only a retired stage may change its original workspace manager. */
@@ -326,6 +376,11 @@ namespace
             {
                 cuda::PrefillIngressBinding binding{p->rows, inv};
                 binding.queryArithmetic = p->queryArithmetic;
+                if (const auto bytes = splitBankBytes())
+                {
+                    split_ = workspace_->retainBuffer(kPrefillIngressSplitBank, 0u, bytes);
+                    binding.splitPlanes = {static_cast<std::uint16_t *>(split_->data()), bytes / sizeof(std::uint16_t)};
+                }
                 if (decl_.compressor && decl_.compressor->state)
                     binding.compressedAttention = compactBinding(*decl_.compressor->state);
                 if (decl_.indexer && decl_.indexer->compressor.state)
@@ -370,6 +425,10 @@ namespace
             }
             for (const auto &p : pools_) exec.requirePreparedOutput(p.binding.tensor);
             for (const auto &w : weights_) exec.requirePreparedInput(const_cast<TensorBase *>(w.source));
+            if (split_ && PerfStatsCollector::isRecordFamilyEnabled("deepseek4", "counted_hopper_split_ingress_nodes"))
+                PerfStatsCollector::addCounter("deepseek4", "counted_hopper_split_ingress_nodes", 1.,
+                    "graph_setup", device().toString(), {{"capacity_rows", std::to_string(extent().rows)},
+                        {"split_bytes", std::to_string(splitBankBytes())}});
             if (const auto *p = prefill(); p && p->denseGrid)
                 p->denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Ingress, exec.nativeStream(), workspace_id_);
             else std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
@@ -390,6 +449,12 @@ namespace
             {
                 mix(reinterpret_cast<std::uintptr_t>(p->rows.countOwner()));
                 mix(p->rows.physicalRows());
+                mix(static_cast<unsigned>(p->queryArithmetic));
+                if (const auto bytes = splitBankBytes())
+                {
+                    mix(0x44535634494e0003ull); // Immutable Hopper ingress work/descriptor family.
+                    mix(bytes);
+                }
                 if (p->denseGrid) mix(p->denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Ingress));
             }
             else if (const auto *v = verifier()) mix(v->width);
@@ -430,7 +495,7 @@ namespace
         void invalidateKernelDynamicState() override
         {
             if (const auto *p = prefill(); p && p->denseGrid) p->denseGrid->retire(cuda::DenseTPPrefillGridControl::Role::Ingress);
-            program_.reset(); codes_.reset(); scales_.reset(); stream_ = nullptr; workspace_id_ = 0u;
+            program_.reset(); codes_.reset(); scales_.reset(); split_.reset(); stream_ = nullptr; workspace_id_ = 0u;
             for (auto &v : views_) v.lease.reset();
             for (auto &p : pools_) p.lease.reset();
             for (auto &w : weights_) w.lease.reset();
@@ -462,6 +527,12 @@ namespace
         }
         /** @return Borrowed logical size for the fixed workspace admission, not issued live work. */
         std::size_t packElements() const noexcept { return pack_width_ * static_cast<std::size_t>(extent().rows); }
+        /** @return One bank for all three split lifetimes; validated again against exported device operands. */
+        std::size_t splitBankBytes() const
+        {
+            const auto *p = prefill();
+            return p ? ingressSplitBytes(device(), p->queryArithmetic, extent().rows, decl_.mixes, decl_.queryA, decl_.queryB) : 0u;
+        }
         /** @return Ordinary original GEMM has one of the native floating storage types. */
         static bool floating(const Projection &p)
         {
@@ -619,6 +690,9 @@ namespace
                 require(codes_ && scales_ && workspace_->getBuffer(GemmWorkspaceBuffers::QUANT_A) == codes_->data() &&
                     workspace_->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE) == scales_->data(),
                     "DeepSeek-V4 ingress K32 workspace changed after graph admission");
+            if (splitBankBytes())
+                require(split_ && workspace_->getBuffer(kPrefillIngressSplitBank) == split_->data(),
+                    "DeepSeek-V4 ingress split workspace changed after graph admission");
         }
 
         const LocalIngressRows rows_;
@@ -629,11 +703,79 @@ namespace
         std::vector<Engine> engines_;
         std::size_t pack_width_ = 0u;
         DeviceWorkspaceManager *workspace_ = nullptr;
-        std::shared_ptr<const WorkspaceBufferLease> codes_, scales_;
+        std::shared_ptr<const WorkspaceBufferLease> codes_, scales_, split_;
         std::optional<std::variant<cuda::DecodeIngressProgram, cuda::PrefillIngressProgram>> program_;
         void *stream_ = nullptr;
         std::uint64_t workspace_id_ = 0u;
     };
+}
+
+void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardInput &declaration,
+    GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB)
+{
+    const auto device = declaration.device;
+    const int capacity = declaration.seq_len;
+    // The maximum prefill declaration predates *chunk* publication, not the
+    // allocation of its permanent request-length address. Authenticate that
+    // address as QwenGraphBase::modelExtensionRows supplied it, without reading
+    // its contents or making it executable as a DeviceRowRange.
+    require(graph.isWorkspaceDeclaration() &&
+        declaration.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
+        declaration.execution_role == ForwardExecutionRole::MainInference &&
+        declaration.execution_phase == ForwardExecutionPhase::Prefill && declaration.batch_size == 1 &&
+        device.is_cuda() && capacity > 0 && declaration.sequence_lengths_device && !declaration.device_prefill_chunk,
+        "DeepSeek-V4 ingress workspace quote requires the ordinary CUDA prefill declaration and permanent request-length owner");
+    const GraphComposer composer(graph);
+    const auto node = [&](const GraphNodeRef &ref) -> const ComputeNode & {
+        composer.requireMember(ref, "declared ingress role");
+        const auto *n = graph.getNode(ref.name());
+        require(n && n->device == device, "DeepSeek-V4 ingress workspace declaration has a foreign participant");
+        return *n;
+    };
+    const auto primitive = [&](const ComputeNode &n) -> const Primitive::Operation & {
+        const auto *stage = dynamic_cast<const Primitive *>(n.stage.get());
+        require(stage && stage->getParams().rows.capacity == capacity,
+            "DeepSeek-V4 ingress workspace declaration lost an original primitive envelope");
+        const auto &rows = stage->getParams().rows.liveRows;
+        const auto *owner = rows ? std::get_if<Qwen4ExpNativeIntInput>(&rows->value) : nullptr;
+        require(owner && owner->owner == device && owner->capacity == 1 && owner->data == declaration.sequence_lengths_device,
+            "DeepSeek-V4 ingress workspace declaration has a foreign permanent request-length binding");
+        return stage->getParams().operation;
+    };
+    const auto &read = node(normalized);
+    const auto *hc = std::get_if<Primitive::HCRead>(&primitive(read));
+    const auto *bottleneck = std::get_if<Head>(&primitive(node(queryBottleneck)));
+    require(hc && !hc->head && hc->gain && hc->post && hc->comb && !hc->mixed && read.dependencies.size() == 1 &&
+        bottleneck && bottleneck->heads == 1 && bottleneck->normalize && bottleneck->rope.ropeDim == 0 &&
+        graph.hasDependency(queryA.name(), normalized.name()) && graph.hasDependency(queryBottleneck.name(), queryA.name()) &&
+        graph.hasDependency(queryB.name(), queryBottleneck.name()),
+        "DeepSeek-V4 ingress workspace declaration lacks the original HC/Q projection cut");
+    const auto projection = [&](const GraphNodeRef &ref) {
+        const auto *gemm = dynamic_cast<const GEMMStage *>(node(ref).stage.get());
+        require(gemm != nullptr, "DeepSeek-V4 ingress workspace declaration lacks an original plain projection");
+        return Projection{gemm->getParams()};
+    };
+    const auto mix = projection(composer.ref(read.dependencies.front()));
+    const auto a = projection(queryA), b = projection(queryB);
+    const auto sameView = [](const TensorBase *tensor, const std::optional<BufferId> &id, Qwen4ExpFloatBinding binding) {
+        return tensor == binding.tensor && id == binding.buffer && !binding.byteOffset;
+    };
+    require(sameView(dynamic_cast<const TensorBase *>(mix.A), mix.a_buffer_id, hc->trunk) &&
+        sameView(dynamic_cast<const TensorBase *>(mix.C), mix.c_buffer_id, hc->mixes) &&
+        mix.k == hc->hc * hc->hidden && mix.n == (2 + hc->hc) * hc->hc &&
+        sameView(dynamic_cast<const TensorBase *>(a.A), a.a_buffer_id, hc->output) && a.k == hc->hidden &&
+        sameView(dynamic_cast<const TensorBase *>(a.C), a.c_buffer_id, bottleneck->data) && a.n == bottleneck->headDim &&
+        sameView(dynamic_cast<const TensorBase *>(b.A), b.a_buffer_id, bottleneck->data),
+        "DeepSeek-V4 ingress workspace declaration lost original HC/Q operand roots or widths");
+    const auto bytes = ingressSplitBytes(device, deepSeekV4QueryPrefillPolicy(PostAttentionBoundary::LocalIntermediateShard),
+        capacity, mix, a, b);
+    if (bytes)
+    {
+        GraphComposer mutator(graph);
+        const auto quote = mutator.add({.name = queryB.name() + "_ingress_split_workspace",
+            .stage = std::make_unique<IngressWorkspaceDeclaration>(device, bytes), .device = device});
+        graph.addDependency(queryB.name(), quote.name());
+    }
 }
 
 /** @brief Authenticate graph roles and contract the exact original projection region. */

@@ -25,7 +25,7 @@ namespace llaminar2::deepseek4
         DeviceRowRange rows;
         const std::int32_t *positions;
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid; ///< Present only in the declared dense TP layer.
-        /// Q_B arithmetic; the graph owner selects the FP64 policy only for device-only (non-hosted) forwards.
+        /// Ingress arithmetic selected by the graph owner from the admitted boundary family.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
         /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
         [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
@@ -88,6 +88,13 @@ namespace llaminar2::deepseek4
      * @throws std::invalid_argument If the graph contains a wrong stage, operand or external edge.
      */
     void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, DecodeIngressRegion region);
+
+    /** @brief Quote Hopper dense TP ingress from the non-executable maximum prefill declaration.
+     * Its existing permanent request-length owner is authenticated structurally;
+     * no count value is read and no executable chunk is constructed.
+     */
+    void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardInput &declaration,
+        GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB);
 
     /** @brief Contract the verifier projections only, leaving pending-bank writers independent. */
     void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region);

@@ -27,11 +27,12 @@
 
 namespace llaminar2::deepseek4
 {
-    /** @brief Arithmetic of the counted prefill ingress query (Q_B) projection wave. */
+    /** @brief Graph owner's arithmetic policy for the prefill ingress projection waves. */
     enum class PrefillQueryArithmetic : std::uint8_t
     {
         OriginalFP32,             ///< Original resident FP32 chain (hosted lane, draft, verifier, decode).
-        CountedHopperFixedKDouble ///< FP64 fixed-K wide tile; device-only counted sm_90 prefill only.
+        CountedHopperFixedKDouble, ///< FP64 fixed-K query tile; counted single-participant Hopper.
+        CountedDenseTensorParallel ///< Split ingress on Hopper, original waves on other architectures.
     };
 
     /** @brief Participant-local post-attention boundary kind of one DeepSeek-V4 layer. */
@@ -63,7 +64,8 @@ namespace llaminar2::deepseek4
         CountedHopperFixedKDouble,
         CountedHopperSplitOutput, ///< Dedicated BF16 Wo stage, high K32 / low terms K64.
         PreparedGeneralChain,  ///< Base-FFN prepared GEMM chain (no packed DSV4 post program).
-        ExactVerifierTriplet   ///< Exact-verifier native triplet (FP32 kept).
+        ExactVerifierTriplet,  ///< Exact-verifier native triplet (FP32 kept).
+        CountedHopperSplitIngress ///< All dense ingress roles; FP32 HC uses three B terms.
     };
 
     /** @brief The one SM predicate of the counted fixed-K Hopper family. */
@@ -103,18 +105,22 @@ namespace llaminar2::deepseek4
             deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
     }
 
-    /**
-     * @brief Hosted-boundary policy for the graph-owner enum (C1a).
-     * @param hosted_boundary Colocated-CPU ticket of this forward.
-     * @return OriginalFP32 for the hosted lane; CountedHopperFixedKDouble otherwise.
-     * The SM decision is deliberately absent: DeepSeekV4Graph.cpp:875 reads no
-     * hardware metadata (round-2 condition h); the SM gate stays at Ingress.inc:340,
-     * which calls @ref deepSeekV4QueryFixedKSelected with the enum.
-     */
-    constexpr PrefillQueryArithmetic deepSeekV4QueryPrefillPolicy(bool hosted_boundary)
+    /** @brief Graph-owner policy, also used by the pre-lookup identity resolver. */
+    constexpr PrefillQueryArithmetic deepSeekV4QueryPrefillPolicy(PostAttentionBoundary boundary)
     {
-        return hosted_boundary ? PrefillQueryArithmetic::OriginalFP32
-                               : PrefillQueryArithmetic::CountedHopperFixedKDouble;
+        switch (boundary)
+        {
+        case PostAttentionBoundary::ColocatedCPU: return PrefillQueryArithmetic::OriginalFP32;
+        case PostAttentionBoundary::LocalIntermediateShard: return PrefillQueryArithmetic::CountedDenseTensorParallel;
+        default: return PrefillQueryArithmetic::CountedHopperFixedKDouble;
+        }
+    }
+
+    /** @brief One architecture-family decision shared by cold admission, PMA and M15. */
+    constexpr bool deepSeekV4SplitIngressSelected(PrefillQueryArithmetic arithmetic, int sm_major, int sm_minor)
+    {
+        return arithmetic == PrefillQueryArithmetic::CountedDenseTensorParallel &&
+            deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
     }
 
     /** @brief Typed facts the resolver needs; every field is available before the first lookup. */
@@ -166,9 +172,10 @@ namespace llaminar2::deepseek4
     {
         if (f.row_authority != DeepSeekV4PrefillRowAuthority::CountedMainPrefill)
             return DeepSeekV4PrefillMember::OriginalFP32;
-        return deepSeekV4QueryFixedKSelected(
-                   deepSeekV4QueryPrefillPolicy(f.boundary == PostAttentionBoundary::ColocatedCPU),
-                   f.sm_major, f.sm_minor)
+        const auto policy = deepSeekV4QueryPrefillPolicy(f.boundary);
+        if (deepSeekV4SplitIngressSelected(policy, f.sm_major, f.sm_minor))
+            return DeepSeekV4PrefillMember::CountedHopperSplitIngress;
+        return deepSeekV4QueryFixedKSelected(policy, f.sm_major, f.sm_minor)
             ? DeepSeekV4PrefillMember::CountedHopperFixedKDouble
             : DeepSeekV4PrefillMember::OriginalFP32;
     }
@@ -203,6 +210,10 @@ namespace llaminar2::deepseek4
     constexpr std::string_view deepSeekV4PrefillQueryValue(
         const DeepSeekV4PrefillMember member, bool hosted_boundary)
     {
+        // Preserve the historical field name for stable unaffected families.
+        // This member authenticates every ingress role, including the query.
+        if (member == DeepSeekV4PrefillMember::CountedHopperSplitIngress)
+            return {"counted-hopper-ingress-a3-hc-b3-high-k32-rest-k64-ordered-f64-v3"};
         if (member == DeepSeekV4PrefillMember::CountedHopperFixedKDouble)
             return {"counted-hopper-bf16-fixed-k64-fp64-v2"};
         return hosted_boundary ? std::string_view{"original-fp32-colocated-cpu-family-v2"}
@@ -221,6 +232,7 @@ namespace llaminar2::deepseek4
             value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::OriginalFP32, true) ||
             value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::OriginalFP32, false) ||
             value == deepSeekV4PrefillQueryValue(DeepSeekV4PrefillMember::CountedHopperFixedKDouble, false) ||
+            value == deepSeekV4PrefillQueryValue(DeepSeekV4PrefillMember::CountedHopperSplitIngress, false) ||
             value == deepSeekV4PrefillQueryValue(DeepSeekV4PrefillMember::OriginalFP32, true) ||
             value == deepSeekV4PrefillQueryValue(DeepSeekV4PrefillMember::OriginalFP32, false) ||
             value.rfind("mixed-v2:", 0) == 0;

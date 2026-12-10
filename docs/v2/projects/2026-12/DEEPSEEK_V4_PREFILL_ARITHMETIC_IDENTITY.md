@@ -374,6 +374,21 @@ ordered mixed-SM roster encoding is unchanged. Dedicated v2 and v3 pages do
 not share a prefix key, even if a particular prompt happens to produce the
 same terminal word.
 
+### Counted dense TP Hopper ingress member (N11)
+
+The existing query field names the whole ingress member for this topology:
+`counted-hopper-ingress-a3-hc-b3-high-k32-rest-k64-ordered-f64-v3`. All original
+FP32 activation waves split into three BF16 terms. The HC mix retains three
+terms of its original FP32 weight; the other dense roles use their native
+BF16 weights. Between the original FP32 publications the dot products use
+ascending K64 groups, ascending B term, then high A K32 twice and middle/low
+A at K64, folding to one binary64 carry. This identity is distinct from the
+old query-only member even when individual words happen to match. The same
+graph-boundary and SM predicates govern PMA admission, the executable
+member, and resolution before lookup. Non-Hopper CUDA, single-participant
+and hosted ingress, exact verifier, draft, decode, and the output/shared
+fields retain their prior arithmetic families.
+
 The Hopper kernel uses a separate `sm_90a` code object (CUDA 13 and CUTLASS),
 64×256×64 tiles, and 112 KiB opt-in dynamic shared memory. Admission fails
 if a Hopper BF16 pair cannot load this code or its exact resource budget;
