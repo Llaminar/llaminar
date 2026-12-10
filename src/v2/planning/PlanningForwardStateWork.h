@@ -19,6 +19,7 @@ namespace llaminar2
 {
     class PlanningModelMetadata;
     struct DevicePlanConfig;
+    struct MTPRuntimeConfig;
 
     /** @brief One nonempty main-forward invocation, possibly at the mean decode context. */
     class PlanningForwardInvocation final
@@ -89,6 +90,18 @@ namespace llaminar2
     std::vector<PlanningLayerStateWork> compilePlanningForwardStateWork(
         const PlanningModelMetadata &model, const DevicePlanConfig &device,
         PlanningMainForwardPhase phase, const PlanningForwardInvocation &invocation);
+
+    /**
+     * @brief Project one M=1 MTP draft-hop state work on a tail continuation participant.
+     * @param model Immutable GGUF metadata with predictor layers [main_layers, total_layers).
+     * @param device Canonical admitted tail-stage continuation participant.
+     * @param mtp Frozen MTP policy governing sidecar dense replication vs TP sharding.
+     * @param preceding_context Live context length before the draft step.
+     * @return One state entry per predictor layer; empty for non-continuation or models without predictors.
+     */
+    std::vector<PlanningLayerStateWork> compilePlanningMTPDraftHopStateWork(
+        const PlanningModelMetadata &model, const DevicePlanConfig &device,
+        const MTPRuntimeConfig &mtp, double preceding_context);
 
     /**
      * @brief Price one state family using qualified FP32 and streaming proxies.

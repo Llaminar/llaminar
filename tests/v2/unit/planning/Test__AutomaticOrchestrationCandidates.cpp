@@ -1867,3 +1867,122 @@ TEST(AutomaticOrchestrationCandidates, ExactDeviceCountsHomogeneousGPUPipelineAd
         EXPECT_EQ(explicit_seen, 0u);
     }
 }
+
+/**
+ * @test Heterogeneous observed-memory pipelines emit deduplicated weighted,
+ *       tail-headroom-adjusted, and symmetric layer splits for arbitrary stage
+ *       counts while preserving exact cardinal splits when memory is unobserved.
+ */
+TEST(AutomaticOrchestrationCandidates, HeterogeneousObservedMemoryEmitsWeightedTailAdjustedAndSymmetricSplits)
+{
+    // 1. Direct weighted apportionment contract across arbitrary K=2,3,5 stages (including huge byte totals).
+    {
+        const std::array<std::uint64_t, 2> mem_weights{
+            4ULL * (32ULL << 30), 2ULL * (24ULL << 30)};
+        EXPECT_EQ(automaticPipelineLayerCountsWeighted(48, mem_weights), (std::vector<int>{35, 13}));
+
+        const std::array<std::uint64_t, 3> three_stage_weights{
+            2ULL * (32ULL << 30), 2ULL * (24ULL << 30), 1ULL * (16ULL << 30)};
+        const auto three = automaticPipelineLayerCountsWeighted(48, three_stage_weights);
+        ASSERT_EQ(three.size(), 3u);
+        EXPECT_EQ(std::accumulate(three.begin(), three.end(), 0), 48);
+        EXPECT_GT(three[0], three[1]);
+        EXPECT_GT(three[1], three[2]);
+        EXPECT_GE(three[2], 1);
+
+        const std::array<std::uint64_t, 5> five_stage_weights{1000, 1, 1, 1, 1};
+        const auto five = automaticPipelineLayerCountsWeighted(8, five_stage_weights);
+        ASSERT_EQ(five.size(), 5u);
+        EXPECT_EQ(std::accumulate(five.begin(), five.end(), 0), 8);
+        for (const int count : five) EXPECT_GE(count, 1);
+    }
+
+    // 2. Heterogeneous 2-stage observed-memory 4x32GiB + 2x24GiB emits cardinal,
+    //    memory-proportional, tail-fixed-adjusted, and symmetric eighth splits;
+    //    every proposal compiles cleanly to contiguous [0, 47] layers.
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    auto inventory = hosts(2);
+    inventory.ranks[0].hostname = inventory.ranks[1].hostname = "shared-host";
+    inventory.ranks[0].node_id = inventory.ranks[1].node_id = 0;
+    inventory.ranks[0].cpu.numa_node = 0;
+    inventory.ranks[1].cpu.numa_node = 1;
+    cards(inventory, 0, DeviceType::CUDA, 2);
+    cards(inventory, 1, DeviceType::ROCm, 4);
+    for (auto &gpu : inventory.ranks[0].gpus)
+    {
+        gpu.native_isa = "sm_86";
+        gpu.compute_units = 82;
+        gpu.memory_bytes = gpu.free_memory_bytes = 24ULL << 30;
+    }
+    for (auto &gpu : inventory.ranks[1].gpus)
+    {
+        gpu.native_isa = "gfx906";
+        gpu.compute_units = 60;
+        gpu.memory_bytes = gpu.free_memory_bytes = 32ULL << 30;
+    }
+
+    auto config = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+    config.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::ROCm, 4}};
+    std::set<std::pair<DeviceType, std::vector<int>>> partitions;
+    visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+        ASSERT_EQ(proposal.strategy, OrchestrationStrategy::PipelineParallel);
+        ASSERT_EQ(proposal.config.pp_stage_definitions.size(), 2u);
+        const auto &stages = proposal.config.pp_stage_definitions;
+        EXPECT_EQ(stages[0].first_layer, 0);
+        EXPECT_EQ(stages[1].first_layer, stages[0].last_layer + 1);
+        EXPECT_EQ(stages[1].last_layer, qfn.mainLayerCount() - 1);
+        const std::vector<int> counts{
+            stages[0].last_layer - stages[0].first_layer + 1,
+            stages[1].last_layer - stages[1].first_layer + 1};
+        DeviceType first_backend = DeviceType::CPU;
+        for (const auto &dom : proposal.config.domain_definitions)
+            if (dom.name == stages[0].domain_name) first_backend = dom.devices.front().device_type;
+        EXPECT_TRUE(partitions.insert({first_backend, counts}).second)
+            << "Duplicate PP partition emitted for same stage order";
+
+        for (int rank = 0; rank < 2; ++rank)
+        {
+            ExecutionPlanBuilder builder;
+            const auto resolved = ResolvedRankOrchestration::resolve(
+                proposal.config, qfn, proposal.membership.inventory(), builder, rank);
+            EXPECT_EQ(resolved.pipelineStages().size(), 1u);
+        }
+    });
+
+    // ROCm->CUDA must include cardinal [32,16], memory-weighted [35,13], and symmetric eighths.
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {32, 16}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {35, 13}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {36, 12}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {24, 24}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {18, 30}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {12, 36}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {6, 42}}));
+    // CUDA->ROCm must likewise include both cardinal [16,32] and memory-weighted [13,35].
+    EXPECT_TRUE(partitions.contains({DeviceType::CUDA, {16, 32}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::CUDA, {13, 35}}));
+
+    // 3. Three-stage heterogeneous memory-weighted PP emits both cardinal and memory splits.
+    auto three_rank = hosts(3);
+    cards(three_rank, 0, DeviceType::CUDA, 2);
+    cards(three_rank, 1, DeviceType::ROCm, 2);
+    cards(three_rank, 2, DeviceType::CUDA, 2);
+    for (auto &gpu : three_rank.ranks[0].gpus) gpu.memory_bytes = gpu.free_memory_bytes = 48ULL << 30;
+    for (auto &gpu : three_rank.ranks[1].gpus) gpu.memory_bytes = gpu.free_memory_bytes = 24ULL << 30;
+    for (auto &gpu : three_rank.ranks[2].gpus) gpu.memory_bytes = gpu.free_memory_bytes = 12ULL << 30;
+    auto three_cfg = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+    three_cfg.automatic_planning.device_counts = {{DeviceType::CUDA, 4}, {DeviceType::ROCm, 2}};
+    three_cfg.automatic_planning.pipeline_stage_widths = std::vector<int>{2, 2, 2};
+    bool saw_non_equal_three_stage = false;
+    visitAutomaticOrchestrationCandidates(three_cfg, qfn, three_rank, [&](const auto &proposal) {
+        if (proposal.config.pp_stage_definitions.size() != 3u) return;
+        const int c0 = proposal.config.pp_stage_definitions[0].last_layer - proposal.config.pp_stage_definitions[0].first_layer + 1;
+        const int c1 = proposal.config.pp_stage_definitions[1].last_layer - proposal.config.pp_stage_definitions[1].first_layer + 1;
+        const int c2 = proposal.config.pp_stage_definitions[2].last_layer - proposal.config.pp_stage_definitions[2].first_layer + 1;
+        EXPECT_EQ(c0 + c1 + c2, 48);
+        if (c0 != c1 || c1 != c2) saw_non_equal_three_stage = true;
+    });
+    EXPECT_TRUE(saw_non_equal_three_stage);
+}

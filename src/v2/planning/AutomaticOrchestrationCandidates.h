@@ -12,6 +12,7 @@
 
 #include "config/OrchestrationConfig.h"
 #include "planning/ExecutionRankMembership.h"
+#include <cstdint>
 #include <functional>
 #include <span>
 
@@ -30,6 +31,20 @@ namespace llaminar2
      * explicit manually authored intervals retain their existing semantics.
      */
     std::vector<int> automaticPipelineLayerCounts(int main_layers,std::span<const int> stage_widths);
+
+    /**
+     * @brief Assign positive contiguous main-layer counts proportionally to positive 64-bit stage weights.
+     * @param main_layers Exact main-model count; appended predictors remain final-stage-owned.
+     * @param stage_weights Positive per-stage capacity or resource weights in semantic pipeline order.
+     * @return One deterministic proportional partition using exact 128-bit deficit ties.
+     * @throws std::invalid_argument for empty/nonpositive geometry or more stages than main layers.
+     *
+     * Generalizes @ref automaticPipelineLayerCounts from device cardinalities to
+     * observed per-stage memory capacities (and tail-overhead-adjusted capacities)
+     * without floating rounding or backend-specific heuristics.
+     */
+    std::vector<int> automaticPipelineLayerCountsWeighted(
+        int main_layers, std::span<const std::uint64_t> stage_weights);
 
     /**
      * @brief One complete placement proposal in its selected rank namespace.

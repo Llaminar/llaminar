@@ -56,6 +56,160 @@ namespace llaminar2
                 std::find(device.additional_weight_sets.begin(), device.additional_weight_sets.end(),
                     AdditionalPersistentWeightSet::ReplicatedDenseDecode) != device.additional_weight_sets.end());
         }
+
+        /** @return Exact Hypergeometric(E, n, K) CDF P(X < m) computed stably in log-space. */
+        double hypergeomCdfLess(int E, int n, int K, int m) noexcept
+        {
+            if (m <= 0) return 0.0;
+            if (m > K || m > n) return 1.0;
+            const int upper = std::min({m - 1, K, n});
+            const int lower = std::max(0, K - (E - n));
+            if (upper < lower) return 0.0;
+            const double log_denom = std::lgamma(E + 1.0) - std::lgamma(K + 1.0) - std::lgamma(E - K + 1.0);
+            double sum = 0.0;
+            for (int k = lower; k <= upper; ++k)
+            {
+                const double log_p =
+                    (std::lgamma(n + 1.0) - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0)) +
+                    (std::lgamma(E - n + 1.0) - std::lgamma(K - k + 1.0) - std::lgamma(E - n - (K - k) + 1.0)) -
+                    log_denom;
+                sum += std::exp(log_p);
+            }
+            return std::clamp(sum, 0.0, 1.0);
+        }
+
+        /** @return Exact Binomial(n, p) CDF P(X < m) computed stably in log-space. */
+        double binomCdfLess(int n, double p, int m) noexcept
+        {
+            if (m <= 0) return 0.0;
+            if (m > n) return 1.0;
+            if (p <= 0.0) return 1.0;
+            if (p >= 1.0) return 0.0;
+            const double log_p = std::log(p);
+            const double log_q = std::log1p(-p);
+            const double lg_n = std::lgamma(n + 1.0);
+            double sum = 0.0;
+            for (int k = 0; k < m; ++k)
+            {
+                const double log_term = lg_n - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0) +
+                    k * log_p + (n - k) * log_q;
+                sum += std::exp(log_term);
+            }
+            return std::clamp(sum, 0.0, 1.0);
+        }
+    }
+
+    PlanningExpertWorkExpectation planningApportionedTierMaxExpectation(
+        int model_experts, int top_k,
+        std::span<const int> owner_expert_counts, size_t token_rows)
+    {
+        if (model_experts <= 0 || top_k <= 0 || top_k > model_experts)
+            throw std::invalid_argument("Apportioned tier expectation requires valid router population and top-k");
+        if (token_rows == 0 || owner_expert_counts.empty()) return {0.0, 0.0};
+        std::vector<int> active;
+        active.reserve(owner_expert_counts.size());
+        int max_owned = 0;
+        for (const int count : owner_expert_counts)
+        {
+            if (count < 0 || count > model_experts)
+                throw std::invalid_argument("Apportioned owner expert count is outside [0, E]");
+            if (count > 0)
+            {
+                active.push_back(count);
+                max_owned = std::max(max_owned, count);
+            }
+        }
+        if (active.empty()) return {0.0, 0.0};
+        const auto single_max = PlanningExpertExecutionShare(PlanningExpertExecution::OwnedExperts, max_owned)
+            .uniformExpectation(model_experts, top_k, token_rows);
+        if (active.size() == 1u) return single_max;
+
+        const double E = static_cast<double>(model_experts);
+        const double K = static_cast<double>(top_k);
+        const double M = static_cast<double>(token_rows);
+        const double total_trials = M * K;
+        double emax_rows = 0.0;
+        if (token_rows == 1u)
+        {
+            // Exact per-token hypergeometric marginals; negative association
+            // guarantees sum_{m=1..K} (1 - prod_i P(X_i < m)) <= E[max_i X_i].
+            for (int m = 1; m <= top_k; ++m)
+            {
+                double prod = 1.0;
+                for (const int ni : active) prod *= hypergeomCdfLess(model_experts, ni, top_k, m);
+                const double p_ge = 1.0 - prod;
+                if (p_ge <= 0.0) break;
+                emax_rows += p_ge;
+            }
+            emax_rows = std::max(single_max.routed_rows, std::min(K, emax_rows));
+            return {emax_rows, std::min(static_cast<double>(max_owned), emax_rows)};
+        }
+        if (total_trials <= 128.0)
+        {
+            const int n_trials = static_cast<int>(token_rows * static_cast<size_t>(top_k));
+            for (int m = 1; m <= n_trials; ++m)
+            {
+                double prod = 1.0;
+                for (const int ni : active) prod *= binomCdfLess(n_trials, static_cast<double>(ni) / E, m);
+                const double p_ge = 1.0 - prod;
+                if (p_ge < 1e-12) break;
+                emax_rows += p_ge;
+            }
+        }
+        else
+        {
+            // Deterministic 64-point Normal-CDF tail integral using exact per-token
+            // hypergeometric variance across M independent tokens.
+            constexpr int kSteps = 64;
+            const double fpc = model_experts > 1 ? (E - K) / (E - 1.0) : 0.0;
+            std::vector<double> mus(active.size()), sigs(active.size());
+            double max_mu = 0.0, max_sig = 0.0;
+            for (size_t i = 0; i < active.size(); ++i)
+            {
+                const double p = static_cast<double>(active[i]) / E;
+                mus[i] = total_trials * p;
+                sigs[i] = std::sqrt(std::max(1e-12, total_trials * p * (1.0 - p) * fpc));
+                max_mu = std::max(max_mu, mus[i]);
+                max_sig = std::max(max_sig, sigs[i]);
+            }
+            const double lo = std::max(0.0, max_mu - 6.0 * max_sig);
+            const double hi = std::min(total_trials, max_mu + 6.0 * max_sig);
+            if (hi <= lo) emax_rows = max_mu;
+            else
+            {
+                const double dx = (hi - lo) / kSteps;
+                const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
+                double acc = lo;
+                for (int s = 0; s < kSteps; ++s)
+                {
+                    const double x = lo + (s + 0.5) * dx;
+                    double prod = 1.0;
+                    for (size_t i = 0; i < active.size(); ++i)
+                        prod *= 0.5 * (1.0 + std::erf((x - mus[i]) / sigs[i] * inv_sqrt2));
+                    acc += (1.0 - prod) * dx;
+                }
+                emax_rows = acc;
+            }
+        }
+        emax_rows = std::max(single_max.routed_rows, std::min(total_trials, emax_rows));
+        const double distinct = max_owned == 1
+            ? std::min(1.0, emax_rows)
+            : -static_cast<double>(max_owned) * std::expm1(emax_rows * std::log1p(-1.0 / static_cast<double>(max_owned)));
+        const double emax_nonempty = std::clamp(distinct, single_max.nonempty_experts,
+            std::min(static_cast<double>(max_owned), emax_rows));
+        return {emax_rows, emax_nonempty};
+    }
+
+    double planningMTPDraftHopsPerToken(const MTPRuntimeConfig &mtp) noexcept
+    {
+        if (!mtp.enabled) return 0.0;
+        if (mtp.depth_policy.mode == MTPDepthPolicyMode::Fixed)
+            return static_cast<double>(std::max(1, mtp.draft_tokens));
+        if (mtp.depth_policy.initial_depth > 0)
+            return static_cast<double>(mtp.depth_policy.initial_depth);
+        const int lo = std::max(1, mtp.depth_policy.min_depth);
+        const int hi = std::max(lo, resolveMTPMaximumExecutionDraftDepth(mtp));
+        return std::sqrt(static_cast<double>(lo) * static_cast<double>(hi));
     }
 
     struct PlanningRequestCostModel::InvocationCost
@@ -288,8 +442,8 @@ namespace llaminar2
                             seconds += scalarSeconds(participant.discovery_rank, participant.device, count,
                                 6.0 * count * shape.rows, 3.0 * sizeof(float) * count * shape.rows);
                         if (weight.role == WeightRole::LMHead)
-                            seconds += scalarSeconds(participant.discovery_rank, participant.device, 1,
-                                5.0 * profile.vocab_size, 3.0 * sizeof(float) * profile.vocab_size);
+                            seconds += scalarSeconds(participant.discovery_rank, participant.device, count,
+                                5.0 * count * profile.vocab_size, 3.0 * sizeof(float) * count * profile.vocab_size);
                     }
                     else if constexpr (std::is_same_v<Operation, PlanningEmbeddingWeight>)
                     {
@@ -557,6 +711,49 @@ namespace llaminar2
                 });
                 if (embedding_sharded) result.communication += reduction(continuation);
             }
+            // For disjoint whole-expert (Apportioned / GateUpOwnedDownColumns) tiers
+            // with P >= 2 participants behind this layer join, replace the Jensen-
+            // violating max_i E[X_i] mean with the Dubhashi-Ranjan negative-
+            // association lower bound on E[max_i X_i]. TensorSharded and Replicated
+            // cohorts execute identical top-k routes per participant (zero skew).
+            std::map<int, std::vector<size_t>> apportioned_tiers;
+            for (size_t index = 0; index < work.size(); ++index)
+            {
+                if (work[index].first_layer > layer || work[index].last_layer < layer) continue;
+                const auto *expert = local[index].routed[layer];
+                if (!expert || expert->shard_work || expert->execution_shares.size() != 1u ||
+                    expert->execution_shares.front().execution() != PlanningExpertExecution::OwnedExperts)
+                    continue;
+                apportioned_tiers[expert->execution_shares.front().tierIndex()].push_back(index);
+            }
+            for (const auto &[tier, members] : apportioned_tiers)
+            {
+                if (members.size() < 2u) continue;
+                std::vector<int> counts;
+                counts.reserve(members.size());
+                int max_owned = 0;
+                for (const size_t idx : members)
+                {
+                    const int c = local[idx].routed[layer]->execution_shares.front().experts();
+                    counts.push_back(c);
+                    max_owned = std::max(max_owned, c);
+                }
+                if (max_owned <= 0) continue;
+                const auto &sample_expert = *local[members.front()].routed[layer];
+                const auto barrier = planningApportionedTierMaxExpectation(
+                    sample_expert.expert_count, sample_expert.routes_per_token, counts, static_cast<size_t>(rows));
+                for (const size_t idx : members)
+                {
+                    if (local[idx].routed[layer]->execution_shares.front().experts() != max_owned) continue;
+                    const double barrier_seconds = medianSeconds(work[idx].discovery_rank, work[idx].device,
+                        [&](int observed_rank, DeviceId observed) {
+                            return weights_.expertSecondsForExpectation(observed_rank, observed,
+                                *local[idx].routed[layer], static_cast<size_t>(rows), barrier);
+                        });
+                    experts.push_back(barrier_seconds);
+                }
+                result.qualifications.insert("apportioned whole-expert tiers price Dubhashi-Ranjan negative-association barrier makespan E[max_i X_i]");
+            }
             result.compute += planningIndependentSeconds(ordinary) + planningIndependentSeconds(experts);
             result.communication += reduction(tp); // Attention row-parallel join.
             // Recover each original cohort in the reduction order admitted for
@@ -675,6 +872,347 @@ namespace llaminar2
         return result;
     }
 
+    PlanningRequestCostModel::InvocationCost PlanningRequestCostModel::mtpDraftHopInvocation(
+        const AdmittedOrchestrationCandidate &candidate, double context) const
+    {
+        InvocationCost result;
+        const auto &profile = model_.memoryProfile();
+        const int main_layers = model_.mainLayerCount();
+        const int total_layers = profile.totalLayerCount();
+        if (total_layers <= main_layers) return result;
+
+        const auto work = compilePlanningMTPDraftHopWork(model_, candidate);
+        const auto &devices = candidate.devicePlans();
+        if (work.size() != devices.size()) throw std::logic_error("MTP draft-hop work lost participant identity");
+        const int predictor_layers = total_layers - main_layers;
+        constexpr int rows = 1;
+        const auto &mtp = candidate.config().mtp;
+        const bool sidecar_replicated =
+            mtp.sidecar_dense_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant;
+
+        struct ParticipantCost
+        {
+            double terminal = 0;
+            std::vector<double> ordinary, experts;
+            std::vector<const PlanningRoutedExpertWeightWork *> routed;
+        };
+        std::vector<ParticipantCost> local(work.size());
+        for (size_t index = 0; index < work.size(); ++index)
+        {
+            const auto &participant = work[index];
+            auto &cost = local[index];
+            cost.ordinary.resize(predictor_layers);
+            cost.experts.resize(predictor_layers);
+            cost.routed.resize(predictor_layers);
+            if (participant.ordinary.empty() && participant.routed.empty()) continue;
+
+            for (const auto &operation : participant.ordinary)
+                std::visit([&](const auto &value) {
+                    using Operation = std::decay_t<decltype(value)>;
+                    const auto &weight = value.weight;
+                    const int count = planningWeightInvocationRows(weight.role, rows);
+                    double seconds = 0;
+                    if constexpr (std::is_same_v<Operation, PlanningUnclassifiedWeight>)
+                        throw std::invalid_argument("Unclassified MTP draft-hop work: " + weight.source_name);
+                    else if constexpr (std::is_same_v<Operation, PlanningProjectionWeight> ||
+                                       std::is_same_v<Operation, PlanningRouterWeight>)
+                    {
+                        seconds = medianSeconds(participant.discovery_rank, participant.device,
+                            [&](int observed_rank, DeviceId observed) {
+                                return weights_.projectionSeconds(observed_rank, observed, weight, count);
+                            });
+                        const auto &shape = *weight.geometry.matrix();
+                        if constexpr (std::is_same_v<Operation, PlanningRouterWeight>)
+                        {
+                            seconds += scalarSeconds(participant.discovery_rank, participant.device, count,
+                                double(count) * shape.rows * (5 + profile.expert_used_count),
+                                sizeof(float) * double(count) * (shape.rows + 2 * profile.expert_used_count));
+                        }
+                        if (weight.role == WeightRole::FFNGate || weight.role == WeightRole::SharedExpertGate)
+                            seconds += scalarSeconds(participant.discovery_rank, participant.device, count,
+                                6.0 * count * shape.rows, 3.0 * sizeof(float) * count * shape.rows);
+                        if (weight.role == WeightRole::LMHead)
+                            seconds += scalarSeconds(participant.discovery_rank, participant.device, count,
+                                5.0 * count * profile.vocab_size, 3.0 * sizeof(float) * count * profile.vocab_size);
+                    }
+                    else if constexpr (std::is_same_v<Operation, PlanningEmbeddingWeight>)
+                    {
+                        const auto &shape = weight.geometry.matrix();
+                        if (!shape || !shape->rows) throw std::invalid_argument("MTP embedding work lacks table geometry");
+                        const double share = double(shape->rows) / profile.vocab_size;
+                        seconds = scalarSeconds(participant.discovery_rank, participant.device, count,
+                            2.0 * count * shape->columns * share,
+                            count * (parameterBytes(weight) / shape->rows * share + sizeof(float) * profile.d_model));
+                    }
+                    else
+                    {
+                        const double elements = weight.geometry.elements();
+                        const bool extension_norm = weight.role == WeightRole::HyperConnectionNorm ||
+                            weight.role == WeightRole::SparseIndexerNorm || weight.role == WeightRole::PerLayerEmbeddingNorm;
+                        const bool norm = extension_norm || weight.role == WeightRole::Norm || weight.role == WeightRole::OutputNorm;
+                        double coordinates = extension_norm ? elements : norm ? std::max(elements, double(profile.d_model)) : elements;
+                        if (weight.role == WeightRole::SparseIndexerNorm && profile.flash_next)
+                            coordinates *= weight.source_name.ends_with(".indexer.q_norm.weight")
+                                ? profile.flash_next->indexer_query_heads : profile.flash_next->indexer_key_heads;
+                        const double operations = weight.role == WeightRole::GDNSsmParam ? 0 :
+                            count * coordinates * (norm ? 8.0 :
+                                weight.role == WeightRole::SharedExpertInputGate || weight.role == WeightRole::PerLayerEmbeddingConvolution ? 2.0 : 1.0);
+                        seconds = scalarSeconds(participant.discovery_rank, participant.device, count, operations,
+                            parameterBytes(weight) + 2.0 * sizeof(float) * count * coordinates);
+                    }
+                    if (weight.layer < 0) cost.terminal += seconds;
+                    else
+                    {
+                        const int offset = weight.layer - main_layers;
+                        if (offset < 0 || offset >= predictor_layers)
+                            throw std::invalid_argument("MTP draft-hop operation outside predictor layers");
+                        cost.ordinary[offset] += seconds;
+                    }
+                }, operation);
+
+            if (!participant.ordinary.empty())
+            {
+                for (const auto &state : compilePlanningMTPDraftHopStateWork(model_, devices[index], mtp, context))
+                {
+                    const int offset = state.layer - main_layers;
+                    if (offset < 0 || offset >= predictor_layers) continue;
+                    cost.ordinary[offset] += medianSeconds(participant.discovery_rank, participant.device,
+                        [&](int observed_rank, DeviceId observed) {
+                            const auto &fp32 = std::get<PlanningFP32ArithmeticObservations>(
+                                arithmetic_.serviceFor(observed_rank, observed).observation);
+                            const auto &memory = std::get<PlanningMemoryBandwidthObservation>(
+                                weights_.streamingEvidence().serviceFor(observed_rank, observed).observation);
+                            return planningStateServiceSeconds(state, fp32, memory);
+                        });
+                    cost.ordinary[offset] += scalarSeconds(participant.discovery_rank, participant.device, rows,
+                        2.0 * rows * profile.d_model, 6.0 * sizeof(float) * rows * profile.d_model);
+                }
+            }
+            for (const auto &expert : participant.routed)
+            {
+                const int offset = expert.layer - main_layers;
+                if (offset < 0 || offset >= predictor_layers) continue;
+                cost.experts[offset] = medianSeconds(participant.discovery_rank, participant.device,
+                    [&](int observed_rank, DeviceId observed) {
+                        return weights_.expertSeconds(observed_rank, observed, expert, rows);
+                    });
+                cost.routed[offset] = &expert;
+            }
+        }
+
+        const auto exchange = [&](size_t source, size_t target, size_t outgoing, size_t incoming, bool mapped) {
+            const auto &a = work[source];
+            const auto &b = work[target];
+            if (a.discovery_rank == b.discovery_rank && a.device == b.device) return 0.0;
+            const auto topology = inventory_.connectionBetweenRanks(a.discovery_rank, b.discovery_rank);
+            const bool same_node = topology.locality() != RankConnectionLocality::CrossNode;
+            if (!mapped && a.discovery_rank == b.discovery_rank && a.device.is_gpu() && b.device.type == a.device.type)
+            {
+                return communication_.physicalPeerTransfer(a.discovery_rank, a.device, b.device, outgoing).seconds +
+                    communication_.physicalPeerTransfer(a.discovery_rank, b.device, a.device, incoming).seconds;
+            }
+            double seconds = 0;
+            const auto staging = [&](const auto &gpu, int pages, MappedTransferDirection direction, size_t bytes) {
+                return communication_.hostTransfer(gpu.discovery_rank, gpu.device, pages,
+                    mapped && same_node ? PlanningHostTransferMechanism::MappedKernel : PlanningHostTransferMechanism::DMA,
+                    direction, bytes).seconds;
+            };
+            if (mapped && same_node)
+            {
+                if (a.device.is_gpu())
+                {
+                    seconds += staging(a, b.discovery_rank, MappedTransferDirection::DeviceToHost, outgoing);
+                    seconds += staging(a, a.discovery_rank, MappedTransferDirection::HostToDevice, incoming);
+                }
+                if (b.device.is_gpu())
+                {
+                    seconds += staging(b, b.discovery_rank, MappedTransferDirection::HostToDevice, outgoing);
+                    seconds += staging(b, a.discovery_rank, MappedTransferDirection::DeviceToHost, incoming);
+                }
+                if (a.device.is_cpu()) seconds += weights_.memorySeconds(a.discovery_rank, a.device, double(outgoing) + incoming);
+                if (b.device.is_cpu()) seconds += weights_.memorySeconds(b.discovery_rank, b.device, double(outgoing) + incoming);
+            }
+            else
+            {
+                if (a.discovery_rank != b.discovery_rank)
+                    seconds += communication_.mpiExchange({a.discovery_rank, b.discovery_rank, outgoing, incoming}).seconds;
+                if (a.device.is_gpu())
+                {
+                    seconds += staging(a, a.discovery_rank, MappedTransferDirection::DeviceToHost, outgoing);
+                    seconds += staging(a, a.discovery_rank, MappedTransferDirection::HostToDevice, incoming);
+                }
+                if (b.device.is_gpu())
+                {
+                    seconds += staging(b, b.discovery_rank, MappedTransferDirection::HostToDevice, outgoing);
+                    seconds += staging(b, b.discovery_rank, MappedTransferDirection::DeviceToHost, incoming);
+                }
+            }
+            return seconds;
+        };
+
+        const auto reductionWidth = [&](const std::vector<size_t> &group, int width) {
+            if (group.size() <= 1) return 0.0;
+            const auto &root = work[group.front()];
+            const bool native = root.device.is_gpu() && std::all_of(group.begin(), group.end(), [&](size_t index) {
+                return work[index].discovery_rank == root.discovery_rank && work[index].device.type == root.device.type;
+            });
+            if (native)
+            {
+                std::vector<DeviceId> endpoints;
+                for (size_t index : group) endpoints.push_back(work[index].device);
+                return communication_.calibratedNativeAllreduce(root.discovery_rank, endpoints,
+                    width, rows, PlanningAllreducePrecision::FP32).seconds;
+            }
+            double seconds = 0;
+            const size_t bytes = payload(double(rows) * width * sizeof(float));
+            for (size_t index = 1; index < group.size(); ++index)
+                seconds += exchange(group.front(), group[index], bytes, bytes, false);
+            return seconds;
+        };
+
+        std::vector<double> terminals;
+        std::vector<size_t> tail_continuation;
+        for (size_t index = 0; index < work.size(); ++index)
+        {
+            terminals.push_back(local[index].terminal);
+            if (!work[index].ordinary.empty() &&
+                devices[index].execution_role == DeviceExecutionMemoryRole::ContinuationGraph)
+                tail_continuation.push_back(index);
+        }
+        result.compute += planningIndependentSeconds(terminals);
+        const bool tail_full_head = !tail_continuation.empty() &&
+            (devices[tail_continuation.front()].mtp_terminal_logits_layout ==
+                 MTPTerminalLogitsLayout::FullVocabularyPerParticipant ||
+             std::find(devices[tail_continuation.front()].additional_weight_sets.begin(),
+                       devices[tail_continuation.front()].additional_weight_sets.end(),
+                       AdditionalPersistentWeightSet::ReplicatedDenseDecode) !=
+                 devices[tail_continuation.front()].additional_weight_sets.end());
+        if (tail_continuation.size() > 1 && !tail_full_head)
+        {
+            // VocabularySharded LMHead argmax runs a compact 2-float (value, index) native allgather.
+            const auto &root = work[tail_continuation.front()];
+            const bool native = root.device.is_gpu() && std::all_of(tail_continuation.begin(), tail_continuation.end(),
+                [&](size_t index) {
+                    return work[index].discovery_rank == root.discovery_rank && work[index].device.type == root.device.type;
+                });
+            if (native)
+            {
+                std::vector<DeviceId> endpoints;
+                for (size_t index : tail_continuation) endpoints.push_back(work[index].device);
+                result.communication += communication_.calibratedNativeAllgather(
+                    root.discovery_rank, endpoints, 2 * sizeof(float)).seconds;
+            }
+            else
+            {
+                result.communication += reductionWidth(tail_continuation, 2);
+            }
+        }
+
+        for (int offset = 0; offset < predictor_layers; ++offset)
+        {
+            const int layer = main_layers + offset;
+            std::optional<size_t> overlay_root;
+            const bool layer_has_routed = std::any_of(local.begin(), local.end(),
+                [offset](const auto &entry) { return entry.routed[offset] != nullptr; });
+            if (layer_has_routed)
+            {
+                if (const auto overlay = candidate.expertLayer(layer))
+                {
+                    const auto &placement = overlay->placement;
+                    const auto bindings = MoEOverlayCapacityAdmission::boundParticipants(placement);
+                    const auto root = std::find_if(bindings.begin(), bindings.end(), [&](const auto &binding) {
+                        return binding.participant_id == placement.continuation_domain_spec.logical_root_participant;
+                    });
+                    if (root != bindings.end())
+                        for (size_t index = 0; index < work.size(); ++index)
+                            if (work[index].execution_rank == root->world_rank && work[index].device == root->device)
+                                overlay_root = index;
+                }
+            }
+            std::vector<size_t> tp;
+            std::vector<double> ordinary, experts;
+            std::map<int, std::vector<size_t>> apportioned_tiers;
+            for (size_t index = 0; index < work.size(); ++index)
+            {
+                if (work[index].first_layer > layer || work[index].last_layer < layer) continue;
+                ordinary.push_back(local[index].ordinary[offset]);
+                experts.push_back(local[index].experts[offset]);
+                if (devices[index].execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+                    !sidecar_replicated && denseSharded(devices[index], PlanningMainForwardPhase::Decode))
+                    tp.push_back(index);
+                const auto *expert = local[index].routed[offset];
+                if (expert && !expert->shard_work && expert->execution_shares.size() == 1u &&
+                    expert->execution_shares.front().execution() == PlanningExpertExecution::OwnedExperts)
+                    apportioned_tiers[expert->execution_shares.front().tierIndex()].push_back(index);
+            }
+            for (const auto &[tier, members] : apportioned_tiers)
+            {
+                if (members.size() < 2u) continue;
+                std::vector<int> counts;
+                int max_owned = 0;
+                for (const size_t idx : members)
+                {
+                    const int c = local[idx].routed[offset]->execution_shares.front().experts();
+                    counts.push_back(c);
+                    max_owned = std::max(max_owned, c);
+                }
+                if (max_owned <= 0) continue;
+                const auto &sample_expert = *local[members.front()].routed[offset];
+                const auto barrier = planningApportionedTierMaxExpectation(
+                    sample_expert.expert_count, sample_expert.routes_per_token, counts, rows);
+                for (const size_t idx : members)
+                {
+                    if (local[idx].routed[offset]->execution_shares.front().experts() != max_owned) continue;
+                    experts.push_back(medianSeconds(work[idx].discovery_rank, work[idx].device,
+                        [&](int observed_rank, DeviceId observed) {
+                            return weights_.expertSecondsForExpectation(observed_rank, observed,
+                                *local[idx].routed[offset], rows, barrier);
+                        }));
+                }
+            }
+            result.compute += planningIndependentSeconds(ordinary) + planningIndependentSeconds(experts);
+            result.communication += reductionWidth(tp, profile.d_model); // Sidecar attention TP join (zero when replicated).
+
+            std::map<int, std::vector<size_t>> shard_groups;
+            for (size_t index = 0; index < local.size(); ++index)
+            {
+                const auto *expert = local[index].routed[offset];
+                if (!expert || !expert->shard_work) continue;
+                const auto &shard = *expert->shard_work;
+                auto [group, inserted] = shard_groups.try_emplace(shard.tier_index,
+                    shard.cohort->participants().size(), local.size());
+                group->second[shard.member] = index;
+            }
+            bool continuation_shards = false;
+            for (const auto &[tier, group] : shard_groups)
+            {
+                if (std::find(group.begin(), group.end(), local.size()) != group.end()) continue;
+                if (devices[group.front()].execution_role == DeviceExecutionMemoryRole::ContinuationGraph)
+                {
+                    result.communication += reductionWidth(group, profile.d_model);
+                    continuation_shards = true;
+                }
+            }
+            if (!continuation_shards)
+                result.communication += reductionWidth(tp, profile.d_model); // Sidecar FFN join.
+
+            for (size_t index = 0; index < work.size(); ++index)
+            {
+                const auto *expert = local[index].routed[offset];
+                if (!overlay_root || !expert || index == *overlay_root ||
+                    devices[index].execution_role != DeviceExecutionMemoryRole::RoutedExpertParticipant) continue;
+                const auto expected = expert->uniformExpectation(rows);
+                const auto entries = static_cast<uint64_t>(std::ceil(expected.routed_rows));
+                const auto unique_rows = std::min<uint64_t>(rows, entries);
+                const auto dispatch = moeOverlayDispatchPayloadBytes(unique_rows, entries, profile.d_model);
+                const auto return_entries = expert->shard_work && expert->shard_work->member != 0 ? 0 : entries;
+                const auto reply = moeOverlayReturnPayloadBytes(return_entries, profile.d_model);
+                result.communication += exchange(*overlay_root, index, payload(dispatch), payload(reply), true);
+            }
+        }
+        return result;
+    }
+
     OrchestrationCostEstimate PlanningRequestCostModel::evaluate(const AdmittedOrchestrationCandidate &candidate,
         const OrchestrationPlanningWorkload &workload) const
     {
@@ -707,13 +1245,30 @@ namespace llaminar2
             prefill.communication += remainder.communication;
             prefill.qualifications.insert(remainder.qualifications.begin(), remainder.qualifications.end());
         }
-        const auto decode = invocation(candidate, PlanningMainForwardPhase::Decode, 1,
-            workload.promptTokens() + 0.5 * (workload.generationTokens() - 1.0));
+        const double mean_decode_context =
+            workload.promptTokens() + 0.5 * (workload.generationTokens() - 1.0);
+        auto decode = invocation(candidate, PlanningMainForwardPhase::Decode, 1, mean_decode_context);
+        const double draft_hops = candidate.config().mtp.enabled && model_.memoryProfile().mtp_layer_count > 0
+            ? planningMTPDraftHopsPerToken(candidate.config().mtp) : 0.0;
+        InvocationCost mtp_hop{};
+        if (draft_hops > 0.0)
+        {
+            mtp_hop = mtpDraftHopInvocation(candidate, mean_decode_context);
+            decode.compute += draft_hops * mtp_hop.compute;
+            decode.communication += draft_hops * mtp_hop.communication;
+            decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
+            decode.qualifications.insert("tail MTP draft-hop cost included (no assumed MTP acceptance)");
+        }
         std::ostringstream evidence;
         evidence << "bounded measured ranking; predictions, not model benchmarks; serial main-forward baseline (no assumed MTP acceptance); "
                  << "prefill_compute_s=" << prefill.compute << "; prefill_interconnect_s=" << prefill.communication
                  << "; mean_decode_compute_s=" << decode.compute << "; mean_decode_interconnect_s=" << decode.communication
-                 << "; admitted_prefill_rows=" << capacity << "; mean-context roofline approximation";
+                 << "; admitted_prefill_rows=" << capacity;
+        if (draft_hops > 0.0)
+            evidence << "; mtp_draft_hops_per_tok=" << draft_hops
+                     << "; mtp_draft_hop_compute_s=" << mtp_hop.compute
+                     << "; mtp_draft_hop_interconnect_s=" << mtp_hop.communication;
+        evidence << "; mean-context roofline approximation";
         prefill.qualifications.insert(decode.qualifications.begin(), decode.qualifications.end());
         for (const auto &qualification : prefill.qualifications) evidence << "; " << qualification;
         return {workload, prefill.seconds(), decode.seconds(), evidence.str()};

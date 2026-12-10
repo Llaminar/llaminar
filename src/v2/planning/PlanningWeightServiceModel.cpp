@@ -66,15 +66,17 @@ namespace llaminar2
         }
     }
 
-    std::vector<PlanningWeightServiceSample> PlanningWeightServiceModel::samples(const PlanningModelMetadata &model)
+    std::vector<PlanningWeightServiceSample> PlanningWeightServiceModel::samples(
+        const PlanningModelMetadata &model, bool include_mtp_predictor)
     {
         const auto &profile = model.memoryProfile();
+        const int layer_limit = include_mtp_predictor ? profile.totalLayerCount() : model.mainLayerCount();
         using Shape = std::pair<size_t, size_t>;
         std::map<std::pair<std::string, FloatingActivationOperandPrecision>, std::map<Shape, Representative>> ordinary;
         std::map<int, std::array<const TensorSizeInfo *, 3>> layers;
         for (const auto &tensor : profile.tensors)
         {
-            if (tensor.layer_index >= model.mainLayerCount()) continue;
+            if (tensor.layer_index >= layer_limit) continue;
             const auto role = inferWeightRole(tensor.name);
             const auto kind = planningOrdinaryWeightKind(role);
             if (isRoutedExpertRole(role))
@@ -158,7 +160,11 @@ namespace llaminar2
         std::optional<AutomaticOrchestrationRequest> request;
         bool separate_host_source = false;
         acceptPlanningCostPreparation(context.mpi(), [&] {
-            selected = samples(context.metadata());
+            const bool include_mtp_predictor =
+                context.metadata().memoryProfile().mtp_layer_count > 0 &&
+                (context.request().mtp.enabled ||
+                 context.request().mtp_activation_policy == MTPActivationPolicy::Automatic);
+            selected = samples(context.metadata(), include_mtp_predictor);
             request = std::get<AutomaticOrchestrationRequest>(resolveOrchestrationIntent(context.request()));
             const auto &policy=context.request().ngram_table_policy;
             const auto &tensors=context.metadata().memoryProfile().tensors;
@@ -333,7 +339,13 @@ namespace llaminar2
     double PlanningWeightServiceModel::expertSeconds(int rank, DeviceId device,
         const PlanningRoutedExpertWeightWork &work, size_t token_rows) const
     {
-        const auto expectation = work.uniformExpectation(token_rows);
+        return expertSecondsForExpectation(rank, device, work, token_rows, work.uniformExpectation(token_rows));
+    }
+
+    double PlanningWeightServiceModel::expertSecondsForExpectation(int rank, DeviceId device,
+        const PlanningRoutedExpertWeightWork &work, size_t token_rows,
+        PlanningExpertWorkExpectation expectation) const
+    {
         if (token_rows == 0 || ((!work.projection_ownership || work.shard_work) && expectation.routed_rows == 0)) return 0;
         if (work.projection_ownership && !device.is_gpu() && !work.shard_work)
             throw std::invalid_argument("Projection-distributed expert service requires its admitted GPU endpoint");
@@ -376,7 +388,11 @@ namespace llaminar2
                     for (const auto &operand : work.gate_up_down)
                     {
                         const auto matrix = work.projectionMatrix(operand.role);
-                        const auto issued = work.projectionExpectation(operand.role, token_rows);
+                        const bool replicated_role = work.projection_ownership->hasMovableProjectionSet() &&
+                            work.projection_ownership->projection(operand.role).residence != MoEProjectionResidence::ExpertOwner;
+                        const auto issued = replicated_role
+                            ? work.projectionExpectation(operand.role, token_rows)
+                            : expectation;
                         if (issued.routed_rows == 0) continue;
                         // The bounded witness timed this exact format triplet,
                         // not three independent projection rates. Attribute its

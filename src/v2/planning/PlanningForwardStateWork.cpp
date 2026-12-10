@@ -12,6 +12,7 @@
 #include "MemoryPlanner.h"
 #include "PlanningModelMetadata.h"
 #include "PersistentStateMemoryEstimator.h"
+#include "execution/config/RuntimeConfig.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -132,6 +133,85 @@ namespace llaminar2
                 const double convolution = 2.0 * profile.gdn_conv_kernel_size * geometry.local_qkv_dim;
                 const double normalize = 10.0 * geometry.local_key_heads * geometry.d_k;
                 result.push_back({layer, invocation.rows(), PlanningGDNStateWork{geometry,
+                    rows * (recurrence + convolution + normalize),
+                    2.0 * (device.device.is_cpu() ? geometry.localPayloadBytes(1) :
+                        sizeof(float) * static_cast<std::size_t>(geometry.local_conv_state_floats + geometry.local_recurrence_state_floats)),
+                    sizeof(float) * rows * (geometry.local_qkv_dim + values)}});
+            }
+        }
+        return result;
+    }
+
+    std::vector<PlanningLayerStateWork> compilePlanningMTPDraftHopStateWork(
+        const PlanningModelMetadata &model, const DevicePlanConfig &device,
+        const MTPRuntimeConfig &mtp, double preceding_context)
+    {
+        if (device.execution_role != DeviceExecutionMemoryRole::ContinuationGraph) return {};
+        const auto &profile = model.memoryProfile();
+        const int main_layers = model.mainLayerCount();
+        const int total_layers = profile.totalLayerCount();
+        if (total_layers <= main_layers) return {};
+        const PlanningForwardInvocation invocation(1, preceding_context);
+        const bool replicated =
+            mtp.sidecar_dense_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant ||
+            std::find(device.additional_weight_sets.begin(), device.additional_weight_sets.end(),
+                AdditionalPersistentWeightSet::ReplicatedDenseDecode) != device.additional_weight_sets.end();
+        int head_start = 0, query_heads = profile.n_heads, kv_heads = profile.n_kv_heads;
+        if (!replicated && device.tensor_parallel_assignment)
+        {
+            const auto &assignment = *device.tensor_parallel_assignment;
+            head_start = assignment.head_start;
+            query_heads = assignment.head_count;
+            kv_heads = assignment.kv_head_count;
+        }
+        else if (!replicated && device.total_shards > 1)
+        {
+            if (profile.n_heads % device.total_shards || device.local_kv_heads <= 0)
+                throw std::invalid_argument("Uniform MTP state work requires exact query/KV head ownership");
+            query_heads = profile.n_heads / device.total_shards;
+            head_start = device.shard_index * query_heads;
+            kv_heads = device.local_kv_heads;
+        }
+        const auto family = profile.gdn_conv_kernel_size > 0 && profile.gdn_state_size > 0 &&
+            profile.full_attention_interval > 0 ? KVCacheFamily::Hybrid : KVCacheFamily::AttentionOnly;
+        std::vector<PlanningLayerStateWork> result;
+        constexpr double rows = 1.0;
+        for (int layer = main_layers; layer < total_layers; ++layer)
+        {
+            bool has_gdn_ssm = false;
+            for (const size_t idx : model.layerTensorIndices(layer))
+                if (model.classifiedTensor(idx).role() == WeightRole::GDNSsmParam)
+                {
+                    has_gdn_ssm = true;
+                    break;
+                }
+            if (!has_gdn_ssm)
+            {
+                const auto one = KVCacheMemoryEstimator::logicalPayload(family, 1, kv_heads,
+                    profile.head_dim, device.kv_precision, device.device).totalBytes();
+                const auto two = KVCacheMemoryEstimator::logicalPayload(family, 2, kv_heads,
+                    profile.head_dim, device.kv_precision, device.device).totalBytes();
+                const double position = two - one;
+                const double anchor = one - (two - one);
+                const double pairs = invocation.causalPairs();
+                const double operations = query_heads * pairs * (4.0 * profile.head_dim + 5.0);
+                result.push_back({layer, 1, PlanningAttentionStateWork{
+                    query_heads, kv_heads, profile.head_dim, pairs, operations,
+                    (invocation.precedingContext() + rows) * position + anchor,
+                    rows * position,
+                    sizeof(float) * rows * (2.0 * query_heads + 2.0 * kv_heads) * profile.head_dim}});
+            }
+            else
+            {
+                const auto geometry = HybridGDNStateGeometry::resolve(profile.n_heads, head_start, query_heads,
+                    profile.gdn_group_count, profile.gdn_time_step_rank, profile.gdn_state_size,
+                    profile.gdn_inner_size, profile.gdn_conv_kernel_size);
+                const double matrix = geometry.local_recurrence_state_floats;
+                const double values = static_cast<double>(geometry.local_value_heads) * geometry.d_v;
+                const double recurrence = 7.0 * matrix + 3.0 * values;
+                const double convolution = 2.0 * profile.gdn_conv_kernel_size * geometry.local_qkv_dim;
+                const double normalize = 10.0 * geometry.local_key_heads * geometry.d_k;
+                result.push_back({layer, 1, PlanningGDNStateWork{geometry,
                     rows * (recurrence + convolution + normalize),
                     2.0 * (device.device.is_cpu() ? geometry.localPayloadBytes(1) :
                         sizeof(float) * static_cast<std::size_t>(geometry.local_conv_state_floats + geometry.local_recurrence_state_floats)),

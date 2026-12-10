@@ -46,7 +46,9 @@ namespace llaminar2
          * experts remain complete native triplets. Learned MTP sidecars are not
          * main-forward work. This reads no payload and estimates no capacity.
          */
-        static std::vector<PlanningWeightServiceSample> samples(const PlanningModelMetadata &model);
+        static std::vector<PlanningWeightServiceSample> samples(
+            const PlanningModelMetadata &model,
+            bool include_mtp_predictor = false);
 
         /**
          * @brief Gather bounded source and streaming observations once on discovery membership.
@@ -98,6 +100,19 @@ namespace llaminar2
          */
         double expertSeconds(int rank, DeviceId device,
             const PlanningRoutedExpertWeightWork &work, size_t token_rows) const;
+
+        /**
+         * @brief Estimate routed projections for an explicitly supplied routing expectation.
+         *
+         * Used when a multi-participant disjoint whole-expert tier prices its
+         * expected maximum per-participant barrier load @f$E[\max_i X_i]@f$
+         * instead of the single-participant mean @f$E[X_i]@f$. Non-owner roles
+         * (e.g., fixed down columns in GateUpOwnedDownColumns) still retain
+         * their full replicated routing population.
+         */
+        double expertSecondsForExpectation(int rank, DeviceId device,
+            const PlanningRoutedExpertWeightWork &work, size_t token_rows,
+            PlanningExpertWorkExpectation expectation) const;
 
         /** @return Streaming service time for explicitly supplied traffic, not allocation capacity.
          * CPU host-source roles use their separate observed catalog when present;

@@ -16,10 +16,37 @@
 #include "PlanningCommunicationCost.h"
 #include <unordered_map>
 #include <map>
+#include <span>
 
 namespace llaminar2
 {
     class AutomaticPlanningPreparation;
+    struct MTPRuntimeConfig;
+
+    /**
+     * @brief Deterministic Dubhashi-Ranjan negative-association lower bound on E[max_i X_i]
+     *        for disjoint whole-expert owners in an apportioned routed tier.
+     * @param model_experts Total router expert population E > 0.
+     * @param top_k Distinct experts chosen per token (1 <= top_k <= E).
+     * @param owner_expert_counts Disjoint expert counts owned by each tier participant.
+     * @param token_rows Logical routing batch size M >= 0.
+     * @return Bottleneck participant expected routed rows and expected distinct experts.
+     *
+     * Reduces identically to uniformExpectation for single-owner tiers (P <= 1) or
+     * empty tiers. Replaces the Jensen-violating max_i E[X_i] underestimate when
+     * P >= 2 parallel participants hold disjoint whole experts behind a layer join.
+     */
+    PlanningExpertWorkExpectation planningApportionedTierMaxExpectation(
+        int model_experts, int top_k,
+        std::span<const int> owner_expert_counts, size_t token_rows);
+
+    /**
+     * @brief Effective MTP draft hops priced per decode token without assuming acceptance.
+     * @param mtp Frozen candidate MTP policy.
+     * @return Zero when disabled; exact draft_tokens in Fixed mode; explicit initial_depth
+     *         or geometric center sqrt(min_depth * max_depth) in Dynamic/Observe mode.
+     */
+    double planningMTPDraftHopsPerToken(const MTPRuntimeConfig &mtp) noexcept;
 
     /** @brief Immutable measured basis; no device, graph, payload or allocation owner escapes setup. */
     class PlanningRequestCostModel final
@@ -71,6 +98,9 @@ namespace llaminar2
         /** @return One phase invocation using live rows/context and compiled ownership. */
         InvocationCost invocation(const AdmittedOrchestrationCandidate &candidate,
             PlanningMainForwardPhase phase, int rows, double context) const;
+        /** @return One M=1 MTP draft-hop invocation on admitted tail-stage participants. */
+        InvocationCost mtpDraftHopInvocation(const AdmittedOrchestrationCandidate &candidate,
+            double context) const;
         /** @return Source-native or canonically promoted bytes for logical parameter reads only. */
         double parameterBytes(const PlanningWeightOperand &weight) const;
         /** @return Qualified FP32/streaming roofline for explicitly supplied non-weight work. */

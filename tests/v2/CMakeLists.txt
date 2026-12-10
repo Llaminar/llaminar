@@ -46438,6 +46438,24 @@ if(TARGET v2_test_memory_planner)
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ObservedPeerStageEligibilityContract)
+
+    add_v2_test(V2_Integration_MTPTailDraftHopAndApportionedBarrierCostContract
+        COMMAND $<TARGET_FILE:v2_test_memory_planner>
+            --gtest_filter=PlanningRequestCostModel.ApportionedTierBarrierMakespanStrictlyExceedsMeanForMultiGPU:PlanningRequestCostModel.MTPTailDraftHopsSamplePredictorFormatsAndPreferFasterTailStage:PlanningRequestCostModel.MTPDraftDepthScalesTailHopsOnSerialMainForwardBaseline
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;Planning;MTP;MoE;Pipeline;Contract;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPTailDraftHopAndApportionedBarrierCostContract)
+endif()
+
+if(TARGET v2_test_execution_plan_builder)
+    add_v2_test(V2_Integration_HeterogeneousPipelineMemorySplitsContract
+        COMMAND $<TARGET_FILE:v2_test_execution_plan_builder>
+            --gtest_filter=AutomaticOrchestrationCandidates.HeterogeneousObservedMemoryEmitsWeightedTailAdjustedAndSymmetricSplits
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;Planning;Pipeline;Contract;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeterogeneousPipelineMemorySplitsContract)
 endif()
 
 # Singleton controller observations retain the complete original session cohort.
