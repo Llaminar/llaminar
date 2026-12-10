@@ -4,6 +4,7 @@
  *        standard K-quants, legacy codebooks, and host admission/launch bridge.
  */
 #include "ROCmMappedFollowerMoEGroupedBody.hip.inc"
+#include "ROCmMappedFollowerMoEPrefillBody.hip.inc"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
@@ -127,7 +128,7 @@ namespace llaminar2::rocm
         if (!args.barrier_state || !args.scratch_header || !args.scratch_hidden_q8 || !args.scratch_gate_partials ||
             !args.runtime || !args.dispatch_packet.valid() || !args.dispatch_acquire.valid() ||
             !args.return_packet.valid() || !args.return_publication.valid() ||
-            args.physical_rows < 2 || args.physical_rows > kMaxMappedFollowerGroupedRows ||
+            args.physical_rows < 2 || args.physical_rows > kMaxMappedFollowerSmallGroupedRows ||
             args.dispatch_packet.physical_rows != args.physical_rows ||
             args.return_packet.physical_rows != args.physical_rows ||
             args.hidden_columns <= 0 || args.routed_columns <= 0 ||
@@ -267,6 +268,157 @@ namespace llaminar2::rocm
             hip_stream);
         if (err != hipSuccess)
             throw std::runtime_error(std::string("ROCm grouped mapped follower MoE launch failed: ") + hipGetErrorString(err));
+    }
+
+    const void *fastMappedFollowerMoEPrefillShard0Function(
+        std::uint32_t gate_mask, std::uint32_t down_mask) noexcept
+    {
+        using namespace mapped_follower_moe;
+        using namespace mapped_follower_moe_prefill;
+        std::uint8_t g = 0u, d = 0u;
+        bool exp = false;
+        if (!decodeFollowerKey(gate_mask, down_mask, g, d, exp) || exp)
+            return nullptr;
+
+#define LLAMINAR_PFOLLOWER_PAIR(G, D) \
+    if (g == (G) && d == (D)) \
+        return reinterpret_cast<const void *>(&fastMappedFollowerMoEPrefillKernel<(G), (D)>);
+
+        // Primary K-quant & Q8_0 pairs (UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, plus legacy).
+        LLAMINAR_PFOLLOWER_PAIR(5u, 7u)
+        LLAMINAR_PFOLLOWER_PAIR(5u, 19u)
+        LLAMINAR_PFOLLOWER_PAIR(7u, 19u)
+        LLAMINAR_PFOLLOWER_PAIR(5u, 8u)
+        LLAMINAR_PFOLLOWER_PAIR(7u, 8u)
+        LLAMINAR_PFOLLOWER_PAIR(8u, 19u)
+        LLAMINAR_PFOLLOWER_PAIR(5u, 5u)
+        LLAMINAR_PFOLLOWER_PAIR(7u, 7u)
+        LLAMINAR_PFOLLOWER_PAIR(8u, 8u)
+        LLAMINAR_PFOLLOWER_PAIR(19u, 19u)
+        LLAMINAR_PFOLLOWER_PAIR(0u, 0u)
+        LLAMINAR_PFOLLOWER_PAIR(6u, 6u)
+        LLAMINAR_PFOLLOWER_PAIR(9u, 9u)
+        LLAMINAR_PFOLLOWER_PAIR(9u, 5u)
+        LLAMINAR_PFOLLOWER_PAIR(9u, 7u)
+        LLAMINAR_PFOLLOWER_PAIR(9u, 8u)
+        LLAMINAR_PFOLLOWER_PAIR(kNativeQuantisedMXFP4Codebook, kNativeQuantisedMXFP4Codebook)
+        LLAMINAR_PFOLLOWER_PAIR(kNativeQuantisedQ2_0Codebook, kNativeQuantisedQ2_0Codebook)
+
+#undef LLAMINAR_PFOLLOWER_PAIR
+        return nullptr;
+    }
+
+    PreparedMappedFollowerMoE prepareMappedFollowerMoEPrefill(
+        DeviceId device,
+        MappedFollowerMoEPrefillArgs &args,
+        std::uint64_t generation)
+    {
+        if (!device.is_rocm() || !generation || isGraphCaptureActive())
+            throw std::invalid_argument("ROCm prefill mapped follower MoE requires cold preparation on its exact ROCm device");
+        if (!args.barrier_state || !args.scratch_header ||
+            !args.scratch_hidden_q8 || !args.scratch_hidden_sc || !args.scratch_hidden_sm ||
+            !args.scratch_act_q8 || !args.scratch_act_sc || !args.scratch_act_sm ||
+            !args.scratch_row_fixed32 || !args.runtime ||
+            !args.dispatch_packet.valid() || !args.dispatch_acquire.valid() ||
+            !args.return_packet.valid() || !args.return_publication.valid() ||
+            args.physical_rows <= kMaxMappedFollowerSmallGroupedRows ||
+            args.physical_rows > kMaxMappedFollowerGroupedRows ||
+            args.dispatch_packet.physical_rows != args.physical_rows ||
+            args.return_packet.physical_rows != args.physical_rows ||
+            args.hidden_columns <= 0 || args.routed_columns <= 0 ||
+            (args.hidden_columns & 31) != 0 || (args.routed_columns & 31) != 0 ||
+            args.experts <= 0 || args.experts > kMaxMappedFollowerPrefillExperts ||
+            args.top_k <= 0 || args.top_k > kMaxMappedFollowerGroupedTopK)
+            throw std::invalid_argument("ROCm prefill mapped follower MoE requires valid aligned prefill operands");
+
+        const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
+        const std::uint64_t clock_rate_khz = static_cast<std::uint64_t>(rocmServiceWallClockRateKHz(hardware));
+        args.wall_clock_ns_per_tick_q32 = clock_rate_khz > 0u
+            ? (((std::uint64_t{1000000u} << 32) + clock_rate_khz - 1u) / clock_rate_khz)
+            : 0u;
+
+        const void *fn = fastMappedFollowerMoEPrefillKernelFunction(args.gate_execution_mask, args.down_execution_mask);
+        if (!fn)
+            throw std::invalid_argument("ROCm prefill mapped follower MoE has no compiled kernel for execution masks");
+        if (isFastMappedFollowerMoEPrefillCompatFunction(fn))
+        {
+            std::ostringstream mask_oss;
+            mask_oss << std::hex << "0x" << args.gate_execution_mask << "/0x" << args.down_execution_mask;
+            LOG_WARN("[ROCmMappedFollowerMoEPrefill] Slow compatibility-layer codebook dispatch on ROCm:"
+                     << device.ordinal << " (masks gate/down=" << mask_oss.str()
+                     << "). Add a specialized prefill follower shard for production models.");
+            PerfStatsCollector::Tags tags;
+            tags.emplace("masks", mask_oss.str());
+            PerfStatsCollector::addCounter(
+                "forward_graph", "rocm_mapped_follower_prefill_compat_codebook_dispatches", 1.0, "prepare",
+                "ROCm:" + std::to_string(device.ordinal), std::move(tags));
+        }
+
+        NativeEmbeddingIQTables iq_tables{};
+        if (!rocmNativeEmbeddingIQTableView(device.ordinal, &iq_tables))
+            throw std::runtime_error("ROCm prefill mapped follower MoE could not resolve cold IQ grid addresses");
+
+        const unsigned cus = static_cast<unsigned>(hardware.compute_units);
+        const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
+            cus > 8u ? 6u : (cus > 4u ? 4u : 0u));
+
+        const auto adm = NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
+            device, fn, 256u, /*dynamic_bytes=*/0u, generation,
+            NativeResidentLaunchPolicy::Ordinary, co_residency);
+        if (adm.resources().private_bytes != 0u)
+            throw std::runtime_error("ROCm prefill mapped follower MoE requires zero private memory and zero register spills");
+
+        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors() * 3u));
+        return PreparedMappedFollowerMoE{
+            .device = device,
+            .generation = generation,
+            .fn = fn,
+            .grid = grid,
+            .dynamic_bytes = 0u,
+            .resources = adm.resources(),
+            .iq_tables = iq_tables,
+        };
+    }
+
+    void launchMappedFollowerMoEPrefill(
+        const PreparedMappedFollowerMoE &program,
+        const MappedFollowerMoEPrefillArgs &args,
+        void *stream,
+        std::uint64_t generation)
+    {
+        if (!program.fn || !program.grid || !stream || generation != program.generation)
+            throw std::invalid_argument("ROCm prefill mapped follower MoE launch received invalid program, stream, or generation");
+
+        hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
+        if (args.has_admission_acquire != 0u)
+        {
+            hipLaunchKernelGGL(
+                acquireGroupedFollowerStage0GrantKernel,
+                dim3(1u, 1u, 1u),
+                dim3(64u, 1u, 1u),
+                0u,
+                hip_stream,
+                args.admission_acquire,
+                args.dispatch_packet);
+            const hipError_t grant_err = hipGetLastError();
+            if (grant_err != hipSuccess)
+                throw std::runtime_error(
+                    std::string("ROCm prefill mapped follower Stage 0 grant launch failed: ") +
+                    hipGetErrorString(grant_err));
+        }
+
+        auto launch_args = args;
+        auto iq_tables = program.iq_tables;
+        void *params[] = {&launch_args, &iq_tables};
+        const hipError_t err = hipLaunchKernel(
+            program.fn,
+            dim3(program.grid, 1u, 1u),
+            dim3(256u, 1u, 1u),
+            params,
+            0u,
+            hip_stream);
+        if (err != hipSuccess)
+            throw std::runtime_error(std::string("ROCm prefill mapped follower MoE launch failed: ") + hipGetErrorString(err));
     }
 
 } // namespace llaminar2::rocm

@@ -74,6 +74,23 @@ TEST(ROCmTieredOverlayMegakernelDispatch, CoversAll19HomogeneousCodebooksWithout
         EXPECT_EQ(gf_kern, gf_spec) << "grouped follower homogeneous cb=" << int(cb);
         EXPECT_FALSE(isFastMappedFollowerMoEGroupedCompatFunction(gf_kern)) << "cb=" << int(cb);
 
+        // Lane T3-Prefill: ROCmMappedFollowerMoEPrefill (M=17..512)
+        // All 17 fast-path codebooks (100% of QFN production models) specialize; Q2_K(10)/IQ1_M(17)
+        // execute via the 1-kernel resident 0B-spill Compat kernel for complete 19-codebook coverage.
+        const void *pf_spec = fastMappedFollowerMoEPrefillSpecializedFunction(bit32(cb), bit32(cb));
+        const void *pf_kern = fastMappedFollowerMoEPrefillKernelFunction(bit32(cb), bit32(cb));
+        EXPECT_NE(pf_kern, nullptr) << "prefill follower homogeneous cb=" << int(cb);
+        if (cb == 10u || cb == 17u)
+        {
+            EXPECT_TRUE(isFastMappedFollowerMoEPrefillCompatFunction(pf_kern)) << "cb=" << int(cb);
+        }
+        else
+        {
+            EXPECT_NE(pf_spec, nullptr) << "prefill follower homogeneous cb=" << int(cb);
+            EXPECT_EQ(pf_kern, pf_spec) << "prefill follower homogeneous cb=" << int(cb);
+            EXPECT_FALSE(isFastMappedFollowerMoEPrefillCompatFunction(pf_kern)) << "cb=" << int(cb);
+        }
+
         // Deliverable 2C: ROCmMappedGroupedVerifierHCFFN (M=1..16)
         for (std::uint8_t shared_cb : std::array<std::uint8_t, 2>{19u, cb})
         {
@@ -141,6 +158,18 @@ TEST(ROCmTieredOverlayMegakernelDispatch, CoversAll12HFQwen36ModelsWithoutCompat
         EXPECT_EQ(gf_kern, gf_spec) << "grouped follower " << c.label;
         EXPECT_FALSE(isFastMappedFollowerMoEGroupedCompatFunction(gf_kern)) << c.label;
 
+        const void *pf_spec = fastMappedFollowerMoEPrefillSpecializedFunction(c.routed_gate, c.routed_down);
+        const void *pf_kern = fastMappedFollowerMoEPrefillKernelFunction(c.routed_gate, c.routed_down);
+        EXPECT_NE(pf_kern, nullptr) << "prefill follower " << c.label;
+        const bool uses_compat_only_cb =
+            ((c.routed_gate | c.routed_down) & (bit32(10u) | bit32(17u))) != 0u;
+        if (!uses_compat_only_cb)
+        {
+            EXPECT_NE(pf_spec, nullptr) << "prefill follower " << c.label;
+            EXPECT_EQ(pf_kern, pf_spec) << "prefill follower " << c.label;
+            EXPECT_FALSE(isFastMappedFollowerMoEPrefillCompatFunction(pf_kern)) << c.label;
+        }
+
         const auto exec = makeExecMasks(c);
         const void *gv_spec = fastMappedGroupedVerifierHCFFNSpecializedFunction(exec);
         const void *gv_kern = fastMappedGroupedVerifierHCFFNKernelFunction(exec);
@@ -163,6 +192,11 @@ TEST(ROCmTieredOverlayMegakernelDispatch, IsolatesUnseenCustomMixInExplicitDynam
     EXPECT_NE(gf_compat, nullptr);
     EXPECT_TRUE(isFastMappedFollowerMoEGroupedCompatFunction(gf_compat));
 
+    EXPECT_EQ(fastMappedFollowerMoEPrefillSpecializedFunction(custom.routed_gate, custom.routed_down), nullptr);
+    const void *pf_compat = fastMappedFollowerMoEPrefillKernelFunction(custom.routed_gate, custom.routed_down);
+    EXPECT_NE(pf_compat, nullptr);
+    EXPECT_TRUE(isFastMappedFollowerMoEPrefillCompatFunction(pf_compat));
+
     EXPECT_EQ(fastMappedGroupedVerifierHCFFNSpecializedFunction(custom), nullptr);
     const void *gv_compat = fastMappedGroupedVerifierHCFFNKernelFunction(custom);
     EXPECT_NE(gv_compat, nullptr);
@@ -175,6 +209,14 @@ TEST(ROCmTieredOverlayMegakernelDispatch, ScratchAndLayoutContractsAreAlignedAnd
     EXPECT_EQ(gf_bytes % 64u, 0u);
     EXPECT_GT(gf_bytes, MappedFollowerGroupedScratchLayout::gatePartialsOffset(16, 2560));
     EXPECT_LT(gf_bytes, std::size_t{2} * 1024u * 1024u); // <= 2 MiB for full M=16 QFN
+
+    const std::size_t pf_follower_bytes = MappedFollowerGroupedScratchLayout::totalBytes(512, 2560, 10, 640);
+    EXPECT_EQ(pf_follower_bytes % 64u, 0u);
+    EXPECT_EQ(pf_follower_bytes, MappedFollowerPrefillScratchLayout::totalBytes(512, 2560, 10, 640));
+    EXPECT_EQ(MappedFollowerPrefillScratchLayout::hiddenQ8Offset() % 64u, 0u);
+    EXPECT_EQ(MappedFollowerPrefillScratchLayout::actQ8Offset(512, 2560) % 64u, 0u);
+    EXPECT_EQ(MappedFollowerPrefillScratchLayout::rowFixed32Offset(512, 2560, 10, 640) % 64u, 0u);
+    EXPECT_LT(pf_follower_bytes, std::size_t{16} * 1024u * 1024u); // <= 16 MiB for full M=512 QFN
 
     const std::size_t gv_bytes = mappedGroupedVerifierHCFFNScratchBytes(16, 2560, 320, 512, 10, 640, 640);
     EXPECT_EQ(gv_bytes % 64u, 0u);

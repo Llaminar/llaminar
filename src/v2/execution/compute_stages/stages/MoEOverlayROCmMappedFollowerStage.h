@@ -76,10 +76,13 @@ namespace llaminar2
             const bool kernel_ok = params_.physical_rows == 1
                 ? (rocm::fastMappedFollowerMoEKernelFunction(
                        params_.gate_execution_mask, params_.down_execution_mask) != nullptr)
-                : (params_.physical_rows >= 2 &&
-                   params_.physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
-                   rocm::fastMappedFollowerMoEGroupedKernelFunction(
-                       params_.gate_execution_mask, params_.down_execution_mask) != nullptr);
+                : (params_.physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows
+                       ? (rocm::fastMappedFollowerMoEGroupedKernelFunction(
+                              params_.gate_execution_mask, params_.down_execution_mask) != nullptr)
+                       : (params_.physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
+                          params_.num_experts <= rocm::kMaxMappedFollowerPrefillExperts &&
+                          rocm::fastMappedFollowerMoEPrefillKernelFunction(
+                              params_.gate_execution_mask, params_.down_execution_mask) != nullptr));
             if (!params_.device_id.is_rocm() || !params_.lane.valid() || !params_.runtime_layer ||
                 !params_.active_row_count_device || !params_.scratch_buffer ||
                 !params_.hidden || !params_.routing_indices || !params_.routing_weights ||
@@ -285,7 +288,7 @@ namespace llaminar2
                     };
                     program_ = rocm::prepareMappedFollowerMoE(params_.device_id, args_, generation);
                 }
-                else
+                else if (params_.physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows)
                 {
                     grouped_args_ = rocm::MappedFollowerMoEGroupedArgs{
                         .barrier_state = reinterpret_cast<std::uint32_t *>(
@@ -320,6 +323,51 @@ namespace llaminar2
                     };
                     program_ = rocm::prepareMappedFollowerMoEGrouped(params_.device_id, grouped_args_, generation);
                 }
+                else
+                {
+                    using PL = rocm::MappedFollowerPrefillScratchLayout;
+                    prefill_args_ = rocm::MappedFollowerMoEPrefillArgs{
+                        .barrier_state = reinterpret_cast<std::uint32_t *>(scratch_base + PL::kBarrierOffset),
+                        .scratch_header = reinterpret_cast<rocm::MappedFollowerPrefillHeader *>(
+                            scratch_base + PL::kHeaderOffset),
+                        .scratch_hidden_q8 = reinterpret_cast<std::int8_t *>(scratch_base + PL::hiddenQ8Offset()),
+                        .scratch_hidden_sc = reinterpret_cast<float *>(
+                            scratch_base + PL::hiddenScOffset(params_.physical_rows, params_.d_model)),
+                        .scratch_hidden_sm = reinterpret_cast<std::int32_t *>(
+                            scratch_base + PL::hiddenSmOffset(params_.physical_rows, params_.d_model)),
+                        .scratch_act_q8 = reinterpret_cast<std::int8_t *>(
+                            scratch_base + PL::actQ8Offset(params_.physical_rows, params_.d_model)),
+                        .scratch_act_sc = reinterpret_cast<float *>(
+                            scratch_base + PL::actScOffset(
+                                params_.physical_rows, params_.d_model, params_.top_k, params_.expert_intermediate)),
+                        .scratch_act_sm = reinterpret_cast<std::int32_t *>(
+                            scratch_base + PL::actSmOffset(
+                                params_.physical_rows, params_.d_model, params_.top_k, params_.expert_intermediate)),
+                        .scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(
+                            scratch_base + PL::rowFixed32Offset(
+                                params_.physical_rows, params_.d_model, params_.top_k, params_.expert_intermediate)),
+                        .dispatch_packet = dispatch_pkt,
+                        .dispatch_acquire = dispatch_acquire,
+                        .return_packet = return_pkt,
+                        .return_publication = return_pub,
+                        .admission_acquire = admission_acquire,
+                        .runtime = params_.runtime_layer,
+                        .service_telemetry_layer = params_.service_telemetry.layer_telemetry,
+                        .service_telemetry_sample = params_.service_telemetry.sample,
+                        .service_graph_role = params_.service_graph_role,
+                        .wall_clock_ns_per_tick_q32 = 0u,
+                        .physical_rows = params_.physical_rows,
+                        .hidden_columns = params_.d_model,
+                        .routed_columns = params_.expert_intermediate,
+                        .experts = params_.num_experts,
+                        .top_k = params_.top_k,
+                        .gate_execution_mask = params_.gate_execution_mask,
+                        .down_execution_mask = params_.down_execution_mask,
+                        .has_admission_acquire = params_.stage_ordinal == 0u ? std::uint8_t{1u} : std::uint8_t{0u},
+                        .observe_histogram = params_.observe_histogram ? std::uint8_t{1u} : std::uint8_t{0u},
+                    };
+                    program_ = rocm::prepareMappedFollowerMoEPrefill(params_.device_id, prefill_args_, generation);
+                }
             }
             catch (const std::exception &e)
             {
@@ -350,8 +398,10 @@ namespace llaminar2
             {
                 if (params_.physical_rows == 1)
                     rocm::launchMappedFollowerMoE(*program_, args_, stream, prepared_generation_);
-                else
+                else if (params_.physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows)
                     rocm::launchMappedFollowerMoEGrouped(*program_, grouped_args_, stream, prepared_generation_);
+                else
+                    rocm::launchMappedFollowerMoEPrefill(*program_, prefill_args_, stream, prepared_generation_);
             }
             catch (const std::exception &e)
             {
@@ -449,6 +499,7 @@ namespace llaminar2
         std::unique_ptr<IMoEKernel> moe_kernel_;
         rocm::MappedFollowerMoEArgs args_{};
         rocm::MappedFollowerMoEGroupedArgs grouped_args_{};
+        rocm::MappedFollowerMoEPrefillArgs prefill_args_{};
         std::optional<rocm::PreparedMappedFollowerMoE> program_;
         void *prepared_stream_ = nullptr;
         void *prepared_scratch_ptr_ = nullptr;

@@ -25,6 +25,7 @@
 #include "execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
+#include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
@@ -1513,6 +1514,323 @@ namespace
         EXPECT_GT(cosineSim(got_sh, d_gv_sh.download(st.stream)), 0.9999);
         EXPECT_EQ(countBitDiffs(got_ri, d_gv_ri.download(st.stream)), 0u);
         (void)got_rw;
+    }
+
+    TEST_F(ROCmTieredOverlayMegakernelReplayTest, MappedFollowerMoEPrefill_CapturedParityWireAndEmpty_AllRepresentativeCodebooks)
+    {
+        const DeviceId dev = DeviceId::rocm(kDev);
+        ScopedHipStream st;
+        constexpr int E = 8;
+        constexpr int K = 4;
+        constexpr int H = 256;
+        constexpr int F = 128;
+        constexpr int M = 48; // Exercises both <=16 single-tile and >16 multi-tile TM=16 experts!
+        constexpr int cap_entries = M * K;
+
+        struct CodebookPair { const char *name; std::vector<std::string_view> g; std::vector<std::string_view> d; bool expect_compat; };
+        const std::vector<CodebookPair> cases = {
+            {"Q8_0xQ8_0",      {"Q8_0"},                 {"Q8_0"},   false},
+            {"Q4KxQ5_1",       {"Q4_K"},                 {"Q5_1"},   false},
+            {"Q5KxQ5K",        {"Q5_K"},                 {"Q5_K"},   false},
+            {"Q6KxQ8_0",       {"Q6_K"},                 {"Q8_0"},   false},
+            {"IQ4NLxIQ4NL",    {"IQ4_NL"},               {"IQ4_NL"}, false},
+            {"IQ3XXSxIQ4NL",   {"IQ3_XXS"},              {"IQ4_NL"}, false},
+            {"IQ2SxQ2_0",      {"IQ2_S"},                {"Q2_0"},   false},
+            {"IQ1SxIQ1_S",     {"IQ1_S"},                {"IQ1_S"},  false},
+            {"CompatMixed3x4", {"Q4_K", "Q5_0", "Q6_K"}, {"IQ4_NL"}, true},
+        };
+
+        std::vector<std::uint8_t> local_mask(E, 1u);
+        local_mask[1] = 0u;
+        local_mask[6] = 0u;
+
+        auto packExactQ8Host = [](const std::vector<float> &fp32, int rows, int width) {
+            std::vector<float> wire(static_cast<std::size_t>(rows) * width, 0.0f);
+            const int blocks = width / 32;
+            for (int r = 0; r < rows; ++r)
+            {
+                const float *src = fp32.data() + static_cast<std::size_t>(r) * width;
+                auto *dst = reinterpret_cast<std::uint8_t *>(wire.data() + static_cast<std::size_t>(r) * width);
+                auto *qs = reinterpret_cast<std::int8_t *>(dst);
+                auto *sc = reinterpret_cast<float *>(dst + width);
+                for (int b = 0; b < blocks; ++b)
+                {
+                    float am = 0.0f;
+                    for (int j = 0; j < 32; ++j)
+                        am = device_q8_activation_contract::maximumAbsoluteValue(am, src[b * 32 + j]);
+                    const float s = device_q8_activation_contract::scale(am);
+                    const float inv = device_fp32_contract::reciprocalPositive(s);
+                    sc[b] = s;
+                    for (int j = 0; j < 32; ++j)
+                        qs[b * 32 + j] = static_cast<std::int8_t>(
+                            device_q8_activation_contract::quantizePreparedInverse(src[b * 32 + j], inv));
+                }
+            }
+            return wire;
+        };
+
+        auto quantizeFixed32Host = [](float v) -> std::int32_t {
+            const float c = std::fmax(-16000.0f, std::fmin(16000.0f, v));
+            return static_cast<std::int32_t>(std::nearbyintf(c * 4096.0f));
+        };
+
+        std::uint64_t gen = 20000u;
+        for (const auto &tc : cases)
+        {
+            SCOPED_TRACE(tc.name);
+            auto fx = buildRuntimeExpertFixture(
+                dev, st.stream, E, K, H, F, /*max_rows=*/M, tc.g, tc.d, local_mask, false,
+                static_cast<std::uint32_t>(gen * 29u));
+
+            const void *pf_fn = rocm::fastMappedFollowerMoEPrefillKernelFunction(fx.gate_mask, fx.down_mask);
+            ASSERT_NE(pf_fn, nullptr);
+            EXPECT_EQ(rocm::isFastMappedFollowerMoEPrefillCompatFunction(pf_fn), tc.expect_compat);
+
+            const int live_rows = 42; // Partial prefix (< M=48), hot expert 0 gets >32 rows!
+            std::vector<float> host_hidden = makeDeterministicFloats(static_cast<std::size_t>(M) * H, 7700u + static_cast<std::uint32_t>(gen), 0.5f);
+            std::vector<std::int32_t> h_row_ids(M, 0), h_offsets(M + 1, 0), h_eids(cap_entries, -1);
+            std::vector<std::int32_t> h_orig_slots(cap_entries, -1), h_comp_slots(cap_entries, -1);
+            std::vector<float> h_wts(cap_entries, 0.0f);
+
+            int cursor = 0;
+            for (int r = 0; r < live_rows; ++r)
+            {
+                // Reverse physical row mapping exercises SharedPhysicalRows (row_ids[r] != r).
+                h_row_ids[r] = (M - 1) - r;
+                h_offsets[r] = cursor;
+                // Leave rows 5 and 17 empty (0 local routes) to exercise active_to_row compaction and wide_flags zeroing.
+                if (r == 5 || r == 17)
+                    continue;
+                int local_idx = 0;
+                for (int s = 0; s < K; ++s)
+                {
+                    // Route s==0 to hot expert 0 on every active row (>16 rows -> multi-tile TM=16!)
+                    const int eid = (s == 0) ? 0 : ((r + s * 3) % E);
+                    if (local_mask[eid] == 0u) continue;
+                    h_eids[cursor] = eid;
+                    h_wts[cursor] = 0.15f + 0.08f * static_cast<float>(s);
+                    h_orig_slots[cursor] = r * K + s;
+                    h_comp_slots[cursor] = r * K + local_idx;
+                    ++local_idx;
+                    ++cursor;
+                }
+            }
+            const int live_entries = cursor;
+            for (int r = live_rows; r <= M; ++r) h_offsets[r] = live_entries;
+
+            constexpr MoEOverlayActivationDigest kTestDigest{0x1122334455667788ull, 0x99aabbccddeeff01ull};
+            DeviceBuf<DeviceMoEOverlayEpochTicket> d_pl_ticket(1u);
+            DeviceBuf<DeviceMoEOverlayEpochStatus> d_pl_status(1u);
+            d_pl_ticket.zero(st.stream); d_pl_status.zero(st.stream);
+            MoEOverlayRoutePlacementDeviceBinding pl_binding{};
+            pl_binding.banks[0] = {fx.runtime_dev.ptr->banks[0].overlay_route_participant, &fx.runtime_dev.ptr->banks[0].epoch};
+            pl_binding.banks[1] = {fx.runtime_dev.ptr->banks[1].overlay_route_participant, &fx.runtime_dev.ptr->banks[1].epoch};
+            pl_binding.ticket = d_pl_ticket.ptr; pl_binding.status = d_pl_status.ptr; pl_binding.expert_count = E;
+
+            // --- Reference: serial M=1 ROCmMappedFollowerMoE ---
+            std::vector<float> ref_return(static_cast<std::size_t>(cap_entries) * H, 0.0f);
+            {
+                DeviceBuf<std::uint32_t> bar1(16u);
+                DeviceBuf<rocm::MappedFollowerScratchHeader> hdr1(1u);
+                DeviceBuf<std::uint8_t> hq8_1(rocm::MappedFollowerScratchLayout::hiddenQ8Bytes(H));
+                DeviceBuf<float> gp1(static_cast<std::size_t>(K) * F);
+                DeviceBuf<std::int32_t> d_rid1(1u), d_off1(2u), d_eid1(K), d_os1(K), d_cs1(K), d_act1(1u);
+                DeviceBuf<float> d_wt1(K), d_hid1(H), d_ret1(static_cast<std::size_t>(K) * H), d_loc1(static_cast<std::size_t>(K) * H);
+                DeviceBuf<MoEOverlayActivationEpochControl> d_ctrl1(1u);
+                DeviceBuf<MoEOverlayActivationDeviceEpochGrant> d_grant1(1u);
+
+                rocm::MappedFollowerMoEArgs a1{};
+                a1.barrier_state = bar1.ptr; a1.scratch_header = hdr1.ptr;
+                a1.scratch_hidden_q8 = hq8_1.ptr; a1.scratch_gate_partials = gp1.ptr;
+                a1.dispatch_launch.packet.packet = {d_rid1.ptr, d_off1.ptr, d_eid1.ptr, d_wt1.ptr, d_os1.ptr, d_cs1.ptr, d_hid1.ptr, 1u, static_cast<std::size_t>(K), H, K};
+                a1.dispatch_launch.packet.placement = pl_binding; a1.dispatch_launch.packet.control = d_ctrl1.ptr; a1.dispatch_launch.packet.grant = d_grant1.ptr;
+                a1.dispatch_launch.packet.hidden_rows_fp32 = d_hid1.ptr; a1.dispatch_launch.packet.routing_indices_fp32 = d_wt1.ptr;
+                a1.dispatch_launch.packet.routing_weights_fp32 = d_wt1.ptr; a1.dispatch_launch.packet.active_row_count_device = d_act1.ptr;
+                a1.dispatch_launch.packet.physical_rows = 1; a1.dispatch_launch.packet.stage_ordinal = 0u; a1.dispatch_launch.packet.model_layer_index = 0;
+                a1.dispatch_launch.acquire = {&d_ctrl1.ptr->buffers[0].dispatch_signal.value, 1u};
+                a1.return_launch.packet.local_canonical_route_contributions_fp32 = d_loc1.ptr;
+                a1.return_launch.packet.dispatch = a1.dispatch_launch.packet.packet;
+                a1.return_launch.packet.returned = {d_ret1.ptr, static_cast<std::size_t>(K), H};
+                a1.return_launch.packet.control = d_ctrl1.ptr; a1.return_launch.packet.grant = d_grant1.ptr;
+                a1.return_launch.packet.physical_rows = 1; a1.return_launch.packet.stage_ordinal = 0u; a1.return_launch.packet.model_layer_index = 0;
+                a1.return_launch.publication = {&d_ctrl1.ptr->buffers[0].return_signal.value, 1u};
+                a1.runtime = fx.runtime_dev.ptr; a1.hidden_columns = H; a1.routed_columns = F; a1.experts = E; a1.top_k = K;
+                a1.gate_execution_mask = fx.gate_mask; a1.down_execution_mask = fx.down_mask; a1.observe_histogram = 0u;
+
+                const std::uint64_t g1 = ++gen;
+                const auto prog1 = rocm::prepareMappedFollowerMoE(dev, a1, g1);
+                for (int r = 0; r < live_rows; ++r)
+                {
+                    const int beg = h_offsets[r], end = h_offsets[r + 1], cnt = end - beg;
+                    if (cnt == 0) continue;
+                    bar1.zero(st.stream); d_ret1.zero(st.stream);
+                    d_rid1.uploadScalar(0, st.stream); d_off1.upload({0, cnt}, st.stream);
+                    std::vector<std::int32_t> e1(K, -1), os1(K, -1), cs1(K, -1); std::vector<float> w1(K, 0.0f);
+                    for (int i = 0; i < cnt; ++i) { e1[i] = h_eids[beg + i]; w1[i] = h_wts[beg + i]; os1[i] = i; cs1[i] = i; }
+                    d_eid1.upload(e1, st.stream); d_wt1.upload(w1, st.stream); d_os1.upload(os1, st.stream); d_cs1.upload(cs1, st.stream);
+                    const int phys_r = h_row_ids[r];
+                    d_hid1.upload(std::vector<float>(host_hidden.begin() + std::size_t(phys_r) * H, host_hidden.begin() + std::size_t(phys_r + 1) * H), st.stream);
+
+                    MoEOverlayActivationEpochControl ctrl{};
+                    ctrl.channel.magic = kMoEOverlayActivationMagic; ctrl.channel.abi_version = kMoEOverlayActivationABIVersion; ctrl.channel.stage_count = 1u;
+                    ctrl.channel.prefill_wire_policy = static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::FP32Canonical);
+                    ctrl.admission.last_generation = 1u; ctrl.admission.digest = kTestDigest;
+                    ctrl.admission.state = static_cast<std::uint32_t>(MoEOverlayActivationAdmissionState::Armed); ctrl.admission.ready_signal = 1u;
+                    ctrl.identity.digest = kTestDigest; ctrl.identity.epoch_generation = 1u; ctrl.identity.placement_epoch_floor = 1u;
+                    ctrl.identity.physical_rows_per_request = 1u; ctrl.identity.stage_count = 1u;
+                    ctrl.buffers[0].dispatch_descriptor = {kTestDigest, 1u, 1u, 1u, static_cast<std::uint64_t>(cnt), moeOverlayDispatchPayloadBytes(1u, cnt, H), 0u, 0};
+                    ctrl.buffers[0].dispatch_signal.value = 1u;
+                    MoEOverlayActivationDeviceEpochGrant gr{};
+                    gr.digest = kTestDigest; gr.generation = 1u; gr.placement_epoch = 1u; gr.stage_count = 1u; gr.physical_rows = 1;
+                    gr.last_consumed_stage = -1; gr.last_published_stage = -1;
+                    gr.endpoint = static_cast<std::uint32_t>(MoEOverlayActivationEndpoint::Follower);
+                    gr.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active);
+                    gr.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+                    gr.graph_role = MoEOverlayInferenceGraphRole::MainDecode;
+                    d_ctrl1.uploadScalar(ctrl, st.stream); d_grant1.uploadScalar(gr, st.stream);
+                    rocm::launchMappedFollowerMoE(prog1, a1, st.stream, g1);
+                    const auto row_ret = d_ret1.download(st.stream);
+                    for (int i = 0; i < cnt; ++i)
+                        std::memcpy(ref_return.data() + std::size_t(h_orig_slots[beg + i]) * H,
+                                    row_ret.data() + std::size_t(i) * H, std::size_t(H) * sizeof(float));
+                }
+            }
+
+            // --- Test Subject: 1-kernel captured ROCmMappedFollowerMoEPrefill ---
+            using PL = rocm::MappedFollowerPrefillScratchLayout;
+            const std::size_t sc_bytes = rocm::MappedFollowerGroupedScratchLayout::totalBytes(M, H, K, F);
+            DeviceBuf<std::uint8_t> d_sc(sc_bytes); d_sc.zero(st.stream);
+            DeviceBuf<std::int32_t> d_rid(M), d_off(M + 1), d_eid(cap_entries), d_os(cap_entries), d_cs(cap_entries), d_act(1u), d_wide(M);
+            DeviceBuf<float> d_wt(cap_entries), d_hid(static_cast<std::size_t>(M) * H);
+            DeviceBuf<float> d_ret(static_cast<std::size_t>(cap_entries) * H), d_loc(static_cast<std::size_t>(cap_entries) * H);
+            DeviceBuf<MoEOverlayActivationEpochControl> d_ctrl(1u);
+            DeviceBuf<MoEOverlayActivationDeviceEpochGrant> d_grant(1u);
+            d_rid.upload(h_row_ids, st.stream); d_off.upload(h_offsets, st.stream);
+            d_eid.upload(h_eids, st.stream); d_wt.upload(h_wts, st.stream);
+            d_os.upload(h_orig_slots, st.stream); d_cs.upload(h_comp_slots, st.stream);
+            d_hid.upload(host_hidden, st.stream);
+
+            rocm::MappedFollowerMoEPrefillArgs ap{};
+            ap.barrier_state = reinterpret_cast<std::uint32_t *>(d_sc.ptr + PL::kBarrierOffset);
+            ap.scratch_header = reinterpret_cast<rocm::MappedFollowerPrefillHeader *>(d_sc.ptr + PL::kHeaderOffset);
+            ap.scratch_hidden_q8 = reinterpret_cast<std::int8_t *>(d_sc.ptr + PL::hiddenQ8Offset());
+            ap.scratch_hidden_sc = reinterpret_cast<float *>(d_sc.ptr + PL::hiddenScOffset(M, H));
+            ap.scratch_hidden_sm = reinterpret_cast<std::int32_t *>(d_sc.ptr + PL::hiddenSmOffset(M, H));
+            ap.scratch_act_q8 = reinterpret_cast<std::int8_t *>(d_sc.ptr + PL::actQ8Offset(M, H));
+            ap.scratch_act_sc = reinterpret_cast<float *>(d_sc.ptr + PL::actScOffset(M, H, K, F));
+            ap.scratch_act_sm = reinterpret_cast<std::int32_t *>(d_sc.ptr + PL::actSmOffset(M, H, K, F));
+            ap.scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(d_sc.ptr + PL::rowFixed32Offset(M, H, K, F));
+            ap.dispatch_packet.packet = {d_rid.ptr, d_off.ptr, d_eid.ptr, d_wt.ptr, d_os.ptr, d_cs.ptr, d_hid.ptr, static_cast<std::size_t>(M), static_cast<std::size_t>(cap_entries), H, K};
+            ap.dispatch_packet.placement = pl_binding; ap.dispatch_packet.control = d_ctrl.ptr; ap.dispatch_packet.grant = d_grant.ptr;
+            ap.dispatch_packet.hidden_rows_fp32 = d_hid.ptr; ap.dispatch_packet.routing_indices_fp32 = d_wt.ptr;
+            ap.dispatch_packet.routing_weights_fp32 = d_wt.ptr; ap.dispatch_packet.active_row_count_device = d_act.ptr;
+            ap.dispatch_packet.physical_rows = M; ap.dispatch_packet.stage_ordinal = 0u; ap.dispatch_packet.model_layer_index = 0;
+            ap.dispatch_packet.hidden_payload_layout = MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows;
+            ap.dispatch_packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+            ap.dispatch_acquire = {&d_ctrl.ptr->buffers[0].dispatch_signal.value, 1u};
+            ap.return_packet.local_canonical_route_contributions_fp32 = d_loc.ptr;
+            ap.return_packet.dispatch = ap.dispatch_packet.packet;
+            ap.return_packet.returned = {d_ret.ptr, static_cast<std::size_t>(cap_entries), H, d_wide.ptr};
+            ap.return_packet.control = d_ctrl.ptr; ap.return_packet.grant = d_grant.ptr;
+            ap.return_packet.physical_rows = M; ap.return_packet.stage_ordinal = 0u; ap.return_packet.model_layer_index = 0;
+            ap.return_packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+            ap.return_publication = {&d_ctrl.ptr->buffers[0].return_signal.value, 1u};
+            ap.runtime = fx.runtime_dev.ptr; ap.physical_rows = M; ap.hidden_columns = H; ap.routed_columns = F; ap.experts = E; ap.top_k = K;
+            ap.gate_execution_mask = fx.gate_mask; ap.down_execution_mask = fx.down_mask; ap.observe_histogram = 0u;
+
+            const std::uint64_t gp = ++gen;
+            const auto prog_p = rocm::prepareMappedFollowerMoEPrefill(dev, ap, gp);
+            EXPECT_EQ(prog_p.resources.private_bytes, 0u);
+
+            MoEOverlayActivationEpochControl hc{};
+            hc.channel.magic = kMoEOverlayActivationMagic; hc.channel.abi_version = kMoEOverlayActivationABIVersion; hc.channel.stage_count = 1u;
+            hc.channel.prefill_wire_policy = static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::FP32Canonical);
+            hc.admission.last_generation = 1u; hc.admission.digest = kTestDigest;
+            hc.admission.state = static_cast<std::uint32_t>(MoEOverlayActivationAdmissionState::Armed); hc.admission.ready_signal = 1u;
+            hc.identity.digest = kTestDigest; hc.identity.epoch_generation = 1u; hc.identity.placement_epoch_floor = 1u;
+            hc.identity.physical_rows_per_request = M; hc.identity.stage_count = 1u;
+            hc.buffers[0].dispatch_descriptor = {kTestDigest, 1u, 1u, static_cast<std::uint64_t>(live_rows), static_cast<std::uint64_t>(live_entries), moeOverlayDispatchPayloadBytes(live_rows, live_entries, H), 0u, 0};
+            hc.buffers[0].dispatch_signal.value = 1u;
+            MoEOverlayActivationDeviceEpochGrant hg{};
+            hg.digest = kTestDigest; hg.generation = 1u; hg.placement_epoch = 1u; hg.stage_count = 1u; hg.physical_rows = M;
+            hg.last_consumed_stage = -1; hg.last_published_stage = -1;
+            hg.endpoint = static_cast<std::uint32_t>(MoEOverlayActivationEndpoint::Follower);
+            hg.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active);
+            hg.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+            hg.graph_role = MoEOverlayInferenceGraphRole::MainPrefill;
+
+            // 1) 1-node HIP graph capture + FP32Canonical parity vs M=1 oracle + empty-layer replay + repeated replay!
+            d_ctrl.uploadScalar(hc, st.stream); d_grant.uploadScalar(hg, st.stream); d_ret.zero(st.stream);
+            ASSERT_EQ(hipStreamBeginCapture(st.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+            rocm::launchMappedFollowerMoEPrefill(prog_p, ap, st.stream, gp);
+            hipGraph_t gr = nullptr; hipGraphExec_t gx = nullptr;
+            ASSERT_EQ(hipStreamEndCapture(st.stream, &gr), hipSuccess);
+            std::size_t nnodes = 0u;
+            ASSERT_EQ(hipGraphGetNodes(gr, nullptr, &nnodes), hipSuccess);
+            EXPECT_EQ(nnodes, 1u);
+            ASSERT_EQ(hipGraphInstantiate(&gx, gr, nullptr, nullptr, 0), hipSuccess);
+            ASSERT_EQ(hipGraphLaunch(gx, st.stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(st.stream), hipSuccess);
+            const auto fp_out_1 = d_ret.download(st.stream);
+            EXPECT_EQ(countBitDiffs(fp_out_1, ref_return), 0u) << tc.name;
+
+            // Repeated replay equivalence (bit-exact!)
+            d_ctrl.uploadScalar(hc, st.stream); d_grant.uploadScalar(hg, st.stream); d_ret.zero(st.stream);
+            ASSERT_EQ(hipGraphLaunch(gx, st.stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(st.stream), hipSuccess);
+            const auto fp_out_2 = d_ret.download(st.stream);
+            EXPECT_EQ(countBitDiffs(fp_out_1, fp_out_2), 0u);
+
+            // Empty layer replay on same captured graph!
+            MoEOverlayActivationEpochControl hc_empty = hc;
+            hc_empty.buffers[0].dispatch_descriptor = {kTestDigest, 1u, 1u, 0u, 0u, moeOverlayDispatchPayloadBytes(0, 0, H), 0u, 0};
+            d_ctrl.uploadScalar(hc_empty, st.stream); d_grant.uploadScalar(hg, st.stream);
+            ASSERT_EQ(hipGraphLaunch(gx, st.stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(st.stream), hipSuccess);
+            EXPECT_EQ(d_ctrl.downloadScalar(st.stream).buffers[0].return_signal.value, 1u);
+            EXPECT_EQ(hipGraphExecDestroy(gx), hipSuccess);
+            EXPECT_EQ(hipGraphDestroy(gr), hipSuccess);
+
+            // 2) ExactQ8 + FixedPoint32Adaptive16 wire path: bit-exact 0 LSB vs FP32Canonical!
+            d_hid.upload(packExactQ8Host(host_hidden, M, H), st.stream);
+            ap.dispatch_packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+            ap.return_packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+            MoEOverlayActivationEpochControl hc_wire = hc;
+            hc_wire.channel.prefill_wire_policy = static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16);
+            d_ctrl.uploadScalar(hc_wire, st.stream); d_grant.uploadScalar(hg, st.stream); d_ret.zero(st.stream);
+            d_wide.upload(std::vector<std::int32_t>(M, -1), st.stream);
+            const std::uint64_t gpw = ++gen;
+            const auto prog_pw = rocm::prepareMappedFollowerMoEPrefill(dev, ap, gpw);
+            captureVerifyAndLaunch(st.stream, /*expected_nodes=*/1u, [&] {
+                rocm::launchMappedFollowerMoEPrefill(prog_pw, ap, st.stream, gpw);
+            });
+            const auto wire_ret = d_ret.download(st.stream);
+            const auto wire_wide = d_wide.download(st.stream);
+
+            int max_lsb = 0;
+            for (int r = 0; r < live_rows; ++r)
+            {
+                const int beg = h_offsets[r], end = h_offsets[r + 1];
+                if (end <= beg)
+                {
+                    EXPECT_EQ(wire_wide[r], 0);
+                    continue;
+                }
+                const float *w_slot = wire_ret.data() + static_cast<std::size_t>(h_orig_slots[beg]) * H;
+                const int is_wide = wire_wide[r];
+                for (int c = 0; c < H; ++c)
+                {
+                    std::int32_t ref_f = 0;
+                    for (int i = beg; i < end; ++i)
+                        ref_f += quantizeFixed32Host(fp_out_1[static_cast<std::size_t>(h_orig_slots[i]) * H + c]);
+                    const std::int32_t got = is_wide
+                        ? reinterpret_cast<const std::int32_t *>(w_slot)[c]
+                        : static_cast<std::int32_t>(reinterpret_cast<const std::int16_t *>(w_slot)[c]);
+                    max_lsb = std::max(max_lsb, std::abs(got - ref_f));
+                }
+            }
+            EXPECT_EQ(max_lsb, 0) << "ExactQ8+FixedPoint32Adaptive16 must match FP32Canonical to 0 LSB";
+        }
     }
 
 } // namespace

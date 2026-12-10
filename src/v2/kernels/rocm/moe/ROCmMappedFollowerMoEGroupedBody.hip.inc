@@ -546,13 +546,13 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         static constexpr unsigned kDescWords = sizeof(MoEOverlayActivationPayloadDescriptor) / sizeof(std::uint64_t);
         std::uint64_t desc_words[kDescWords];
         std::uint64_t dispatch_timeline;
-        std::int32_t row_ids[kMaxMappedFollowerGroupedRows];
-        std::int32_t entry_offsets[kMaxMappedFollowerGroupedRows + 1];
-        std::int32_t expert_ids[kMaxMappedFollowerGroupedEntries];
-        float route_weights[kMaxMappedFollowerGroupedEntries];
-        std::int32_t original_slots[kMaxMappedFollowerGroupedEntries];
-        std::int32_t compact_slots[kMaxMappedFollowerGroupedEntries];
-        std::uint8_t is_local_flag[kMaxMappedFollowerGroupedEntries];
+        std::int32_t row_ids[kMaxMappedFollowerSmallGroupedRows];
+        std::int32_t entry_offsets[kMaxMappedFollowerSmallGroupedRows + 1];
+        std::int32_t expert_ids[kMaxMappedFollowerSmallGroupedEntries];
+        float route_weights[kMaxMappedFollowerSmallGroupedEntries];
+        std::int32_t original_slots[kMaxMappedFollowerSmallGroupedEntries];
+        std::int32_t compact_slots[kMaxMappedFollowerSmallGroupedEntries];
+        std::uint8_t is_local_flag[kMaxMappedFollowerSmallGroupedEntries];
         moe_activation_packet_device::Q8DispatchWireScratch q8_wire_scratch;
     };
 
@@ -615,9 +615,9 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                          descriptor, *launch.grant, launch.stage_ordinal, launch.model_layer_index, timeline) &&
                      descriptor.live_rows <= static_cast<std::uint64_t>(launch.physical_rows) &&
                      descriptor.live_rows <= launch.packet.row_capacity &&
-                     descriptor.live_rows <= static_cast<std::uint64_t>(kMaxMappedFollowerGroupedRows) &&
+                     descriptor.live_rows <= static_cast<std::uint64_t>(kMaxMappedFollowerSmallGroupedRows) &&
                      descriptor.live_entries <= launch.packet.entry_capacity &&
-                     descriptor.live_entries <= static_cast<std::uint64_t>(kMaxMappedFollowerGroupedEntries) &&
+                     descriptor.live_entries <= static_cast<std::uint64_t>(kMaxMappedFollowerSmallGroupedEntries) &&
                      descriptor.live_entries <= descriptor.live_rows * static_cast<std::uint64_t>(launch.packet.top_k) &&
                      descriptor.payload_bytes == moeOverlayDispatchPayloadBytes(
                          descriptor.live_rows, descriptor.live_entries,
@@ -900,9 +900,9 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
             // Parallel PCIe metadata burst across all 4 waves (256 threads).
             {
                 const auto &pkt = args.dispatch_packet.packet;
-                const unsigned row_cap = waveUniform(min(static_cast<unsigned>(kMaxMappedFollowerGroupedRows),
+                const unsigned row_cap = waveUniform(min(static_cast<unsigned>(kMaxMappedFollowerSmallGroupedRows),
                                                          static_cast<unsigned>(pkt.row_capacity)));
-                const unsigned entry_cap = waveUniform(min(static_cast<unsigned>(kMaxMappedFollowerGroupedEntries),
+                const unsigned entry_cap = waveUniform(min(static_cast<unsigned>(kMaxMappedFollowerSmallGroupedEntries),
                                                            static_cast<unsigned>(pkt.entry_capacity)));
                 if (wave == 0u)
                 {
