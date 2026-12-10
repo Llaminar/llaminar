@@ -1026,6 +1026,16 @@ inline constexpr int kAttentionSplitTerms = 3;                                  
 static_assert(kAttentionHeadTile * kAttentionKeyTile == static_cast<int>(kThreads),
               "the softmax step assigns one (head, key) score to every thread");
 static_assert(kAttentionSliceDims % 16 == 0, "a warp slice is whole m16n8k16 reduction steps");
+static_assert(kAttentionKeyStride * sizeof(std::uint16_t) % 16 == 0, "each shared V row starts at an ldmatrix boundary");
+
+// Hopper's measured two-CTA quote keeps three K16 steps of the low Q term
+// in shared storage. Forcing that register cap on sm80/86/89 spills; other
+// images use the same arithmetic with compiler-managed Q registers.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+inline constexpr int kCountedSparseMinBlocksPerSM = 2;
+#else
+inline constexpr int kCountedSparseMinBlocksPerSM = 1;
+#endif
 
 /**
  * @brief Tensor-core D += A * B for one m16n8k16 BF16 tile with FP32 accumulation.
@@ -1106,11 +1116,17 @@ __device__ inline std::uint16_t exactKeyBF16(float value, bool chunk)
  * Launch geometry: rows x ceil(heads / 16) CTAs. NativeLive requires the
  * already-updated native extent exactly; only the standalone adapter accepts
  * an externally padded grid. Each row consumes only its visible key span.
+ * Counted prefill publishes P once as three exact BF16 planes and loads V
+ * pairs from the same key tile with a warp matrix transpose. Neither changes
+ * MMA order, visibility, shared lifetimes, or the two joins in each step.
  */
 template<bool NativeLive = false, class AttentionArgs = SparseAttentionArgs>
-__global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs a)
+__global__ __launch_bounds__(kThreads, NativeLive ? kCountedSparseMinBlocksPerSM : 1)
+void sparseAttentionKernel(AttentionArgs a)
 {
     constexpr bool draftBlock = std::is_same_v<AttentionArgs, DSparkBlockAttentionArgs>;
+    constexpr bool countedQTail = NativeLive && kCountedSparseMinBlocksPerSM == 2;
+    constexpr bool sharedQTail = draftBlock || countedQTail;
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int r = static_cast<int>(blockIdx.x) / groups;
     const int h0 = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
@@ -1146,18 +1162,20 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs 
 
     __shared__ __align__(16) std::uint16_t keys[kWarps][kAttentionKeyTile][kAttentionKeyStride];
     __shared__ __align__(16) float partial[kWarps][kAttentionHeadTile][kAttentionScoreStride];
-    __shared__ __align__(16) float probs[kAttentionHeadTile][kAttentionScoreStride];
+    struct SplitProbabilityTile { std::uint16_t term[kAttentionSplitTerms][kAttentionHeadTile][kAttentionScoreStride]; };
+    struct FloatProbabilityTile { float value[kAttentionHeadTile][kAttentionScoreStride]; };
+    __shared__ __align__(16) std::conditional_t<NativeLive, SplitProbabilityTile, FloatProbabilityTile> probs;
     __shared__ float rowScale[kAttentionHeadTile];
 
     // Query A fragments of this warp's slice, split once into exact BF16 terms.
     constexpr int kSteps = kAttentionSliceDims / 16;
     std::uint32_t qf[kSteps][kAttentionSplitTerms][4];
-    // Keep eight least-significant draft query fragments in bank-striped
-    // shared storage rather than spilling the key-address and softmax state.
-    // The target instantiation retains its original register and shared ABI.
-    constexpr int firstTailStep = kSteps / 2;
+    // The original draft tail and the measured Hopper prefill tail are
+    // bank-striped by lane. Each thread reads only what it stored, at its
+    // original K-step/term position, so moving Q needs no additional join.
+    constexpr int firstTailStep = countedQTail ? 1 : kSteps / 2;
     std::uint32_t *tail = nullptr;
-    if constexpr (draftBlock)
+    if constexpr (sharedQTail)
     {
         __shared__ std::uint32_t tailFragments[(kSteps - firstTailStep) * 4 * kThreads];
         tail = tailFragments;
@@ -1181,7 +1199,7 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs 
 #pragma unroll
             for (int k = 0; k < kAttentionSplitTerms; ++k)
             {
-                if constexpr (draftBlock)
+                if constexpr (sharedQTail)
                     if (k == kAttentionSplitTerms - 1 && ks >= firstTailStep)
                     {
                         tail[((ks - firstTailStep) * 4 + i) * kThreads + threadIdx.x] = terms[k];
@@ -1289,6 +1307,34 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs 
                         __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
                     if (keyKind != 0 && d < dim)
                     {
+                        if constexpr (NativeLive)
+                        {
+                            if (keyKind == 2)
+                            {
+                                const auto *entry = static_cast<const std::uint8_t *>(keySource);
+                                // Counted capture admits word-aligned compact
+                                // bases. Eight-byte record strides preserve that
+                                // alignment; each FP8 pair shares a 64-D scale.
+                                if (d >= nope)
+                                {
+                                    // RoPE is already the original BF16 pair.
+                                    const int offset = nope + 2 * (d - nope);
+                                    pair = *reinterpret_cast<const std::uint32_t *>(entry + offset);
+                                }
+                                else
+                                {
+                                    const auto codes = *reinterpret_cast<const std::uint16_t *>(entry + d);
+                                    const auto scale = qat::exp2i(static_cast<int>(
+                                        entry[a.format.scaleOffset() + d / kFP8BlockSize]) - 127);
+                                    const auto x = qat::mulRn(qat::decodeE4M3(static_cast<std::uint8_t>(codes)), scale);
+                                    const auto y = qat::mulRn(qat::decodeE4M3(static_cast<std::uint8_t>(codes >> 8)), scale);
+                                    pair = static_cast<std::uint32_t>(exactKeyBF16(x, false)) |
+                                           (static_cast<std::uint32_t>(exactKeyBF16(y, false)) << 16);
+                                }
+                                reinterpret_cast<std::uint32_t *>(keys[warp][jj])[lane] = pair;
+                                continue;
+                            }
+                        }
                         float v0, v1;
                         if (keyKind == 1)
                         {
@@ -1327,7 +1373,7 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs 
 #pragma unroll
                     for (int k = 0; k < kAttentionSplitTerms; ++k)
                     {
-                        if constexpr (draftBlock)
+                        if constexpr (sharedQTail)
                             if (k == kAttentionSplitTerms - 1 && ks >= firstTailStep)
                             {
                                 std::uint32_t fragment[4];
@@ -1364,7 +1410,20 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs 
             const float correction = expf(m - mNew);
             l = l * correction + rowSum;
             m = mNew;
-            probs[si][sj] = p;
+            if constexpr (NativeLive)
+            {
+                // The scalar half of splitBF16: identical RN terms before
+                // publication, once per probability rather than per warp.
+                float residual = p;
+#pragma unroll
+                for (int term = 0; term < kAttentionSplitTerms; ++term)
+                {
+                    const auto h = qat::encodeBF16(residual);
+                    probs.term[term][si][sj] = h;
+                    residual = qat::subRn(residual, qat::decodeBF16(h));
+                }
+            }
+            else probs.value[si][sj] = p;
             if (sj == 0) rowScale[si] = correction;
         }
         __syncthreads();
@@ -1384,21 +1443,44 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs 
 #pragma unroll
             for (int i = 0; i < 4; ++i)
             {
-                const float2 pv =
-                    *reinterpret_cast<const float2 *>(&probs[g + 8 * (i & 1)][2 * t + 8 * (i >> 1)]);
-                std::uint32_t terms[kAttentionSplitTerms];
-                splitBF16(pv.x, pv.y, terms);
+                const int h = g + 8 * (i & 1), key = 2 * t + 8 * (i >> 1);
+                if constexpr (NativeLive)
+                {
 #pragma unroll
-                for (int k = 0; k < kAttentionSplitTerms; ++k) pf[k][i] = terms[k];
+                    for (int term = 0; term < kAttentionSplitTerms; ++term)
+                        pf[term][i] = *reinterpret_cast<const std::uint32_t *>(&probs.term[term][h][key]);
+                }
+                else
+                {
+                    const float2 pv = *reinterpret_cast<const float2 *>(&probs.value[h][key]);
+                    std::uint32_t terms[kAttentionSplitTerms];
+                    splitBF16(pv.x, pv.y, terms);
+#pragma unroll
+                    for (int term = 0; term < kAttentionSplitTerms; ++term) pf[term][i] = terms[term];
+                }
             }
 #pragma unroll
             for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
             {
-                const int c = nt * 8 + g;
-                const std::uint32_t b0 = static_cast<std::uint32_t>(keys[warp][2 * t][c]) |
-                                         (static_cast<std::uint32_t>(keys[warp][2 * t + 1][c]) << 16);
-                const std::uint32_t b1 = static_cast<std::uint32_t>(keys[warp][2 * t + 8][c]) |
-                                         (static_cast<std::uint32_t>(keys[warp][2 * t + 9][c]) << 16);
+                std::uint32_t b0, b1;
+                if constexpr (NativeLive)
+                {
+                    // Two adjacent 8-key matrices supply V's low/high K8.
+                    // The transpose gives column g and adjacent keys 2t and
+                    // 2t+1 in precisely the original packed B registers.
+                    const auto address = static_cast<std::uint32_t>(
+                        __cvta_generic_to_shared(&keys[warp][lane & 15][nt * 8]));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];"
+                        : "=r"(b0), "=r"(b1) : "r"(address));
+                }
+                else
+                {
+                    const int c = nt * 8 + g;
+                    b0 = static_cast<std::uint32_t>(keys[warp][2 * t][c]) |
+                         (static_cast<std::uint32_t>(keys[warp][2 * t + 1][c]) << 16);
+                    b1 = static_cast<std::uint32_t>(keys[warp][2 * t + 8][c]) |
+                         (static_cast<std::uint32_t>(keys[warp][2 * t + 9][c]) << 16);
+                }
 #pragma unroll
                 for (int k = 0; k < kAttentionSplitTerms; ++k) mmaBF16(o[nt], pf[k], b0, b1);
             }

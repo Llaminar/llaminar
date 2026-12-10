@@ -276,6 +276,14 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
     // address must carry the same float2 alignment even for a tensor view.
     if (reinterpret_cast<std::uintptr_t>(a.output) % alignof(float2) != 0u)
         throw std::invalid_argument("DeepSeek-V4 native attention output requires an aligned FP32 channel pair");
+    // Counted prefill loads packed FP8 pairs and BF16 rope words directly.
+    // Its compact arena views have INT32 bases and eight-byte record strides;
+    // reject a foreign byte view before recording either counted binding.
+    const auto packedWordAligned = [](const std::uint8_t *base) {
+        return reinterpret_cast<std::uintptr_t>(base) % alignof(std::uint32_t) == 0u;
+    };
+    if (prefill && (!packedWordAligned(a.rawRing) || (a.access != CompressedAccess::None && !packedWordAligned(a.pool))))
+        throw std::invalid_argument("DeepSeek-V4 counted sparse attention requires word-aligned compact KV views");
     const auto groups = 1u + static_cast<unsigned>(a.heads - 1) / backend::kAttentionHeadTile;
     if (static_cast<std::uint64_t>(m) * groups > INT_MAX)
         throw std::invalid_argument("DeepSeek-V4 prefill attention exceeds native CTA extent");
