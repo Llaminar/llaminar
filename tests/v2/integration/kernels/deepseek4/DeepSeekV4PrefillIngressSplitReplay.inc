@@ -20,7 +20,9 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitIngressReplay)
     llaminar2::initializeCUDAHardwareMetadata();
     namespace backend = llaminar2::deepseek4::cuda;
     using Fp = llaminar2::cuda::FloatingDecodeProjection;
-    constexpr int M = 67, H = 131, HC = 2, Mix = (2 + HC) * HC, F = 65, Dh = 128, Hq = 3;
+    // A wide live row-finish wave exceeds one CTA per SM. Keep tight
+    // K/N operands to exercise the original ragged TMA/packing contracts.
+    constexpr int M = 513, H = 131, HC = 2, Mix = (2 + HC) * HC, F = 65, Dh = 128, Hq = 3;
     constexpr int K0 = HC * H, Nq = Hq * Dh;
     constexpr float guard = -317.25f, eps = 1.e-6f;
     const auto device = llaminar2::DeviceId::cuda(ordinal);
@@ -73,7 +75,8 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitIngressReplay)
     const std::array buffers{&mix,&norm,&post,&comb,&qa,&kv,&qb};
     const std::array widths{Mix,H,HC,HC*HC,F,Dh,Nq};
     std::array<std::vector<float>, buffers.size()> full;
-    for (const int active : {M,0,1,65,M})
+    DenseReplayWords replayWords("ingress.f32");
+    for (const int active : {M,0,1,65,257,M})
     {
         SCOPED_TRACE(active);
         const std::vector<std::int32_t> counter{19,active,21};
@@ -95,11 +98,13 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitIngressReplay)
             const auto v=download(*buffers[i]);
             if (full[i].empty()) full[i]=v;
             const auto live=static_cast<std::size_t>(active)*widths[i];
+            replayWords.append(std::span(v).subspan(1,live));
             EXPECT_EQ(std::memcmp(v.data()+1,full[i].data()+1,live*sizeof(float)),0) << i;
             EXPECT_EQ(v.front(),guard) << i;
             EXPECT_TRUE(std::all_of(v.begin()+1+live,v.end(),[=](float x){return x==guard;})) << i;
         }
     }
+    replayWords.finish();
     // Use the offered FP32 HC operands and round both once. Check that the
     // fixture distinguishes rounded B from the original FP32 weight.
     unsigned distinguishesHc=0;

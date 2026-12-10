@@ -153,10 +153,10 @@ struct PrefillIngressProgram::Impl
     std::optional<GroupedProjectionArgs> draftMixer;
     std::optional<HopperIngressMaps> splitMaps;
 
-    /** @brief Keep the split member at one work CTA per available processor. */
+    /** @brief Use the same admitted cap for the shared selector and the cooperative work node. */
     unsigned residentGrid() const noexcept
     {
-        return splitMaps ? native.availableProcessors() : native.maximumGrid();
+        return native.maximumGrid();
     }
 
 #if CUDART_VERSION >= 13000
@@ -345,8 +345,10 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     }
     auto admission = Native::prepare(device, entry, cuda_detail::kThreads, shared, workspaceGeneration,
         NativeResidentLaunchPolicy::Cooperative, reserve);
-    if (a.split && admission.maximumGrid() < admission.availableProcessors())
-        throw std::logic_error("DeepSeek-V4 Hopper ingress cannot admit one cooperative CTA per available SM");
+    // The TMA ring and HC/head/compressor overlays are CTA-private. The
+    // original live work waves and carry barriers are independent of grid width.
+    if (a.split && admission.resources().blocks_per_processor != 2u)
+        throw std::logic_error("DeepSeek-V4 Hopper ingress requires two resident cooperative CTAs per SM");
     return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, admission,
         draftMixer ? std::optional{*draftMixer} : std::nullopt, std::move(maps)}));
 }

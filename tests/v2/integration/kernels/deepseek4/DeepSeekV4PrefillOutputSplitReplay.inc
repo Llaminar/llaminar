@@ -6,9 +6,40 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
 #include <bit>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 
 namespace
 {
+/** @brief Optional terminal dump for comparing identical registered replays across sealed cores. */
+class DenseReplayWords
+{
+public:
+    explicit DenseReplayWords(const char *file)
+    {
+        if (const auto *dir = std::getenv("LLAMINAR_TEST_DENSE_REPLAY_WORD_DIR"); dir && *dir)
+        {
+            stream_.open(std::filesystem::path(dir) / file, std::ios::binary);
+            stream_.exceptions(std::ios::failbit | std::ios::badbit);
+        }
+    }
+
+    void append(std::span<const float> words)
+    {
+        if (stream_.is_open() && !words.empty())
+            stream_.write(reinterpret_cast<const char *>(words.data()), words.size_bytes());
+    }
+
+    void finish()
+    {
+        if (stream_.is_open()) stream_.close();
+    }
+
+private:
+    std::ofstream stream_;
+};
+
 /** @brief Host BF16 RNE bit rounding, independent of CUDA split code. */
 float replayBf16(float x)
 {
@@ -36,11 +67,14 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputReplay)
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware,ordinal));
     if (hardware.major!=9 || hardware.minor!=0) GTEST_SKIP()<<"Hopper split Wo requires sm_90a";
-    constexpr int capacity=4096, groups=2, groupWidth=80, columns=273;
+    // 192 live Wo_b tiles at M4096 cross the one-CTA-per-SM ceiling
+    // on Hopper; short and empty replays still reuse the same graph.
+    constexpr int capacity=4096, groups=2, groupWidth=80, columns=537;
     constexpr float guard=-333.25f;
     constexpr std::uint64_t generation=42;
     const auto device=llaminar2::DeviceId::cuda(ordinal);
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
+    DenseReplayWords words("wo.f32");
     for (int rank:{128,129})
     {
         SCOPED_TRACE(rank);
@@ -109,6 +143,8 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputReplay)
             };
             ASSERT_TRUE(tailIsGuard(actualLow,fullK));
             ASSERT_TRUE(tailIsGuard(actualOut,columns));
+            words.append(std::span(actualLow).first(std::size_t(m)*fullK));
+            words.append(std::span(actualOut).first(std::size_t(m)*columns));
             const auto planes=download(scratch);
             const auto poison=std::uint16_t(m&1?0x8383:0x7f7f);
             ASSERT_TRUE(std::all_of(planes.begin()+(m?scratchWords:0u),planes.end(),[&](auto v){return v==poison;}));
@@ -133,4 +169,5 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputReplay)
             }
         }
     }
+    words.finish();
 }

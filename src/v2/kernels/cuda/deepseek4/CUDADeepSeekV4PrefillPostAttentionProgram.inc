@@ -386,10 +386,10 @@ namespace llaminar2::deepseek4::cuda
         struct SplitBinding { split_output::Arguments args; split_output::Descriptors maps; };
         std::optional<SplitBinding> split;
 
-        /** @brief Hold the counted split arm to N11's one-work-unit-per-processor grid ceiling. */
+        /** @brief Use the same admitted cap for the shared selector and the cooperative work node. */
         unsigned residentGrid() const noexcept
         {
-            return split ? admission.availableProcessors() : admission.maximumGrid();
+            return admission.maximumGrid();
         }
 
         /** @brief Publish the selected work ABI to the ordinary or shared TP capture owner. */
@@ -446,8 +446,10 @@ namespace llaminar2::deepseek4::cuda
             using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
             const auto admitted = Native::prepare(device, split_output::prepareEntry(), cuda_detail::kThreads,
                 split_output::kDynamicShared, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
-            if (admitted.maximumGrid() < admitted.availableProcessors())
-                throw std::invalid_argument("DeepSeek-V4 split output cannot admit one cooperative CTA per available SM");
+            // Two CTAs share no writable state: each owns a private TMA ring and
+            // whole output tiles. Seal the loaded residency, not a nominal SM count.
+            if (admitted.resources().blocks_per_processor != 2u)
+                throw std::invalid_argument("DeepSeek-V4 Hopper split output requires two resident cooperative CTAs per SM");
             projection.splitHopper = true;
             split_output::Arguments a{rows, raw.value_or(RawStoreArgs{}),
                 {g.input, static_cast<const std::uint16_t *>(g.weight), g.output, static_cast<unsigned>(g.groups),
