@@ -70,12 +70,26 @@ namespace llaminar2::rocm
         return nullptr;
     }
 
+    namespace mapped_follower_moe_grouped
+    {
+        /** @brief Explicit all-19-codebook compatibility grouped follower kernel (256 VGPRs/wave -> 0B spills). */
+        __global__ __launch_bounds__(256, 1) void fastMappedFollowerMoEGroupedCompatKernel(
+            MappedFollowerMoEGroupedArgs args,
+            unsigned dynamic_bytes,
+            NativeEmbeddingIQTables iq_tables)
+        {
+            __shared__ MappedFollowerGroupedStaticLds scratch;
+            extern __shared__ __align__(16) unsigned char dynamic_storage[];
+            fastMappedFollowerMoEGroupedBody<kFastDynamicCodebook, kFastDynamicCodebook, true, kFastDynamicCodebook>(
+                args, dynamic_bytes, iq_tables, scratch, dynamic_storage);
+        }
+    } // namespace mapped_follower_moe_grouped
+
     const void *fastMappedFollowerMoEGroupedCompatFunction() noexcept
     {
         using namespace mapped_follower_moe;
         using namespace mapped_follower_moe_grouped;
-        return reinterpret_cast<const void *>(
-            &fastMappedFollowerMoEGroupedKernel<kFastDynamicCodebook, kFastDynamicCodebook, true>);
+        return reinterpret_cast<const void *>(&fastMappedFollowerMoEGroupedCompatKernel);
     }
 
 } // namespace llaminar2::rocm

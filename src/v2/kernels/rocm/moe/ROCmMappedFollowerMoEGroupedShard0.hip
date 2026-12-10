@@ -170,17 +170,34 @@ namespace llaminar2::rocm
         const std::size_t F = static_cast<std::size_t>(args.routed_columns);
         const std::size_t hidden_q8_bytes = (H / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48);
         const std::size_t hidden_row_q8_bytes = (hidden_q8_bytes + 63u) & ~std::size_t(63u);
+        const std::size_t down_row_q8_bytes = ((F / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48) + 15u) & ~std::size_t(15u);
         const std::size_t phase0_bytes =
             (hidden_row_q8_bytes + sizeof(mapped_follower_moe_grouped::GroupedPhase0BurstLds) + 15u) & ~std::size_t(15u);
-        const std::size_t slab_blocks = ((H / 32u) + 15u) & ~std::size_t(15u);
-        const std::size_t panel_bytes = 2u * slab_blocks * 64u * sizeof(std::uint32_t);
-        const std::size_t phase1_bytes = (hidden_q8_bytes + panel_bytes + 15u) & ~std::size_t(15u);
-        // Phase 2 tiles live_entries in batches of <= 16 entries (identical LDS budget to M=1).
-        const std::size_t down_q8_bytes =
-            (((16u * F) / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48) + 63u) & ~std::size_t(63u);
-        const std::size_t down_stage_bytes = 4u * 4u * 64u * sizeof(float);
-        const std::size_t phase2_bytes = (down_q8_bytes + down_stage_bytes + 15u) & ~std::size_t(15u);
-        const std::size_t dynamic_bytes = std::max({phase0_bytes, phase1_bytes, phase2_bytes});
+        // Select largest multi-row group size c in {2, 1} fitting 3 CTAs/CU (<= 20,480 B dynamic LDS -> 162 CTAs = 12w/CU!).
+        // Phase 1 uses 4 full Wave64s (Gate_lo, Gate_hi, Up_lo, Up_hi) on 64 consecutive cols (ZERO divergence, 1 barrier/tile!).
+        const std::size_t three_cta_budget = std::min<std::size_t>(max_dynamic, 20480u);
+        const auto compute_dyn_for_c = [&](std::uint32_t c) -> std::size_t {
+            const std::size_t p1_rows = std::size_t(c) * hidden_q8_bytes;
+            const std::size_t p1_parts = std::size_t(c) * (2u * 8u + 1u) * 64u * sizeof(float);
+            const std::size_t p1 = (p1_rows + p1_parts + 15u) & ~std::size_t(15u);
+            const std::size_t p2_rows = std::size_t(c) * down_row_q8_bytes;
+            const std::size_t p2_stage = 4u * 64u * sizeof(float);
+            const std::size_t p2 = (p2_rows + p2_stage + 15u) & ~std::size_t(15u);
+            return std::max({phase0_bytes, p1, p2});
+        };
+        std::uint32_t chosen_c = 1u;
+        std::size_t dynamic_bytes = compute_dyn_for_c(1u);
+        for (const std::uint32_t cand_c : {2u, 1u})
+        {
+            const std::size_t bytes = compute_dyn_for_c(cand_c);
+            if (bytes <= three_cta_budget)
+            {
+                chosen_c = cand_c;
+                dynamic_bytes = bytes;
+                break;
+            }
+        }
+        args.max_group_c = chosen_c;
         if (!dynamic_bytes || dynamic_bytes > max_dynamic || (dynamic_bytes & 15u))
             throw std::invalid_argument("ROCm grouped mapped follower MoE dynamic LDS exceeds device capacity");
 
@@ -193,12 +210,12 @@ namespace llaminar2::rocm
             cus > 8u ? 6u : (cus > 4u ? 4u : 0u));
 
         const auto adm = NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
-            device, fn, 1024u, dynamic_bytes, generation,
+            device, fn, 256u, dynamic_bytes, generation,
             NativeResidentLaunchPolicy::Ordinary, co_residency);
         if (adm.resources().private_bytes != 0u)
             throw std::runtime_error("ROCm grouped mapped follower MoE requires zero private memory and zero register spills");
 
-        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors()));
+        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors() * 3u));
         return PreparedMappedFollowerMoE{
             .device = device,
             .generation = generation,
@@ -244,7 +261,7 @@ namespace llaminar2::rocm
         const hipError_t err = hipLaunchKernel(
             program.fn,
             dim3(program.grid, 1u, 1u),
-            dim3(1024u, 1u, 1u),
+            dim3(256u, 1u, 1u),
             params,
             program.dynamic_bytes,
             hip_stream);

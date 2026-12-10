@@ -54,7 +54,9 @@ namespace llaminar2::rocm
         std::uint32_t local_live_count;
         std::uint32_t expert_count;
         std::uint32_t use_prefill_wire;
-        std::uint32_t pad0;
+        std::uint32_t num_groups;
+        std::uint32_t next_gu_tile;
+        std::uint32_t next_dn_tile;
         const native_runtime_abi::DeviceMoEExpertDescriptorView *experts_table;
         const std::uint8_t *local_compute_mask;
         std::int32_t entry_offsets[kMaxMappedFollowerGroupedRows + 1];
@@ -64,6 +66,10 @@ namespace llaminar2::rocm
         std::int32_t experts[kMaxMappedFollowerGroupedEntries];
         float weights[kMaxMappedFollowerGroupedEntries];
         std::int32_t original_slots[kMaxMappedFollowerGroupedEntries];
+        std::int32_t group_expert[kMaxMappedFollowerGroupedEntries];
+        std::uint16_t group_begin[kMaxMappedFollowerGroupedEntries];
+        std::uint16_t grouped_entry_idx[kMaxMappedFollowerGroupedEntries];
+        std::uint8_t group_cnt[kMaxMappedFollowerGroupedEntries];
     };
     static_assert(alignof(MappedFollowerGroupedHeader) == 64u);
 
@@ -134,6 +140,7 @@ namespace llaminar2::rocm
         ResidentMoEPartitionPolicy routed_down_policy{};
         std::uint32_t gate_execution_mask = 0u;
         std::uint32_t down_execution_mask = 0u;
+        std::uint32_t max_group_c = 4u;
         std::uint8_t has_admission_acquire = 0u;
         std::uint8_t observe_histogram = 1u;
     };
