@@ -565,7 +565,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /** @brief Roofline adaptive 16-col FastDp4a dispatcher for Shared & Routed Gate/Up (with SMEM IQ2/sign LUTs!). */
-        template <PrefillHCFFNCodebookShard Shard, bool Gathered>
+        template <PrefillHCFFNCodebookShard Shard, bool Gathered, bool EnableLargeQuantMma = false>
         __device__ __forceinline__ void dispatchVerifierTile16Row8(
             const DeviceNativeQuantisedMatrixDesc &w,
             unsigned kb,
@@ -664,22 +664,22 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     if (w.codebook_id == 5u && grouped_verifier::verifierUsesPrimaryMetadataForm<5>(w))
                     {
-                        grouped_verifier::verifierTile16BestRaw<5, false, true, true, false, false, false>(
+                        grouped_verifier::verifierTile16BestRaw<5, false, true, true, EnableLargeQuantMma, false, false>(
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
                 }
                 else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45b)
                 {
-                    if (w.codebook_id == 7u && grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w))
+                    if (w.codebook_id == 7u && (EnableLargeQuantMma || grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w)))
                     {
-                        grouped_verifier::verifierTile16BestRaw<7, false, true, true, false, false, false>(
+                        grouped_verifier::verifierTile16BestRaw<7, false, true, !EnableLargeQuantMma, EnableLargeQuantMma, false, false>(
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
                     if (w.codebook_id == 19u)
                     {
-                        grouped_verifier::verifierTile16BestRaw<19, false, true, true, false, false, false>(
+                        grouped_verifier::verifierTile16BestRaw<19, false, true, true, EnableLargeQuantMma, false, false>(
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
@@ -688,8 +688,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     if (w.codebook_id == 12u && grouped_verifier::verifierUsesPrimaryMetadataForm<12>(w))
                     {
-                        grouped_verifier::verifierTile16BestRaw<12, false, true, true, false, false, false>(
-                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
+                        grouped_verifier::verifierTile16BestRaw<12, false, true, true, EnableLargeQuantMma, false, false>(
+                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows,
+                            nullptr, nullptr, 0, EnableLargeQuantMma ? sh.dp16.iq2_lut : nullptr);
                         return;
                     }
                 }
@@ -697,7 +698,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     if (w.codebook_id == 24u)
                     {
-                        grouped_verifier::verifierTile16BestRaw<24, false, true, true, false, false, false>(
+                        grouped_verifier::verifierTile16BestRaw<24, false, true, true, EnableLargeQuantMma, false, false>(
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
@@ -706,7 +707,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     if (w.codebook_id == 8u && grouped_verifier::verifierUsesPrimaryMetadataForm<8>(w))
                     {
-                        grouped_verifier::verifierTile16BestRaw<8, false, true, true, false, false, false>(
+                        grouped_verifier::verifierTile16BestRaw<8, false, true, true, EnableLargeQuantMma, false, false>(
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
@@ -721,13 +722,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     }
                     if (w.codebook_id == 12u && grouped_verifier::verifierUsesPrimaryMetadataForm<12>(w))
                     {
-                        grouped_verifier::verifierTile16BestRaw<12, false, true, true, false, false, false>(
+                        grouped_verifier::verifierTile16BestRaw<12, false, true, true, true, false, false>(
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
                     if (w.codebook_id == 4u)
                     {
-                        grouped_verifier::verifierTile16BestRaw<4, false, true, true, false, false, false>(
+                        grouped_verifier::verifierTile16BestRaw<4, false, true, true, true, false, false>(
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
@@ -880,7 +881,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /** @brief 1-PASS M = 1..16 Down dispatcher (`bps == 1`, mutually-exclusive pre-Q8 or FP32 SwiGLU-Q8!). */
-        template <PrefillHCFFNCodebookShard Shard>
+        template <PrefillHCFFNCodebookShard Shard, bool EnableLargeQuantMma = false>
         __device__ __forceinline__ void dispatchVerifierDirectDownFromF32(
             const DeviceNativeQuantisedMatrixDesc &w,
             unsigned col_base256,
@@ -941,15 +942,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
                                Shard == PrefillHCFFNCodebookShard::ShardQ45b)
             {
-                if (w.codebook_id == 7u && grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w))
+                if (w.codebook_id == 7u && (EnableLargeQuantMma || grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w)))
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<7, true>(w, col_base256, r_cnt, packed_rows,
+                    grouped_verifier::verifierDirectDownMma256FromF32<7, !EnableLargeQuantMma, EnableLargeQuantMma>(w, col_base256, r_cnt, packed_rows,
                         act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
                     return;
                 }
                 if (w.codebook_id == 19u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<19, true>(w, col_base256, r_cnt, packed_rows,
+                    grouped_verifier::verifierDirectDownMma256FromF32<19, true, EnableLargeQuantMma>(w, col_base256, r_cnt, packed_rows,
                         act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
                     return;
                 }
@@ -960,17 +961,29 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 if (w.codebook_id == 4u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<4, true, false, true>(
+                    grouped_verifier::verifierDirectDownMma256FromF32<4, true, true, true>(
                         w, col_base256, r_cnt, packed_rows,
                         act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
                     return;
                 }
                 if (w.codebook_id == 6u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<6, true, false, true>(
+                    grouped_verifier::verifierDirectDownMma256FromF32<6, true, true, true>(
                         w, col_base256, r_cnt, packed_rows,
                         act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
                     return;
+                }
+                if constexpr (EnableLargeQuantMma &&
+                              (Shard == PrefillHCFFNCodebookShard::ShardIQa ||
+                               Shard == PrefillHCFFNCodebookShard::ShardIQb))
+                {
+                    if (w.codebook_id == 8u && grouped_verifier::verifierUsesPrimaryMetadataForm<8>(w))
+                    {
+                        grouped_verifier::verifierDirectDownMma256FromF32<8, true, true, true>(
+                            w, col_base256, r_cnt, packed_rows,
+                            act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                        return;
+                    }
                 }
                 if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                 {
@@ -987,13 +1000,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 if (w.codebook_id == 8u && grouped_verifier::verifierUsesPrimaryMetadataForm<8>(w))
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<8, true>(w, col_base256, r_cnt, packed_rows,
+                    grouped_verifier::verifierDirectDownMma256FromF32<8, true, EnableLargeQuantMma>(w, col_base256, r_cnt, packed_rows,
                         act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
                     return;
                 }
                 if (w.codebook_id == 19u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<19, true>(w, col_base256, r_cnt, packed_rows,
+                    grouped_verifier::verifierDirectDownMma256FromF32<19, true, EnableLargeQuantMma>(w, col_base256, r_cnt, packed_rows,
                         act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
                     return;
                 }
@@ -2697,6 +2710,11 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     grouped_verifier::stageVerifierIq2SLutNoSync(sh.proj.iq2_tmma.lut_s, threadIdx.x);
                 }
 #endif
+                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa)
+                {
+                    sh.proj.dp16.iq2_lut[threadIdx.x] =
+                        __ldg(::llaminar2::cuda_native_quantised::d_iq3xxs_grid + threadIdx.x);
+                }
                 if (threadIdx.x == 0u)
                 {
                     auto *ctrs = reinterpret_cast<std::int32_t *>(static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[14]);
@@ -2734,7 +2752,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                            static_cast<std::size_t>(inv.routed_intermediate))
                         : 0u;
                     float *dst_f32 = reinterpret_cast<float *>(sbp + inv.scratch_off[17]) + rt_half_floats;
-                    detail::dispatchVerifierTile16Row8<Shard, true>(
+                    detail::dispatchVerifierTile16Row8<Shard, true, true>(
                         w_cur, kb_rt, bps_rt, t16 << 4, r_cnt_gu,
                         reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[6]),
                         reinterpret_cast<const float *>(sbp + inv.scratch_off[7]),
@@ -3027,7 +3045,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     inter_dim = inv.routed_intermediate;
                     out_v = inv.route_partials;
                 }
-                detail::dispatchVerifierDirectDownFromF32<Shard>(
+                detail::dispatchVerifierDirectDownFromF32<Shard, true>(
                     *d_ptr, col_b, r_cnt, is_sh ? nullptr : pk_v,
                     act_p0, act_p1, kUsePreQ8 && !is_sh, row_base, inter_dim, sh.proj,
                     out_v, inv.hidden, !is_sh, inv.top_k);

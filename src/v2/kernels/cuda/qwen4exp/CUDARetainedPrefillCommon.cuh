@@ -3230,6 +3230,15 @@ namespace llaminar2::cuda::retained_prefill
         }
     }
 
+    __device__ __forceinline__ void persistentQ8HCInjection(
+        const int8_t *__restrict__ A_codes,
+        const float *__restrict__ A_scales,
+        const DeviceNativeQuantisedMatrixDesc &w,
+        int M,
+        float *__restrict__ out,
+        int cta_id,
+        int num_ctas);
+
     /** @brief Stage SMEM call args once and invoke 1-arg __noinline__ IMMA GEMM body. */
     template <uint8_t CodebookId, class Epilogue>
     __device__ __forceinline__ void persistentImmaGemmTileLoop(
@@ -3244,6 +3253,15 @@ namespace llaminar2::cuda::retained_prefill
         const Epilogue &epilogue,
         int tile_end = 0x3fffffff)
     {
+        if constexpr (CodebookId == 19 && Epilogue::kKind == PrefillEpilogueKind::DirectStore)
+        {
+            // Fast 0-ULP warp-per-(row,col) Q8_0 hc_injection (N == 4) for HCFFN, GDN, and QSA!
+            if (w.n == 4 && epilogue.ld == 4 && tile_end == 0x3fffffff)
+            {
+                persistentQ8HCInjection(A_codes, A_scales, w, M, epilogue.dst, tile_start, tile_stride);
+                return;
+            }
+        }
         if (localTid() == 0)
         {
             sh.args.A_codes = A_codes;
@@ -4921,6 +4939,84 @@ namespace llaminar2::cuda::retained_prefill
                 __fadd_rn(inj_branch_partials[base + 0u], inj_branch_partials[base + 4u]),
                 __fadd_rn(inj_branch_partials[base + 8u], inj_branch_partials[base + 12u]));
             injection_out[idx] = s;
+        }
+    }
+
+    /**
+     * @brief Warp-per-(row, col) exact ascending Q8_0 HC injection (`N <= 16`, `K = 4H = 10240`, 0-ULP!).
+     *
+     * Replaces under-utilized `BM=64, BN=128` IMMA (`8` tiles on `160` CTAs = `5%` GPU!) with `M * N`
+     * full warps (`2,048` warps at `M=512, N=4` -> `100%` GPU utilization!) reading L2-hot `norm_codes`
+     * in coalesced 128B (4-Kblock) lines while accumulating `b = 0..blocks-1` in strict ascending order.
+     */
+    __device__ __forceinline__ void persistentQ8HCInjection(
+        const int8_t *__restrict__ A_codes,
+        const float *__restrict__ A_scales,
+        const DeviceNativeQuantisedMatrixDesc &w,
+        int M,
+        float *__restrict__ out,
+        int cta_id,
+        int num_ctas)
+    {
+        const int N = w.n;
+        const int blocks = static_cast<int>(w.blocks_per_row);
+        if (M <= 0 || N <= 0 || blocks <= 0)
+            return;
+        const int tid = localTid();
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int b_off = lane >> 3;
+        const int word  = lane & 7;
+        const int total_tasks = M * N;
+        const int g_warp = cta_id * 8 + warp;
+        const int stride_warps = num_ctas * 8;
+        const auto *a_w  = reinterpret_cast<const int32_t *>(A_codes);
+        const auto *w_w  = reinterpret_cast<const int32_t *>(w.payload);
+        const auto *w_sc = static_cast<const uint16_t *>(w.scales);
+
+#pragma unroll 1
+        for (int task = g_warp; task < total_tasks; task += stride_warps)
+        {
+            const int row = task / N;
+            const int col = task - row * N;
+            const std::size_t a_row_w = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks) * 8u;
+            const std::size_t a_row_b = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks);
+            float acc = 0.0f;
+#pragma unroll 1
+            for (int blk0 = 0; blk0 < blocks; blk0 += 4)
+            {
+                const int blk = blk0 + b_off;
+                int32_t d = 0;
+                float contrib = 0.0f;
+                if (blk < blocks)
+                {
+                    const int32_t av = __ldg(a_w + a_row_w + static_cast<std::size_t>(blk) * 8u + word);
+                    const int32_t wv = __ldg(w_w + (static_cast<std::size_t>(blk) * N + col) * 8u + word);
+                    d = __dp4a(av, wv, 0);
+                }
+                d += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(d), 1));
+                d += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(d), 2));
+                d += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(d), 4));
+                if (word == 0 && blk < blocks)
+                {
+                    const float ws = __half2float(__ushort_as_half(__ldg(w_sc + static_cast<std::size_t>(blk) * N + col)));
+                    const float as = __ldg(A_scales + a_row_b + blk);
+                    contrib = device_native_quantised_contract::singleScaleBlock(d, ws, as);
+                }
+                const float c0 = ptxShflIdxF32(contrib, 0);
+                const float c1 = ptxShflIdxF32(contrib, 8);
+                const float c2 = ptxShflIdxF32(contrib, 16);
+                const float c3 = ptxShflIdxF32(contrib, 24);
+                if (lane == 0)
+                {
+                    acc = __fadd_rn(acc, c0);
+                    if (blk0 + 1 < blocks) acc = __fadd_rn(acc, c1);
+                    if (blk0 + 2 < blocks) acc = __fadd_rn(acc, c2);
+                    if (blk0 + 3 < blocks) acc = __fadd_rn(acc, c3);
+                }
+            }
+            if (lane == 0)
+                out[static_cast<std::size_t>(row) * N + col] = acc;
         }
     }
 
