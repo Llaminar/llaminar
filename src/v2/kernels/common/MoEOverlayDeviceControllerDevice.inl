@@ -170,6 +170,28 @@ namespace llaminar2::moe_overlay_controller_device
 #endif
     }
 
+    /**
+     * @return One bulk-payload load from mapped peer memory after a system-scope
+     *         acquire edge (`loadSystemAcquire`) has already ordered the producer.
+     *
+     * On CUDA (`sm_86`), `__ldcv` lowers to `LDG.E.STRONG.SYS` which serializes
+     * system-scope coherence per instruction across PCIe; `__ldcg` bypasses L1
+     * directly to L2/PCIe without `STRONG.SYS` serialization so bulk snapshot,
+     * history, and economy sweeps pipeline cleanly across PCIe.
+     */
+    template <typename Value>
+    __device__ __forceinline__ Value loadAcquiredPeerBulk(
+        const Value *address) noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        return __ldcg(address);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_nontemporal_load(address);
+#else
+        return *address;
+#endif
+    }
+
     /** @return One system-scope acquire load from mapped memory. */
     template <typename Value>
     __device__ __forceinline__ Value loadSystemAcquire(
@@ -928,11 +950,17 @@ namespace llaminar2::moe_overlay_controller_device
         std::uint64_t left,
         std::uint64_t right) noexcept
     {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        if (__umul64hi(left, right) != 0u)
+            return 0xffffffffffffffffULL;
+        return left * right;
+#else
         if (left == 0u || right == 0u)
             return 0u;
         return left > 0xffffffffffffffffULL / right
                    ? 0xffffffffffffffffULL
                    : left * right;
+#endif
     }
 
     /**
@@ -1202,14 +1230,20 @@ namespace llaminar2::moe_overlay_controller_device
         std::uint32_t &priorities) noexcept
     {
         priorities = 0u;
-        for (std::uint32_t member = 0u; member < binding.layout->participant_count; ++member)
+        const std::uint64_t **const psb = scratch.participant_state_base();
+        std::int32_t *const target_priority = scratch.target_priority();
+        std::int32_t *const target_tier = scratch.target_tier();
+        std::int32_t *const priorities_ptr = scratch.priorities();
+        const std::uint32_t participant_count = binding.layout->participant_count;
+        const std::uint32_t logical_target_count = binding.layout->logical_target_count;
+        for (std::uint32_t member = 0u; member < participant_count; ++member)
         {
             const auto metadata = snapshotPeerRecord(binding.participants + member);
-            scratch.participant_state_base()[member] = participantStateBase(binding, member, metadata);
-            if (!scratch.participant_state_base()[member]) return false;
+            psb[member] = participantStateBase(binding, member, metadata);
+            if (!psb[member]) return false;
         }
         std::uint64_t covered_members = 0u;
-        for (std::uint32_t vertex = 0u; vertex < binding.layout->logical_target_count; ++vertex)
+        for (std::uint32_t vertex = 0u; vertex < logical_target_count; ++vertex)
         {
             const auto metadata = snapshotPeerRecord(binding.logical_targets + vertex);
             const auto *group = groupLayout(binding, metadata.group_id);
@@ -1232,17 +1266,17 @@ namespace llaminar2::moe_overlay_controller_device
                     metadata.first_group_member < other.first_group_member + other.member_count)) return false;
             }
             covered_members += metadata.member_count;
-            scratch.target_priority()[vertex] = metadata.tier_priority;
-            scratch.target_tier()[vertex] = metadata.tier_index;
+            target_priority[vertex] = metadata.tier_priority;
+            target_tier[vertex] = metadata.tier_index;
             std::uint32_t position = 0u;
-            while (position < priorities && scratch.priorities()[position] < metadata.tier_priority) ++position;
-            if (position < priorities && scratch.priorities()[position] == metadata.tier_priority) continue;
+            while (position < priorities && priorities_ptr[position] < metadata.tier_priority) ++position;
+            if (position < priorities && priorities_ptr[position] == metadata.tier_priority) continue;
             for (std::uint32_t index = priorities; index > position; --index)
-                scratch.priorities()[index] = scratch.priorities()[index - 1u];
-            scratch.priorities()[position] = metadata.tier_priority;
+                priorities_ptr[index] = priorities_ptr[index - 1u];
+            priorities_ptr[position] = metadata.tier_priority;
             ++priorities;
         }
-        return covered_members == binding.layout->participant_count;
+        return covered_members == participant_count;
     }
 
     /** @return One complete original target's ownership at this published snapshot. */
@@ -1264,17 +1298,27 @@ namespace llaminar2::moe_overlay_controller_device
     }
 
     /** @return Dense rank of one opaque integer priority. */
-    __device__ __forceinline__ std::uint32_t dynamicPriorityRank(
-        const DynamicPolicyScratch &scratch,
+    __device__ __forceinline__ std::uint32_t dynamicPriorityRankFromArray(
+        const std::int32_t *priorities,
         std::uint32_t priority_count,
         std::int32_t priority) noexcept
     {
         for (std::uint32_t rank = 0u; rank < priority_count; ++rank)
         {
-            if (scratch.priorities()[rank] == priority)
+            if (priorities[rank] == priority)
                 return rank;
         }
         return priority_count;
+    }
+
+    /** @return Dense rank of one opaque integer priority. */
+    __device__ __forceinline__ std::uint32_t dynamicPriorityRank(
+        const DynamicPolicyScratch &scratch,
+        std::uint32_t priority_count,
+        std::int32_t priority) noexcept
+    {
+        return dynamicPriorityRankFromArray(
+            scratch.priorities(), priority_count, priority);
     }
 
     /** Score one complete layer assignment using fixed arithmetic order. */
@@ -1286,41 +1330,45 @@ namespace llaminar2::moe_overlay_controller_device
         std::uint32_t priority_count) noexcept
     {
         DynamicPlacementScore score{};
+        std::uint64_t *const target_load_ptr = scratch.target_load();
+        const std::uint64_t *const expert_counts_ptr = scratch.expert_counts();
+        const std::int32_t *const target_priority_ptr =
+            scratch.target_priority();
+        const std::int32_t *const priorities_ptr = scratch.priorities();
         for (std::uint32_t participant = 0u;
              participant < participant_count;
              ++participant)
         {
-            scratch.target_load()[participant] = 0u;
+            target_load_ptr[participant] = 0u;
         }
         for (std::uint32_t expert = 0u; expert < expert_count; ++expert)
         {
             const auto owner = static_cast<std::uint32_t>(owners[expert]);
-            const std::uint64_t count = scratch.expert_counts()[expert];
-            scratch.target_load()[owner] = saturatingAdd(
-                scratch.target_load()[owner], count);
+            const std::uint64_t count = expert_counts_ptr[expert];
+            target_load_ptr[owner] = saturatingAdd(
+                target_load_ptr[owner], count);
             score.priority_cost = saturatingAdd(
                 score.priority_cost,
                 saturatingMultiply(
                     count,
-                    dynamicPriorityRank(
-                        scratch,
+                    dynamicPriorityRankFromArray(
+                        priorities_ptr,
                         priority_count,
-                        scratch.target_priority()[owner])));
+                        target_priority_ptr[owner])));
         }
         for (std::uint32_t priority = 0u;
              priority < priority_count;
              ++priority)
         {
+            const std::int32_t pval = priorities_ptr[priority];
             std::uint64_t maximum = 0u;
             for (std::uint32_t participant = 0u;
                  participant < participant_count;
                  ++participant)
             {
-                if (scratch.target_priority()[participant] ==
-                    scratch.priorities()[priority])
+                if (target_priority_ptr[participant] == pval)
                 {
-                    const std::uint64_t load =
-                        scratch.target_load()[participant];
+                    const std::uint64_t load = target_load_ptr[participant];
                     maximum = load > maximum ? load : maximum;
                 }
             }
@@ -1342,19 +1390,24 @@ namespace llaminar2::moe_overlay_controller_device
         if (cycle_length == 0u)
             return false;
 
+        const std::uint32_t *const cycle_ptr = scratch.cycle();
+        const std::int32_t *const current_owner_ptr = scratch.current_owner();
+        const std::int32_t *const desired_owner_ptr = scratch.desired_owner();
+        const std::int32_t *const target_priority_ptr =
+            scratch.target_priority();
+
         std::int32_t cycle_priority = 0;
         bool selected_priority = false;
         for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
         {
-            const std::uint32_t expert = scratch.cycle()[edge];
+            const std::uint32_t expert = cycle_ptr[edge];
             const auto source = static_cast<std::uint32_t>(
-                scratch.current_owner()[expert]);
+                current_owner_ptr[expert]);
             const auto destination = static_cast<std::uint32_t>(
-                scratch.desired_owner()[expert]);
-            const std::int32_t source_priority =
-                scratch.target_priority()[source];
+                desired_owner_ptr[expert]);
+            const std::int32_t source_priority = target_priority_ptr[source];
             const std::int32_t destination_priority =
-                scratch.target_priority()[destination];
+                target_priority_ptr[destination];
             if (source_priority != destination_priority)
                 return false;
             if (!selected_priority)
@@ -1371,25 +1424,27 @@ namespace llaminar2::moe_overlay_controller_device
         const std::uint64_t *loads = cached_target_loads;
         if (!loads)
         {
+            std::uint64_t *const target_load_ptr = scratch.target_load();
+            const std::uint64_t *const expert_counts_ptr =
+                scratch.expert_counts();
             for (std::uint32_t participant = 0u;
                  participant < participant_count;
                  ++participant)
             {
-                scratch.target_load()[participant] = 0u;
+                target_load_ptr[participant] = 0u;
             }
             for (std::uint32_t expert = 0u; expert < expert_count; ++expert)
             {
                 const auto owner = static_cast<std::uint32_t>(
-                    scratch.current_owner()[expert]);
-                scratch.target_load()[owner] = saturatingAdd(
-                    scratch.target_load()[owner],
-                    scratch.expert_counts()[expert]);
+                    current_owner_ptr[expert]);
+                target_load_ptr[owner] = saturatingAdd(
+                    target_load_ptr[owner], expert_counts_ptr[expert]);
             }
-            loads = scratch.target_load();
+            loads = target_load_ptr;
         }
         return moe_rebalance_policy::samePriorityLoadIsImbalanced(
             loads,
-            scratch.target_priority(),
+            target_priority_ptr,
             participant_count,
             cycle_priority,
             imbalance_threshold_per_mille);
@@ -1407,7 +1462,7 @@ namespace llaminar2::moe_overlay_controller_device
              layer) *
                 kMoEOverlayDeviceControllerEconomyServicePhaseCount +
             phase;
-        return loadPeerPublished(binding.economy_service_costs + offset);
+        return loadAcquiredPeerBulk(binding.economy_service_costs + offset);
     }
 
     /** @return Directed measured movement price for one complete expert. */
@@ -1653,15 +1708,16 @@ namespace llaminar2::moe_overlay_controller_device
                 scratch.expert_counts();
             const std::int32_t *const target_priority_ptr =
                 scratch.target_priority();
+            const std::int32_t *const priorities_ptr = scratch.priorities();
             for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
             {
                 const std::uint32_t expert = cycle_ptr[edge];
-                const auto src_rank = dynamicPriorityRank(
-                    scratch,
+                const auto src_rank = dynamicPriorityRankFromArray(
+                    priorities_ptr,
                     priority_count,
                     target_priority_ptr[current_owner_ptr[expert]]);
-                const auto dst_rank = dynamicPriorityRank(
-                    scratch,
+                const auto dst_rank = dynamicPriorityRankFromArray(
+                    priorities_ptr,
                     priority_count,
                     target_priority_ptr[desired_owner_ptr[expert]]);
                 if (dst_rank < src_rank)
@@ -1840,14 +1896,38 @@ namespace llaminar2::moe_overlay_controller_device
 
         const std::uint64_t words = moeOverlaySnapshotMemberWords(binding.layout->num_layers,
             binding.layout->num_experts, binding.participant_id, binding.layout->demand_publisher_participant_id);
+        const std::uint64_t *const collected_base =
+            binding.participant_collected_state;
+        const std::uint64_t step = static_cast<std::uint64_t>(blockDim.x);
+        const std::uint64_t step4 = step * 4u;
         std::uint64_t digest = 0u;
         std::uint64_t count = 0u;
-        for (std::uint64_t index = threadIdx.x;
-             index < words;
-             index += blockDim.x)
+        std::uint64_t index = threadIdx.x;
+        for (; index + step * 3u < words; index += step4)
         {
-            const std::uint64_t word = loadPeerPublished(
-                binding.participant_collected_state + index);
+            const std::uint64_t w0 = loadAcquiredPeerBulk(collected_base + index);
+            const std::uint64_t w1 =
+                loadAcquiredPeerBulk(collected_base + index + step);
+            const std::uint64_t w2 =
+                loadAcquiredPeerBulk(collected_base + index + step * 2u);
+            const std::uint64_t w3 =
+                loadAcquiredPeerBulk(collected_base + index + step * 3u);
+            digest ^= digestWord(w0, index) ^ digestWord(w1, index + step) ^
+                      digestWord(w2, index + step * 2u) ^
+                      digestWord(w3, index + step * 3u);
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w0));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w1));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w2));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w3));
+        }
+        for (; index < words; index += step)
+        {
+            const std::uint64_t word =
+                loadAcquiredPeerBulk(collected_base + index);
             digest ^= digestWord(word, index);
             count = saturatingAdd(
                 count,
@@ -1935,14 +2015,37 @@ namespace llaminar2::moe_overlay_controller_device
         }
         const std::uint64_t words =
             loadPeerPublished(&group->collected_state_words);
+        const std::uint64_t *const group_base = binding.group_collected_state;
+        const std::uint64_t step = static_cast<std::uint64_t>(blockDim.x);
+        const std::uint64_t step4 = step * 4u;
         std::uint64_t digest = 0u;
         std::uint64_t count = 0u;
-        for (std::uint64_t index = threadIdx.x;
-             index < words;
-             index += blockDim.x)
+        std::uint64_t index = threadIdx.x;
+        for (; index + step * 3u < words; index += step4)
+        {
+            const std::uint64_t w0 = loadAcquiredPeerBulk(group_base + index);
+            const std::uint64_t w1 =
+                loadAcquiredPeerBulk(group_base + index + step);
+            const std::uint64_t w2 =
+                loadAcquiredPeerBulk(group_base + index + step * 2u);
+            const std::uint64_t w3 =
+                loadAcquiredPeerBulk(group_base + index + step * 3u);
+            digest ^= digestWord(w0, index) ^ digestWord(w1, index + step) ^
+                      digestWord(w2, index + step * 2u) ^
+                      digestWord(w3, index + step * 3u);
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w0));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w1));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w2));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w3));
+        }
+        for (; index < words; index += step)
         {
             const std::uint64_t word =
-                loadPeerPublished(binding.group_collected_state + index);
+                loadAcquiredPeerBulk(group_base + index);
             digest ^= digestWord(word, index);
             count = saturatingAdd(
                 count,

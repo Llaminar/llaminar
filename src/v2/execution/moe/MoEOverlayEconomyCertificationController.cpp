@@ -1216,16 +1216,22 @@ namespace llaminar2
             .phase = certificationStateName(observed_state),
         };
 
-        if (observed_state !=
+        const bool ready_for_inference =
+            observed_state !=
                 MoEOverlayEconomyCertificationState::CalibratingMovement &&
             observed_state != MoEOverlayEconomyCertificationState::Failed &&
-            observed_state != MoEOverlayEconomyCertificationState::Stopped)
+            observed_state != MoEOverlayEconomyCertificationState::Stopped &&
+            (!hasPreparedTargetService() ||
+             observed_state == MoEOverlayEconomyCertificationState::Complete);
+        if (ready_for_inference)
         {
             /*
-             * Physical topology profiling is the only setup gate. Prepared
-             * expert service telemetry is accumulated by ordinary requests;
-             * until it is complete the movement authority remains dormant,
-             * but inference is fully valid and must not be delayed.
+             * When startup prepared-target service evidence is present, all
+             * exchange and composition states complete autonomously without
+             * live requests, so readiness stays Calibrating until Complete.
+             * Otherwise movement profiling is the only setup gate and ordinary
+             * requests accumulate live service telemetry while movement
+             * remains dormant.
              */
             readiness.state = InferenceMeasurementReadinessState::Ready;
             return readiness;

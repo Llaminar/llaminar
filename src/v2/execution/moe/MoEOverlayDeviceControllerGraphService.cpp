@@ -2393,16 +2393,35 @@ namespace llaminar2
                 .phase = "prepared_not_started",
             };
         }
+        /*
+         * Readiness must be strictly monotonic (Calibrating -> Ready, never
+         * Ready -> Calibrating -> Ready):
+         *  - When prepared-target service evidence is supplied (or no
+         *    certification owner is attached), startup completes calibration,
+         *    profile publication, and device histogram rebase autonomously
+         *    before inference begins, so readiness remains Calibrating until
+         *    demandHistogramsRebased() is durable on every rank.
+         *  - When live inference traffic accumulates service evidence,
+         *    readiness becomes Ready after movement calibration completes;
+         *    later background profile publication and device_histogram_rebase
+         *    must not retract readiness back to Calibrating (DynamicWorker
+         *    gates economy_ready on demandHistogramsRebased()).
+         */
+        const bool gate_readiness_on_device_profile_rebase =
+            !config_.economy_certification ||
+            config_.economy_certification->hasPreparedTargetService();
         if (config_.fabric && config_.fabric->economyProfilesPublished())
         {
+            const bool rebased = config_.fabric->demandHistogramsRebased();
+            const bool ready_now =
+                rebased || !gate_readiness_on_device_profile_rebase;
             InferenceMeasurementReadiness ready{
-                .state = config_.fabric->demandHistogramsRebased()
+                .state = ready_now
                              ? InferenceMeasurementReadinessState::Ready
                              : InferenceMeasurementReadinessState::Calibrating,
                 .owner = "expert_overlay_economy",
-                .phase = config_.fabric->demandHistogramsRebased()
-                             ? "device_profile_published"
-                             : "device_histogram_rebase",
+                .phase = rebased ? "device_profile_published"
+                                 : "device_histogram_rebase",
             };
             if (config_.economy_certification)
             {
@@ -2412,6 +2431,11 @@ namespace llaminar2
                     certification.completed_work_units;
                 ready.required_work_units =
                     certification.required_work_units;
+            }
+            else if (!ready_now)
+            {
+                ready.completed_work_units = 0u;
+                ready.required_work_units = 1u;
             }
             return ready;
         }
@@ -2427,15 +2451,14 @@ namespace llaminar2
 
         auto readiness =
             config_.economy_certification->measurementReadiness();
-        if (readiness.ready() &&
+        if (gate_readiness_on_device_profile_rebase &&
+            readiness.ready() &&
             config_.economy_certification->state() ==
                 MoEOverlayEconomyCertificationState::Complete)
         {
             /*
-             * A complete certificate must be published before device policy
-             * may run.  Awaiting ordinary service evidence is different:
-             * inference is already valid, and that traffic is what completes
-             * the certificate while the movement authority remains dormant.
+             * A startup-prepared certificate must be published and rebased
+             * before readiness transitions to Ready.
              */
             readiness.state =
                 InferenceMeasurementReadinessState::Calibrating;

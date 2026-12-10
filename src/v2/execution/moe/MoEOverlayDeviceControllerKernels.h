@@ -168,6 +168,13 @@ namespace llaminar2
         std::uint32_t historical_window_weight,
         std::uint32_t current_window_weight) noexcept
     {
+        if (selected_phase_count == 0u && phase_delta == 0u)
+        {
+            return {
+                .updated_phase_count = 0u,
+                .combined_count = retained_other_phase_count,
+            };
+        }
         if (historical_window_weight == 0u || current_window_weight == 0u)
         {
             return moeOverlayAccumulateDeviceDemandHistory(
@@ -184,21 +191,59 @@ namespace llaminar2
                 ? maximum
                 : (phase_delta << kMoEOverlayDemandHistoryEwmaFracBits);
 
-        const std::uint64_t q_hist = selected_phase_count / total_w;
-        const std::uint64_t r_hist = selected_phase_count % total_w;
-        const std::uint64_t q_curr = delta_q8 / total_w;
-        const std::uint64_t r_curr = delta_q8 % total_w;
+        std::uint64_t updated = 0u;
+        if ((total_w & (total_w - 1u)) == 0u)
+        {
+            // Bit-identical power-of-two specialization (e.g. default 3:1 -> 4)
+            // eliminating 5 software 64-bit divisions per expert per phase.
+            std::uint32_t shift = 0u;
+#if defined(__CUDA_ARCH__)
+            shift = static_cast<std::uint32_t>(
+                __ffsll(static_cast<long long>(total_w)) - 1);
+#elif defined(__GNUC__) || defined(__clang__)
+            shift = static_cast<std::uint32_t>(__builtin_ctzll(total_w));
+#else
+            std::uint64_t tmp = total_w;
+            while (tmp > 1u)
+            {
+                tmp >>= 1u;
+                ++shift;
+            }
+#endif
+            const std::uint64_t mask = total_w - 1u;
+            const std::uint64_t q_hist = selected_phase_count >> shift;
+            const std::uint64_t r_hist = selected_phase_count & mask;
+            const std::uint64_t q_curr = delta_q8 >> shift;
+            const std::uint64_t r_curr = delta_q8 & mask;
+            const std::uint64_t base = q_hist * w_hist + q_curr * w_curr;
+            const std::uint64_t p_hist = r_hist * w_hist;
+            const std::uint64_t p_curr = r_curr * w_curr;
+            const std::uint64_t rem_q = (p_hist >> shift) + (p_curr >> shift);
+            const std::uint64_t rem_r =
+                (p_hist & mask) + (p_curr & mask) + (total_w >> 1u);
+            const std::uint64_t carry = rem_q + (rem_r >> shift);
+            updated = carry > maximum - base ? maximum : base + carry;
+        }
+        else
+        {
+            const std::uint64_t q_hist = selected_phase_count / total_w;
+            const std::uint64_t r_hist = selected_phase_count - q_hist * total_w;
+            const std::uint64_t q_curr = delta_q8 / total_w;
+            const std::uint64_t r_curr = delta_q8 - q_curr * total_w;
 
-        const std::uint64_t base = q_hist * w_hist + q_curr * w_curr;
-        // Policy validation guarantees total_w <= UINT32_MAX, so r * w < 2^64.
-        const std::uint64_t p_hist = r_hist * w_hist;
-        const std::uint64_t p_curr = r_curr * w_curr;
-        const std::uint64_t rem_q = (p_hist / total_w) + (p_curr / total_w);
-        const std::uint64_t rem_r =
-            (p_hist % total_w) + (p_curr % total_w) + (total_w / 2u);
-        const std::uint64_t carry = rem_q + (rem_r / total_w);
-        const std::uint64_t updated =
-            carry > maximum - base ? maximum : base + carry;
+            const std::uint64_t base = q_hist * w_hist + q_curr * w_curr;
+            // Policy validation guarantees total_w <= UINT32_MAX, so r * w < 2^64.
+            const std::uint64_t p_hist = r_hist * w_hist;
+            const std::uint64_t p_curr = r_curr * w_curr;
+            const std::uint64_t q_ph = p_hist / total_w;
+            const std::uint64_t q_pc = p_curr / total_w;
+            const std::uint64_t rem_q = q_ph + q_pc;
+            const std::uint64_t rem_r =
+                (p_hist - q_ph * total_w) + (p_curr - q_pc * total_w) +
+                (total_w >> 1u);
+            const std::uint64_t carry = rem_q + (rem_r / total_w);
+            updated = carry > maximum - base ? maximum : base + carry;
+        }
         return {
             .updated_phase_count = updated,
             .combined_count =

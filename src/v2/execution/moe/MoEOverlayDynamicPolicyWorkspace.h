@@ -27,6 +27,7 @@
 // multi-block preparation runs every layer in parallel with zero cross-block
 // contention while sequential wave reduction addresses `forLayer(layer)` directly.
 #define LLAMINAR_MOE_POLICY_FIELDS(X) \
+ X(shared_header, MoEOverlayDynamicAuthorPreparedHeader, GlobalScalar) \
  X(layer_summaries, MoEOverlayDynamicLayerPrepSummary, Layers) \
  X(participant_state_base, const std::uint64_t *, LayerParticipants) \
  X(expert_counts, std::uint64_t, LayerExperts) \
@@ -63,6 +64,75 @@
 
 namespace llaminar2
 {
+    inline constexpr std::uint32_t kMoEOverlayDynamicAuthorMaxCachedTargets = 64u;
+    inline constexpr std::uint32_t kMoEOverlayDynamicAuthorMaxCachedMembers = 64u;
+
+    /** @brief Cached logical-target member slice populated once per wave by Kernel 0. */
+    struct alignas(8) MoEOverlayDynamicAuthorCachedTarget
+    {
+        std::uint32_t first_member;
+        std::uint32_t member_count;
+        std::uint8_t is_cohort;
+        std::uint8_t pad[7];
+    };
+
+    /**
+     * @brief Single-block pre-validated wave header shared by all layer blocks.
+     *
+     * Populated once per `AuthorDynamicPolicy` wave in VRAM by
+     * `authorDynamicPolicyPrepareHeaderKernel<<<1, 256>>>` so all `L` blocks of
+     * `authorDynamicPolicyPrepareLayersKernel` read immutable topology/economy
+     * metadata from GPU L2 instead of repeating ~260 serialized PCIe loads/block.
+     * Must remain trivially default-constructible for GPU `__shared__` storage.
+     */
+    struct alignas(8) MoEOverlayDynamicAuthorPreparedHeader
+    {
+        std::uint64_t transaction;
+        std::uint64_t base_epoch;
+        std::uint64_t candidate_epoch;
+        std::uint64_t minimum_observations;
+        std::uint64_t minimum_residency_generations;
+        std::uint64_t payoff_horizon_tokens;
+        std::uint64_t minimum_net_benefit_ns;
+        const std::uint64_t *demand_pub_base;
+        std::uint32_t demand_publisher_participant_id;
+        std::uint32_t participant_count;
+        std::uint32_t target_count;
+        std::uint32_t layer_count;
+        std::uint32_t expert_count;
+        std::uint32_t routed_experts_per_token;
+        std::uint32_t command_capacity;
+        std::uint32_t maximum_cycles;
+        std::uint32_t imbalance_threshold_per_mille;
+        std::uint32_t minimum_improvement_per_mille;
+        std::uint32_t maximum_cycles_per_layer;
+        std::uint32_t maximum_commands;
+        std::uint32_t active_sources;
+        std::uint32_t priority_count;
+        std::uint32_t layer_scan_start;
+        std::uint32_t economy_ready;
+        std::uint32_t targets_cached;
+        std::uint32_t historical_window_weight;
+        std::uint32_t current_window_weight;
+        std::uint32_t admission_min_hits;
+        std::uint32_t admission_min_seen;
+        std::uint32_t admission_decay_wave_period;
+        std::uint32_t score_margin_permille;
+        std::uint32_t has_multi_participant_tier;
+        std::uint32_t ok;
+        std::uint32_t pad0;
+        MoEOverlayDynamicAuthorCachedTarget
+            targets[kMoEOverlayDynamicAuthorMaxCachedTargets];
+        std::uint32_t member_pids[kMoEOverlayDynamicAuthorMaxCachedMembers];
+        std::uint32_t
+            target_priority_rank[kMoEOverlayDynamicAuthorMaxCachedTargets];
+        std::int32_t
+            target_priority[kMoEOverlayDynamicAuthorMaxCachedTargets];
+        std::int32_t
+            target_tier[kMoEOverlayDynamicAuthorMaxCachedTargets];
+        std::int32_t priorities[kMoEOverlayDynamicAuthorMaxCachedTargets];
+    };
+
     /**
      * @brief Exact per-layer summary produced by parallel layer preparation.
      *
@@ -121,7 +191,7 @@ namespace llaminar2
     struct alignas(8) MoEOverlayDynamicPolicyWorkspaceHeader
     {
         static constexpr std::uint32_t kMagic = 0x57504f4du; // MOPW
-        static constexpr std::uint32_t kVersion = 4u;
+        static constexpr std::uint32_t kVersion = 5u;
         static constexpr std::uint32_t kPhases = moe_runtime_abi::kHistogramSourceCount;
         static constexpr std::uint32_t kFields = static_cast<std::uint32_t>(MoEOverlayDynamicPolicyField::Count);
         std::uint32_t magic = kMagic;
@@ -134,6 +204,7 @@ namespace llaminar2
         /** @brief Logical field extents used by the shared catalog. */
         enum class Extent
         {
+            GlobalScalar,
             Layers,
             LayerParticipants,
             LayerTargets,
@@ -145,12 +216,13 @@ namespace llaminar2
             LayerScalar,
         };
 
-        /** @brief Resolve one per-layer stride (or total count for global Layers) without narrowing. */
+        /** @brief Resolve one per-layer stride (or 0 for global fields) without narrowing. */
         LLAMINAR_MOE_POLICY_HD static constexpr std::uint64_t strideFor(
             MoEOverlayDynamicPolicyShape shape, Extent extent) noexcept
         {
             switch (extent)
             {
+            case Extent::GlobalScalar: return 0u;
             case Extent::Layers: return 0u;
             case Extent::LayerParticipants: return shape.participants;
             case Extent::LayerTargets: return shape.targets;
@@ -168,11 +240,18 @@ namespace llaminar2
         LLAMINAR_MOE_POLICY_HD static constexpr std::uint64_t countFor(
             MoEOverlayDynamicPolicyShape shape, Extent extent) noexcept
         {
+            if (extent == Extent::GlobalScalar)
+                return 1u;
             if (extent == Extent::Layers)
                 return shape.layers;
             const std::uint64_t per_layer = strideFor(shape, extent);
-            if (shape.layers != 0u && per_layer > UINT64_MAX / shape.layers)
+            /* Both uint32_t factors fit in 64 bits unconditionally when per_layer <= UINT32_MAX,
+             * avoiding software 64-bit division on GPU for every ordinary topology. */
+            if (per_layer > 0xffffffffULL && shape.layers != 0u &&
+                per_layer > UINT64_MAX / shape.layers)
+            {
                 return 0u;
+            }
             return std::uint64_t(shape.layers) * per_layer;
         }
 
@@ -344,6 +423,21 @@ namespace llaminar2
             if (active_layer_ >= binding_.shape.layers) return nullptr;
             return base + std::uint64_t(active_layer_) * stride;
         }
+        /**
+         * @brief Fast direct slice pointer for already-authenticated views.
+         *
+         * Callers must establish `validFor()` and `active_layer_ < shape.layers`
+         * once before calling this accessor so hot loops avoid repeating extent
+         * checks and header loads.
+         */
+        template <typename T>
+        LLAMINAR_MOE_POLICY_HD T *fastArray(MoEOverlayDynamicPolicyField field) const noexcept
+        {
+            const std::uint64_t offset = header()->offsets[static_cast<std::uint32_t>(field)];
+            auto *const base = reinterpret_cast<T *>(static_cast<std::byte *>(binding_.data) + offset);
+            const std::uint64_t stride = MoEOverlayDynamicPolicyWorkspaceHeader::layerStride(binding_.shape, field);
+            return stride == 0u ? base : base + std::uint64_t(active_layer_) * stride;
+        }
         /** @return Phase-major expert rows with the exact admitted expert stride. */
         LLAMINAR_MOE_POLICY_HD MoEOverlayDynamicPolicyRows<std::uint64_t> phaseExpertRows() const noexcept
         { return {phase_expert_counts(), binding_.shape.experts}; }
@@ -366,6 +460,7 @@ namespace llaminar2
     static_assert(sizeof(void *) == sizeof(std::uint64_t));
     static_assert(std::is_trivially_copyable_v<MoEOverlayDynamicPolicyWorkspaceBinding>);
     static_assert(std::is_trivially_copyable_v<MoEOverlayDynamicLayerPrepSummary>);
+    static_assert(std::is_trivially_copyable_v<MoEOverlayDynamicAuthorPreparedHeader>);
 }
 #undef LLAMINAR_MOE_POLICY_FIELDS
 #undef LLAMINAR_MOE_POLICY_HD
