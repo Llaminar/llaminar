@@ -126,9 +126,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
             commitPreweightedFFN(a.commit, rows, grid);
             retireHostedTicket(endpoints.inbound, grid);
         }
-        else
+        else if constexpr (CaptureTape || ExactVerifier)
             commitCompactLocalFFN<CaptureTape>(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput,
                 rows, grid, a.dsparkTape);
+        else
+        {
+            static_assert(TopKCapacity <= prefill_fold::kLanes);
+            commitCompactPrefillFFN(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput, rows, grid);
+        }
     }
     /** @brief Exact arguments for the counted resident layer and its optional original CPU service. */
     struct NativePrefillPostArguments

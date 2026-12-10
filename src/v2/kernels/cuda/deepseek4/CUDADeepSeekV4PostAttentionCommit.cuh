@@ -10,6 +10,7 @@
 #pragma once
 
 #include "CUDADeepSeekV4DSparkHCTape.cuh"
+#include "CUDADeepSeekV4PrefillRouteFold.cuh"
 #include "kernels/common/DeviceOrderedRouteFold.h"
 #include <cooperative_groups.h>
 
@@ -59,6 +60,25 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 width, a.topK);
             commitFoldedFFNColumn(a, row, column, i, routed);
         }
+        grid.sync();
+    }
+
+    /** @brief Fold ordinary resident prefill while retaining the two FP32 banks and original HC owner. */
+    __device__ __forceinline__ void commitCompactPrefillFFN(const PreweightedFFNCommit &a,
+        const int *inverse, const float *compact, unsigned rows, cooperative_groups::grid_group grid)
+    {
+        prefill_fold::fold(inverse, compact, rows, static_cast<unsigned>(a.trunk.hidden),
+            static_cast<unsigned>(a.topK), [&](std::size_t row, std::size_t column, std::size_t offset,
+                unsigned live, float4 routed) {
+                const auto combined = prefill_fold::publishBanks(a.shared, a.routed, a.combined, offset, live, routed);
+                if (a.trunk.output)
+                {
+                    cuda_detail::publishHCColumn(a.trunk, row, static_cast<int>(column), combined.x);
+                    if (live > 1) cuda_detail::publishHCColumn(a.trunk, row, static_cast<int>(column + 1), combined.y);
+                    if (live > 2) cuda_detail::publishHCColumn(a.trunk, row, static_cast<int>(column + 2), combined.z);
+                    if (live > 3) cuda_detail::publishHCColumn(a.trunk, row, static_cast<int>(column + 3), combined.w);
+                }
+            });
         grid.sync();
     }
 

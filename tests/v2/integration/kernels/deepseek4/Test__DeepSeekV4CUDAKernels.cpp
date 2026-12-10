@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -807,6 +808,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PrefillOutputSplitReplay.inc"
 #include "DeepSeekV4PrefillIngressSplitReplay.inc"
 #include "DeepSeekV4PrefillPostAttentionReplay.inc"
+#include "DeepSeekV4PrefillRouteFoldReplay.inc"
 #include "DeepSeekV4HeadMixMInvariantReplay.inc"
 #include "DeepSeekV4CountedHCReplay.inc"
 #include "DeepSeekV4DSparkHCTapeReplay.inc"
