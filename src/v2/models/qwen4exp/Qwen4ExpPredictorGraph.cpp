@@ -204,6 +204,16 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
                     source.prefix() + " on " + device.toString());
             }
         }
+        if (const auto *bcast_node = graph.getNode(source.prefix() + "moe_overlay_combined_broadcast"))
+        {
+            if (const auto *bcast_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(bcast_node->stage.get());
+                bcast_stage && bcast_stage->params().direct_p2p_overlapped_exchange != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpPredictorGraph direct-P2P overlapped combined broadcast was not lowered for " +
+                    source.prefix() + " on " + device.toString());
+            }
+        }
     }
 #endif
     const auto head_ready = Qwen4ExpPredictorBuilder::appendHeadRead(graph, *arena_, context,

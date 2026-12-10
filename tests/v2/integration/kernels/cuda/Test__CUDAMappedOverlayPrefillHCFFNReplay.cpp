@@ -1584,3 +1584,333 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2DirectRemoteFoldAndVec4FP
         }
     }
 }
+
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2DirectP2PBroadcastOverlapReplay)
+{
+    int device_count = 0;
+    requireCUDA(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
+    if (device_count < 2)
+        GTEST_SKIP() << "Requires >= 2 visible CUDA GPUs for direct-P2P broadcast overlap replay";
+
+    int can_0_to_1 = 0, can_1_to_0 = 0;
+    requireCUDA(cudaDeviceCanAccessPeer(&can_0_to_1, 0, 1), "cudaDeviceCanAccessPeer(0,1)");
+    requireCUDA(cudaDeviceCanAccessPeer(&can_1_to_0, 1, 0), "cudaDeviceCanAccessPeer(1,0)");
+    if (!can_0_to_1 || !can_1_to_0)
+        GTEST_SKIP() << "Requires bidirectional direct P2P between CUDA:0 and CUDA:1";
+
+    initializeCUDAHardwareMetadata();
+    auto enablePeer = [](int dev, int peer) {
+        requireCUDA(cudaSetDevice(dev), "cudaSetDevice enablePeer");
+        const cudaError_t err = cudaDeviceEnablePeerAccess(peer, 0);
+        if (err == cudaErrorPeerAccessAlreadyEnabled)
+            (void)cudaGetLastError();
+        else
+            requireCUDA(err, "cudaDeviceEnablePeerAccess");
+    };
+    enablePeer(0, 1);
+    enablePeer(1, 0);
+
+    const DeviceId dev0 = DeviceId::cuda(0);
+    const DeviceId dev1 = DeviceId::cuda(1);
+    requireCUDA(cudaSetDevice(0), "set dev0");
+    ScopedCUDAStream s0;
+    requireCUDA(cudaSetDevice(1), "set dev1");
+    ScopedCUDAStream s1;
+
+    constexpr int kH = 2560;
+    constexpr int kTopK = 4;
+    constexpr std::size_t kGuardFloats = 1024u;
+    constexpr float kGuardValue = 31337.5f;
+
+    struct P2PCase
+    {
+        const char *label;
+        int row_cap;
+        int live_rows;
+        bool use_fp16;
+        bool use_fixed_fold;
+    };
+    const std::array<P2PCase, 9> cases = {{
+        {"M1_Live1_FP16",        1,   1,   true,  false},
+        {"M1_Live1_FP32",        1,   1,   false, false},
+        {"M8_Live8_FP16",        8,   8,   true,  false},
+        {"M16_Live16_FP32",      16,  16,  false, false},
+        {"M64_Live19_FP16",      64,  19,  true,  true},
+        {"M64_Live45_FP16",      64,  45,  true,  true},
+        {"M64_Live19_FP32",      64,  19,  false, true},
+        {"M512_Live512_FP16",    512, 512, true,  true},
+        {"M512_Live512_FP32",    512, 512, false, true},
+    }};
+
+    struct MappedDenseBlock
+    {
+        alignas(64) MoENodeLocalDensePublicationControl ctrl;
+        alignas(64) MoENodeLocalDensePublicationPeer peer;
+        alignas(64) float dummy_payload[16];
+    };
+    MappedDenseBlock *h_mapped = nullptr;
+    requireCUDA(cudaSetDevice(0), "set dev0 alloc mapped");
+    requireCUDA(
+        cudaHostAlloc(reinterpret_cast<void **>(&h_mapped), sizeof(MappedDenseBlock),
+                      cudaHostAllocPortable | cudaHostAllocMapped),
+        "cudaHostAlloc MappedDenseBlock");
+    struct MappedGuard
+    {
+        MappedDenseBlock *p;
+        ~MappedGuard() { if (p) (void)cudaFreeHost(p); }
+    } mapped_guard{h_mapped};
+
+    // Allocate local-VRAM direct-P2P mailboxes matching MoEOverlayNodeLocalRouteExchange::materialize().
+    requireCUDA(cudaSetDevice(0), "set dev0 mailbox alloc");
+    DeviceArray<MoENodeLocalDirectP2PRootMailboxSlot> d0_root_mb(1u);
+    DeviceArray<MoENodeLocalDirectP2PPeerMailbox *> d0_peer_mb_ptrs(1u);
+    DeviceArray<std::uint64_t> d0_p2p_scratch(3u);
+    requireCUDA(cudaSetDevice(1), "set dev1 mailbox alloc");
+    DeviceArray<MoENodeLocalDirectP2PPeerMailbox> d1_peer_mb(1u);
+    requireCUDA(cudaSetDevice(0), "set dev0 mailbox ptr upload");
+    d0_peer_mb_ptrs.uploadOne(d1_peer_mb.ptr, s0.stream);
+    requireCUDA(cudaStreamSynchronize(s0.stream), "sync dev0 mailbox ptr upload");
+
+    auto resolveBinding = [&](int dev_ord, bool is_root, std::uint64_t cap_elems) {
+        requireCUDA(cudaSetDevice(dev_ord), "set dev resolveBinding");
+        void *dev_base = nullptr;
+        requireCUDA(cudaHostGetDevicePointer(&dev_base, h_mapped, 0u), "cudaHostGetDevicePointer");
+        auto *const blk = static_cast<MappedDenseBlock *>(dev_base);
+        MoENodeLocalDensePublicationDeviceBinding b{};
+        b.control = &blk->ctrl;
+        b.peers = &blk->peer;
+        b.local_peer = is_root ? nullptr : &blk->peer;
+        b.payload = blk->dummy_payload;
+        b.participant_id = is_root ? 0 : 1;
+        b.root_participant = 0;
+        b.peer_count = 1u;
+        b.element_capacity = cap_elems;
+        b.role = is_root ? MoENodeLocalDensePublicationRole::RootProducer
+                         : MoENodeLocalDensePublicationRole::PeerConsumer;
+        b.direct_p2p_root_mailbox = d0_root_mb.ptr;
+        b.direct_p2p_peer_mailbox = is_root ? nullptr : d1_peer_mb.ptr;
+        b.direct_p2p_peer_mailboxes = is_root ? d0_peer_mb_ptrs.ptr : nullptr;
+        b.direct_p2p_root_scratch = is_root ? d0_p2p_scratch.ptr : nullptr;
+        return b;
+    };
+
+    std::uint64_t next_gen = 9801u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const int M = tc.row_cap;
+        const int live_M = tc.live_rows;
+        const std::size_t cap_elems = static_cast<std::size_t>(M) * kH;
+        const std::uint32_t total_slots = static_cast<std::uint32_t>(M * kTopK);
+
+        *h_mapped = MappedDenseBlock{};
+        h_mapped->ctrl.peer_count = 1u;
+        h_mapped->ctrl.d_model = kH;
+        h_mapped->ctrl.element_capacity = cap_elems;
+        h_mapped->peer.participant_id = 1;
+
+        // Build deterministic host inputs on CUDA:0 (peer_count == 0 on route fold so this
+        // test isolates the direct-P2P combined_output broadcast overlap & peer unpack path).
+        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<float> h_norm_in(cap_elems, 0.0f);
+        std::vector<float> h_sh_gate(kH, 0.0f); // exact sigmoid(0) == 0.5f
+        std::vector<float> h_sh_out(cap_elems, 0.0f);
+
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                const std::uint32_t h = static_cast<std::uint32_t>((r * 73 + c * 19 + ci * 31) * 2654435761u);
+                h_norm_in[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>(h & 0x3Fu) - 32) * 0.015625f;
+                // Deliberately include non-FP16-exact values (e.g., 1/3, 1/7) to prove RN FP16 rounding match!
+                h_sh_out[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>((h >> 6) & 0x7Fu) - 64) * 0.0137f + 0.00017f;
+            }
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                for (int c = 0; c < kH; ++c)
+                {
+                    const std::uint32_t h = static_cast<std::uint32_t>((sl * 107 + c * 23 + ci * 11) * 2654435761u);
+                    h_root_slots[base + c] = (static_cast<int>(h & 0x7Fu) - 64) * 0.0193f;
+                }
+            }
+        }
+
+        // Exact host oracle for combined_output (matching RN FP16 when use_fp16, else exact FP32).
+        std::vector<float> ref_combined(cap_elems, 0.0f);
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                float acc = 0.0f;
+                for (int k = 0; k < kTopK; ++k)
+                {
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    acc += h_root_slots[static_cast<std::size_t>(sl) * kH + c];
+                }
+                const float g = 0.5f * h_sh_out[static_cast<std::size_t>(r) * kH + c];
+                float comb = acc + g;
+                if (tc.use_fp16)
+                    comb = __half2float(__float2half_rn(comb));
+                ref_combined[static_cast<std::size_t>(r) * kH + c] = comb;
+            }
+        }
+
+        // Allocate CUDA:0 buffers.
+        requireCUDA(cudaSetDevice(0), "set dev0 alloc");
+        DeviceArray<float> d0_root_slots(h_root_slots.size());
+        DeviceArray<float> d0_dense_out(cap_elems);
+        DeviceArray<std::int32_t> d0_val_status(1);
+        DeviceArray<float> d0_norm_in(cap_elems);
+        DeviceArray<float> d0_sh_gate(kH);
+        DeviceArray<float> d0_sh_out(cap_elems);
+        DeviceArray<float> d0_combined_out(cap_elems);
+        DeviceArray<float> d0_gate_scratch(M);
+        DeviceArray<std::int32_t> d0_live_rows(1);
+
+        d0_root_slots.upload(h_root_slots, s0.stream);
+        d0_norm_in.upload(h_norm_in, s0.stream);
+        d0_sh_gate.upload(h_sh_gate, s0.stream);
+        d0_live_rows.uploadOne(live_M, s0.stream);
+        d0_root_mb.zero(s0.stream);
+        d0_p2p_scratch.zero(s0.stream);
+        requireCUDA(cudaStreamSynchronize(s0.stream), "sync dev0 init");
+
+        // Allocate CUDA:1 buffers (including trailing guard floats to prove zero OOB P2P writes).
+        requireCUDA(cudaSetDevice(1), "set dev1 alloc");
+        DeviceArray<float> d1_combined_with_guard(cap_elems + kGuardFloats);
+        DeviceArray<std::int32_t> d1_live_rows(1);
+        d1_live_rows.uploadOne(live_M, s1.stream);
+        d1_peer_mb.zero(s1.stream);
+        requireCUDA(cudaStreamSynchronize(s1.stream), "sync dev1 init");
+
+        // Prepare & capture CUDA:0 ReturnFoldGate with fuse_direct_p2p_broadcast = true.
+        requireCUDA(cudaSetDevice(0), "set dev0 prep");
+        r2::MappedOverlayReturnFoldGateInvocation inv0{};
+        inv0.row_capacity = M;
+        inv0.top_k = kTopK;
+        inv0.d_model = kH;
+        inv0.live_rows = (live_M < M) ? d0_live_rows.ptr : nullptr;
+        inv0.has_route_fold = true;
+        inv0.route_consume.peers = nullptr;
+        inv0.route_consume.peer_count = 0u;
+        inv0.route_consume.root_canonical_route_contributions = d0_root_slots.ptr;
+        inv0.route_consume.external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank;
+        inv0.route_consume.dense_output = d0_dense_out.ptr;
+        inv0.route_consume.validation_status = d0_val_status.ptr;
+        inv0.route_consume.root_participant = 0;
+        inv0.route_consume.physical_rows = static_cast<std::uint32_t>(M);
+        inv0.route_consume.top_k = static_cast<std::uint32_t>(kTopK);
+        inv0.route_consume.d_model = static_cast<std::uint32_t>(kH);
+        inv0.route_consume.ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        inv0.route_consume.payload_precision = tc.use_fixed_fold
+            ? MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16
+            : MoENodeLocalRoutePayloadPrecision::FP32;
+        inv0.has_shared_gate = true;
+        inv0.normalized_input = d0_norm_in.ptr;
+        inv0.shared_gate_inp = d0_sh_gate.ptr;
+        inv0.shared_output = d0_sh_out.ptr;
+        inv0.combined_output = d0_combined_out.ptr;
+        inv0.gate_factors_scratch = d0_gate_scratch.ptr;
+        inv0.fuse_direct_p2p_broadcast = true;
+        inv0.direct_p2p_broadcast_fp16 = tc.use_fp16;
+        inv0.dense_pub = resolveBinding(0, /*is_root=*/true, cap_elems);
+
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(dev0, inv0, next_gen++));
+        ScopedCUDAGraphExec cap0;
+        requireCUDA(cudaStreamBeginCapture(s0.stream, cudaStreamCaptureModeThreadLocal), "BeginCapture dev0");
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(dev0, inv0, s0.stream));
+        requireCUDA(cudaStreamEndCapture(s0.stream, &cap0.graph), "EndCapture dev0");
+        EXPECT_EQ(countCapturedKernelNodes(cap0.graph), 1u)
+            << "Root ReturnFoldGate with fused direct-P2P broadcast must capture as 1 kernel node";
+        requireCUDA(cudaGraphInstantiate(&cap0.exec, cap0.graph, nullptr, nullptr, 0), "Instantiate dev0");
+
+        // Prepare & capture CUDA:1 PeerReceiveCombined.
+        requireCUDA(cudaSetDevice(1), "set dev1 prep");
+        r2::MappedOverlayPeerReceiveCombinedInvocation inv1{};
+        inv1.row_capacity = M;
+        inv1.d_model = kH;
+        inv1.live_rows = (live_M < M) ? d1_live_rows.ptr : nullptr;
+        inv1.combined_output = d1_combined_with_guard.ptr;
+        inv1.dense_pub = resolveBinding(1, /*is_root=*/false, cap_elems);
+        inv1.use_fp16 = tc.use_fp16;
+
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayPeerReceiveCombined(dev1, inv1, next_gen++));
+        ScopedCUDAGraphExec cap1;
+        requireCUDA(cudaStreamBeginCapture(s1.stream, cudaStreamCaptureModeThreadLocal), "BeginCapture dev1");
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayPeerReceiveCombined(dev1, inv1, s1.stream));
+        requireCUDA(cudaStreamEndCapture(s1.stream, &cap1.graph), "EndCapture dev1");
+        EXPECT_EQ(countCapturedKernelNodes(cap1.graph), 1u)
+            << "PeerReceiveCombined must capture as 1 kernel node";
+        requireCUDA(cudaGraphInstantiate(&cap1.exec, cap1.graph, nullptr, nullptr, 0), "Instantiate dev1");
+
+        // Replay 4 times concurrently, alternating arrival order (even: peer first, odd: root first).
+        std::vector<float> poison_root(cap_elems, -91.25f);
+        std::vector<float> poison_peer(cap_elems + kGuardFloats, -77.25f);
+        std::fill(poison_peer.begin() + static_cast<std::ptrdiff_t>(cap_elems), poison_peer.end(), kGuardValue);
+
+        for (std::uint64_t epoch = 1u; epoch <= 4u; ++epoch)
+        {
+            requireCUDA(cudaSetDevice(0), "set dev0 reset");
+            d0_sh_out.upload(h_sh_out, s0.stream);
+            d0_dense_out.upload(poison_root, s0.stream);
+            d0_combined_out.upload(poison_root, s0.stream);
+            requireCUDA(cudaStreamSynchronize(s0.stream), "sync dev0 reset");
+
+            requireCUDA(cudaSetDevice(1), "set dev1 reset");
+            d1_combined_with_guard.upload(poison_peer, s1.stream);
+            requireCUDA(cudaStreamSynchronize(s1.stream), "sync dev1 reset");
+
+            if ((epoch & 1u) == 0u)
+            {
+                requireCUDA(cudaSetDevice(1), "launch dev1 first");
+                requireCUDA(cudaGraphLaunch(cap1.exec, s1.stream), "GraphLaunch dev1");
+                requireCUDA(cudaSetDevice(0), "launch dev0 second");
+                requireCUDA(cudaGraphLaunch(cap0.exec, s0.stream), "GraphLaunch dev0");
+            }
+            else
+            {
+                requireCUDA(cudaSetDevice(0), "launch dev0 first");
+                requireCUDA(cudaGraphLaunch(cap0.exec, s0.stream), "GraphLaunch dev0");
+                requireCUDA(cudaSetDevice(1), "launch dev1 second");
+                requireCUDA(cudaGraphLaunch(cap1.exec, s1.stream), "GraphLaunch dev1");
+            }
+
+            requireCUDA(cudaSetDevice(0), "sync dev0");
+            requireCUDA(cudaStreamSynchronize(s0.stream), "cudaStreamSynchronize dev0");
+            requireCUDA(cudaSetDevice(1), "sync dev1");
+            requireCUDA(cudaStreamSynchronize(s1.stream), "cudaStreamSynchronize dev1");
+
+            requireCUDA(cudaSetDevice(0), "dl dev0 mailbox");
+            const auto got_root_mb = d0_root_mb.download(s0.stream);
+            requireCUDA(cudaSetDevice(1), "dl dev1 mailbox");
+            const auto got_peer_mb = d1_peer_mb.download(s1.stream);
+            EXPECT_EQ(got_root_mb[0].ready_epoch, epoch);
+            EXPECT_EQ(got_root_mb[0].done_shadow, epoch);
+            EXPECT_EQ(got_peer_mb[0].done_epoch, epoch);
+            EXPECT_EQ(got_peer_mb[0].local_ready_epoch, epoch);
+            EXPECT_EQ(h_mapped->ctrl.state, static_cast<std::uint32_t>(MoENodeLocalDensePublicationState::Ready));
+            EXPECT_EQ(h_mapped->peer.state, static_cast<std::uint32_t>(MoENodeLocalDensePublicationState::Ready));
+
+            requireCUDA(cudaSetDevice(0), "dl dev0");
+            const auto got0 = d0_combined_out.download(s0.stream);
+            requireCUDA(cudaSetDevice(1), "dl dev1");
+            const auto got1_full = d1_combined_with_guard.download(s1.stream);
+
+            ASSERT_EQ(std::memcmp(got0.data(), ref_combined.data(), cap_elems * sizeof(float)), 0)
+                << "Root combined_output mismatch on epoch=" << epoch;
+            ASSERT_EQ(std::memcmp(got1_full.data(), got0.data(), cap_elems * sizeof(float)), 0)
+                << "Peer combined_output != Root combined_output on epoch=" << epoch;
+            for (std::size_t g = 0u; g < kGuardFloats; ++g)
+            {
+                ASSERT_EQ(got1_full[cap_elems + g], kGuardValue)
+                    << "Peer guard suffix corrupted at offset " << g << " on epoch=" << epoch;
+            }
+        }
+    }
+    requireCUDA(cudaSetDevice(0), "restore dev0");
+}

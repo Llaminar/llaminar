@@ -354,12 +354,61 @@ namespace llaminar2
         std::uint32_t state = static_cast<std::uint32_t>(
             MoENodeLocalDensePublicationState::Ready);
         std::uint64_t consumed_epoch = 0u;
-        std::uint64_t reserved[6] = {};
+        /** Peer releases after publishing its exact combined_output VRAM VA & capacity. */
+        std::uint64_t direct_p2p_ready_epoch = 0u;
+        /** Root releases in ReturnFoldGate Phase 4 after Phase-3 P2P TX + system fence. */
+        std::uint64_t direct_p2p_done_epoch = 0u;
+        /** Exact capture-time GPU device VA of this peer's FP32 combined_output buffer. */
+        std::uint64_t direct_p2p_dst_ptr = 0u;
+        /** Admitted FP32 element capacity of `direct_p2p_dst_ptr`. */
+        std::uint64_t direct_p2p_element_capacity = 0u;
+        std::uint64_t reserved[2] = {};
     };
 
     static_assert(sizeof(MoENodeLocalDensePublicationPeer) == 64u);
     static_assert(
         std::is_trivially_copyable_v<MoENodeLocalDensePublicationPeer>);
+
+    /**
+     * @brief Root-VRAM mailbox slot (one per peer) for overlapped direct-P2P broadcast.
+     *
+     * Peer `p` writes `dst_ptr` and `element_capacity` via direct P2P and releases
+     * `ready_epoch` directly into root VRAM; root polls `ready_epoch` locally in VRAM
+     * with zero host-RAM PCIe round-trips on the live path. `done_shadow` is root-private
+     * monotonic state stored in root VRAM.
+     */
+    struct alignas(64) MoENodeLocalDirectP2PRootMailboxSlot
+    {
+        std::uint64_t ready_epoch = 0u;
+        std::uint64_t dst_ptr = 0u;
+        std::uint64_t element_capacity = 0u;
+        std::uint64_t done_shadow = 0u;
+        std::uint64_t reserved[4] = {};
+    };
+
+    static_assert(sizeof(MoENodeLocalDirectP2PRootMailboxSlot) == 64u);
+    static_assert(
+        std::is_trivially_copyable_v<MoENodeLocalDirectP2PRootMailboxSlot>);
+
+    /**
+     * @brief Peer-VRAM mailbox (one per peer GPU) for overlapped direct-P2P broadcast.
+     *
+     * Root releases `done_epoch` directly into peer VRAM after Phase-3 P2P TX + grid.sync(),
+     * strictly PCIe-ordered behind the payload writes; peer polls `done_epoch` locally in VRAM
+     * with zero host-RAM PCIe reads on the live path.
+     */
+    struct alignas(64) MoENodeLocalDirectP2PPeerMailbox
+    {
+        std::uint64_t done_epoch = 0u;
+        std::uint64_t local_ready_epoch = 0u;
+        std::int32_t status_scratch = 0;
+        std::uint32_t reserved0 = 0u;
+        std::uint64_t reserved[5] = {};
+    };
+
+    static_assert(sizeof(MoENodeLocalDirectP2PPeerMailbox) == 64u);
+    static_assert(
+        std::is_trivially_copyable_v<MoENodeLocalDirectP2PPeerMailbox>);
 
     /** Role embedded in one endpoint's captured dense-publication binding. */
     enum class MoENodeLocalDensePublicationRole : std::uint32_t
@@ -388,6 +437,25 @@ namespace llaminar2
         std::uint64_t element_capacity = 0u;
         MoENodeLocalDensePublicationRole role =
             MoENodeLocalDensePublicationRole::PeerConsumer;
+        /**
+         * Root-VRAM direct-P2P mailbox pointer (nullptr unless bidirectional P2P is active).
+         * RootProducer: array of `peer_count` slots in local VRAM.
+         * PeerConsumer: direct-P2P pointer to this peer's slot `&root_slots[p]` in root VRAM.
+         */
+        MoENodeLocalDirectP2PRootMailboxSlot *direct_p2p_root_mailbox = nullptr;
+        /**
+         * Peer-VRAM direct-P2P mailbox pointer (PeerConsumer local VRAM only; nullptr on root).
+         */
+        MoENodeLocalDirectP2PPeerMailbox *direct_p2p_peer_mailbox = nullptr;
+        /**
+         * Root-VRAM array of `peer_count` device pointers to each peer's VRAM mailbox
+         * (RootProducer local VRAM only; nullptr on peers).
+         */
+        MoENodeLocalDirectP2PPeerMailbox *const *direct_p2p_peer_mailboxes = nullptr;
+        /**
+         * Root-VRAM L2-cached scratch (`1 + 2 * peer_count` uint64_t, RootProducer only).
+         */
+        std::uint64_t *direct_p2p_root_scratch = nullptr;
 
         /** @return Whether every pointer, role, and immutable bound is valid. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
@@ -411,6 +479,20 @@ namespace llaminar2
         {
             return role ==
                    MoENodeLocalDensePublicationRole::RootProducer;
+        }
+
+        /** @return Whether bidirectional local-VRAM direct-P2P mailboxes are bound. */
+        [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
+        hasDirectP2PMailbox() const noexcept
+        {
+            if (!valid())
+                return false;
+            return isRoot()
+                       ? (direct_p2p_root_mailbox != nullptr &&
+                          direct_p2p_peer_mailboxes != nullptr &&
+                          direct_p2p_root_scratch != nullptr)
+                       : (direct_p2p_root_mailbox != nullptr &&
+                          direct_p2p_peer_mailbox != nullptr);
         }
     };
 

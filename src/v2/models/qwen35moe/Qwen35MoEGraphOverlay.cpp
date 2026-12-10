@@ -5016,6 +5016,7 @@ namespace llaminar2
              * arithmetic independently of routed-expert placement. Replicated
              * decode rows are already complete and must never be summed again.
              */
+            bool fused_shared_into_node_local_route_exchange = false;
             if (shared_expert_requires_tp_allreduce &&
                 !canonical_publication_lowering.usesRankBanks())
             {
@@ -5047,7 +5048,6 @@ namespace llaminar2
                     rebalance_sidebands.empty() && !current_batch_llep_plan_params.has_value();
                 std::unique_ptr<IComputeStage> allreduce_stage;
                 bool installed_reduce_overlap = false;
-                bool fused_shared_into_node_local_route_exchange = false;
                 if (rooted_overlay_shared_reduction)
                 {
                     const auto &publication =
@@ -5411,8 +5411,26 @@ namespace llaminar2
                             .mapped_dense_publication_exchange =
                             config_.moe.node_local_route_exchange;
                     }
+                    else if (fused_shared_into_node_local_route_exchange &&
+                             device.is_cuda() &&
+                             !requiresHeterogeneousTicketSegmentation(
+                                 graph.nativeCaptureEnvelope()) &&
+                             config_.moe.node_local_route_exchange != nullptr &&
+                             config_.moe.node_local_route_exchange
+                                 ->allPeersDirectP2PFromRoot() &&
+                             config_.moe.routed_expert_plan &&
+                             hasCUDAMappedRetainedM1OverlayTopology(
+                                 *config_.moe.routed_expert_plan) &&
+                             !hasMappedGPUCPUIntermediateShardTopology(
+                                 *config_.moe.routed_expert_plan))
+                    {
+                        broadcast_params.direct_p2p_overlapped_exchange =
+                            config_.moe.node_local_route_exchange;
+                    }
                     const std::string broadcast_name =
                         broadcast_params.stage_name;
+                    const bool uses_direct_p2p_overlapped_broadcast =
+                        broadcast_params.direct_p2p_overlapped_exchange != nullptr;
                     graph.addNode(
                         broadcast_name,
                         ComputeStageFactory::createTPLocalRootedCollective(
@@ -5420,9 +5438,10 @@ namespace llaminar2
                         device);
                     graph.addDependency(
                         broadcast_name, prefix + "shared_expert_gate");
-                    if (publication.capture_rendezvous ==
-                        DeferredOverlayCombinedPublication::
-                            CaptureRendezvous::ExplicitWave)
+                    if (!uses_direct_p2p_overlapped_broadcast &&
+                        publication.capture_rendezvous ==
+                            DeferredOverlayCombinedPublication::
+                                CaptureRendezvous::ExplicitWave)
                     {
                         graph.setGraphCaptureWaveContract(
                             broadcast_name,

@@ -72,6 +72,28 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         float *shared_output = nullptr;                        ///< `[row_capacity, d_model]` in/out (gated in place).
         float *combined_output = nullptr;                      ///< `[row_capacity, d_model]` routed + gated_shared.
         float *gate_factors_scratch = nullptr;                 ///< Device scratch `[row_capacity]` for sigmoid gates.
+
+        bool fuse_direct_p2p_broadcast = false;                ///< Stream `combined_output` over direct P2P TX during Phase 3.
+        bool direct_p2p_broadcast_fp16 = false;                ///< True: RN FP32->FP16->FP32 (upper-half P2P TX); False: lossless FP32.
+        MoENodeLocalDensePublicationDeviceBinding dense_pub{}; ///< Root dense publication binding (incl. local-VRAM direct-P2P mailboxes).
+    };
+
+    /**
+     * @brief Capture-stable non-root peer receiver for overlapped direct-P2P combined broadcast.
+     *
+     * Publishes this peer's exact `combined_output` VRAM address and capacity directly into root's
+     * VRAM mailbox via P2P, polls its own local-VRAM `done_epoch` with zero host-RAM reads on the
+     * live path, and (for FP16 transport) unpacks `[cap_elems .. cap_elems + active_elems)` in-place
+     * into `[0 .. active_elems)` with zero extra VRAM plus local zeroing of any inactive tail rows.
+     */
+    struct MappedOverlayPeerReceiveCombinedInvocation
+    {
+        int row_capacity = 0;                                  ///< Admitted physical row capacity (`>= 1`).
+        int d_model = 0;                                       ///< Hidden width per row (`>= 1`).
+        const int *live_rows = nullptr;                        ///< Optional device-owned live row count (nullptr -> `row_capacity`).
+        float *combined_output = nullptr;                      ///< `[row_capacity, d_model]` peer FP32 output buffer.
+        bool use_fp16 = false;                                 ///< True: unpack RN FP16 from upper half; False: FP32 already written directly.
+        MoENodeLocalDensePublicationDeviceBinding dense_pub{}; ///< Peer dense publication binding (incl. local-VRAM direct-P2P mailboxes).
     };
 
     /**
@@ -115,5 +137,23 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
     bool launchCUDAMappedOverlayReturnFoldGate(
         DeviceId device,
         const MappedOverlayReturnFoldGateInvocation &inv,
+        void *stream);
+
+    /**
+     * @brief Validate peer receive geometry and pre-warm cooperative occupancy cache before capture.
+     */
+    bool prepareCUDAMappedOverlayPeerReceiveCombined(
+        DeviceId device,
+        const MappedOverlayPeerReceiveCombinedInvocation &inv,
+        std::uint64_t workspace_generation);
+
+    /**
+     * @brief Launch the non-root peer receiver for overlapped direct-P2P combined broadcast.
+     *
+     * Enqueues exactly ONE capture-safe cooperative kernel on the caller's exact non-null stream.
+     */
+    bool launchCUDAMappedOverlayPeerReceiveCombined(
+        DeviceId device,
+        const MappedOverlayPeerReceiveCombinedInvocation &inv,
         void *stream);
 } // namespace llaminar2::cuda::mapped_overlay_return_fold_gate

@@ -16,6 +16,7 @@
  *    invocation retirement into ONE launch per MoE layer.
  */
 #include <cooperative_groups.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "kernels/common/DeviceFP32NumericalContract.h"
@@ -1082,6 +1083,150 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         constexpr unsigned int kRegion2Threads = 256u;
         constexpr unsigned int kStage0Threads = 64u;
 
+        __device__ __forceinline__ void storeRelaxedSysU16(std::uint16_t *addr, std::uint16_t val) noexcept
+        {
+            asm volatile("st.relaxed.sys.global.u16 [%0], %1;" :: "l"(addr), "h"(val) : "memory");
+        }
+
+        __device__ __forceinline__ void storeRelaxedSysU32(std::uint32_t *addr, std::uint32_t val) noexcept
+        {
+            asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(val) : "memory");
+        }
+
+        __device__ __forceinline__ void storeRelaxedSysU64(std::uint64_t *addr, std::uint64_t val) noexcept
+        {
+            asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(addr), "l"(val) : "memory");
+        }
+
+        __device__ __forceinline__ void storeRelaxedSysU128(uint4 *addr, uint4 v) noexcept
+        {
+            asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
+
+        __device__ __forceinline__ std::uint32_t loadAcquireSysU32(const std::uint32_t *addr) noexcept
+        {
+            std::uint32_t val = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
+            return val;
+        }
+
+        __device__ __forceinline__ void storeReleaseSysU32(std::uint32_t *addr, std::uint32_t val) noexcept
+        {
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(val) : "memory");
+        }
+
+        __device__ __forceinline__ void publishCombinedFloat4(
+            float *__restrict__ local_combined_output,
+            std::size_t v_idx,
+            float4 c4,
+            bool fuse_p2p,
+            bool p2p_fp16,
+            const std::uint64_t *p2p_scratch,
+            const std::uint64_t *sh_p2p_dst,
+            std::uint32_t p2p_count,
+            std::size_t cap_elems) noexcept
+        {
+            if (!fuse_p2p)
+            {
+                reinterpret_cast<float4 *>(local_combined_output)[v_idx] = c4;
+                return;
+            }
+            if (p2p_fp16)
+            {
+                const __half2 h0 = __floats2half2_rn(c4.x, c4.y);
+                const __half2 h1 = __floats2half2_rn(c4.z, c4.w);
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                reinterpret_cast<float4 *>(local_combined_output)[v_idx] =
+                    make_float4(f0.x, f0.y, f1.x, f1.y);
+                std::uint32_t u0 = 0u, u1 = 0u;
+                __builtin_memcpy(&u0, &h0, sizeof(u0));
+                __builtin_memcpy(&u1, &h1, sizeof(u1));
+                const std::uint64_t packed64 =
+                    (static_cast<std::uint64_t>(u1) << 32u) | static_cast<std::uint64_t>(u0);
+                const std::size_t elem_off = (v_idx << 2u);
+#pragma unroll 1
+                for (std::uint32_t p = 0u; p < p2p_count; ++p)
+                {
+                    const std::uint64_t dst_va =
+                        (p < 16u) ? sh_p2p_dst[p] : p2p_scratch[1u + 2u * p];
+                    if (dst_va != 0u)
+                    {
+                        auto *peer_h = reinterpret_cast<__half *>(dst_va) + cap_elems + elem_off;
+                        storeRelaxedSysU64(reinterpret_cast<std::uint64_t *>(peer_h), packed64);
+                    }
+                }
+                return;
+            }
+            reinterpret_cast<float4 *>(local_combined_output)[v_idx] = c4;
+            const uint4 u4 = make_uint4(
+                __float_as_uint(c4.x), __float_as_uint(c4.y),
+                __float_as_uint(c4.z), __float_as_uint(c4.w));
+#pragma unroll 1
+            for (std::uint32_t p = 0u; p < p2p_count; ++p)
+            {
+                const std::uint64_t dst_va =
+                    (p < 16u) ? sh_p2p_dst[p] : p2p_scratch[1u + 2u * p];
+                if (dst_va != 0u)
+                {
+                    auto *peer_f4 = reinterpret_cast<uint4 *>(dst_va) + v_idx;
+                    storeRelaxedSysU128(peer_f4, u4);
+                }
+            }
+        }
+
+        __device__ __forceinline__ void publishCombinedScalar(
+            float *__restrict__ local_combined_output,
+            std::size_t out_idx,
+            float val,
+            bool fuse_p2p,
+            bool p2p_fp16,
+            const std::uint64_t *p2p_scratch,
+            const std::uint64_t *sh_p2p_dst,
+            std::uint32_t p2p_count,
+            std::size_t cap_elems) noexcept
+        {
+            if (!fuse_p2p)
+            {
+                local_combined_output[out_idx] = val;
+                return;
+            }
+            if (p2p_fp16)
+            {
+                const __half h = __float2half_rn(val);
+                local_combined_output[out_idx] = __half2float(h);
+                std::uint16_t bits = 0u;
+                __builtin_memcpy(&bits, &h, sizeof(bits));
+#pragma unroll 1
+                for (std::uint32_t p = 0u; p < p2p_count; ++p)
+                {
+                    const std::uint64_t dst_va =
+                        (p < 16u) ? sh_p2p_dst[p] : p2p_scratch[1u + 2u * p];
+                    if (dst_va != 0u)
+                    {
+                        auto *peer_h = reinterpret_cast<std::uint16_t *>(
+                            reinterpret_cast<__half *>(dst_va) + cap_elems + out_idx);
+                        storeRelaxedSysU16(peer_h, bits);
+                    }
+                }
+                return;
+            }
+            local_combined_output[out_idx] = val;
+            const std::uint32_t fbits = __float_as_uint(val);
+#pragma unroll 1
+            for (std::uint32_t p = 0u; p < p2p_count; ++p)
+            {
+                const std::uint64_t dst_va =
+                    (p < 16u) ? sh_p2p_dst[p] : p2p_scratch[1u + 2u * p];
+                if (dst_va != 0u)
+                {
+                    auto *peer_u32 = reinterpret_cast<std::uint32_t *>(dst_va) + out_idx;
+                    storeRelaxedSysU32(peer_u32, fbits);
+                }
+            }
+        }
+
         /** @brief Device helper for original-slot native rearm inside a batched block. */
         __device__ __forceinline__ void executeOriginalNativeBeginBlock(
             const MoEOverlayOriginalNativeBeginLaunch &launch) noexcept
@@ -1352,6 +1497,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 float gate_partial[256];
             };
             __shared__ Region2Shared sh;
+            __shared__ std::uint64_t sh_p2p_dst[16];
+            __shared__ std::uint32_t sh_p2p_ok;
 
             const int active_rows = [&]() -> int {
                 int r = inv.live_rows ? *inv.live_rows : inv.row_capacity;
@@ -1359,11 +1506,14 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 if (r > inv.row_capacity) r = inv.row_capacity;
                 return r;
             }();
+            const std::size_t cap_elems =
+                static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.d_model);
+            const bool need_peer_cta = inv.has_route_fold || inv.fuse_direct_p2p_broadcast;
 
             const std::uint32_t peer_cta =
-                (inv.has_route_fold && inv.return_lane_count < num_ctas) ? inv.return_lane_count : 0u;
+                (need_peer_cta && inv.return_lane_count < num_ctas) ? inv.return_lane_count : 0u;
             const std::uint32_t gate_cta_base =
-                inv.return_lane_count + (inv.has_route_fold ? 1u : 0u);
+                inv.return_lane_count + (need_peer_cta ? 1u : 0u);
             const bool overlap_gate_in_phase1 =
                 inv.has_shared_gate && (num_ctas > gate_cta_base);
             const bool direct_remote_fold =
@@ -1466,6 +1616,86 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         }
                     }
                 }
+            }
+
+            if (inv.fuse_direct_p2p_broadcast && cta_id == peer_cta)
+            {
+                if (tid == 0u)
+                {
+                    bool p2p_ok = inv.dense_pub.hasDirectP2PMailbox();
+                    auto *const root_mb = inv.dense_pub.direct_p2p_root_mailbox;
+                    auto *const scratch = inv.dense_pub.direct_p2p_root_scratch;
+                    if (p2p_ok)
+                    {
+                        const bool require_vec4_align = ((inv.d_model & 3) == 0);
+#pragma unroll 1
+                        for (std::uint32_t p = 0u; p < inv.dense_pub.peer_count; ++p)
+                        {
+                            auto *const peer = &inv.dense_pub.peers[p];
+                            scratch[1u + 2u * p] = 0u;
+                            scratch[2u + 2u * p] = 0u;
+                            const std::uint64_t target = root_mb[p].done_shadow + 1u;
+                            std::uint64_t ready =
+                                moe_node_local_route_device::loadSystemAcquire64(&root_mb[p].ready_epoch);
+                            std::uint32_t spins = 0u;
+                            while (ready < target)
+                            {
+                                __nanosleep(32u);
+                                ready = moe_node_local_route_device::loadSystemAcquire64(
+                                    &root_mb[p].ready_epoch);
+                                if (ready == kMoENodeLocalRouteExchangeAbortEpoch)
+                                {
+                                    p2p_ok = false;
+                                    break;
+                                }
+                                if ((++spins & 255u) == 0u)
+                                {
+                                    if (loadAcquireSysU32(&peer->state) !=
+                                            raw(MoENodeLocalDensePublicationState::Ready) ||
+                                        loadAcquireSysU32(&inv.dense_pub.control->state) !=
+                                            raw(MoENodeLocalDensePublicationState::Ready))
+                                    {
+                                        p2p_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (ready == kMoENodeLocalRouteExchangeAbortEpoch)
+                                p2p_ok = false;
+                            if (!p2p_ok)
+                                break;
+                            const std::uint64_t dst_va =
+                                moe_node_local_route_device::loadSystemAcquire64(&root_mb[p].dst_ptr);
+                            const std::uint64_t dst_cap =
+                                moe_node_local_route_device::loadSystemAcquire64(&root_mb[p].element_capacity);
+                            const std::uint64_t align_mask = require_vec4_align ? 15u : (alignof(float) - 1u);
+                            if (dst_va == 0u || (dst_va & align_mask) != 0u || dst_cap < cap_elems)
+                            {
+                                p2p_ok = false;
+                                break;
+                            }
+                            scratch[1u + 2u * p] = dst_va;
+                            scratch[2u + 2u * p] = target;
+                        }
+                    }
+                    if (scratch != nullptr)
+                        scratch[0u] = p2p_ok ? 1u : 0u;
+                    if (!p2p_ok)
+                    {
+                        if (inv.dense_pub.control)
+                        {
+                            storeReleaseSysU32(
+                                &inv.dense_pub.control->state,
+                                raw(MoENodeLocalDensePublicationState::Aborted));
+                        }
+                        if (inv.has_route_fold && inv.route_consume.validation_status != nullptr)
+                        {
+                            *inv.route_consume.validation_status = static_cast<std::int32_t>(
+                                raw(MoENodeLocalRouteExchangeCode::PeerAborted));
+                        }
+                    }
+                }
+                __syncthreads();
             }
 
             if (overlap_gate_in_phase1 && cta_id >= gate_cta_base)
@@ -1874,6 +2104,23 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 static_cast<std::uint32_t>(inv.row_capacity) * tiles_per_row;
             const float qnan = __int_as_float(0x7fc00000);
 
+            const std::uint64_t *const p2p_scratch = inv.dense_pub.direct_p2p_root_scratch;
+            const std::uint32_t p2p_count =
+                (inv.fuse_direct_p2p_broadcast && inv.dense_pub.hasDirectP2PMailbox())
+                    ? inv.dense_pub.peer_count
+                    : 0u;
+            if (p2p_count > 0u)
+            {
+                // Read Phase-1 validated status & peer VAs from root-local VRAM L2 cache
+                // (ZERO host-RAM PCIe reads from worker CTAs!).
+                if (tid == 0u)
+                    sh_p2p_ok = static_cast<std::uint32_t>(p2p_scratch[0u]);
+                if (tid < p2p_count && tid < 16u)
+                    sh_p2p_dst[tid] = p2p_scratch[1u + 2u * tid];
+                __syncthreads();
+            }
+            const bool p2p_active = (p2p_count > 0u) && (sh_p2p_ok != 0u);
+
 #pragma unroll 1
             for (std::uint32_t tile = cta_id; tile < total_tiles; tile += num_ctas)
             {
@@ -2112,11 +2359,21 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 device_fp32_contract::multiply(gate, s4.z),
                                 device_fp32_contract::multiply(gate, s4.w));
                             reinterpret_cast<float4 *>(inv.shared_output)[v_idx] = g4;
-                            reinterpret_cast<float4 *>(inv.combined_output)[v_idx] = make_float4(
+                            const float4 c4 = make_float4(
                                 device_fp32_contract::add(r4.x, g4.x),
                                 device_fp32_contract::add(r4.y, g4.y),
                                 device_fp32_contract::add(r4.z, g4.z),
                                 device_fp32_contract::add(r4.w, g4.w));
+                            publishCombinedFloat4(
+                                inv.combined_output,
+                                v_idx,
+                                c4,
+                                p2p_active,
+                                inv.direct_p2p_broadcast_fp16,
+                                p2p_scratch,
+                                sh_p2p_dst,
+                                p2p_count,
+                                cap_elems);
                         }
                     }
                     __syncthreads();
@@ -2279,11 +2536,21 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 device_fp32_contract::multiply(gate, s4.z),
                                 device_fp32_contract::multiply(gate, s4.w));
                             reinterpret_cast<float4 *>(inv.shared_output)[v_idx] = g4;
-                            reinterpret_cast<float4 *>(inv.combined_output)[v_idx] = make_float4(
+                            const float4 c4 = make_float4(
                                 device_fp32_contract::add(r4.x, g4.x),
                                 device_fp32_contract::add(r4.y, g4.y),
                                 device_fp32_contract::add(r4.z, g4.z),
                                 device_fp32_contract::add(r4.w, g4.w));
+                            publishCombinedFloat4(
+                                inv.combined_output,
+                                v_idx,
+                                c4,
+                                p2p_active,
+                                inv.direct_p2p_broadcast_fp16,
+                                p2p_scratch,
+                                sh_p2p_dst,
+                                p2p_count,
+                                cap_elems);
                         }
                     }
                     __syncthreads();
@@ -2528,7 +2795,16 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         }
                         const float gated = device_fp32_contract::multiply(gate, s_val);
                         inv.shared_output[out_idx] = gated;
-                        inv.combined_output[out_idx] = device_fp32_contract::add(routed_val, gated);
+                        publishCombinedScalar(
+                            inv.combined_output,
+                            out_idx,
+                            device_fp32_contract::add(routed_val, gated),
+                            p2p_active,
+                            inv.direct_p2p_broadcast_fp16,
+                            p2p_scratch,
+                            sh_p2p_dst,
+                            p2p_count,
+                            cap_elems);
                     }
                 }
             }
@@ -2536,10 +2812,44 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             grid.sync();
 
             // =========================================================================
-            // Phase 4: Release node-local peer consumed_epoch + retire final native stage
+            // Phase 4: Wake direct-P2P broadcast peers FIRST (local-VRAM P2P write on
+            //          critical path), then release node-local peer consumed_epoch + retire
             // =========================================================================
             if (cta_id == 0u)
             {
+                if (inv.fuse_direct_p2p_broadcast && inv.dense_pub.hasDirectP2PMailbox())
+                {
+                    auto *const root_mb = inv.dense_pub.direct_p2p_root_mailbox;
+                    auto *const scratch = inv.dense_pub.direct_p2p_root_scratch;
+                    const bool p2p_ok = validation_ok && (scratch[0u] != 0u);
+                    for (std::uint32_t p = tid; p < inv.dense_pub.peer_count; p += blockDim.x)
+                    {
+                        auto *const peer_mb = inv.dense_pub.direct_p2p_peer_mailboxes[p];
+                        const std::uint64_t target = scratch[2u + 2u * p];
+                        if (p2p_ok && target != 0u && target != kMoENodeLocalRouteExchangeAbortEpoch)
+                        {
+                            root_mb[p].done_shadow = target;
+                            moe_node_local_route_device::storeSystemRelease64(
+                                &peer_mb->done_epoch, target);
+                        }
+                        else
+                        {
+                            if (peer_mb != nullptr)
+                            {
+                                moe_node_local_route_device::storeSystemRelease64(
+                                    &peer_mb->done_epoch, kMoENodeLocalRouteExchangeAbortEpoch);
+                            }
+                            auto *const peer = &inv.dense_pub.peers[p];
+                            storeReleaseSysU32(
+                                &peer->state,
+                                raw(MoENodeLocalDensePublicationState::Aborted));
+                            storeReleaseSysU32(
+                                &inv.dense_pub.control->state,
+                                raw(MoENodeLocalDensePublicationState::Aborted));
+                        }
+                    }
+                }
+
                 if (inv.has_route_fold && inv.route_consume.peer_count > 0u &&
                     inv.route_consume.validation_status != nullptr)
                 {
@@ -2558,7 +2868,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     }
                     else
                     {
-                        __threadfence_system();
+                        if (!inv.fuse_direct_p2p_broadcast)
+                            __threadfence_system();
                         for (std::uint32_t p = tid; p < rc.peer_count; p += blockDim.x)
                         {
                             const auto lane = rc.peers[p];
@@ -2589,26 +2900,310 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             }
         }
 
+        /**
+         * @brief Shared implementation for single-CTA non-cooperative and multi-CTA cooperative
+         *        peer receivers of overlapped direct-P2P `combined_output` broadcast.
+         *
+         * Thread 0 of CTA 0 publishes `combined_output` VRAM VA & capacity directly into root's
+         * VRAM mailbox via P2P and releases `ready_epoch`, then polls its own local-VRAM
+         * `done_epoch` with zero host-RAM reads on the normal path (polling host abort state
+         * only every 256 spins). After wake, all participating threads unpack RN FP16 values
+         * in-place from `[cap_elems .. cap_elems + active_elems)` into `[0 .. active_elems)`
+         * (or skip unpack for lossless FP32) and locally zero any inactive tail rows.
+         */
+        template <bool kMultiCta>
+        __device__ __forceinline__ void peerReceiveCombinedBody(
+            const MappedOverlayPeerReceiveCombinedInvocation &inv) noexcept
+        {
+            const std::uint32_t cta_id = kMultiCta ? blockIdx.x : 0u;
+            const std::uint32_t tid = threadIdx.x;
+            const std::size_t cap_elems =
+                static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.d_model);
+
+            auto syncAll = [&]() {
+                if constexpr (kMultiCta)
+                    cooperative_groups::this_grid().sync();
+                else
+                    __syncthreads();
+            };
+
+            __shared__ std::int32_t sh_ok;
+            if (cta_id == 0u && tid == 0u)
+            {
+                auto *const peer_mb = inv.dense_pub.direct_p2p_peer_mailbox;
+                auto *const root_slot = inv.dense_pub.direct_p2p_root_mailbox;
+                auto *const peer = inv.dense_pub.local_peer;
+                auto *const ctrl = inv.dense_pub.control;
+                bool ok = inv.dense_pub.hasDirectP2PMailbox();
+                if (ok)
+                {
+                    const std::uint64_t next_ep = peer_mb->local_ready_epoch + 1u;
+                    peer_mb->local_ready_epoch = next_ep;
+                    storeRelaxedSysU64(
+                        &root_slot->dst_ptr,
+                        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(inv.combined_output)));
+                    storeRelaxedSysU64(
+                        &root_slot->element_capacity,
+                        static_cast<std::uint64_t>(cap_elems));
+                    moe_node_local_route_device::storeSystemRelease64(
+                        &root_slot->ready_epoch, next_ep);
+
+                    std::uint32_t spins = 0u;
+                    std::uint64_t done =
+                        moe_node_local_route_device::loadSystemAcquire64(&peer_mb->done_epoch);
+                    while (done < next_ep)
+                    {
+                        __nanosleep(32u);
+                        done = moe_node_local_route_device::loadSystemAcquire64(
+                            &peer_mb->done_epoch);
+                        if ((++spins & 255u) == 0u)
+                        {
+                            if (loadAcquireSysU32(&peer->state) !=
+                                    raw(MoENodeLocalDensePublicationState::Ready) ||
+                                loadAcquireSysU32(&ctrl->state) !=
+                                    raw(MoENodeLocalDensePublicationState::Ready))
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (done == kMoENodeLocalRouteExchangeAbortEpoch)
+                        ok = false;
+                }
+                if (!ok)
+                {
+                    if (root_slot != nullptr)
+                    {
+                        moe_node_local_route_device::storeSystemRelease64(
+                            &root_slot->ready_epoch, kMoENodeLocalRouteExchangeAbortEpoch);
+                    }
+                    if (peer != nullptr)
+                    {
+                        storeReleaseSysU32(
+                            &peer->state,
+                            raw(MoENodeLocalDensePublicationState::Aborted));
+                    }
+                }
+                sh_ok = ok ? 1 : 0;
+                if constexpr (kMultiCta)
+                {
+                    if (peer_mb != nullptr)
+                        peer_mb->status_scratch = ok ? 1 : 0;
+                }
+            }
+
+            if constexpr (kMultiCta)
+            {
+                syncAll();
+                if (tid == 0u)
+                {
+                    sh_ok = (inv.dense_pub.direct_p2p_peer_mailbox != nullptr)
+                                ? inv.dense_pub.direct_p2p_peer_mailbox->status_scratch
+                                : 0;
+                }
+                __syncthreads();
+            }
+            else
+            {
+                __syncthreads();
+            }
+
+            if (sh_ok == 0)
+            {
+                return;
+            }
+
+            const int active_rows = [&]() -> int {
+                int r = inv.live_rows ? *inv.live_rows : inv.row_capacity;
+                if (r < 0) r = 0;
+                if (r > inv.row_capacity) r = inv.row_capacity;
+                return r;
+            }();
+            const std::size_t active_elems =
+                static_cast<std::size_t>(active_rows) * static_cast<std::size_t>(inv.d_model);
+            float *const f_base = inv.combined_output;
+            const std::size_t gtid =
+                static_cast<std::size_t>(cta_id) * static_cast<std::size_t>(blockDim.x) + tid;
+            const std::size_t gstride =
+                (kMultiCta ? static_cast<std::size_t>(gridDim.x) : std::size_t{1u}) *
+                static_cast<std::size_t>(blockDim.x);
+            const bool vec4_ok =
+                ((cap_elems & 3u) == 0u) && ((active_elems & 3u) == 0u) &&
+                ((reinterpret_cast<std::uintptr_t>(f_base) & 15u) == 0u);
+
+            if (inv.use_fp16 && active_elems > 0u)
+            {
+                const auto *const h_base = reinterpret_cast<const __half *>(f_base) + cap_elems;
+                auto unpackRange = [&](std::size_t start_e, std::size_t end_e) {
+                    if (vec4_ok)
+                    {
+                        const std::size_t v_start = start_e >> 2u;
+                        const std::size_t v_end = end_e >> 2u;
+                        const auto *h4 = reinterpret_cast<const uint2 *>(h_base);
+                        auto *f4 = reinterpret_cast<float4 *>(f_base);
+#pragma unroll 1
+                        for (std::size_t v = v_start + gtid; v < v_end; v += gstride)
+                        {
+                            const uint2 pk = __ldcg(h4 + v);
+                            __half2 h0{}, h1{};
+                            __builtin_memcpy(&h0, &pk.x, sizeof(h0));
+                            __builtin_memcpy(&h1, &pk.y, sizeof(h1));
+                            const float2 a = __half22float2(h0);
+                            const float2 b = __half22float2(h1);
+                            f4[v] = make_float4(a.x, a.y, b.x, b.y);
+                        }
+                    }
+                    else
+                    {
+                        const auto *h_u16 = reinterpret_cast<const unsigned short *>(h_base);
+#pragma unroll 1
+                        for (std::size_t idx = start_e + gtid; idx < end_e; idx += gstride)
+                        {
+                            const unsigned short raw_h = __ldcg(h_u16 + idx);
+                            __half hv{};
+                            __builtin_memcpy(&hv, &raw_h, sizeof(hv));
+                            f_base[idx] = __half2float(hv);
+                        }
+                    }
+                };
+
+                if ((active_elems << 1u) <= cap_elems)
+                {
+                    unpackRange(0u, active_elems);
+                    if (active_elems < cap_elems)
+                        syncAll();
+                }
+                else
+                {
+                    std::size_t done = 0u;
+                    const std::size_t reg_cap = gstride * 16u;
+#pragma unroll 1
+                    while (active_elems - done > reg_cap)
+                    {
+                        std::size_t chunk = (cap_elems - done) >> 1u;
+                        if (chunk > active_elems - done)
+                            chunk = active_elems - done;
+                        if (vec4_ok && chunk >= 4u)
+                            chunk &= ~std::size_t{3u};
+                        if (chunk == 0u)
+                            chunk = 1u;
+                        unpackRange(done, done + chunk);
+                        syncAll();
+                        done += chunk;
+                    }
+
+                    if (vec4_ok)
+                    {
+                        const std::size_t v_done = done >> 2u;
+                        const std::size_t v_end = active_elems >> 2u;
+                        const auto *h4 = reinterpret_cast<const uint2 *>(h_base);
+                        auto *f4 = reinterpret_cast<float4 *>(f_base);
+                        uint2 reg_u2[4];
+#pragma unroll
+                        for (std::size_t k = 0u; k < 4u; ++k)
+                        {
+                            const std::size_t v = v_done + k * gstride + gtid;
+                            reg_u2[k] = (v < v_end) ? __ldcg(h4 + v) : make_uint2(0u, 0u);
+                        }
+                        syncAll();
+#pragma unroll
+                        for (std::size_t k = 0u; k < 4u; ++k)
+                        {
+                            const std::size_t v = v_done + k * gstride + gtid;
+                            if (v < v_end)
+                            {
+                                __half2 h0{}, h1{};
+                                __builtin_memcpy(&h0, &reg_u2[k].x, sizeof(h0));
+                                __builtin_memcpy(&h1, &reg_u2[k].y, sizeof(h1));
+                                const float2 a = __half22float2(h0);
+                                const float2 b = __half22float2(h1);
+                                f4[v] = make_float4(a.x, a.y, b.x, b.y);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        unsigned short reg_u16[16];
+                        const auto *h_u16 = reinterpret_cast<const unsigned short *>(h_base);
+#pragma unroll
+                        for (std::size_t k = 0u; k < 16u; ++k)
+                        {
+                            const std::size_t idx = done + k * gstride + gtid;
+                            reg_u16[k] = (idx < active_elems) ? __ldcg(h_u16 + idx) : 0u;
+                        }
+                        syncAll();
+#pragma unroll
+                        for (std::size_t k = 0u; k < 16u; ++k)
+                        {
+                            const std::size_t idx = done + k * gstride + gtid;
+                            if (idx < active_elems)
+                            {
+                                __half hv{};
+                                __builtin_memcpy(&hv, &reg_u16[k], sizeof(hv));
+                                f_base[idx] = __half2float(hv);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (active_elems < cap_elems)
+            {
+                if (vec4_ok)
+                {
+                    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    auto *f4 = reinterpret_cast<float4 *>(f_base);
+                    const std::size_t v_start = active_elems >> 2u;
+                    const std::size_t v_end = cap_elems >> 2u;
+#pragma unroll 1
+                    for (std::size_t v = v_start + gtid; v < v_end; v += gstride)
+                        f4[v] = z4;
+                }
+                else
+                {
+#pragma unroll 1
+                    for (std::size_t idx = active_elems + gtid; idx < cap_elems; idx += gstride)
+                        f_base[idx] = 0.0f;
+                }
+            }
+        }
+
+        __global__ __launch_bounds__(512, 1) void cudaMappedOverlayPeerReceiveCombinedSingleCtaKernel(
+            MappedOverlayPeerReceiveCombinedInvocation inv)
+        {
+            peerReceiveCombinedBody<false>(inv);
+        }
+
+        __global__ __launch_bounds__(kRegion2Threads, 4) void cudaMappedOverlayPeerReceiveCombinedKernel(
+            MappedOverlayPeerReceiveCombinedInvocation inv)
+        {
+            peerReceiveCombinedBody<true>(inv);
+        }
+
         struct DeviceCoopGeometry
         {
             bool ready = false;
             std::uint32_t max_coop_ctas = 0u;
+            std::uint32_t max_peer_recv_coop_ctas = 0u;
         };
 
         std::mutex g_coop_geom_mutex;
         std::array<DeviceCoopGeometry, 64> g_coop_geom{};
 
-        std::uint32_t queryMaxCoopCtas(int ordinal)
+        std::uint32_t queryMaxCoopCtas(int ordinal, bool peer_recv = false)
         {
             if (ordinal < 0 || ordinal >= static_cast<int>(g_coop_geom.size()))
                 return 0u;
             std::lock_guard<std::mutex> lock(g_coop_geom_mutex);
             if (g_coop_geom[ordinal].ready)
-                return g_coop_geom[ordinal].max_coop_ctas;
+                return peer_recv ? g_coop_geom[ordinal].max_peer_recv_coop_ctas
+                                 : g_coop_geom[ordinal].max_coop_ctas;
             if (cudaSetDevice(ordinal) != cudaSuccess)
                 return 0u;
             int sm_count = 0;
             int max_blocks_per_sm = 0;
+            int max_peer_blocks_per_sm = 0;
             if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess ||
                 sm_count <= 0)
                 return 0u;
@@ -2619,6 +3214,13 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     0u) != cudaSuccess ||
                 max_blocks_per_sm <= 0)
                 return 0u;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &max_peer_blocks_per_sm,
+                    cudaMappedOverlayPeerReceiveCombinedKernel,
+                    static_cast<int>(kRegion2Threads),
+                    0u) != cudaSuccess ||
+                max_peer_blocks_per_sm <= 0)
+                return 0u;
             // Reserve 2 SMs for concurrent co-residency (Dynamic controller/telemetry streams & NCCL),
             // matching `NativeCoResidencyReservation::reserveProcessors(2u)` across all persistent
             // CUDA megakernels so full-SM cooperative launches cannot deadlock background streams.
@@ -2626,8 +3228,11 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             const std::uint32_t usable_sms = static_cast<std::uint32_t>(sm_count - reserved_sms);
             g_coop_geom[ordinal].max_coop_ctas =
                 usable_sms * static_cast<std::uint32_t>(max_blocks_per_sm);
+            g_coop_geom[ordinal].max_peer_recv_coop_ctas =
+                usable_sms * static_cast<std::uint32_t>(max_peer_blocks_per_sm);
             g_coop_geom[ordinal].ready = true;
-            return g_coop_geom[ordinal].max_coop_ctas;
+            return peer_recv ? g_coop_geom[ordinal].max_peer_recv_coop_ctas
+                             : g_coop_geom[ordinal].max_coop_ctas;
         }
 
         bool validStreamAndDevice(DeviceId device, void *stream) noexcept
@@ -2673,7 +3278,26 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 if (!inv.has_route_fold && !inv.routed_residual)
                     return false;
             }
+            if (inv.fuse_direct_p2p_broadcast)
+            {
+                if (!inv.has_shared_gate || !inv.dense_pub.hasDirectP2PMailbox() || !inv.dense_pub.isRoot())
+                    return false;
+                const std::uint64_t elems =
+                    static_cast<std::uint64_t>(inv.row_capacity) * static_cast<std::uint64_t>(inv.d_model);
+                if (elems > inv.dense_pub.element_capacity)
+                    return false;
+            }
             return inv.return_lane_count > 0u || inv.has_route_fold || inv.has_shared_gate;
+        }
+
+        bool validPeerReceiveInvocation(const MappedOverlayPeerReceiveCombinedInvocation &inv) noexcept
+        {
+            if (inv.row_capacity <= 0 || inv.d_model <= 0 || !inv.combined_output ||
+                !inv.dense_pub.hasDirectP2PMailbox() || inv.dense_pub.isRoot())
+                return false;
+            const std::uint64_t elems =
+                static_cast<std::uint64_t>(inv.row_capacity) * static_cast<std::uint64_t>(inv.d_model);
+            return elems <= inv.dense_pub.element_capacity;
         }
     } // namespace
 
@@ -2727,7 +3351,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             return false;
 
         const std::uint32_t acquire_ctas =
-            inv.return_lane_count + (inv.has_route_fold ? 1u : 0u);
+            inv.return_lane_count + ((inv.has_route_fold || inv.fuse_direct_p2p_broadcast) ? 1u : 0u);
         const std::uint32_t overlap_gate_ctas =
             inv.has_shared_gate ? std::min<std::uint32_t>(static_cast<std::uint32_t>(inv.row_capacity), 4u) : 0u;
         const std::uint32_t tile_cols = ((inv.d_model & 3) == 0) ? (kRegion2Threads * 4u) : kRegion2Threads;
@@ -2746,6 +3370,66 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         const auto cuda_stream = static_cast<cudaStream_t>(stream);
         return cudaLaunchCooperativeKernel(
                    reinterpret_cast<const void *>(cudaMappedOverlayReturnFoldGateKernel),
+                   grid,
+                   block,
+                   args,
+                   0u,
+                   cuda_stream) == cudaSuccess;
+    }
+
+    bool prepareCUDAMappedOverlayPeerReceiveCombined(
+        DeviceId device,
+        const MappedOverlayPeerReceiveCombinedInvocation &inv,
+        std::uint64_t /*workspace_generation*/)
+    {
+        if (!device.is_cuda() || !validPeerReceiveInvocation(inv))
+            return false;
+        return queryMaxCoopCtas(device.gpu_ordinal(), /*peer_recv=*/true) > 0u;
+    }
+
+    bool launchCUDAMappedOverlayPeerReceiveCombined(
+        DeviceId device,
+        const MappedOverlayPeerReceiveCombinedInvocation &inv,
+        void *stream)
+    {
+        if (!validStreamAndDevice(device, stream) || !validPeerReceiveInvocation(inv))
+            return false;
+        const auto cuda_stream = static_cast<cudaStream_t>(stream);
+        const std::size_t cap_elems =
+            static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.d_model);
+
+        if (!inv.use_fp16 && inv.live_rows == nullptr)
+        {
+            // Lossless FP32 full-capacity receive: no unpack or tail zeroing needed.
+            // Launch a single non-cooperative warp (zero cooperative launch / grid.sync overhead).
+            cudaMappedOverlayPeerReceiveCombinedSingleCtaKernel<<<1u, 32u, 0u, cuda_stream>>>(inv);
+            return cudaGetLastError() == cudaSuccess;
+        }
+
+        if (cap_elems <= 24576u)
+        {
+            // Single-CTA non-cooperative path for M=1 (2560) and M=8 (20480):
+            // eliminates cooperative launch overhead and grid.sync() completely.
+            const std::uint32_t threads = (cap_elems <= 4096u) ? 256u : 512u;
+            cudaMappedOverlayPeerReceiveCombinedSingleCtaKernel<<<1u, threads, 0u, cuda_stream>>>(inv);
+            return cudaGetLastError() == cudaSuccess;
+        }
+
+        const std::uint32_t max_coop_ctas = queryMaxCoopCtas(device.gpu_ordinal(), /*peer_recv=*/true);
+        if (max_coop_ctas == 0u)
+            return false;
+        const std::size_t work_ctas =
+            (cap_elems + static_cast<std::size_t>(kRegion2Threads * 16u) - 1u) /
+            static_cast<std::size_t>(kRegion2Threads * 16u);
+        const std::uint32_t ctas = static_cast<std::uint32_t>(
+            std::min<std::size_t>(max_coop_ctas, std::max<std::size_t>(1u, work_ctas)));
+
+        MappedOverlayPeerReceiveCombinedInvocation arg = inv;
+        void *args[] = {&arg};
+        const dim3 grid(ctas, 1u, 1u);
+        const dim3 block(kRegion2Threads, 1u, 1u);
+        return cudaLaunchCooperativeKernel(
+                   reinterpret_cast<const void *>(cudaMappedOverlayPeerReceiveCombinedKernel),
                    grid,
                    block,
                    args,

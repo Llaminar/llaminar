@@ -1156,6 +1156,16 @@ namespace llaminar2
                       << " root=" << params_.root_device_index);
             return false;
         }
+        if (params_.direct_p2p_overlapped_exchange)
+        {
+            LOG_ERROR("TPLocalRootedCollectiveStage: direct_p2p_overlapped_exchange broadcast was not lowered"
+                      << " stage=" << (params_.stage_name.empty()
+                                             ? "(none)"
+                                             : params_.stage_name)
+                      << " participant=" << params_.participant_device_index
+                      << " root=" << params_.root_device_index);
+            return false;
+        }
         if (params_.tp_ctx->degree() <= 1)
         {
             LOG_ERROR("TPLocalRootedCollectiveStage: rooted collective requires degree > 1"
@@ -1413,6 +1423,8 @@ namespace llaminar2
 
     bool TPLocalRootedCollectiveStage::isGraphCapturable() const
     {
+        if (params_.direct_p2p_overlapped_exchange)
+            return false;
         const bool mapped_contract_complete =
             !params_.mapped_dense_publication_exchange ||
             (params_.operation ==

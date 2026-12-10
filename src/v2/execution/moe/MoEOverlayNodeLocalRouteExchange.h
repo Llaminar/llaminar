@@ -171,6 +171,17 @@ namespace llaminar2
         /** @return Whether every non-root peer writes sparse payloads directly into root VRAM via P2P. */
         [[nodiscard]] bool allPeersDirectP2P() const noexcept;
 
+        /** @return Whether root can write dense payloads directly into every peer's VRAM via P2P. */
+        [[nodiscard]] bool allPeersDirectP2PFromRoot() const noexcept;
+
+        /**
+         * @brief Idempotently zero/populate this device's direct-P2P VRAM mailbox on a cold stream.
+         *
+         * Called once per endpoint during cold pre-capture setup (`prepareGraphLaunch`).
+         * Subsequent calls on the same endpoint are an O(1) no-op with zero allocations or copies.
+         */
+        void ensureDirectP2PMailboxInitialized(DeviceId device, void *stream);
+
         /** @return Exact configured root accelerator. */
         [[nodiscard]] DeviceId rootDevice() const noexcept
         {
@@ -301,6 +312,7 @@ namespace llaminar2
         mutable std::mutex mutex_;
         bool materialized_ = false;
         bool all_peers_direct_p2p_ = false;
+        bool all_peers_direct_p2p_from_root_ = false;
         int root_participant_ = -1;
         std::uint32_t route_capacity_ = 0u;
         std::uint32_t max_rows_ = 0u;
@@ -314,5 +326,11 @@ namespace llaminar2
         std::vector<LaneLayout> lanes_;
         std::shared_ptr<MappedHostTransferRegion> mapped_region_;
         std::shared_ptr<DeviceTransferBuffer> root_staging_;
+        std::shared_ptr<DeviceTransferBuffer> direct_p2p_root_mailbox_buf_;
+        std::size_t direct_p2p_root_peer_ptrs_offset_ = 0u;
+        std::size_t direct_p2p_root_scratch_offset_ = 0u;
+        bool direct_p2p_root_mailbox_initialized_ = false;
+        std::vector<std::shared_ptr<DeviceTransferBuffer>> direct_p2p_peer_mailbox_bufs_;
+        std::vector<bool> direct_p2p_peer_mailbox_initialized_;
     };
 } // namespace llaminar2

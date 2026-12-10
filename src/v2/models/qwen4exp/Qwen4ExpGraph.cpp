@@ -222,6 +222,16 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
                         layer_prefix + " on " + composition.device.toString());
                 }
             }
+            if (const auto *bcast_node = graph.getNode(layer_prefix + "moe_overlay_combined_broadcast"))
+            {
+                if (const auto *bcast_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(bcast_node->stage.get());
+                    bcast_stage && bcast_stage->params().direct_p2p_overlapped_exchange != nullptr)
+                {
+                    throw std::logic_error(
+                        "Qwen4ExpGraph direct-P2P overlapped combined broadcast was not lowered for " +
+                        layer_prefix + " on " + composition.device.toString());
+                }
+            }
             if (!lowered_pre)
                 (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
             if (!lowered_post)
@@ -313,6 +323,16 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
             {
                 throw std::logic_error(
                     "Qwen4ExpGraph fused node-local shared-expert reduction was not lowered for " +
+                    layer_prefix + " on " + composition.device.toString());
+            }
+        }
+        if (const auto *bcast_node = graph.getNode(layer_prefix + "moe_overlay_combined_broadcast"))
+        {
+            if (const auto *bcast_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(bcast_node->stage.get());
+                bcast_stage && bcast_stage->params().direct_p2p_overlapped_exchange != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph direct-P2P overlapped combined broadcast was not lowered for " +
                     layer_prefix + " on " + composition.device.toString());
             }
         }
@@ -438,6 +458,16 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
             {
                 throw std::logic_error(
                     "Qwen4ExpGraph fused node-local shared-expert reduction was not lowered for " +
+                    layer_prefix + " on " + composition.device.toString());
+            }
+        }
+        if (const auto *bcast_node = graph.getNode(layer_prefix + "moe_overlay_combined_broadcast"))
+        {
+            if (const auto *bcast_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(bcast_node->stage.get());
+                bcast_stage && bcast_stage->params().direct_p2p_overlapped_exchange != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph direct-P2P overlapped combined broadcast was not lowered for " +
                     layer_prefix + " on " + composition.device.toString());
             }
         }
