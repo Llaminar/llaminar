@@ -290,8 +290,13 @@ namespace llaminar2
     }
 
     std::optional<MoEOverlayDynamicPolicyWorkspaceDeclaration>
-    declareMoEOverlayDynamicPolicyWorkspace(const MoERoutedExpertPlacementPlan &plan, std::uint32_t experts)
+    declareMoEOverlayDynamicPolicyWorkspace(
+        const MoERoutedExpertPlacementPlan &plan,
+        std::uint32_t experts,
+        std::uint32_t layers)
     {
+        if (!experts || !layers)
+            throw std::invalid_argument("Dynamic policy workspace declaration requires positive expert and layer counts");
         if (plan.authority_execution != MoEOverlayAuthorityExecutionKind::DeviceResident)
             return std::nullopt;
         const auto participants = MoEExpertOwnerMap::declaredParticipants(plan,
@@ -319,7 +324,7 @@ namespace llaminar2
         }
         if (groups <= 1u) return std::nullopt;
         const MoEOverlayDynamicPolicyShape shape{static_cast<std::uint32_t>(participants.size()),
-            static_cast<std::uint32_t>(targets), static_cast<std::uint32_t>(plan.routed_tiers.size()), experts};
+            static_cast<std::uint32_t>(targets), static_cast<std::uint32_t>(plan.routed_tiers.size()), experts, layers};
         if (!MoEOverlayDynamicPolicyWorkspaceHeader::bytesFor(shape))
             throw std::invalid_argument("Dynamic policy workspace declaration has invalid or overflowing geometry");
         return MoEOverlayDynamicPolicyWorkspaceDeclaration{leader.world_rank, leader.device, shape};

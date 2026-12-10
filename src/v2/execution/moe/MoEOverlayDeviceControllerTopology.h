@@ -130,7 +130,10 @@ namespace llaminar2
      *       inventory/PMA admission decisions. No owner rows or live ledger are created.
      */
     [[nodiscard]] std::optional<MoEOverlayDynamicPolicyWorkspaceDeclaration>
-    declareMoEOverlayDynamicPolicyWorkspace(const MoERoutedExpertPlacementPlan &plan, std::uint32_t experts);
+    declareMoEOverlayDynamicPolicyWorkspace(
+        const MoERoutedExpertPlacementPlan &plan,
+        std::uint32_t experts,
+        std::uint32_t layers = 1u);
 
     /** Inputs that bind declarative ranks to physical-node locality. */
     struct MoEOverlayDeviceControllerTopologyOptions

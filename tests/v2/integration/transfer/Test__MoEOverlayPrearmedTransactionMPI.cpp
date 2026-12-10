@@ -1016,7 +1016,8 @@ namespace llaminar2::test
                 fixtures.back().get(),
                 MoEOverlayDynamicPolicyShape{static_cast<std::uint32_t>(topology->participants.size()),
                     static_cast<std::uint32_t>(topology->logicalTargets().size()),
-                    static_cast<std::uint32_t>(fabric->layout().header.tier_count), kExperts},
+                    static_cast<std::uint32_t>(fabric->layout().header.tier_count), kExperts,
+                    static_cast<std::uint32_t>(fabric->layout().header.num_layers)},
                 MoEOverlayDeviceDemandPhase::Prefill,
                 /*split_retirement=*/false,
                 /*direct_empty_decision=*/true));
@@ -1205,7 +1206,8 @@ namespace llaminar2::test
                 fixtures.back().get(),
                 MoEOverlayDynamicPolicyShape{static_cast<std::uint32_t>(topology->participants.size()),
                     static_cast<std::uint32_t>(topology->logicalTargets().size()),
-                    static_cast<std::uint32_t>(fabric->layout().header.tier_count), kExperts},
+                    static_cast<std::uint32_t>(fabric->layout().header.tier_count), kExperts,
+                    static_cast<std::uint32_t>(fabric->layout().header.num_layers)},
                 MoEOverlayDeviceDemandPhase::Decode,
                 /*split_retirement=*/true));
         }

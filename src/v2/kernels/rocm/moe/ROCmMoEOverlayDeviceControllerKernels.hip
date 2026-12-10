@@ -70,6 +70,25 @@ extern "C" bool hipMoEOverlayRunDeviceControllerAction(
     return llaminar2::dispatchMoEOverlayControllerAction(
         launch->action, [&]<llaminar2::MoEOverlayDeviceControllerAction Action>()
         {
+            if constexpr (Action ==
+                llaminar2::MoEOverlayDeviceControllerAction::AuthorDynamicPolicy)
+            {
+                const std::uint32_t layer_grid =
+                    launch->policy_workspace.shape.layers > 0u
+                        ? launch->policy_workspace.shape.layers
+                        : 1u;
+                hipLaunchKernelGGL(
+                    llaminar2::moe_overlay_controller_device::
+                        authorDynamicPolicyPrepareLayersKernel,
+                    dim3(layer_grid),
+                    dim3(llaminar2::moe_overlay_controller_device::
+                             kControllerThreads),
+                    0u,
+                    reinterpret_cast<hipStream_t>(stream),
+                    *launch);
+                if (hipGetLastError() != hipSuccess)
+                    return false;
+            }
             hipLaunchKernelGGL(
                 llaminar2::moe_overlay_controller_device::controllerActionKernel<Action>,
                 dim3(1u),

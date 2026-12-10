@@ -1273,7 +1273,7 @@ namespace llaminar2::test
                                       : nullptr;
             auto policy_workspace = leader && leader->stream && leader->terminal && kind == MoEOverlayDeviceControllerTransactionKind::DynamicPlacement
                 ? llaminar2::test::admitDynamicPolicyWorkspaceForTest(leader->binding.device,
-                    {layout.header.participant_count, layout.header.logical_target_count, layout.header.tier_count, layout.header.num_experts}, leader->stream)
+                    {layout.header.participant_count, layout.header.logical_target_count, layout.header.tier_count, layout.header.num_experts, layout.header.num_layers}, leader->stream)
                 : std::unique_ptr<MoEOverlayDynamicPolicyWorkspaceOwner>{};
             const auto cleanup = [&]
             {
@@ -2211,7 +2211,7 @@ namespace llaminar2::test
                     const auto *policy_layout = transport_bindings.front().layout;
                     policy_workspace = leader && leader->stream && leader->terminal
                         ? llaminar2::test::admitDynamicPolicyWorkspaceForTest(leader->binding.device,
-                            {policy_layout->participant_count, policy_layout->logical_target_count, policy_layout->tier_count, policy_layout->num_experts}, leader->stream)
+                            {policy_layout->participant_count, policy_layout->logical_target_count, policy_layout->tier_count, policy_layout->num_experts, policy_layout->num_layers}, leader->stream)
                         : std::unique_ptr<MoEOverlayDynamicPolicyWorkspaceOwner>{};
                     if (options.exercise_reader_grace_period &&
                         !options.complete_epoch)

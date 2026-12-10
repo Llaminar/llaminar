@@ -119,11 +119,8 @@ namespace llaminar2::test
                 MoEExpertOwnerMap::build(plan),
                 {.world_rank_node_ids = node_ids});
         }
-    } // namespace
-
-    TEST(Test__CUDAMoEOverlayTrack66ControllerReplay,
-         CapturedCUDAControllerMatchesCPUOracleBitForBitAcrossMultiWaveTrack66)
-    {
+        void runCapturedCUDATrack66ReplayForLayers(std::uint32_t kLayers)
+        {
         if (!hasCUDADevice())
             GTEST_SKIP() << "No CUDA device available";
 
@@ -164,7 +161,6 @@ namespace llaminar2::test
             }
         } event_guard{done_event};
 
-        constexpr std::uint32_t kLayers = 2u;
         constexpr std::uint32_t kExperts = 512u;
         constexpr std::uint32_t kHot = 192u;
         constexpr std::uint32_t kTopK = 10u;
@@ -243,6 +239,7 @@ namespace llaminar2::test
             .targets = layout.header.logical_target_count,
             .tiers = layout.header.tier_count,
             .experts = kExperts,
+            .layers = layout.header.num_layers,
         };
         const auto ws_bytes =
             MoEOverlayDynamicPolicyWorkspaceOwner::allocationBytes(shape);
@@ -803,7 +800,7 @@ namespace llaminar2::test
         }
         const auto p2 =
             run_and_certify_wave(2u, MoEOverlayDeviceDemandPhase::Decode, d2);
-        EXPECT_EQ(p2.evidence.promotions, 8u);
+        EXPECT_EQ(p2.evidence.promotions, std::min<std::uint64_t>(kLayers * 4u, 16u));
 
         // Wave 3 (DynamicPrefill): 10 hot shifted experts per layer (`delta=30`)
         // unlocks prefill priming cap (8/layer instead of decode's 4/layer!).
@@ -851,5 +848,18 @@ namespace llaminar2::test
         const auto p6 =
             run_and_certify_wave(6u, MoEOverlayDeviceDemandPhase::Decode, d6);
         EXPECT_GT(p6.evidence.promotions, 0u);
+        }
+    } // namespace
+
+    TEST(Test__CUDAMoEOverlayTrack66ControllerReplay,
+         CapturedCUDAControllerMatchesCPUOracleBitForBitAcrossMultiWaveTrack66)
+    {
+        runCapturedCUDATrack66ReplayForLayers(2u);
+    }
+
+    TEST(Test__CUDAMoEOverlayTrack66ControllerReplay,
+         Parallel48LayerZeroMoveAndActiveShiftReplayMatchesCpuOracle)
+    {
+        runCapturedCUDATrack66ReplayForLayers(48u);
     }
 } // namespace llaminar2::test

@@ -1563,7 +1563,10 @@ namespace llaminar2
             }
 
             const auto policy_workspace = rank_plan.runtime.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic
-                ? declareMoEOverlayDynamicPolicyWorkspace(*input.overlay_plan, static_cast<std::uint32_t>(profile.expert_count))
+                ? declareMoEOverlayDynamicPolicyWorkspace(
+                      *input.overlay_plan,
+                      static_cast<std::uint32_t>(profile.expert_count),
+                      static_cast<std::uint32_t>(family.routedLayerCapacity()))
                 : std::optional<MoEOverlayDynamicPolicyWorkspaceDeclaration>{};
             for (const DeviceId device : resource_devices)
             {

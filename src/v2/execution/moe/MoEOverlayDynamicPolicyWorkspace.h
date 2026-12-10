@@ -23,53 +23,87 @@
 #endif
 
 // One field catalog owns scalar type and logical extent for sizing and views.
+// Per-layer fields are replicated across `shape.layers` contiguous slices so
+// multi-block preparation runs every layer in parallel with zero cross-block
+// contention while sequential wave reduction addresses `forLayer(layer)` directly.
 #define LLAMINAR_MOE_POLICY_FIELDS(X) \
- X(participant_state_base, const std::uint64_t *, Participants) \
- X(expert_counts, std::uint64_t, Experts) \
- X(phase_expert_counts, std::uint64_t, PhaseExperts) \
- X(phase_target_load, std::uint64_t, PhaseTargets) \
- X(target_load, std::uint64_t, Targets) \
- X(service_cost, std::uint64_t, TargetPhases) \
- X(migration_transfer_and_repack_ns, std::uint64_t, TargetPairs) \
- X(migration_inference_interference_ns, std::uint64_t, TargetPairs) \
- X(last_moved, std::uint64_t, Experts) \
- X(minimum_residency_generations, std::uint64_t, Scalar) \
- X(payoff_horizon_tokens, std::uint64_t, Scalar) \
- X(minimum_net_benefit_ns, std::uint64_t, Scalar) \
- X(current_owner, std::int32_t, Experts) \
- X(desired_owner, std::int32_t, Experts) \
- X(candidate_owner, std::int32_t, Experts) \
- X(target_priority, std::int32_t, Targets) \
- X(target_tier, std::int32_t, Targets) \
- X(priorities, std::int32_t, Targets) \
- X(ordered_experts, std::uint32_t, Experts) \
- X(quotas, std::uint32_t, Targets) \
- X(remaining, std::uint32_t, Targets) \
- X(priority_targets, std::uint32_t, Targets) \
- X(cycle, std::uint32_t, Targets) \
- X(best_cycle, std::uint32_t, Targets) \
- X(fallback_cycle, std::uint32_t, Targets) \
- X(dfs_source, std::uint32_t, Targets) \
- X(dfs_next_expert, std::uint32_t, Targets) \
- X(excluded, std::uint8_t, Experts) \
- X(enumerated, std::uint8_t, Experts) \
- X(admission_eligible, std::uint8_t, Experts) \
- X(visited, std::uint8_t, Targets)
+ X(layer_summaries, MoEOverlayDynamicLayerPrepSummary, Layers) \
+ X(participant_state_base, const std::uint64_t *, LayerParticipants) \
+ X(expert_counts, std::uint64_t, LayerExperts) \
+ X(phase_expert_counts, std::uint64_t, LayerPhaseExperts) \
+ X(phase_target_load, std::uint64_t, LayerPhaseTargets) \
+ X(target_load, std::uint64_t, LayerTargets) \
+ X(service_cost, std::uint64_t, LayerTargetPhases) \
+ X(migration_transfer_and_repack_ns, std::uint64_t, LayerTargetPairs) \
+ X(migration_inference_interference_ns, std::uint64_t, LayerTargetPairs) \
+ X(last_moved, std::uint64_t, LayerExperts) \
+ X(minimum_residency_generations, std::uint64_t, LayerScalar) \
+ X(payoff_horizon_tokens, std::uint64_t, LayerScalar) \
+ X(minimum_net_benefit_ns, std::uint64_t, LayerScalar) \
+ X(current_owner, std::int32_t, LayerExperts) \
+ X(desired_owner, std::int32_t, LayerExperts) \
+ X(candidate_owner, std::int32_t, LayerExperts) \
+ X(target_priority, std::int32_t, LayerTargets) \
+ X(target_tier, std::int32_t, LayerTargets) \
+ X(priorities, std::int32_t, LayerTargets) \
+ X(ordered_experts, std::uint32_t, LayerExperts) \
+ X(quotas, std::uint32_t, LayerTargets) \
+ X(remaining, std::uint32_t, LayerTargets) \
+ X(priority_targets, std::uint32_t, LayerTargets) \
+ X(cycle, std::uint32_t, LayerTargets) \
+ X(best_cycle, std::uint32_t, LayerTargets) \
+ X(fallback_cycle, std::uint32_t, LayerTargets) \
+ X(dfs_source, std::uint32_t, LayerTargets) \
+ X(dfs_next_expert, std::uint32_t, LayerTargets) \
+ X(window_delta_sat, std::uint32_t, LayerExperts) \
+ X(excluded, std::uint8_t, LayerExperts) \
+ X(enumerated, std::uint8_t, LayerExperts) \
+ X(admission_eligible, std::uint8_t, LayerExperts) \
+ X(visited, std::uint8_t, LayerTargets)
 
 namespace llaminar2
 {
-    /** @brief Immutable physical-member and logical-target extents; they are never aliases. */
+    /**
+     * @brief Exact per-layer summary produced by parallel layer preparation.
+     *
+     * Status codes:
+     *   0 = skipped (economy unavailable or observations < minimum_observations)
+     *   1 = zero eligible cycles exist at command_count == 0 (counters exact when
+     *       `command_count + max_checked_cycle_len <= maximum_commands`)
+     *   2 = at least one eligible cycle exists (sequential wave reduction runs
+     *       exact cycle selection from the pre-populated VRAM layer slice)
+     *   3 = invalid participant ownership snapshot (fatal InvalidSnapshot)
+     *   4 = invalid greedy quota assignment (fatal InvalidSnapshot)
+     */
+    struct alignas(8) MoEOverlayDynamicLayerPrepSummary
+    {
+        std::uint64_t observations = 0u;
+        std::uint64_t priority_cost_before = 0u;
+        std::uint64_t same_priority_makespan_before = 0u;
+        std::uint64_t rejected_cycles = 0u;
+        std::uint64_t residency_rejected_cycles = 0u;
+        std::uint64_t phase_tradeoff_candidates = 0u;
+        std::uint64_t improvement_floor_rejected_cycles = 0u;
+        std::uint64_t payoff_rejected_cycles = 0u;
+        std::uint32_t status = 0u;
+        std::uint32_t max_checked_cycle_len = 0u;
+        std::uint32_t working_load_saturated = 0u;
+        std::uint32_t priority_count = 0u;
+    };
+
+    /** @brief Immutable physical-member, logical-target, expert, and layer extents; never aliases. */
     struct MoEOverlayDynamicPolicyShape
     {
         std::uint32_t participants = 0u;
         std::uint32_t targets = 0u;
         std::uint32_t tiers = 0u;
         std::uint32_t experts = 0u;
+        std::uint32_t layers = 1u;
         /** @return Whether the source runtime can address all declared coordinates. */
         LLAMINAR_MOE_POLICY_HD constexpr bool valid() const noexcept
         {
             return participants && participants <= INT32_MAX && targets && targets <= participants && tiers && tiers <= targets &&
-                experts && experts <= moe_runtime_abi::kMaxExperts;
+                experts && experts <= moe_runtime_abi::kMaxExperts && layers && layers <= INT32_MAX;
         }
         LLAMINAR_MOE_POLICY_HD constexpr bool operator==(const MoEOverlayDynamicPolicyShape &) const = default;
     };
@@ -87,43 +121,77 @@ namespace llaminar2
     struct alignas(8) MoEOverlayDynamicPolicyWorkspaceHeader
     {
         static constexpr std::uint32_t kMagic = 0x57504f4du; // MOPW
-        static constexpr std::uint32_t kVersion = 3u;
+        static constexpr std::uint32_t kVersion = 4u;
         static constexpr std::uint32_t kPhases = moe_runtime_abi::kHistogramSourceCount;
         static constexpr std::uint32_t kFields = static_cast<std::uint32_t>(MoEOverlayDynamicPolicyField::Count);
         std::uint32_t magic = kMagic;
         std::uint32_t version = kVersion;
         MoEOverlayDynamicPolicyShape shape;
-        std::uint32_t reserved = 0u;
         std::uint64_t bytes = 0u;
         std::uint64_t generation = 0u;
         std::uint64_t offsets[kFields] = {};
 
         /** @brief Logical field extents used by the shared catalog. */
-        enum class Extent { Participants, Targets, Experts, PhaseExperts, PhaseTargets, TargetPhases, TargetPairs, Scalar };
+        enum class Extent
+        {
+            Layers,
+            LayerParticipants,
+            LayerTargets,
+            LayerExperts,
+            LayerPhaseExperts,
+            LayerPhaseTargets,
+            LayerTargetPhases,
+            LayerTargetPairs,
+            LayerScalar,
+        };
 
-        /** @brief Resolve one logical element count without allocating or narrowing.
-         * @param shape Original admitted cardinalities. @param extent Named array geometry.
-         * @return Exact element count. */
-        LLAMINAR_MOE_POLICY_HD static constexpr std::uint64_t countFor(
+        /** @brief Resolve one per-layer stride (or total count for global Layers) without narrowing. */
+        LLAMINAR_MOE_POLICY_HD static constexpr std::uint64_t strideFor(
             MoEOverlayDynamicPolicyShape shape, Extent extent) noexcept
         {
             switch (extent)
             {
-            case Extent::Participants: return shape.participants;
-            case Extent::Targets: return shape.targets;
-            case Extent::Experts: return shape.experts;
-            case Extent::PhaseExperts: return std::uint64_t(kPhases) * shape.experts;
-            case Extent::PhaseTargets: return std::uint64_t(kPhases) * shape.targets;
-            case Extent::TargetPhases: return std::uint64_t(shape.targets) * kPhases;
-            case Extent::TargetPairs: return std::uint64_t(shape.targets) * shape.targets;
-            case Extent::Scalar: return 1u;
+            case Extent::Layers: return 0u;
+            case Extent::LayerParticipants: return shape.participants;
+            case Extent::LayerTargets: return shape.targets;
+            case Extent::LayerExperts: return shape.experts;
+            case Extent::LayerPhaseExperts: return std::uint64_t(kPhases) * shape.experts;
+            case Extent::LayerPhaseTargets: return std::uint64_t(kPhases) * shape.targets;
+            case Extent::LayerTargetPhases: return std::uint64_t(shape.targets) * kPhases;
+            case Extent::LayerTargetPairs: return std::uint64_t(shape.targets) * shape.targets;
+            case Extent::LayerScalar: return 1u;
             }
             return 0u;
         }
 
+        /** @brief Resolve total logical element count across all admitted layers. */
+        LLAMINAR_MOE_POLICY_HD static constexpr std::uint64_t countFor(
+            MoEOverlayDynamicPolicyShape shape, Extent extent) noexcept
+        {
+            if (extent == Extent::Layers)
+                return shape.layers;
+            const std::uint64_t per_layer = strideFor(shape, extent);
+            if (shape.layers != 0u && per_layer > UINT64_MAX / shape.layers)
+                return 0u;
+            return std::uint64_t(shape.layers) * per_layer;
+        }
+
+        /** @brief Resolve exact per-layer element stride (0 for global Layers field). */
+        LLAMINAR_MOE_POLICY_HD static constexpr std::uint64_t layerStride(
+            MoEOverlayDynamicPolicyShape shape, MoEOverlayDynamicPolicyField field) noexcept
+        {
+            switch (field)
+            {
+#define LLAMINAR_MOE_POLICY_STRIDE(name, type, extent) case MoEOverlayDynamicPolicyField::name: return strideFor(shape, Extent::extent);
+                LLAMINAR_MOE_POLICY_FIELDS(LLAMINAR_MOE_POLICY_STRIDE)
+#undef LLAMINAR_MOE_POLICY_STRIDE
+            default: return 0u;
+            }
+        }
+
         /** @brief Resolve exact array cardinality from the single field catalog.
          * @param shape Original cardinalities. @param field Named typed array.
-         * @return Element count, or zero for a foreign field. */
+         * @return Element count, or zero for a foreign/overflowing field. */
         LLAMINAR_MOE_POLICY_HD static constexpr std::uint64_t count(
             MoEOverlayDynamicPolicyShape shape, MoEOverlayDynamicPolicyField field) noexcept
         {
@@ -155,13 +223,13 @@ namespace llaminar2
             if (cursor > UINT64_MAX - (alignment - 1u)) return false;
             offset = (cursor + alignment - 1u) & ~(alignment - 1u);
             const auto elements = count(shape, field);
-            if (elements > (UINT64_MAX - offset) / scalar_bytes) return false;
+            if (elements == 0u || elements > (UINT64_MAX - offset) / scalar_bytes) return false;
             cursor = offset + elements * scalar_bytes;
             return true;
         }
 
         /** @brief Compute the exact BOM including immutable layout header.
-         * @param shape Original participant/tier/expert counts.
+         * @param shape Original participant/tier/expert/layer counts.
          * @return Byte extent, or zero for invalid/overflowing geometry. */
         LLAMINAR_MOE_POLICY_HD static constexpr std::uint64_t bytesFor(MoEOverlayDynamicPolicyShape shape) noexcept
         {
@@ -197,7 +265,7 @@ namespace llaminar2
         LLAMINAR_MOE_POLICY_HD bool validFor(MoEOverlayDynamicPolicyShape expected_shape,
             std::uint64_t expected_bytes, std::uint64_t expected_generation) const noexcept
         {
-            if (magic != kMagic || version != kVersion || reserved || !shape.valid() ||
+            if (magic != kMagic || version != kVersion || !shape.valid() ||
                 !(shape == expected_shape) || !generation || generation != expected_generation || bytes != expected_bytes)
                 return false;
             std::uint64_t cursor = sizeof(*this), offset = 0u;
@@ -240,7 +308,12 @@ namespace llaminar2
     public:
         /** @param binding Exact captured storage identity; validate before accessing arrays. */
         LLAMINAR_MOE_POLICY_HD explicit MoEOverlayDynamicPolicyWorkspaceView(
-            MoEOverlayDynamicPolicyWorkspaceBinding binding) noexcept : binding_(binding) {}
+            MoEOverlayDynamicPolicyWorkspaceBinding binding,
+            std::uint32_t active_layer = 0u) noexcept
+            : binding_(binding), active_layer_(active_layer) {}
+        /** @return Borrowed view focused on one disjoint layer slice `layer < shape.layers`. */
+        LLAMINAR_MOE_POLICY_HD MoEOverlayDynamicPolicyWorkspaceView forLayer(std::uint32_t layer) const noexcept
+        { return MoEOverlayDynamicPolicyWorkspaceView(binding_, layer); }
         /** @brief Authenticate device-owned immutable header against captured geometry.
          * @param shape Runtime controller geometry. @return False before any scratch write on mismatch. */
         LLAMINAR_MOE_POLICY_HD bool validFor(MoEOverlayDynamicPolicyShape shape) const noexcept
@@ -249,7 +322,7 @@ namespace llaminar2
                 header()->validFor(shape, binding_.bytes, binding_.generation);
         }
 #define LLAMINAR_MOE_POLICY_ACCESS(name, type, extent) \
-        /** @return Exact typed array from the authenticated original workspace. */ \
+        /** @return Exact typed array from the authenticated original workspace (sliced to active_layer_ for per-layer fields). */ \
         LLAMINAR_MOE_POLICY_HD type *name() const noexcept { return array<type>(MoEOverlayDynamicPolicyField::name); }
         LLAMINAR_MOE_POLICY_FIELDS(LLAMINAR_MOE_POLICY_ACCESS)
 #undef LLAMINAR_MOE_POLICY_ACCESS
@@ -262,9 +335,14 @@ namespace llaminar2
         template <typename T>
         LLAMINAR_MOE_POLICY_HD T *array(MoEOverlayDynamicPolicyField field) const noexcept
         {
-            return moeOverlayExtentArray<T>(binding_.data, binding_.bytes,
-                header()->offsets[static_cast<std::uint32_t>(field)],
-                MoEOverlayDynamicPolicyWorkspaceHeader::count(binding_.shape, field));
+            const std::uint64_t total = MoEOverlayDynamicPolicyWorkspaceHeader::count(binding_.shape, field);
+            T *const base = moeOverlayExtentArray<T>(binding_.data, binding_.bytes,
+                header()->offsets[static_cast<std::uint32_t>(field)], total);
+            if (!base) return nullptr;
+            const std::uint64_t stride = MoEOverlayDynamicPolicyWorkspaceHeader::layerStride(binding_.shape, field);
+            if (stride == 0u) return base;
+            if (active_layer_ >= binding_.shape.layers) return nullptr;
+            return base + std::uint64_t(active_layer_) * stride;
         }
         /** @return Phase-major expert rows with the exact admitted expert stride. */
         LLAMINAR_MOE_POLICY_HD MoEOverlayDynamicPolicyRows<std::uint64_t> phaseExpertRows() const noexcept
@@ -283,9 +361,11 @@ namespace llaminar2
         { return {migration_inference_interference_ns(), binding_.shape.targets}; }
     private:
         MoEOverlayDynamicPolicyWorkspaceBinding binding_;
+        std::uint32_t active_layer_ = 0u;
     };
     static_assert(sizeof(void *) == sizeof(std::uint64_t));
     static_assert(std::is_trivially_copyable_v<MoEOverlayDynamicPolicyWorkspaceBinding>);
+    static_assert(std::is_trivially_copyable_v<MoEOverlayDynamicLayerPrepSummary>);
 }
 #undef LLAMINAR_MOE_POLICY_FIELDS
 #undef LLAMINAR_MOE_POLICY_HD

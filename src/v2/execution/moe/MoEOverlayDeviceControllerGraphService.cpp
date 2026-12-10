@@ -1378,7 +1378,7 @@ namespace llaminar2
                         const auto &layout = config_.fabric->layout().header;
                         endpoint.policy_workspace = std::make_unique<MoEOverlayDynamicPolicyWorkspaceOwner>(
                             config_.physical_memory_authority, endpoint.binding.device,
-                            MoEOverlayDynamicPolicyShape{layout.participant_count, layout.logical_target_count, layout.tier_count, layout.num_experts},
+                            MoEOverlayDynamicPolicyShape{layout.participant_count, layout.logical_target_count, layout.tier_count, layout.num_experts, layout.num_layers},
                             endpoint.stream);
                     }
                     endpoint.histogram_baseline_words =
