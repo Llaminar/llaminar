@@ -12,6 +12,7 @@
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PrimitiveStage.h"
+#include "DeepSeekV4PrefillDecodedKVWorkspace.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -58,9 +59,44 @@ namespace
 
         /** @return True only for authenticated prefill, including a retained capacity-one chunk. */
         bool counted() const noexcept { return phase == cuda::NativeAttentionPhase::CountedPrefill ||
-            phase == cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw; }
+            phase == cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw ||
+            phase == cuda::NativeAttentionPhase::CountedTensorParallelPrefill; }
         bool publishesRaw() const noexcept { return phase == cuda::NativeAttentionPhase::CountedPrefill ||
             phase == cuda::NativeAttentionPhase::FixedDecodePosition; }
+    };
+
+    std::optional<PrefillDecodedKVLayout> declaredDecodedKV(DeviceId device, cuda::NativeAttentionPhase phase,
+        const Primitive::SparseAttention &sparse, int capacity)
+    {
+        if (!cuda::prefillDecodedKVSelected(device, phase, sparse.ratio)) return {};
+        return PrefillDecodedKVLayout(sparse.format.headDim, sparse.poolRows, sparse.window, capacity);
+    }
+
+    /** @brief Geometry-only reservation before a retained row/position publication exists. */
+    class DecodedKVWorkspaceDeclaration final : public IComputeStage, public IWorkspaceConsumer
+    {
+    public:
+        DecodedKVWorkspaceDeclaration(DeviceId device, PrefillDecodedKVLayout layout)
+            : IComputeStage(device), layout_(layout) {}
+        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+        WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+        {
+            WorkspaceRequirements out;
+            out.buffers.push_back(prefillDecodedKVDescriptor(layout_));
+            return out;
+        }
+        void bindWorkspace(DeviceWorkspaceManager *workspace) override { workspace_ = workspace; }
+        DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+        bool hasWorkspace() const override { return workspace_ != nullptr; }
+        StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+        bool execute(IDeviceContext *) override
+        {
+            throw std::logic_error("DeepSeek-V4 decoded KV workspace declaration is not executable");
+        }
+    private:
+        const PrefillDecodedKVLayout layout_;
+        DeviceWorkspaceManager *workspace_ = nullptr;
     };
 
     /** @brief The original arena allocation retained by this exact capture. */
@@ -79,7 +115,8 @@ namespace
             const Primitive *indexer)
             : IComputeStage(rows.device), rows_(rows), attention_(std::get<Primitive::SparseAttention>(attention.getParams().operation)),
               raw_(std::get<Primitive::RawStore>(raw.getParams().operation)),
-              indexer_(indexer ? std::optional{std::get<Primitive::IndexerTopK>(indexer->getParams().operation)} : std::nullopt)
+              indexer_(indexer ? std::optional{std::get<Primitive::IndexerTopK>(indexer->getParams().operation)} : std::nullopt),
+              decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows()))
         {
             checkAttention(attention_.splitDecodePartial.has_value() == !rows.counted() &&
                 (attention_.access == CompressedAccess::Selected) == indexer_.has_value() &&
@@ -130,8 +167,13 @@ namespace
         bool allowsZeroOutput() const override { return true; }
         /** @return Original arena and named raw weight access requirements. */
         StageBufferContract bufferContract() const override { return contract_; }
-        /** @return No extra workspace; even competitive CSA reuses the original score tensor. */
-        WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override { return {}; }
+        /** @return Only this participant's named shared operand image; CSA still uses its original score tensor. */
+        WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+        {
+            WorkspaceRequirements out;
+            if (decoded_) out.buffers.push_back(prefillDecodedKVDescriptor(*decoded_));
+            return out;
+        }
         /** @return Original participant workspace generation, also used by adjacent compute. */
         DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
         /** @return Whether the graph still retains its original workspace owner. */
@@ -182,6 +224,14 @@ namespace
                     rows_.positions, view<float>(i->query), view<float>(i->weights), i->weightScale, view<std::uint8_t>(i->pool),
                     view<float>(*i->scores), view<std::int32_t>(i->selected)};
             generation_ = workspace_->id();
+            if (decoded_)
+            {
+                auto *base = static_cast<std::uint16_t *>(workspace_->getBuffer(kPrefillDecodedKVBank));
+                checkAttention(base && workspace_->getBufferSize(kPrefillDecodedKVBank) >= decoded_->bytes(),
+                    "DeepSeek-V4 sparse prefill did not materialize its admitted arena operand image");
+                binding.decoded = cuda::NativeDecodedKVBinding{base, *decoded_};
+                decodedBase_ = base;
+            }
             program_.emplace(cuda::NativeAttentionProgram::prepare(device(), binding, generation_, sealCoResidentProcessors()));
             if (rows_.denseGrid) rows_.denseGrid->bind(*program_, stream, generation_);
             stream_ = stream;
@@ -236,6 +286,14 @@ namespace
             const auto &a = attention_;
             pointer(rows_.positions); pointer(rows_.rows.countOwner()); mix(rows_.rows.physicalRows()); mix(static_cast<unsigned>(rows_.phase));
             if (rows_.denseGrid) mix(rows_.denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Attention));
+            if (decoded_)
+            {
+                mix(decoded_->bytes()); mix(decoded_->rowWords()); mix(decoded_->poolRows());
+                if (workspace_)
+                {
+                    pointer(workspace_->getBuffer(kPrefillDecodedKVBank)); mix(workspace_->id());
+                }
+            }
             mix(a.heads); mix(a.format.headDim); mix(a.format.ropeDim); mix(a.window); mix(a.ratio); mix(a.topK); mix(a.poolRows);
             mix(static_cast<unsigned>(a.access)); fp(a.scale); mix(a.rope.ropeDim); mix(a.rope.yarn);
             for (const auto v : {a.rope.base, a.rope.factor, a.rope.rampLow, a.rope.rampHigh}) fp(v);
@@ -254,7 +312,7 @@ namespace
         void invalidateKernelDynamicState() override
         {
             if (rows_.denseGrid) rows_.denseGrid->retire(cuda::DenseTPPrefillGridControl::Role::Attention);
-            program_.reset(); leases_.clear(); stream_ = nullptr; generation_ = 0u;
+            program_.reset(); leases_.clear(); stream_ = nullptr; generation_ = 0u; decodedBase_ = nullptr;
         }
         /** @brief Replay sees data reset through the original publishers, not a new program. */
         void resetSessionStatePreservingCapturedReplay() override {}
@@ -289,6 +347,9 @@ namespace
         {
             checkAttention(program_ && stream && stream == stream_ && workspace_ && workspace_->id() == generation_,
                 "DeepSeek-V4 native prefill attention capture identity changed");
+            if (decoded_)
+                checkAttention(workspace_->getBuffer(kPrefillDecodedKVBank) == decodedBase_,
+                    "DeepSeek-V4 decoded KV workspace address changed after native admission");
             for (const auto &v : leases_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*v.lease, *v.source, device(), v.source->size_bytes());
         }
@@ -297,21 +358,47 @@ namespace
         const Primitive::SparseAttention attention_;
         const Primitive::RawStore raw_;
         const std::optional<Primitive::IndexerTopK> indexer_;
+        const std::optional<PrefillDecodedKVLayout> decoded_;
         StageBufferContract contract_;
         std::vector<OperandLease> leases_;
         std::optional<cuda::NativeAttentionProgram> program_;
         DeviceWorkspaceManager *workspace_ = nullptr;
         void *stream_ = nullptr;
+        const void *decodedBase_ = nullptr;
         std::uint64_t generation_ = 0u;
         std::size_t flops_ = 0u;
     };
+}
+
+void declareCountedDecodedKVWorkspace(ComputeGraph &graph, DeviceId device, GraphNodeRef sparse)
+{
+    GraphComposer composer(graph);
+    composer.requireMember(sparse, "DeepSeek-V4 counted TP decoded sparse workspace");
+    const auto *const node = graph.getNode(sparse.name());
+    const auto *const primitive = dynamic_cast<const Primitive *>(node->stage.get());
+    checkAttention(graph.isWorkspaceDeclaration() && node->device == device && primitive,
+        "DeepSeek-V4 decoded KV scratch declaration requires its original non-executable sparse operation");
+    const auto &p = primitive->getParams();
+    const auto &a = std::get<Primitive::SparseAttention>(p.operation);
+    if (const auto layout = declaredDecodedKV(device, cuda::NativeAttentionPhase::CountedTensorParallelPrefill, a, p.rows.capacity))
+    {
+        const auto quote = composer.add({.name = sparse.name() + "_decoded_kv_workspace",
+            .stage = std::make_unique<DecodedKVWorkspaceDeclaration>(device, *layout), .device = device});
+        graph.addDependency(sparse.name(), quote.name());
+    }
 }
 
 /** @copydoc llaminar2::deepseek4::lowerNativeAttention */
 void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &original, const NativeAttentionRegion &region)
 {
     auto rows = AttentionAuthority::from(original);
-    if (region.rawPublication == NativeAttentionRegion::RawPublication::WithinOutputProjection)
+    if (rows.denseGrid)
+    {
+        checkAttention(rows.counted() && region.rawPublication == NativeAttentionRegion::RawPublication::WithinOutputProjection,
+            "DeepSeek-V4 dense TP sparse prefill must retain its projection-owned raw writer");
+        rows.phase = cuda::NativeAttentionPhase::CountedTensorParallelPrefill;
+    }
+    else if (region.rawPublication == NativeAttentionRegion::RawPublication::WithinOutputProjection)
         rows.phase = rows.counted() ? cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw
                                     : cuda::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw;
     const GraphComposer composer(graph);

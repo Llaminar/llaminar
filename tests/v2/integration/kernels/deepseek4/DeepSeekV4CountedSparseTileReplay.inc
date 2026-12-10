@@ -14,7 +14,9 @@ TEST_F(DeepSeekV4CUDAKernels, CountedSparseAttentionTileReplay)
     struct Shape { int heads; PackedKVEntryFormat kv; };
     constexpr Shape shapes[]{{1, {64, 0}}, {16, {66, 2}}, {17, {126, 62}}, {31, {190, 62}},
         {32, {510, 62}}, {33, {512, 64}}, {65, {512, 448}}};
-    constexpr int capacity = 35, window = 23, poolRows = 32, wordGuard = 4, byteGuard = 16;
+    // A word-aligned but not doubleword-aligned packed view is legal. The
+    // later image replay also rotates both banks across multi-tile packed data.
+    constexpr int capacity = 35, window = 23, poolRows = 64, wordGuard = 4, byteGuard = 20;
     constexpr float poison = -797.f;
     constexpr std::int32_t countGuard = 53687;
     const std::vector<std::int32_t> text(capacity, 5);
@@ -78,7 +80,7 @@ TEST_F(DeepSeekV4CUDAKernels, CountedSparseAttentionTileReplay)
             ASSERT_EQ(graph.loweredLiveLaunchSiteCount(), 1u);
             struct Frame { int rows, start; bool hasImage; };
             constexpr Frame frames[]{{35, 1779, true}, {17, 1791, true}, {0, 0, false}, {1, 0, false},
-                {35, 1801, false}, {35, 1779, true}};
+                {35, 1801, false}, {17, 7543, true}, {35, 7549, true}, {35, 1779, true}};
             const std::vector<float> reset(out.count, poison);
             for (const auto [count, start, hasImage] : frames)
             {

@@ -1114,6 +1114,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         graph.markWorkspaceDeclaration();
         deepseek4::declareCountedAttentionOutputWorkspace(graph, device, rows, composer.ref(wo_a), composer.ref(wo_b));
     }
+    if (workspace_declaration && tp && modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
+        deepseek4::declareCountedDecodedKVWorkspace(graph, device, composer.ref(prefix + "attention"));
     if (ingress)
         deepseek4::lowerAttentionIngress(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},

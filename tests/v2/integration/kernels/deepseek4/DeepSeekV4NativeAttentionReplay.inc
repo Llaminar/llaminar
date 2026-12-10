@@ -65,6 +65,13 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
     auto indexQuery = randomVector(capacity * idxHeads * idxWidth, 904, 0.125f);
     for (int r = 0; r < capacity * idxHeads; ++r)
         qat::apply(ActivationQuant::HadamardFP4, indexQuery.data() + r * idxWidth, idxWidth, 64);
+    // A real competitive row drives the exponent-1 publication. Each query
+    // uses legal FP4 values at the E8M0 floor (0, ±0.5 * 2^-126), so
+    // its exact score contains nonzero subnormals rather than masking FTZ.
+    constexpr int subnormalRow = 3;
+    for (int c = 0; c < idxHeads * idxWidth; ++c)
+        indexQuery[subnormalRow * idxHeads * idxWidth + c] =
+            c % 3 == 0 ? 0.0f : std::ldexp(c % 3 == 1 ? 1.0f : -1.0f, -127);
     auto kv = randomVector(capacity * width, 905, 0.25f);
     for (int r = 0; r < capacity; ++r)
         qat::apply(ActivationQuant::FP8NopeBF16Rope, kv.data() + r * width, width, 64);
@@ -79,7 +86,9 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
     DeviceBuffer<std::int32_t> dSelected(capacity * topK + 2), dPositions(capacity), dLive(3), dTokens(capacity);
     upload(dQ, randomVector(dQ.count, 906, 0.3f)); upload(dKV, kv);
     upload(dSinks, randomVector(dSinks.count, 907, 0.1f)); upload(dIdxQ, indexQuery);
-    upload(dWeights, randomVector(dWeights.count, 908, 0.2f));
+    auto weights = randomVector(dWeights.count, 908, 0.2f);
+    std::fill_n(weights.begin() + subnormalRow * idxHeads, idxHeads, 1.0f);
+    upload(dWeights, weights);
     upload(dPool, poolSeed); upload(dIdx, idxSeed);
     constexpr float poison = -797.f;
     constexpr std::int32_t guard = 117527;
@@ -253,6 +262,11 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                     // the native path must bypass them. Only the latest
                     // competitive writer owns readable scores in each slot.
                     EXPECT_EQ(std::memcmp(actualScore, referenceScore, writes * sizeof(float)), 0);
+                    if (last == subnormalRow && writes)
+                        EXPECT_TRUE(std::any_of(referenceScore, referenceScore + writes, [](float x) {
+                            const auto magnitude = qat::bitsOf(x) & 0x7fffffffu;
+                            return magnitude && magnitude < 0x00800000u;
+                        }));
                     EXPECT_TRUE(std::all_of(actualScore + writes, actualScore + poolRows,
                         [&](float x) { return x == poison; }));
                 }

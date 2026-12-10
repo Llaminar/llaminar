@@ -24,6 +24,8 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrefillDecodedKVWorkspace.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #endif
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -2490,6 +2492,25 @@ size_t WorkspaceMemoryEstimator::estimate(
                     deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly});
             }
             bytes = checkedAdd(bytes, peak.total_bytes_with_alignment(), "DeepSeek-V4 split activation workspace");
+        }
+        const auto &m = *profile.deepseek_v4;
+        // Dense CUDA TP owns a full-depth layer roster. One required bank
+        // has the maximum original compressed pool size across serial layers.
+        if (geometry.total_shards > 1 && (m.csa_layers || m.hca_layers) && deepseek4::cuda::prefillDecodedKVCompiled())
+        {
+            const int ratio = m.csa_layers ? 4 : 128;
+            if (!geometry.runtime_device_policy_available || deepseek4::cuda::prefillDecodedKVSelected(geometry.device,
+                    deepseek4::cuda::NativeAttentionPhase::CountedTensorParallelPrefill, ratio))
+            {
+                const auto context = static_cast<std::size_t>(std::max(1, geometry.max_context_rows));
+                const auto pool = checkedWorkspaceDimension((context + ratio - 1) / ratio, "DeepSeek-V4 decoded KV pool rows");
+                const auto rows = checkedMultiply(geometry.batch_size, geometry.resident_graph_rows, "DeepSeek-V4 decoded KV chunk rows");
+                const deepseek4::PrefillDecodedKVLayout layout(m.head_dim, pool, m.window,
+                    checkedWorkspaceDimension(rows, "DeepSeek-V4 decoded KV chunk rows"));
+                WorkspaceRequirements peak;
+                peak.buffers.push_back(deepseek4::prefillDecodedKVDescriptor(layout));
+                bytes = checkedAdd(bytes, peak.total_bytes_with_alignment(), "DeepSeek-V4 decoded KV workspace");
+            }
         }
     }
 #endif

@@ -94,13 +94,14 @@ __device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout l
     const unsigned qStride = dim + original::kIndexerQueryPad;
     const unsigned paddedHeads = (heads + original::kIndexerHeadTile - 1) / original::kIndexerHeadTile * original::kIndexerHeadTile;
     const auto qInt = [&](unsigned r) { return shared + std::size_t(r) * layout.queryBytes; };
-    const auto qBases = [&](unsigned r) { return reinterpret_cast<int *>(qInt(r) + paddedHeads * qStride); };
+    const auto qScales = [&](unsigned r) { return reinterpret_cast<int *>(qInt(r) + paddedHeads * qStride); };
     const unsigned warp = threadIdx.x / 32u, lane = threadIdx.x % 32u;
     const unsigned g = lane / 4u, t = lane % 4u;
     const unsigned firstRow = passBase + passRow;
     for (unsigned r = 0; r < count; ++r)
-        original::stageIndexerIntegerQuery(a.query + std::size_t(firstRow + r) * heads * dim,
-            heads, dim, blocks, paddedHeads, qStride, reinterpret_cast<std::int8_t *>(qInt(r)), qBases(r));
+        original::stageIndexerIntegerQuery<original::IndexerBlockPublication::Binary32Scale>(
+            a.query + std::size_t(firstRow + r) * heads * dim,
+            heads, dim, blocks, paddedHeads, qStride, reinterpret_cast<std::int8_t *>(qInt(r)), qScales(r));
 
     const unsigned words = dim / sizeof(std::uint32_t);
     auto *keys = reinterpret_cast<std::uint32_t *>(shared + std::size_t(layout.rows) * layout.queryBytes);
@@ -154,13 +155,13 @@ __device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout l
                         const std::uint32_t af[4]{qLo[0], qHi[0], qLo[4], qHi[4]};
                         int c[4]{};
                         original::mmaS8(c, af, b0, b1);
-                        const auto *basis = qBases(r);
-                        const int lo = basis[(h + g) * blocks + blk];
-                        const int hi = basis[(h + g + 8u) * blocks + blk];
-                        dots[r][0] = qat::fmaRn(qat::indexerBlockValue(c[0], lo), scale0, dots[r][0]);
-                        dots[r][1] = qat::fmaRn(qat::indexerBlockValue(c[1], lo), scale1, dots[r][1]);
-                        dots[r][2] = qat::fmaRn(qat::indexerBlockValue(c[2], hi), scale0, dots[r][2]);
-                        dots[r][3] = qat::fmaRn(qat::indexerBlockValue(c[3], hi), scale1, dots[r][3]);
+                        const auto *rowScales = qScales(r);
+                        const float lo = __int_as_float(rowScales[(h + g) * blocks + blk]);
+                        const float hi = __int_as_float(rowScales[(h + g + 8u) * blocks + blk]);
+                        dots[r][0] = qat::fmaRn(qat::mulRn(static_cast<float>(c[0]), lo), scale0, dots[r][0]);
+                        dots[r][1] = qat::fmaRn(qat::mulRn(static_cast<float>(c[1]), lo), scale1, dots[r][1]);
+                        dots[r][2] = qat::fmaRn(qat::mulRn(static_cast<float>(c[2]), hi), scale0, dots[r][2]);
+                        dots[r][3] = qat::fmaRn(qat::mulRn(static_cast<float>(c[3]), hi), scale1, dots[r][3]);
                     }
                 }
 #pragma unroll

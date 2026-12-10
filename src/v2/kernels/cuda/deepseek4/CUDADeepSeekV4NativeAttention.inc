@@ -29,6 +29,7 @@ namespace
         DeviceRowRange rows;
         const std::int32_t *positions;
         unsigned groups, window;
+        unsigned decodedRatio = 0, decodedResident = 0;
     };
 
     /** @brief A bounded score window, including rows that need a shortlist but not scores. */
@@ -189,6 +190,13 @@ namespace
         if (cudaGraphKernelNodeSetEnabled(handle, blocks != 0u) != cudaSuccess) __trap();
     }
 
+    /** @brief Selector and resident body use the same live-work equation. */
+    __device__ __forceinline__ unsigned sparsePrefillBlocks(const AttentionRows &a, unsigned first, unsigned rows)
+    {
+        return a.decodedResident ? prefillDecodedKVGrid(prefillDecodedKVWork(first, rows, a.decodedRatio, a.window),
+            a.groups, backend::kWarps, a.decodedResident) : rows * a.groups;
+    }
+
     /** @brief W/HCA use the exact same row publication for attention and surviving raw writes. */
     __global__ void selectPrefillWindowGrids(cudaGraphDeviceNode_t attention, cudaGraphDeviceNode_t raw, AttentionRows a)
     {
@@ -212,17 +220,17 @@ namespace
     __global__ void selectPrefillProjectionOwnedRawGrids(cudaGraphDeviceNode_t attention, AttentionRows a)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        if (rows) (void)checkedStart(a.positions, rows);
-        setAttentionWork(attention, rows * a.groups);
+        const auto first = rows ? checkedStart(a.positions, rows) : 0u;
+        setAttentionWork(attention, sparsePrefillBlocks(a, first, rows));
     }
 
     __global__ void selectPrefillCSAProjectionOwnedRawGrids(cudaGraphDeviceNode_t shortlist,
         cudaGraphDeviceNode_t attention, AttentionRows a, CompetitiveShortlist s, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        if (rows) (void)checkedStart(a.positions, rows);
+        const auto first = rows ? checkedStart(a.positions, rows) : 0u;
         setAttentionWork(shortlist, countedShortlistBlocks(s, rows, resident));
-        setAttentionWork(attention, rows * a.groups);
+        setAttentionWork(attention, sparsePrefillBlocks(a, first, rows));
     }
 
     /** @brief The original positive one-row position sizes all resident attention work together. */
@@ -244,10 +252,29 @@ struct NativeAttentionProgram::Impl
     RawStoreArgs raw;
     std::optional<CompetitiveShortlist> indexed;
     std::optional<NativeCooperativeKernelAdmission> cooperative;
+    std::optional<NativeCooperativeKernelAdmission> countedSparse;
     std::optional<NativeCooperativeKernelAdmission> decode;
+    std::optional<backend::CountedPredecodedSparseArgs> predecoded;
     std::uint64_t generation;
     NativeAttentionPhase phase;
 };
+
+bool prefillDecodedKVCompiled() noexcept
+{
+#if defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio)
+{
+    if (!prefillDecodedKVCompiled() || !device.is_cuda() || phase != NativeAttentionPhase::CountedTensorParallelPrefill ||
+        (ratio != 4 && ratio != 128)) return false;
+    const auto &h = cudaHardwareMetadata().at(device.ordinal);
+    return h.sm_major == 9 && h.sm_minor == 0;
+}
 
 NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const NativeAttentionBinding &b,
     std::uint64_t generation, NativeCoResidencyReservation reserve)
@@ -258,7 +285,8 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
     const auto &a = b.attention;
     const auto &raw = b.raw;
     const bool prefill = b.phase == NativeAttentionPhase::CountedPrefill ||
-        b.phase == NativeAttentionPhase::CountedPrefillProjectionOwnsRaw;
+        b.phase == NativeAttentionPhase::CountedPrefillProjectionOwnsRaw ||
+        b.phase == NativeAttentionPhase::CountedTensorParallelPrefill;
     if (!device.is_cuda() || !generation || identity.count_capacity != m ||
         (prefill ? !identity.count || a.keyChunks != 1 || a.partial :
             (b.phase != NativeAttentionPhase::FixedDecodePosition && b.phase != NativeAttentionPhase::FixedDecodeProjectionOwnsRaw) ||
@@ -289,6 +317,36 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
         throw std::invalid_argument("DeepSeek-V4 prefill attention exceeds native CTA extent");
     Impl p{.rows = {b.rows, a.positions, groups, static_cast<unsigned>(a.window)}, .attention = a,
         .raw = raw, .generation = generation, .phase = b.phase};
+    const bool predecode = prefillDecodedKVSelected(device, b.phase, a.ratio);
+    if (b.decoded.has_value() != predecode)
+        throw std::invalid_argument("DeepSeek-V4 counted compressed TP sparse requires its original admitted decoded KV workspace");
+    if (prefill)
+    {
+#if defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE)
+        if (predecode)
+        {
+            const auto &d = *b.decoded;
+            const auto &layout = d.layout;
+            if (!d.operandImage || reinterpret_cast<std::uintptr_t>(d.operandImage) % kDecodedKVAlignment != 0u ||
+                layout.chunkCapacity() != static_cast<unsigned>(m) || layout.window() != static_cast<unsigned>(a.window) ||
+                layout.rowWords() != ((static_cast<unsigned>(a.format.headDim) + 7u) & ~7u) ||
+                (b.indexer && layout.poolRows() != static_cast<unsigned>(b.indexer->poolRows)) ||
+                (a.ratio == 4 ? a.access != CompressedAccess::Selected : a.access != CompressedAccess::All))
+                throw std::invalid_argument("DeepSeek-V4 decoded KV bank lost its compiled stride, pool, or capture capacity");
+            const auto *const entry = reinterpret_cast<const void *>(backend::sparseAttentionKernel<true, backend::CountedPredecodedSparseArgs>);
+            p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
+                2u * backend::kAttentionKeyTile * layout.rowBytes(), generation, NativeResidentLaunchPolicy::Cooperative, reserve));
+            if (p.countedSparse->resources().blocks_per_processor < backend::kHopperCountedSparseMinBlocksPerSM)
+                throw std::invalid_argument("DeepSeek-V4 decoded KV sparse kernel fell below its required loaded residency");
+            p.rows.decodedRatio = static_cast<unsigned>(a.ratio);
+            p.rows.decodedResident = p.countedSparse->maximumGrid();
+            p.predecoded.emplace(backend::CountedPredecodedSparseArgs{a, d.operandImage, layout, p.rows.decodedResident});
+        }
+        else
+#endif
+        p.countedSparse.emplace(Native::prepare(device, reinterpret_cast<const void *>(backend::sparseAttentionKernel<true>),
+            backend::kThreads, backend::countedSparsePackedBytes(a.format), generation, NativeResidentLaunchPolicy::Ordinary));
+    }
     if (b.indexer)
     {
         const auto &i = *b.indexer;
@@ -354,8 +412,9 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
         throw std::invalid_argument("DeepSeek-V4 prefill attention requires its original stream and storage generation");
     auto rows = impl_->rows;
     auto attention = impl_->attention;
+    auto predecoded = impl_->predecoded;
     auto raw = impl_->raw;
-    void *attentionArgs[]{&attention}, *rawArgs[]{&raw};
+    void *attentionArgs[]{predecoded ? static_cast<void *>(&*predecoded) : static_cast<void *>(&attention)}, *rawArgs[]{&raw};
     const auto work = [](void *function, void **arguments, unsigned shared = 0u,
         CUDACapturedKernelGrid grid = CUDACapturedKernelGrid::Ordinary) {
         return CUDACapturedKernelWork{{.func = function, .gridDim = dim3(1), .blockDim = dim3(backend::kThreads),
@@ -381,9 +440,12 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
             throw std::runtime_error(std::string("DeepSeek-V4 resident decode attention recording: ") + cudaGetErrorString(status));
         return;
     }
-    const auto sparse = work(reinterpret_cast<void *>(backend::sparseAttentionKernel<true>), attentionArgs);
+    const auto sparse = work(const_cast<void *>(impl_->countedSparse->function()), attentionArgs,
+        static_cast<unsigned>(impl_->countedSparse->dynamicSharedBytes()),
+        predecoded ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary);
     const auto window = work(reinterpret_cast<void *>(prefillSurvivingRawRowsKernel), rawArgs);
-    if (impl_->phase == NativeAttentionPhase::CountedPrefillProjectionOwnsRaw)
+    if (impl_->phase == NativeAttentionPhase::CountedPrefillProjectionOwnsRaw ||
+        impl_->phase == NativeAttentionPhase::CountedTensorParallelPrefill)
     {
         if (impl_->indexed)
         {
@@ -404,7 +466,7 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
             void *controlArgs[]{&sparseHandle, &rows};
             control.func = reinterpret_cast<void *>(selectPrefillProjectionOwnedRawGrids);
             control.kernelParams = controlArgs;
-            status = appendCUDADeferredKernelLaunch(native, control, std::size(controlArgs), sparse.params);
+            status = appendCUDADeferredKernelChain(native, control, std::size(controlArgs), {&sparse, 1});
         }
     }
     else if (impl_->indexed)

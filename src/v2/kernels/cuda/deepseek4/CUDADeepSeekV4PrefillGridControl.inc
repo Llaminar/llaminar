@@ -31,11 +31,11 @@ namespace
         cudaGraphDeviceNode_t postNode)
     {
         const auto rows = static_cast<unsigned>(a.attention.rows.activeRows());
-        if (rows) (void)checkedStart(a.attention.positions, rows);
+        const auto first = rows ? checkedStart(a.attention.positions, rows) : 0u;
         setAttentionWork(ingress, prefillIngressGrid(a.ingress, rows, a.ingressResident));
         if constexpr (Selected)
             setAttentionWork(shortlist, countedShortlistBlocks(a.shortlist, rows, a.shortlistResident));
-        setAttentionWork(sparse, rows * a.attention.groups);
+        setAttentionWork(sparse, sparsePrefillBlocks(a.attention, first, rows));
         setAttentionWork(projection, post::nativePrefillProjectionBlocks(a.projection, a.projectionResident));
         setAttentionWork(postNode, post::nativePrefillPostBlocks(a.postArgs, rows, a.postResident));
     }
@@ -111,8 +111,9 @@ void DenseTPPrefillGridControl::bind(const PrefillIngressProgram &p, void *strea
 
 void DenseTPPrefillGridControl::bind(const NativeAttentionProgram &p, void *stream, std::uint64_t generation)
 {
-    if (!p.impl_ || p.impl_->phase != NativeAttentionPhase::CountedPrefillProjectionOwnsRaw ||
+    if (!p.impl_ || p.impl_->phase != NativeAttentionPhase::CountedTensorParallelPrefill ||
         p.impl_->rows.positions != impl_->positions || p.impl_->generation != generation ||
+        !p.impl_->countedSparse || p.impl_->countedSparse->device() != impl_->device ||
         p.impl_->indexed.has_value() != impl_->selected || p.impl_->cooperative.has_value() != impl_->selected ||
         (impl_->selected && p.impl_->cooperative->device() != impl_->device))
         throw std::invalid_argument("DeepSeek-V4 grid roster lost its original sparse/shortlist program");
@@ -191,9 +192,13 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
     else if (role == Role::Attention)
     {
         auto args = p.attention->attention;
-        void *workArgs[]{&args};
-        const CUDACapturedKernelWork sparse{{.func = reinterpret_cast<void *>(backend::sparseAttentionKernel<true>),
-            .gridDim = dim3(1), .blockDim = dim3(backend::kThreads), .kernelParams = workArgs}};
+        auto decoded = p.attention->predecoded;
+        void *workArgs[]{decoded ? static_cast<void *>(&*decoded) : static_cast<void *>(&args)};
+        const auto &sparseAdmission = *p.attention->countedSparse;
+        const CUDACapturedKernelWork sparse{{.func = const_cast<void *>(sparseAdmission.function()),
+            .gridDim = dim3(1), .blockDim = dim3(sparseAdmission.threads()),
+            .sharedMemBytes = static_cast<unsigned>(sparseAdmission.dynamicSharedBytes()), .kernelParams = workArgs},
+            decoded ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary};
         if (p.selected)
         {
             auto shortlist = *p.attention->indexed;

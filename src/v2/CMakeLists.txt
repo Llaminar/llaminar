@@ -2526,6 +2526,15 @@ if(HAVE_CUDA)
         endif()
     endif()
 
+    # Only the owning TU needs this compile-time capability. Host lowering and
+    # admission query that object; no CLI knob or non-Hopper JIT substitutes it.
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND
+        CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90(-real)?(;|$)")
+        set(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED ON)
+        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE=1)
+    endif()
+
     # The object set is the authority for the build's arithmetic family. Export
     # the same fact to host admission and public fingerprint/test consumers;
     # these objects expose host handles, with no cross-TU device links.

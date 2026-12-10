@@ -12,6 +12,7 @@
 
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
 
 #include <memory>
 #include <optional>
@@ -20,7 +21,22 @@ namespace llaminar2::deepseek4::cuda
 {
     /** @brief Phase owns arithmetic and control geometry, not an inference from storage shape. */
     enum class NativeAttentionPhase : std::uint8_t
-    { CountedPrefill, CountedPrefillProjectionOwnsRaw, FixedDecodePosition, FixedDecodeProjectionOwnsRaw };
+    {
+        CountedPrefill, CountedPrefillProjectionOwnsRaw, FixedDecodePosition, FixedDecodeProjectionOwnsRaw,
+        CountedTensorParallelPrefill ///< Original dense TP graph owns raw retirement in its projection role.
+    };
+
+    /** @brief Whether the owning TU compiled an explicit real sm_90 resident sparse entry. */
+    bool prefillDecodedKVCompiled() noexcept;
+    /** @brief Exact Hopper dense TP compressed-lane predicate; unaffected roles never bind a bank. */
+    bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio);
+
+    /** @brief Borrowed from the owning participant workspace after reservation and materialization. */
+    struct NativeDecodedKVBinding
+    {
+        std::uint16_t *operandImage;
+        PrefillDecodedKVLayout layout;
+    };
 
     /** @brief Original attention/state roles; a missing indexer is valid only for W/HCA. */
     struct NativeAttentionBinding
@@ -30,6 +46,7 @@ namespace llaminar2::deepseek4::cuda
         RawStoreArgs raw;
         std::optional<IndexerTopKArgs> indexer;
         NativeAttentionPhase phase = NativeAttentionPhase::CountedPrefill;
+        std::optional<NativeDecodedKVBinding> decoded;
     };
 
     /** @brief Prepared graph-only attention chain, with no manufactured storage or launch arguments. */

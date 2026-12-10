@@ -35,6 +35,7 @@
 #include "CUDADeepSeekV4RowPrimitives.cuh"
 #include "DeepSeekV4DSparkKernels.h"
 #include "DeepSeekV4Math.h"
+#include "DeepSeekV4PrefillDecodedKV.h"
 #include "DeepSeekV4VerifierSparseSplits.h"
 #include "kernels/common/WindowAttentionSplitWork.h"
 
@@ -48,6 +49,7 @@
 
 #if defined(DSV4_CUDA)
 #include <cuda_runtime.h>
+#include <cooperative_groups.h>
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4RawRingPack.cuh"
 #define DSV4_NATIVE_STREAM cudaStream_t
 #define DSV4_NATIVE_ERROR cudaError_t
@@ -261,8 +263,13 @@ __device__ inline std::uint32_t e2m1TwiceX4(std::uint32_t nibbles)
     return __vsub4(magnitude ^ sign, sign);
 }
 
-/** @brief Stage the original exact FP4 query integers and exponent bases.
- * The owning CTA publishes all requested rows with its own barrier. */
+enum class IndexerBlockPublication { ExponentBasis, Binary32Scale };
+
+/** @brief Stage exact FP4 query integers and the caller's typed block metadata.
+ * The owning CTA publishes all requested rows with its own barrier. Counted
+ * prefill calculates the positive scale once, rather than reconstructing it
+ * in every key/head dot; legacy entries keep the original exponent words. */
+template<IndexerBlockPublication Publication = IndexerBlockPublication::ExponentBasis>
 __device__ __forceinline__ void stageIndexerIntegerQuery(const float *query, int heads,
     int dim, int blocks, int paddedHeads, int stride, std::int8_t *integers, int *basis)
 {
@@ -278,7 +285,18 @@ __device__ __forceinline__ void stageIndexerIntegerQuery(const float *query, int
         int integer = 0;
         if (!qat::indexerQueryInteger(v, b, integer)) invalidDeviceState();
         integers[h * stride + blk * kFP4BlockSize + lane] = static_cast<std::int8_t>(integer);
-        if (lane == 0) basis[hb] = b;
+        if (lane == 0)
+        {
+            if constexpr (Publication == IndexerBlockPublication::Binary32Scale)
+            {
+                // S*2^(b-151) is exact for every admitted S. The smallest
+                // factor (b=17) is 2^-134, itself exactly representable as
+                // a binary32 subnormal; the dot uses non-FTZ mul.rn.
+                const int exponent = b - 151;
+                basis[hb] = exponent >= -126 ? (exponent + 127) << 23 : 1 << (exponent + 149);
+            }
+            else basis[hb] = b;
+        }
     }
 }
 
@@ -564,6 +582,7 @@ inline constexpr int kAttentionSliceDims = kMaxHeadDim / static_cast<int>(kWarps
 inline constexpr int kAttentionKeyStride = kAttentionSliceDims + 8;             ///< BF16 row stride (conflict-free B loads).
 inline constexpr int kAttentionScoreStride = kAttentionKeyTile + 8;             ///< FP32 row stride of the score tiles.
 inline constexpr int kAttentionSplitTerms = 3;                                  ///< BF16 terms of an exact FP32 split.
+inline constexpr int kHopperCountedSparseMinBlocksPerSM = 2;                    ///< Host-visible quote of the real sm_90 counted image.
 static_assert(kAttentionHeadTile * kAttentionKeyTile == static_cast<int>(kThreads),
               "the softmax step assigns one (head, key) score to every thread");
 static_assert(kAttentionSliceDims % 16 == 0, "a warp slice is whole m16n8k16 reduction steps");
@@ -573,7 +592,7 @@ static_assert(kAttentionKeyStride * sizeof(std::uint16_t) % 16 == 0, "each share
 // in shared storage. Forcing that register cap on sm80/86/89 spills; other
 // images use the same arithmetic with compiler-managed Q registers.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-inline constexpr int kCountedSparseMinBlocksPerSM = 2;
+inline constexpr int kCountedSparseMinBlocksPerSM = kHopperCountedSparseMinBlocksPerSM;
 #else
 inline constexpr int kCountedSparseMinBlocksPerSM = 1;
 #endif
@@ -631,8 +650,52 @@ __device__ inline std::uint16_t exactKeyBF16(float value, bool chunk)
     return static_cast<std::uint16_t>(bits >> 16);
 }
 
+/** @brief Exact compact image of two 16-key tiles; only packed keys use the async banks. */
+__host__ __device__ constexpr unsigned countedSparsePackedBytes(PackedKVEntryFormat format)
+{
+    return 2u * kAttentionKeyTile * static_cast<unsigned>(format.entryBytes());
+}
+
+/** @brief Issue only this tile's live packed records into its original key slots.
+ * @details Each 16-lane cohort owns one record, with word-aligned copies so that
+ * INT32 arena views at odd word offsets need no stricter admission rule. The
+ * original FP32 chunk values do not enter this bank. Even an empty group is
+ * committed, keeping the copy-to-consumer distance identical for all threads.
+ */
+__device__ __forceinline__ void stageCountedSparseRecords(const SparseAttentionArgs &a, std::uint8_t *bank,
+    int r, int tile, int rawFirst, int rawCount, int start, int total, int entryBytes)
+{
+    constexpr int kRecordLanes = kThreads / kAttentionKeyTile;
+    const int key = static_cast<int>(threadIdx.x) / kRecordLanes;
+    if (key < total - tile)
+    {
+        const int index = tile + key;
+        const std::uint8_t *source = nullptr;
+        if (index < rawCount)
+        {
+            const int pos = rawFirst + index;
+            if (pos < start) source = a.rawRing + static_cast<std::size_t>(pos % a.window) * entryBytes;
+        }
+        else
+        {
+            int record = index - rawCount;
+            if (a.access == CompressedAccess::Selected) record = a.selected[static_cast<std::size_t>(r) * a.topK + record];
+            if (record >= 0) source = a.pool + static_cast<std::size_t>(record) * entryBytes;
+        }
+        if (source)
+        {
+            const auto dst = static_cast<unsigned>(__cvta_generic_to_shared(bank + key * entryBytes));
+            for (int offset = 4 * (threadIdx.x % kRecordLanes); offset < entryBytes; offset += 4 * kRecordLanes)
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(dst + offset), "l"(source + offset) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillDecodedKVCopies.inc"
+
 /**
- * @brief Compressed sparse MQA on tensor cores: one CTA per (row, 16-head group).
+ * @brief Compressed sparse MQA on tensor cores: one CTA per logical (row, 16-head group).
  * @details All heads of a row share one MQA key set, so each key record is
  * decoded once per CTA into shared memory (exact BF16) and reused by 16 heads
  * through m16n8k16 BF16 MMAs. Warp w owns head dims
@@ -666,23 +729,51 @@ __global__ __launch_bounds__(kThreads, NativeLive ? kCountedSparseMinBlocksPerSM
 void sparseAttentionKernel(AttentionArgs a)
 {
     constexpr bool draftBlock = std::is_same_v<AttentionArgs, DSparkBlockAttentionArgs>;
+    constexpr bool predecoded = std::is_same_v<AttentionArgs, CountedPredecodedSparseArgs>;
+    static_assert(!predecoded || NativeLive);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 900
+    if constexpr (predecoded) { invalidDeviceState(); return; }
+#endif
     constexpr bool countedQTail = NativeLive && kCountedSparseMinBlocksPerSM == 2;
     constexpr bool sharedQTail = draftBlock || countedQTail;
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
-    const int r = static_cast<int>(blockIdx.x) / groups;
-    const int h0 = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
+    const int gridRow = static_cast<int>(blockIdx.x) / groups;
+    const int gridHead = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
     int live;
     if constexpr (draftBlock)
         live = a.blockRows;
     else
     {
         live = liveRows(a.extent);
-        if constexpr (NativeLive)
+        if constexpr (NativeLive && !predecoded)
         {
-            if (gridDim.x != static_cast<unsigned>(live) * groups || r >= live) invalidDeviceState();
+            if (gridDim.x != static_cast<unsigned>(live) * groups || gridRow >= live) invalidDeviceState();
         }
-        else if (r >= live) return;
+        else if constexpr (!NativeLive)
+            if (gridRow >= live) return;
     }
+    int publishedRawFirst = 0;
+    const std::uint8_t *publishedRaw = nullptr;
+    unsigned owner = blockIdx.x;
+    if constexpr (predecoded)
+    {
+        if (live <= 0 || static_cast<unsigned>(live) > a.layout.chunkCapacity()) invalidDeviceState();
+        const int first = contiguousStart(a.positions, live - 1);
+        const auto work = prefillDecodedKVWork(first, live, a.ratio, a.window);
+        if (work.compressed > a.layout.poolRows() || work.total() > a.layout.totalRows() ||
+            gridDim.x != prefillDecodedKVGrid(work, groups, kWarps, a.residentGrid)) invalidDeviceState();
+        decodeSparseOperands(a, first, work);
+        // Every live record has a unique writer, and consumers may read
+        // any earlier compressed ID. All resident CTAs publish before gather.
+        cooperative_groups::this_grid().sync();
+        if (owner >= static_cast<unsigned>(live) * groups) return; // Producer-only CTA.
+        publishedRawFirst = first - static_cast<int>(work.carry);
+        publishedRaw = reinterpret_cast<const std::uint8_t *>(a.decoded) + std::size_t(work.rawBase()) * a.layout.rowBytes();
+    }
+    do
+    {
+    const int r = predecoded ? static_cast<int>(owner) / groups : gridRow;
+    const int h0 = predecoded ? (static_cast<int>(owner) % groups) * kAttentionHeadTile : gridHead;
     const int dim = a.format.headDim;
     const int nope = dim - a.rope.ropeDim;
     const int warp = static_cast<int>(threadIdx.x) / 32;
@@ -781,8 +872,49 @@ void sparseAttentionKernel(AttentionArgs a)
 #pragma unroll
         for (int i = 0; i < 4; ++i) o[nt][i] = 0.0f;
 
+    std::uint8_t *packed = nullptr;
+    const auto stagedRowBytes = [&] {
+        if constexpr (predecoded) return static_cast<int>(a.layout.rowBytes());
+        else return static_cast<int>(entryBytes);
+    }();
+    const int bankBytes = kAttentionKeyTile * stagedRowBytes;
+    const std::uint8_t *rowRaw = nullptr;
+    const std::int32_t *rowSelected = nullptr;
+    int visibleCompressed = 0;
+    if constexpr (predecoded)
+    {
+        if (rawFirst < publishedRawFirst || rawCount <= 0 || rawFirst + rawCount - 1 >= start + live) invalidDeviceState();
+        rowRaw = publishedRaw + std::size_t(rawFirst - publishedRawFirst) * stagedRowBytes;
+        if (a.access == CompressedAccess::Selected) rowSelected = a.selected + std::size_t(r) * a.topK;
+        visibleCompressed = (pos + 1) / a.ratio;
+    }
+    if constexpr (NativeLive)
+    {
+        extern __shared__ __align__(16) std::uint8_t sparsePackedRecords[];
+        packed = sparsePackedRecords;
+        if constexpr (predecoded)
+        {
+            const auto *const image = reinterpret_cast<const std::uint8_t *>(a.decoded);
+            stageDecodedSparseRecords(image, rowRaw, rowSelected, packed, stagedRowBytes, 0, rawCount, total, visibleCompressed);
+            stageDecodedSparseRecords(image, rowRaw, rowSelected, packed + bankBytes, stagedRowBytes, kAttentionKeyTile, rawCount, total, visibleCompressed);
+        }
+        else
+        {
+            stageCountedSparseRecords(a, packed, r, 0, rawFirst, rawCount, start, total, entryBytes);
+            stageCountedSparseRecords(a, packed + bankBytes, r, kAttentionKeyTile, rawFirst, rawCount, start, total, entryBytes);
+        }
+    }
     for (int k0 = 0; k0 < total; k0 += kAttentionKeyTile)
     {
+        auto *current = packed;
+        if constexpr (NativeLive)
+        {
+            // Every copy owner waits for the older of two groups before the
+            // CTA publishes the complete tile to its eight slice readers.
+            if (k0 & kAttentionKeyTile) current += bankBytes;
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+            __syncthreads();
+        }
         // Key source of tile key (lane % 16): 0 none, 1 chunk FP32, 2 packed record.
         int kind = 0;
         const void *source = nullptr;
@@ -793,8 +925,13 @@ void sparseAttentionKernel(AttentionArgs a)
         {
             const int p = rawFirst + kt;
             kind = p >= start ? 1 : 2;
-            source = p >= start ? static_cast<const void *>(a.chunkKV + static_cast<std::size_t>(p - start) * dim)
-                                : static_cast<const void *>(a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes);
+            if constexpr (NativeLive)
+            {
+                if constexpr (!predecoded)
+                    if (kind == 1) source = a.chunkKV + static_cast<std::size_t>(p - start) * dim;
+            }
+            else source = p >= start ? static_cast<const void *>(a.chunkKV + static_cast<std::size_t>(p - start) * dim)
+                                     : static_cast<const void *>(a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes);
         }
         else if (kt < total)
         {
@@ -803,19 +940,25 @@ void sparseAttentionKernel(AttentionArgs a)
             if (block >= 0)
             {
                 kind = 2;
-                source = a.pool + static_cast<std::size_t>(block) * entryBytes;
+                if constexpr (!NativeLive) source = a.pool + static_cast<std::size_t>(block) * entryBytes;
             }
         }
         // (1) Decode this warp's slice of the 16 keys; absent keys are zero so
         // P V never multiplies a stale value by a zero probability.
-        __syncwarp();
+        if constexpr (!NativeLive) __syncwarp();
         if (sliceActive)
         {
             for (int jj = 0; jj < kAttentionKeyTile; ++jj)
             {
                 const int d = slice0 + 2 * lane;
                 std::uint32_t pair = 0u;
-                if constexpr (draftBlock)
+                if constexpr (predecoded)
+                {
+                    const int valid = __shfl_sync(0xffffffffu, kind, jj);
+                    if (valid && d < dim)
+                        pair = *reinterpret_cast<const std::uint32_t *>(current + jj * stagedRowBytes + 2 * d);
+                }
+                else if constexpr (draftBlock)
                 {
                     // A fixed physical-order draft tile has no gather map. Each
                     // warp can address the same key directly, avoiding target's
@@ -852,10 +995,10 @@ void sparseAttentionKernel(AttentionArgs a)
                         {
                             if (keyKind == 2)
                             {
-                                const auto *entry = static_cast<const std::uint8_t *>(keySource);
-                                // Counted capture admits word-aligned compact
-                                // bases. Eight-byte record strides preserve that
-                                // alignment; each FP8 pair shares a 64-D scale.
+                                const auto *entry = current + jj * entryBytes;
+                                // Packed staging preserves the stride and each
+                                // byte verbatim, including reserved FP8 codes.
+                                // Each FP8 pair shares a single 64-D scale.
                                 if (d >= nope)
                                 {
                                     // RoPE is already the original BF16 pair.
@@ -953,6 +1096,15 @@ void sparseAttentionKernel(AttentionArgs a)
             m = mNew;
             if constexpr (NativeLive)
             {
+                // The score join has retired every read of this compact bank.
+                // Fill it for tile t+2 before PV uses the decoded t payload;
+                // the other bank supplies t+1. Retain the original K16 order.
+                const int ahead = total - k0 > 2 * kAttentionKeyTile ? k0 + 2 * kAttentionKeyTile : total;
+                if constexpr (predecoded)
+                    stageDecodedSparseRecords(reinterpret_cast<const std::uint8_t *>(a.decoded), rowRaw, rowSelected,
+                        current, stagedRowBytes, ahead, rawCount, total, visibleCompressed);
+                else
+                    stageCountedSparseRecords(a, current, r, ahead, rawFirst, rawCount, start, total, entryBytes);
                 // The scalar half of splitBF16: identical RN terms before
                 // publication, once per probability rather than per warp.
                 float residual = p;
@@ -1030,9 +1182,10 @@ void sparseAttentionKernel(AttentionArgs a)
     __syncthreads();
     if (sj == 0) rowScale[si] = l;
     __syncthreads();
-    if (!sliceActive) return;
+    if constexpr (!predecoded) { if (!sliceActive) return; }
     // Normalize, de-rotate the rope pairs (each thread holds both channels of
     // a pair: columns 2t and 2t + 1 of a fragment) and store.
+    if (!predecoded || sliceActive)
 #pragma unroll
     for (int half = 0; half < 2; ++half)
     {
@@ -1056,6 +1209,15 @@ void sparseAttentionKernel(AttentionArgs a)
             *reinterpret_cast<float2 *>(out + d) = y;
         }
     }
+    if constexpr (predecoded)
+    {
+        // Quiesce both async slots and every denominator reader before the
+        // next logical owner reuses the CTA's shared operand image.
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        owner += gridDim.x;
+    }
+    } while (predecoded && owner < static_cast<unsigned>(live) * groups);
 }
 
 

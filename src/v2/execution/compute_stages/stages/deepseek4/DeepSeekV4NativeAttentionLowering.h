@@ -21,6 +21,9 @@ namespace llaminar2::deepseek4
         RawPublication rawPublication = RawPublication::WithinAttention;
     };
 
+    /** @brief Quote the original dense TP sparse bank without inventing a live owner. */
+    void declareCountedDecodedKVWorkspace(ComputeGraph &graph, DeviceId device, GraphNodeRef sparse);
+
     /** @brief Replace the original local attention region after authenticating the phase's device authority and exact edges. */
     void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &rows, const NativeAttentionRegion &region);
 }
