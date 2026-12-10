@@ -420,6 +420,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
 
         const auto &originalOutput = std::get<backend::DecodeOutputBinding>(binding.attention);
         backend::AttentionOutputPartialBinding partialBinding{grouped, originalOutput.outputWeights, span(wo), width, {}, {}};
+        const bool splitWo = hopper && grouped.format == WeightFormat::BF16 && bf16Wave;
+        DeviceBuffer<std::uint16_t> splitBank(splitWo ? prefillOutputSplitBytes(capacity, groups, groupWidth, groups*rank)/2u : 0u);
+        if (splitWo) partialBinding.splitPlanes = span(splitBank);
         auto foreignCount = partialBinding;
         foreignCount.lowRank.extent.liveRows = live.data;
         EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignCount, generation, reserve),
@@ -847,8 +850,32 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             upload(rawRing, rawPoison);
             ASSERT_TRUE(projectionGraph.launch());
             EXPECT_EQ(download(rawRing), rawReference) << "original post-attention raw ring bytes and guards";
-            ASSERT_NO_FATAL_FAILURE(compareBytes(download(low), reference[0], "partial low-rank stripe and tail"));
-            ASSERT_NO_FATAL_FAILURE(compareBytes(download(wo), reference[1], "FP32 wo_b partial and tail"));
+            if (splitWo)
+            {
+                const auto input = download(attention), candLow = download(low), candOut = download(wo);
+                std::vector<float> oracle(groups*rank);
+                for (int r = 0; r < active; ++r)
+                {
+                    for (int g = 0; g < groups; ++g)
+                        for (int c = 0; c < rank; ++c)
+                        {
+                            const int col = g*rank+c;
+                            oracle[col] = replayWoMixedDot(input.data()+(r*groups+g)*groupWidth,
+                                hostLowBF16.data()+(g*rank+c)*groupWidth,groupWidth);
+                            EXPECT_NEAR(candLow[r*groups*rank+col],oracle[col],3e-5f);
+                        }
+                    for (int c = 0; c < width; ++c)
+                        EXPECT_NEAR(candOut[r*width+c],replayWoMixedDot(oracle.data(),
+                            hostOutBF16.data()+c*groups*rank,groups*rank),1e-4f);
+                }
+                EXPECT_TRUE(std::all_of(candLow.begin()+active*groups*rank,candLow.end(),[&](float v){return v==guard;}));
+                EXPECT_TRUE(std::all_of(candOut.begin()+active*width,candOut.end(),[&](float v){return v==guard;}));
+            }
+            else
+            {
+                ASSERT_NO_FATAL_FAILURE(compareBytes(download(low), reference[0], "partial low-rank stripe and tail"));
+                ASSERT_NO_FATAL_FAILURE(compareBytes(download(wo), reference[1], "FP32 wo_b partial and tail"));
+            }
             ASSERT_NO_FATAL_FAILURE(compareBytes(download(residual), trunkBefore, "pre-collective residual"));
             EXPECT_EQ(download(layerTrunk), std::vector<float>(layerTrunk.count, guard));
             // Supply a recorded complete wo_b as input, not a local fake

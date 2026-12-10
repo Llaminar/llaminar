@@ -1102,6 +1102,17 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     }
     const auto terminal = addBranchBlockWrite(graph, std::move(*read), buffers, attentionResult);
 #ifdef HAVE_CUDA
+    // Workspace-family construction precedes the device row publication.
+    // Quote the dedicated stage's bank here without inventing a live owner
+    // or lowering an executable stand-in for either Wo projection.
+    if (device.is_cuda() && forward_input_construction_ && !config_.deepseek_v4_verifier &&
+        modelForwardInput().graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
+        modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
+        deepseek4::deepSeekV4HasDedicatedPrefillOutput(postAttentionBoundaryFamily(device)))
+    {
+        graph.markWorkspaceDeclaration();
+        deepseek4::declareCountedAttentionOutputWorkspace(graph, device, rows, composer.ref(wo_a), composer.ref(wo_b));
+    }
     if (ingress)
         deepseek4::lowerAttentionIngress(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},

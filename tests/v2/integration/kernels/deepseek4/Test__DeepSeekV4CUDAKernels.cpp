@@ -804,6 +804,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4NativeAttentionReplay.inc"
 #include "DeepSeekV4CountedSparseTileReplay.inc"
 #include "DeepSeekV4CountedImageAttentionReplay.inc"
+#include "DeepSeekV4PrefillOutputSplitReplay.inc"
 #include "DeepSeekV4PrefillPostAttentionReplay.inc"
 #include "DeepSeekV4HeadMixMInvariantReplay.inc"
 #include "DeepSeekV4CountedHCReplay.inc"

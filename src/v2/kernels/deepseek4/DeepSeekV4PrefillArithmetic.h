@@ -61,6 +61,7 @@ namespace llaminar2::deepseek4
     {
         OriginalFP32,
         CountedHopperFixedKDouble,
+        CountedHopperSplitOutput, ///< Dedicated BF16 Wo stage, high K32 / low terms K64.
         PreparedGeneralChain,  ///< Base-FFN prepared GEMM chain (no packed DSV4 post program).
         ExactVerifierTriplet   ///< Exact-verifier native triplet (FP32 kept).
     };
@@ -75,6 +76,17 @@ namespace llaminar2::deepseek4
     constexpr bool deepSeekV4OutputFixedKSelected(bool count_present, int sm_major, int sm_minor)
     {
         return count_present && deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
+    }
+
+    /** @brief The separate retained Wo plane owns this arithmetic, not the
+     * output helper embedded in a hosted/device-only post-attention program. */
+    constexpr DeepSeekV4PrefillMember deepSeekV4OutputArithmetic(bool count_present, bool dedicated,
+        int sm_major, int sm_minor)
+    {
+        if (!deepSeekV4OutputFixedKSelected(count_present, sm_major, sm_minor))
+            return DeepSeekV4PrefillMember::OriginalFP32;
+        return dedicated ? DeepSeekV4PrefillMember::CountedHopperSplitOutput
+                         : DeepSeekV4PrefillMember::CountedHopperFixedKDouble;
     }
 
     /** @brief Shared role rule as evaluated at PostAttentionProgram.inc:335 with the :558 boundary fact. */
@@ -116,6 +128,14 @@ namespace llaminar2::deepseek4
         bool base_ffn = false; ///< No packed DSV4 post program (early-return family).
     };
 
+    /** @brief The counted Wo cut belongs to attention unless the resident or
+     * hosted post program embeds it. Also used by the workspace-only graph,
+     * which has no live-row owner yet. */
+    constexpr bool deepSeekV4HasDedicatedPrefillOutput(std::optional<PostAttentionBoundary> boundary)
+    {
+        return !boundary || *boundary == PostAttentionBoundary::LocalIntermediateShard;
+    }
+
     /** @brief Output member from the same rule the site calls (count present per row authority). */
     constexpr DeepSeekV4PrefillMember deepSeekV4OutputPrefillMember(const DeepSeekV4PrefillFacts &f)
     {
@@ -123,9 +143,9 @@ namespace llaminar2::deepseek4
             return DeepSeekV4PrefillMember::OriginalFP32; // no CUDA and ExactVerifier rows carry no counted owner.
         // The counted row authority supplies count_present = true; at the site
         // the per-launch owner.count pointer supplies it (OutputTiles.cuh:101).
-        return deepSeekV4OutputFixedKSelected(true, f.sm_major, f.sm_minor)
-            ? DeepSeekV4PrefillMember::CountedHopperFixedKDouble
-            : DeepSeekV4PrefillMember::OriginalFP32;
+        return deepSeekV4OutputArithmetic(true,
+            deepSeekV4HasDedicatedPrefillOutput(f.base_ffn ? std::nullopt : std::optional{f.boundary}),
+            f.sm_major, f.sm_minor);
     }
 
     /** @brief Shared member: verifier triplet / base-FFN prepared chain / counted or original. */
@@ -156,6 +176,8 @@ namespace llaminar2::deepseek4
     /** @brief Field value name of one resolved role member (item i: arithmetic, never topology). */
     constexpr std::string_view deepSeekV4PrefillOutputValue(const DeepSeekV4PrefillMember member)
     {
+        if (member == DeepSeekV4PrefillMember::CountedHopperSplitOutput)
+            return {"counted-hopper-bf16x3-high-k32-rest-k64-ordered-f64-v3"};
         return member == DeepSeekV4PrefillMember::CountedHopperFixedKDouble
             ? std::string_view{"counted-hopper-bf16-fixed-k64-fp64-partitions-v2"}
             : std::string_view{"original-fp32-family-v2"};
@@ -190,7 +212,8 @@ namespace llaminar2::deepseek4
     /** @brief ONE spelling of every valid family value (S8; used by the append authority). */
     constexpr bool deepSeekV4KnownPrefillArithmeticFamilyValue(std::string_view value)
     {
-        return value == deepSeekV4PrefillOutputValue(DeepSeekV4PrefillMember::CountedHopperFixedKDouble) ||
+        return value == deepSeekV4PrefillOutputValue(DeepSeekV4PrefillMember::CountedHopperSplitOutput) ||
+            value == deepSeekV4PrefillOutputValue(DeepSeekV4PrefillMember::CountedHopperFixedKDouble) ||
             value == deepSeekV4PrefillOutputValue(DeepSeekV4PrefillMember::OriginalFP32) ||
             value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::CountedHopperFixedKDouble, false) ||
             value == deepSeekV4PrefillSharedValue(DeepSeekV4PrefillMember::PreparedGeneralChain, false) ||

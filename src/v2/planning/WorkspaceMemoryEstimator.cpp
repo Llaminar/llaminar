@@ -20,6 +20,11 @@
 #include "planning/WeightShardGeometry.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#ifdef HAVE_CUDA
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#endif
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "memory/CPUGroupedMoEStorageLayout.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
@@ -2438,6 +2443,38 @@ size_t WorkspaceMemoryEstimator::estimate(
         dense_baseline_bytes, exact_quantized_gemm_bytes);
     bytes = checkedAdd(bytes, metadataCUDAQFNResidualWorkspaceBytes(profile, geometry, schema),
         "metadata-only CUDA QFN residual activation requirements");
+#ifdef HAVE_CUDA
+    if (profile.deepseek_v4 && geometry.device.is_cuda() && geometry.resident_graph_rows > 0 &&
+        geometry.first_layer <= geometry.last_layer)
+    {
+        // Metadata-only planning may not yet read device policy, so quote a
+        // conservative named peak for the same possible Hopper family. The
+        // runtime graph binds only BF16 counted dedicated stages, and all
+        // such stages use exactly one overlaid bank for the two Wo phases.
+        const auto hopper = [&] {
+            if (!geometry.runtime_device_policy_available) return true;
+            const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
+            return deepseek4::deepSeekV4OutputArithmetic(true, true, h.sm_major, h.sm_minor) ==
+                deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput;
+        }();
+        if (hopper)
+        {
+            const auto &m = *profile.deepseek_v4;
+            const auto shards = DeepSeekV4TensorParallelGeometry::partition(m, geometry.total_shards);
+            const auto &local = shards.shard(geometry.shard_index);
+            const auto groupWidth = checkedMultiply(m.heads / m.o_groups, m.head_dim, "DeepSeek-V4 wo_a K");
+            const auto fullWidth = checkedMultiply(local.group_count, m.o_rank, "DeepSeek-V4 wo_b K");
+            const auto rows = checkedMultiply(geometry.batch_size, geometry.resident_graph_rows, "DeepSeek-V4 Wo rows");
+            const auto split = deepseek4::prefillOutputSplitBytes(
+                checkedWorkspaceDimension(rows, "DeepSeek-V4 Wo rows"), local.group_count,
+                checkedWorkspaceDimension(groupWidth, "DeepSeek-V4 wo_a K"),
+                checkedWorkspaceDimension(fullWidth, "DeepSeek-V4 wo_b K"));
+            WorkspaceRequirements peak;
+            peak.buffers.push_back({deepseek4::kPrefillOutputSplitBank, split, deepseek4::kSplitOutputAlignment, true});
+            bytes = checkedAdd(bytes, peak.total_bytes_with_alignment(), "DeepSeek-V4 Wo split activation workspace");
+        }
+    }
+#endif
     bytes = checkedAdd(bytes, exactCPUProjectionWorkspaceBytes(profile, geometry, schema),
         "CPU invocation-owned projection requirements");
 

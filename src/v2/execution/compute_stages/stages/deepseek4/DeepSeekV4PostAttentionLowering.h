@@ -58,6 +58,11 @@ namespace llaminar2::deepseek4
     void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRows rows,
         const AttentionProjectionFrontier &frontier);
 
+    /** @brief Quote dedicated counted Wo scratch in a non-executable graph,
+     * before its device count and first workspace generation exist. */
+    void declareCountedAttentionOutputWorkspace(ComputeGraph &graph, DeviceId device, int capacity,
+        GraphNodeRef grouped, GraphNodeRef projection);
+
     /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
     void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,
         std::optional<DSparkPrefillHCTapeBinding> tape = std::nullopt);

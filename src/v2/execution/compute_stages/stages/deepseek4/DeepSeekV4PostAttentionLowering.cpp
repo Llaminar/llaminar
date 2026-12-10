@@ -11,6 +11,10 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "utils/PerfStatsCollector.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PostAttentionCut.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
@@ -161,6 +165,53 @@ namespace
         std::shared_ptr<const WorkspaceBufferLease> lease;
     };
 
+    /** @brief Quote the same original operands in workspace declaration and cold capture. */
+    std::size_t countedOutputSplitBytes(DeviceId device, int capacity,
+        const Primitive::GroupedProjection &grouped, const PreparedPostProjection &full)
+    {
+        if (grouped.weight.tensor->native_type() != TensorType::BF16 || full.tensor->native_type() != TensorType::BF16)
+            return 0u;
+        const auto &hw = cudaHardwareMetadata().at(device.ordinal);
+        if (deepSeekV4OutputArithmetic(true, true, hw.sm_major, hw.sm_minor) !=
+            DeepSeekV4PrefillMember::CountedHopperSplitOutput)
+            return 0u;
+        return prefillOutputSplitBytes(capacity, grouped.groups, grouped.groupWidth, full.k);
+    }
+
+    /** @return The two ordered projections' participant-local prefill bank. */
+    WorkspaceDescriptor countedOutputSplitBank(std::size_t bytes)
+    {
+        return {kPrefillOutputSplitBank, bytes, kSplitOutputAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
+    }
+
+    /** @brief Byte quote only: a declaration graph has no canonical live-row
+     * owner with which to construct the retained production Wo program. */
+    class CountedOutputWorkspaceDeclaration final : public IComputeStage, public IWorkspaceConsumer
+    {
+    public:
+        CountedOutputWorkspaceDeclaration(DeviceId device, std::size_t bytes)
+            : IComputeStage(device), bytes_(bytes) {}
+        WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+        {
+            WorkspaceRequirements requirements;
+            requirements.buffers.push_back(countedOutputSplitBank(bytes_));
+            return requirements;
+        }
+        void bindWorkspace(DeviceWorkspaceManager *workspace) override { workspace_ = workspace; }
+        DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+        bool hasWorkspace() const override { return workspace_ != nullptr; }
+        ComputeStageType type() const override { return ComputeStageType::GEMM; }
+        bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+        StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+        bool execute(IDeviceContext *) override
+        {
+            throw std::logic_error("DeepSeek-V4 Wo workspace declaration is not executable");
+        }
+    private:
+        const std::size_t bytes_;
+        DeviceWorkspaceManager *workspace_ = nullptr;
+    };
+
     /** @brief Capture local output arithmetic before the original FP32 sum or HC consumer. */
     class RetainedOutputProjection final : public IComputeStage, public IWorkspaceConsumer,
         public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
@@ -259,6 +310,8 @@ namespace
         WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
         {
             WorkspaceRequirements requirements;
+            if (const auto bytes = splitBankBytes())
+                requirements.buffers.push_back(countedOutputSplitBank(bytes));
             if (!isPostFloating(prepared_.tensor->native_type()))
             {
                 const auto k = static_cast<std::size_t>(prepared_.k);
@@ -303,6 +356,12 @@ namespace
                 auto *const output = fp32(output_, 0u, out);
                 const auto w = prepared_.bind();
                 backend::AttentionOutputPartialBinding binding{a, w, {output, out}, prepared_.n, {}, {}};
+                if (const auto bytes = splitBankBytes())
+                {
+                    const auto &lease = workLeases_.emplace_back(PostWorkspaceLease{kPrefillOutputSplitBank,
+                        workspace_->retainBuffer(kPrefillOutputSplitBank, 0u, bytes)}).lease;
+                    binding.splitPlanes = {static_cast<std::uint16_t *>(lease->data()), bytes / sizeof(std::uint16_t)};
+                }
                 if (std::holds_alternative<backend::NativeDecodeProjection>(w))
                 {
                     requirePost(::llaminar2::cuda::prepareNativeIQGridTablesCUDA(device().ordinal),
@@ -354,6 +413,13 @@ namespace
             if (const auto *p = prefill(); p && p->denseGrid)
                 p->denseGrid->record(backend::DenseTPPrefillGridControl::Role::Projection, execution.nativeStream(), generation_);
             else std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
+            // Capture inventory only. Replays neither run this host code nor
+            // read the device count to attribute the selected arithmetic.
+            if (PerfStatsCollector::isRecordFamilyEnabled("deepseek4", "counted_hopper_split_output_nodes"))
+                if (const auto bytes = splitBankBytes())
+                    PerfStatsCollector::addCounter("deepseek4", "counted_hopper_split_output_nodes", 1.,
+                        "graph_setup", device().toString(), {{"capacity_rows", std::to_string(extent().rows)},
+                            {"split_bytes", std::to_string(bytes)}});
             execution.publish(grouped_.output.tensor);
             execution.publish(output_);
             if (raw_) execution.publish(raw_->ring.tensor);
@@ -364,6 +430,8 @@ namespace
         {
             if (program_) verify(recordingStream_);
             auto h = (signature_ ^ reinterpret_cast<std::uintptr_t>(extent().liveRows)) * 1099511628211ull;
+            if (const auto bytes = splitBankBytes())
+                h = ((h ^ 0x44535634574f0003ull) * 1099511628211ull ^ bytes) * 1099511628211ull;
             if (const auto *p = prefill(); p && p->denseGrid)
                 h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Projection)) * 1099511628211ull;
             return h;
@@ -388,6 +456,11 @@ namespace
             const auto *p = prefill();
             return p ? RowExtent{p->rows.physicalRows(), p->rows.countOwner()} :
                 RowExtent{std::holds_alternative<int>(rows_) ? std::get<int>(rows_) : 1, nullptr};
+        }
+        /** @brief One typed contract for both workspace collection and cold binding. */
+        std::size_t splitBankBytes() const
+        {
+            return prefill() ? countedOutputSplitBytes(device(), extent().rows, grouped_, prepared_) : 0u;
         }
         /** @brief Acquire the original arena or frozen-source storage without changing coherence. */
         void *retain(const TensorBase &tensor, std::size_t bytes)
@@ -1149,6 +1222,32 @@ namespace
                 .shared = shared, .canonical = canonical, .routed = routed, .combined = combined,
                 .terminal = finalHC, .boundary = endpoints}, generation_, sealCoResidentProcessors());
         }
+    }
+}
+
+void declareCountedAttentionOutputWorkspace(ComputeGraph &graph, DeviceId device, int capacity,
+    GraphNodeRef grouped, GraphNodeRef projection)
+{
+    GraphComposer composer(graph);
+    composer.requireMember(grouped, "declared Wo stripe");
+    composer.requireMember(projection, "declared Wo full output");
+    const auto *a = graph.getNode(grouped.name());
+    const auto *b = graph.getNode(projection.name());
+    const auto *primitive = dynamic_cast<const Primitive *>(a->stage.get());
+    const auto *gemm = dynamic_cast<const GEMMStage *>(b->stage.get());
+    requirePost(graph.isWorkspaceDeclaration() && device.is_cuda() && capacity > 0 && a->device == device &&
+        b->device == device && primitive && gemm && primitive->getParams().rows.capacity == capacity,
+        "DeepSeek-V4 Wo scratch declaration needs its original non-executable CUDA projection cut");
+    const auto &stripe = std::get<Primitive::GroupedProjection>(primitive->getParams().operation);
+    const auto full = originalPlainPostProjection(gemm->getParams(), {capacity, nullptr});
+    requirePost(stripe.weight.tensor && stripe.groups > 0 && stripe.rank > 0 && stripe.groupWidth > 0 &&
+        static_cast<std::int64_t>(stripe.groups) * stripe.rank == full.k,
+        "DeepSeek-V4 Wo scratch declaration has a foreign stripe geometry");
+    if (const auto bytes = countedOutputSplitBytes(device, capacity, stripe, full))
+    {
+        const auto quote = composer.add({.name = projection.name() + "_split_workspace",
+            .stage = std::make_unique<CountedOutputWorkspaceDeclaration>(device, bytes), .device = device});
+        graph.addDependency(projection.name(), quote.name());
     }
 }
 

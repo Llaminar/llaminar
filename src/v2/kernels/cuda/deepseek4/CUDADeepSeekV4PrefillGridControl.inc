@@ -213,7 +213,10 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             const auto work = denseCooperativeWork(program.admission, arguments);
             return appendCUDASharedDeferredKernelChain(native, p.group, index, nullptr, 0, {&work, 1});
         };
-        if (role == Role::Projection) status = record(*p.projection, roles - 2);
+        if (role == Role::Projection)
+            status = p.projection->withWork([&](const CUDACapturedKernelWork &work) {
+                return appendCUDASharedDeferredKernelChain(native, p.group, roles - 2, nullptr, 0, {&work, 1});
+            });
         else if (role == Role::Post) status = record(p.post->program, roles - 1);
     }
     if (status != cudaSuccess)

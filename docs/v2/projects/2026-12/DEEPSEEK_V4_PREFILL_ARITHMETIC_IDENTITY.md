@@ -351,10 +351,34 @@ contract (7.2 iv); CTest not run here; compile-checked for six targets with the
 unchanged spill guard; no native run. The fact-gathering hook (roster facts, three family predicates, SM read,
 forRank roster) is executed by NO device-free test - only the pure composition.
 A mixed-SM TP roster is HASHED, not rejected. Legacy v1 entries stay unreachable
-(no purge) until eviction. Unanimous-sm90 dense TP == single resident sm90 in
-these values (separated by topology fields). The predicate can throw from the
-fingerprint path before a forward exists. The hook is called only from the generic prefix-key path
+(no purge) until eviction. At v2, unanimous-sm90 dense TP and single resident
+sm90 had equal arithmetic values (separated by topology fields). The
+predicate can throw from the fingerprint path before a forward exists. The
+hook is called only from the generic prefix-key path
 (PrefixCache.cpp:4673, guarded by `graph_builder_`), via
 PrefixRestore.cpp:318/:419/:634; a verifier-config graph
 (makeCUDAExactVerifier, Graph.cpp:355-366) therefore computes the verifier
 contract through that path. Admitted-with-prefix-caching: NOT DETERMINED.
+
+#### Dedicated Hopper Wo arithmetic (N6)
+
+The output family now distinguishes the dedicated counted projection cut
+(dense TP and standalone counted attention) from Wo embedded in resident or
+hosted post-attention. On sm_90 the dedicated BF16 pair selects
+`counted-hopper-bf16x3-high-k32-rest-k64-ordered-f64-v3`. The rule is shared by
+pre-lookup resolution and cold projection preparation. As with v2, the
+prepared weight kind is an archive-scope fact; non-BF16 pairs keep their
+original format-specific readers. Embedded Wo, exact verifier, decode, and
+non-Hopper readers are unchanged. Shared and query fields are unchanged;
+ordered mixed-SM roster encoding is unchanged. Dedicated v2 and v3 pages do
+not share a prefix key, even if a particular prompt happens to produce the
+same terminal word.
+
+The Hopper kernel uses a separate `sm_90a` code object (CUDA 13 and CUTLASS),
+64×256×64 tiles, and 112 KiB opt-in dynamic shared memory. Admission fails
+if a Hopper BF16 pair cannot load this code or its exact resource budget;
+there is no runtime FP64 switch. The two projections sequentially overlay
+one participant-local split bank in the physical workspace. They accumulate
+in ascending K64 chunks, high first-half then second-half, middle, and low
+into FP64 before their existing FP32 publications. The TP sum and HC write
+remain separately ordered outside the Wo stage.

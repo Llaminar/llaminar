@@ -672,6 +672,26 @@ if(HAVE_CUDA)
         message(WARNING "V2: CUTLASS not found at ${CUTLASS_DIR} - Tensor Core kernels disabled")
     endif()
     
+    # Hopper's WGMMA/TMA output entry requires an architecture-specific code
+    # object. It exports only a host function handle and has no device links
+    # across TUs, so keep the baseline fleet device link and images unchanged.
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND LLAMINAR_HAVE_CUTLASS)
+        add_library(cuda_deepseek4_hopper_output OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu)
+        set_target_properties(cuda_deepseek4_hopper_output PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_output PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_output PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_link_libraries(cuda_deepseek4_hopper_output PRIVATE CUDA::cudart)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_output>)
+        target_compile_definitions(cuda_backend PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_OUTPUT=1)
+    endif()
+
     # Define HAVE_CUDA for MPIStager and other consumers
     add_compile_definitions(HAVE_CUDA)
     

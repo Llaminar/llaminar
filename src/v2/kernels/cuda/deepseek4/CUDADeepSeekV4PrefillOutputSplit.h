@@ -1,0 +1,55 @@
+/**
+ * @file CUDADeepSeekV4PrefillOutputSplit.h
+ * @brief Immutable Hopper-only counted Wo program ABI (no private allocations).
+ */
+#pragma once
+
+#include "kernels/common/DeviceRowRange.h"
+#include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#include <cuda.h>
+#include <cstdint>
+
+namespace llaminar2::deepseek4::cuda::split_output
+{
+    /** @brief Two serial projections over the same exactly admitted split bank.
+     * Each role borrows its original FP32 values and native BF16 weights. */
+    struct Matrix
+    {
+        const float *input;
+        const std::uint16_t *weights;
+        float *output;
+        unsigned groups, columns, reduction;
+    };
+    struct Arguments
+    {
+        DeviceRowRange rows;
+        RawStoreArgs raw;
+        Matrix stripe, full;
+        std::uint16_t *planes;
+    };
+
+    /** @brief Map encodings and operand addresses are sealed before recording.
+     * Passed by value in the captured node, never rebuilt against live rows. */
+    struct Maps
+    {
+        CUtensorMap a, b;
+        bool mappedWeight; ///< Tight BF16 strides that cannot encode a TMA map use the same MMA via scalar staging.
+    };
+    struct Descriptors { Maps stripe, full; };
+
+    constexpr unsigned kDynamicShared = 2u * kSplitOutputReduction * sizeof(std::uint16_t) *
+        (kSplitOutputTerms * kSplitOutputRows + kSplitOutputColumns);
+
+    [[nodiscard]] inline constexpr unsigned roundTiles(unsigned x, unsigned tile)
+    {
+        return x / tile + (x % tile != 0u);
+    }
+
+    /** @return Two 2D compact swizzled maps per role; the caller must first
+     * verify their workspace and weight ownership. Never called in capture. */
+    [[nodiscard]] Descriptors bindDescriptors(const Arguments &a);
+
+    /** @return Exact sm_90a entry with opt-in dynamic shared enabled. */
+    [[nodiscard]] const void *prepareEntry();
+}

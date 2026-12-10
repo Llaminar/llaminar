@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
 
 #include "CUDADeepSeekV4DecodeOutput.h"
 #include "CUDADeepSeekV4PrefillQ8OutputTile.cuh"
@@ -40,6 +41,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         unsigned groupTiles;
         PrefillOutputStripeReader stripeReader;
         PrefillOutputFullReader fullReader;
+        bool splitHopper = false; ///< Dedicated counted BF16 pair, never read by the generic output body.
     };
 
     /** @brief Complete local publication, only where wo_b needs no collective. */
@@ -142,6 +144,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
     /** @return Peak simultaneous work in the two resident projection roles. */
     __device__ __host__ inline unsigned prefillProjectionWork(const PrefillProjectionTiles &a, unsigned rows)
     {
+        if (a.splitHopper)
+        {
+            const auto stripes = tiles::residentBK64Tiles(rows, kSplitOutputRows);
+            const auto grouped = stripes * static_cast<unsigned>(a.lowRank.groups) *
+                tiles::residentBK64Tiles(a.lowRank.rank, kSplitOutputColumns);
+            const auto full = stripes * tiles::residentBK64Tiles(a.output.projections[0].columns, kSplitOutputColumns);
+            return grouped > full ? grouped : full;
+        }
         const auto stripeRows = a.stripeReader == PrefillOutputStripeReader::CountedFixedKDouble
             ? fixed_double::wide::rows : static_cast<unsigned>(cuda_detail::kProjectionRowTile);
         const auto grouped = tiles::residentBK64Tiles(rows, stripeRows) * a.groupTiles;

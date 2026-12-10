@@ -9,6 +9,7 @@
  */
 #include "CUDADeepSeekV4PrefillPostAttentionProgram.cuh"
 #include "CUDADeepSeekV4PrefillPostAttention.h"
+#include "CUDADeepSeekV4PrefillOutputSplit.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/moe/DeviceMoERuntimeABI.h"
 #include <cmath>
@@ -382,6 +383,29 @@ namespace llaminar2::deepseek4::cuda
         post::NativePrefillProjectionArguments args;
         const void *selector;
         unsigned selectorThreads;
+        struct SplitBinding { split_output::Arguments args; split_output::Descriptors maps; };
+        std::optional<SplitBinding> split;
+
+        /** @brief Publish the selected work ABI to the ordinary or shared TP capture owner. */
+        template<class Consumer> auto withWork(Consumer &&consume) const
+        {
+            auto resident = admission.maximumGrid();
+            cudaKernelNodeParams params{.func = const_cast<void *>(admission.function()), .gridDim = dim3(1u),
+                .blockDim = dim3(admission.threads()),
+                .sharedMemBytes = static_cast<unsigned>(admission.dynamicSharedBytes())};
+            if (split)
+            {
+                auto packed = split->args;
+                auto maps = split->maps;
+                void *arguments[]{&packed, &resident, &maps};
+                params.kernelParams = arguments;
+                return consume(CUDACapturedKernelWork{params, CUDACapturedKernelGrid::Cooperative});
+            }
+            auto ordinary = args;
+            void *arguments[]{&ordinary, &resident};
+            params.kernelParams = arguments;
+            return consume(CUDACapturedKernelWork{params, CUDACapturedKernelGrid::Cooperative});
+        }
     };
 
     PrefillAttentionPartialProgram PrefillAttentionPartialProgram::prepare(DeviceId device, DeviceRowRange rows,
@@ -390,12 +414,49 @@ namespace llaminar2::deepseek4::cuda
 #if CUDART_VERSION >= 13000
         if (!rows.countOwner())
             throw std::invalid_argument("DeepSeek-V4 counted partial projection requires its original device count");
-        const auto projection = post::preparePrefillProjectionTiles(device, rows, binding);
+        auto projection = post::preparePrefillProjectionTiles(device, rows, binding);
         const auto &raw = binding.raw;
         if (raw && (raw->extent.rows != rows.physicalRows() || raw->extent.liveRows != rows.countOwner() ||
             !raw->positions || !raw->kv || !raw->ring || raw->window <= 0 || !raw->format.valid() ||
             raw->format.headDim > kMaxHeadDim))
             throw std::invalid_argument("DeepSeek-V4 output projection requires the original counted compact raw publisher");
+        const auto &hw = cudaHardwareMetadata().at(device.ordinal);
+        constexpr auto splitMember = DeepSeekV4PrefillMember::CountedHopperSplitOutput;
+        // Both affinities and encodings are cold, original prepared-weight facts.
+        // Untouched original FP32/packed/mixed-format programs have their own
+        // typed physical layout and do not enter this BF16-pair program.
+        if (deepSeekV4OutputArithmetic(true, true, hw.sm_major, hw.sm_minor) == splitMember &&
+            projection.lowRank.format == WeightFormat::BF16 &&
+            projection.output.projections[0].kind == post::wave::ResidentProjectionEncoding::BF16)
+        {
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_OUTPUT)
+            const auto &g = projection.lowRank;
+            const auto &b = projection.output.projections[0];
+            const auto needed = prefillOutputSplitBytes(rows.physicalRows(), g.groups, g.groupWidth, projection.output.reduction);
+            if (!binding.splitPlanes.data() || binding.splitPlanes.size_bytes() < needed ||
+                reinterpret_cast<std::uintptr_t>(binding.splitPlanes.data()) % kSplitOutputAlignment != 0u)
+                throw std::invalid_argument("DeepSeek-V4 split output lacks its exact aligned PMA-owned activation bank");
+            using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
+            const auto admitted = Native::prepare(device, split_output::prepareEntry(), cuda_detail::kThreads,
+                split_output::kDynamicShared, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
+            if (admitted.maximumGrid() != static_cast<unsigned>(hw.sm_count) - reserve.reserved_processors)
+                throw std::invalid_argument("DeepSeek-V4 split output requires one cooperative CTA per available SM");
+            projection.splitHopper = true;
+            split_output::Arguments a{rows, raw.value_or(RawStoreArgs{}),
+                {g.input, static_cast<const std::uint16_t *>(g.weight), g.output, static_cast<unsigned>(g.groups),
+                 static_cast<unsigned>(g.rank), static_cast<unsigned>(g.groupWidth)},
+                {projection.output.input, static_cast<const std::uint16_t *>(b.floating), b.output,
+                 1u, b.columns, projection.output.reduction}, binding.splitPlanes.data()};
+            auto maps = split_output::bindDescriptors(a);
+            return PrefillAttentionPartialProgram(std::make_shared<const Impl>(Impl{admitted,
+                {rows, projection, a.raw}, reinterpret_cast<const void *>(post::selectNativePrefillProjection),
+                1u, Impl::SplitBinding{a, maps}}));
+#else
+            throw std::runtime_error("DeepSeek-V4 Hopper BF16 output requires the compiled sm_90a TMA/WGMMA code object");
+#endif
+        }
+        if (!binding.splitPlanes.empty())
+            throw std::invalid_argument("DeepSeek-V4 original output cannot borrow a foreign split activation bank");
         using Domain = post::tiles::ResidentBK64TileDomain;
         const auto *const entry = post::wave::waveUsesOnlyQ8PackedTiles(projection.output)
             ? reinterpret_cast<const void *>(post::nativePrefillProjectionKernel<Domain::Q8Only>)
@@ -435,7 +496,29 @@ namespace llaminar2::deepseek4::cuda
     void PrefillAttentionPartialProgram::record(void *stream, std::uint64_t workspaceGeneration) const
     {
         if (impl_->selector)
-            return post::recordCountedPrefill(*impl_, stream, workspaceGeneration);
+        {
+#if CUDART_VERSION >= 13000
+            const auto native = static_cast<cudaStream_t>(stream);
+            const auto &p = *impl_;
+            if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread ||
+                workspaceGeneration != p.admission.generation())
+                throw std::invalid_argument("DeepSeek-V4 counted output requires its exact stream and generation");
+            auto args = p.args;
+            auto resident = p.admission.maximumGrid();
+            cudaGraphDeviceNode_t handle{};
+            void *controlArgs[]{&handle, &args, &resident};
+            const cudaKernelNodeParams control{.func = const_cast<void *>(p.selector),
+                .gridDim = dim3(1u), .blockDim = dim3(p.selectorThreads), .kernelParams = controlArgs};
+            const auto status = p.withWork([&](const CUDACapturedKernelWork &work) {
+                return appendCUDADeferredKernelChain(native, control, std::size(controlArgs), {&work, 1u});
+            });
+            if (status != cudaSuccess)
+                throw std::runtime_error(std::string("DeepSeek-V4 counted output recording: ") + cudaGetErrorString(status));
+            return;
+#else
+            throw std::runtime_error("DeepSeek-V4 counted output requires CUDA 13 graph work nodes");
+#endif
+        }
         // The enclosing verifier switch owns the fixed live width. Use the same
         // useful-work bound as the counted selector without adding a control node.
         auto args = impl_->args;
