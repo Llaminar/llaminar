@@ -335,12 +335,14 @@ TEST(OrchestrationConfigDocument, EveryRequiredOrExtraObjectFieldIsRejected)
                 missing[path].erase(key);
                 const auto field = (path / key).to_string();
                 if (field == "/configuration/ngram_table_policy/gpu_adaptive/local_hot_cache" ||
-                    field == "/configuration/automatic_planning/pipeline_stage_widths")
+                    field == "/configuration/automatic_planning/pipeline_stage_widths" ||
+                    field == "/configuration/moe_startup_seeding")
                 {
                     ASSERT_TRUE(value.is_null());
                     const auto decoded = deserializeOrchestrationConfig(missing.dump());
                     EXPECT_FALSE(decoded.ngram_table_policy.gpu_adaptive.local_hot_cache);
                     EXPECT_FALSE(decoded.automatic_planning.pipeline_stage_widths);
+                    EXPECT_FALSE(decoded.moe_startup_seeding);
                     EXPECT_EQ(Json::parse(serializeOrchestrationConfig(decoded)), document);
                 }
                 else
@@ -806,4 +808,36 @@ TEST(OrchestrationConfigDocument, ObservedRouteBindingDoesNotPublishDerivedGPUKe
         injected[plan_path][field] = value;
         EXPECT_THROW((void)deserializeOrchestrationConfig(injected.dump()), std::invalid_argument) << field;
     }
+}
+
+/** @test Additive Track 72B startup seeding round-trips losslessly and stays backward-compatible with v13 plans. */
+TEST(OrchestrationConfigDocument, StartupSeedingRoundTripsLosslesslyAndRejectsMalformed) {
+    auto config = example(DeviceType::CUDA);
+    const auto unseeded = serializeOrchestrationConfig(config);
+    auto legacy = Json::parse(unseeded);
+    ASSERT_TRUE(legacy.at("configuration").at("moe_startup_seeding").is_null());
+    legacy["configuration"].erase("moe_startup_seeding");
+    const auto decoded_legacy = deserializeOrchestrationConfig(legacy.dump());
+    EXPECT_FALSE(decoded_legacy.moe_startup_seeding);
+    EXPECT_EQ(serializeOrchestrationConfig(decoded_legacy), unseeded);
+
+    config.moe_startup_seeding = MoERoutedExpertStartupSeedingConfig{
+        .mode = MoERoutedExpertStartupSeedingMode::PooledWeightedMixture,
+        .prior_path = "/tmp/model.moe-routing-prior.json",
+        .export_prior_path = "/tmp/export.moe-routing-prior.json",
+        .export_domain_name = "cpp20",
+        .export_domain_weight = 1.5,
+    };
+    const auto seeded_text = serializeOrchestrationConfig(config);
+    const auto restored = deserializeOrchestrationConfig(seeded_text);
+    ASSERT_TRUE(restored.moe_startup_seeding);
+    EXPECT_EQ(*restored.moe_startup_seeding, *config.moe_startup_seeding);
+    EXPECT_EQ(serializeOrchestrationConfig(restored), seeded_text);
+
+    auto bad = Json::parse(seeded_text);
+    bad["configuration"]["moe_startup_seeding"]["mode"] = "UnknownPolicy";
+    EXPECT_THROW((void)deserializeOrchestrationConfig(bad.dump()), std::invalid_argument);
+    bad = Json::parse(seeded_text);
+    bad["configuration"]["moe_startup_seeding"]["typo"] = true;
+    EXPECT_THROW((void)deserializeOrchestrationConfig(bad.dump()), std::invalid_argument);
 }

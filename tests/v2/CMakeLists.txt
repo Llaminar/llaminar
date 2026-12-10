@@ -2091,6 +2091,17 @@ add_v2_test(V2_Integration_MoEOverlayTrack66And72ResidencyReplay
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayTrack66And72ResidencyReplay)
 add_v2_routed_expert_policy_unit(
+    v2_unit_moe_routed_expert_startup_seeding_replay
+    V2_Unit_MoERoutedExpertStartupSeedingReplay
+    unit/execution/moe/Test__MoERoutedExpertStartupSeedingReplay.cpp
+)
+add_v2_test(V2_Integration_MoERoutedExpertStartupSeedingReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_routed_expert_startup_seeding_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoERoutedExpertStartupSeedingReplay)
+add_v2_routed_expert_policy_unit(
     v2_unit_moe_overlay_residency_authority
     V2_Unit_MoEOverlayResidencyAuthority
     unit/execution/moe/Test__MoEOverlayResidencyAuthority.cpp

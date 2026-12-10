@@ -24,6 +24,7 @@
 
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoEGraphOwnerProjection.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "InferenceRunnerFactory.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
@@ -1519,8 +1520,14 @@ namespace llaminar2
 
         if (plan->placements.empty())
         {
+            MoERoutedExpertPlacementPlan planning_input = *plan;
+            (void)applyMoERoutedExpertStartupSeeding(
+                planning_input,
+                metadata,
+                model_ctx.path(),
+                config.moe_startup_seeding);
             auto planner_result = MoERoutedExpertPlacementPlanner::plan(
-                *plan,
+                planning_input,
                 metadata);
             auto resolved = std::make_shared<MoERoutedExpertPlacementPlan>(
                 std::move(planner_result.planned_plan));

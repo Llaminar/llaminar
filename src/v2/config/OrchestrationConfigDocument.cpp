@@ -62,6 +62,7 @@ namespace
     ENUM(RoutedExpertOwnerOrder, VALUE(Ordinal), VALUE(Random))
     ENUM(MoEHotExpertCacheConfig::Kind, VALUE(Percent), VALUE(Count), VALUE(Off))
     ENUM(MoERebalanceRuntimeMode, VALUE(Off), VALUE(Observe), VALUE(Dynamic))
+    ENUM(MoERoutedExpertStartupSeedingMode, VALUE(BalancedDomainUnion), VALUE(PooledWeightedMixture), VALUE(Disabled))
     ENUM(PrefixCacheStorageMode, VALUE(Disabled), VALUE(Ram), VALUE(Device), VALUE(Tiered))
     ENUM(AdaptiveGPUCachePlacementMode, VALUE(ConsumerLocal), VALUE(DeclaredRankLocal))
     ENUM(ImmutableRowTableDistribution, VALUE(Replicated), VALUE(FixedHeadSharded))
@@ -128,6 +129,9 @@ namespace
 #define MEMBERS(X) X(overlay_segment_rows) X(least_loaded_min_routed_rows) X(llep_alpha_numerator) \
     X(llep_alpha_denominator) X(llep_lambda_numerator) X(llep_lambda_denominator) X(llep_enable_balanced_skip)
     RECORD(RoutedExpertPrefillRuntimeConfig, assignment_window_tokens, MEMBERS)
+#undef MEMBERS
+#define MEMBERS(X) X(prior_path) X(export_prior_path) X(export_domain_name) X(export_domain_weight)
+    RECORD(MoERoutedExpertStartupSeedingConfig, mode, MEMBERS)
 #undef MEMBERS
 #define MEMBERS(X) X(window_size) X(max_window_size) X(window_growth_factor) \
     X(migration_payoff_horizon_tokens) X(migration_transfer_slots) X(migration_execution_streams) \
@@ -240,7 +244,7 @@ namespace
     X(mpi_profile) X(verbose_level) X(list_devices) X(show_help) X(max_gpu_memory_mb) \
     X(max_cpu_memory_mb) X(moe_shared_experts_gpu) X(moe_sparse_experts_cpu) X(routed_expert_compute_policy) \
     X(routed_expert_owner_order) X(moe_hot_expert_cache) X(moe_routed_prefill) X(moe_rebalance) \
-    X(moe_routed_expert_plan) X(activation_precision) X(kv_cache_precision) X(tp_allreduce_precision_override) \
+    X(moe_startup_seeding) X(moe_routed_expert_plan) X(activation_precision) X(kv_cache_precision) X(tp_allreduce_precision_override) \
     X(prefix_cache) X(ngram_table_policy) X(mtp_activation_policy) X(mtp) X(shard_weights) X(disable_weight_sharding) X(heterogeneous_mode) \
     X(cpu_compute_fraction) X(disable_gpu_tp) X(disable_cpu_tp) X(min_layers_per_domain)
     RECORD(OrchestrationConfig, planning_mode, MEMBERS)
@@ -291,6 +295,12 @@ namespace
             if constexpr (std::same_as<T, std::optional<std::vector<int>>>)
                 if (path == "$.configuration.automatic_planning" && json.is_object() &&
                     !json.contains(name) && std::string_view(name) == "pipeline_stage_widths")
+                { value.reset(); return; }
+            // Older v13 documents have no authored startup-seeding override.
+            // Keep this additive optional field absent while rejecting other omissions.
+            if constexpr (std::same_as<T, std::optional<MoERoutedExpertStartupSeedingConfig>>)
+                if (path == "$.configuration" && json.is_object() &&
+                    !json.contains(name) && std::string_view(name) == "moe_startup_seeding")
                 { value.reset(); return; }
             if (!json.is_object() || !json.contains(name)) invalid(field_path, "missing field");
             value = decode<T>(json.at(name), field_path);

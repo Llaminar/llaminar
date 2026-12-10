@@ -54,6 +54,7 @@
 
 #include "OrchestrationRunnerInternal.h"
 #include "collective/backends/CollectiveProviderPreload.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 
 namespace llaminar2
 {
@@ -61,7 +62,8 @@ namespace llaminar2
     std::shared_ptr<MoERoutedExpertPlacementPlan> freezeMoEExpertOverlayPlanForModel(
         IModelContext &model_ctx,
         const std::shared_ptr<MoERoutedExpertPlacementPlan> &plan,
-        const MTPRuntimeConfig &mtp)
+        const MTPRuntimeConfig &mtp,
+        const std::optional<MoERoutedExpertStartupSeedingConfig> &startup_seeding)
     {
         if (!plan)
             return nullptr;
@@ -69,6 +71,7 @@ namespace llaminar2
         InferenceRunnerConfig runner_config;
         runner_config.moe_routed_expert_plan = plan;
         runner_config.mtp = mtp;
+        runner_config.moe_startup_seeding = startup_seeding;
         return resolveMoERoutedExpertPlacementPlanForModel(model_ctx, runner_config);
     }
 
@@ -1153,6 +1156,81 @@ namespace llaminar2
                 << model_context_reuse_seal_error_);
         }
 
+        std::string routing_prior_export_error;
+        if (was_inference_ready &&
+            (!mpi_ctx_ || mpi_ctx_->rank() == mpi_coordinated_root_rank_))
+        {
+            const bool wants_export =
+                config_.moe_startup_seeding &&
+                !config_.moe_startup_seeding->export_prior_path.empty();
+            const bool is_observe =
+                config_.moe_rebalance.mode == MoERebalanceRuntimeMode::Observe;
+            if (wants_export &&
+                (!moe_expert_overlay_decode_histogram_ || !config_.moe_routed_expert_plan))
+            {
+                routing_prior_export_error =
+                    "--moe-routing-prior-export requires a host-observed ExpertOverlay histogram "
+                    "(--moe-residency-maintenance observe|dynamic on an ExpertOverlay topology)";
+                LOG_ERROR("[MoEStartupSeeding] Routing prior export failed: "
+                          << routing_prior_export_error);
+            }
+            else if ((wants_export || is_observe) &&
+                     moe_expert_overlay_decode_histogram_ &&
+                     config_.moe_routed_expert_plan)
+            {
+                try
+                {
+                    (void)moe_expert_overlay_decode_histogram_->syncRuntimeHistograms();
+                    int main_layers = -1;
+                    if (model_ctx_)
+                    {
+                        const auto meta = resolveMoERoutedExpertModelMetadataForModel(
+                            *model_ctx_, retainedMTPConfig());
+                        main_layers = meta.main_inference_layer_count;
+                    }
+                    if (wants_export)
+                    {
+                        (void)exportMoERoutedExpertRoutingPriorFromHistogram(
+                            *moe_expert_overlay_decode_histogram_,
+                            *config_.moe_routed_expert_plan,
+                            *config_.moe_startup_seeding,
+                            main_layers);
+                    }
+                    else
+                    {
+                        const auto observed = computeObservedTierZeroHitRate(
+                            *moe_expert_overlay_decode_histogram_,
+                            *config_.moe_routed_expert_plan,
+                            main_layers);
+                        if (observed.total_activations > 0)
+                        {
+                            LOG_INFO("[MoEOverlayObserve] Observed tier_0 hit rate="
+                                     << std::fixed << std::setprecision(2)
+                                     << (observed.hit_rate * 100.0) << "% ("
+                                     << observed.tier_zero_activations << "/"
+                                     << observed.total_activations
+                                     << " activations across "
+                                     << observed.layers_with_counts << " layers)");
+                        }
+                    }
+                }
+                catch (const std::exception &error)
+                {
+                    if (wants_export)
+                    {
+                        routing_prior_export_error = error.what();
+                        LOG_ERROR("[MoEStartupSeeding] Routing prior export failed: "
+                                  << routing_prior_export_error);
+                    }
+                    else
+                    {
+                        LOG_DEBUG("[MoEOverlayObserve] Skipping observed tier_0 hit-rate summary: "
+                                  << error.what());
+                    }
+                }
+            }
+        }
+
         /*
          * Stop new proposals and drain transfer events while graph engines,
          * source banks, and backend contexts are still alive. A coordinated
@@ -1565,6 +1643,8 @@ namespace llaminar2
         LOG_DEBUG("OrchestrationRunner shut down");
         if (prefix_persistence_failure)
             std::rethrow_exception(prefix_persistence_failure);
+        if (!routing_prior_export_error.empty())
+            throw std::runtime_error("MoE routing prior export failed: " + routing_prior_export_error);
     }
 
     // =========================================================================

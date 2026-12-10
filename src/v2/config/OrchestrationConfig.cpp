@@ -13,6 +13,7 @@
 #include "OrchestrationConfig.h"
 #include "config/ActivationPrecisionPolicy.h"
 #include "config/ConfigValidator.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include "utils/Logger.h"
 #include <sstream>
@@ -1304,6 +1305,12 @@ namespace llaminar2
         {
             errors.push_back("MoE device initial maintenance period tokens must be >= -1");
         }
+        if (moe_startup_seeding)
+        {
+            const auto seed_errors = validateMoERoutedExpertStartupSeedingConfig(
+                *moe_startup_seeding, moe_rebalance.mode);
+            errors.insert(errors.end(), seed_errors.begin(), seed_errors.end());
+        }
 
         // Validate precision strings
         {
@@ -1584,6 +1591,20 @@ namespace llaminar2
             << moe_rebalance.device_max_post_wave_load_spread_per_mille << "\n";
         oss << "    release_raw_expert_weights: "
             << (moe_rebalance.release_raw_expert_weights ? "true" : "false") << "\n";
+        if (moe_startup_seeding)
+        {
+            const auto &seed = *moe_startup_seeding;
+            oss << "    startup_seeding_mode: "
+                << moeRoutedExpertStartupSeedingModeToString(seed.mode) << "\n";
+            if (!seed.prior_path.empty())
+                oss << "    routing_prior_path: " << seed.prior_path << "\n";
+            if (!seed.export_prior_path.empty())
+            {
+                oss << "    routing_prior_export_path: " << seed.export_prior_path << "\n";
+                oss << "    routing_prior_domain_name: " << seed.export_domain_name << "\n";
+                oss << "    routing_prior_domain_weight: " << seed.export_domain_weight << "\n";
+            }
+        }
 
         if (benchmark_mode || !benchmark_json_output_path.empty())
         {

@@ -815,7 +815,8 @@ namespace llaminar2
             auto frozen_plan = freezeMoEExpertOverlayPlanForModel(
                 *model_ctx_,
                 config_.moe_routed_expert_plan,
-                mtp);
+                mtp,
+                config_.moe_startup_seeding);
             if (!frozen_plan)
                 return true;
 

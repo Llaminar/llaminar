@@ -609,6 +609,62 @@ namespace llaminar2
             {
                 config.moe_rebalance.release_raw_expert_weights = parseBoolValue(value);
             }
+            else if (normalized_key == "startup_seeding_mode" || normalized_key == "startup_seeding")
+            {
+                const auto parsed = parseMoERoutedExpertStartupSeedingMode(value);
+                if (!parsed)
+                {
+                    throw std::invalid_argument(
+                        "Invalid moe.startup_seeding_mode: '" + value +
+                        "' (valid: balanced-domain-union, pooled-weighted-mixture, off)");
+                }
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->mode = *parsed;
+            }
+            else if (normalized_key == "routing_prior_path" || normalized_key == "routing_prior")
+            {
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->prior_path = value;
+            }
+            else if (normalized_key == "routing_prior_export_path" || normalized_key == "routing_prior_export")
+            {
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->export_prior_path = value;
+            }
+            else if (normalized_key == "routing_prior_domain_name" || normalized_key == "routing_prior_domain")
+            {
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->export_domain_name = value;
+            }
+            else if (normalized_key == "routing_prior_domain_weight")
+            {
+                double parsed_weight = 0.0;
+                try
+                {
+                    size_t pos = 0;
+                    parsed_weight = std::stod(value, &pos);
+                    if (pos != value.size())
+                        throw std::invalid_argument("trailing characters");
+                }
+                catch (const std::exception &)
+                {
+                    throw std::invalid_argument(
+                        "Invalid moe.routing_prior_domain_weight: '" + value +
+                        "' (expected positive finite number)");
+                }
+                if (!std::isfinite(parsed_weight) || parsed_weight <= 0.0)
+                {
+                    throw std::invalid_argument(
+                        "moe.routing_prior_domain_weight must be positive and finite");
+                }
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->export_domain_weight = parsed_weight;
+            }
         }
 
         /** @brief Parse setup preference; automatic selection remains exclusively in PMA planning. */
@@ -2432,6 +2488,104 @@ namespace llaminar2
                 [](OrchestrationConfig &c, const std::string &)
                 {
                     c.moe_rebalance.release_raw_expert_weights = true;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-startup-seeding",
+            .category = "MoE Configuration",
+            .value_label = "<policy>",
+            .description = "Multi-domain epoch-one startup seeding policy: balanced-domain-union (minimax 1/D floor, default when a routing prior exists), pooled-weighted-mixture, off",
+            .valid_values = {"balanced-domain-union", "pooled-weighted-mixture", "off"},
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const auto parsed = parseMoERoutedExpertStartupSeedingMode(v);
+                    if (!parsed)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid --moe-startup-seeding value '" + v +
+                            "' (valid: balanced-domain-union, pooled-weighted-mixture, off)");
+                    }
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->mode = *parsed;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior",
+            .category = "MoE Configuration",
+            .value_label = "<file>",
+            .description = "Path to a validated multi-domain MoE routing prior JSON (llaminar.moe-routing-prior v1) for Track 72B epoch-one tier_0 seeding",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v.empty())
+                        throw std::invalid_argument("--moe-routing-prior requires a non-empty file path");
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->prior_path = v;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior-export",
+            .category = "MoE Configuration",
+            .value_label = "<file>",
+            .description = "Export observed host-owned per-layer routing counts at shutdown into a multi-domain routing prior JSON (requires --moe-residency-maintenance observe|dynamic and --moe-routing-prior-domain)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v.empty())
+                        throw std::invalid_argument("--moe-routing-prior-export requires a non-empty file path");
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->export_prior_path = v;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior-domain",
+            .category = "MoE Configuration",
+            .value_label = "<name>",
+            .description = "Domain label recorded when exporting observed routing counts with --moe-routing-prior-export",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v.empty())
+                        throw std::invalid_argument("--moe-routing-prior-domain requires a non-empty domain name");
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->export_domain_name = v;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior-domain-weight",
+            .category = "MoE Configuration",
+            .value_label = "<weight>",
+            .description = "Positive finite domain mixture weight recorded with --moe-routing-prior-export (default: 1.0)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    double parsed_weight = 0.0;
+                    try
+                    {
+                        size_t pos = 0;
+                        parsed_weight = std::stod(v, &pos);
+                        if (pos != v.size())
+                            throw std::invalid_argument("trailing characters");
+                    }
+                    catch (const std::exception &)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid --moe-routing-prior-domain-weight value '" + v +
+                            "' (expected positive finite number)");
+                    }
+                    if (!std::isfinite(parsed_weight) || parsed_weight <= 0.0)
+                    {
+                        throw std::invalid_argument(
+                            "--moe-routing-prior-domain-weight must be positive and finite");
+                    }
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->export_domain_weight = parsed_weight;
                 }),
         });
         spec.add({

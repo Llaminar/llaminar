@@ -2396,8 +2396,50 @@ namespace llaminar2
         // declared heterogeneous ticket boundary. A second drain of accepted
         // GPU marginals would duplicate rows and discard their batch identity.
         // Native all-GPU controllers retain their evidence on device.
+        //
+        // Exception: in explicit Observe mode on a node-local mapped activation
+        // topology (no host ticket boundary and no Dynamic movement authority),
+        // the continuation logical root's DeviceMoERuntimeTable is the sole
+        // routing-evidence producer. Registering its shutdown-only host drain
+        // preserves zero hot-path D2H and zero double-counting while enabling
+        // empirical tier_0 hit-rate reporting and Track 72B routing-prior export.
         if (config_.moe.expert_overlay_residency_authority)
-            return;
+        {
+            const bool allow_observe_mapped_device_sync = [&]() -> bool {
+                if (config_.moe.rebalance_config.mode !=
+                    MoERebalanceRuntimeMode::Observe)
+                    return false;
+                const auto *device_table =
+                    dynamic_cast<const DeviceMoERuntimeTable *>(table);
+                if (!device_table || !config_.moe.routed_expert_plan ||
+                    !config_.moe.overlay_mpi_ctx)
+                    return false;
+                const auto snapshot =
+                    config_.moe.expert_overlay_residency_authority->snapshot();
+                if (!snapshot || !snapshot->valid())
+                    return false;
+                const auto &owners = snapshot->originalOwnerMap();
+                const auto host_service =
+                    MoEOverlayHostServiceContract::resolveAdmitted(
+                        *config_.moe.routed_expert_plan,
+                        owners,
+                        *config_.moe.overlay_mpi_ctx);
+                if (host_service.hasHostBoundary())
+                    return false;
+                const int root_participant = std::max(
+                    0,
+                    config_.moe.routed_expert_plan
+                        ->continuation_domain_spec.logical_root_participant);
+                const auto *root = owners.participantForId(root_participant);
+                return root != nullptr &&
+                       root->world_rank_known &&
+                       root->world_rank == config_.moe.overlay_mpi_ctx->rank() &&
+                       root->device == device_table->deviceId() &&
+                       root->domain_participant_index == config_.tp_device_idx;
+            }();
+            if (!allow_observe_mapped_device_sync)
+                return;
+        }
 
         auto *histogram = config_.moe.decode_histogram;
         const std::string sync_key =

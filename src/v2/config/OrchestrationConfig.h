@@ -35,6 +35,7 @@
 #include "loaders/SharedPredictorGGUFSource.h"
 #include "execution/config/RuntimeConfig.h" // For FusedAttentionBackend
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
+#include "execution/moe/MoERoutedExpertStartupSeedingConfig.h"
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include <string>
 #include <vector>
@@ -494,6 +495,9 @@ namespace llaminar2
 
         /// Durable expert-residency observation and maintenance policy.
         MoERebalanceRuntimeConfig moe_rebalance;
+
+        /// Optional Track 72B multi-domain startup seeding and prior export policy.
+        std::optional<MoERoutedExpertStartupSeedingConfig> moe_startup_seeding;
 
         /// Optional same-layer routed-expert placement plan.
         std::shared_ptr<MoERoutedExpertPlacementPlan> moe_routed_expert_plan;

@@ -121,7 +121,8 @@ namespace llaminar2
     std::shared_ptr<MoERoutedExpertPlacementPlan> freezeMoEExpertOverlayPlanForModel(
         IModelContext &model_ctx,
         const std::shared_ptr<MoERoutedExpertPlacementPlan> &plan,
-        const MTPRuntimeConfig &mtp);
+        const MTPRuntimeConfig &mtp,
+        const std::optional<MoERoutedExpertStartupSeedingConfig> &startup_seeding = std::nullopt);
 
     /**
      * @brief Concrete implementation of IOrchestrationRunner

@@ -61,6 +61,8 @@ namespace llaminar2
                 MoEOverlayCapacityResolver::installResolvedQuotas(
                     *stage.topology().config().moe_routed_expert_plan, *stage.capacity()));
             config.mtp = stage.rankPlan().runtime.mtp;
+            config.moe_rebalance = stage.topology().config().moe_rebalance;
+            config.moe_startup_seeding = stage.topology().config().moe_startup_seeding;
             config.pp_stage_config = scope;
             auto placement = resolveMoERoutedExpertPlacementPlanForModel(*model, config);
             if (!placement || placement->placements.empty())

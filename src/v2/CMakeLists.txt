@@ -1776,6 +1776,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/DecodeExpertHistogram.cpp
     execution/moe/NativeMoEMovementArchive.cpp
     execution/moe/MoERoutedExpertPlacementPlanner.cpp
+    execution/moe/MoERoutedExpertStartupSeeding.cpp
     execution/moe/MoEOverlayEconomyProfileComposer.cpp
     execution/moe/MoEOverlayEconomyCalibrationPlanner.cpp
     execution/moe/MoEOverlayCPUServiceMeasurement.cpp

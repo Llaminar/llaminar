@@ -66,6 +66,7 @@
 #include "../../interfaces/IModelContext.h"
 #include "../config/RuntimeConfig.h"
 #include "../moe/MoEOverlayCpuPreparationGate.h"
+#include "../moe/MoERoutedExpertStartupSeedingConfig.h"
 #include "../local_execution/orchestrators/RankOrchestrator.h"
 #include "../../backends/DeviceId.h"
 #include "../../utils/MPIContext.h"
@@ -177,6 +178,9 @@ namespace llaminar2
 
         /// Durable expert-residency observation and maintenance settings.
         MoERebalanceRuntimeConfig moe_rebalance;
+
+        /// Optional Track 72B multi-domain startup seeding policy.
+        std::optional<MoERoutedExpertStartupSeedingConfig> moe_startup_seeding;
 
         // Orchestration: computed PlacementPlan for layer device assignment
         // When set, the inference runner will use this plan to determine which
