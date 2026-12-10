@@ -46,6 +46,7 @@
 #include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCStage.h"
 #endif
 #ifdef HAVE_CUDA
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.h"
@@ -1351,5 +1352,61 @@ std::optional<std::string> Qwen4ExpGraph::addModelAttentionConsumer(ComputeGraph
             pool.pooledKeysQ8 ? std::optional{integer(BufferId::QFN_QSA_QUERY_Q8_META)} : std::nullopt});
     if(priorLease)std::move(*priorLease).retainForPublication(graph,binding.prefix+"qsa_retain_candidates");
     return terminal;
+}
+
+void Qwen4ExpGraph::postForwardGraphComposition(
+    ComputeGraph &graph,
+    const ForwardInput &input,
+    DeviceId device,
+    int first_layer,
+    int last_layer_exclusive)
+{
+#if defined(HAVE_ROCM) || defined(HAVE_CUDA)
+    if (!device.is_gpu() ||
+        input.execution_phase != ForwardExecutionPhase::Prefill ||
+        (input.execution_role != ForwardExecutionRole::MainInference &&
+         input.execution_role != ForwardExecutionRole::MTPCondition) ||
+        input.batch_size != 1 || input.seq_len <= 1)
+    {
+        return;
+    }
+    auto *local_tp = dynamic_cast<ILocalTPContext *>(config_.tp_ctx);
+    if (!local_tp || local_tp->degree() < 2)
+        return;
+
+    auto *hidden_state = buffers_.current_hidden;
+    auto *hc_normalized = buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED);
+    auto *hc_read_logits = buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS);
+    auto *hc_write_logits = buffers_.layer_buffers.get(BufferId::QFN_HC_WRITE_LOGITS);
+    if (!hidden_state || !hc_normalized || !hc_read_logits || !hc_write_logits)
+        return;
+
+    const SequenceParallelPrefillHCConfig sp_cfg{
+        .device = device,
+        .local_tp = local_tp,
+        .participant_index = config_.tp_device_idx,
+        .bucket_rows = input.seq_len,
+        .batch_size = input.batch_size,
+        .hidden = config_.d_model,
+        .n_layers = config_.n_layers,
+        .first_layer = first_layer,
+        .last_layer_exclusive = last_layer_exclusive,
+        .ple_layer = ownsPLE() ? static_cast<int>(config_.flash_next->ngrams().decoder_layer) : -1,
+        .high_bandwidth_p2p = false,
+        .hidden_state = hidden_state,
+        .hc_normalized = hc_normalized,
+        .hc_read_logits = hc_read_logits,
+        .hc_write_logits = hc_write_logits,
+        .live_rows_device = input.sequence_lengths_device,
+        .mpi_ctx = mpi_ctx_.get(),
+    };
+    (void)lowerSequenceParallelPrefillHC(graph, sp_cfg);
+#else
+    (void)graph;
+    (void)input;
+    (void)device;
+    (void)first_layer;
+    (void)last_layer_exclusive;
+#endif
 }
 } // namespace llaminar2

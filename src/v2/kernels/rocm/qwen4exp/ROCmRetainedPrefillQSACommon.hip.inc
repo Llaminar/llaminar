@@ -3129,6 +3129,43 @@ namespace
         }
     }
 
+    /** @brief Sequence-parallel HC entry: quantize already-allgathered FP32 `mixed_out` to SingleQ8 (0-ULP). */
+    __device__ __forceinline__ void phaseSkipHCPrefixQuantizeMixed(
+        const PrefillQSAPreInvocation &inv,
+        int live_rows,
+        int8_t *__restrict__ mixed_q8,
+        float *__restrict__ mixed_scales,
+        unsigned mixed_pad_bytes = 0u)
+    {
+        const int tid = freshTid();
+        const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
+        const int vh = H >> 2;
+        const int n_iters = (vh + kThreads - 1) / kThreads;
+        const std::size_t q8_mixed_stride = static_cast<std::size_t>(H) +
+            static_cast<std::size_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(mixed_pad_bytes)));
+
+        #pragma unroll 1
+        for (int row = static_cast<int>(blockIdx.x); row < live_rows; row += static_cast<int>(gridDim.x))
+        {
+            const std::size_t out_base = static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
+            const std::size_t q8_base = static_cast<std::size_t>(row) * q8_mixed_stride;
+            const auto *in4 = reinterpret_cast<const float4 *>(inv.mixed_out + out_base);
+            auto *q8_u32 = reinterpret_cast<std::uint32_t *>(mixed_q8 + q8_base);
+            float *sc_out = mixed_scales + (q8_base >> 5);
+
+            #pragma unroll 1
+            for (int it = 0; it < n_iters; ++it)
+            {
+                const int i = it * kThreads + tid;
+                if (i < vh)
+                {
+                    const float4 val = in4[i];
+                    quantizeFloat4Group8(val, q8_u32, sc_out, static_cast<std::size_t>(i), static_cast<std::size_t>(i >> 3));
+                }
+            }
+        }
+    }
+
     // =========================================================================
     // Phase 4b: Double-Buffered 64x64 BK=16 Floating GEMM (BF16/FP16/FP32)
     //           for qsa_key_proj [128, H] and optional qsa_query_proj [512, H]
@@ -4597,7 +4634,7 @@ namespace
     // =========================================================================
     // Complete Persistent Cooperative QSA Pre-Attention Prefill Megakernel
     // =========================================================================
-    template <detail::QSAKernelMode Mode, bool ShortChunk>
+    template <detail::QSAKernelMode Mode, bool ShortChunk, bool SkipHC = false>
 #if defined(__GFX9__)
     __global__ __launch_bounds__(kThreads, (Mode == detail::QSAKernelMode::General) ? 2 : 3)
 #else
@@ -4618,6 +4655,17 @@ namespace
         // Phase 0: Replay + row_params_out publication (uses pre-append KV cursor/count!)
         phase0PrepareReplay(inv, live_rows);
 
+        constexpr unsigned kMixedPadBlocks = (!ShortChunk && Mode != detail::QSAKernelMode::General) ? 2u : 0u;
+        if constexpr (SkipHC)
+        {
+            auto *skip_scratch = static_cast<std::uint8_t *>(inv.scratch);
+            phaseSkipHCPrefixQuantizeMixed(inv, live_rows,
+                reinterpret_cast<int8_t *>(skip_scratch + inv.scratch_off[kPreOffMixedQ8]),
+                reinterpret_cast<float *>(skip_scratch + inv.scratch_off[kPreOffMixedScales]),
+                kMixedPadBlocks * 32u);
+        }
+        else
+        {
         auto *inj_partials = reinterpret_cast<float *>(sp(kPreOffInjPartials));
         auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.row_capacity) * 16u;
         const bool skip_norm_fp32_store = (!GeneralCodebooks) &&
@@ -4701,7 +4749,6 @@ namespace
         prefillGridSync<3u>(inv.scratch);
 
         // Phase 3: Fused HC Up Two-Term + ResidualRead + SingleQ8(mixed)
-        constexpr unsigned kMixedPadBlocks = (!ShortChunk && Mode != detail::QSAKernelMode::General) ? 2u : 0u;
         {
             QSADecoder decoder = makeQSADecoder(inv.iq_tables);
             const bool fused_done = phase3FusedHCUpReadQ8<GeneralCodebooks, ShortChunk,
@@ -4720,6 +4767,7 @@ namespace
                     reinterpret_cast<float *>(sp(kPreOffMixedScales)),
                     kMixedPadBlocks * 32u);
             }
+        }
         }
         if constexpr (!ShortChunk && Mode != detail::QSAKernelMode::General)
             resetDynTileCounter<0u>(inv.scratch, gridDim.x);

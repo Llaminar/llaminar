@@ -3652,6 +3652,97 @@ namespace llaminar2
         return true;
     }
 
+    bool LocalTPContext::supportsPeerPushRowShardedOnStream() const noexcept
+    {
+        return degree() >= 2 && backend_initialized_ && backend_impl_ &&
+               (backend_ == CollectiveBackendType::NCCL || backend_ == CollectiveBackendType::RCCL) &&
+               backend_impl_->isMultiGpuSingleProcess() &&
+               backend_impl_->supportsPeerPushRowShardedSingleDeviceOnStream();
+    }
+
+    bool LocalTPContext::exportPeerPushBinding(int device_index, PeerPushBinding &out_binding) const noexcept
+    {
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+            return false;
+        return backend_impl_->exportPeerPushBinding(device_index, out_binding);
+    }
+
+    bool LocalTPContext::peerPushReduceScatterRowsOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns, bool via_fp16,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushReduceScatterRowsOnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushReduceScatterRowsOnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushReduceScatterRowsSingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, via_fp16, device_index, producer_stream,
+                payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushReduceScatterRowsOnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
+    bool LocalTPContext::peerPushAllGatherRowsFP32OnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushAllGatherRowsFP32OnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushAllGatherRowsFP32OnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushAllGatherRowsFP32SingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, device_index, producer_stream,
+                payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushAllGatherRowsFP32OnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
+    bool LocalTPContext::peerPushBroadcastLastRowFP32OnStream(
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushBroadcastLastRowFP32OnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushBroadcastLastRowFP32OnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+                trunk_shard, trunk_row0, trunk_cols, gates_shard, gates_row0, gate_cols,
+                live_rows, rows, device_index, producer_stream, payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushBroadcastLastRowFP32OnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
     bool LocalTPContext::allgatherRawOnStream(
         const void *local_send,
         void *full_recv,

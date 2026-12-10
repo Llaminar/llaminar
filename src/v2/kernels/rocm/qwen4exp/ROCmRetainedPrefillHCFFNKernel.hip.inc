@@ -440,7 +440,7 @@
     // =========================================================================
     // Main Persistent Cooperative Megakernel Entry Point
     // =========================================================================
-    template <bool GeneralCodebooks, bool ShortChunk, int GateUpCB, int DownCB>
+    template <bool GeneralCodebooks, bool ShortChunk, int GateUpCB, int DownCB, int SkipHCMode = 0>
 #if defined(__GFX9__)
     __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 3)
 #else
@@ -467,11 +467,25 @@
         if (live_rows > 0)
         {
 
-        // Phase 1: HC Write + BranchRMSNorm + SingleQ8 + FP32 Injection Partials
+        // Phase 1..3: HC Write + BranchRMSNorm + Down + Up + ResidualRead (or SP-HC fast skip!)
+        bool p3_fused = false;
+        auto runSkipHC = [&]() __attribute__((always_inline)) {
+            auto *sb = static_cast<std::uint8_t *>(inv.scratch);
+            auto *skip_sh_sc = reinterpret_cast<float *>(sb + inv.scratch_off[kOffSharedGateSc]);
+            auto *skip_gdot = skip_sh_sc + static_cast<std::size_t>(inv.row_capacity);
+            p3_fused = phaseSkipHCPrefixQuantizeMixedSumGate<GeneralCodebooks, ShortChunk, kAllowIQ4NLHC>(
+                inv, smem, live_rows,
+                reinterpret_cast<int8_t *>(sb + inv.scratch_off[kOffMixedQ8]),
+                reinterpret_cast<float *>(sb + inv.scratch_off[kOffMixedScales]),
+                reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[kOffMixedSums]),
+                skip_sh_sc, skip_gdot,
+                reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[kOffExpertCounts]),
+                reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[kOffCtrl]));
+            prefillGridSync<3u>(inv.scratch);
+        };
+        auto runFullHC = [&]() __attribute__((always_inline)) {
         auto *inj_partials = reinterpret_cast<float *>(sp(kOffInjPartials));
         auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.row_capacity) * 16u;
-        auto *shared_gate_sc = reinterpret_cast<float *>(sp(kOffSharedGateSc));
-        auto *gdot_partials = shared_gate_sc + static_cast<std::size_t>(inv.row_capacity);
         const bool use_fused_p3 = (!GeneralCodebooks || inv.hc_up.quantised.codebook_id == 19) && ((inv.hidden & 63) == 0);
         // Phase 1b reads FP32 hc_normalized_out for FP16/BF16 injection weights on every shard
         // (specialized and universal alike), so never suppress normalized-row publication for them.
@@ -525,7 +539,6 @@
         prefillGridSync<2u>(inv.scratch);
 
         // Phase 3: Fused HC Up (Two-Term Q8) + ResidualRead + SingleQ8 + A_sum + SharedGateDot partials
-        bool p3_fused = false;
         {
             PrefillDecoder decoder(inv.iq_tables);
             p3_fused = phase3FusedHCUpReadQ8Sum<GeneralCodebooks, ShortChunk, kAllowIQ4NLHC>(inv, smem, decoder, live_rows);
@@ -539,7 +552,7 @@
                 reinterpret_cast<int8_t *>(sp(kOffMixedQ8)),
                 reinterpret_cast<float *>(sp(kOffMixedScales)),
                 reinterpret_cast<std::int32_t *>(sp(kOffMixedSums)),
-                shared_gate_sc,
+                reinterpret_cast<float *>(sp(kOffSharedGateSc)),
                 reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts)),
                 reinterpret_cast<std::int32_t *>(sp(kOffCtrl)));
             prefillGridSync<4u>(inv.scratch);
@@ -555,6 +568,15 @@
             if (ztid < 6)
                 ct[ztid] = 0;
         }
+        };
+        if constexpr (SkipHCMode == 2)
+            runSkipHC();
+        else if constexpr (SkipHCMode == 1)
+            runFullHC();
+        else if (__builtin_amdgcn_readfirstlane(inv.skip_hc_prefix ? 1 : 0) != 0)
+            runSkipHC();
+        else
+            runFullHC();
 
         // Phase 4a: Barrier-Free Packed Router + Shared Gate + Shared Up GEMMs
         //   On C1 (M=512): 192 Router + 160 Shared(G+U) = 352 tiles -> 98% packed 2 waves (eliminates 3rd wave!)
@@ -839,6 +861,8 @@
             const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
             const bool iq4nl_p3b_gdot = kAllowIQ4NLHC && p3_fused &&
                 (__builtin_amdgcn_readfirstlane(inv.hc_up.quantised.codebook_id) == 4);
+            auto *shared_gate_sc = reinterpret_cast<float *>(sp(kOffSharedGateSc));
+            auto *gdot_partials = shared_gate_sc + static_cast<std::size_t>(inv.row_capacity);
             phase4bRouterTopKCount<ShortChunk, kAllowIQ4NLHC>(
                 inv, smem, live_rows, router_sk,
                 reinterpret_cast<const float *>(sp(kOffRouterPartials)),

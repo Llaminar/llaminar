@@ -79,6 +79,8 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
 
         // Phase 1: Optional HC attention write + HC FFN BranchRMSNorm + HC FFN injection export
         bool has_previous_write = false;
+        ///< Sequence-parallel HC mode: skip Phases 1..3b and quantize pre-mixed FP32 `hc_mixed_out` directly.
+        bool skip_hc_prefix = false;
         const float *prev_write_residual = nullptr; ///< [M, 4H] FP32 retained trunk.
         const float *prev_write_block = nullptr;    ///< [M, H] FP32 post-AllReduce attention output.
         const float *prev_write_gates = nullptr;    ///< [M, 4] FP32 attention injection logits.

@@ -10,11 +10,15 @@
 
 namespace llaminar2::rocm::retained_prefill_qsa::detail
 {
-const void *getQSAPreKernelFnQ4(bool short_chunk) noexcept
+const void *getQSAPreKernelFnQ4(bool short_chunk, bool skip_hc) noexcept
 {
+    if (skip_hc)
+        return short_chunk
+            ? reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::Q4Fast, true, true>)
+            : reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::Q4Fast, false, true>);
     return short_chunk
-        ? reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::Q4Fast, true>)
-        : reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::Q4Fast, false>);
+        ? reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::Q4Fast, true, false>)
+        : reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::Q4Fast, false, false>);
 }
 const void *getQSAPostKernelFnQ4(bool short_chunk) noexcept
 {

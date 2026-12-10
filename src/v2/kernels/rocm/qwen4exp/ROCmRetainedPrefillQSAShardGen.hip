@@ -9,11 +9,15 @@
 
 namespace llaminar2::rocm::retained_prefill_qsa::detail
 {
-const void *getQSAPreKernelFnGen(bool short_chunk) noexcept
+const void *getQSAPreKernelFnGen(bool short_chunk, bool skip_hc) noexcept
 {
+    if (skip_hc)
+        return short_chunk
+            ? reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::General, true, true>)
+            : reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::General, false, true>);
     return short_chunk
-        ? reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::General, true>)
-        : reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::General, false>);
+        ? reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::General, true, false>)
+        : reinterpret_cast<const void *>(&rocmRetainedPrefillQSAPreKernel<QSAKernelMode::General, false, false>);
 }
 const void *getQSAPostKernelFnGen(bool short_chunk) noexcept
 {

@@ -26,9 +26,9 @@ namespace llaminar2::cuda::retained_prefill_gdn
 {
 namespace detail
 {
-    const void *lookupPrefillGDNShard1Entry(PrefillGDNCodebookMode mode) noexcept;
-    const void *lookupPrefillGDNShard2Entry(PrefillGDNCodebookMode mode) noexcept;
-    const void *lookupPrefillGDNShardCompatEntry() noexcept;
+    const void *lookupPrefillGDNShard1Entry(PrefillGDNCodebookMode mode, bool skip_hc) noexcept;
+    const void *lookupPrefillGDNShard2Entry(PrefillGDNCodebookMode mode, bool skip_hc) noexcept;
+    const void *lookupPrefillGDNShardCompatEntry(bool skip_hc) noexcept;
 } // namespace detail
 
 namespace
@@ -95,7 +95,7 @@ PrefillGDNAdmission prepareCUDARetainedPrefillGDN(
         throw std::invalid_argument("CUDARetainedPrefillGDN received invalid operands or scratch");
     }
 
-    if (inv.has_previous_write &&
+    if (!inv.skip_hc_prefix && inv.has_previous_write &&
         (!inv.prev_write_residual || !inv.prev_write_block || !inv.prev_write_gates))
     {
         throw std::invalid_argument("CUDARetainedPrefillGDN missing previous write operands");
@@ -122,11 +122,11 @@ PrefillGDNAdmission prepareCUDARetainedPrefillGDN(
     const PrefillGDNCodebookMode mode = selectPrefillGDNCodebookMode(
         hc_down_cb, hc_up_cb, qkv_cb, z_cb, out_cb, inj_fast && a_fast && b_fast);
 
-    const void *entry = detail::lookupPrefillGDNShard1Entry(mode);
+    const void *entry = detail::lookupPrefillGDNShard1Entry(mode, inv.skip_hc_prefix);
     if (!entry)
-        entry = detail::lookupPrefillGDNShard2Entry(mode);
+        entry = detail::lookupPrefillGDNShard2Entry(mode, inv.skip_hc_prefix);
     if (!entry)
-        entry = detail::lookupPrefillGDNShardCompatEntry();
+        entry = detail::lookupPrefillGDNShardCompatEntry(inv.skip_hc_prefix);
 
     if (isPrefillGDNCompatCodebookMode(mode))
     {

@@ -2824,7 +2824,9 @@ namespace llaminar2::cuda::retained_prefill
         int cta_id,
         int num_ctas,
         const int16_t *__restrict__ A_sub_sums = nullptr,
-        uint8_t *smem_20k = nullptr)
+        uint8_t *smem_20k = nullptr,
+        int sk_ref_m = 0,
+        int sk_ref_ctas = 0)
     {
         const int N = w.n;
         const int blocks = static_cast<int>(w.blocks_per_row);
@@ -2838,12 +2840,14 @@ namespace llaminar2::cuda::retained_prefill
             const int tm_cnt = (M + 63) / 64;
             const int tn_cnt = (N + 63) / 64;
             const int tmn = tm_cnt * tn_cnt;
+            const int sk_tmn = (((sk_ref_m > 0) ? sk_ref_m : M) + 63) / 64 * tn_cnt;
+            const int sk_ctas = (sk_ref_ctas > 0) ? sk_ref_ctas : num_ctas;
             int sk = 1;
-            if (partials_buf != nullptr && tmn < num_ctas && blocks >= 16)
+            if (partials_buf != nullptr && sk_tmn < sk_ctas && blocks >= 16)
             {
                 const int max_sk_mem = partials_stride_floats_per_row / max(1, N);
-                // Floor division keeps total = tmn * sk <= num_ctas (1 exact wave on arbitrary SM counts).
-                const int want_sk = num_ctas / max(1, tmn);
+                // Floor division keeps total = sk_tmn * sk <= sk_ctas (1 exact wave on arbitrary SM counts).
+                const int want_sk = sk_ctas / max(1, sk_tmn);
                 sk = min(min(want_sk, 16), min(max_sk_mem, blocks / 8));
                 if (sk < 1) sk = 1;
             }
@@ -3158,12 +3162,13 @@ namespace llaminar2::cuda::retained_prefill
             (CodebookId == 8 || CodebookId == 7 || CodebookId == 5 ||
              CodebookId == 4 || CodebookId == 0 || CodebookId == 6);
         const int bn = kUseBN128 ? 128 : 64;
-        const int tiles_mn = ((M + 63) / 64) * ((N + bn - 1) / bn);
+        const int sk_tiles_mn = (((sk_ref_m > 0) ? sk_ref_m : M) + 63) / 64 * ((N + bn - 1) / bn);
+        const int sk_ctas = (sk_ref_ctas > 0) ? sk_ref_ctas : num_ctas;
         int sk = 1;
-        if (partials_buf != nullptr && tiles_mn < num_ctas && blocks >= 16)
+        if (partials_buf != nullptr && sk_tiles_mn < sk_ctas && blocks >= 16)
         {
             const int max_sk_mem = partials_stride_floats_per_row / max(1, N);
-            const int want_sk = num_ctas / max(1, tiles_mn);
+            const int want_sk = sk_ctas / max(1, sk_tiles_mn);
             sk = min(min(want_sk, 16), min(max_sk_mem, blocks / 8));
             if (sk < 1) sk = 1;
         }
@@ -5324,6 +5329,135 @@ namespace llaminar2::cuda::retained_prefill
                         sh_gate_acc = fmaf(nval, __ldg(shared_gate_vec + ch), sh_gate_acc);
                 }
                 __syncthreads();
+                if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
+                {
+#pragma unroll
+                    for (int mask = 16; mask > 0; mask >>= 1)
+                        sh_gate_acc = __fadd_rn(sh_gate_acc, ptxShflBflyF32(sh_gate_acc, mask));
+                    if (lane == 0u)
+                        norm_smem_256[warp] = sh_gate_acc;
+                    __syncthreads();
+                    if (tid == 0u)
+                    {
+                        float s = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < 8; ++w)
+                            s = __fadd_rn(s, norm_smem_256[w]);
+                        shared_gate_out[row] = 1.0f / (1.0f + expf(-s));
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Sequence-parallel HC entry for CUDA prefill megakernels: quantize already-allgathered
+     *        FP32 `mixed_in` into canonical SingleQ8 (+ optional FFN RMSNorm + optional SharedGateDot).
+     */
+    /**
+     * @brief Compact `skip_hc_prefix` SingleQ8 (+ optional FFN RMSNorm & SharedGateDot) helper.
+     *
+     * Uses `quantizeWarp32BlockQ8<false>` (bit-identical to `<true>`, tiny `.text`, minimal regs)
+     * and compile-time strips FFN RMSNorm / SharedGateDot for GDN & QSA (`kWithNormAndGate=false`).
+     */
+    template <bool kWithNormAndGate = false>
+    __device__ __forceinline__ void phasePrefillSkipHCQuantizeMixed(
+        float *norm_smem_256,
+        int live_rows,
+        int hidden,
+        const float *__restrict__ mixed_in,
+        bool apply_ffn_norm,
+        const float *__restrict__ ffn_norm_gain,
+        float ffn_eps,
+        bool ffn_norm_subtract_one,
+        float *__restrict__ ffn_normalized_out,
+        int8_t *__restrict__ q8_codes_out,
+        float *__restrict__ q8_scales_out,
+        int16_t *__restrict__ q8_sums_out,
+        const float *__restrict__ shared_gate_vec,
+        float *__restrict__ shared_gate_out,
+        int cta_id,
+        int num_ctas)
+    {
+        const unsigned tid = static_cast<unsigned>(localTid());
+        const unsigned lane = tid & 31u;
+        const int warp = static_cast<int>(tid >> 5);
+        const int blocks = hidden / 32;
+
+        if constexpr (!kWithNormAndGate)
+        {
+            (void)norm_smem_256;
+            (void)apply_ffn_norm;
+            (void)ffn_norm_gain;
+            (void)ffn_eps;
+            (void)ffn_norm_subtract_one;
+            (void)ffn_normalized_out;
+            (void)shared_gate_vec;
+            (void)shared_gate_out;
+#pragma unroll 1
+            for (int row = cta_id; row < live_rows; row += num_ctas)
+            {
+                const std::size_t r1 = static_cast<std::size_t>(row) * static_cast<std::size_t>(hidden);
+                const std::size_t rb = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks);
+#pragma unroll 1
+                for (int blk = warp; blk < blocks; blk += 8)
+                {
+                    const int ch = blk * 32 + static_cast<int>(lane);
+                    const float val = mixed_in[r1 + ch];
+                    const std::size_t q_blk = rb + blk;
+                    quantizeWarp32BlockQ8<false>(
+                        val,
+                        q8_codes_out + q_blk * 32u,
+                        q8_scales_out + q_blk,
+                        q8_sums_out ? (q8_sums_out + q_blk * 4u) : nullptr,
+                        lane);
+                }
+            }
+            return;
+        }
+        else
+        {
+#pragma unroll 1
+            for (int row = cta_id; row < live_rows; row += num_ctas)
+            {
+                const std::size_t r1 = static_cast<std::size_t>(row) * hidden;
+                float inv_rms = 1.0f;
+                if (apply_ffn_norm)
+                {
+                    float sq_sum = 0.0f;
+#pragma unroll 1
+                    for (int ch = static_cast<int>(tid); ch < hidden; ch += 256)
+                    {
+                        const float mv = mixed_in[r1 + ch];
+                        sq_sum = fmaf(mv, mv, sq_sum);
+                    }
+                    const float total_sq = qwen4exp::branch_norm_native::squareSum(sq_sum, norm_smem_256);
+                    inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total_sq, hidden, ffn_eps);
+                }
+                float sh_gate_acc = 0.0f;
+#pragma unroll 1
+                for (int blk = warp; blk < blocks; blk += 8)
+                {
+                    const int ch = blk * 32 + static_cast<int>(lane);
+                    float val = mixed_in[r1 + ch];
+                    if (apply_ffn_norm)
+                    {
+                        const float g = ffn_norm_subtract_one ? (1.0f + __ldg(ffn_norm_gain + ch)) : __ldg(ffn_norm_gain + ch);
+                        val = qwen4exp::branch_norm_native::normalizedElement(val, inv_rms, g);
+                        if (ffn_normalized_out != nullptr)
+                            stcs_f32(ffn_normalized_out + r1 + ch, val);
+                    }
+                    const std::size_t q_blk = static_cast<std::size_t>(row) * blocks + blk;
+                    quantizeWarp32BlockQ8<false>(
+                        val,
+                        q8_codes_out + q_blk * 32u,
+                        q8_scales_out + q_blk,
+                        q8_sums_out ? (q8_sums_out + q_blk * 4u) : nullptr,
+                        lane);
+                    if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
+                        sh_gate_acc = fmaf(val, __ldg(shared_gate_vec + ch), sh_gate_acc);
+                }
                 if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
                 {
 #pragma unroll

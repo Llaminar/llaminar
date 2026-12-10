@@ -18,6 +18,7 @@
 #include "kernels/rocm/gemm/ROCmFullNativeHCFFN.h"
 #include "MoERoutingStage.h"
 #include "kernels/KernelFactory.h"
+#include "qwen4exp/PrefillSPHCContract.h"
 #include "qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "kernels/common/FullNativeHCFFNBarrierLayout.h"
 #include "kernels/common/FullNativeHCFFNOutputDemand.h"

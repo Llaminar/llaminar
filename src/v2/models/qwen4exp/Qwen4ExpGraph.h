@@ -78,6 +78,13 @@ public:
 protected:
     /** @copydoc QwenGraphBase::postLayerComposition */
     void postLayerComposition(ComputeGraph &graph, const LayerComposition &composition) override;
+    /** @copydoc QwenGraphBase::postForwardGraphComposition */
+    void postForwardGraphComposition(
+        ComputeGraph &graph,
+        const ForwardInput &input,
+        DeviceId device,
+        int first_layer,
+        int last_layer_exclusive) override;
     /** @copydoc QwenGraphBase::addModelInvocationPrefix */
     std::unique_ptr<ModelInvocationPrefix> addModelInvocationPrefix(ComputeGraph&,const ForwardInput&,
         DeviceId,ModelInvocationShape) override;

@@ -24,6 +24,18 @@
         "reason": "Hot decode cross-rank PeerPush kernels must fit inside a single 32 KB gfx906/gfx1100 L1I cache with zero private memory (measured max 27.05 KB, 0 B private)."
       },
       {
+        "pattern": "ROCmPeerPushRowShardedKernels.hip",
+        "max_text_bytes": 32768,
+        "forbid_private_memory": true,
+        "reason": "Row-sharded PeerPush RS/AG/LastRow kernels for Sequence-Parallel HC must stay L1I-compact with zero private memory."
+      },
+      {
+        "pattern": "ROCmRetainedPrefillSPHC.hip",
+        "max_text_bytes": 131072,
+        "forbid_private_memory": true,
+        "reason": "Fast Q8_0 Sequence-Parallel HC prefill megakernel must stay L1I-compact with zero private memory."
+      },
+      {
         "pattern": "ROCmGroupedVerifierMTPInputMix.hip",
         "max_text_bytes": 98304,
         "forbid_private_memory": true,
@@ -67,6 +79,12 @@
         "reason": "Hot cross-rank P2P PeerPush reduction kernels must stay L1I-compact with zero local/stack memory (measured sm_86 max 20.25 KB, 0 B private)."
       },
       {
+        "pattern": "CUDAPeerPushRowShardedKernels.cu",
+        "max_text_bytes": 32768,
+        "forbid_private_memory": true,
+        "reason": "Row-sharded CUDA PeerPush RS/AG/LastRow kernels for Sequence-Parallel HC must stay L1I-compact with zero local/stack memory."
+      },
+      {
         "pattern": "CUDAQwenSparseAttention.cu",
         "max_text_bytes": 131072,
         "forbid_private_memory": true,
@@ -83,6 +101,12 @@
         "max_text_bytes": 245760,
         "forbid_private_memory": true,
         "reason": "Specialized sm_86 Q8_0 IMMA persistent prefill QSA megakernel shard (measured sm_86 max 205.38 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDARetainedPrefillSPHC.cu",
+        "max_text_bytes": 245760,
+        "forbid_private_memory": true,
+        "reason": "Specialized sm_86 Q8_0 IMMA persistent prefill Sequence-Parallel HC megakernel shard (0 B private)."
       },
       {
         "pattern": "CUDAGroupedVerifierQSAShard1.cu",

@@ -569,6 +569,29 @@ namespace llaminar2
             GraphDependencyKind kind = GraphDependencyKind::DataFlow);
 
         /**
+         * @brief Replace a cold unsealed node's stage in place while preserving its identity and edges.
+         * @throws std::invalid_argument If graph is live/sealed, node is missing, or replacement device mismatches.
+         */
+        ComputeGraph &replaceNodeStage(
+            const std::string &node_name,
+            std::unique_ptr<IComputeStage> replacement);
+
+        /**
+         * @brief Redirect one direct incoming dependency of a cold node from @p old_producer to @p new_producer.
+         * @throws std::invalid_argument If graph is live/sealed, endpoints are invalid, or redirection introduces a cycle.
+         */
+        ComputeGraph &redirectDependency(
+            const std::string &consumer,
+            const std::string &old_producer,
+            const std::string &new_producer);
+
+        /**
+         * @brief Remove one cold unannotated interior node and forward its consumers to its direct predecessors.
+         * @throws std::invalid_argument If graph is live/sealed or node owns protected/terminal/capture metadata.
+         */
+        ComputeGraph &removeNodeAndBypass(const std::string &node_name);
+
+        /**
          * @brief Return all incoming dependency edges and their semantic kinds for @p node_name.
          * @param node_name Existing node name.
          * @return Ordered list of typed upstream edges.

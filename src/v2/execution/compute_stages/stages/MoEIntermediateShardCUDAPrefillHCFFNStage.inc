@@ -115,7 +115,7 @@ struct CUDAPrefillHCFFNDeclaration
     std::optional<MoECanonicalRouteReduceStage::Params> peer_route_publish;
 };
 
-class CUDARetainedPrefillHCFFNStage final : public IComputeStage, public IWorkspaceConsumer
+class CUDARetainedPrefillHCFFNStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
 {
 public:
     explicit CUDARetainedPrefillHCFFNStage(CUDAPrefillHCFFNDeclaration decl)
@@ -126,68 +126,49 @@ public:
         if (!decl_.binding && !is_apportioned)
             throw std::invalid_argument("CUDARetainedPrefillHCFFN requires binding or apportioned_compute");
 
-        const int M = rowsCount();
+        hc_prefix_desc_.emplace(PrefillHCPrefixDescriptor{
+            .site_kind = PrefillSPHCSiteKind::HCFFN,
+            .device = device(),
+            .row_capacity = rowsCount(),
+            .hidden = modelColumns(),
+            .low_rank = decl_.low_rank,
+            .hc_eps = decl_.hc_eps,
+            .hc_rows = decl_.hc_rows,
+            .prev_write = decl_.prev_write,
+            .branch_norm = decl_.branch_norm,
+            .injection = decl_.injection,
+            .hc_down = decl_.hc_down,
+            .hc_up = decl_.hc_up,
+            .read = decl_.read,
+            .iq4nl_hc_fast = false,
+        });
+
+        rebuildPorts();
+    }
+
+    const PrefillHCPrefixDescriptor &hcPrefixDescriptor() const noexcept override
+    {
+        return *hc_prefix_desc_;
+    }
+
+    bool canSkipHCPrefix() const noexcept override
+    {
         const int H = modelColumns();
-        const int R = decl_.low_rank;
-        const int K = topKCount();
+        return !admission_.has_value() && !skip_hc_prefix_ &&
+               (decl_.binding != nullptr || decl_.apportioned_compute.has_value()) &&
+               (H > 0) && ((H % 32) == 0) &&
+               (decl_.low_rank > 0) &&
+               (decl_.read.output.tensor != nullptr);
+    }
 
-        auto addInput = [&](TensorBase *t, BufferId id, std::size_t elems) {
-            if (!t || t->native_type() != TensorType::FP32)
-                throw std::invalid_argument("CUDARetainedPrefillHCFFN input must be FP32");
-            if (std::none_of(inputs_.begin(), inputs_.end(), [&](const Port &port) { return port.tensor == t; }))
-                inputs_.push_back({t, id, elems * sizeof(float), {}});
-        };
-        auto addOutput = [&](TensorBase *t, BufferId id, std::size_t elems) {
-            if (!t || t->native_type() != TensorType::FP32)
-                throw std::invalid_argument("CUDARetainedPrefillHCFFN output must be FP32");
-            if (std::none_of(outputs_.begin(), outputs_.end(), [&](const Port &port) { return port.tensor == t; }))
-                outputs_.push_back({t, id, elems * sizeof(float), {}});
-        };
-
-        const std::size_t uM = static_cast<std::size_t>(M);
-        const std::size_t uH = static_cast<std::size_t>(H);
-        const std::size_t uR = static_cast<std::size_t>(R);
-        const std::size_t uK = static_cast<std::size_t>(K);
-
-        if (decl_.prev_write)
-        {
-            addInput(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, uM * 4u * uH);
-            addInput(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, uM * uH);
-            addInput(decl_.prev_write->gateLogits.tensor, decl_.prev_write->gateLogits.buffer, uM * 4u);
-            addOutput(decl_.prev_write->output.tensor, decl_.prev_write->output.buffer, uM * 4u * uH);
-        }
-        else
-        {
-            addInput(decl_.branch_norm.input.tensor, decl_.branch_norm.input.buffer, uM * 4u * uH);
-        }
-        addOutput(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, uM * 4u * uH);
-        if (decl_.injection)
-            addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, uM * 4u);
-        addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, uM * uR);
-        if (decl_.hc_up.hc_residual_down)
-            addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, uM * uR);
-        addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, uM * 4u * uH);
-        addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
-        addOutput(decl_.router.output_indices, decl_.router.output_indices_buffer_id, uM * uK);
-        addOutput(decl_.router.output_weights, decl_.router.output_weights_buffer_id, uM * uK);
-        if (decl_.binding)
-        {
-            const auto &p = decl_.binding->params;
-            addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
-            addOutput(dynamic_cast<TensorBase *>(p.output.tensor), p.output.id, uM * uH);
-            addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
-            addOutput(decl_.gate.combined_output, decl_.gate.combined_output_buffer_id, uM * uH);
-            weights_.push_back(decl_.gate.gate_inp);
-        }
-        else
-        {
-            const auto &c = *decl_.apportioned_compute;
-            addOutput(c.canonical_route_contributions, c.canonical_route_contributions_buffer_id, uM * uK * uH);
-            addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
-        }
-
-        weights_.push_back(const_cast<TensorBase *>(decl_.branch_norm.gain.tensor));
-        weights_.push_back(decl_.router.gate_weights);
+    void enableSkipHCPrefix() override
+    {
+        if (admission_)
+            throw std::logic_error("CUDARetainedPrefillHCFFN cannot enable skip_hc_prefix after capture admission");
+        if (skip_hc_prefix_)
+            return;
+        skip_hc_prefix_ = true;
+        rebuildPorts();
     }
 
     ComputeStageType type() const override
@@ -224,13 +205,16 @@ public:
         for (const auto &in : inputs_) contract.addInput(in.id);
         for (const auto &out : outputs_) contract.addOutput(out.id);
         for (auto *w : weights_) contract.addWeight(w);
-        if (decl_.injection)
-            contract.addPreparedWeight(const_cast<ITensor *>(decl_.injection->B),
-                decl_.injection->prepared_store, *decl_.injection->prepared_ref);
-        contract.addPreparedWeight(const_cast<ITensor *>(decl_.hc_down.B),
-            decl_.hc_down.prepared_store, *decl_.hc_down.prepared_ref);
-        contract.addPreparedWeight(const_cast<ITensor *>(decl_.hc_up.B),
-            decl_.hc_up.prepared_store, *decl_.hc_up.prepared_ref);
+        if (!skip_hc_prefix_)
+        {
+            if (decl_.injection)
+                contract.addPreparedWeight(const_cast<ITensor *>(decl_.injection->B),
+                    decl_.injection->prepared_store, *decl_.injection->prepared_ref);
+            contract.addPreparedWeight(const_cast<ITensor *>(decl_.hc_down.B),
+                decl_.hc_down.prepared_store, *decl_.hc_down.prepared_ref);
+            contract.addPreparedWeight(const_cast<ITensor *>(decl_.hc_up.B),
+                decl_.hc_up.prepared_store, *decl_.hc_up.prepared_ref);
+        }
         contract.addPreparedWeight(decl_.shared.gate_w, decl_.shared.prepared_store, *decl_.shared.prepared_ref_gate);
         contract.addPreparedWeight(decl_.shared.up_w, decl_.shared.prepared_store, *decl_.shared.prepared_ref_up);
         contract.addPreparedWeight(decl_.shared.down_w, decl_.shared.prepared_store, *decl_.shared.prepared_ref_down);
@@ -321,6 +305,7 @@ public:
         inv.shared_intermediate = decl_.shared.intermediate;
         inv.hc_eps = decl_.hc_eps;
         inv.norm_topk_prob = decl_.router.norm_topk_prob;
+        inv.skip_hc_prefix = skip_hc_prefix_;
 
         inv.has_previous_write = decl_.prev_write.has_value();
         if (decl_.prev_write)
@@ -759,6 +744,7 @@ public:
         mix(static_cast<std::uint64_t>(decl_.low_rank));
         mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
         mix(static_cast<std::uint64_t>(decl_.injection.has_value()));
+        mix(static_cast<std::uint64_t>(skip_hc_prefix_));
         if (admission_)
         {
             mix(static_cast<std::uint64_t>(admission_->shard));
@@ -849,7 +835,87 @@ private:
             throw std::logic_error("CUDARetainedPrefillHCFFN overlay binding storage invalid");
     }
 
+    void rebuildPorts()
+    {
+        inputs_.clear();
+        outputs_.clear();
+        weights_.clear();
+
+        const int M = rowsCount();
+        const int H = modelColumns();
+        const int R = decl_.low_rank;
+        const int K = topKCount();
+
+        auto addInput = [&](TensorBase *t, BufferId id, std::size_t elems) {
+            if (!t || t->native_type() != TensorType::FP32)
+                throw std::invalid_argument("CUDARetainedPrefillHCFFN input must be FP32");
+            if (std::none_of(inputs_.begin(), inputs_.end(), [&](const Port &port) { return port.tensor == t; }))
+                inputs_.push_back({t, id, elems * sizeof(float), {}});
+        };
+        auto addOutput = [&](TensorBase *t, BufferId id, std::size_t elems) {
+            if (!t || t->native_type() != TensorType::FP32)
+                throw std::invalid_argument("CUDARetainedPrefillHCFFN output must be FP32");
+            if (std::none_of(outputs_.begin(), outputs_.end(), [&](const Port &port) { return port.tensor == t; }))
+                outputs_.push_back({t, id, elems * sizeof(float), {}});
+        };
+
+        const std::size_t uM = static_cast<std::size_t>(M);
+        const std::size_t uH = static_cast<std::size_t>(H);
+        const std::size_t uR = static_cast<std::size_t>(R);
+        const std::size_t uK = static_cast<std::size_t>(K);
+
+        if (skip_hc_prefix_)
+        {
+            addInput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
+        }
+        else
+        {
+            if (decl_.prev_write)
+            {
+                addInput(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, uM * 4u * uH);
+                addInput(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, uM * uH);
+                addInput(decl_.prev_write->gateLogits.tensor, decl_.prev_write->gateLogits.buffer, uM * 4u);
+                addOutput(decl_.prev_write->output.tensor, decl_.prev_write->output.buffer, uM * 4u * uH);
+            }
+            else
+            {
+                addInput(decl_.branch_norm.input.tensor, decl_.branch_norm.input.buffer, uM * 4u * uH);
+            }
+            addOutput(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, uM * 4u * uH);
+            if (decl_.injection)
+                addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, uM * 4u);
+            addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, uM * uR);
+            if (decl_.hc_up.hc_residual_down)
+                addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, uM * uR);
+            addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, uM * 4u * uH);
+            addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
+            weights_.push_back(const_cast<TensorBase *>(decl_.branch_norm.gain.tensor));
+        }
+
+        addOutput(decl_.router.output_indices, decl_.router.output_indices_buffer_id, uM * uK);
+        addOutput(decl_.router.output_weights, decl_.router.output_weights_buffer_id, uM * uK);
+        if (decl_.binding)
+        {
+            const auto &p = decl_.binding->params;
+            addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
+            addOutput(dynamic_cast<TensorBase *>(p.output.tensor), p.output.id, uM * uH);
+            addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
+            addOutput(decl_.gate.combined_output, decl_.gate.combined_output_buffer_id, uM * uH);
+            weights_.push_back(decl_.gate.gate_inp);
+        }
+        else
+        {
+            const auto &c = *decl_.apportioned_compute;
+            addOutput(c.canonical_route_contributions, c.canonical_route_contributions_buffer_id, uM * uK * uH);
+            addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
+        }
+
+        weights_.push_back(decl_.router.gate_weights);
+    }
+
     CUDAPrefillHCFFNDeclaration decl_;
+    std::optional<PrefillHCPrefixDescriptor> hc_prefix_desc_;
+    bool skip_hc_prefix_ = false;
     std::vector<Port> inputs_;
     std::vector<Port> outputs_;
     std::vector<TensorBase *> weights_;

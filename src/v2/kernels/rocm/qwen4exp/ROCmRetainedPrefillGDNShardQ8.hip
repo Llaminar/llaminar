@@ -8,10 +8,14 @@
 
 namespace llaminar2::rocm::retained_prefill_gdn::detail
 {
-const void *getGDNKernelFnQ8(bool short_chunk) noexcept
+const void *getGDNKernelFnQ8(bool short_chunk, bool skip_hc) noexcept
 {
+    if (skip_hc)
+        return short_chunk
+            ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Only, true, true>)
+            : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Only, false, true>);
     return short_chunk
-        ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Only, true>)
-        : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Only, false>);
+        ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Only, true, false>)
+        : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Only, false, false>);
 }
 } // namespace llaminar2::rocm::retained_prefill_gdn::detail

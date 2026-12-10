@@ -456,6 +456,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         // Phase 1 + 2a: Optional HC attention write + HC FFN BranchRMSNorm + SingleQ8 + Injection + HC Down
         const bool use_fused_hc_up =
             !kCompat && (inv.hc_up.quantised.codebook_id == 19u) && (inv.ffn_norm_gain == nullptr) && ((inv.hidden & 31) == 0);
+        if (!inv.skip_hc_prefix)
         {
             auto *norm_codes  = reinterpret_cast<int8_t *>(sptr(0));
             auto *norm_scales = reinterpret_cast<float *>(sptr(1));
@@ -562,6 +563,8 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         {
             // Keep sptr(7..11) scoped tightly per sub-phase so ptxas never carries 10 pointer registers across
             // persistentFusedHCUpReadQ8 (preserves 0B spills across all shards under -rdc=true).
+            if (!inv.skip_hc_prefix)
+            {
             {
                 const int hc_dn_sk = static_cast<volatile int *>(sh.moe.loop_state)[7];
                 retained_prefill::phasePrefillHCDownSiluTwoTerm(
@@ -586,10 +589,6 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     inv_needs_ffn_sums() ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
                     cta_id, num_ctas);
                 grid_sync();
-                if (inv.shared_gate_inp != nullptr)
-                    retained_prefill::phasePrefillSharedGateDotOnly(
-                        live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp,
-                        reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas);
             }
             else
             {
@@ -630,6 +629,24 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     sh.norm_work.row);
                 grid_sync();
             }
+            }
+            else
+            {
+                retained_prefill::phasePrefillSkipHCQuantizeMixed<true>(
+                    sh.norm_work.red, live_rows, inv.hidden, inv.hc_mixed_out,
+                    inv.ffn_norm_gain != nullptr, inv.ffn_norm_gain, inv.ffn_eps,
+                    inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
+                    reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
+                    inv_needs_ffn_sums() ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
+                    use_fused_hc_up ? nullptr : inv.shared_gate_inp,
+                    use_fused_hc_up ? nullptr : reinterpret_cast<float *>(sptr(10)),
+                    cta_id, num_ctas);
+                grid_sync();
+            }
+            if (use_fused_hc_up && inv.shared_gate_inp != nullptr)
+                retained_prefill::phasePrefillSharedGateDotOnly(
+                    live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp,
+                    reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas);
 
             auto *ffn_codes     = reinterpret_cast<int8_t *>(sptr(7));
             auto *ffn_scales    = reinterpret_cast<float *>(sptr(8));

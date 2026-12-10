@@ -50,11 +50,11 @@ namespace detail
         IQ4Fast = 6,
     };
 
-    const void *getQSAPreKernelFnQ8(bool short_chunk) noexcept;
-    const void *getQSAPreKernelFnQ6(bool short_chunk) noexcept;
-    const void *getQSAPreKernelFnQ5(bool short_chunk) noexcept;
-    const void *getQSAPreKernelFnQ4(bool short_chunk) noexcept;
-    const void *getQSAPreKernelFnGen(bool short_chunk) noexcept;
+    const void *getQSAPreKernelFnQ8(bool short_chunk, bool skip_hc) noexcept;
+    const void *getQSAPreKernelFnQ6(bool short_chunk, bool skip_hc) noexcept;
+    const void *getQSAPreKernelFnQ5(bool short_chunk, bool skip_hc) noexcept;
+    const void *getQSAPreKernelFnQ4(bool short_chunk, bool skip_hc) noexcept;
+    const void *getQSAPreKernelFnGen(bool short_chunk, bool skip_hc) noexcept;
     const void *getQSAPostKernelFnQ8(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnQ6(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnQ5(bool short_chunk) noexcept;

@@ -22,6 +22,7 @@
 #include "kernels/qwen4exp/QwenSparseAttentionArithmetic.h"
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "collective/AllreducePrecisionPolicy.h"
+#include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 
 /**
  * @file DebugEnv.h
@@ -239,6 +240,26 @@ namespace llaminar2
             throw std::invalid_argument("LLAMINAR_LM_HEAD_SHADOW_SCREEN accepts 0 or 1");
         }();
         return enabled.value_or(qualified_default);
+    }
+
+    /**
+     * @brief Select QFN Sequence-Parallel HyperConnections mode (auto|on|off) via LLAMINAR_QFN_SP_HC.
+     * @return Parsed mode (defaults to Auto calibrated crossover).
+     * @throws std::invalid_argument For values outside {auto, on, 1, off, 0}.
+     */
+    inline Qwen4ExpSequenceParallelHCMode qfnSequenceParallelHCMode()
+    {
+        static const Qwen4ExpSequenceParallelHCMode mode = []() -> Qwen4ExpSequenceParallelHCMode {
+            const char *value = std::getenv("LLAMINAR_QFN_SP_HC");
+            if (!value || std::strcmp(value, "auto") == 0)
+                return Qwen4ExpSequenceParallelHCMode::Auto;
+            if (std::strcmp(value, "on") == 0 || std::strcmp(value, "1") == 0)
+                return Qwen4ExpSequenceParallelHCMode::On;
+            if (std::strcmp(value, "off") == 0 || std::strcmp(value, "0") == 0)
+                return Qwen4ExpSequenceParallelHCMode::Off;
+            throw std::invalid_argument("LLAMINAR_QFN_SP_HC accepts auto, on/1, or off/0");
+        }();
+        return mode;
     }
 
     /**

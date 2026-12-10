@@ -3391,6 +3391,43 @@ namespace
         }
     }
 
+    /** @brief Sequence-parallel HC entry: quantize already-allgathered FP32 `mixed_out` to SingleQ8 (0-ULP). */
+    __device__ __forceinline__ void phaseSkipHCPrefixQuantizeMixed(
+        const PrefillGDNInvocation &inv,
+        int live_rows,
+        int8_t *__restrict__ mixed_q8,
+        float *__restrict__ mixed_scales,
+        unsigned mixed_pad_bytes = 0u)
+    {
+        const int tid = freshTid();
+        const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
+        const int vh = H >> 2;
+        const int n_iters = (vh + kThreads - 1) / kThreads;
+        const std::size_t q8_mixed_stride = static_cast<std::size_t>(H) +
+            static_cast<std::size_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(mixed_pad_bytes)));
+
+        #pragma unroll 1
+        for (int row = static_cast<int>(blockIdx.x); row < live_rows; row += static_cast<int>(gridDim.x))
+        {
+            const std::size_t out_base = static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
+            const std::size_t q8_base = static_cast<std::size_t>(row) * q8_mixed_stride;
+            const auto *in4 = reinterpret_cast<const float4 *>(inv.mixed_out + out_base);
+            auto *q8_u32 = reinterpret_cast<std::uint32_t *>(mixed_q8 + q8_base);
+            float *sc_out = mixed_scales + (q8_base >> 5);
+
+            #pragma unroll 1
+            for (int it = 0; it < n_iters; ++it)
+            {
+                const int i = it * kThreads + tid;
+                if (i < vh)
+                {
+                    const float4 val = in4[i];
+                    quantizeFloat4Group8(val, q8_u32, sc_out, static_cast<std::size_t>(i), static_cast<std::size_t>(i >> 3));
+                }
+            }
+        }
+    }
+
     /**
      * @brief Fused vectorized causal ShortConv1d (k=4) + SiLU + in-register Q/K L2-norm compaction.
      *
@@ -4827,7 +4864,7 @@ namespace
     // =========================================================================
     // Complete Persistent Cooperative Per-Layer Pre-Attention Full GDN Kernel
     // =========================================================================
-    template <detail::GDNKernelMode Mode, bool ShortChunk>
+    template <detail::GDNKernelMode Mode, bool ShortChunk, bool SkipHC = false>
 #if defined(__GFX9__)
     __global__ __launch_bounds__(kThreads, (Mode == detail::GDNKernelMode::General) ? 2 : 3)
 #else
@@ -4845,6 +4882,22 @@ namespace
             return static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[idx];
         };
 
+        if constexpr (SkipHC)
+        {
+            constexpr bool kPadMixedQ8Skip = (!ShortChunk && Mode != detail::GDNKernelMode::General);
+            const unsigned skip_pad_blocks = (kPadMixedQ8Skip && inv.w_a.encoding != WeightEncoding::NativeQuantised &&
+                                              inv.w_b.encoding != WeightEncoding::NativeQuantised) ? 2u : 0u;
+            auto *skip_scratch = static_cast<std::uint8_t *>(inv.scratch);
+            phaseSkipHCPrefixQuantizeMixed(inv, live_rows,
+                reinterpret_cast<int8_t *>(skip_scratch + inv.scratch_off[kOffMixedQ8]),
+                reinterpret_cast<float *>(skip_scratch + inv.scratch_off[kOffMixedScales]),
+                skip_pad_blocks * 32u);
+            if constexpr (!ShortChunk && Mode != detail::GDNKernelMode::General)
+                resetDynTileCounter<0u>(inv.scratch, gridDim.x);
+            prefillGridSync<4u>(inv.scratch);
+        }
+        else
+        {
         // --- Phase 1: Optional previous HC write + BranchRMSNorm + SingleQ8(norm) + FP32 Injection partials ---
         auto *inj_partials = reinterpret_cast<float *>(sp(kOffInjPartials));
         auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.row_capacity) * 16u;
@@ -4950,6 +5003,7 @@ namespace
                 prefillGridSync<5u>(inv.scratch);
             }
         }
+        }
 
         // --- Phase 4: Fused GDN_Proj (QKV + Z + LDS-cached alpha/beta) with zero inter-GEMM barrier ---
         {
@@ -4971,6 +5025,9 @@ namespace
             const int qkv_tiles = mTiles * (qkv_bn64_short ? ((inv.w_qkv.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_qkv.n));
             const int z_tiles = mTiles * (z_bn64_short ? ((inv.w_z.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_z.n));
             GDNDecoder decoder = makeGDNDecoder(inv.iq_tables);
+            constexpr bool kPadMixedQ8P4 = (!ShortChunk && Mode != detail::GDNKernelMode::General);
+            const unsigned mixed_pad_blocks = (kPadMixedQ8P4 && inv.w_a.encoding != WeightEncoding::NativeQuantised &&
+                                               inv.w_b.encoding != WeightEncoding::NativeQuantised) ? 2u : 0u;
             const int mixed_bpr_stride = (inv.hidden >> 5) + static_cast<int>(mixed_pad_blocks);
             int p4_tile = static_cast<int>(blockIdx.x);
             if constexpr (kQkvCB == 19 && kZCB == 19)

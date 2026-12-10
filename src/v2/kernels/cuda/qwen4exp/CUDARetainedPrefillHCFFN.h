@@ -154,6 +154,8 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         bool ffn_norm_subtract_one = false;
 
         bool has_previous_write = false;
+        ///< Sequence-parallel HC mode: skip Phases 1..3b and quantize pre-mixed `hc_mixed_out` directly.
+        bool skip_hc_prefix = false;
         const float *prev_write_residual = nullptr;
         const float *prev_write_block = nullptr;
         const float *prev_write_gates = nullptr;

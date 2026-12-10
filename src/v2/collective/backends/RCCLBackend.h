@@ -382,6 +382,27 @@ namespace llaminar2
             int device_idx,
             void *stream) override;
         bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept override;
+        bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept override;
+        bool exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept override;
+        bool peerPushReduceScatterRowsSingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool peerPushAllGatherRowsFP32SingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
         bool broadcastPackedSingleDeviceOnStream(
             const PeerPushPackedBroadcastPacket &packet,
             int root,

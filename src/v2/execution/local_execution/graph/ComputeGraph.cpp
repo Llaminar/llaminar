@@ -606,6 +606,123 @@ namespace llaminar2
         return *this;
     }
 
+    ComputeGraph &ComputeGraph::replaceNodeStage(
+        const std::string &node_name,
+        std::unique_ptr<IComputeStage> replacement)
+    {
+        if (!fast_schedule_.empty() || native_transaction_capture_contract_ ||
+            participant_source_plan_ || !participant_source_variants_.empty())
+            throw std::invalid_argument("replaceNodeStage requires cold unsealed graph construction");
+        auto *node = getNode(node_name);
+        if (!node || !replacement || replacement->device() != node->device ||
+            node->completed || node->weights_cohered)
+            throw std::invalid_argument("replaceNodeStage requires existing cold node with matching device: " + node_name);
+        node->stage = std::move(replacement);
+        noteTopologyMutation();
+        return *this;
+    }
+
+    ComputeGraph &ComputeGraph::redirectDependency(
+        const std::string &consumer,
+        const std::string &old_producer,
+        const std::string &new_producer)
+    {
+        if (!fast_schedule_.empty() || native_transaction_capture_contract_ ||
+            participant_source_plan_ || !participant_source_variants_.empty())
+            throw std::invalid_argument("redirectDependency requires cold unsealed graph construction");
+        auto *cons = getNode(consumer);
+        if (!cons || !getNode(old_producer) || !getNode(new_producer) || consumer == new_producer)
+            throw std::invalid_argument("redirectDependency invalid endpoints");
+        if (old_producer == new_producer)
+            return *this;
+        if (hasPath(consumer, new_producer))
+            throw std::invalid_argument("redirectDependency would introduce a cycle");
+        if (cons->dependency_kinds.size() < cons->dependencies.size())
+            cons->dependency_kinds.resize(cons->dependencies.size(), GraphDependencyKind::DataFlow);
+        auto it = std::find(cons->dependencies.begin(), cons->dependencies.end(), old_producer);
+        if (it == cons->dependencies.end())
+            throw std::invalid_argument("redirectDependency old_producer is not a dependency of consumer");
+        const auto idx = static_cast<std::size_t>(std::distance(cons->dependencies.begin(), it));
+        const bool already_has_new =
+            std::find(cons->dependencies.begin(), cons->dependencies.end(), new_producer) != cons->dependencies.end();
+        if (already_has_new)
+        {
+            cons->dependencies.erase(it);
+            cons->dependency_kinds.erase(cons->dependency_kinds.begin() + static_cast<std::ptrdiff_t>(idx));
+        }
+        else
+        {
+            *it = new_producer;
+        }
+        noteTopologyMutation();
+        return *this;
+    }
+
+    ComputeGraph &ComputeGraph::removeNodeAndBypass(const std::string &node_name)
+    {
+        if (!fast_schedule_.empty() || native_transaction_capture_contract_ ||
+            participant_source_plan_ || !participant_source_variants_.empty())
+            throw std::invalid_argument("removeNodeAndBypass requires cold unsealed graph construction");
+        const auto it = node_index_.find(node_name);
+        if (it == node_index_.end())
+            throw std::invalid_argument("removeNodeAndBypass node not found: " + node_name);
+        const auto *target = nodes_[it->second].get();
+        if (!target || target->completed || target->weights_cohered || target->is_final_output ||
+            target->graph_capture_wave || target->heterogeneous_ticket_unit_contract ||
+            node_name == terminal_node_)
+            throw std::invalid_argument("removeNodeAndBypass cannot remove live, terminal, or wave-annotated node: " + node_name);
+        if (read_ahead_branch_)
+        {
+            const auto &b = *read_ahead_branch_;
+            if (node_name == b.fork_node || node_name == b.producer_node ||
+                node_name == b.consume_node || node_name == b.join_node)
+                throw std::invalid_argument("removeNodeAndBypass cannot remove read-ahead frontier node: " + node_name);
+        }
+        if (participant_auxiliary_range_)
+        {
+            const auto &r = *participant_auxiliary_range_;
+            if (node_name == r.probe_ready || node_name == r.ready_publication ||
+                node_name == r.main_read || node_name == r.retirement ||
+                std::find(r.nodes.begin(), r.nodes.end(), node_name) != r.nodes.end())
+                throw std::invalid_argument("removeNodeAndBypass cannot remove auxiliary frontier node: " + node_name);
+        }
+
+        const auto preds = target->dependencies;
+        auto pred_kinds = target->dependency_kinds;
+        if (pred_kinds.size() < preds.size())
+            pred_kinds.resize(preds.size(), GraphDependencyKind::DataFlow);
+
+        for (auto &n : nodes_)
+        {
+            if (!n || n->name == node_name)
+                continue;
+            if (n->dependency_kinds.size() < n->dependencies.size())
+                n->dependency_kinds.resize(n->dependencies.size(), GraphDependencyKind::DataFlow);
+            auto dep_it = std::find(n->dependencies.begin(), n->dependencies.end(), node_name);
+            if (dep_it == n->dependencies.end())
+                continue;
+            const auto idx = static_cast<std::size_t>(std::distance(n->dependencies.begin(), dep_it));
+            n->dependencies.erase(dep_it);
+            n->dependency_kinds.erase(n->dependency_kinds.begin() + static_cast<std::ptrdiff_t>(idx));
+            for (std::size_t p = 0; p < preds.size(); ++p)
+            {
+                if (preds[p] != n->name &&
+                    std::find(n->dependencies.begin(), n->dependencies.end(), preds[p]) == n->dependencies.end())
+                {
+                    n->dependencies.push_back(preds[p]);
+                    n->dependency_kinds.push_back(pred_kinds[p]);
+                }
+            }
+        }
+
+        nodes_.erase(nodes_.begin() + static_cast<std::ptrdiff_t>(it->second));
+        node_index_.clear();
+        for (std::size_t i = 0; i < nodes_.size(); ++i)
+            node_index_[nodes_[i]->name] = i;
+        noteTopologyMutation();
+        return *this;
+    }
+
     ComputeGraph &ComputeGraph::addDependency(const std::string &node_name,
                                               const std::string &depends_on)
     {

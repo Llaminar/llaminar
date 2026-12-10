@@ -14,6 +14,7 @@
 #include "execution/compute_stages/stages/QKNormStage.h"
 #include "execution/compute_stages/stages/RoPEStage.h"
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
+#include "execution/compute_stages/stages/qwen4exp/PrefillSPHCContract.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.h"
@@ -203,12 +204,46 @@ namespace
         bool terminal_row_only = false;
     };
 
-    class RetainedCUDAPrefillQSAPreStage final : public IComputeStage, public IWorkspaceConsumer
+    class RetainedCUDAPrefillQSAPreStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
     {
     public:
         explicit RetainedCUDAPrefillQSAPreStage(PrefillQSAPreDecl decl)
             : IComputeStage(decl.device), decl_(std::move(decl))
         {
+            hc_prefix_desc_ = PrefillHCPrefixDescriptor{
+                .site_kind = PrefillSPHCSiteKind::QSA,
+                .device = decl_.device,
+                .row_capacity = decl_.row_capacity,
+                .hidden = decl_.hidden,
+                .low_rank = decl_.low_rank,
+                .hc_eps = decl_.hc_eps,
+                .hc_rows = decl_.hc_rows,
+                .prev_write = decl_.prev_write,
+                .branch_norm = decl_.branch_norm,
+                .injection = decl_.injection,
+                .hc_down = decl_.hc_down,
+                .hc_up = decl_.hc_up,
+                .read = decl_.read,
+                .iq4nl_hc_fast = false,
+            };
+            rebuildPorts();
+        }
+
+        const PrefillHCPrefixDescriptor &hcPrefixDescriptor() const noexcept override { return *hc_prefix_desc_; }
+        bool canSkipHCPrefix() const noexcept override { return !admission_.has_value() && !skip_hc_prefix_; }
+        void enableSkipHCPrefix() override
+        {
+            require(!admission_.has_value() && !skip_hc_prefix_,
+                "RetainedCUDAPrefillQSAPre skip_hc_prefix must be enabled cold once");
+            skip_hc_prefix_ = true;
+            rebuildPorts();
+        }
+
+        void rebuildPorts()
+        {
+            inputs_.clear();
+            outputs_.clear();
+            weights_.clear();
             const std::size_t uM = static_cast<std::size_t>(decl_.row_capacity);
             const std::size_t uH = static_cast<std::size_t>(decl_.hidden);
             const std::size_t uR = static_cast<std::size_t>(decl_.low_rank);
@@ -224,7 +259,11 @@ namespace
                 outputs_.push_back({t, id, off, bytes, {}});
             };
 
-            if (decl_.prev_write)
+            if (skip_hc_prefix_)
+            {
+                addIn(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
+            }
+            else if (decl_.prev_write)
             {
                 addIn(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, 0, uM * 4u * uH * sizeof(float));
                 addIn(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, 0, uM * uH * sizeof(float));
@@ -248,14 +287,17 @@ namespace
                     addIn(b->tensor, b->buffer, b->byteOffset, uM * sizeof(std::int32_t));
             }
 
-            addOut(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, 0, uM * 4u * uH * sizeof(float));
-            if (decl_.injection)
-                addOut(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, 0, uM * 4u * sizeof(float));
-            addOut(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, 0, uM * uR * sizeof(float));
-            if (decl_.hc_up.hc_residual_down)
-                addOut(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, 0, uM * uR * sizeof(float));
-            addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
-            addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
+            if (!skip_hc_prefix_)
+            {
+                addOut(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, 0, uM * 4u * uH * sizeof(float));
+                if (decl_.injection)
+                    addOut(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, 0, uM * 4u * sizeof(float));
+                addOut(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, 0, uM * uR * sizeof(float));
+                if (decl_.hc_up.hc_residual_down)
+                    addOut(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, 0, uM * uR * sizeof(float));
+                addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
+                addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
+            }
 
             idx_q_ = outputs_.size();
             addOut(dynamic_cast<TensorBase *>(decl_.split.output_q), *decl_.split.output_q_buffer_id, 0, uM * q_elems * sizeof(float));
@@ -428,6 +470,7 @@ namespace
             inv.hidden = H;
             inv.low_rank = R;
             inv.hc_eps = decl_.hc_eps;
+            inv.skip_hc_prefix = skip_hc_prefix_;
 
             inv.has_previous_write = decl_.prev_write.has_value();
             if (decl_.prev_write)
@@ -554,6 +597,7 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
             mix(static_cast<std::uint64_t>(decl_.query_proj.has_value()));
             mix(static_cast<std::uint64_t>(decl_.terminal_row_only));
+            mix(static_cast<std::uint64_t>(skip_hc_prefix_));
             mix(reinterpret_cast<std::uintptr_t>(decl_.rope.position_ids_device));
             if (admission_)
             {
@@ -598,6 +642,8 @@ namespace
         }
 
         PrefillQSAPreDecl decl_;
+        std::optional<PrefillHCPrefixDescriptor> hc_prefix_desc_;
+        bool skip_hc_prefix_ = false;
         std::vector<BufferLeaseSlot> inputs_;
         std::vector<BufferLeaseSlot> outputs_;
         std::vector<TensorBase *> weights_;

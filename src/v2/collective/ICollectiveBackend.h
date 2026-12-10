@@ -1494,6 +1494,56 @@ namespace llaminar2
          */
         virtual bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept { return false; }
 
+        /** @brief Whether row-sharded PeerPush collectives (RS/AG/LastRow) are ready on this communicator. */
+        virtual bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept { return false; }
+
+        /** @brief Export the immutable PeerPush binding for fused in-megakernel SP-HC collectives. */
+        virtual bool exportPeerPushBinding(int /*device_idx*/, struct PeerPushBinding & /*out_binding*/) const noexcept
+        {
+            return false;
+        }
+
+        /** @brief Enqueue rank-ordered FP32 or FP32-via-FP16 row-sharded ReduceScatter on one stream. */
+        virtual bool peerPushReduceScatterRowsSingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+            (void)via_fp16; (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /** @brief Enqueue bit-exact uint32 contiguous row-sharded AllGather on one stream. */
+        virtual bool peerPushAllGatherRowsFP32SingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+            (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /** @brief Enqueue bit-exact dynamic-owner broadcast of global row `(live - 1)` on one stream. */
+        virtual bool peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)trunk_shard; (void)trunk_row0; (void)trunk_cols; (void)gates_shard;
+            (void)gates_row0; (void)gate_cols; (void)live_rows; (void)rows;
+            (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
         /**
          * @brief Broadcast up to 8 small 32-bit fields in one direct-P2P kernel launch.
          *

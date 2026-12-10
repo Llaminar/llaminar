@@ -18,6 +18,7 @@
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/GatedRMSNormStage.h"
 #include "execution/compute_stages/stages/ShortConv1dStage.h"
+#include "execution/compute_stages/stages/qwen4exp/PrefillSPHCContract.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -169,7 +170,7 @@ namespace
         GEMMStage::Params out_proj;
     };
 
-    class RetainedCUDAPrefillGDNStage final : public IComputeStage, public IWorkspaceConsumer
+    class RetainedCUDAPrefillGDNStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
     {
     public:
         explicit RetainedCUDAPrefillGDNStage(PrefillGDNDeclaration decl)
@@ -180,6 +181,40 @@ namespace
                 decl_.low_rank > 0 && (decl_.low_rank % 32) == 0,
                 "RetainedCUDAPrefillGDN requires valid CUDA prefill geometry");
 
+            hc_prefix_desc_ = PrefillHCPrefixDescriptor{
+                .site_kind = PrefillSPHCSiteKind::GDN,
+                .device = decl_.device,
+                .row_capacity = decl_.row_capacity,
+                .hidden = decl_.hidden,
+                .low_rank = decl_.low_rank,
+                .hc_eps = decl_.hc_eps,
+                .hc_rows = decl_.hc_rows,
+                .prev_write = decl_.prev_write,
+                .branch_norm = decl_.branch_norm,
+                .injection = decl_.injection,
+                .hc_down = decl_.hc_down,
+                .hc_up = decl_.hc_up,
+                .read = decl_.read,
+                .iq4nl_hc_fast = false,
+            };
+            rebuildPorts();
+        }
+
+        const PrefillHCPrefixDescriptor &hcPrefixDescriptor() const noexcept override { return *hc_prefix_desc_; }
+        bool canSkipHCPrefix() const noexcept override { return !admission_.has_value() && !skip_hc_prefix_; }
+        void enableSkipHCPrefix() override
+        {
+            require(!admission_.has_value() && !skip_hc_prefix_,
+                "RetainedCUDAPrefillGDN skip_hc_prefix must be enabled cold once");
+            skip_hc_prefix_ = true;
+            rebuildPorts();
+        }
+
+        void rebuildPorts()
+        {
+            inputs_.clear();
+            outputs_.clear();
+            weights_.clear();
             auto addInput = [&](TensorBase *t, BufferId id, std::size_t elems) {
                 require(t && t->native_type() == TensorType::FP32, "RetainedCUDAPrefillGDN input must be FP32");
                 if (std::none_of(inputs_.begin(), inputs_.end(), [&](const Port &p) { return p.tensor == t; }))
@@ -195,25 +230,32 @@ namespace
             const std::size_t H = static_cast<std::size_t>(decl_.hidden);
             const std::size_t R = static_cast<std::size_t>(decl_.low_rank);
 
-            if (decl_.prev_write)
+            if (skip_hc_prefix_)
             {
-                addInput(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, M * 4u * H);
-                addInput(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, M * H);
-                addInput(decl_.prev_write->gateLogits.tensor, decl_.prev_write->gateLogits.buffer, M * 4u);
-                addOutput(decl_.prev_write->output.tensor, decl_.prev_write->output.buffer, M * 4u * H);
+                addInput(decl_.read.output.tensor, decl_.read.output.buffer, M * H);
             }
             else
             {
-                addInput(decl_.branch_norm.input.tensor, decl_.branch_norm.input.buffer, M * 4u * H);
+                if (decl_.prev_write)
+                {
+                    addInput(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, M * 4u * H);
+                    addInput(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, M * H);
+                    addInput(decl_.prev_write->gateLogits.tensor, decl_.prev_write->gateLogits.buffer, M * 4u);
+                    addOutput(decl_.prev_write->output.tensor, decl_.prev_write->output.buffer, M * 4u * H);
+                }
+                else
+                {
+                    addInput(decl_.branch_norm.input.tensor, decl_.branch_norm.input.buffer, M * 4u * H);
+                }
+                addOutput(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, M * 4u * H);
+                if (decl_.injection)
+                    addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, M * 4u);
+                addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, M * R);
+                if (decl_.hc_up.hc_residual_down)
+                    addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, M * R);
+                addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, M * 4u * H);
+                addOutput(decl_.read.output.tensor, decl_.read.output.buffer, M * H);
             }
-            addOutput(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, M * 4u * H);
-            if (decl_.injection)
-                addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, M * 4u);
-            addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, M * R);
-            if (decl_.hc_up.hc_residual_down)
-                addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, M * R);
-            addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, M * 4u * H);
-            addOutput(decl_.read.output.tensor, decl_.read.output.buffer, M * H);
 
             addOutput(dynamic_cast<TensorBase *>(decl_.gdn_proj.output_qkv), *decl_.gdn_proj.output_qkv_buffer_id,
                 M * static_cast<std::size_t>(decl_.gdn_proj.n_qkv));
@@ -387,6 +429,7 @@ namespace
             inv.hidden = decl_.hidden;
             inv.low_rank = decl_.low_rank;
             inv.hc_eps = decl_.hc_eps;
+            inv.skip_hc_prefix = skip_hc_prefix_;
 
             if (decl_.prev_write)
             {
@@ -510,6 +553,7 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.rec.n_heads));
             mix(decl_.prev_write.has_value() ? 1ull : 0ull);
             mix(decl_.injection.has_value() ? 1ull : 0ull);
+            mix(skip_hc_prefix_ ? 1ull : 0ull);
             if (admission_)
             {
                 validateStorage(stream_);
@@ -587,6 +631,8 @@ namespace
         }
 
         PrefillGDNDeclaration decl_;
+        std::optional<PrefillHCPrefixDescriptor> hc_prefix_desc_;
+        bool skip_hc_prefix_ = false;
         std::vector<Port> inputs_;
         std::vector<Port> outputs_;
         std::vector<ITensor *> weights_;

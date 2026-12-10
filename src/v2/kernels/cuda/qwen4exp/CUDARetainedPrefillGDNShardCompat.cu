@@ -6,8 +6,10 @@
 
 namespace llaminar2::cuda::retained_prefill_gdn::detail
 {
-    const void *lookupPrefillGDNShardCompatEntry() noexcept
+    const void *lookupPrefillGDNShardCompatEntry(bool skip_hc) noexcept
     {
-        return reinterpret_cast<const void *>(&cudaRetainedPrefillGDNKernel<PrefillGDNCodebookMode::GeneralCompat>);
+        return skip_hc
+            ? reinterpret_cast<const void *>(&cudaRetainedPrefillGDNKernel<PrefillGDNCodebookMode::GeneralCompat, true>)
+            : reinterpret_cast<const void *>(&cudaRetainedPrefillGDNKernel<PrefillGDNCodebookMode::GeneralCompat, false>);
     }
 } // namespace llaminar2::cuda::retained_prefill_gdn::detail

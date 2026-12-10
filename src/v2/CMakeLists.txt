@@ -441,6 +441,7 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDAVectorAddKernels.cu      # Vector add kernels (for collective reductions)
         kernels/cuda/ops/CUDATPRankOrderedReductionKernels.cu # Batch-invariant rank-ordered TP sums
         kernels/cuda/ops/CUDAPeerPushReductionKernels.cu # Register-resident CUDA direct P2P reductions & streaming broadcasts
+        kernels/cuda/ops/CUDAPeerPushRowShardedKernels.cu # Row-sharded CUDA PeerPush RS/AG/LastRow for Sequence-Parallel HC
         kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K + Logit penalty kernels for GPU-side sampling
         kernels/cuda/ops/CUDASamplingSpeculativeKernels.cu # Speculative verify + processed-logit sampling kernels
         kernels/cuda/ops/CUDASamplingGenerationControlKernels.cu # Device generation control, commit boundary, MTP penalties
@@ -491,6 +492,8 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillSPHCShardCompat.cu
         kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
@@ -851,6 +854,7 @@ if(HAVE_ROCM)
         kernels/rocm/attention/ROCmQwen4ExpPLERetained.hip
         kernels/rocm/attention/ROCmQwen4ExpBranchConcat.hip
         kernels/rocm/ops/ROCmPeerPushReductionKernels.hip # Lossless small-payload direct peer reduction
+        kernels/rocm/ops/ROCmPeerPushRowShardedKernels.hip # Row-sharded ROCm PeerPush RS/AG/LastRow for Sequence-Parallel HC
         kernels/rocm/ops/ROCmTPRankOrderedReductionKernels.hip # Batch-invariant rank-ordered TP sums
         # MoE (Mixture of Experts) kernels
         kernels/rocm/moe/ROCmRouterQ8Prefill.hip             # Native gfx1100 exact router tiles
@@ -907,6 +911,8 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB2.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ1.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHC.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1a.hip
@@ -1737,6 +1743,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierMTPInputMixStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmQSAAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCROCmBridge.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCCUDABridge.cpp
+    execution/compute_stages/stages/qwen4exp/TPSequenceParallelHCCollectiveStages.cpp
     execution/compute_stages/stages/ShortConv1dStage.cpp
     execution/compute_stages/stages/GDNRecurrenceStage.cpp
     execution/compute_stages/stages/GDNLiveStateAllGatherStage.cpp

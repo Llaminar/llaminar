@@ -10,20 +10,26 @@
 
 namespace llaminar2::rocm::retained_prefill_gdn::detail
 {
-const void *getGDNKernelFnQ6Out(PrefillGDNCodebookMode mode, bool short_chunk) noexcept
+const void *getGDNKernelFnQ6Out(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept
 {
     if (mode == PrefillGDNCodebookMode::Q6_Q6)
-        return short_chunk
-            ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q6_Q6, true>)
-            : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q6_Q6, false>);
+        return skip_hc
+            ? (short_chunk ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q6_Q6, true, true>)
+                           : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q6_Q6, false, true>))
+            : (short_chunk ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q6_Q6, true, false>)
+                           : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q6_Q6, false, false>));
     if (mode == PrefillGDNCodebookMode::Q8_Q6)
-        return short_chunk
-            ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8_Q6, true>)
-            : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8_Q6, false>);
+        return skip_hc
+            ? (short_chunk ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8_Q6, true, true>)
+                           : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8_Q6, false, true>))
+            : (short_chunk ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8_Q6, true, false>)
+                           : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8_Q6, false, false>));
     if (mode == PrefillGDNCodebookMode::Q8Q6_Q8)
-        return short_chunk
-            ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Q6_Q8, true>)
-            : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Q6_Q8, false>);
+        return skip_hc
+            ? (short_chunk ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Q6_Q8, true, true>)
+                           : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Q6_Q8, false, true>))
+            : (short_chunk ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Q6_Q8, true, false>)
+                           : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8Q6_Q8, false, false>));
     return nullptr;
 }
 } // namespace llaminar2::rocm::retained_prefill_gdn::detail

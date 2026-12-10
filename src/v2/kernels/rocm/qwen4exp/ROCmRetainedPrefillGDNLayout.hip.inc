@@ -60,13 +60,13 @@ namespace detail
         Q8Q6_Q8 = 12,
     };
 
-    const void *getGDNKernelFnQ8(bool short_chunk) noexcept;
-    const void *getGDNKernelFnQ6(bool short_chunk) noexcept;
-    const void *getGDNKernelFnQ6Out(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
-    const void *getGDNKernelFnQ5(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
-    const void *getGDNKernelFnQ65(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
-    const void *getGDNKernelFnQ4(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
-    const void *getGDNKernelFnGen(bool short_chunk) noexcept;
+    const void *getGDNKernelFnQ8(bool short_chunk, bool skip_hc) noexcept;
+    const void *getGDNKernelFnQ6(bool short_chunk, bool skip_hc) noexcept;
+    const void *getGDNKernelFnQ6Out(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept;
+    const void *getGDNKernelFnQ5(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept;
+    const void *getGDNKernelFnQ65(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept;
+    const void *getGDNKernelFnQ4(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept;
+    const void *getGDNKernelFnGen(bool short_chunk, bool skip_hc) noexcept;
 } // namespace detail
 
 namespace

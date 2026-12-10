@@ -81,7 +81,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
     /**
      * @brief Resident cooperative sm_86 QSA Pre-Attention Prefill megakernel (1 launch per QSA layer).
      */
-    template <PrefillQSAPreCodebookMode Mode>
+    template <PrefillQSAPreCodebookMode Mode, bool kSkipHC = false>
     __global__ __launch_bounds__(256, Mode == PrefillQSAPreCodebookMode::GeneralCompat ? 1 : 2)
     void cudaRetainedPrefillQSAPreKernel(const __grid_constant__ PrefillQSAPreInvocation inv)
     {
@@ -144,6 +144,8 @@ namespace llaminar2::cuda::retained_prefill_qsa
             return reinterpret_cast<unsigned char *>(s_scratch_addr) + inv.scratch_off[idx];
         };
 
+        if constexpr (!kSkipHC)
+        {
         // Phase 1 + 2a: Optional HC Write + BranchRMSNorm + SingleQ8 + Injection + HC Down
         {
             auto *norm_codes  = reinterpret_cast<int8_t *>(sptr(0));
@@ -240,6 +242,18 @@ namespace llaminar2::cuda::retained_prefill_qsa
                     nullptr, nullptr, cta_id, num_ctas);
                 grid_sync();
             }
+        }
+        }
+        else
+        {
+            retained_prefill::phasePrefillSkipHCQuantizeMixed<false>(
+                nullptr, live_rows, inv.hidden, inv.mixed_out,
+                false, nullptr, 0.0f, false, nullptr,
+                reinterpret_cast<int8_t *>(sptr(7)),
+                reinterpret_cast<float *>(sptr(8)),
+                kCompat ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
+                nullptr, nullptr, cta_id, num_ctas);
+            grid_sync();
         }
 
         // Phase 4: Wq/Wk/Wv + qsa_key + optional qsa_query on canonical 328 TOPS Q8_0 IMMA

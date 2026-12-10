@@ -1800,7 +1800,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
      * Compiled at 3 CTAs/SM (`246` resident CTAs on RTX 3090) for specialized modes and
      * 2 CTAs/SM for `GeneralCompat`, strictly `0B` register spills.
      */
-    template <PrefillGDNCodebookMode Mode>
+    template <PrefillGDNCodebookMode Mode, bool kSkipHC = false>
     __global__ __launch_bounds__(256, Mode == PrefillGDNCodebookMode::GeneralCompat ? 1 : 2)
     void cudaRetainedPrefillGDNKernel(const __grid_constant__ PrefillGDNInvocation inv)
     {
@@ -1851,6 +1851,8 @@ namespace llaminar2::cuda::retained_prefill_gdn
             return reinterpret_cast<unsigned char *>(s_scratch_addr) + inv.scratch_off[idx];
         };
 
+        if constexpr (!kSkipHC)
+        {
         // Phase 1: Optional previous HC Write + BranchRMSNorm(4H) + SingleQ8 + Injection
         {
             retained_prefill::phasePrefillHCWriteNormQ8(
@@ -1956,6 +1958,18 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     nullptr, nullptr, cta_id, num_ctas);
                 grid_sync();
             }
+        }
+        }
+        else
+        {
+            retained_prefill::phasePrefillSkipHCQuantizeMixed<false>(
+                nullptr, live_rows, inv.hidden, inv.mixed_out,
+                false, nullptr, 0.0f, false, nullptr,
+                reinterpret_cast<int8_t *>(sptr(7)),
+                reinterpret_cast<float *>(sptr(8)),
+                kCompat ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
+                nullptr, nullptr, cta_id, num_ctas);
+            grid_sync();
         }
 
         // Phase 4: QKV + parallel (Z || Alpha || Beta) on canonical 328 TOPS Q8_0 IMMA

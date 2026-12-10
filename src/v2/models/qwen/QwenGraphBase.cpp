@@ -2945,6 +2945,7 @@ namespace llaminar2
             device);
         prev_node = maybeAddMTPMainTerminalLogitsPublication(graph, input, prev_node,
             device, use_column_parallel, lm_layout.compute_all_positions);
+        postForwardGraphComposition(graph, input, device, 0, config_.n_layers);
         sealInferenceTransactionGraph(graph, prev_node);
 
         // Preserve original graph semantic output for immediate scalar/batch sampling.
@@ -3424,6 +3425,7 @@ namespace llaminar2
         LOG_DEBUG("[QwenGraphBase] Built partial forward graph with "
                   << graph.size() << " nodes for layers [" << first_layer << ", " << last_layer << ")");
 
+        postForwardGraphComposition(graph, input, device, first_layer, last_layer);
         invocation_prefix->requireConsumed();
         return graph;
     }

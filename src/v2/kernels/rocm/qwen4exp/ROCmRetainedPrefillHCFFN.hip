@@ -26,7 +26,7 @@ const void *prefillHCFFNShardIQcFunction(
 const void *prefillHCFFNShardQ6Function(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardIQdFunction(
-    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask, bool skip_hc) noexcept;
 const void *prefillHCFFNShardIQ2Function(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardHomA1Function(
@@ -147,7 +147,7 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
          !invocation.runtime_layer))
         return hipErrorInvalidValue;
 
-    if (invocation.has_previous_write &&
+    if (!invocation.skip_hc_prefix && invocation.has_previous_write &&
         (!invocation.prev_write_residual || !invocation.prev_write_block || !invocation.prev_write_gates))
         return hipErrorInvalidValue;
 
@@ -209,6 +209,11 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
         return hipErrorInvalidValue;
 
     PrefillHCFFNInvocation sealed = invocation;
+    if (sealed.skip_hc_prefix)
+    {
+        // PeerPushAllGatherRowsFP32 delivers FP32 hc_mixed_out; FP16 router packs half2 on the fly (0-ULP).
+        sealed.hc_mixed_internal_fp16 = false;
+    }
     sealed.scratch_off[kOffCtrl] = static_cast<std::uint32_t>(L.ctrl_off);
     sealed.scratch_off[kOffMixedQ8] = static_cast<std::uint32_t>(L.mixed_q8_off);
     sealed.scratch_off[kOffMixedScales] = static_cast<std::uint32_t>(L.mixed_scales_off);
@@ -275,7 +280,7 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
         fn = prefillHCFFNShardQ6Function(short_chunk, gu_mask, dn_mask);
         break;
     case PrefillHCFFNCodebookShard::ShardIQd:
-        fn = prefillHCFFNShardIQdFunction(short_chunk, gu_mask, dn_mask);
+        fn = prefillHCFFNShardIQdFunction(short_chunk, gu_mask, dn_mask, sealed.skip_hc_prefix);
         break;
     case PrefillHCFFNCodebookShard::ShardIQ2:
         fn = prefillHCFFNShardIQ2Function(short_chunk, gu_mask, dn_mask);

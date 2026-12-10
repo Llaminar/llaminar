@@ -295,6 +295,43 @@ namespace llaminar2
         unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
 
     /**
+     * @brief Enqueue one ROCm rank-ordered FP32 row-sharded ReduceScatter (0-ULP vs PeerPushFP32).
+     *
+     * Partitions `[0, live)` contiguously across `P` ranks with `chunk = ceil(live / P)`.
+     * Rank `r` receives exact ascending rank-order `0..P-1` sums for rows
+     * `[min(live, r*chunk), min(live, (r+1)*chunk))` stored contiguously at `output[0..r_count)`.
+     */
+    bool launchROCmPeerPushReduceScatterRowsFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one ROCm rank-ordered FP32->FP16->FP32 row-sharded ReduceScatter (0-ULP vs PeerPushFP32ViaFP16).
+     */
+    bool launchROCmPeerPushReduceScatterRowsFP32ViaFP16(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one ROCm bit-exact uint32 contiguous row-sharded AllGather (`local[r_count, cols] -> global[live, cols]`).
+     */
+    bool launchROCmPeerPushAllGatherRowsFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one ROCm bit-exact broadcast of global row `(live - 1)` from its dynamic owner rank to all ranks.
+     *
+     * Copies `trunk_shard[local_last, 0..trunk_cols)` -> `trunk_row0[0..trunk_cols)` and
+     * optional `gates_shard[local_last, 0..gate_cols)` -> `gates_row0[0..gate_cols)`.
+     */
+    bool launchROCmPeerPushBroadcastLastRowFP32(const PeerPushBinding &binding,
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
      * @brief Query the CUDA direct peer-push kernel's cold simultaneous block capacity on the current GPU.
      * @param capacity Host result; not an execution-state observation.
      * @return False on runtime/property failure. Never called during capture or replay.
@@ -347,5 +384,27 @@ namespace llaminar2
      */
     bool launchCUDAPeerPushAllGatherFP32(const PeerPushBinding &binding, const float *input, float *output,
         const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /** @brief Enqueue one CUDA rank-ordered FP32 row-sharded ReduceScatter (0-ULP vs CUDAPeerPushFP32). */
+    bool launchCUDAPeerPushReduceScatterRowsFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /** @brief Enqueue one CUDA rank-ordered FP32->FP16->FP32 row-sharded ReduceScatter (0-ULP vs CUDAPeerPushFP32ViaFP16). */
+    bool launchCUDAPeerPushReduceScatterRowsFP32ViaFP16(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /** @brief Enqueue one CUDA bit-exact uint32 contiguous row-sharded AllGather (`local[r_count, cols] -> global[live, cols]`). */
+    bool launchCUDAPeerPushAllGatherRowsFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /** @brief Enqueue one CUDA bit-exact broadcast of global row `(live - 1)` from its dynamic owner rank to all ranks. */
+    bool launchCUDAPeerPushBroadcastLastRowFP32(const PeerPushBinding &binding,
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
         unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
 }

@@ -41,24 +41,24 @@ namespace
                cb == kNativeQuantisedQ2_0Codebook;
     }
 
-    const void *resolveGDNKernelFn(PrefillGDNCodebookMode mode, bool short_chunk) noexcept
+    const void *resolveGDNKernelFn(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept
     {
         switch (mode)
         {
-        case PrefillGDNCodebookMode::Q8Only: return detail::getGDNKernelFnQ8(short_chunk);
-        case PrefillGDNCodebookMode::Q6_Q8:  return detail::getGDNKernelFnQ6(short_chunk);
+        case PrefillGDNCodebookMode::Q8Only: return detail::getGDNKernelFnQ8(short_chunk, skip_hc);
+        case PrefillGDNCodebookMode::Q6_Q8:  return detail::getGDNKernelFnQ6(short_chunk, skip_hc);
         case PrefillGDNCodebookMode::Q6_Q6:
         case PrefillGDNCodebookMode::Q8_Q6:
-        case PrefillGDNCodebookMode::Q8Q6_Q8: return detail::getGDNKernelFnQ6Out(mode, short_chunk);
+        case PrefillGDNCodebookMode::Q8Q6_Q8: return detail::getGDNKernelFnQ6Out(mode, short_chunk, skip_hc);
         case PrefillGDNCodebookMode::Q5_Q8:
-        case PrefillGDNCodebookMode::Q5_Q5:  return detail::getGDNKernelFnQ5(mode, short_chunk);
+        case PrefillGDNCodebookMode::Q5_Q5:  return detail::getGDNKernelFnQ5(mode, short_chunk, skip_hc);
         case PrefillGDNCodebookMode::Q6_Q5:
         case PrefillGDNCodebookMode::Q5Q6_Q8:
-        case PrefillGDNCodebookMode::Q5Q6_Q5: return detail::getGDNKernelFnQ65(mode, short_chunk);
+        case PrefillGDNCodebookMode::Q5Q6_Q5: return detail::getGDNKernelFnQ65(mode, short_chunk, skip_hc);
         case PrefillGDNCodebookMode::Q4_Q8:
-        case PrefillGDNCodebookMode::Q4_Q4:  return detail::getGDNKernelFnQ4(mode, short_chunk);
+        case PrefillGDNCodebookMode::Q4_Q4:  return detail::getGDNKernelFnQ4(mode, short_chunk, skip_hc);
         case PrefillGDNCodebookMode::GeneralCompat:
-        default:                             return detail::getGDNKernelFnGen(short_chunk);
+        default:                             return detail::getGDNKernelFnGen(short_chunk, skip_hc);
         }
     }
 } // namespace
@@ -90,7 +90,7 @@ hipError_t prepareROCmRetainedPrefillGDN(
     {
         return hipErrorInvalidValue;
     }
-    if (invocation.has_previous_write &&
+    if (!invocation.skip_hc_prefix && invocation.has_previous_write &&
         (!invocation.prev_write_residual || !invocation.prev_write_block || !invocation.prev_write_gates))
     {
         return hipErrorInvalidValue;
@@ -159,7 +159,7 @@ hipError_t prepareROCmRetainedPrefillGDN(
     }
 
     const bool short_chunk = (invocation.row_capacity <= 128);
-    const void *fn = resolveGDNKernelFn(cb_mode, short_chunk);
+    const void *fn = resolveGDNKernelFn(cb_mode, short_chunk, invocation.skip_hc_prefix);
     if (!fn)
         return hipErrorInvalidValue;
 

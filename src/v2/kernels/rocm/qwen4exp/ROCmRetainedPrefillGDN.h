@@ -123,6 +123,8 @@ namespace llaminar2::rocm::retained_prefill_gdn
 
         // Phase 1: Optional previous HC write + BranchRMSNorm + Injection
         bool has_previous_write = false;
+        ///< Sequence-parallel HC mode: skip Phases 1..3b and quantize pre-mixed `mixed_out` directly.
+        bool skip_hc_prefix = false;
         const float *prev_write_residual = nullptr; ///< [M, 4H] FP32 retained residual.
         const float *prev_write_block = nullptr;    ///< [M, H] FP32 previous block output.
         const float *prev_write_gates = nullptr;    ///< [M, 4] FP32 previous injection logits.

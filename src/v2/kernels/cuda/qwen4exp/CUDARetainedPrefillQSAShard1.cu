@@ -6,18 +6,26 @@
 
 namespace llaminar2::cuda::retained_prefill_qsa::detail
 {
-    const void *lookupPrefillQSAPreShard1Entry(PrefillQSAPreCodebookMode mode) noexcept
+    const void *lookupPrefillQSAPreShard1Entry(PrefillQSAPreCodebookMode mode, bool skip_hc) noexcept
     {
         switch (mode)
         {
         case PrefillQSAPreCodebookMode::Q8Only:
-            return reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q8Only>);
+            return skip_hc
+                ? reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q8Only, true>)
+                : reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q8Only, false>);
         case PrefillQSAPreCodebookMode::Q6Fast:
-            return reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q6Fast>);
+            return skip_hc
+                ? reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q6Fast, true>)
+                : reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q6Fast, false>);
         case PrefillQSAPreCodebookMode::Q5Fast:
-            return reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q5Fast>);
+            return skip_hc
+                ? reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q5Fast, true>)
+                : reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q5Fast, false>);
         case PrefillQSAPreCodebookMode::Q4Fast:
-            return reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q4Fast>);
+            return skip_hc
+                ? reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q4Fast, true>)
+                : reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::Q4Fast, false>);
         default:
             return nullptr;
         }

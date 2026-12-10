@@ -6,9 +6,11 @@
 
 namespace llaminar2::cuda::retained_prefill_qsa::detail
 {
-    const void *lookupPrefillQSAPreShardCompatEntry() noexcept
+    const void *lookupPrefillQSAPreShardCompatEntry(bool skip_hc) noexcept
     {
-        return reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::GeneralCompat>);
+        return skip_hc
+            ? reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::GeneralCompat, true>)
+            : reinterpret_cast<const void *>(&cudaRetainedPrefillQSAPreKernel<PrefillQSAPreCodebookMode::GeneralCompat, false>);
     }
 
     const void *lookupPrefillQSAPostShardCompatEntry() noexcept

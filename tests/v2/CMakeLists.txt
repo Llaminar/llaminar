@@ -1089,6 +1089,7 @@ add_executable(v2_test_qwen4exp_metadata
     unit/models/qwen4exp/Test__ModelLoaderSharedPredictor.cpp
     unit/models/qwen4exp/Test__Qwen4ExpPredictorProfile.cpp
     unit/models/qwen4exp/Test__Qwen4ExpBufferLayout.cpp
+    unit/models/qwen4exp/Test__Qwen4ExpSequenceParallelHCPolicy.cpp
     unit/models/qwen4exp/Test__Qwen4ExpGraphStateBindings.cpp
     unit/kernels/qwen4exp/Test__Qwen4ExpCheckpointGeometry.cpp
     unit/execution/prefix_cache/Test__Qwen4ExpPrefixCapacity.cpp
@@ -26446,6 +26447,32 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
                 GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushBroadcastReplay_ROCm4)
+        endif()
+        add_executable(v2_integration_peer_push_row_sharded_replay
+            integration/collective/Test__PeerPushRowShardedReplay.cpp
+            integration/mpi_gtest_main.cpp)
+        target_link_libraries(v2_integration_peer_push_row_sharded_replay PRIVATE llaminar2_core GTest::gtest)
+        if(HAVE_CUDA)
+            add_v2_test(V2_Integration_PeerPushRowShardedReplay_CUDA2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_row_sharded_replay>
+                    --gtest_filter=Test__PeerPushRowShardedReplay.CUDA2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;ByteExact;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushRowShardedReplay_CUDA2)
+        endif()
+        if(HAVE_ROCM)
+            add_v2_test(V2_Integration_PeerPushRowShardedReplay_ROCm2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_row_sharded_replay>
+                    --gtest_filter=Test__PeerPushRowShardedReplay.ROCm2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushRowShardedReplay_ROCm2)
+            add_v2_test(V2_Integration_PeerPushRowShardedReplay_ROCm4
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_row_sharded_replay>
+                    --gtest_filter=Test__PeerPushRowShardedReplay.ROCm4
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
+                GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushRowShardedReplay_ROCm4)
         endif()
     endif()
     set(V2_GDN_LIVE_STATE_LAYOUT_NATIVE_PREFLIGHT_TESTS)

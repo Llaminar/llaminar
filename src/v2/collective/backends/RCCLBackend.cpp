@@ -2256,6 +2256,115 @@ namespace llaminar2
 #endif
     }
 
+    bool RCCLBackend::supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_RCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsPeerPushRowShardedSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept
+    {
+#ifdef HAVE_RCCL
+        if (!supportsPeerPushRowShardedSingleDeviceOnStream())
+            return false;
+        return coordinator_->exportPeerPushBinding(device_idx, out_binding);
+#else
+        (void)device_idx;
+        (void)out_binding;
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::peerPushReduceScatterRowsSingleDeviceOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns, bool via_fp16,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not initialized for row-sharded PeerPush ReduceScatter";
+            return false;
+        }
+        if (!coordinator_->peerPushReduceScatterRowsSingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, via_fp16, device_idx, stream,
+                payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+        (void)via_fp16; (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::peerPushAllGatherRowsFP32SingleDeviceOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not initialized for row-sharded PeerPush AllGather";
+            return false;
+        }
+        if (!coordinator_->peerPushAllGatherRowsFP32SingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, device_idx, stream,
+                payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+        (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not initialized for row-sharded PeerPush LastRow broadcast";
+            return false;
+        }
+        if (!coordinator_->peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+                trunk_shard, trunk_row0, trunk_cols, gates_shard, gates_row0, gate_cols,
+                live_rows, rows, device_idx, stream, payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)trunk_shard; (void)trunk_row0; (void)trunk_cols; (void)gates_shard;
+        (void)gates_row0; (void)gate_cols; (void)live_rows; (void)rows;
+        (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
     bool RCCLBackend::broadcastPackedSingleDeviceOnStream(
         const PeerPushPackedBroadcastPacket &packet,
         int root,

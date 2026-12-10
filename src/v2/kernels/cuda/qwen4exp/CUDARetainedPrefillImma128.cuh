@@ -543,9 +543,12 @@ namespace llaminar2::cuda::retained_prefill
                                 asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                                     : "=r"(af[mc][0]), "=r"(af[mc][1]), "=r"(af[mc][2]), "=r"(af[mc][3])
                                     : "r"(ptr_a));
-                                const int r0 = m_base + mc * 16 + l_lc;
-                                sa0[mc] = sh.s_sa[cur][r0];
-                                sa1[mc] = sh.s_sa[cur][r0 + 8];
+                                if constexpr (CB != 7u)
+                                {
+                                    const int r0 = m_base + mc * 16 + l_lc;
+                                    sa0[mc] = sh.s_sa[cur][r0];
+                                    sa1[mc] = sh.s_sa[cur][r0 + 8];
+                                }
                             }
                             auto *s_b19 = reinterpret_cast<const int32_t (*)[128][8]>(sh.s_bp);
                             auto *s_sc16 = reinterpret_cast<const uint16_t (*)[128]>(sh.s_ws0);
@@ -598,9 +601,12 @@ namespace llaminar2::cuda::retained_prefill
                                 asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                                     : "=r"(af[mc][0]), "=r"(af[mc][1]), "=r"(af[mc][2]), "=r"(af[mc][3])
                                     : "r"(ptr_a));
-                                const int r0 = m_base + mc * 16 + l_lc;
-                                sa0[mc] = sh.s_sa[cur][r0];
-                                sa1[mc] = sh.s_sa[cur][r0 + 8];
+                                if constexpr (CB != 7u)
+                                {
+                                    const int r0 = m_base + mc * 16 + l_lc;
+                                    sa0[mc] = sh.s_sa[cur][r0];
+                                    sa1[mc] = sh.s_sa[cur][r0 + 8];
+                                }
                                 if constexpr (CB == 5u || CB == 7u)
                                 {
                                     int32_t s0 = __dp4a(static_cast<int>(af[mc][0]), 0x01010101,
@@ -675,7 +681,35 @@ namespace llaminar2::cuda::retained_prefill
                                             device_native_quantised_contract::dualScaleBlock(dlo[3], dhi[3], ws0.y, ws1.y, sa1[mc]));
                                     }
                                 }
-                                else // CB == 5u || CB == 7u (asymmetric)
+                                else if constexpr (CB == 7u) // asymmetric Q5_K: fuse mc MMA+accum & reload sa from SMEM (-20 live regs -> 0B spills)
+                                {
+#pragma unroll
+                                    for (int mc = 0; mc < kMChunks; ++mc)
+                                    {
+                                        int32_t dot[4] = {0, 0, 0, 0};
+                                        mma_m16n8k32_s8(dot, af[mc], b_frag);
+                                        const int r0 = m_base + mc * 16 + l_lc;
+                                        const float sa0_m = sh.s_sa[cur_s][r0];
+                                        const float sa1_m = sh.s_sa[cur_s][r0 + 8];
+                                        acc[mc][nf][0] = __fadd_rn(acc[mc][nf][0],
+                                            device_native_quantised_contract::accumulate(
+                                                device_native_quantised_contract::singleScaleBlock(dot[0], ws0.x, sa0_m),
+                                                __fmul_rn(__fmul_rn(sa0_m, ws1.x), r0_f[mc])));
+                                        acc[mc][nf][1] = __fadd_rn(acc[mc][nf][1],
+                                            device_native_quantised_contract::accumulate(
+                                                device_native_quantised_contract::singleScaleBlock(dot[1], ws0.y, sa0_m),
+                                                __fmul_rn(__fmul_rn(sa0_m, ws1.y), r0_f[mc])));
+                                        acc[mc][nf][2] = __fadd_rn(acc[mc][nf][2],
+                                            device_native_quantised_contract::accumulate(
+                                                device_native_quantised_contract::singleScaleBlock(dot[2], ws0.x, sa1_m),
+                                                __fmul_rn(__fmul_rn(sa1_m, ws1.x), r1_f[mc])));
+                                        acc[mc][nf][3] = __fadd_rn(acc[mc][nf][3],
+                                            device_native_quantised_contract::accumulate(
+                                                device_native_quantised_contract::singleScaleBlock(dot[3], ws0.y, sa1_m),
+                                                __fmul_rn(__fmul_rn(sa1_m, ws1.y), r1_f[mc])));
+                                    }
+                                }
+                                else // CB == 5u (asymmetric)
                                 {
                                     int32_t dot[kMChunks][4];
 #pragma unroll
@@ -783,36 +817,46 @@ namespace llaminar2::cuda::retained_prefill
                     // cached st.global.v2.f32 for BM=64 [M<128/small N]; avoids 3x epilogue .text bloat!).
                     const bool f2_ok = ((out_ld & 1) == 0) && ((out_col_base & 1) == 0) &&
                                        ((reinterpret_cast<std::uintptr_t>(out_base) & 7u) == 0u);
-                    auto store_pair = [&](int gr, int oc0, int gc0, float v0, float v1) __attribute__((always_inline)) {
-                        if (gr < l_M)
+                    auto store_row_pair = [&](float *row_p, int oc0, int gc0, float v0, float v1) __attribute__((always_inline)) {
+                        float *p = row_p + oc0;
+                        if (f2_ok && gc0 + 1 < l_N)
                         {
-                            float *p = out_base + static_cast<std::size_t>(gr) * out_ld + oc0;
-                            if (f2_ok && gc0 + 1 < l_N)
-                            {
-                                if constexpr (kBM == 128)
-                                    stcs_f2(p, v0, v1);
-                                else
-                                    *reinterpret_cast<float2 *>(p) = make_float2(v0, v1);
-                            }
+                            if constexpr (kBM == 128)
+                                stcs_f2(p, v0, v1);
                             else
-                            {
-                                if (gc0 < l_N) p[0] = v0;
-                                if (gc0 + 1 < l_N) p[1] = v1;
-                            }
+                                *reinterpret_cast<float2 *>(p) = make_float2(v0, v1);
+                        }
+                        else
+                        {
+                            if (gc0 < l_N) p[0] = v0;
+                            if (gc0 + 1 < l_N) p[1] = v1;
                         }
                     };
 #pragma unroll
-                    for (int nf = 0; nf < 8; ++nf)
+                    for (int mc = 0; mc < kMChunks; ++mc)
                     {
-                        const int loc_c = l_wn * 64 + nf * 8 + l_co0;
-                        const int gc0 = col_base + loc_c;
-                        const int oc0 = out_col_base + loc_c;
-#pragma unroll
-                        for (int mc = 0; mc < kMChunks; ++mc)
+                        const int gr0 = row_base + m_base + mc * 16 + (l_lane >> 2);
+                        if (gr0 < l_M)
                         {
-                            const int gr0 = row_base + m_base + mc * 16 + (l_lane >> 2);
-                            store_pair(gr0,     oc0, gc0, acc[mc][nf][0], acc[mc][nf][1]);
-                            store_pair(gr0 + 8, oc0, gc0, acc[mc][nf][2], acc[mc][nf][3]);
+                            float *row_p0 = out_base + static_cast<std::size_t>(gr0) * out_ld;
+#pragma unroll
+                            for (int nf = 0; nf < 8; ++nf)
+                            {
+                                const int loc_c = l_wn * 64 + nf * 8 + l_co0;
+                                store_row_pair(row_p0, out_col_base + loc_c, col_base + loc_c,
+                                               acc[mc][nf][0], acc[mc][nf][1]);
+                            }
+                        }
+                        if (gr0 + 8 < l_M)
+                        {
+                            float *row_p1 = out_base + static_cast<std::size_t>(gr0 + 8) * out_ld;
+#pragma unroll
+                            for (int nf = 0; nf < 8; ++nf)
+                            {
+                                const int loc_c = l_wn * 64 + nf * 8 + l_co0;
+                                store_row_pair(row_p1, out_col_base + loc_c, col_base + loc_c,
+                                               acc[mc][nf][2], acc[mc][nf][3]);
+                            }
                         }
                     }
                 }

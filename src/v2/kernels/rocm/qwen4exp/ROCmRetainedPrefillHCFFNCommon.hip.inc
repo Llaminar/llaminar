@@ -2685,7 +2685,8 @@
                                 }
                                 else
                                 {
-                                    float gd = mv.x * shg.x + mv.y * shg.y;
+                                    // Explicit deterministic FMA order (matches SkipHC ShortChunk 0-ULP regardless of register scheduling).
+                                    float gd = fmaf(mv.y, shg.y, __fmul_rn(mv.x, shg.x));
                                     gd += fastXorF32<8>(gd);
                                     gd += fastXorF32<4>(gd);
                                     gd += fastXorF32<2>(gd);
@@ -3213,6 +3214,156 @@
                 __syncthreads();
             }
         }
+    }
+
+    /**
+     * @brief Sequence-parallel HC entry for HCFFN: quantize already-allgathered FP32
+     *        `hc_mixed_out` to SingleQ8 + A_sum, produce exact 0-ULP `gdot_partials` or
+     *        `shared_gate_sc` matching Phase 3/3b, and zero `expert_counts` & `ctrl`.
+     * @return Exact `p3_fused` flag expected by Phase 4b's `gdot_partials` reducer.
+     */
+    template <bool GeneralCodebooks, bool ShortChunk, bool AllowIQ4NLHC = false>
+    __device__ __forceinline__ bool phaseSkipHCPrefixQuantizeMixedSumGate(
+        const PrefillHCFFNInvocation &inv,
+        PrefillHCFFNShared &smem,
+        int live_rows,
+        int8_t *__restrict__ mixed_q8,
+        float *__restrict__ mixed_scales,
+        std::int32_t *__restrict__ mixed_sums,
+        float *__restrict__ shared_gate_sc,
+        float *__restrict__ gdot_partials,
+        std::int32_t *__restrict__ expert_counts,
+        std::int32_t *__restrict__ ctrl)
+    {
+        const int tid = freshTid();
+        if (blockIdx.x == 0u)
+        {
+            for (int e = tid; e < inv.num_experts; e += kThreads)
+                expert_counts[e] = 0;
+            if (tid < 6)
+                ctrl[tid] = 0;
+        }
+
+        const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
+        const int hcu_cb = __builtin_amdgcn_readfirstlane(static_cast<int>(inv.hc_up.quantised.codebook_id));
+        const bool p3_fused =
+            (GeneralCodebooks ? (hcu_cb == 19 && (H & 63) == 0)
+                              : (AllowIQ4NLHC && hcu_cb == 4 ? ((H & 63) == 0) : true));
+        const bool iq4nl_p3b_gdot = AllowIQ4NLHC && p3_fused && (hcu_cb == 4);
+
+        if (ShortChunk && p3_fused && !iq4nl_p3b_gdot)
+        {
+            const int h2 = H >> 1;
+            const int colTilesH = H >> 5;
+            const int n_iters = (h2 + kThreads - 1) / kThreads;
+            const auto *gate2 = reinterpret_cast<const float2 *>(inv.shared_gate_inp);
+            #pragma unroll 1
+            for (int row = static_cast<int>(blockIdx.x); row < live_rows; row += static_cast<int>(gridDim.x))
+            {
+                const std::size_t out_base = static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
+                const auto *in2 = reinterpret_cast<const float2 *>(inv.hc_mixed_out + out_base);
+                auto *q8_u16 = reinterpret_cast<std::uint16_t *>(mixed_q8 + out_base);
+                float *sc_out = mixed_scales + (out_base >> 5);
+                std::int32_t *sum_out = mixed_sums + (out_base >> 5);
+                #pragma unroll 1
+                for (int it = 0; it < n_iters; ++it)
+                {
+                    const int i2 = it * kThreads + tid;
+                    if (i2 < h2)
+                    {
+                        const float2 mv = in2[i2];
+                        quantizeFloat2Group16WithSum(
+                            mv, q8_u16, sc_out, sum_out,
+                            static_cast<std::size_t>(i2), static_cast<std::size_t>(i2 >> 4));
+                        if (gate2)
+                        {
+                            const float2 shg = gate2[i2];
+                            // Explicit deterministic FMA order (matches phase3FusedHCUpReadQ8SumBody ShortChunk 0-ULP!).
+                            float gd = fmaf(mv.y, shg.y, __fmul_rn(mv.x, shg.x));
+                            gd += fastXorF32<8>(gd);
+                            gd += fastXorF32<4>(gd);
+                            gd += fastXorF32<2>(gd);
+                            gd += fastXorF32<1>(gd);
+                            if ((tid & 15) == 0)
+                                gdot_partials[static_cast<std::size_t>(row) * colTilesH + (i2 >> 4)] = gd;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        const int vh = H >> 2;
+        const int colTilesH = H >> 6;
+        const int n_iters = (vh + kThreads - 1) / kThreads;
+        const auto *gate4 = reinterpret_cast<const float4 *>(inv.shared_gate_inp);
+
+        #pragma unroll 1
+        for (int row = static_cast<int>(blockIdx.x); row < live_rows; row += static_cast<int>(gridDim.x))
+        {
+            const std::size_t out_base = static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
+            const auto *in4 = reinterpret_cast<const float4 *>(inv.hc_mixed_out + out_base);
+            auto *q8_u32 = reinterpret_cast<std::uint32_t *>(mixed_q8 + out_base);
+            float *sc_out = mixed_scales + (out_base >> 5);
+            std::int32_t *sum_out = mixed_sums + (out_base >> 5);
+            float gdot = 0.0f;
+
+            #pragma unroll 1
+            for (int it = 0; it < n_iters; ++it)
+            {
+                const int i = it * kThreads + tid;
+                if (i < vh)
+                {
+                    const float4 mv = in4[i];
+                    quantizeFloat4Group8WithSum(
+                        mv, q8_u32, sc_out, sum_out,
+                        static_cast<std::size_t>(i), static_cast<std::size_t>(i >> 3));
+                    if (gate4)
+                    {
+                        if (p3_fused && iq4nl_p3b_gdot)
+                        {
+                            reinterpret_cast<float4 *>(inv.shared_output + out_base)[i] = mv;
+                        }
+                        else if (p3_fused)
+                        {
+                            const float4 shg = gate4[i];
+                            float gd = fmaf(mv.w, shg.w, fmaf(mv.z, shg.z, fmaf(mv.y, shg.y, mv.x * shg.x)));
+                            gd += fastXorF32<8>(gd);
+                            gd += fastXorF32<4>(gd);
+                            gd += fastXorF32<2>(gd);
+                            gd += fastXorF32<1>(gd);
+                            if ((tid & 15) == 0)
+                                gdot_partials[static_cast<std::size_t>(row) * colTilesH + (i >> 4)] = gd;
+                        }
+                        else
+                        {
+                            const float4 gv = gate4[i];
+                            gdot += mv.x * gv.x + mv.y * gv.y + mv.z * gv.z + mv.w * gv.w;
+                        }
+                    }
+                }
+            }
+            if (!p3_fused && gate4)
+            {
+                gdot += shflXor32(gdot, 16);
+                gdot += shflXor32(gdot, 8);
+                gdot += shflXor32(gdot, 4);
+                gdot += shflXor32(gdot, 2);
+                gdot += shflXor32(gdot, 1);
+                const int sg = tid >> 5;
+                if ((tid & 31) == 0) smem.norm.sums0[sg] = gdot;
+                __syncthreads();
+                if (tid == 0)
+                {
+                    float tot = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < 8; ++s) tot += smem.norm.sums0[s];
+                    shared_gate_sc[row] = tot;
+                }
+                __syncthreads();
+            }
+        }
+        return p3_fused;
     }
 
     __device__ __forceinline__ float fdot2RouterPair(uint32_t a_h2, uint32_t b_h2, float acc)

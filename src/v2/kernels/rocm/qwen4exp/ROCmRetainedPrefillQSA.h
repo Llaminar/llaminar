@@ -141,6 +141,8 @@ namespace llaminar2::rocm::retained_prefill_qsa
 
         // Phase 1: Optional previous HC write + BranchRMSNorm + HC Injection
         bool has_previous_write = false;
+        ///< Sequence-parallel HC mode: skip Phases 1..3b (preserving Phase 0 replay!) and quantize pre-mixed `mixed_out`.
+        bool skip_hc_prefix = false;
         const float *prev_write_residual = nullptr; ///< [M, 4H] FP32 prior trunk.
         const float *prev_write_block = nullptr;    ///< [M, H] FP32 prior block output.
         const float *prev_write_gates = nullptr;    ///< [M, 4] FP32 prior injection gates.

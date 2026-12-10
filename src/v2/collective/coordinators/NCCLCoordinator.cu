@@ -2771,6 +2771,159 @@ namespace llaminar2
 #endif
     }
 
+    bool NCCLCoordinator::supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_NCCL
+        return initialized_.load() &&
+               rank_ordered_state_ == RankOrderedPreparationState::Ready &&
+               rank_ordered_attachment_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLCoordinator::exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept
+    {
+#ifdef HAVE_NCCL
+        if (!supportsPeerPushRowShardedSingleDeviceOnStream() ||
+            device_idx < 0 || device_idx >= num_devices_)
+            return false;
+        out_binding = rank_ordered_attachment_->storage.at(device_idx)->binding();
+        return out_binding.endpoints != nullptr && out_binding.layout.participants >= 2;
+#else
+        (void)device_idx;
+        (void)out_binding;
+        return false;
+#endif
+    }
+
+    bool NCCLCoordinator::peerPushReduceScatterRowsSingleDeviceOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns, bool via_fp16,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_NCCL
+        if (!supportsPeerPushRowShardedSingleDeviceOnStream() ||
+            device_idx < 0 || device_idx >= num_devices_ ||
+            !send_buf || !recv_buf || !stream || rows == 0 || columns == 0)
+        {
+            last_error_ = "CUDA row-sharded PeerPush ReduceScatter invalid state or arguments";
+            return false;
+        }
+        const auto binding = bindNativeDevice(device_ordinals_[device_idx],
+            [](int *observed) { return cudaGetDevice(observed); },
+            [](int selected) { return cudaSetDevice(selected); });
+        if (!binding.succeeded())
+        {
+            last_error_ = std::string(binding.step == NativeDeviceBindingStep::CurrentDeviceQuery
+                ? "cudaGetDevice failed: " : "cudaSetDevice failed: ") +
+                cudaGetErrorString(static_cast<cudaError_t>(binding.native_status));
+            return false;
+        }
+        const auto &pb = rank_ordered_attachment_->storage.at(device_idx)->binding();
+        const bool ok = via_fp16
+            ? launchCUDAPeerPushReduceScatterRowsFP32ViaFP16(
+                  pb, send_buf, recv_buf, live_rows, rows, columns, payload_bytes, metadata_bytes, stream)
+            : launchCUDAPeerPushReduceScatterRowsFP32(
+                  pb, send_buf, recv_buf, live_rows, rows, columns, payload_bytes, metadata_bytes, stream);
+        if (!ok)
+        {
+            last_error_ = "CUDA row-sharded PeerPush ReduceScatter enqueue failed";
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+        (void)via_fp16; (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
+    bool NCCLCoordinator::peerPushAllGatherRowsFP32SingleDeviceOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_NCCL
+        if (!supportsPeerPushRowShardedSingleDeviceOnStream() ||
+            device_idx < 0 || device_idx >= num_devices_ ||
+            !send_buf || !recv_buf || !stream || rows == 0 || columns == 0)
+        {
+            last_error_ = "CUDA row-sharded PeerPush AllGather invalid state or arguments";
+            return false;
+        }
+        const auto binding = bindNativeDevice(device_ordinals_[device_idx],
+            [](int *observed) { return cudaGetDevice(observed); },
+            [](int selected) { return cudaSetDevice(selected); });
+        if (!binding.succeeded())
+        {
+            last_error_ = std::string(binding.step == NativeDeviceBindingStep::CurrentDeviceQuery
+                ? "cudaGetDevice failed: " : "cudaSetDevice failed: ") +
+                cudaGetErrorString(static_cast<cudaError_t>(binding.native_status));
+            return false;
+        }
+        if (!launchCUDAPeerPushAllGatherRowsFP32(
+                rank_ordered_attachment_->storage.at(device_idx)->binding(),
+                send_buf, recv_buf, live_rows, rows, columns, payload_bytes, metadata_bytes, stream))
+        {
+            last_error_ = "CUDA row-sharded PeerPush AllGather enqueue failed";
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+        (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
+    bool NCCLCoordinator::peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_NCCL
+        if (!supportsPeerPushRowShardedSingleDeviceOnStream() ||
+            device_idx < 0 || device_idx >= num_devices_ ||
+            !trunk_shard || !trunk_row0 || !stream || rows == 0 || trunk_cols == 0)
+        {
+            last_error_ = "CUDA row-sharded PeerPush LastRow broadcast invalid state or arguments";
+            return false;
+        }
+        const auto binding = bindNativeDevice(device_ordinals_[device_idx],
+            [](int *observed) { return cudaGetDevice(observed); },
+            [](int selected) { return cudaSetDevice(selected); });
+        if (!binding.succeeded())
+        {
+            last_error_ = std::string(binding.step == NativeDeviceBindingStep::CurrentDeviceQuery
+                ? "cudaGetDevice failed: " : "cudaSetDevice failed: ") +
+                cudaGetErrorString(static_cast<cudaError_t>(binding.native_status));
+            return false;
+        }
+        if (!launchCUDAPeerPushBroadcastLastRowFP32(
+                rank_ordered_attachment_->storage.at(device_idx)->binding(),
+                trunk_shard, trunk_row0, trunk_cols, gates_shard, gates_row0, gate_cols,
+                live_rows, rows, payload_bytes, metadata_bytes, stream))
+        {
+            last_error_ = "CUDA row-sharded PeerPush LastRow broadcast enqueue failed";
+            return false;
+        }
+        return true;
+#else
+        (void)trunk_shard; (void)trunk_row0; (void)trunk_cols; (void)gates_shard;
+        (void)gates_row0; (void)gate_cols; (void)live_rows; (void)rows;
+        (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
     bool NCCLCoordinator::reduceSingleDeviceOnStream(
         const void *send_buf,
         void *recv_buf,

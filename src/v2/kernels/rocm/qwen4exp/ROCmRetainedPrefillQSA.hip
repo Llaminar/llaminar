@@ -87,7 +87,7 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
         !invocation.replay_out || !invocation.row_params_out || !invocation.scratch)
         return hipErrorInvalidValue;
 
-    if (invocation.has_previous_write &&
+    if (!invocation.skip_hc_prefix && invocation.has_previous_write &&
         (!invocation.prev_write_residual || !invocation.prev_write_block || !invocation.prev_write_gates))
         return hipErrorInvalidValue;
 
@@ -173,15 +173,16 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
     }
 
     const bool short_chunk = (bound.row_capacity <= 128);
+    const bool skip_hc = bound.skip_hc_prefix;
     const void *fn = nullptr;
     switch (pre_mode)
     {
-    case PrefillQSAPreCodebookMode::Q8Only: fn = detail::getQSAPreKernelFnQ8(short_chunk); break;
-    case PrefillQSAPreCodebookMode::Q6Fast: fn = detail::getQSAPreKernelFnQ6(short_chunk); break;
-    case PrefillQSAPreCodebookMode::Q5Fast: fn = detail::getQSAPreKernelFnQ5(short_chunk); break;
-    case PrefillQSAPreCodebookMode::Q4Fast: fn = detail::getQSAPreKernelFnQ4(short_chunk); break;
+    case PrefillQSAPreCodebookMode::Q8Only: fn = detail::getQSAPreKernelFnQ8(short_chunk, skip_hc); break;
+    case PrefillQSAPreCodebookMode::Q6Fast: fn = detail::getQSAPreKernelFnQ6(short_chunk, skip_hc); break;
+    case PrefillQSAPreCodebookMode::Q5Fast: fn = detail::getQSAPreKernelFnQ5(short_chunk, skip_hc); break;
+    case PrefillQSAPreCodebookMode::Q4Fast: fn = detail::getQSAPreKernelFnQ4(short_chunk, skip_hc); break;
     case PrefillQSAPreCodebookMode::GeneralCompat:
-    default:                                fn = detail::getQSAPreKernelFnGen(short_chunk); break;
+    default:                                fn = detail::getQSAPreKernelFnGen(short_chunk, skip_hc); break;
     }
     if (!fn)
         return hipErrorInvalidValue;
