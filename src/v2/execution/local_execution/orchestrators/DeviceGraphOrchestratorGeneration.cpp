@@ -20,6 +20,7 @@
 #include "models/qwen4exp/Qwen4ExpConfig.h"
 #include "PipelineForwardGraphEdges.h"
 #include "backends/BackendManager.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/moe/MoEOverlayInferenceTransactionService.h"
@@ -1042,17 +1043,34 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     }
     else
     {
-        auto &transaction = loop.ordinary_children[Plan::hosted_transaction];
-        transaction = context.createGraphCapture(stream);
-        const GPUOrderedTimelineStep steps[] = {
-            {.name = "ordinary_resident_forward", .capture = native_forward->capture},
-            {.name = "ordinary_decode_sample", .capture = loop.ordinary_children[Plan::decode_sampler].get()}};
-        if (!transaction || !transaction->buildOrderedTimelineTransaction(steps) || !transaction->instantiate() ||
-            !loop.ordinary_children[Plan::prefill_sampler]->instantiate() ||
+        // Compile ticketPublisher first so ordinary_complete_transaction can
+        // embed it as its terminal child node when within the backend graph
+        // compute-node budget. This matches hosted MTP's unified branch and
+        // eliminates one separate graph launch per token on every tail GPU
+        // while keeping loop.capture executable for step-0 prefill sampling.
+        if (!loop.ordinary_children[Plan::prefill_sampler]->instantiate() ||
             !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context, *backend, state_.device_id,
                 control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,
                 retained_storage_boundary_.get(), mapped_ticket_device_ptr))
             return fail("Ordinary hosted graph compilation failed: " + detail);
+        const auto stepNodeCount = [](const IGPUGraphCapture *cap) -> size_t {
+            return cap->computeNodeCount() > 0u ? cap->computeNodeCount() : cap->nodeCount();
+        };
+        const bool fuse_ticket_publisher =
+            stepNodeCount(native_forward->capture) +
+            stepNodeCount(loop.ordinary_children[Plan::decode_sampler].get()) +
+            stepNodeCount(loop.capture.get()) <= kMaxRecordedGPUGraphComputeNodes;
+        auto &transaction = loop.ordinary_children[Plan::hosted_transaction];
+        transaction = context.createGraphCapture(stream);
+        const GPUOrderedTimelineStep steps[] = {
+            {.name = "ordinary_resident_forward", .capture = native_forward->capture},
+            {.name = "ordinary_decode_sample", .capture = loop.ordinary_children[Plan::decode_sampler].get()},
+            {.name = "ordinary_ticket_publisher", .capture = loop.capture.get()}};
+        const std::span<const GPUOrderedTimelineStep> step_span(
+            steps, fuse_ticket_publisher ? 3u : 2u);
+        if (!transaction || !transaction->buildOrderedTimelineTransaction(step_span) || !transaction->instantiate())
+            return fail("Ordinary hosted graph compilation failed: " + detail);
+        loop.ordinary_hosted_transaction_includes_ticket_publisher = fuse_ticket_publisher;
         loop.hosted_fragments.push_back({.name = "ordinary_complete_transaction",
             .kind = HostedDeviceGenerationFragment::Kind::CapturedLocal, .capture = transaction.get()});
     }

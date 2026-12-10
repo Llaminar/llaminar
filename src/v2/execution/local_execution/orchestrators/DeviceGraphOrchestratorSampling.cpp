@@ -2164,6 +2164,7 @@ namespace llaminar2
             // requests have not executed their initial sample externally, so
             // submit that complete retained boundary on the controller stream
             // before asking for ticket one. No token or KV data is observed.
+            bool initial_ticket_already_published = false;
             if (loop.ordinary_sampling_identity)
             {
                 if (!waitForDeviceResidentLogicalSequenceStateRowReuse(loop.stream.get(),
@@ -2223,6 +2224,11 @@ namespace llaminar2
                     LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial captured transaction failed");
                     std::terminate();
                 }
+                else
+                {
+                    initial_ticket_already_published =
+                        loop.ordinary_hosted_transaction_includes_ticket_publisher;
+                }
             }
             loop.launched = true;
             if (loop.ordinary_sampling_identity &&
@@ -2236,7 +2242,11 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphOrchestrator] Initial ordinary hosted transaction could not publish logical state");
                 std::terminate();
             }
-            if (!enqueueDeviceGenerationDispatchTicketObservation())
+            hosted_ticket_published_by_unified_branch_ = initial_ticket_already_published;
+            const bool observation_enqueued =
+                enqueueDeviceGenerationDispatchTicketObservation();
+            hosted_ticket_published_by_unified_branch_ = false;
+            if (!observation_enqueued)
                 return false;
             if (loop.read_ahead_resources)
                 PerfStatsCollector::addCounter("ngram", "read_ahead_complete_request_submissions", 1.0,
@@ -2872,8 +2882,10 @@ namespace llaminar2
             ? loop.hosted_advance.fragmentCount()
             : loop.branch_fragment_counts[branch_index];
         const bool ticket_already_published =
-            used_unified_branch &&
-            loop.hosted_unified_branches[branch_index].includes_ticket_publisher;
+            (used_unified_branch &&
+             loop.hosted_unified_branches[branch_index].includes_ticket_publisher) ||
+            (loop.ordinary_sampling_identity &&
+             loop.ordinary_hosted_transaction_includes_ticket_publisher);
         if (!loop.hosted_advance.finish() ||
             !hosted_device_generation_cursor_.finishAdvance(
                 ticket.transaction_count,

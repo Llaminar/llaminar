@@ -2858,8 +2858,9 @@ namespace llaminar2
                 });
 
             const int timeout_ms = effectiveTPWorkerJoinTimeoutMs();
-            auto results = tp_worker_pool_->collectAll(timeout_ms);
-            for (const auto &result : results)
+            tp_worker_pool_->collectAllInto(
+                hosted_worker_results_scratch_, timeout_ms);
+            for (const auto &result : hosted_worker_results_scratch_)
             {
                 if (!result.completed || !result.success || result.exception)
                 {
@@ -2986,8 +2987,9 @@ namespace llaminar2
                 });
 
             const int timeout_ms = effectiveTPWorkerJoinTimeoutMs();
-            auto results = tp_worker_pool_->collectAll(timeout_ms);
-            for (const auto &result : results)
+            tp_worker_pool_->collectAllInto(
+                hosted_worker_results_scratch_, timeout_ms);
+            for (const auto &result : hosted_worker_results_scratch_)
             {
                 if (!result.completed || !result.success || result.exception)
                 {

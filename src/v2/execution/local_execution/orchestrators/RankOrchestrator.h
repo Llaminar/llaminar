@@ -2307,6 +2307,8 @@ namespace llaminar2
         /** Per-participant authenticated tickets retained between observe/submit. */
         std::vector<sampling_math::DeviceGenerationDispatchTicket>
             rank_hosted_device_generation_tickets_;
+        /** Reusable worker-result scratch avoiding per-step heap allocs on hosted fan-outs. */
+        std::vector<TPWorkerPool::WorkerResult> hosted_worker_results_scratch_;
         /**
          * @brief Rank-owned admission state for the first hosted transaction.
          *

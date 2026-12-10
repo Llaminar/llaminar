@@ -29,10 +29,12 @@
 #include "loaders/ResolvedImmutableRowTablePlacement.h"
 #include "PipelineActivationFanout.h"
 #include "DeviceGraphOrchestrator.h"
+#include "DeviceGraphOrchestratorInternal.h"
 #include "IRankOrchestrator.h"
 #include "RankOrchestrator.h"
 #include "TPWorkerPool.h"
 #include "backends/BackendManager.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
 #include "collective/LocalTPContext.h"
 #include "collective/CollectiveTimeoutPolicy.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -2229,23 +2231,49 @@ bool PipelineDeviceGeneration::composeParticipants()
             std::vector<GPUOrderedTimelineStep> steps;
             for (const auto &fragment : body)
                 steps.push_back({.name = fragment.name, .capture = fragment.capture});
+            bool fuse_ticket_publisher = false;
+            if (tail)
+            {
+                std::string detail;
+                IBackend *const tail_backend = getBackendFor(stage.state_.device_id);
+                sampling_math::DeviceGenerationDispatchTicket *const mapped_ticket_device_ptr =
+                    (tail_backend &&
+                     tail_backend->supportsMappedHostDispatchTicketPublication() &&
+                     stage.device_generation_dispatch_ticket_host_scratch_ &&
+                     stage.device_generation_dispatch_ticket_host_scratch_->canServe(1))
+                        ? stage.device_generation_dispatch_ticket_host_scratch_->device_alias
+                        : nullptr;
+                const DeviceGenerationGraphControl control{stage.active_device_generation_admission_->depth_policy,
+                    stage.device_generation_storage_.control_device, stage.device_generation_storage_.control_stride, 1};
+                if (!loop.ordinary_children[OrdinaryGenerationGraphPlan::prefill_sampler]->instantiate() ||
+                    !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context,
+                        *tail_backend, stage.state_.device_id, control, nullptr,
+                        stage.device_generation_storage_.dispatch_tickets_device, detail,
+                        stage.retained_storage_boundary_.get(), mapped_ticket_device_ptr))
+                {
+                    LOG_ERROR("Pipeline ticket publisher compilation failed: " << detail);
+                    return false;
+                }
+                loop.hosted_mapped_ticket_device_ptr = mapped_ticket_device_ptr;
+                const auto stepNodeCount = [](const IGPUGraphCapture *cap) -> size_t {
+                    return cap->computeNodeCount() > 0u ? cap->computeNodeCount() : cap->nodeCount();
+                };
+                size_t total_nodes = stepNodeCount(loop.capture.get());
+                for (const auto &step : steps)
+                    total_nodes += stepNodeCount(step.capture);
+                if (total_nodes <= kMaxRecordedGPUGraphComputeNodes)
+                {
+                    steps.push_back({.name = "pipeline_ticket_publisher", .capture = loop.capture.get()});
+                    fuse_ticket_publisher = true;
+                }
+            }
             auto &transaction = tail ? loop.ordinary_children[OrdinaryGenerationGraphPlan::hosted_transaction] : loop.capture;
             if (tail) transaction = context.createGraphCapture(stream);
             if (!transaction || !transaction->buildOrderedTimelineTransaction(steps) || !transaction->instantiate())
                 return false;
             if (tail)
             {
-                std::string detail;
-                const DeviceGenerationGraphControl control{stage.active_device_generation_admission_->depth_policy,
-                    stage.device_generation_storage_.control_device, stage.device_generation_storage_.control_stride, 1};
-                if (!loop.ordinary_children[OrdinaryGenerationGraphPlan::prefill_sampler]->instantiate() ||
-                    !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context,
-                        *getBackendFor(stage.state_.device_id), stage.state_.device_id, control, nullptr,
-                        stage.device_generation_storage_.dispatch_tickets_device, detail,stage.retained_storage_boundary_.get()))
-                {
-                    LOG_ERROR("Pipeline ticket publisher compilation failed: " << detail);
-                    return false;
-                }
+                loop.ordinary_hosted_transaction_includes_ticket_publisher = fuse_ticket_publisher;
                 loop.hosted_fragments.push_back({.name = "pipeline_complete_transaction",
                     .kind = DeviceGraphOrchestrator::HostedDeviceGenerationFragment::Kind::CapturedLocal,
                     .capture = transaction.get()});

@@ -8600,6 +8600,8 @@ namespace llaminar2
                     1>
                 hosted_unified_branches{};
             bool hosted_unified_enabled = false;
+            /** True when ordinary `hosted_transaction` already embeds `ticketPublisher` as its terminal step. */
+            bool ordinary_hosted_transaction_includes_ticket_publisher = false;
             /** Embedded ticket-publisher capture identity for reuse checks. */
             const uint32_t *hosted_ticket_maintenance_due = nullptr;
             const sampling_math::DeviceGenerationDispatchTicket *hosted_ticket_device_ptr = nullptr;
@@ -8706,6 +8708,7 @@ namespace llaminar2
                 for (auto &branch : hosted_unified_branches)
                     branch.reset();
                 hosted_unified_enabled = false;
+                ordinary_hosted_transaction_includes_ticket_publisher = false;
                 hosted_ticket_maintenance_due = nullptr;
                 hosted_ticket_device_ptr = nullptr;
                 hosted_mapped_ticket_device_ptr = nullptr;
