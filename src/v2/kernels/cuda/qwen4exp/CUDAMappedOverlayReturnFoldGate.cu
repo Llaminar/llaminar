@@ -247,6 +247,21 @@ namespace llaminar2::cuda::mapped_overlay
             return static_cast<std::uint8_t *>(overlay->cta_scratch) +
                    static_cast<std::size_t>(blockIdx.x) * kRegion1OverlayCtaScratchStrideBytes;
         }
+
+        __device__ __forceinline__ const DeviceMoEPlacementBank *resolveRegion1PlacementBank(
+            const DeviceMoELayerRuntime *rt) noexcept
+        {
+            if (!rt)
+                return nullptr;
+            const DeviceMoEPlacementBank *banks =
+                (rt->current_batch_llep_transient_bank_active != 0u)
+                    ? rt->banks
+                    : (rt->overlay_placement_banks ? rt->overlay_placement_banks : rt->banks);
+            const std::uint32_t bank_idx = rt->overlay_epoch_ticket
+                ? static_cast<std::uint32_t>(rt->overlay_epoch_ticket->selector & 1u)
+                : (rt->active_bank & 1u);
+            return &banks[bank_idx];
+        }
     } // namespace
 
     __device__ void phasePostRouterLedgerAndMeta(
@@ -259,7 +274,32 @@ namespace llaminar2::cuda::mapped_overlay
         if (overlay->publish_runtime_route_ledger && overlay->runtime_layer != nullptr)
         {
             DeviceMoELayerRuntime *const rt = overlay->runtime_layer;
-            const auto &rt_bank = rt->banks[rt->active_bank & 1u];
+            const DeviceMoEPlacementBank *const rt_bank = resolveRegion1PlacementBank(rt);
+            std::uint64_t *sel_hist = nullptr;
+            std::uint64_t *loc_hist = nullptr;
+            if (overlay->record_prefill_demand != 0u)
+            {
+                if (rt->runtime_histogram_banks || rt->runtime_histogram_active_bank)
+                {
+                    if (!rt->runtime_histogram_banks || !rt->runtime_histogram_active_bank)
+                        asm("trap;");
+                    const std::uint32_t state = *rt->runtime_histogram_active_bank;
+                    if ((state & ~llaminar2::moe_runtime_abi::kHistogramWriterStateMask) != 0u)
+                        asm("trap;");
+                    if ((state & llaminar2::moe_runtime_abi::kHistogramWriterQuarantineBit) == 0u)
+                    {
+                        const std::uint32_t bank =
+                            state & llaminar2::moe_runtime_abi::kHistogramWriterBankMask;
+                        sel_hist = rt->runtime_histogram_banks[bank].selected[1];
+                        loc_hist = rt->runtime_histogram_banks[bank].local[1];
+                    }
+                }
+                else
+                {
+                    sel_hist = rt->prefill_histogram;
+                    loc_hist = rt->prefill_local_histogram;
+                }
+            }
             const int top_k = overlay->top_k;
             const int live_slots = live_rows * top_k;
             const int cap_slots = overlay->row_capacity * top_k;
@@ -277,7 +317,13 @@ namespace llaminar2::cuda::mapped_overlay
                     if (rt->route_weights != nullptr)
                         rt->route_weights[flat] = overlay->routing_weights[flat];
                     if (rt->route_participant_ids != nullptr)
-                        rt->route_participant_ids[flat] = rt_bank.experts[eid].owner_participant;
+                        rt->route_participant_ids[flat] = rt_bank->experts[eid].owner_participant;
+                    if (sel_hist != nullptr)
+                    {
+                        atomicAdd(reinterpret_cast<unsigned long long *>(&sel_hist[eid]), 1ULL);
+                        if (loc_hist != nullptr && rt_bank->local_compute_mask[eid] != 0u)
+                            atomicAdd(reinterpret_cast<unsigned long long *>(&loc_hist[eid]), 1ULL);
+                    }
                 }
                 else
                 {
@@ -300,9 +346,11 @@ namespace llaminar2::cuda::mapped_overlay
             sm.lane_idx = blockIdx.x;
         __syncthreads();
 
+        bool wrote_mapped = false;
 #pragma unroll 1
         while (sm.lane_idx < overlay->mapped_dispatch_lane_count)
         {
+            wrote_mapped = true;
             if (threadIdx.x == 0u)
             {
                 const MoEOverlayActivationDispatchPackLaunch &launch =
@@ -559,6 +607,8 @@ namespace llaminar2::cuda::mapped_overlay
                 sm.lane_idx = sm.lane_idx + gridDim.x;
             __syncthreads();
         }
+        if (wrote_mapped && threadIdx.x == 0u)
+            __threadfence_system();
     }
 
     __device__ void phaseMappedDispatchHidden(
@@ -572,6 +622,8 @@ namespace llaminar2::cuda::mapped_overlay
         if (threadIdx.x == 0u)
             sm.li = 0u;
         __syncthreads();
+
+        bool wrote_mapped = false;
 
 #pragma unroll 1
         while (sm.li < overlay->mapped_dispatch_lane_count)
@@ -647,6 +699,7 @@ namespace llaminar2::cuda::mapped_overlay
 
                 if (sm.active != 0u)
                 {
+                    wrote_mapped = true;
                     const float *const src_row = const_cast<const float *>(sm.src_row);
                     float *const dst_row = const_cast<float *>(sm.dst_row);
                     const std::size_t width = sm.width;
@@ -680,6 +733,8 @@ namespace llaminar2::cuda::mapped_overlay
                 sm.li = sm.li + 1u;
             __syncthreads();
         }
+        if (wrote_mapped && threadIdx.x == 0u)
+            __threadfence_system();
     }
 
     __device__ void phaseMappedDispatchRelease(
@@ -709,8 +764,9 @@ namespace llaminar2::cuda::mapped_overlay
         const int num_ctas = static_cast<int>(gridDim.x);
         const int tid = static_cast<int>(threadIdx.x);
         const DeviceMoELayerRuntime *const runtime_layer = overlay->runtime_layer;
-        const std::uint8_t *local_mask = runtime_layer
-            ? runtime_layer->banks[runtime_layer->active_bank & 1u].local_compute_mask
+        const DeviceMoEPlacementBank *const rt_bank = resolveRegion1PlacementBank(runtime_layer);
+        const std::uint8_t *local_mask = rt_bank
+            ? rt_bank->local_compute_mask
             : overlay->direct_local_mask;
         const int top_k = overlay->top_k;
         const int hidden = overlay->hidden;
@@ -815,6 +871,7 @@ namespace llaminar2::cuda::mapped_overlay
             ? reinterpret_cast<std::int32_t *>(ctaScratchSlice(overlay))
             : nullptr;
 
+        bool wrote_peer = false;
 #pragma unroll 1
         for (std::uint32_t slot = blockIdx.x; slot < launch.live_route_slots; slot += gridDim.x)
         {
@@ -823,6 +880,7 @@ namespace llaminar2::cuda::mapped_overlay
             if (!moe_node_local_route_device::ownsRouteSlot(
                     launch.ownership, part, launch.lane.producer_participant))
                 continue;
+            wrote_peer = true;
             const std::size_t base = static_cast<std::size_t>(slot) * width;
             const float *src = launch.canonical_route_contributions + base;
             float *dst = launch.lane.route_payload + base;
@@ -885,12 +943,19 @@ namespace llaminar2::cuda::mapped_overlay
 #pragma unroll 1
             for (std::uint32_t row = blockIdx.x; row < static_cast<std::uint32_t>(m_live); row += gridDim.x)
             {
+                wrote_peer = true;
                 const std::size_t base = static_cast<std::size_t>(row) * width;
                 copyRowLocalToMapped(
                     overlay->peer_shared_output + base,
                     launch.lane.shared_payload + base,
                     width);
             }
+        }
+        if (wrote_peer)
+        {
+            __syncthreads();
+            if (threadIdx.x == 0u)
+                __threadfence_system();
         }
     }
 
@@ -1472,6 +1537,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         }
                     }
                 }
+                __syncthreads();
             }
 
             if (inv.has_route_fold && inv.route_consume.peer_count > 0u)
@@ -1496,7 +1562,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
 
                 if (sh.work.status_ok != 0u)
                 {
-                    const std::uint32_t live_slots = rc.physical_rows * rc.top_k;
+                    const std::uint32_t live_slots =
+                        static_cast<std::uint32_t>(active_rows) * rc.top_k;
                     // 2b: Stage non-P2P peers into root VRAM (zero work on direct P2P like 2xRTX 3090).
 #pragma unroll 1
                     for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
@@ -1598,6 +1665,9 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         }
                     }
                 }
+                // All threads must finish reading `sh.work.cached_expected` before any thread
+                // reuses the `Region2Shared` union as `sh.gate_partial` in `computeSharedGateRow`.
+                __syncthreads();
             }
 
             if (inv.has_shared_gate && !overlap_gate_in_phase1)
@@ -1632,6 +1702,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             const bool fixed_point_fold =
                 inv.has_route_fold &&
                 inv.row_capacity > 1 &&
+                inv.route_consume.peer_count > 0u &&
                 inv.route_consume.payload_precision ==
                     MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
                 inv.route_consume.ownership != MoENodeLocalRouteOwnership::ContinuationCohort;
@@ -1949,56 +2020,66 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                             for (std::uint32_t route = 0u; route < rc.top_k; ++route)
                             {
                                 const std::uint32_t slot = static_cast<std::uint32_t>(row) * rc.top_k + route;
-                                const std::int32_t participant =
-                                    moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot);
                                 const std::size_t elem = static_cast<std::size_t>(slot) * rc.d_model + col;
                                 float contribution = 0.0f;
-                                if (rc.ownership == MoENodeLocalRouteOwnership::ContinuationCohort && participant >= 0)
+                                if (rc.peer_count == 0u)
                                 {
-                                    const float local = rc.root_canonical_route_contributions[elem];
-                                    bool added_root = false;
-                                    bool added_operand = false;
-                                    for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
-                                    {
-                                        const auto &peer = rc.peers[p];
-                                        if (!added_root && rc.root_participant < peer.producer_participant)
-                                        {
-                                            contribution = added_operand
-                                                ? device_fp32_contract::add(contribution, local)
-                                                : local;
-                                            added_root = true;
-                                            added_operand = true;
-                                        }
-                                        const float partial =
-                                            (peer.mapped_route_payload == peer.route_payload)
-                                                ? loadPeerPublished(peer.route_payload + elem)
-                                                : peer.route_payload[elem];
-                                        contribution = added_operand
-                                            ? device_fp32_contract::add(contribution, partial)
-                                            : partial;
-                                        added_operand = true;
-                                    }
-                                    if (!added_root)
-                                        contribution = device_fp32_contract::add(contribution, local);
-                                    contribution = device_fp32_contract::multiply(
-                                        contribution, rc.cohort_route_weights[slot]);
-                                }
-                                else if (participant == rc.root_participant ||
-                                         (participant < 0 &&
-                                          rc.external_route_source ==
-                                              MoEExternalCanonicalRouteSource::RootCanonicalRouteBank))
-                                {
+                                    // NativeCollective: non-root continuation peers already reduced their
+                                    // route contributions into `root_canonical_route_contributions`, and
+                                    // Phase 1/remote returns materialized remote routes into the same bank.
                                     contribution = rc.root_canonical_route_contributions[elem];
                                 }
-                                else if (participant >= 0)
+                                else
                                 {
-                                    const auto *peer = moe_node_local_route_device::peerForParticipant(rc, participant);
-                                    if (peer)
+                                    const std::int32_t participant =
+                                        moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot);
+                                    if (rc.ownership == MoENodeLocalRouteOwnership::ContinuationCohort && participant >= 0)
                                     {
-                                        contribution =
-                                            (peer->mapped_route_payload == peer->route_payload)
-                                                ? loadPeerPublished(peer->route_payload + elem)
-                                                : peer->route_payload[elem];
+                                        const float local = rc.root_canonical_route_contributions[elem];
+                                        bool added_root = false;
+                                        bool added_operand = false;
+                                        for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
+                                        {
+                                            const auto &peer = rc.peers[p];
+                                            if (!added_root && rc.root_participant < peer.producer_participant)
+                                            {
+                                                contribution = added_operand
+                                                    ? device_fp32_contract::add(contribution, local)
+                                                    : local;
+                                                added_root = true;
+                                                added_operand = true;
+                                            }
+                                            const float partial =
+                                                (peer.mapped_route_payload == peer.route_payload)
+                                                    ? loadPeerPublished(peer.route_payload + elem)
+                                                    : peer.route_payload[elem];
+                                            contribution = added_operand
+                                                ? device_fp32_contract::add(contribution, partial)
+                                                : partial;
+                                            added_operand = true;
+                                        }
+                                        if (!added_root)
+                                            contribution = device_fp32_contract::add(contribution, local);
+                                        contribution = device_fp32_contract::multiply(
+                                            contribution, rc.cohort_route_weights[slot]);
+                                    }
+                                    else if (participant == rc.root_participant ||
+                                             (participant < 0 &&
+                                              rc.external_route_source ==
+                                                  MoEExternalCanonicalRouteSource::RootCanonicalRouteBank))
+                                    {
+                                        contribution = rc.root_canonical_route_contributions[elem];
+                                    }
+                                    else if (participant >= 0)
+                                    {
+                                        const auto *peer = moe_node_local_route_device::peerForParticipant(rc, participant);
+                                        if (peer)
+                                        {
+                                            contribution =
+                                                (peer->mapped_route_payload == peer->route_payload)
+                                                    ? loadPeerPublished(peer->route_payload + elem)
+                                                    : peer->route_payload[elem];
+                                        }
                                     }
                                 }
                                 sum = device_fp32_contract::add(sum, contribution);
@@ -2138,8 +2219,13 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     0u) != cudaSuccess ||
                 max_blocks_per_sm <= 0)
                 return 0u;
+            // Reserve 2 SMs for concurrent co-residency (Dynamic controller/telemetry streams & NCCL),
+            // matching `NativeCoResidencyReservation::reserveProcessors(2u)` across all persistent
+            // CUDA megakernels so full-SM cooperative launches cannot deadlock background streams.
+            const int reserved_sms = (sm_count > 4) ? 2 : 0;
+            const std::uint32_t usable_sms = static_cast<std::uint32_t>(sm_count - reserved_sms);
             g_coop_geom[ordinal].max_coop_ctas =
-                static_cast<std::uint32_t>(sm_count) * static_cast<std::uint32_t>(max_blocks_per_sm);
+                usable_sms * static_cast<std::uint32_t>(max_blocks_per_sm);
             g_coop_geom[ordinal].ready = true;
             return g_coop_geom[ordinal].max_coop_ctas;
         }
@@ -2165,8 +2251,9 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 return false;
             const std::uint64_t slots =
                 static_cast<std::uint64_t>(rc.physical_rows) * static_cast<std::uint64_t>(rc.top_k);
-            return slots <= static_cast<std::uint64_t>(UINT32_MAX) &&
-                   rc.domain_assignment.validFor(static_cast<std::uint32_t>(slots));
+            // NativeCollective (`peer_count == 0u`) folds directly from
+            // `root_canonical_route_contributions` without consulting `domain_assignment`.
+            return slots <= static_cast<std::uint64_t>(UINT32_MAX);
         }
 
         bool validInvocation(const MappedOverlayReturnFoldGateInvocation &inv) noexcept

@@ -444,10 +444,13 @@ public:
         {
             const auto &c = *decl_.apportioned_compute;
             inv.shared_gate_inp = nullptr;
-            inv.record_prefill_demand =
+            const bool record_prefill_demand =
                 (M > 1) &&
                 (c.service_phase != MoEOverlayServicePhaseHint::GroupedVerifier) &&
                 (c.grouped_verifier_histogram_role != MoEGroupedVerifierHistogramRole::StaticNoPublication);
+            // Handled bank- & quarantine-aware inside Region-1 phasePostRouterLedgerAndMeta
+            // so Dynamic external histogram banks receive exact prefill evidence without double-counting.
+            inv.record_prefill_demand = false;
             for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
             {
                 if (!c.prepared_gate_gemm[e] || !c.prepared_up_gemm[e] || !c.prepared_down_gemm[e])
@@ -675,6 +678,7 @@ public:
                      MoECanonicalRouteArithmeticPolicy::PreweightedContributionThenOrderedAdd)
                         ? std::uint8_t{1u}
                         : std::uint8_t{0u},
+                .record_prefill_demand = record_prefill_demand ? std::uint8_t{1u} : std::uint8_t{0u},
             };
             const std::vector<cuda_mapped_overlay::Region1OverlayBinding> ov_vec{ov};
             if (!uploadCUDAMappedOverlayArray(

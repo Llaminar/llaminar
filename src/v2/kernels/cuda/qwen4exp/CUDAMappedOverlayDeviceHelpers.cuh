@@ -54,7 +54,7 @@ namespace llaminar2::cuda::mapped_overlay
         int hidden = 0;
         std::uint8_t publish_runtime_route_ledger = 0u;
         std::uint8_t preweight_route_slots = 1u;
-        std::uint8_t pad0 = 0u;
+        std::uint8_t record_prefill_demand = 0u;
         std::uint8_t pad1 = 0u;
     };
 

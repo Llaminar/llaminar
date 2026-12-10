@@ -1281,11 +1281,17 @@ namespace llaminar2
                      diagnostic != MoEOverlayNodeLocalRouteTransport::NativeCollective)
             {
                 // Multi-tier Apportioned continuations own only a sparse subset of routed
-                // slots during ordinary prefill; a dense collective across continuation peers
-                // would communicate unowned zero rows for every remote-tier route, violating
-                // Communication Volume. Use compact MappedSparse for ordinary prefill while
-                // preserving NativeCollective for single-row decode.
+                // slots; a dense collective across continuation peers would communicate
+                // unowned zero rows for every remote-tier route, violating Communication
+                // Volume. Pure-GPU DeviceResident continuations use compact MappedSparse
+                // across both ordinary prefill and decode/verifier (fusing peer routes and
+                // shared partials into Region 1 + Region 2 within the bounded megakernel
+                // node budget), while HostResident (GPU+CPU) preserves NativeCollective
+                // for single-row ticketed decode.
                 selected.ordinary_prefill = MoEOverlayNodeLocalRouteTransport::MappedSparse;
+                if (resolveMoEOverlayAuthorityExecutionKind(*bound) ==
+                    MoEOverlayAuthorityExecutionKind::DeviceResident)
+                    selected.decode = MoEOverlayNodeLocalRouteTransport::MappedSparse;
             }
             if (plan.observed_route_transport && *plan.observed_route_transport!=selected)
                 throw std::invalid_argument("MoE route hardware binding changed its immutable transport policy");

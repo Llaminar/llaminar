@@ -3605,9 +3605,22 @@ namespace
         bool bypass_counted_q8_verifier = false;
         if constexpr (CB == 19 && std::is_same_v<Rows, llaminar2::DeviceRowRange>)
             bypass_counted_q8_verifier = (M <= kQFNVocabularyTileRows) && (rows.countOwner() != nullptr);
+        // Size the grouped row tile directly from the bound KPAR partials capacity
+        // for the exact active k-partition count (kb). When KPAR would have to
+        // fragment M across multiple sequential (producer + reducer) tile launches
+        // (e.g. M=64..256 shifted MTP prefill on narrow projections), prefer the
+        // 0-ULP single-launch DirectPublish kernel instead of exploding graph nodes.
+        const int workspace_tile_rows = workspaceBoundedKparTileRows(
+            gemv_ctx,
+            M,
+            kb,
+            N);
+        const bool kpar_would_fragment_tiles =
+            (workspace_tile_rows > 0 && workspace_tile_rows < M);
         if (M >= 2 && (K >= 2048 || M >= 64) && !bypass_counted_q8_verifier &&
-            static_cast<size_t>(direct_grid_x) * static_cast<size_t>(direct_grid_y) >=
-                static_cast<size_t>(std::max(1, sm_count)) * 4u)
+            (kpar_would_fragment_tiles ||
+             static_cast<size_t>(direct_grid_x) * static_cast<size_t>(direct_grid_y) >=
+                 static_cast<size_t>(std::max(1, sm_count)) * 4u))
         {
             nativeQuantisedGemvTensorCoreDirectPublish<CB><<<
                 dim3(direct_grid_x, direct_grid_y, 1),
@@ -3633,14 +3646,6 @@ namespace
             return TensorCoreVerifierPublication::OrderedSinglePartition;
         }
 
-        // Size the grouped row tile directly from the bound KPAR partials capacity
-        // for the exact active k-partition count (kb), avoiding unnecessary multi-tile
-        // launch fragmentation when M is large (e.g. M=256 shifted prefill) and kb is small.
-        const int workspace_tile_rows = workspaceBoundedKparTileRows(
-            gemv_ctx,
-            M,
-            kb,
-            N);
         if (workspace_tile_rows <= 0)
             return std::nullopt;
         float *partials = getKparPartials(

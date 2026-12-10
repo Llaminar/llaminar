@@ -355,11 +355,22 @@ MTPSpeculativeStatePublicationStage::DynamicMoECommitBoundaryBinding originalCom
             }
             if (stage->type() == ComputeStageType::MOE_EXPERT_FFN)
             {
-                auto *moe_stage =
-                    dynamic_cast<MoEExpertComputeStage *>(stage);
-                if (!moe_stage ||
+                auto *publisher =
+                    dynamic_cast<IMoEGroupedVerifierHistogramPublisher *>(stage);
+                // Fused per-layer megakernels (e.g. RetainedCUDAMappedGroupedVerifierHCFFNStage)
+                // absorb MoERoutingStage into the same MOE_EXPERT_FFN node; register the
+                // routed layer boundary directly before registering the stage's histogram role.
+                const bool absorbed_router =
+                    publisher != nullptr &&
+                    dynamic_cast<MoEExpertComputeStage *>(stage) == nullptr;
+                if (!publisher ||
+                    (absorbed_router &&
+                     !histogram_boundaries.registerRoutedLayer(
+                         publisher->groupedVerifierHistogramLayerIndex(),
+                         node_name,
+                         &histogram_boundary_error)) ||
                     !histogram_boundaries.registerStage(
-                        moe_stage,
+                        publisher,
                         node_name,
                         &histogram_boundary_error))
                 {

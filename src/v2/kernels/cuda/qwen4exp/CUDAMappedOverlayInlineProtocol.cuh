@@ -367,9 +367,10 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                         if (t_epoch == 0u || t_epoch < sm.identity.placement_epoch_floor ||
                             pgen == 0u || pbank >= kDeviceMoEOverlayEpochBankCount ||
                             !sbank.valid() || static_cast<std::uint64_t>(*sbank.epoch) != t_epoch ||
-                            usePrefillFixedWire(
-                                launch.prefill_wire_policy,
-                                static_cast<MoEOverlayInferenceGraphRole>(sm.identity.graph_role)))
+                            (launch.physical_rows > 1 &&
+                             usePrefillFixedWire(
+                                 launch.prefill_wire_policy,
+                                 static_cast<MoEOverlayInferenceGraphRole>(sm.identity.graph_role))))
                         {
                             ok = false;
                         }
@@ -679,6 +680,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         const std::uint32_t cta_id = blockIdx.x;
         const std::uint32_t num_ctas = gridDim.x;
 
+        bool wrote_mapped = false;
 #pragma unroll 1
         for (std::uint32_t li = cta_id; li < lane_count; li += num_ctas)
         {
@@ -873,8 +875,13 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                 launch.packet.original_route_slots[e] = sm.orig_slots[e];
                 launch.packet.compact_route_slots[e] = sm.compact_slots[e];
             }
+            wrote_mapped = true;
             __syncthreads();
         }
+        // Each CTA that wrote system-mapped PCIe metadata must flush at system scope before
+        // `grid.sync()` so CTA 0's timeline release orders every CTA's writes under PTX MCM.
+        if (wrote_mapped && threadIdx.x == 0u)
+            __threadfence_system();
     }
 
     __device__ __forceinline__ void copyHiddenRowCoalesced(
@@ -926,6 +933,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         const std::uint32_t cta_id = blockIdx.x;
         const std::uint32_t num_ctas = gridDim.x;
         auto &task_sm = *reinterpret_cast<HiddenTaskSmem *>(cta_smem);
+        bool wrote_mapped = false;
 
 #pragma unroll 1
         for (std::uint32_t task = cta_id; task < total_tasks; task += num_ctas)
@@ -982,6 +990,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                 continue;
 
             copyHiddenRowCoalesced(task_sm.src_row, task_sm.dst_row, task_sm.width);
+            wrote_mapped = true;
             __syncthreads();
             if (threadIdx.x == 0u && task_sm.shared_bytes_out != nullptr)
             {
@@ -990,6 +999,8 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                     static_cast<unsigned long long>(task_sm.width * sizeof(float)));
             }
         }
+        if (wrote_mapped && threadIdx.x == 0u)
+            __threadfence_system();
     }
 
     /** @brief Fence all system-mapped metadata + hidden bytes once and release all lane timelines. */
@@ -1095,7 +1106,9 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
     static __device__ __noinline__ void phaseMappedNodeLocalPayload(
         const MoENodeLocalRoutePublishLaunch *launch_ptr,
         const NodeLocalPublishSharedState *grid_state,
-        std::uint32_t live_route_slots) noexcept
+        std::uint32_t live_route_slots,
+        const float *shared_src,
+        std::uint32_t live_rows) noexcept
     {
         if (grid_state->lane_ready == 0u) return;
         const auto &launch = *launch_ptr;
@@ -1105,6 +1118,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
             live_route_slots < launch.live_route_slots ? live_route_slots : launch.live_route_slots;
         const std::uint32_t cta_id = blockIdx.x;
         const std::uint32_t num_ctas = gridDim.x;
+        bool wrote_peer = false;
 
 #pragma unroll 1
         for (std::uint32_t slot = cta_id; slot < slots; slot += num_ctas)
@@ -1198,7 +1212,21 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
             __syncthreads();
             if (threadIdx.x == 0u)
                 launch.lane.slot_epochs[slot] = slot_epoch_word;
+            wrote_peer = true;
         }
+        if (shared_src != nullptr && launch.lane.shared_payload != nullptr)
+        {
+#pragma unroll 1
+            for (std::uint32_t row = cta_id; row < live_rows; row += num_ctas)
+            {
+                const std::size_t base = static_cast<std::size_t>(row) * width;
+                copyHiddenRowCoalesced(shared_src + base, launch.lane.shared_payload + base, width);
+                wrote_peer = true;
+            }
+            __syncthreads();
+        }
+        if (wrote_peer && threadIdx.x == 0u)
+            __threadfence_system();
     }
 
     static __device__ __noinline__ void phaseMappedNodeLocalFinish(
@@ -1244,6 +1272,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         const bool filter_to_local = (a.flags & 1u) != 0u;
         const bool retain_deferred = (a.flags & 2u) != 0u;
         const bool is_inter_shard = (a.flags & 4u) != 0u;
+        const bool collect_decode_hist = (a.flags & 8u) != 0u;
 
 #pragma unroll 1
         for (std::size_t s = start; s < max_slots; s += stride)
@@ -1284,6 +1313,38 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                 {
                     rt->topk_expert_ids[s] = is_local ? eid : -1;
                     rt->topk_weights[s] = local_w;
+                    if (collect_decode_hist && eid >= 0 && eid < a.num_experts &&
+                        eid < static_cast<std::int32_t>(kDeviceMoEMaxExperts))
+                    {
+                        std::uint64_t *sel_hist = nullptr;
+                        std::uint64_t *loc_hist = nullptr;
+                        bool admits = true;
+                        if (rt->runtime_histogram_banks || rt->runtime_histogram_active_bank)
+                        {
+                            if (!rt->runtime_histogram_banks || !rt->runtime_histogram_active_bank)
+                                asm("trap;");
+                            const std::uint32_t state = *rt->runtime_histogram_active_bank;
+                            if ((state & ~llaminar2::moe_runtime_abi::kHistogramWriterStateMask) != 0u)
+                                asm("trap;");
+                            admits =
+                                (state & llaminar2::moe_runtime_abi::kHistogramWriterQuarantineBit) == 0u;
+                            const std::uint32_t bank =
+                                state & llaminar2::moe_runtime_abi::kHistogramWriterBankMask;
+                            sel_hist = rt->runtime_histogram_banks[bank].selected[0];
+                            loc_hist = rt->runtime_histogram_banks[bank].local[0];
+                        }
+                        else
+                        {
+                            sel_hist = rt->decode_histogram;
+                            loc_hist = rt->decode_local_histogram;
+                        }
+                        if (admits)
+                        {
+                            atomicAdd(reinterpret_cast<unsigned long long *>(&sel_hist[eid]), 1ULL);
+                            if (is_local)
+                                atomicAdd(reinterpret_cast<unsigned long long *>(&loc_hist[eid]), 1ULL);
+                        }
+                    }
                 }
             }
             else

@@ -198,7 +198,18 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
             }
             bool lowered_post = false;
             if (trimmed_terminal_m1)
+            {
                 lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+                if (!lowered_post &&
+                    !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+                    config_.moe.routed_expert_plan &&
+                    hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan))
+                {
+                    lowered_post = lowerCUDAMappedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+                    if (lowered_post)
+                        (void)lowerCUDAMappedOverlayReturnFoldGate(graph, layer_prefix);
+                }
+            }
             if (!lowered_post)
                 lowered_post = lowerCUDARetainedPrefillHCFFN(graph, composition.attention_terminal);
             if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
@@ -275,22 +286,43 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
         input.seq_len >= 1 && input.seq_len <= 16 && input.batch_size == 1)
     {
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
         const bool lowered_pre = isGDNLayer(composition.layer)
-            ? lowerRetainedCUDAGroupedVerifierGDN(graph, "layer" + std::to_string(composition.layer) + "_gdn_proj",
+            ? lowerRetainedCUDAGroupedVerifierGDN(graph, layer_prefix + "gdn_proj",
                                                   composition.input_boundary)
-            : lowerRetainedCUDAGroupedVerifierQSA(graph, "layer" + std::to_string(composition.layer) + "_",
+            : lowerRetainedCUDAGroupedVerifierQSA(graph, layer_prefix,
                                                   composition.input_boundary);
         const bool mapped_cuda_overlay = config_.moe.routed_expert_plan &&
+            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
             hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan);
-        const bool lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal) ||
-            (mapped_cuda_overlay && lowerCUDAMappedGroupedVerifierHCFFN(graph, composition.attention_terminal));
+        bool lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+        bool lowered_mapped_post = false;
+        if (!lowered_post && mapped_cuda_overlay)
+        {
+            lowered_post = lowerCUDAMappedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+            if (lowered_post)
+            {
+                lowered_mapped_post = true;
+                (void)lowerCUDAMappedOverlayReturnFoldGate(graph, layer_prefix);
+            }
+        }
+        if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+        {
+            if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph fused node-local shared-expert reduction was not lowered for " +
+                    layer_prefix + " on " + composition.device.toString());
+            }
+        }
         if (!lowered_pre)
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
         if (!lowered_post)
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
         if (lowered_pre && lowered_post &&
             config_.moe.routed_expert_plan &&
-            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) || mapped_cuda_overlay))
+            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) || lowered_mapped_post))
             graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
         return;
     }
@@ -369,20 +401,49 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
 #endif
     const auto &internalBoundary = composition.attention_terminal;
     const auto *boundary=graph.getNode(internalBoundary);
-    if(composition.device.is_cuda() && config_.moe.routed_expert_plan &&
-        hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan) &&
-        qfnCUDAMappedRetainedM1HCFFNCandidate())
-    {
-        lowerCUDAMappedRetainedM1HCFFN(graph,internalBoundary);
-        return;
-    }
 #ifdef HAVE_CUDA
     if (composition.device.is_cuda())
     {
-        const bool lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, internalBoundary);
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        const bool mapped_cuda_overlay = config_.moe.routed_expert_plan &&
+            hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan);
+        const bool full_graph_mapped_overlay = mapped_cuda_overlay &&
+            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan);
+        if (mapped_cuda_overlay && !full_graph_mapped_overlay &&
+            qfnCUDAMappedRetainedM1HCFFNCandidate())
+        {
+            lowerCUDAMappedRetainedM1HCFFN(graph, internalBoundary);
+            return;
+        }
+        bool lowered_post = false;
+        bool lowered_mapped_post = false;
+        if (full_graph_mapped_overlay)
+        {
+            lowered_post = lowerCUDAMappedGroupedVerifierHCFFN(graph, internalBoundary);
+            if (lowered_post)
+            {
+                lowered_mapped_post = true;
+                (void)lowerCUDAMappedOverlayReturnFoldGate(graph, layer_prefix);
+            }
+        }
+        else
+        {
+            lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, internalBoundary);
+        }
+        if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+        {
+            if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph fused node-local shared-expert reduction was not lowered for " +
+                    layer_prefix + " on " + composition.device.toString());
+            }
+        }
         if (lowered_post &&
             config_.moe.routed_expert_plan &&
-            hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan))
+            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) || lowered_mapped_post))
             graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
         return;
     }

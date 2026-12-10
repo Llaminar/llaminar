@@ -94,7 +94,8 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 a.flags =
                     (inv.filter_to_local_runtime_experts ? 1u : 0u) |
                     (inv.retain_routes_for_deferred_commit ? 2u : 0u) |
-                    (inv.runtime_projection == MappedRuntimeProjectionKind::IntermediateShard ? 4u : 0u);
+                    (inv.runtime_projection == MappedRuntimeProjectionKind::IntermediateShard ? 4u : 0u) |
+                    (inv.collect_decode_histogram ? 8u : 0u);
             }
             __syncthreads();
             protocol::phaseMappedPublishRuntimeLedger(args_smem);
@@ -156,6 +157,128 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 grouped_verifier::verifierQuantizeBlock32(y, dst_codes + static_cast<std::size_t>(blk) * 32u, dst_scales + blk, lane);
             }
             __syncthreads();
+        }
+
+        template <PrefillHCFFNCodebookShard Shard>
+        __device__ __forceinline__ void phaseMappedRoutedDownPartitioned256Body(
+            const MappedGroupedVerifierHCFFNInvocation &inv,
+            MappedBankCache &mapped_bank_sh,
+            gv::VerifierHCFFNShared &sh)
+        {
+            constexpr bool kAllowSums = gv::shardNeedsActSums<Shard>();
+            if (threadIdx.x == 0u)
+            {
+                const int n_act = reinterpret_cast<const std::int32_t *>(
+                    static_cast<const unsigned char *>(inv.scratch) + inv.scratch_off[14])[0];
+                const int d256 = static_cast<int>((static_cast<unsigned>(inv.hidden) + 255u) >> 8);
+                sh.loop_meta[0] = d256;
+                sh.loop_meta[1] = n_act * d256;
+                sh.loop_meta[2] = gv::readCtaIdFresh();
+            }
+            __syncthreads();
+#pragma unroll 1
+            while (sh.loop_meta[2] < sh.loop_meta[1])
+            {
+                if (threadIdx.x == 0u)
+                {
+                    const auto *sb0 = static_cast<const unsigned char *>(inv.scratch);
+                    const int d256 = sh.loop_meta[0];
+                    const int t = sh.loop_meta[2];
+                    const int ae = t / d256;
+                    const std::int32_t eid = reinterpret_cast<const std::int32_t *>(sb0 + inv.scratch_off[13])[ae];
+                    sh.loop_meta[3] = static_cast<int>(reinterpret_cast<const std::uint32_t *>(sb0 + inv.scratch_off[11])[eid]);
+                    sh.loop_meta[4] = static_cast<int>(reinterpret_cast<const std::uint32_t *>(sb0 + inv.scratch_off[12])[eid]);
+                    sh.loop_meta[5] = (t - ae * d256) * 256;
+                    sh.loop_meta[6] = 0;
+                    const auto *rt_exp = mapped_bank_sh.rt_exp;
+                    *reinterpret_cast<DeviceNativeQuantisedMatrixDesc *>(mapped_bank_sh.sh_gu_proj_bytes) =
+                        rt_exp ? rt_exp[eid].down : inv.direct_down_descs[eid];
+                }
+                __syncthreads();
+#pragma unroll 1
+                while (sh.loop_meta[6] < sh.loop_meta[3])
+                {
+                    {
+                        const auto *sb = static_cast<const unsigned char *>(inv.scratch);
+                        const auto *q8_c = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[15]);
+                        const auto *q8_s = reinterpret_cast<const float *>(sb + inv.scratch_off[16]);
+                        const unsigned tf = threadIdx.x;
+                        const unsigned warp = tf >> 5;
+                        const unsigned lane = tf & 31u;
+                        const unsigned blocks = static_cast<unsigned>(inv.routed_intermediate) >> 5;
+                        const unsigned row_i = static_cast<unsigned>(sh.loop_meta[4] + sh.loop_meta[6]);
+#pragma unroll 1
+                        for (unsigned b = warp; b < blocks; b += 8u)
+                        {
+                            int8_t *dst_c = sh.proj.dn_f32.codes[0] + b * 32u;
+                            dst_c[lane] = __ldg(q8_c + static_cast<std::size_t>(row_i) * static_cast<unsigned>(inv.routed_intermediate) + b * 32u + lane);
+                            if (lane == 0u)
+                                sh.proj.dn_f32.scales[0][b] = __ldg(q8_s + static_cast<std::size_t>(row_i) * blocks + b);
+                            if constexpr (kAllowSums)
+                            {
+                                __syncwarp();
+                                if (lane == 0u)
+                                {
+                                    const int4 *a4 = reinterpret_cast<const int4 *>(dst_c);
+                                    const int4 lo = a4[0], hi = a4[1];
+                                    sh.proj.dn_f32.s0[0][b] = static_cast<int16_t>(__dp4a(lo.y, 0x01010101, __dp4a(lo.x, 0x01010101, 0)));
+                                    sh.proj.dn_f32.s1[0][b] = static_cast<int16_t>(__dp4a(lo.w, 0x01010101, __dp4a(lo.z, 0x01010101, 0)));
+                                    sh.proj.dn_f32.s2[0][b] = static_cast<int16_t>(__dp4a(hi.y, 0x01010101, __dp4a(hi.x, 0x01010101, 0)));
+                                    sh.proj.dn_f32.s3[0][b] = static_cast<int16_t>(__dp4a(hi.w, 0x01010101, __dp4a(hi.z, 0x01010101, 0)));
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    {
+                        const auto &d_desc = *reinterpret_cast<const DeviceNativeQuantisedMatrixDesc *>(mapped_bank_sh.sh_gu_proj_bytes);
+                        const unsigned col = static_cast<unsigned>(sh.loop_meta[5]) + threadIdx.x;
+                        if (col < static_cast<unsigned>(d_desc.n))
+                        {
+                            const unsigned blocks = static_cast<unsigned>(inv.routed_intermediate) >> 5;
+                            const unsigned bps_v = (blocks + static_cast<unsigned>(inv.routed_down_k_partitions) - 1u) /
+                                static_cast<unsigned>(inv.routed_down_k_partitions);
+                            float acc = 0.0f;
+                            float part = 0.0f;
+                            unsigned rem = bps_v;
+#pragma unroll 1
+                            for (unsigned b = 0u; b < blocks; ++b)
+                            {
+                                int32_t ww[8];
+                                grouped_verifier::DecodedVerifierBlockScale ws;
+                                const uint8_t mode = gv::dispatchDecodeSingleCol<Shard, true>(d_desc, b, col, ww, ws);
+                                part = __fadd_rn(part, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.proj.dn_f32, 0, b, ws));
+                                if (--rem == 0u || b + 1u == blocks)
+                                {
+                                    acc = __fadd_rn(acc, part);
+                                    part = 0.0f;
+                                    rem = bps_v;
+                                }
+                            }
+                            acc = __fadd_rn(acc, 0.0f);
+                            const std::int32_t *pk_v = reinterpret_cast<const std::int32_t *>(
+                                static_cast<const unsigned char *>(inv.scratch) + inv.scratch_off[14]) + 8 + sh.loop_meta[4];
+                            grouped_verifier::storeVerifierOutputRow(inv.route_partials, inv.hidden, col, sh.loop_meta[6], acc, true, pk_v, inv.top_k);
+                        }
+                    }
+                    __syncthreads();
+                    if (threadIdx.x == 0u)
+                        sh.loop_meta[6] += 1;
+                    __syncthreads();
+                }
+                if (threadIdx.x == 0u)
+                    sh.loop_meta[2] += static_cast<int>(gridDim.x);
+                __syncthreads();
+            }
+        }
+
+        template <PrefillHCFFNCodebookShard Shard>
+        __device__ __noinline__ void phaseMappedRoutedDownPartitioned256OutOfLine(
+            const MappedGroupedVerifierHCFFNInvocation &inv,
+            MappedBankCache &mapped_bank_sh,
+            gv::VerifierHCFFNShared &sh)
+        {
+            phaseMappedRoutedDownPartitioned256Body<Shard>(inv, mapped_bank_sh, sh);
         }
     } // namespace detail
 
@@ -1825,10 +1948,13 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 const bool need_non_q8_sh = (inv.shared_intermediate > 0 && inv.shared_output != nullptr) &&
                     (inv.shared_down.weights.codebook_id != 19u);
                 const int sh_tasks = need_non_q8_sh ? d256 : 0;
+                const bool rt_bps1_init =
+                    (inv.routed_down_k_partitions == static_cast<int>(static_cast<unsigned>(inv.routed_intermediate) >> 5));
+                const int rt_tasks = rt_bps1_init ? (ctrs[0] * d256) : 0;
                 sh.loop_meta[0] = d256;
                 sh.loop_meta[1] = sh_tasks;
-                sh.loop_meta[2] = sh_tasks + ctrs[0] * d256;
-                sh.loop_meta[3] = atomicAdd(&ctrs[2], 1);
+                sh.loop_meta[2] = sh_tasks + rt_tasks;
+                sh.loop_meta[3] = (sh_tasks + rt_tasks > 0) ? atomicAdd(&ctrs[2], 1) : 0;
                 if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                 {
                     *reinterpret_cast<DeviceNativeQuantisedMatrixDesc *>(mapped_bank_sh.sh_gu_proj_bytes) =
@@ -1893,133 +2019,109 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 }
                 __syncthreads();
             }
+            if (inv.routed_down_k_partitions != static_cast<int>(static_cast<unsigned>(inv.routed_intermediate) >> 5))
+            {
+                // Note: for `kSkippedPreQ8` shards (`ShardIQ2`/`ShardIQc`), Phase 3a already
+                // quantized SwiGLU directly into `scratch_off[15..16]` (`rt_q8_c`/`rt_q8_s`);
+                // for all other shards, lines 1917..1942 above already populated `scratch_off[15..16]`.
+                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd ||
+                              Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
+                              Shard == PrefillHCFFNCodebookShard::ShardIQc)
+                    detail::phaseMappedRoutedDownPartitioned256OutOfLine<Shard>(inv, mapped_bank_sh, sh);
+                else
+                    detail::phaseMappedRoutedDownPartitioned256Body<Shard>(inv, mapped_bank_sh, sh);
+            }
         }
         else
         {
             const unsigned tid = threadIdx.x;
             auto *sb = static_cast<unsigned char *>(inv.scratch);
             const bool has_shared_c = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
-            const bool sh_bps1 = (!has_shared_c) ||
-                (static_cast<unsigned>(inv.shared_down.k_partitions) ==
-                 static_cast<unsigned>(inv.shared_down.weights.blocks_per_row));
-            const bool rt_bps1 = (inv.routed_down_k_partitions == static_cast<int>(static_cast<unsigned>(inv.routed_intermediate) >> 5));
-            if (rt_bps1 && sh_bps1)
+            if (tid == 0u)
             {
-                if (tid == 0u)
-                {
-                    const int n_act = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[0];
-                    const int d256 = static_cast<int>((static_cast<unsigned>(inv.hidden) + 255u) >> 8);
-                    const int sh_tasks = has_shared_c ? d256 : 0;
-                    sh.loop_meta[0] = d256;
-                    sh.loop_meta[1] = sh_tasks;
-                    sh.loop_meta[2] = sh_tasks + n_act * d256;
-                }
-                __syncthreads();
-                const int gd = static_cast<int>(gridDim.x);
-#pragma unroll 1
-                for (int task = detail::gv::readCtaIdFresh(); task < sh.loop_meta[2]; task += gd)
-                {
-                    const bool is_sh = (task < sh.loop_meta[1]);
-                    unsigned col_b = 0u;
-                    int r_cnt = live_rows;
-                    const DeviceNativeQuantisedMatrixDesc *d_ptr = &inv.shared_down.weights;
-                    const std::int32_t *pk_v = nullptr;
-                    const int8_t *ac_v = nullptr;
-                    const float *as_v = nullptr;
-                    float *out_v = inv.shared_output;
-                    int stride_k = inv.shared_intermediate, stride_b = inv.shared_intermediate / 32;
-                    if (is_sh)
-                    {
-                        col_b = static_cast<unsigned>(task * 256);
-                        ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[17]);
-                        as_v = reinterpret_cast<const float *>(
-                            sb + inv.scratch_off[17] + ((static_cast<unsigned>(live_rows) * static_cast<unsigned>(inv.shared_intermediate) + 63u) & ~63u));
-                    }
-                    else
-                    {
-                        const auto *rt_exp = mapped_bank_sh.rt_exp;
-                        const int d256 = sh.loop_meta[0];
-                        const int rt_task = task - sh.loop_meta[1];
-                        const int ae = rt_task / d256;
-                        col_b = static_cast<unsigned>((rt_task - ae * d256) * 256);
-                        const std::int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
-                        r_cnt = static_cast<int>(reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
-                        const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12])[eid];
-                        d_ptr = rt_exp ? &rt_exp[eid].down : &inv.direct_down_descs[eid];
-                        pk_v = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]) + 8 + start;
-                        ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[15]) +
-                            static_cast<std::size_t>(start) * inv.routed_intermediate;
-                        as_v = reinterpret_cast<const float *>(sb + inv.scratch_off[16]) +
-                            static_cast<std::size_t>(start) * (inv.routed_intermediate / 32);
-                        out_v = inv.route_partials;
-                        stride_k = inv.routed_intermediate;
-                        stride_b = inv.routed_intermediate / 32;
-                    }
-                    detail::gv::dispatchVerifierDirectBps1Compat<Shard>(
-                        *d_ptr, col_b, r_cnt, is_sh ? nullptr : pk_v, false,
-                        ac_v, as_v, stride_k, stride_b,
-                        out_v, inv.hidden, !is_sh, inv.top_k);
-                }
+                const int n_act = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[0];
+                const int d256 = static_cast<int>((static_cast<unsigned>(inv.hidden) + 255u) >> 8);
+                const int sh_tasks = has_shared_c ? d256 : 0;
+                sh.loop_meta[0] = d256;
+                sh.loop_meta[1] = sh_tasks;
+                sh.loop_meta[2] = sh_tasks + n_act * d256;
             }
-            else
-            {
-                if (tid == 0u)
-                {
-                    const int n_act = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[0];
-                    const int d64 = (inv.hidden + 63) / 64;
-                    const int sh_tasks = has_shared_c ? d64 : 0;
-                    sh.loop_meta[0] = d64;
-                    sh.loop_meta[1] = sh_tasks;
-                    sh.loop_meta[2] = sh_tasks + n_act * d64;
-                }
-                __syncthreads();
+            __syncthreads();
 #pragma unroll 1
-                for (int task = detail::gv::readCtaIdFresh(); task < sh.loop_meta[2]; task += static_cast<int>(gridDim.x))
+            for (int task = detail::gv::readCtaIdFresh(); task < sh.loop_meta[2]; task += static_cast<int>(gridDim.x))
+            {
+                const bool is_sh = (task < sh.loop_meta[1]);
+                unsigned col_b = 0u, kb_v = static_cast<unsigned>(inv.routed_down_k_partitions);
+                int r_cnt = live_rows;
+                const DeviceNativeQuantisedMatrixDesc *d_ptr = &inv.shared_down.weights;
+                const std::int32_t *pk_v = nullptr;
+                const int8_t *ac_v = nullptr;
+                const float *as_v = nullptr;
+                float *out_v = inv.shared_output;
+                int stride_k = inv.shared_intermediate, stride_b = inv.shared_intermediate / 32;
+                if (is_sh)
                 {
-                    const bool is_sh = (task < sh.loop_meta[1]);
-                    unsigned col_b = 0u, kb_v = static_cast<unsigned>(inv.routed_down_k_partitions);
-                    int r_cnt = live_rows;
-                    const DeviceNativeQuantisedMatrixDesc *d_ptr = &inv.shared_down.weights;
-                    const std::int32_t *pk_v = nullptr;
-                    const int8_t *ac_v = nullptr;
-                    const float *as_v = nullptr;
-                    float *out_v = inv.shared_output;
-                    int stride_k = inv.shared_intermediate, stride_b = inv.shared_intermediate / 32;
-                    if (is_sh)
-                    {
-                        col_b = static_cast<unsigned>(task * 64);
-                        kb_v = static_cast<unsigned>(inv.shared_down.k_partitions);
-                        ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[17]);
-                        as_v = reinterpret_cast<const float *>(
-                            sb + inv.scratch_off[17] + ((static_cast<unsigned>(live_rows) * static_cast<unsigned>(inv.shared_intermediate) + 63u) & ~63u));
-                    }
-                    else
-                    {
-                        const auto *rt_exp = mapped_bank_sh.rt_exp;
-                        const int d64 = sh.loop_meta[0];
-                        const int rt_task = task - sh.loop_meta[1];
-                        const int ae = rt_task / d64;
-                        col_b = static_cast<unsigned>((rt_task - ae * d64) * 64);
-                        const std::int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
-                        r_cnt = static_cast<int>(reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
-                        const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12])[eid];
-                        d_ptr = rt_exp ? &rt_exp[eid].down : &inv.direct_down_descs[eid];
-                        pk_v = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]) + 8 + start;
-                        ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[15]) +
-                            static_cast<std::size_t>(start) * inv.routed_intermediate;
-                        as_v = reinterpret_cast<const float *>(sb + inv.scratch_off[16]) +
-                            static_cast<std::size_t>(start) * (inv.routed_intermediate / 32);
-                        out_v = inv.route_partials;
-                        stride_k = inv.routed_intermediate;
-                        stride_b = inv.routed_intermediate / 32;
-                    }
+                    col_b = static_cast<unsigned>(task * 256);
+                    kb_v = static_cast<unsigned>(inv.shared_down.k_partitions);
+                    ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[17]);
+                    as_v = reinterpret_cast<const float *>(
+                        sb + inv.scratch_off[17] + ((static_cast<unsigned>(live_rows) * static_cast<unsigned>(inv.shared_intermediate) + 63u) & ~63u));
+                }
+                else
+                {
+                    const auto *rt_exp = mapped_bank_sh.rt_exp;
+                    const int d256 = sh.loop_meta[0];
+                    const int rt_task = task - sh.loop_meta[1];
+                    const int ae = rt_task / d256;
+                    col_b = static_cast<unsigned>((rt_task - ae * d256) * 256);
+                    const std::int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
+                    r_cnt = static_cast<int>(reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
+                    const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12])[eid];
+                    d_ptr = rt_exp ? &rt_exp[eid].down : &inv.direct_down_descs[eid];
+                    pk_v = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]) + 8 + start;
+                    ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[15]) +
+                        static_cast<std::size_t>(start) * inv.routed_intermediate;
+                    as_v = reinterpret_cast<const float *>(sb + inv.scratch_off[16]) +
+                        static_cast<std::size_t>(start) * (inv.routed_intermediate / 32);
+                    out_v = inv.route_partials;
+                    stride_k = inv.routed_intermediate;
+                    stride_b = inv.routed_intermediate / 32;
+                }
+                const unsigned col = col_b + tid;
+                if (col < static_cast<unsigned>(d_ptr->n))
+                {
                     const unsigned blocks_v = static_cast<unsigned>(d_ptr->blocks_per_row);
                     const unsigned bps_v = (blocks_v + kb_v - 1u) / kb_v;
-                    float dummy_lo = 0.0f, dummy_hi = 0.0f;
-                    detail::gv::dispatchVerifierReduceTile<Shard, true>(
-                        *d_ptr, col_b, r_cnt, kb_v, bps_v, pk_v, false,
-                        ac_v, as_v, stride_k, stride_b, sh.proj,
-                        dummy_lo, dummy_hi, out_v, inv.hidden, !is_sh, inv.top_k);
+#pragma unroll 1
+                    for (int r0 = 0; r0 < r_cnt; ++r0)
+                    {
+                        float acc = 0.0f;
+                        float part = 0.0f;
+                        unsigned rem = bps_v;
+#pragma unroll 1
+                        for (unsigned b = 0u; b < blocks_v; ++b)
+                        {
+                            int32_t ww[8];
+                            grouped_verifier::DecodedVerifierBlockScale ws;
+                            const uint8_t mode = detail::gv::dispatchDecodeSingleCol<Shard, true>(*d_ptr, b, col, ww, ws);
+                            const float term = grouped_verifier::evalDirectBlockByMode<true>(
+                                mode, ww,
+                                ac_v + static_cast<std::size_t>(r0) * static_cast<unsigned>(stride_k) + b * 32u,
+                                __ldg(as_v + static_cast<std::size_t>(r0) * static_cast<unsigned>(stride_b) + b),
+                                ws);
+                            part = __fadd_rn(part, term);
+                            if (--rem == 0u || b + 1u == blocks_v)
+                            {
+                                acc = __fadd_rn(acc, part);
+                                part = 0.0f;
+                                rem = bps_v;
+                            }
+                        }
+                        if (blocks_v < kb_v * bps_v)
+                            acc = __fadd_rn(acc, 0.0f);
+                        grouped_verifier::storeVerifierOutputRow(
+                            out_v, inv.hidden, col, r0, acc, !is_sh, pk_v, inv.top_k);
+                    }
                 }
             }
         }
@@ -2060,7 +2162,11 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     protocol::phaseMappedNodeLocalBegin(&inv.node_local_publish, nl_state);
                 cooperative_groups::this_grid().sync();
                 protocol::phaseMappedNodeLocalPayload(
-                    &inv.node_local_publish, nl_state, static_cast<std::uint32_t>(total_pairs));
+                    &inv.node_local_publish,
+                    nl_state,
+                    static_cast<std::uint32_t>(total_pairs),
+                    inv.node_local_publish_shared ? inv.shared_output : nullptr,
+                    static_cast<std::uint32_t>(lr3));
                 cooperative_groups::this_grid().sync();
                 if (detail::gv::readCtaIdFresh() == 0)
                     protocol::phaseMappedNodeLocalFinish(&inv.node_local_publish, nl_state);

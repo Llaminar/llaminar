@@ -99,6 +99,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         bool publish_runtime_route_ledger = false;
         bool filter_to_local_runtime_experts = true;
         bool retain_routes_for_deferred_commit = false;
+        bool collect_decode_histogram = false;
 
         bool has_previous_write = false;
         const float *prev_write_residual = nullptr;
@@ -145,6 +146,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
 
         /** Optional inline node-local peer sparse route publish (non-root peer only). */
         bool has_node_local_publish = false;
+        bool node_local_publish_shared = false;
         MoENodeLocalRoutePublishLaunch node_local_publish{};
 
         void *scratch = nullptr;

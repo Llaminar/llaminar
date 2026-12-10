@@ -109,6 +109,16 @@ namespace
     }
 } // namespace
 
+struct CUDAMappedOverlayAbsorbedReturnLanes
+{
+    std::vector<MoEOverlayMappedActivationDeviceLane> lanes;
+    TensorBase *canonical_route_contributions = nullptr;
+    BufferId canonical_route_contributions_buffer_id = BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS;
+    std::int32_t physical_rows = 0;
+    std::uint32_t stage_ordinal = 0u;
+    std::int32_t model_layer_index = -1;
+};
+
 struct CUDAMappedOverlayReturnFoldGateDeclaration
 {
     DeviceId device = DeviceId::invalid();
@@ -117,7 +127,7 @@ struct CUDAMappedOverlayReturnFoldGateDeclaration
     int top_k = 0;
     int d_model = 0;
     const std::int32_t *live_rows = nullptr;
-    std::optional<MoEOverlayActivationReturnConsumeBatchStage::Params> return_batch;
+    std::optional<CUDAMappedOverlayAbsorbedReturnLanes> return_lanes;
     std::optional<MoECanonicalRouteReduceStage::Params> route_reduce;
     std::optional<SharedExpertGateStage::Params> shared_gate;
     bool fuse_peer_shared_reduce = false;
@@ -132,7 +142,7 @@ public:
     {
         if (!device().is_cuda() || decl_.row_capacity <= 0 || decl_.d_model <= 0)
             throw std::invalid_argument("CUDAMappedOverlayReturnFoldGate requires valid CUDA geometry");
-        if (!decl_.return_batch && !decl_.route_reduce && !decl_.shared_gate)
+        if (!decl_.return_lanes && !decl_.route_reduce && !decl_.shared_gate)
             throw std::invalid_argument("CUDAMappedOverlayReturnFoldGate requires at least one fused phase");
 
         const std::size_t uM = static_cast<std::size_t>(decl_.row_capacity);
@@ -146,15 +156,15 @@ public:
                 list.push_back({t, id, elems * sizeof(float), {}});
         };
 
-        if (decl_.return_batch)
+        if (decl_.return_lanes)
         {
-            addPort(inouts_, decl_.return_batch->canonical_route_contributions,
-                    decl_.return_batch->canonical_route_contributions_buffer_id, uM * uK * uH);
+            addPort(inouts_, decl_.return_lanes->canonical_route_contributions,
+                    decl_.return_lanes->canonical_route_contributions_buffer_id, uM * uK * uH);
         }
         if (decl_.route_reduce)
         {
             const auto &rr = *decl_.route_reduce;
-            if (!decl_.return_batch)
+            if (!decl_.return_lanes)
             {
                 addPort(inputs_, rr.canonical_route_contributions,
                         rr.canonical_route_contributions_buffer_id, uM * uK * uH);
@@ -194,10 +204,10 @@ public:
     {
         return GraphLaunchPreparationPolicy::CaptureOnly;
     }
-    bool isCollectiveStage() const override { return decl_.return_batch.has_value(); }
+    bool isCollectiveStage() const override { return decl_.return_lanes.has_value(); }
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
     {
-        return decl_.return_batch
+        return decl_.return_lanes
                    ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                    : CollectiveGraphCaptureAuthority::RuntimeBackend;
     }
@@ -253,26 +263,25 @@ public:
         inv.d_model = decl_.d_model;
         inv.live_rows = decl_.live_rows;
 
-        if (decl_.return_batch)
+        if (decl_.return_lanes)
         {
-            const auto &rb = *decl_.return_batch;
-            if (!rb.transaction || !rb.canonical_route_contributions ||
-                !rb.canonical_route_contributions->gpu_data_ptr())
-                throw std::runtime_error("CUDAMappedOverlayReturnFoldGate missing return batch resources");
-            const auto &tx = *rb.transaction;
-            const auto &lanes = tx.lanes();
+            const auto &rl = *decl_.return_lanes;
+            if (!rl.canonical_route_contributions ||
+                !rl.canonical_route_contributions->gpu_data_ptr())
+                throw std::runtime_error("CUDAMappedOverlayReturnFoldGate missing return lane resources");
+            const auto &lanes = rl.lanes;
             if (!lanes.empty())
             {
-                const std::uint32_t bank = moeOverlayActivationBufferIndex(tx.stageOrdinal());
+                const std::uint32_t bank = moeOverlayActivationBufferIndex(rl.stage_ordinal);
                 const std::uint64_t timeline = moeOverlayActivationLeasedTimelineValue(
-                    moeOverlayActivationBufferVisit(tx.stageOrdinal()));
+                    moeOverlayActivationBufferVisit(rl.stage_ordinal));
                 std::vector<cuda_return_fold_gate::MappedOverlayReturnLane> host_lanes;
                 host_lanes.reserve(lanes.size());
                 bool retire_final = false;
                 for (std::size_t li = 0u; li < lanes.size(); ++li)
                 {
                     const auto &lane = lanes[li];
-                    const auto payload = lane.dispatchPayload(tx.physicalRows());
+                    const auto payload = lane.dispatchPayload(rl.physical_rows);
                     if (!payload.valid())
                         throw std::runtime_error("CUDAMappedOverlayReturnFoldGate invalid lane payload");
                     MoEOverlayActivationTimelineWaitDeviceBinding wait{};
@@ -284,19 +293,19 @@ public:
                         .control = lane.control_device,
                         .grant = lane.grant_device,
                         .canonical_route_contributions_fp32 =
-                            static_cast<float *>(rb.canonical_route_contributions->gpu_data_ptr()),
+                            static_cast<float *>(rl.canonical_route_contributions->gpu_data_ptr()),
                         .original_invocations = lane.original_invocations,
                         .retained_stage_count = lane.retained_stage_count,
-                        .physical_rows = tx.physicalRows(),
-                        .stage_ordinal = tx.stageOrdinal(),
-                        .model_layer_index = tx.modelLayerIndex(),
+                        .physical_rows = rl.physical_rows,
+                        .stage_ordinal = rl.stage_ordinal,
+                        .model_layer_index = rl.model_layer_index,
                         .prefill_wire_policy = cudaOverlayLanePrefillWirePolicy(lane),
                     };
                     if (!pkt.valid())
                         throw std::runtime_error("CUDAMappedOverlayReturnFoldGate invalid return packet descriptor");
                     if (lane.original_invocations.deviceOwned() &&
                         lane.retained_stage_count != 0u &&
-                        tx.stageOrdinal() + 1u == lane.retained_stage_count)
+                        rl.stage_ordinal + 1u == lane.retained_stage_count)
                     {
                         retire_final = true;
                     }
@@ -461,7 +470,9 @@ public:
         mix(static_cast<std::uint64_t>(decl_.top_k));
         mix(static_cast<std::uint64_t>(decl_.d_model));
         mix(reinterpret_cast<std::uintptr_t>(decl_.live_rows));
-        mix(static_cast<std::uint64_t>(decl_.return_batch.has_value()));
+        mix(static_cast<std::uint64_t>(decl_.return_lanes.has_value()));
+        if (decl_.return_lanes)
+            mix(static_cast<std::uint64_t>(decl_.return_lanes->lanes.size()));
         mix(static_cast<std::uint64_t>(decl_.route_reduce.has_value()));
         mix(static_cast<std::uint64_t>(decl_.shared_gate.has_value()));
         mix(static_cast<std::uint64_t>(decl_.fuse_peer_shared_reduce));

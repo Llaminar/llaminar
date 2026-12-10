@@ -5058,14 +5058,22 @@ namespace llaminar2
                             "Qwen35 MoE rooted overlay shared reduction has an incomplete participant contract");
                     }
                     const auto fwd_in = modelForwardInput();
+                    const bool cuda_mapped_shared_phase_ok =
+                        (!forwardPhaseAllowsDecodeTopology() &&
+                         fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
+                         (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                          fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
+                         fwd_in.seq_len > 1) ||
+                        (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
+                         (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                          fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
+                          fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
+                         fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16 &&
+                         !ctx.mapped_intermediate_shards);
                     const bool can_fuse_cuda_mapped_shared =
                         config_.flash_next &&
                         device.is_cuda() &&
-                        !forwardPhaseAllowsDecodeTopology() &&
-                        fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
-                        (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
-                         fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
-                        fwd_in.seq_len > 1 &&
+                        cuda_mapped_shared_phase_ok &&
                         fwd_in.batch_size == 1 &&
                         node_local_route_transport ==
                             MoEOverlayNodeLocalRouteTransport::MappedSparse &&

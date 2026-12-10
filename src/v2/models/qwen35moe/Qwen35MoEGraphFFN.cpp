@@ -158,8 +158,14 @@ namespace llaminar2
             ? MoEOverlayServicePhaseHint::Prefill : routed_service_phase;
         const bool mapped_shard_grouped = mapped_intermediate_shards &&
             (total_tokens != 1 || mapped_shard_phase != MoEOverlayServicePhaseHint::Decode);
+        const bool overlay_has_host_boundary = !use_expert_overlay || !overlay_plan ||
+            !config_.moe.overlay_mpi_ctx || !routedForwardRecipe(device).owners ||
+            MoEOverlayHostServiceContract::resolveAdmitted(
+                *overlay_plan, *routedForwardRecipe(device).owners, *config_.moe.overlay_mpi_ctx)
+                .hasHostBoundary();
         const bool cuda_apportioned_retained_m1 = config_.flash_next &&
             device.is_cuda() && !mapped_intermediate_shards && use_expert_overlay &&
+            overlay_has_host_boundary &&
             overlay_plan && hasCUDAMappedRetainedM1OverlayTopology(*overlay_plan) &&
             total_tokens == 1 && !mtp_sidecar_context &&
             !config_.grouped_mtp_verifier && !config_.live_mtp_request_batch_condition &&

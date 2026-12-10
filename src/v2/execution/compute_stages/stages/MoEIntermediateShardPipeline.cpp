@@ -3187,8 +3187,9 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         stage_sparse_name = candidate_stage_sparse;
     }
 
-    const MoEOverlayActivationReturnConsumeBatchStage *return_batch_stage = nullptr;
-    std::string return_batch_name;
+    std::optional<CUDAMappedOverlayAbsorbedReturnLanes> absorbed_return;
+    std::vector<std::string> return_member_names;
+    bool saw_return_batch = false;
     for (const auto &name : order)
     {
         if (name.rfind(layer_prefix, 0) != 0)
@@ -3198,23 +3199,81 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
             continue;
         if (node.stage->type() == ComputeStageType::MOE_OVERLAY_ACTIVATION_RETURN_CONSUME)
         {
-            const auto *rb = dynamic_cast<const MoEOverlayActivationReturnConsumeBatchStage *>(node.stage.get());
-            if (!rb || return_batch_stage || !depends(*ordered_node, name))
-                return reject("unsupported_or_multiple_return_consume");
-            if (rb->getParams().canonical_route_contributions != rr.canonical_route_contributions ||
-                !rb->getParams().transaction)
-                return reject("return_consume_buffer_mismatch");
-            return_batch_stage = rb;
-            return_batch_name = name;
+            if (const auto *rb = dynamic_cast<const MoEOverlayActivationReturnConsumeBatchStage *>(node.stage.get()))
+            {
+                if (absorbed_return || !depends(*ordered_node, name))
+                    return reject("unsupported_or_multiple_return_consume");
+                const auto &rbp = rb->getParams();
+                if (rbp.canonical_route_contributions != rr.canonical_route_contributions ||
+                    !rbp.transaction || rbp.transaction->physicalRows() != rr.seq_len)
+                    return reject("return_consume_buffer_mismatch");
+                absorbed_return = CUDAMappedOverlayAbsorbedReturnLanes{
+                    .lanes = rbp.transaction->lanes(),
+                    .canonical_route_contributions = rbp.canonical_route_contributions,
+                    .canonical_route_contributions_buffer_id = rbp.canonical_route_contributions_buffer_id,
+                    .physical_rows = rbp.transaction->physicalRows(),
+                    .stage_ordinal = rbp.transaction->stageOrdinal(),
+                    .model_layer_index = rbp.transaction->modelLayerIndex(),
+                };
+                return_member_names.push_back(name);
+                saw_return_batch = true;
+            }
+            else if (const auto *rs = dynamic_cast<const MoEOverlayActivationReturnConsumeStage *>(node.stage.get()))
+            {
+                if (saw_return_batch)
+                    return reject("mixed_batch_and_single_return_consume");
+                const auto &rsp = rs->getParams();
+                if (rsp.canonical_route_contributions != rr.canonical_route_contributions ||
+                    rsp.physical_rows != rr.seq_len)
+                    return reject("return_single_buffer_mismatch");
+                if (!absorbed_return)
+                {
+                    absorbed_return = CUDAMappedOverlayAbsorbedReturnLanes{
+                        .lanes = {rsp.lane},
+                        .canonical_route_contributions = rsp.canonical_route_contributions,
+                        .canonical_route_contributions_buffer_id = rsp.canonical_route_contributions_buffer_id,
+                        .physical_rows = rsp.physical_rows,
+                        .stage_ordinal = rsp.stage_ordinal,
+                        .model_layer_index = rsp.model_layer_index,
+                    };
+                }
+                else
+                {
+                    if (rsp.stage_ordinal != absorbed_return->stage_ordinal ||
+                        rsp.model_layer_index != absorbed_return->model_layer_index ||
+                        rsp.canonical_route_contributions_buffer_id !=
+                            absorbed_return->canonical_route_contributions_buffer_id)
+                        return reject("return_single_chain_mismatch");
+                    absorbed_return->lanes.push_back(rsp.lane);
+                }
+                return_member_names.push_back(name);
+            }
+            else
+            {
+                return reject("unknown_return_consume_stage");
+            }
         }
+    }
+    if (!return_member_names.empty() && !saw_return_batch)
+    {
+        // Ensure every single-lane return consume node feeds either `ordered_node`
+        // or the next single-lane return consume node in the absorbed chain.
+        const bool feeds_ordered = std::any_of(
+            return_member_names.begin(), return_member_names.end(),
+            [&](const std::string &rn) { return depends(*ordered_node, rn); });
+        if (!feeds_ordered)
+            return reject("return_single_not_feeding_ordered_reduce");
     }
 
     const SharedExpertGateStage *gate_stage = nullptr;
+    const SharedExpertGateStage *peeked_gate_stage = nullptr;
     std::string gate_name;
     const std::string candidate_gate = layer_prefix + "shared_expert_gate";
     if (const auto *g_node = graph.getNode(candidate_gate))
     {
         const auto *g = dynamic_cast<const SharedExpertGateStage *>(g_node->stage.get());
+        if (g && g_node->device == dev)
+            peeked_gate_stage = g;
         if (g && g_node->device == dev && depends(*g_node, ordered_name) &&
             g->declaration().execution_role == SharedExpertGateStage::ExecutionRole::RootOwner &&
             g->declaration().routed_residual == rr.output &&
@@ -3238,8 +3297,8 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     std::vector<std::string> member_names;
     if (!stage_sparse_name.empty())
         member_names.push_back(stage_sparse_name);
-    if (!return_batch_name.empty())
-        member_names.push_back(return_batch_name);
+    for (const auto &rn : return_member_names)
+        member_names.push_back(rn);
     member_names.push_back(ordered_name);
     if (!gate_name.empty())
         member_names.push_back(gate_name);
@@ -3251,8 +3310,12 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     route_params.node_local_sparse_shared_state.reset();
 
     int layer_idx = -1;
-    if (return_batch_stage && return_batch_stage->getParams().transaction)
-        layer_idx = return_batch_stage->getParams().transaction->modelLayerIndex();
+    if (absorbed_return)
+        layer_idx = absorbed_return->model_layer_index;
+
+    const std::int32_t *live_rows = gate_stage
+        ? gate_stage->declaration().active_row_count_device
+        : (peeked_gate_stage ? peeked_gate_stage->declaration().active_row_count_device : nullptr);
 
     const std::string terminal_name = !gate_name.empty() ? gate_name : ordered_name;
     CUDAMappedOverlayReturnFoldGateDeclaration decl{
@@ -3261,10 +3324,8 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         .row_capacity = rr.seq_len,
         .top_k = rr.top_k,
         .d_model = rr.d_model,
-        .live_rows = gate_stage ? gate_stage->declaration().active_row_count_device : nullptr,
-        .return_batch = return_batch_stage
-            ? std::optional<MoEOverlayActivationReturnConsumeBatchStage::Params>(return_batch_stage->getParams())
-            : std::nullopt,
+        .live_rows = live_rows,
+        .return_lanes = std::move(absorbed_return),
         .route_reduce = std::move(route_params),
         .shared_gate = gate_stage
             ? std::optional<SharedExpertGateStage::Params>(gate_stage->declaration())

@@ -114,7 +114,10 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         (inv.routed_intermediate <= 1024) && ((inv.routed_intermediate & 31) == 0) &&
         (!has_shared || (inv.shared_intermediate <= 1024 && (inv.shared_intermediate & 31) == 0 &&
                          inv.shared_intermediate * 2 <= inv.hidden));
-    const bool specialized_sched_ok = rt_bps1 && sh_bps1 && fast_fp32_gu_ok;
+    // Whole-expert TieredOverlay (e.g., Fr=640 with down_k_partitions=16 -> bps=2)
+    // dispatches the specialized codebook shard for Phases 1, 2, 3a, and 3c while
+    // Phase 3b selects exact 0-ULP bps-general ordered reduce tiles when !rt_bps1.
+    const bool specialized_sched_ok = sh_bps1 && fast_fp32_gu_ok;
 
     PrefillHCFFNCodebookShard shard = specialized_sched_ok
         ? selectPrefillHCFFNCodebookShard(
@@ -149,7 +152,8 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
                      << ") sh=(" << sh_g_cb << "," << sh_u_cb << "," << sh_d_cb
                      << ") gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
                      << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec
-                     << " allwarp=" << hc_allwarp_ok << " sched=" << specialized_sched_ok);
+                     << " allwarp=" << hc_allwarp_ok << " sched=" << specialized_sched_ok
+                     << " rt_bps1=" << rt_bps1 << " sh_bps1=" << sh_bps1);
         }
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_mapped_verifier_hcffn_compat_codebook_dispatches", 1.0,

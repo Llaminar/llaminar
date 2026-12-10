@@ -15,9 +15,11 @@
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #ifdef HAVE_CUDA
+#include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierMTPInputMixStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.h"
 #endif
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.h"
@@ -173,8 +175,36 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     }
 #endif
 #ifdef HAVE_CUDA
+    bool lowered_mapped_ffn = false;
     if (device.is_cuda() && input.seq_len >= 1 && input.seq_len <= 16)
-        (void)lowerCUDARetainedGroupedVerifierHCFFN(graph, attention_ready);
+    {
+        const bool mapped_cuda_overlay = config_.moe.routed_expert_plan &&
+            hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan) &&
+            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan);
+        if (mapped_cuda_overlay)
+        {
+            if (lowerCUDAMappedGroupedVerifierHCFFN(graph, attention_ready))
+            {
+                lowered_mapped_ffn = true;
+                (void)lowerCUDAMappedOverlayReturnFoldGate(graph, source.prefix());
+            }
+        }
+        else
+        {
+            (void)lowerCUDARetainedGroupedVerifierHCFFN(graph, attention_ready);
+        }
+        if (const auto *ord_node = graph.getNode(source.prefix() + "moe_overlay_continuation_routes_ordered_reduce"))
+        {
+            if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpPredictorGraph fused node-local shared-expert reduction was not lowered for " +
+                    source.prefix() + " on " + device.toString());
+            }
+        }
+    }
 #endif
     const auto head_ready = Qwen4ExpPredictorBuilder::appendHeadRead(graph, *arena_, context,
         frozen, *prepared_weight_store_, ffn_ready);
@@ -298,7 +328,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
     if (device.is_cuda() && config_.moe.routed_expert_plan &&
-        hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan))
+        (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) || lowered_mapped_ffn))
         graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
 #endif
     return graph;
