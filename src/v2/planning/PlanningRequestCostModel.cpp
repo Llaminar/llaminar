@@ -380,7 +380,14 @@ namespace llaminar2
         return medianSeconds(rank,device,[&](int observed_rank,DeviceId observed) {
             const auto &observation=std::get<PlanningFP32ArithmeticObservations>(arithmetic_.serviceFor(observed_rank,observed).observation);
             const auto &decode=observation.phases.at(0);const auto &prefill=observation.phases.at(1);
-            return std::max(planningArithmeticSeconds(decode.service,prefill.rows,prefill.service,rows,operations),
+            constexpr double kFP32BasisOps =
+                2.0 * static_cast<double>(PlanningFP32ArithmeticPlan::kN) *
+                static_cast<double>(PlanningFP32ArithmeticPlan::kK);
+            const double effective_rows =
+                prefill.service.unitsPerSecond() > decode.service.unitsPerSecond()
+                    ? std::max(static_cast<double>(rows), operations / kFP32BasisOps)
+                    : static_cast<double>(rows);
+            return std::max(planningArithmeticSeconds(decode.service,prefill.rows,prefill.service,effective_rows,operations),
                 weights_.memorySeconds(observed_rank,observed,bytes));
         });
     }
@@ -416,6 +423,13 @@ namespace llaminar2
             cost.ordinary.resize(layers);
             cost.experts.resize(layers);
             cost.routed.resize(layers);
+            // Group same-format GPU layer projections so persistent per-layer
+            // megakernels pay one launch amortization per format rather than
+            // repeating standalone single-matrix launch latency on every tensor.
+            using FusedProjectionKey = std::tuple<int, std::string, FloatingActivationOperandPrecision, int>;
+            struct FusedProjectionVolume { double elements = 0; double activation_width_sum = 0; };
+            std::map<FusedProjectionKey, FusedProjectionVolume> fused_gpu_projections;
+
             for (const auto &operation : participant.ordinary)
                 std::visit([&](const auto &value) {
                     using Operation = std::decay_t<decltype(value)>;
@@ -427,10 +441,24 @@ namespace llaminar2
                     else if constexpr (std::is_same_v<Operation, PlanningProjectionWeight> ||
                                        std::is_same_v<Operation, PlanningRouterWeight>)
                     {
-                        seconds = medianSeconds(participant.discovery_rank,participant.device,[&](int observed_rank,DeviceId observed) {
-                            return weights_.projectionSeconds(observed_rank,observed,weight,count);
-                        });
                         const auto &shape = *weight.geometry.matrix();
+                        const bool fused_layer_gpu = participant.device.is_gpu() &&
+                            weight.layer >= 0 && weight.layer < layers &&
+                            !planningTerminalWeight(weight.role, weight.layer) &&
+                            weight.role != WeightRole::Embedding;
+                        if (fused_layer_gpu)
+                        {
+                            auto &vol = fused_gpu_projections[{weight.layer, std::string(weight.executionFormat()),
+                                weight.operand_precision, count}];
+                            vol.elements += static_cast<double>(shape.rows) * shape.columns;
+                            vol.activation_width_sum += static_cast<double>(shape.rows + shape.columns);
+                        }
+                        else
+                        {
+                            seconds = medianSeconds(participant.discovery_rank,participant.device,[&](int observed_rank,DeviceId observed) {
+                                return weights_.projectionSeconds(observed_rank,observed,weight,count);
+                            });
+                        }
                         if constexpr (std::is_same_v<Operation, PlanningRouterWeight>)
                         {
                             result.qualifications.insert("router uses same-format projection plus FP32 top-k work proxy");
@@ -485,6 +513,16 @@ namespace llaminar2
                         cost.ordinary[weight.layer] += seconds;
                     }
                 }, operation);
+
+            for (const auto &[key, vol] : fused_gpu_projections)
+            {
+                const auto &[layer_idx, fmt, prec, count] = key;
+                cost.ordinary[layer_idx] += medianSeconds(participant.discovery_rank, participant.device,
+                    [&](int observed_rank, DeviceId observed) {
+                        return weights_.projectionVolumeSeconds(observed_rank, observed, fmt, prec,
+                            vol.elements, vol.activation_width_sum, static_cast<size_t>(count));
+                    });
+            }
 
             for (const auto &state : compilePlanningForwardStateWork(model_, devices[index], phase, {rows, context}))
             {
@@ -906,6 +944,10 @@ namespace llaminar2
             cost.routed.resize(predictor_layers);
             if (participant.ordinary.empty() && participant.routed.empty()) continue;
 
+            using FusedProjectionKey = std::tuple<int, std::string, FloatingActivationOperandPrecision, int>;
+            struct FusedProjectionVolume { double elements = 0; double activation_width_sum = 0; };
+            std::map<FusedProjectionKey, FusedProjectionVolume> fused_gpu_projections;
+
             for (const auto &operation : participant.ordinary)
                 std::visit([&](const auto &value) {
                     using Operation = std::decay_t<decltype(value)>;
@@ -917,11 +959,24 @@ namespace llaminar2
                     else if constexpr (std::is_same_v<Operation, PlanningProjectionWeight> ||
                                        std::is_same_v<Operation, PlanningRouterWeight>)
                     {
-                        seconds = medianSeconds(participant.discovery_rank, participant.device,
-                            [&](int observed_rank, DeviceId observed) {
-                                return weights_.projectionSeconds(observed_rank, observed, weight, count);
-                            });
                         const auto &shape = *weight.geometry.matrix();
+                        const bool fused_layer_gpu = participant.device.is_gpu() &&
+                            weight.layer >= main_layers && weight.layer < total_layers &&
+                            weight.role != WeightRole::LMHead;
+                        if (fused_layer_gpu)
+                        {
+                            auto &vol = fused_gpu_projections[{weight.layer - main_layers, std::string(weight.executionFormat()),
+                                weight.operand_precision, count}];
+                            vol.elements += static_cast<double>(shape.rows) * shape.columns;
+                            vol.activation_width_sum += static_cast<double>(shape.rows + shape.columns);
+                        }
+                        else
+                        {
+                            seconds = medianSeconds(participant.discovery_rank, participant.device,
+                                [&](int observed_rank, DeviceId observed) {
+                                    return weights_.projectionSeconds(observed_rank, observed, weight, count);
+                                });
+                        }
                         if constexpr (std::is_same_v<Operation, PlanningRouterWeight>)
                         {
                             seconds += scalarSeconds(participant.discovery_rank, participant.device, count,
@@ -969,6 +1024,16 @@ namespace llaminar2
                         cost.ordinary[offset] += seconds;
                     }
                 }, operation);
+
+            for (const auto &[key, vol] : fused_gpu_projections)
+            {
+                const auto &[offset, fmt, prec, count] = key;
+                cost.ordinary[offset] += medianSeconds(participant.discovery_rank, participant.device,
+                    [&](int observed_rank, DeviceId observed) {
+                        return weights_.projectionVolumeSeconds(observed_rank, observed, fmt, prec,
+                            vol.elements, vol.activation_width_sum, static_cast<size_t>(count));
+                    });
+            }
 
             if (!participant.ordinary.empty())
             {

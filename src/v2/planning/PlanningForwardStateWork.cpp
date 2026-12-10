@@ -246,8 +246,15 @@ namespace llaminar2
             }();
             if (demand(operation.operations) == 0 || traffic == 0)
                 throw std::invalid_argument("An owned state operation cannot have zero arithmetic or traffic demand");
+            constexpr double kFP32BasisOps =
+                2.0 * static_cast<double>(PlanningFP32ArithmeticPlan::kN) *
+                static_cast<double>(PlanningFP32ArithmeticPlan::kK);
+            const double effective_rows =
+                arithmetic.phases[1].service.unitsPerSecond() > arithmetic.phases[0].service.unitsPerSecond()
+                    ? std::max(static_cast<double>(work.rows), operation.operations / kFP32BasisOps)
+                    : static_cast<double>(work.rows);
             const double compute = planningArithmeticSeconds(arithmetic.phases[0].service,
-                arithmetic.phases[1].rows, arithmetic.phases[1].service, work.rows, operation.operations);
+                arithmetic.phases[1].rows, arithmetic.phases[1].service, effective_rows, operation.operations);
             const double bytes = memory.service.secondsFor(PlanningWorkUnit::Bytes, traffic);
             const double result = std::max(compute, bytes);
             if (!std::isfinite(result) || result <= 0)

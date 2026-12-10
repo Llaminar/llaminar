@@ -183,10 +183,16 @@ namespace llaminar2
             policy.candidate_rank_budgets.size() != inventory.ranks.size()))
             throw std::invalid_argument("Source-free pipeline planning requires all exact original rank budgets and no live source");
         const bool cross_rank = global && (planning_candidate || !cpu_programs.empty()) && inventory.world_size > 1;
-        if(cross_rank && original && (original->rank()!=parent.rank || original->world_size()!=inventory.world_size ||
+        // Multi-rank GPU-only global pipelines keep rank-local PMA certificates
+        // (matching each rank's NativeContextPreparation observations), yet every
+        // rank must still agree on one common resident_graph_rows envelope so
+        // cross-stage activation_transport_staging BOMs and runtime transfer
+        // channels size to the exact same boundary row capacity.
+        const bool sync_rows = global && original && inventory.world_size > 1;
+        if((cross_rank || sync_rows) && original && (original->rank()!=parent.rank || original->world_size()!=inventory.world_size ||
             original->communicator()==MPI_COMM_NULL))
             throw std::invalid_argument("Pipeline capacity requires its same original parent rank/context");
-        if(cross_rank && !original && policy.native_context_preparation)
+        if(global && inventory.world_size > 1 && !original && policy.native_context_preparation)
             throw std::invalid_argument("Serving pipeline capacity cannot replace original-rank evidence with source-free planning");
         const auto capacity_phase=[&](std::uint32_t ordinal,std::string_view name,auto&& work) {
             auto phase=RankInitializationLifecycle::execute({ordinal,name},std::forward<decltype(work)>(work),
@@ -233,7 +239,7 @@ namespace llaminar2
             }
             return true;
         };
-        if(cross_rank && original) {
+        if((cross_rank || sync_rows) && original) {
             const auto ready=capacity_phase(0,"pipeline-capacity.original-declarations",declare_original);
             if(!ready.succeeded())throw std::invalid_argument(ready.diagnostic("Original pipeline capacity declarations"));
             requireIdenticalOverlayGraphRowCandidates(candidates,original);
@@ -336,6 +342,14 @@ namespace llaminar2
                 }
                 if (auto rejected = runOriginalPipelineCapacityTrial(*original, rows,
                         "pipeline-capacity.complete-fixed", "Original pipeline complete capacity", complete_work)) {
+                    last_capacity_error = std::move(*rejected);
+                    selected.reset();
+                    continue;
+                }
+            } else if(sync_rows) {
+                if (auto rejected = runOriginalPipelineCapacityTrial(*original, rows,
+                        "pipeline-capacity.local-complete", "Original pipeline common row capacity",
+                        [&] { (void)local_work(); (void)complete_work(); })) {
                     last_capacity_error = std::move(*rejected);
                     selected.reset();
                     continue;

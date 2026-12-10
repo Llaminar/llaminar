@@ -3028,3 +3028,122 @@ TEST(PlanningRequestCostModel, MTPDraftDepthScalesTailHopsOnSerialMainForwardBas
     EXPECT_GT(c_f15.decodeSecondsPerToken(), c_f7.decodeSecondsPerToken());
     EXPECT_GT(c_f7.decodeSecondsPerToken(), c_nomtp.decodeSecondsPerToken());
 }
+
+/**
+ * @test Large-matrix projections (ratio >> 1) and fused GPU layer/TensorSharded
+ *       expert volumes amortize per-invocation launch latency once rather than
+ *       multiplying tiny-slice calibration launch overhead by matrix/expert ratio.
+ */
+TEST(PlanningWeightServiceModel, LaunchAmortizedProjectionAndShardedExpertScaling)
+{
+    PlanningGGUFFixture file(true, true, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+        PlanningGGUFFixture::Geometry::FullAttentionGraph, 2, 8);
+    PlanningModelSource source(file.path());
+    const auto cluster = requestInventory(true);
+    const DeviceId gpu = DeviceId::cuda(0);
+
+    // 1. Projection launch amortization: small sample (t_1 = 10 us, t_64 = 40 us,
+    //    3 timed invocations => 30 us / 120 us in receipt).
+    const auto selected = PlanningWeightServiceModel::samples(source.metadata(), true);
+    std::vector<PlanningKernelServiceCatalog> catalogs;
+    const PlanningModelSampleRequest *proj_req = nullptr;
+    const PlanningExpertSampleRequest *exp_req = nullptr;
+    for (const auto &sample : selected)
+    {
+        if (const auto *req = std::get_if<PlanningModelSampleRequest>(&sample))
+        {
+            const PlanningProjectionServicePlan plan(PlanningMatrixSamplePlan::resolve(source, *req), 64);
+            auto encoded = projectionReceipts(cluster, plan);
+            for (auto &receipt : encoded)
+            {
+                auto wire = nlohmann::json::parse(receipt);
+                for (auto &obs : wire.at("observations"))
+                {
+                    if (obs.at("backend").get<int>() == static_cast<int>(DeviceType::CPU)) continue;
+                    obs.at("phases")[0]["seconds"] = 3.0 * 10e-6;  // t_1 = 10 us (launch-heavy)
+                    obs.at("phases")[1]["seconds"] = 3.0 * 40e-6;  // t_64 = 40 us (fast streaming)
+                }
+                const auto text = wire.dump();
+                receipt.assign(text.begin(), text.end());
+            }
+            catalogs.push_back(PlanningKernelServiceCatalog::accept(cluster, AutomaticOrchestrationRequest{},
+                plan, borrow(encoded)));
+            if (!proj_req) proj_req = req;
+        }
+        else if (const auto *req = std::get_if<PlanningExpertSampleRequest>(&sample))
+        {
+            const auto plan = PlanningExpertSamplePlan::resolve(source, *req);
+            auto encoded = receipts(cluster, plan);
+            for (auto &receipt : encoded)
+            {
+                auto wire = nlohmann::json::parse(receipt);
+                for (auto &obs : wire.at("observations"))
+                {
+                    if (obs.at("backend").get<int>() == static_cast<int>(DeviceType::CPU)) continue;
+                    obs.at("phases")[0]["seconds"] = 3.0 * 48e-6;  // t_1 = 48 us (unfused 1-expert launch)
+                    obs.at("phases")[1]["seconds"] = 3.0 * 90e-6;  // t_8 = 90 us (fast streaming)
+                }
+                const auto text = wire.dump();
+                receipt.assign(text.begin(), text.end());
+            }
+            catalogs.push_back(PlanningKernelServiceCatalog::accept(cluster, AutomaticOrchestrationRequest{},
+                plan, borrow(encoded)));
+            if (!exp_req) exp_req = req;
+        }
+    }
+    ASSERT_NE(proj_req, nullptr);
+    ASSERT_NE(exp_req, nullptr);
+
+    // Very high memory bandwidth so compute/launch scaling is isolated cleanly.
+    const PlanningWeightServiceModel weights(memoryCatalog(cluster, 1e-9), std::move(catalogs));
+    int gpu_rank = -1;
+    for (const auto &obs : PlanningKernelServiceCatalog::observers(cluster, AutomaticOrchestrationRequest{}))
+        if (obs.device() == gpu) { gpu_rank = obs.discoveryRank(); break; }
+    ASSERT_GE(gpu_rank, 0);
+    const auto base_weight = sourceOperand(source, proj_req->tensor_name, gpu);
+    const auto &shape = *base_weight.geometry.matrix();
+    const double sample_elements = static_cast<double>(shape.rows) * shape.columns;
+    const double t1 = weights.projectionSeconds(gpu_rank, gpu, base_weight, 1);
+    EXPECT_NEAR(t1, 10e-6, 1e-7);
+
+    // Large matrix (100x sample rows, e.g. vocab-scale LMHead): launch latency must
+    // NOT be multiplied 100x (1000 us); must track prefill streaming rate (~62.5 us).
+    const double t_vocab = weights.projectionVolumeSeconds(gpu_rank, gpu, base_weight.executionFormat(),
+        base_weight.operand_precision, 100.0 * sample_elements, 100.0 * shape.rows + shape.columns, 1);
+    EXPECT_LT(t_vocab, 10.0 * t1);
+    EXPECT_NEAR(t_vocab, (100.0 / 64.0) * 40e-6, 1e-6);
+
+    // Fused layer volume (4 same-format matrices in one megakernel) strictly saves
+    // 3x standalone launch floor compared to 4 independent projectionSeconds calls.
+    const double t_fused4 = weights.projectionVolumeSeconds(gpu_rank, gpu, base_weight.executionFormat(),
+        base_weight.operand_precision, 4.0 * sample_elements, 4.0 * (shape.rows + shape.columns), 1);
+    EXPECT_LT(t_fused4, 2.0 * t1);
+    EXPECT_LT(t_fused4, 4.0 * t1);
+
+    // 2. TensorSharded GPU routed experts amortize 1-expert launch overhead across
+    //    all routed_rows in a fused megakernel, while OwnedExperts retains per-group scaling.
+    const auto sharded_cand = requestCandidate(source, cluster, DeviceType::CUDA,
+        OrchestrationStrategy::TensorParallel, MoERebalanceRuntimeMode::Off,
+        RoutedExpertComputePolicy::TensorSharded);
+    const auto apportioned_cand = requestCandidate(source, cluster, DeviceType::CUDA,
+        OrchestrationStrategy::TensorParallel, MoERebalanceRuntimeMode::Off,
+        RoutedExpertComputePolicy::Apportioned);
+    const auto sharded_work = compilePlanningForwardWeightWork(source.metadata(), sharded_cand, PlanningMainForwardPhase::Decode);
+    const auto apportioned_work = compilePlanningForwardWeightWork(source.metadata(), apportioned_cand, PlanningMainForwardPhase::Decode);
+    const PlanningRoutedExpertWeightWork *sharded_routed = nullptr;
+    const PlanningRoutedExpertWeightWork *apportioned_routed = nullptr;
+    int sharded_rank = gpu_rank;
+    int apportioned_rank = gpu_rank;
+    for (const auto &p : sharded_work) if (!p.routed.empty()) { sharded_routed = &p.routed.front(); sharded_rank = p.discovery_rank; break; }
+    for (const auto &p : apportioned_work) if (!p.routed.empty()) { apportioned_routed = &p.routed.front(); apportioned_rank = p.discovery_rank; break; }
+    ASSERT_NE(sharded_routed, nullptr);
+    ASSERT_NE(apportioned_routed, nullptr);
+    ASSERT_TRUE(sharded_routed->shard_work.has_value());
+    ASSERT_FALSE(apportioned_routed->shard_work.has_value());
+
+    const PlanningExpertWorkExpectation ten_routes{10.0, 10.0};
+    const double sharded_s = weights.expertSecondsForExpectation(gpu_rank, gpu, *sharded_routed, 1, ten_routes);
+    const double owned_s = weights.expertSecondsForExpectation(gpu_rank, gpu, *apportioned_routed, 1, ten_routes);
+    EXPECT_LT(sharded_s, 3.0 * 48e-6);  // Launch amortized once across 10 fused routes (~112.5 us)
+    EXPECT_GT(owned_s, 5.0 * 48e-6);    // Unamortized per-group scaling preserved
+}

@@ -31467,6 +31467,26 @@ add_v2_test(V2_Integration_MoEGlobalPipelineStagePreparation
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MPI;MoE;Pipeline;MemoryBudget;Lifecycle;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 
+if(HAVE_CUDA OR HAVE_ROCM)
+    add_v2_test(V2_Integration_MoEGlobalPipelineRowConsensusContract
+        COMMAND $<TARGET_FILE:v2_test_memory_planner>
+            --gtest_filter=MoEGlobalPipelineMemory.MultiRankGPUPipelineValidatesOriginalParentAndSynchronizesAsymmetricRowEnvelope
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MoE;Pipeline;MemoryBudget;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    if(TEST V2_Integration_MoEGlobalPipelineRowConsensusContract)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEGlobalPipelineRowConsensusContract)
+    endif()
+endif()
+
+add_v2_test(V2_Integration_PlanningCostModelLaunchAmortization
+    COMMAND $<TARGET_FILE:v2_test_memory_planner>
+        --gtest_filter=PlanningWeightServiceModel.LaunchAmortizedProjectionAndShardedExpertScaling
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;CostModel;MoE;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PlanningCostModelLaunchAmortization)
+
 add_v2_test(V2_Unit_MemoryPlanner
     COMMAND $<TARGET_FILE:v2_test_memory_planner>
     LABELS "V2;Unit;Planning;MemoryPlanner;MemoryBudget"

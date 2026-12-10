@@ -1717,4 +1717,117 @@ TEST(MoEGlobalPipelineMemory, OriginalCPUStageCapacityExchangeUsesDeclaredCohort
     }
 }
 
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
+/**
+ * @test Multi-rank GPU-only global pipelines must synchronize captured-prefill
+ *       row step-down across all ranks so producer and consumer staging BOMs
+ *       and runtime transfer channels agree on the exact same row envelope.
+ */
+TEST(MoEGlobalPipelineMemory, MultiRankGPUPipelineValidatesOriginalParentAndSynchronizesAsymmetricRowEnvelope)
+{
+    static constexpr std::array prefill_rows{1, 8, 32, 64, 128, 256, 512};
+    PlanningGGUFFixture file(true, true, GGUFTensorType::Q4_0);
+    PlanningModelSource source(file.path());
+    auto observed = inventory(2);
+    auto peer = observed.ranks.front();
+    peer.rank = peer.local_rank = 1;
+    peer.cpu.numa_node = 17;
+    std::erase_if(observed.ranks.front().gpus, [](const auto &gpu) { return gpu.type != DeviceType::CUDA; });
+    std::erase_if(peer.gpus, [](const auto &gpu) { return gpu.type != DeviceType::ROCm; });
+    for (auto &gpu : peer.gpus) gpu.numa_node = peer.cpu.numa_node;
+    observed.ranks.push_back(std::move(peer));
+    observed.world_size = 2;
+    observed.buildNodeAggregations();
+
+    auto input = proposal(source, 2, false);
+    input.config.mpi_procs = 2;
+    input.config.max_seq_len = 512;
+    input.config.prefill_max_bucket_size = 512;
+    input.config.moe_routed_prefill.overlay_segment_rows = 512;
+    input.config.domain_definitions.back().owner_rank = 1;
+    input.config.mtp_activation_policy = MTPActivationPolicy::Automatic;
+    input.config.mtp.graph_capacity_draft_tokens = 15;
+    input.config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+
+    ExecutionPlanBuilder builder0, builder1;
+    const auto topo0 = ResolvedRankOrchestration::resolve(input.config, source.metadata(), observed, builder0, 0);
+    const auto topo1 = ResolvedRankOrchestration::resolve(input.config, source.metadata(), observed, builder1, 1);
+
+    // 1. Live multi-rank GPU-only admission with an original parent must enter
+    //    sync_rows validation (not bypass it simply because cpu_programs is empty).
+    {
+        auto policy = globalSourcePolicy(topo0, source.loader(), prefill_rows);
+        policy.original_parent = std::make_shared<MockMPIContext>(0, 2); // communicator() == MPI_COMM_NULL
+        EXPECT_THROW((void)AdmittedMoEPipelineMemory::admit(topo0, source.metadata(), source.loader(), observed, policy),
+            std::invalid_argument);
+        policy.original_parent = std::make_shared<MockMPIContext>(1, 2); // mismatched rank
+        EXPECT_THROW((void)AdmittedMoEPipelineMemory::admit(topo0, source.metadata(), source.loader(), observed, policy),
+            std::invalid_argument);
+    }
+
+    // 2. When rank 1 has tighter VRAM than rank 0 (cannot fit 512 rows while
+    //    rank 0 fits 512), cross-rank planning steps BOTH ranks down to the same
+    //    common resident_graph_rows and sizes ActivationTransportStaging to match.
+    auto full_policy = globalSourcePolicy(topo0, source.loader(), prefill_rows);
+    full_policy.candidate_rank_budgets = {
+        {RetainedHostServiceBudgetProjection::installed({}), full_policy.native_context_budgets},
+        {RetainedHostServiceBudgetProjection::installed({}), globalSourcePolicy(topo1, source.loader(), prefill_rows).native_context_budgets},
+    };
+    const auto baseline = AdmittedMoEPipelineMemory::admit(topo0, source.metadata(), source.loader(), observed, full_policy);
+    ASSERT_EQ(baseline.candidateRankPlans().size(), 2u);
+    const int baseline_rows = baseline.candidateRankPlans()[0].runtime.resident_graph_rows;
+    EXPECT_EQ(baseline.candidateRankPlans()[1].runtime.resident_graph_rows, baseline_rows);
+    ASSERT_GE(baseline_rows, 64);
+
+    // Measure exact rank 1 GPU total planned bytes at baseline_rows, then cap rank 1's
+    // GPU free memory strictly below that demand so rank 1 must step down while rank 0
+    // still easily fits baseline_rows.
+    size_t rank1_gpu_peak = 0;
+    for (const auto &res : baseline.physicalAdmission()->plan().resources())
+        if (res.resource().world_rank == 1 && res.resource().device.is_gpu())
+            rank1_gpu_peak = std::max(rank1_gpu_peak, res.totalBytes());
+    ASSERT_GT(rank1_gpu_peak, 0u);
+
+    auto asymmetric = observed;
+    bool found_stepdown = false;
+    for (size_t slack_shift = 1; slack_shift <= 20; ++slack_shift)
+    {
+        const size_t reduction = rank1_gpu_peak / (size_t(1) << (21 - slack_shift));
+        if (reduction == 0 || reduction >= rank1_gpu_peak) continue;
+        asymmetric = observed;
+        for (auto &gpu : asymmetric.ranks[1].gpus)
+            gpu.memory_bytes = gpu.free_memory_bytes = rank1_gpu_peak - reduction;
+        asymmetric.buildNodeAggregations();
+        try
+        {
+            const auto stepped = AdmittedMoEPipelineMemory::admit(
+                topo0, source.metadata(), source.loader(), asymmetric, full_policy);
+            ASSERT_EQ(stepped.candidateRankPlans().size(), 2u);
+            const int r0_rows = stepped.candidateRankPlans()[0].runtime.resident_graph_rows;
+            const int r1_rows = stepped.candidateRankPlans()[1].runtime.resident_graph_rows;
+            EXPECT_EQ(r0_rows, r1_rows);
+            if (r0_rows < baseline_rows)
+            {
+                const auto channel = PipelineTransferMemory::forRows(
+                    source.metadata().memoryProfile().d_model, r0_rows, 1);
+                const auto *host0 = stepped.physicalAdmission()->plan().find({0, DeviceId::cpu()});
+                const auto *host1 = stepped.physicalAdmission()->plan().find({1, DeviceId::cpu()});
+                ASSERT_NE(host0, nullptr);
+                ASSERT_NE(host1, nullptr);
+                EXPECT_GE(host0->bytes(PhysicalMemoryOwner::ActivationTransportStaging) +
+                          host1->bytes(PhysicalMemoryOwner::ActivationTransportStaging),
+                    channel.host_bytes_per_boundary);
+                found_stepdown = true;
+                break;
+            }
+        }
+        catch (const PhysicalMemoryCapacityExhausted &)
+        {
+            continue;
+        }
+    }
+    EXPECT_TRUE(found_stepdown);
+}
+#endif // defined(HAVE_CUDA) || defined(HAVE_ROCM)
+
 }

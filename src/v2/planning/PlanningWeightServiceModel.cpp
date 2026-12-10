@@ -318,21 +318,41 @@ namespace llaminar2
         const auto &shape = weight.geometry.matrix();
         if (!rows || !shape || shape->instances != 1 || !shape->rows || !shape->columns)
             throw std::invalid_argument("Projection service requires a positive single-matrix invocation");
-        const auto &catalog = projection(weight.executionFormat(), weight.operand_precision);
+        return projectionVolumeSeconds(rank, device, weight.executionFormat(), weight.operand_precision,
+            static_cast<double>(shape->rows) * shape->columns,
+            static_cast<double>(shape->rows + shape->columns), rows);
+    }
+
+    double PlanningWeightServiceModel::projectionVolumeSeconds(int rank, DeviceId device,
+        std::string_view format, FloatingActivationOperandPrecision operand_precision,
+        double total_elements, double activation_width_sum, size_t rows) const
+    {
+        if (!rows || !std::isfinite(total_elements) || total_elements <= 0 ||
+            !std::isfinite(activation_width_sum) || activation_width_sum <= 0)
+            throw std::invalid_argument("Projection volume service requires positive rows and matrix extent");
+        const auto &catalog = projection(format, operand_precision);
         const auto &plan = std::get<PlanningProjectionServicePlan>(catalog.source());
         const auto &observed = std::get<PlanningProjectionObservations>(catalog.serviceFor(rank, device).observation);
         const auto &decode = observed.phases.at(0);
         const auto &prefill = observed.phases.at(1);
-        const double elements = static_cast<double>(shape->rows) * shape->columns;
-        const double ratio = elements / (static_cast<double>(plan.matrix().geometry().n) * plan.matrix().geometry().k);
+        const double ratio = total_elements / (static_cast<double>(plan.matrix().geometry().n) * plan.matrix().geometry().k);
+        // A single projection (or fused same-format layer volume) larger than the
+        // bounded calibration slice executes rows * ratio sample-equivalents in one
+        // invocation. When prefill proves sublinear launch scaling, amortize fixed
+        // per-launch latency across the actual work volume instead of multiplying
+        // tiny-slice launch overhead linearly by ratio (e.g. 60x-242x on LMHead).
+        const double effective_rows =
+            prefill.service.unitsPerSecond() > decode.service.unitsPerSecond()
+                ? static_cast<double>(rows) * std::max(1.0, ratio)
+                : static_cast<double>(rows);
         const double arithmetic = planningArithmeticSeconds(decode.service, prefill.rows, prefill.service,
-            rows, 2.0 * rows * elements);
+            effective_rows, 2.0 * rows * total_elements);
         // Prepared byte extent is an explicit traffic proxy, never an allocation
         // admission. Borrowing floating kernels report zero owned preparation;
         // their already-admitted runtime source still has to be read, including
         // the larger FP32 representation when the model contract promotes it.
         const double weight_bytes = (observed.prepared_bytes ? observed.prepared_bytes : plan.matrix().executionPayloadBytes()) * ratio;
-        const double activation_bytes = sizeof(float) * static_cast<double>(rows) * (shape->rows + shape->columns);
+        const double activation_bytes = sizeof(float) * static_cast<double>(rows) * activation_width_sum;
         return positive(std::max(arithmetic, memorySeconds(rank, device, weight_bytes + activation_bytes)));
     }
 
@@ -401,8 +421,13 @@ namespace llaminar2
                         // extrapolation. Never divide complete FFNs by TP width:
                         // a zero gate/up owner still computes every down route.
                         const double grouped_rows = std::max(1.0, issued.routed_rows / issued.nonempty_experts);
+                        const double effective_rows =
+                            (work.shard_work && device.is_gpu() &&
+                             prefill.service.unitsPerSecond() > decode.service.unitsPerSecond())
+                                ? std::max(grouped_rows, issued.routed_rows)
+                                : grouped_rows;
                         arithmetic += planningArithmeticSeconds(decode.service, prefill.rows, prefill.service,
-                            grouped_rows, 2.0 * issued.routed_rows * matrix.rows * matrix.columns);
+                            effective_rows, 2.0 * issued.routed_rows * matrix.rows * matrix.columns);
                         if (device.is_gpu())
                             traffic += gpuProjectionBytes(operand, matrix) * issued.nonempty_experts;
                         traffic += sizeof(float) * issued.routed_rows * (matrix.rows + matrix.columns);
@@ -412,9 +437,19 @@ namespace llaminar2
                 // A nonempty group necessarily contains at least one row.
                 // log1p/expm1 hit probabilities can round a few ULPs above the
                 // one-token expectation; preserve that mathematical boundary.
+                // A TensorSharded GPU participant runs all active experts for the
+                // layer inside one cooperative kernel launch rather than launching
+                // one standalone single-expert stage per route; when prefill proves
+                // sublinear launch scaling, amortize the single-expert launch floor
+                // over the layer's live routed invocations.
                 const double rows_per_group = std::max(1.0, expectation.routed_rows / expectation.nonempty_experts);
+                const double effective_rows =
+                    (work.shard_work && device.is_gpu() &&
+                     prefill.service.unitsPerSecond() > decode.service.unitsPerSecond())
+                        ? std::max(rows_per_group, expectation.routed_rows)
+                        : rows_per_group;
                 const double arithmetic = planningArithmeticSeconds(decode.service, prefill.rows, prefill.service,
-                    rows_per_group, 2 * expectation.routed_rows * elements);
+                    effective_rows, 2 * expectation.routed_rows * elements);
                 const double source_elements = 3.0 * observed.input_width * observed.intermediate_width;
                 const double bytes = observed.prepared_bytes ? observed.prepared_bytes : plan.description().source_bytes;
                 const double traffic = bytes * (elements / source_elements) * expectation.nonempty_experts +
