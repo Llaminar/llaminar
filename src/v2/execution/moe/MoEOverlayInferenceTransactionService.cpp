@@ -1814,6 +1814,8 @@ namespace llaminar2
         execution_sequence_.state = ExecutionSequenceState::Open;
         execution_sequence_.draft_depth = draft_depth;
         execution_sequence_.next_graph_ordinal = 0;
+        execution_sequence_.mtp_draft_remote =
+            bound_mtp_draft_remote_participation_.value_or(true);
         execution_sequence_.placement_epoch = placement_epoch;
         execution_sequence_.sequence_id = next_sequence_id_++;
         execution_sequence_.placement_epoch_lease =
@@ -1821,6 +1823,43 @@ namespace llaminar2
         current_placement_epoch_ = placement_epoch;
         ++graph_sequence_count_;
         return true;
+    }
+
+    bool MoEOverlayInferenceTransactionCoordinator::
+        bindMTPDraftRemoteParticipation(bool required, std::string *error)
+    {
+        std::lock_guard lock(mutex_);
+        if (error)
+            error->clear();
+        if (state_ != MoEOverlayInferenceProtocolState::Idle ||
+            execution_sequence_.active())
+        {
+            if (error)
+            {
+                *error =
+                    "ExpertOverlay MTP draft remote participation is setup-only and cannot change once inference has begun";
+            }
+            return false;
+        }
+        if (bound_mtp_draft_remote_participation_.has_value() &&
+            *bound_mtp_draft_remote_participation_ != required)
+        {
+            if (error)
+            {
+                *error =
+                    "ExpertOverlay symmetric continuation participants disagreed on whether MTP draft sidecars require remote follower tickets";
+            }
+            return false;
+        }
+        bound_mtp_draft_remote_participation_ = required;
+        return true;
+    }
+
+    bool MoEOverlayInferenceTransactionCoordinator::
+        mtpDraftRequiresRemoteFollower() const noexcept
+    {
+        std::lock_guard lock(mutex_);
+        return bound_mtp_draft_remote_participation_.value_or(true);
     }
 
     bool MoEOverlayInferenceTransactionCoordinator::
@@ -2070,13 +2109,18 @@ namespace llaminar2
             const bool expected_role =
                 execution_sequence_.draft_depth == 0
                     ? ordinal == 0 && serial_role
-                    : ordinal < execution_sequence_.draft_depth
-                          ? descriptor.graph_role ==
-                                MoEOverlayInferenceGraphRole::MTPDraft
-                          : ordinal == execution_sequence_.draft_depth &&
+                    : !execution_sequence_.mtp_draft_remote
+                          ? ordinal == 0 &&
                                 descriptor.graph_role ==
                                     MoEOverlayInferenceGraphRole::
-                                        MTPGroupedVerifier;
+                                        MTPGroupedVerifier
+                          : ordinal < execution_sequence_.draft_depth
+                                ? descriptor.graph_role ==
+                                      MoEOverlayInferenceGraphRole::MTPDraft
+                                : ordinal == execution_sequence_.draft_depth &&
+                                      descriptor.graph_role ==
+                                          MoEOverlayInferenceGraphRole::
+                                              MTPGroupedVerifier;
             if (ordinal < 0 || ordinal >= expected_count || !expected_role)
             {
                 failLocked(

@@ -975,19 +975,35 @@ namespace llaminar2
             {
                 /*
                  * Economy certification measures every directed edge with a real
-                 * closed transfer cycle. Reserve only the topology-derived source
-                 * minimum before ordinary priority fill so no declared endpoint is
-                 * empty at certification time. This is initial data, not durable
-                 * topology: the published runtime authority may later migrate the
-                 * final source away when doing so is economical.
+                 * closed transfer cycle. Reserve the topology-derived source
+                 * minimum before ordinary priority fill so no declared active
+                 * endpoint is empty at certification time.
+                 *
+                 * When a stage contains both ordinary layers (weight == 1) and
+                 * higher-frequency layers (weight > 1, such as learned
+                 * speculative predictor layers executed multiple times per
+                 * transaction), seed the highest-priority automatic non-fallback
+                 * tier first across all layers, then atomically promote each
+                 * higher-frequency layer to 100% residency on that tier if the
+                 * full layer fits within the physical BOM and per-layer cap.
+                 * A layer that achieves 100% preferred-tier residency has zero
+                 * unassigned experts and therefore requires no remote migration
+                 * source seed on lower-priority tiers; ordinary layers still
+                 * seed every participant for migration calibration.
                  */
-                for (auto &tier : tiers)
+                const auto layer_weight = [&](std::size_t layer) -> int
+                {
+                    return input.layer_weight_manifest[layer]
+                        .execution_frequency_weight;
+                };
+                const auto source_quota_for = [&](const TierState &tier) -> int
                 {
                     const std::size_t participant_count =
                         tier.request->participants.size();
                     if (tier.request->copy_policy !=
                             MoEOverlayTierCopyPolicy::Replicated &&
-                        tier.request->copy_policy != MoEOverlayTierCopyPolicy::TensorSharded &&
+                        tier.request->copy_policy !=
+                            MoEOverlayTierCopyPolicy::TensorSharded &&
                         participant_count >
                             static_cast<std::size_t>(input.num_experts))
                     {
@@ -1000,63 +1016,181 @@ namespace llaminar2
                               << " experts per layer";
                         throw std::invalid_argument(error.str());
                     }
-                    const int source_quota =
-                        (tier.request->copy_policy == MoEOverlayTierCopyPolicy::Replicated ||
-                         tier.request->copy_policy == MoEOverlayTierCopyPolicy::TensorSharded)
-                            ? 1
-                            : static_cast<int>(participant_count);
+                    return (tier.request->copy_policy ==
+                                MoEOverlayTierCopyPolicy::Replicated ||
+                            tier.request->copy_policy ==
+                                MoEOverlayTierCopyPolicy::TensorSharded)
+                               ? 1
+                               : static_cast<int>(participant_count);
+                };
+                const auto seed_tier_layer = [&](TierState &tier,
+                                                 std::size_t layer,
+                                                 int source_quota,
+                                                 bool allow_pinned_skip)
+                {
+                    if (tier.request->quota_mode ==
+                        MoEOverlayLiveQuotaMode::FixedPerLayer)
+                    {
+                        if (allow_pinned_skip && unassigned[layer] == 0 &&
+                            tier.output.live_experts_per_layer[layer] == 0)
+                        {
+                            return;
+                        }
+                        if (tier.output.live_experts_per_layer[layer] <
+                            source_quota)
+                        {
+                            std::ostringstream error;
+                            error << "ExpertOverlay fixed tier '"
+                                  << tier.request->tier_name
+                                  << "' provides "
+                                  << tier.output.live_experts_per_layer[layer]
+                                  << " experts for layer " << layer
+                                  << " but migration certification requires "
+                                  << source_quota
+                                  << " to seed every participant";
+                            throw std::invalid_argument(error.str());
+                        }
+                        return;
+                    }
+                    if (allow_pinned_skip && unassigned[layer] == 0 &&
+                        tier.output.live_experts_per_layer[layer] == 0)
+                    {
+                        return;
+                    }
 
+                    while (tier.output.live_experts_per_layer[layer] <
+                           source_quota)
+                    {
+                        if (unassigned[layer] == 0)
+                        {
+                            std::ostringstream error;
+                            error << "ExpertOverlay cannot seed every migration "
+                                     "participant for tier '"
+                                  << tier.request->tier_name << "' layer "
+                                  << layer << ": all " << input.num_experts
+                                  << " model experts are already assigned";
+                            throw std::invalid_argument(error.str());
+                        }
+                        if (!addOneLiveExpert(
+                                tier,
+                                static_cast<int>(layer),
+                                resource_index,
+                                resources))
+                        {
+                            throwTierCapacityFailure(
+                                tier,
+                                static_cast<int>(layer),
+                                source_quota,
+                                "initial migration-source seed",
+                                resource_index,
+                                resources);
+                        }
+                        --unassigned[layer];
+                    }
+                };
+
+                // Identify the highest-priority automatic non-fallback tier
+                // (tiers are already sorted by ascending priority).
+                TierState *preferred_auto_tier = nullptr;
+                for (auto &tier : tiers)
+                {
+                    if (!tier.request->fallback &&
+                        tier.request->quota_mode ==
+                            MoEOverlayLiveQuotaMode::Automatic)
+                    {
+                        preferred_auto_tier = &tier;
+                        break;
+                    }
+                }
+
+                std::vector<std::size_t> high_freq_layers;
+                bool has_ordinary_layer = false;
+                for (std::size_t layer = 0; layer < layer_count; ++layer)
+                {
+                    if (layer_weight(layer) > 1)
+                        high_freq_layers.push_back(layer);
+                    else
+                        has_ordinary_layer = true;
+                }
+                std::vector<bool> pinned_high_freq_layer(layer_count, false);
+
+                if (preferred_auto_tier && !high_freq_layers.empty() &&
+                    has_ordinary_layer)
+                {
+                    const int preferred_seed =
+                        source_quota_for(*preferred_auto_tier);
                     for (std::size_t layer = 0; layer < layer_count; ++layer)
                     {
-                        if (tier.request->quota_mode ==
-                            MoEOverlayLiveQuotaMode::FixedPerLayer)
+                        seed_tier_layer(
+                            *preferred_auto_tier,
+                            layer,
+                            preferred_seed,
+                            /*allow_pinned_skip=*/false);
+                    }
+                    std::stable_sort(
+                        high_freq_layers.begin(),
+                        high_freq_layers.end(),
+                        [&](std::size_t lhs, std::size_t rhs)
                         {
-                            if (tier.output.live_experts_per_layer[layer] <
-                                source_quota)
-                            {
-                                std::ostringstream error;
-                                error << "ExpertOverlay fixed tier '"
-                                      << tier.request->tier_name
-                                      << "' provides "
-                                      << tier.output.live_experts_per_layer[layer]
-                                      << " experts for layer " << layer
-                                      << " but migration certification requires "
-                                      << source_quota
-                                      << " to seed every participant";
-                                throw std::invalid_argument(error.str());
-                            }
+                            return layer_weight(lhs) != layer_weight(rhs)
+                                       ? layer_weight(lhs) > layer_weight(rhs)
+                                       : lhs < rhs;
+                        });
+                    for (const std::size_t layer : high_freq_layers)
+                    {
+                        const int remaining = unassigned[layer];
+                        const int current =
+                            preferred_auto_tier->output
+                                .live_experts_per_layer[layer];
+                        if (remaining <= 0 ||
+                            current + remaining != input.num_experts)
+                        {
                             continue;
                         }
-
-                        while (tier.output.live_experts_per_layer[layer] <
-                               source_quota)
+                        const bool within_cap =
+                            preferred_auto_tier->request
+                                ->max_live_experts_per_layer.empty() ||
+                            current + remaining <=
+                                preferred_auto_tier->request
+                                    ->max_live_experts_per_layer[layer];
+                        if (!within_cap)
+                            continue;
+                        const auto complete = prefixLiveCharges(
+                            *preferred_auto_tier,
+                            static_cast<int>(layer),
+                            remaining,
+                            resource_index,
+                            resources);
+                        if (complete &&
+                            chargesFit(*complete, resource_index, resources))
                         {
-                            if (unassigned[layer] == 0)
+                            const int admitted = addLiveExpertPrefix(
+                                *preferred_auto_tier,
+                                static_cast<int>(layer),
+                                remaining,
+                                resource_index,
+                                resources);
+                            if (admitted != remaining)
                             {
-                                std::ostringstream error;
-                                error << "ExpertOverlay cannot seed every migration "
-                                         "participant for tier '"
-                                      << tier.request->tier_name << "' layer "
-                                      << layer << ": all " << input.num_experts
-                                      << " model experts are already assigned";
-                                throw std::invalid_argument(error.str());
+                                throw std::logic_error(
+                                    "Fitting high-frequency layer prefix failed to commit completely");
                             }
-                            if (!addOneLiveExpert(
-                                    tier,
-                                    static_cast<int>(layer),
-                                    resource_index,
-                                    resources))
-                            {
-                                throwTierCapacityFailure(
-                                    tier,
-                                    static_cast<int>(layer),
-                                    source_quota,
-                                    "initial migration-source seed",
-                                    resource_index,
-                                    resources);
-                            }
-                            --unassigned[layer];
+                            unassigned[layer] -= admitted;
+                            pinned_high_freq_layer[layer] = true;
                         }
+                    }
+                }
+
+                for (auto &tier : tiers)
+                {
+                    const int source_quota = source_quota_for(tier);
+                    for (std::size_t layer = 0; layer < layer_count; ++layer)
+                    {
+                        seed_tier_layer(
+                            tier,
+                            layer,
+                            source_quota,
+                            /*allow_pinned_skip=*/pinned_high_freq_layer[layer]);
                     }
                 }
             }
@@ -1076,10 +1210,17 @@ namespace llaminar2
             const std::unordered_map<std::string, std::size_t> &resource_index,
             std::vector<ResourceState> &resources)
         {
+            const auto &input = *stage.input;
             auto &tiers = stage.tiers;
             const auto layer_count = stage.footprints.size();
             auto &unassigned = stage.unassigned;
-            /* Automatic non-coverage tiers consume balanced slots by priority. */
+            /*
+             * Automatic non-coverage tiers consume slots in authored tier
+             * priority order. Higher-frequency layers (e.g., speculative
+             * predictor MoE layers executed multiple times per transaction)
+             * receive preferred-tier capacity before ordinary layers are
+             * balanced across the remaining budget.
+             */
             for (auto &tier : tiers)
             {
                 if (tier.request->fallback ||
@@ -1099,6 +1240,16 @@ namespace llaminar2
                     }
                     std::sort(candidates.begin(), candidates.end(), [&](int lhs, int rhs)
                     {
+                        const int left_weight =
+                            input.layer_weight_manifest[
+                                static_cast<std::size_t>(lhs)]
+                                .execution_frequency_weight;
+                        const int right_weight =
+                            input.layer_weight_manifest[
+                                static_cast<std::size_t>(rhs)]
+                                .execution_frequency_weight;
+                        if (left_weight != right_weight)
+                            return left_weight > right_weight;
                         const int left = tier.output.live_experts_per_layer[
                             static_cast<std::size_t>(lhs)];
                         const int right = tier.output.live_experts_per_layer[

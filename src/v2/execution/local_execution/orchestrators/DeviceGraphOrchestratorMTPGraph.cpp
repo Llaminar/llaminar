@@ -1796,7 +1796,11 @@ namespace llaminar2
                 }
             }
 
-            if (hosted_execution)
+            const bool hosted_remote_sidecar =
+                hosted_execution &&
+                (!moe_overlay_inference_transaction_coordinator_ ||
+                 mtpDraftRequiresRemoteMoEOverlay());
+            if (hosted_remote_sidecar)
             {
                 const ComputeGraph *sidecar_graph = nullptr;
                 if (!validateHostedMTPSidecarReplay(
@@ -1840,7 +1844,7 @@ namespace llaminar2
                 if (slot > 0)
                 {
                     fragment_error.clear();
-                    if (hosted_execution)
+                    if (hosted_remote_sidecar)
                     {
                         const ComputeGraph *sidecar_graph = nullptr;
                         if (!validateHostedMTPSidecarReplay(
@@ -3478,7 +3482,8 @@ namespace llaminar2
             debugEnv().execution.gpu_graphs;
         const auto sidecar_epoch_ownership = moeOverlaySidecarEpochOwnership(
             sidecar_role,
-            static_cast<bool>(moe_overlay_inference_transaction_coordinator_));
+            static_cast<bool>(moe_overlay_inference_transaction_coordinator_) &&
+                mtpDraftRequiresRemoteMoEOverlay());
         const bool participates_in_overlay_graph_group =
             sidecar_epoch_ownership ==
             MoEOverlaySidecarEpochOwnership::GraphSequence;

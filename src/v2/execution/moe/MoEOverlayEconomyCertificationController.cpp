@@ -367,9 +367,13 @@ namespace llaminar2
                     throw std::logic_error(
                         "Completed ExpertOverlay calibration omitted its sealed evidence");
                 }
-                expanded_migration_measurements_ = config_.prepared_target_service_plan
-                    ? config_.layer_catalog->expand(*representatives,
-                        config_.prepared_target_service_plan->snapshot())
+                const auto expand_snapshot =
+                    config_.prepared_target_service_plan
+                        ? config_.prepared_target_service_plan->snapshot()
+                        : config_.authority->snapshot();
+                expanded_migration_measurements_ = expand_snapshot
+                    ? config_.layer_catalog->expand(
+                          *representatives, expand_snapshot)
                     : config_.layer_catalog->expand(*representatives);
                 next_service_readiness_attempt_ = {};
                 state_.store(
@@ -738,6 +742,12 @@ namespace llaminar2
                 "ExpertOverlay certification lost its expanded migration evidence");
         }
 
+        const auto snapshot = config_.authority->snapshot();
+        if (!snapshot || !snapshot->valid() || !snapshot->placement_plan)
+        {
+            throw std::logic_error(
+                "ExpertOverlay authority lost its initial snapshot before economy installation");
+        }
         MoEOverlayEconomyMeasurements measurements;
         measurements.service_measurement_identity =
             serviceMeasurementIdentity(raw_service);
@@ -749,7 +759,8 @@ namespace llaminar2
                 normalizeEquivalentServiceTotals(
                     std::move(raw_service),
                     config_.production_topology,
-                    *config_.layer_catalog);
+                    *config_.layer_catalog,
+                    snapshot.get());
         // Service certification still requires complete whole-participant costs.
         // Typed cohort rows cannot be priced as one representative member.
         measurements.directed_migration =
@@ -757,12 +768,6 @@ namespace llaminar2
                 MoEOverlayEconomyProfileComposer::normalizeMigrationMeasurements(
                     expanded_migration_measurements_->rows));
 
-        const auto snapshot = config_.authority->snapshot();
-        if (!snapshot || !snapshot->valid() || !snapshot->placement_plan)
-        {
-            throw std::logic_error(
-                "ExpertOverlay authority lost its initial snapshot before economy installation");
-        }
         auto profiles = MoEOverlayEconomyProfileComposer::compose(
             *snapshot->placement_plan,
             config_.model_metadata,
@@ -870,17 +875,33 @@ namespace llaminar2
                 "ExpertOverlay crossover diagnostics received incomplete service geometry");
         }
 
-        const std::size_t participant_count =
-            profile.target_costs.empty()
-                ? 0u
-                : profile.target_costs.size() / layer_count;
-        if (participant_count == 0u ||
-            profile.target_costs.size() !=
-                participant_count * layer_count)
+        if (profile.target_costs.empty())
         {
             throw std::invalid_argument(
                 "ExpertOverlay service diagnostics received incomplete participant geometry");
         }
+        const auto snapshot_for_diag = config_.authority->snapshot();
+        const auto target_active_on_layer =
+            [&](MoEOverlayRouteTarget target, int model_layer) -> bool
+        {
+            if (target.isCohort())
+            {
+                const int tier =
+                    static_cast<int>(-static_cast<std::int64_t>(target.word()) - 2);
+                return tier >= 0 &&
+                       plan.tierHasFrozenResidencyForLayer(
+                           static_cast<std::size_t>(tier), model_layer);
+            }
+            if (!snapshot_for_diag)
+                return true;
+            const auto *participant =
+                snapshot_for_diag->placementOwnerMap().participantForId(
+                    target.word());
+            if (!participant || participant->tier_idx < 0)
+                return true;
+            return plan.tierHasFrozenResidencyForLayer(
+                static_cast<std::size_t>(participant->tier_idx), model_layer);
+        };
         for (const auto &row : profile.target_costs)
         {
             if (row.target.isAbsent() || row.layer < config_.model_metadata.first_model_layer ||
@@ -889,6 +910,8 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "ExpertOverlay service diagnostics received an invalid participant coordinate");
             }
+            if (!target_active_on_layer(row.target, row.layer))
+                continue;
             for (std::size_t phase = 0;
                  phase < kExpertHistogramProductionSourceCount;
                  ++phase)
@@ -968,6 +991,16 @@ namespace llaminar2
                 {
                     const int preferred = priority_order[rank - 1];
                     const int candidate = priority_order[rank];
+                    const int model_layer =
+                        config_.model_metadata.first_model_layer +
+                        static_cast<int>(layer);
+                    if (!plan.tierHasFrozenResidencyForLayer(
+                            static_cast<std::size_t>(preferred), model_layer) ||
+                        !plan.tierHasFrozenResidencyForLayer(
+                            static_cast<std::size_t>(candidate), model_layer))
+                    {
+                        continue;
+                    }
                     const auto preferred_cost =
                         rows[static_cast<std::size_t>(preferred) *
                                  layer_count +
@@ -1060,7 +1093,7 @@ namespace llaminar2
         // The catalog owns coverage for preparation and certification alike.
         // Keep the first-gap diagnostic without a second set of coverage rules.
         const auto gaps = config_.layer_catalog->serviceEvidenceGaps(
-            rows, participant_ids, config_.production_topology);
+            rows, participant_ids, config_.production_topology, snapshot.get());
         if (gaps.empty())
             return {.complete = true};
         const auto &gap = gaps.front();

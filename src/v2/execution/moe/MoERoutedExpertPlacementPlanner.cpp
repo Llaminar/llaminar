@@ -308,6 +308,8 @@ namespace llaminar2
                     throw std::invalid_argument(
                         "MoE tier phase service profile row lies outside plan geometry");
                 }
+                const bool tier_active = plan.tierHasFrozenResidencyForLayer(
+                    static_cast<std::size_t>(row.tier_index), row.layer);
                 bool invalid_phase_cost = false;
                 for (std::size_t phase = 0;
                      phase < kExpertHistogramProductionSourceCount;
@@ -315,12 +317,13 @@ namespace llaminar2
                 {
                     const uint64_t value =
                         row.nanoseconds_per_activation[phase];
+                    const bool requires_positive =
+                        tier_active &&
+                        profile->production_topology.requiresServiceEvidence(
+                            row.layer, phase);
                     invalid_phase_cost = invalid_phase_cost ||
-                                         (profile->production_topology
-                                                  .requiresServiceEvidence(
-                                                      row.layer, phase)
-                                              ? value == 0
-                                              : value != 0);
+                                         (requires_positive ? value == 0
+                                                            : value != 0);
                 }
                 if (invalid_phase_cost)
                 {

@@ -3,6 +3,7 @@
  * @brief Physical residency fabric creation, initial slot adoption, and lane provisioning.
  */
 #include "MoEOverlayPhysicalResidencyFabricInternal.h"
+#include "execution/mtp/MTPWeightManifest.h"
 
 namespace llaminar2
 {
@@ -27,7 +28,7 @@ namespace llaminar2
 
     bool MoEOverlayLayerWeightManifest::valid() const noexcept
     {
-        if (layer_idx < 0)
+        if (layer_idx < 0 || execution_frequency_weight <= 0)
             return false;
         std::array<bool, 3> seen{};
         for (const auto &projection : projections)
@@ -281,18 +282,50 @@ namespace llaminar2
     buildMoEOverlayLayerWeightManifestFromGGUF(const GGUFModel &model,
         int num_layers, int num_experts, int first_model_layer)
     {
-        return buildExpertSourceManifest([&model](const std::string &name) {
+        auto result = buildExpertSourceManifest([&model](const std::string &name) {
             return model.findTensor(name);
         }, num_layers, num_experts, first_model_layer);
+        if (model.block_count > 0 &&
+            model.block_count <=
+                static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+        {
+            const int main_layers = static_cast<int>(model.block_count);
+            for (auto &layer : result)
+            {
+                if (layer.layer_idx >= main_layers)
+                    layer.execution_frequency_weight = 2;
+            }
+        }
+        return result;
     }
 
     std::vector<MoEOverlayLayerWeightManifest>
     buildMoEOverlayLayerWeightManifestFromLoader(const ModelLoader &loader,
         int num_layers, int num_experts, int first_model_layer)
     {
-        return buildExpertSourceManifest([&loader](const std::string &name) {
+        auto result = buildExpertSourceManifest([&loader](const std::string &name) {
             return loader.tensorInfo(name);
         }, num_layers, num_experts, first_model_layer);
+        const std::string architecture = loader.architecture();
+        if (!architecture.empty())
+        {
+            const int raw_block_count =
+                loader.getInt(architecture + ".block_count", 0);
+            const int main_layers =
+                (raw_block_count > 0 || architecture == "qwen4exp")
+                    ? mainLayerCountExcludingMTP(
+                          loader, architecture, raw_block_count)
+                    : 0;
+            if (main_layers > 0)
+            {
+                for (auto &layer : result)
+                {
+                    if (layer.layer_idx >= main_layers)
+                        layer.execution_frequency_weight = 2;
+                }
+            }
+        }
+        return result;
     }
 
 

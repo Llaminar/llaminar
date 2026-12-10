@@ -1793,6 +1793,27 @@ add_v2_test(V2_Integration_MoEOverlayHostDemandAdmission
     MPI_PROCS 1
     NO_MODELS
 )
+add_v2_test(V2_Integration_MoEOverlayPredictorTier0Priority
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_capacity_resolver>
+        --gtest_filter=MoEOverlayCapacityResolver.ExecutionFrequencyPriorityFillsPredictorBeforeMainLayersStaticAndDynamic
+    LABELS "V2;Integration;ProductionTestPreflight;ExpertOverlay;Capacity;MTP;Dynamic;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayPredictorTier0Priority)
+add_v2_test(V2_Integration_MoEOverlayLocalOnlyMTPDraftProtocol
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_inference_transaction>
+        --gtest_filter=Test__MoEOverlayInferenceTransaction.LocalOnlyMTPDraftSkipsRemoteFollowerTicketsAndRejectsStrayDraft
+    LABELS "V2;Integration;ProductionTestPreflight;ExpertOverlay;MTP;Protocol;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayLocalOnlyMTPDraftProtocol)
+add_v2_test(V2_Integration_MoEOverlayPinnedPredictorEconomyCalibration
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_economy_profile_composer>
+        --gtest_filter=MoEOverlayEconomyProfileComposer.PinnedFullTier0PredictorLayerSkipsZeroQuotaRemoteMigrationAndService
+    LABELS "V2;Integration;ProductionTestPreflight;ExpertOverlay;MTP;Dynamic;Economy;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayPinnedPredictorEconomyCalibration)
 
 # Test: MoE graph-native/stage source hygiene guardrails
 add_executable(v2_unit_moe_forbidden_dependency_scan unit/execution/moe/Test__MoEGraphNative_ForbiddenDependencyScan.cpp)

@@ -761,10 +761,48 @@ namespace llaminar2
                 "ExpertOverlay service profile is not total for live residency geometry");
         }
 
+        const auto target_tier_index = [&](std::size_t target_idx) -> int
+        {
+            const MoEOverlayRouteTarget target =
+                state->execution_targets[target_idx];
+            if (target.isCohort())
+                return static_cast<int>(-static_cast<std::int64_t>(target.word()) - 2);
+            const auto *desc = initial_snapshot.placementOwnerMap()
+                                   .participantForId(target.word());
+            return desc ? desc->tier_idx : -1;
+        };
+        const auto target_active_on_layer =
+            [&](std::size_t target_idx, int model_layer) -> bool
+        {
+            if (!initial_snapshot.placement_plan)
+                return true;
+            const int tier_idx = target_tier_index(target_idx);
+            if (tier_idx < 0)
+                return true;
+            return initial_snapshot.placement_plan
+                ->tierHasFrozenResidencyForLayer(
+                    static_cast<std::size_t>(tier_idx), model_layer);
+        };
+
         const std::size_t participant_service_rows = checkedSizeProduct(
             static_cast<std::size_t>(state->participant_count),
             static_cast<std::size_t>(state->num_layers),
             "participant service-profile geometry");
+        std::size_t active_service_rows = 0u;
+        for (int target_idx = 0; target_idx < state->participant_count;
+             ++target_idx)
+        {
+            for (int layer_offset = 0; layer_offset < state->num_layers;
+                 ++layer_offset)
+            {
+                if (target_active_on_layer(
+                        static_cast<std::size_t>(target_idx),
+                        state->first_model_layer + layer_offset))
+                {
+                    ++active_service_rows;
+                }
+            }
+        }
         state->participant_service_cost_rows.assign(
             participant_service_rows, nullptr);
         for (const auto &row : service_profile.target_costs)
@@ -774,23 +812,28 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "ExpertOverlay participant service profile row is outside live residency geometry");
             }
+            const std::size_t target_idx = state->targetIndex(row.target);
             const std::size_t offset =
-                state->targetIndex(row.target) * static_cast<std::size_t>(state->num_layers) +
+                target_idx * static_cast<std::size_t>(state->num_layers) +
                 state->storageIndexForModelLayer(row.layer);
             if (state->participant_service_cost_rows[offset])
             {
                 throw std::invalid_argument(
                     "ExpertOverlay participant service profile repeats a participant/layer row");
             }
+            const bool active_target_layer =
+                target_active_on_layer(target_idx, row.layer);
             for (std::size_t phase = 0;
                  phase < kExpertHistogramProductionSourceCount;
                  ++phase)
             {
                 const bool has_cost =
                     row.nanoseconds_per_activation[phase] != 0u;
-                if (has_cost !=
+                const bool expected_cost =
+                    active_target_layer &&
                     state->production_topology.requiresServiceEvidence(
-                        row.layer, phase))
+                        row.layer, phase);
+                if (has_cost != expected_cost)
                 {
                     throw std::invalid_argument(
                         "ExpertOverlay participant service profile is inconsistent with active runtime phases");
@@ -798,12 +841,30 @@ namespace llaminar2
             }
             state->participant_service_cost_rows[offset] = &row;
         }
-        if (state->participant_service_cost_rows.size() !=
-                service_profile.target_costs.size() ||
-            std::any_of(
-                state->participant_service_cost_rows.begin(),
-                state->participant_service_cost_rows.end(),
-                [](const auto *row) { return row == nullptr; }))
+        bool missing_active_service_row = false;
+        for (int target_idx = 0; target_idx < state->participant_count;
+             ++target_idx)
+        {
+            for (int layer_offset = 0; layer_offset < state->num_layers;
+                 ++layer_offset)
+            {
+                const std::size_t offset =
+                    static_cast<std::size_t>(target_idx) *
+                        static_cast<std::size_t>(state->num_layers) +
+                    static_cast<std::size_t>(layer_offset);
+                if (target_active_on_layer(
+                        static_cast<std::size_t>(target_idx),
+                        state->first_model_layer + layer_offset) &&
+                    !state->participant_service_cost_rows[offset])
+                {
+                    missing_active_service_row = true;
+                    break;
+                }
+            }
+        }
+        if ((service_profile.target_costs.size() != active_service_rows &&
+             service_profile.target_costs.size() != participant_service_rows) ||
+            missing_active_service_row)
         {
             throw std::invalid_argument(
                 "ExpertOverlay participant service profile is not total for live residency geometry");
@@ -819,14 +880,30 @@ namespace llaminar2
             participant_pairs,
             static_cast<std::size_t>(state->num_layers),
             "migration-profile layer geometry");
-        const std::size_t directed_pairs = checkedSizeProduct(
-            participants,
-            participants > 0 ? participants - 1 : 0,
-            "directed migration-profile participant geometry");
-        const std::size_t expected_migration_rows = checkedSizeProduct(
-            directed_pairs,
-            static_cast<std::size_t>(state->num_layers),
-            "directed migration-profile layer geometry");
+        std::size_t expected_migration_rows = 0u;
+        for (int source = 0; source < state->participant_count; ++source)
+        {
+            for (int destination = 0;
+                 destination < state->participant_count;
+                 ++destination)
+            {
+                if (source == destination)
+                    continue;
+                for (int layer_offset = 0; layer_offset < state->num_layers;
+                     ++layer_offset)
+                {
+                    const int model_layer =
+                        state->first_model_layer + layer_offset;
+                    if (target_active_on_layer(
+                            static_cast<std::size_t>(source), model_layer) &&
+                        target_active_on_layer(
+                            static_cast<std::size_t>(destination), model_layer))
+                    {
+                        ++expected_migration_rows;
+                    }
+                }
+            }
+        }
         if (migration_profile.costs.size() != expected_migration_rows)
         {
             throw std::invalid_argument(
@@ -847,6 +924,12 @@ namespace llaminar2
             // charges both transfer/repack and inference interference.
             const auto source = state->targetIndex(row.coordinate.source_target);
             const auto destination = state->targetIndex(row.coordinate.destination_target);
+            if (!target_active_on_layer(source, row.coordinate.layer) ||
+                !target_active_on_layer(destination, row.coordinate.layer))
+            {
+                throw std::invalid_argument(
+                    "Migration profile names an inactive frozen-zero target/layer edge");
+            }
             const auto offset =
                 (source * participants + destination) *
                     static_cast<std::size_t>(state->num_layers) +
@@ -868,6 +951,14 @@ namespace llaminar2
                     continue;
                 for (int layer = 0; layer < state->num_layers; ++layer)
                 {
+                    const int model_layer = state->first_model_layer + layer;
+                    if (!target_active_on_layer(
+                            static_cast<std::size_t>(source), model_layer) ||
+                        !target_active_on_layer(
+                            static_cast<std::size_t>(destination), model_layer))
+                    {
+                        continue;
+                    }
                     const std::size_t offset =
                         (static_cast<std::size_t>(source) * participants +
                          static_cast<std::size_t>(destination)) *

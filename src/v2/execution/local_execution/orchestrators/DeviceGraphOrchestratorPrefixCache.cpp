@@ -233,7 +233,8 @@ namespace llaminar2
             {
                 if (input.execution_role ==
                         ForwardExecutionRole::GroupedMTPVerifier &&
-                    input.moe_overlay_sequence_id != 0)
+                    input.moe_overlay_sequence_id != 0 &&
+                    input.moe_overlay_sequence_graph_count > 1)
                 {
                     LOG_ERROR(
                         "[DeviceGraphOrchestrator] Direct grouped verifier "

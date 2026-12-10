@@ -3065,6 +3065,18 @@ namespace llaminar2
             }
         }
 
+        const bool mtp_draft_remote = mtpDraftRequiresRemoteMoEOverlay();
+        std::string draft_bind_error;
+        if (!coordinator->bindMTPDraftRemoteParticipation(
+                mtp_draft_remote, &draft_bind_error))
+        {
+            LOG_ERROR(
+                "[DeviceGraphOrchestrator] ExpertOverlay transaction authority "
+                "rejected MTP draft remote participation binding: "
+                << draft_bind_error);
+            return false;
+        }
+
         moe_overlay_inference_transaction_coordinator_ =
             std::move(coordinator);
         moe_overlay_inference_transaction_participant_index_ =
@@ -3080,9 +3092,40 @@ namespace llaminar2
               moe && moe->device_controller_fabric ? "mapped_device" :
                                                       "host"},
              {"host_policy_mirror", "false"},
+             {"mtp_draft_remote", mtp_draft_remote ? "true" : "false"},
              {"participant_index",
               std::to_string(continuation_participant_index)}});
         return true;
+    }
+
+    bool DeviceGraphOrchestrator::mtpDraftRequiresRemoteMoEOverlay() const noexcept
+    {
+        if (!graph_builder_)
+            return true;
+        const auto &cfg = graph_builder_->config();
+        const auto plan = cfg.moe.routed_expert_plan;
+        if (!plan || !plan->usesExpertOverlayAuthority() || cfg.n_layers <= 0)
+            return true;
+        std::size_t resolved_layers = 0u;
+        for (const auto &tier : plan->routed_tiers)
+        {
+            if (tier.resolved_live_experts_per_layer.empty())
+                return true;
+            resolved_layers = std::max(
+                resolved_layers,
+                tier.resolved_live_experts_per_layer.size());
+        }
+        const std::size_t main_layers = static_cast<std::size_t>(cfg.n_layers);
+        if (resolved_layers <= main_layers)
+            return true;
+        for (std::size_t offset = main_layers; offset < resolved_layers; ++offset)
+        {
+            const int layer_idx =
+                plan->first_model_layer + static_cast<int>(offset);
+            if (plan->layerHasExternalTierResidency(layer_idx))
+                return true;
+        }
+        return false;
     }
 
     bool DeviceGraphOrchestrator::forwardGroupedMTPVerifierWithHostTokenIds(

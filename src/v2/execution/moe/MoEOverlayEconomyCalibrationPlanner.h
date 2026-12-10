@@ -190,7 +190,8 @@ namespace llaminar2
         serviceEvidenceGaps(
             const std::vector<MoEOverlayParticipantLayerServiceTotals> &rows,
             const std::vector<int> &participant_ids,
-            const ExpertHistogramProductionTopology &topology) const;
+            const ExpertHistogramProductionTopology &topology,
+            const MoEOverlayResidencySnapshot *snapshot = nullptr) const;
 
         /**
          * @brief Complete unobserved classes with independent prepared-kernel measurements.

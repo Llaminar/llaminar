@@ -2242,9 +2242,52 @@ namespace llaminar2
             static_cast<std::size_t>(
                 layout_.header.economy_service_cost_words),
             false);
-        if (profiles.service->target_costs.size() !=
-            static_cast<std::size_t>(layout_.header.logical_target_count) *
-                layout_.header.num_layers ||
+        const std::size_t target_count =
+            layout_.header.logical_target_count;
+        const std::size_t layer_count = layout_.header.num_layers;
+        const auto target_tier_index = [this](std::size_t vertex) -> int
+        {
+            const auto &meta = layout_.logical_targets[vertex];
+            if (meta.group_id < config_.topology->groups.size())
+                return config_.topology->groups[meta.group_id].tier_index;
+            return -1;
+        };
+        const auto target_active_on_layer =
+            [&](std::size_t vertex, int model_layer) -> bool
+        {
+            return config_.topology->tierHasFrozenResidencyForLayer(
+                target_tier_index(vertex), model_layer);
+        };
+        std::size_t active_service_rows = 0u;
+        for (std::size_t vertex = 0u; vertex < target_count; ++vertex)
+        {
+            for (std::size_t layer = 0u; layer < layer_count; ++layer)
+            {
+                const int model_layer =
+                    static_cast<int>(layout_.header.first_model_layer) +
+                    static_cast<int>(layer);
+                if (target_active_on_layer(vertex, model_layer))
+                {
+                    ++active_service_rows;
+                    continue;
+                }
+                for (std::uint32_t phase = 0u;
+                     phase <
+                         kMoEOverlayDeviceControllerEconomyServicePhaseCount;
+                     ++phase)
+                {
+                    const std::size_t offset =
+                        (vertex * layer_count + layer) *
+                            kMoEOverlayDeviceControllerEconomyServicePhaseCount +
+                        phase;
+                    service[offset] = 0u;
+                    service_seen[offset] = true;
+                }
+            }
+        }
+        const std::size_t full_service_rows = target_count * layer_count;
+        if ((profiles.service->target_costs.size() != active_service_rows &&
+             profiles.service->target_costs.size() != full_service_rows) ||
             !profiles.service->production_topology.valid() ||
             profiles.service->production_topology.layerCount() !=
                 layout_.header.num_layers ||
@@ -2283,6 +2326,23 @@ namespace llaminar2
             {
                 throw std::invalid_argument(
                     "certified device economy service profile contains an invalid coordinate");
+            }
+            const bool active_target_layer =
+                target_active_on_layer(vertex, row.layer);
+            if (!active_target_layer)
+            {
+                for (std::uint32_t phase = 0u;
+                     phase <
+                         kMoEOverlayDeviceControllerEconomyServicePhaseCount;
+                     ++phase)
+                {
+                    if (row.nanoseconds_per_activation[phase] != 0u)
+                    {
+                        throw std::invalid_argument(
+                            "certified device economy service profile is duplicate or phase-inconsistent");
+                    }
+                }
+                continue;
             }
             if (row.target.isCohort())
             {
@@ -2333,27 +2393,40 @@ namespace llaminar2
             base,
             static_cast<std::size_t>(
                 layout_.header.economy_migration_cost_offset));
-        const std::size_t target_count =
-            layout_.header.logical_target_count;
-        const std::size_t layer_count = layout_.header.num_layers;
         std::vector<bool> migration_seen(
             static_cast<std::size_t>(
                 layout_.header.economy_migration_cost_entries),
             false);
-        for (std::size_t participant = 0u;
-             participant < target_count;
-             ++participant)
+        std::size_t expected_migration_entries = 0u;
+        for (std::size_t source = 0u; source < target_count; ++source)
         {
-            for (std::size_t layer = 0u; layer < layer_count; ++layer)
+            for (std::size_t destination = 0u;
+                 destination < target_count;
+                 ++destination)
             {
-                migration_seen[
-                    (participant * target_count + participant) *
-                        layer_count +
-                    layer] = true;
+                for (std::size_t layer = 0u; layer < layer_count; ++layer)
+                {
+                    const int model_layer =
+                        static_cast<int>(layout_.header.first_model_layer) +
+                        static_cast<int>(layer);
+                    const std::size_t offset =
+                        (source * target_count + destination) * layer_count +
+                        layer;
+                    if (source == destination ||
+                        !target_active_on_layer(source, model_layer) ||
+                        !target_active_on_layer(destination, model_layer))
+                    {
+                        migration[offset] = {0u, 0u};
+                        migration_seen[offset] = true;
+                    }
+                    else
+                    {
+                        ++expected_migration_entries;
+                    }
+                }
             }
         }
-        if (profiles.migration->costs.size() !=
-            target_count * (target_count - 1u) * layer_count)
+        if (profiles.migration->costs.size() != expected_migration_entries)
         {
             throw std::invalid_argument(
                 "certified device economy migration profile has incomplete directed geometry");

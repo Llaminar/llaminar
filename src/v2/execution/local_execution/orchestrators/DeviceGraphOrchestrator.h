@@ -2834,6 +2834,13 @@ namespace llaminar2
                 coordinator,
             int continuation_participant_index) override;
 
+        /**
+         * @return Whether routed MTP draft sidecars have positive frozen quota
+         *         on any external ExpertOverlay tier and thus require remote
+         *         follower transactions.
+         */
+        [[nodiscard]] bool mtpDraftRequiresRemoteMoEOverlay() const noexcept;
+
         bool supportsPrefillChunkSchedule(int seq_len) const override;
 
         bool forwardPrefillChunkSchedule(

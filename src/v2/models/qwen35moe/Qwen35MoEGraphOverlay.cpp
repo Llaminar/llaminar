@@ -847,12 +847,24 @@ namespace llaminar2
                         throw std::logic_error("Routed host service changed original continuation tier");
                     mapped_activation_local_participants.assign(hostService.localParticipants().begin(),hostService.localParticipants().end());
                     mapped_activation_remote_participants.assign(hostService.externalParticipants().begin(),hostService.externalParticipants().end());
-                    const bool mapped_activation_topology=hostService.mappedActivationTopology();
+                    const bool layer_has_external_residency =
+                        overlay_plan->layerHasExternalTierResidency(layer_idx);
+                    const bool mapped_activation_topology =
+                        layer_has_external_residency &&
+                        hostService.mappedActivationTopology();
                     // The original admitted endpoint contract owns this decision.
                     // No host boundary means one native parent; otherwise only
-                    // the declared logical root owns the ticket service.
-                    graph.setNativeCaptureEnvelope(hostService.captureEnvelope(
-                        sparse_graph_contract.ownsDispatchAuthority()));
+                    // the declared logical root owns the ticket service. When a
+                    // standalone MTP sidecar layer is 100% resident on the
+                    // continuation tier (frozen quota zero on every external
+                    // tier), its graph executes purely on device without
+                    // heterogeneous remote dispatch/return lanes.
+                    graph.setNativeCaptureEnvelope(
+                        (layer_has_external_residency || !mtp_sidecar_context)
+                            ? hostService.captureEnvelope(
+                                  sparse_graph_contract.ownsDispatchAuthority())
+                            : GraphNativeCaptureEnvelope::
+                                  DeviceOwnedTimelineTransaction);
                     if (mapped_activation_topology)
                     {
                         mapped_activation_dispatch_wave_identities.reserve(
@@ -1364,9 +1376,24 @@ namespace llaminar2
                     std::vector<MoEOverlayRankBatchGraphLane> rank_batch_lanes;
                     std::vector<MoEOverlayLocalExpertGraphLane> rank_local_lanes;
                     const auto &tier = overlay_plan->routed_tiers[tier_index];
+                    const bool tier_has_frozen_residency =
+                        overlay_plan->tierHasFrozenResidencyForLayer(
+                            tier_index, layer_idx);
                     auto tier_mask = expertMaskForTier(*overlay_placement,
                                                        config_.moe.num_experts,
                                                        static_cast<int>(tier_index));
+                    if (!tier_has_frozen_residency)
+                    {
+                        if (hasActiveExpertMask(tier_mask))
+                        {
+                            throw std::logic_error(
+                                "Qwen35 MoE frozen-zero tier still owns an active expert on layer " +
+                                std::to_string(layer_idx));
+                        }
+                        LOG_DEBUG("[Qwen35MoEGraph] Skipping frozen-zero MoE expert overlay tier "
+                                  << tier.name << " for layer " << layer_idx);
+                        continue;
+                    }
                     if (!hasActiveExpertMask(tier_mask) &&
                         !use_mapped_activation_parent)
                     {

@@ -411,6 +411,14 @@ namespace llaminar2
         }
 
         MoEOverlayDeviceControllerTopology topology;
+        topology.first_model_layer = plan.first_model_layer;
+        topology.frozen_tier_live_experts_per_layer.reserve(
+            plan.routed_tiers.size());
+        for (const auto &tier : plan.routed_tiers)
+        {
+            topology.frozen_tier_live_experts_per_layer.push_back(
+                tier.resolved_live_experts_per_layer);
+        }
         topology.participants = owner_map.participants();
         if (topology.participants != MoEExpertOwnerMap::declaredParticipants(
                 plan, {.reject_tensor_sharded_domains = false}))

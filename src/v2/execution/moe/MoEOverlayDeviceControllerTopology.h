@@ -82,7 +82,34 @@ namespace llaminar2
         std::vector<MoEExpertOwnerParticipant> participants; ///< Canonical owner-map order.
         std::vector<MoEOverlayDeviceControllerGroup> groups; ///< Canonical group order.
         std::vector<CohortDeclaration> source_cohorts; ///< Original tier/layer source families only.
+        int first_model_layer = 0; ///< Global layer origin for per-layer frozen quotas.
+        /** Immutable per-tier live expert quotas copied from the frozen plan (empty if unresolved). */
+        std::vector<std::vector<int>> frozen_tier_live_experts_per_layer;
         std::uint64_t topology_fingerprint = 0u; ///< Non-zero frozen identity.
+
+        /** @return Whether @p tier_index holds positive frozen residency on @p model_layer. */
+        [[nodiscard]] bool tierHasFrozenResidencyForLayer(
+            int tier_index, int model_layer) const noexcept
+        {
+            if (tier_index < 0 ||
+                static_cast<std::size_t>(tier_index) >=
+                    frozen_tier_live_experts_per_layer.size())
+            {
+                return true;
+            }
+            const auto &quotas =
+                frozen_tier_live_experts_per_layer[static_cast<std::size_t>(
+                    tier_index)];
+            if (quotas.empty())
+                return true;
+            if (model_layer < first_model_layer)
+                return false;
+            const std::size_t offset =
+                static_cast<std::size_t>(model_layer - first_model_layer);
+            if (offset >= quotas.size())
+                return false;
+            return quotas[offset] > 0;
+        }
 
         /** @return Whether every topology invariant needed by graph wiring holds. */
         [[nodiscard]] bool valid() const noexcept;

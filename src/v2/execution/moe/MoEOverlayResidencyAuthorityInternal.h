@@ -939,9 +939,11 @@ namespace llaminar2
                         throw std::logic_error("ExpertOverlay swap found demand in an unreachable phase");
                     if (!topology_.requiresServiceEvidence(layer, phase)) continue;
                     for (std::size_t participant = 0; participant < prices_.size(); ++participant)
-                        prices_[participant] = rows_[
-                            participant * topology_.layerCount() + storageIndexForModelLayer(layer)]
-                            ->nanoseconds_per_activation[phase];
+                    {
+                        const auto *row = rows_[
+                            participant * topology_.layerCount() + storageIndexForModelLayer(layer)];
+                        prices_[participant] = row ? row->nanoseconds_per_activation[phase] : 0u;
+                    }
                     auto &transactions = result.transactions_[phase];
                     transactions.reserve(prepared.transactions[phase].size());
                     for (const auto &[batch, occurrences] : prepared.transactions[phase])
@@ -993,9 +995,11 @@ namespace llaminar2
                 for (std::size_t phase = 0; phase < kProductionHistogramSources.size(); ++phase)
                 {
                     for (std::size_t participant = 0; participant < prices_.size(); ++participant)
-                        prices_[participant] = rows_[
-                            participant * topology_.layerCount() + storageIndexForModelLayer(layer)]
-                            ->nanoseconds_per_activation[phase];
+                    {
+                        const auto *row = rows_[
+                            participant * topology_.layerCount() + storageIndexForModelLayer(layer)];
+                        prices_[participant] = row ? row->nanoseconds_per_activation[phase] : 0u;
+                    }
                     for (const auto &[batch, occurrences] : prepared.transactions[phase])
                     {
                         if (!topology_.reachable(layer, phase))
@@ -1701,10 +1705,13 @@ namespace llaminar2
             int layer) const
         {
             const std::size_t participants = execution_targets.size();
-            return *migration_cost_rows.at(
+            const auto *row = migration_cost_rows.at(
                 (targetIndex(source_target) * participants + targetIndex(destination_target)) *
                     static_cast<std::size_t>(num_layers) +
                 storageIndexForModelLayer(layer));
+            if (!row)
+                throw std::out_of_range("ExpertOverlay migration cost is inactive for frozen-zero tier/layer");
+            return *row;
         }
 
         /**
