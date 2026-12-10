@@ -1982,6 +1982,19 @@ namespace llaminar2
             size_t slice_offset, size_t source_span_bytes, std::uint64_t source_offset_origin = 0) const;
 
         /**
+         * @brief Guard a small fixed single-block producer transfer on a device-owned INT32 word.
+         * @param fixed_producer_binding Original fixed-extent producer binding fitting in one CTA.
+         * @param skip_word_tensor Canonical INT32 tensor retaining the device predicate storage.
+         * @param skip_word_offset Four-byte-aligned physical offset of the skip predicate word.
+         * @return Producer binding that skips channel acquire/copy/publish whenever `*skip_word != 0`.
+         * @throws std::exception For non-producer, counted/large/sliced bindings, capture-time calls,
+         *         foreign device/backend ownership, out-of-bounds offset, or payload overlap.
+         */
+        [[nodiscard]] CapturedTransferBinding bindConditionalCapturedTransfer(
+            CapturedTransferBinding fixed_producer_binding, std::shared_ptr<ITensor> skip_word_tensor,
+            size_t skip_word_offset) const;
+
+        /**
          * @brief Record one complete acquire/copy/release DAG on an exact stream.
          * @param binding Immutable endpoint, storage owner and message geometry.
          * @param stream Exact non-null execution/capture stream for that GPU.

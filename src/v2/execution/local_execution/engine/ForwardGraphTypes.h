@@ -281,6 +281,7 @@ namespace llaminar2
         const void *pipeline_forward_edges = nullptr; ///< Frozen transport/participant/bank owner; exact graph identity.
         ForwardPipelineActivationOwnership pipeline_activation_ownership =
             ForwardPipelineActivationOwnership::ForwardGraph; ///< Exact transport owner, independent of submission intent.
+        bool skip_pipeline_next_token_producer = false; ///< True when tail sampler publishes Kind::NextToken early.
         uint64_t shifted_mtp_prefill_capture_identity = 0; ///< Non-zero only when this capture embeds shifted MTP KV prefill.
         uint64_t mtp_main_terminal_logits_capture_identity = 0; ///< Exact canonical raw-logit publication bindings.
         uint64_t mtp_main_terminal_hidden_capture_identity = 0; ///< Non-zero when main decode publishes its MTP terminal row in-graph.
@@ -345,6 +346,7 @@ namespace llaminar2
                        other.device_prefill_chunk_capture_identity &&
                    pipeline_forward_edges == other.pipeline_forward_edges &&
                    pipeline_activation_ownership == other.pipeline_activation_ownership &&
+                   skip_pipeline_next_token_producer == other.skip_pipeline_next_token_producer &&
                    shifted_mtp_prefill_capture_identity ==
                        other.shifted_mtp_prefill_capture_identity &&
                    mtp_main_terminal_logits_capture_identity == other.mtp_main_terminal_logits_capture_identity &&
@@ -666,6 +668,8 @@ namespace llaminar2
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<const void *>{}(sig.pipeline_forward_edges) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<int>{}(static_cast<int>(sig.pipeline_activation_ownership)) +
+                  0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<bool>{}(sig.skip_pipeline_next_token_producer) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(
                       sig.shifted_mtp_prefill_capture_identity) +

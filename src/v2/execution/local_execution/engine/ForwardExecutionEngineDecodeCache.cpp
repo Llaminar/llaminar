@@ -1233,6 +1233,7 @@ namespace llaminar2
                      effective_input.pipeline_activation_ownership == ForwardPipelineActivationOwnership::NativeGenerationParent)
                     ? config_.pipeline_forward_edges : nullptr,
                 .pipeline_activation_ownership = effective_input.pipeline_activation_ownership,
+                .skip_pipeline_next_token_producer = effective_input.skip_pipeline_next_token_producer,
                 .shifted_mtp_prefill_capture_identity =
                     effective_input.shifted_mtp_prefill
                         ? effective_input.shifted_mtp_prefill->capture_identity

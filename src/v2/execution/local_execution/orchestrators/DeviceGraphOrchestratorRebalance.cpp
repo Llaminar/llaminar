@@ -1097,6 +1097,11 @@ namespace llaminar2
     {
         if (pipeline_forward_edges_ && pipeline_forward_edges_->hasHeterogeneousBoundary())
             return true;
+        return hasStageLocalHeterogeneousCollectiveDomain();
+    }
+
+    bool DeviceGraphOrchestrator::hasStageLocalHeterogeneousCollectiveDomain() const
+    {
         const auto &graph_cfg = graph_builder_->config();
         std::optional<DeviceType> first_type;
         bool mixed_device_types = false;

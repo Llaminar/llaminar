@@ -273,15 +273,19 @@ bool PipelineDeviceGeneration::recordOriginalRankProducerCompletion(IBackend &ba
 /** @brief Cold-allocated event set retaining one exact original transaction's native producers. */
 struct PipelineDeviceGeneration::RankTransactionCompletion final : IMoEOverlayInferenceCompletionFence
 {
+    static constexpr std::chrono::microseconds kNonTerminalPollInterval{250};
+
     std::vector<DeviceGraphOrchestrator *> stages;
     std::vector<std::shared_ptr<void>> events;
     std::vector<RankTransactionTerminal> identity;
+    std::vector<uint8_t> participant_ready;
+    std::chrono::steady_clock::time_point next_poll_time_{};
     bool recorded = false;
     std::atomic<MoEOverlayInferenceCompletionFenceProgress> completion{MoEOverlayInferenceCompletionFenceProgress::Pending};
 
     /** @brief Create persistent native events before any request can submit work. */
     explicit RankTransactionCompletion(const std::vector<DeviceGraphOrchestrator *> &participants)
-        : stages(participants), identity(participants.size())
+        : stages(participants), identity(participants.size()), participant_ready(participants.size(), 0u)
     {
         events.reserve(stages.size());
         for (auto *stage : stages)
@@ -326,7 +330,11 @@ struct PipelineDeviceGeneration::RankTransactionCompletion final : IMoEOverlayIn
                 std::terminate();
             }
             identity[i] = receipt;
+            participant_ready[i] = 0u;
         }
+        // Throttle non-terminal driver queries so follower polling does not
+        // contend with active GPU command submission across multi-GPU TP ranks.
+        next_poll_time_ = std::chrono::steady_clock::now() + kNonTerminalPollInterval;
         recorded = true;
         for (auto &receipt : receipts) receipt = {};
         return true;
@@ -337,9 +345,12 @@ struct PipelineDeviceGeneration::RankTransactionCompletion final : IMoEOverlayIn
     {
         if (!recorded) return MoEOverlayInferenceCompletionFenceProgress::Failed;
         return pollRetainedInferenceCompletion(completion, [&] {
-            bool complete = true;
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next_poll_time_)
+                return MoEOverlayInferenceCompletionFenceProgress::Pending;
             for (size_t i = 0; i < stages.size(); ++i)
             {
+                if (participant_ready[i] != 0u) continue;
                 auto &stage = *stages[i];
                 auto *backend = getBackendFor(stage.state_.device_id);
                 bool ready = false;
@@ -350,10 +361,14 @@ struct PipelineDeviceGeneration::RankTransactionCompletion final : IMoEOverlayIn
                     if (error) *error = "Original rank async completion lost its retained workspace/session or native event";
                     return MoEOverlayInferenceCompletionFenceProgress::Failed;
                 }
-                complete = complete && ready;
+                if (!ready)
+                {
+                    next_poll_time_ = now + kNonTerminalPollInterval;
+                    return MoEOverlayInferenceCompletionFenceProgress::Pending;
+                }
+                participant_ready[i] = 1u;
             }
-            return complete ? MoEOverlayInferenceCompletionFenceProgress::Ready :
-                MoEOverlayInferenceCompletionFenceProgress::Pending;
+            return MoEOverlayInferenceCompletionFenceProgress::Ready;
         });
     }
 };

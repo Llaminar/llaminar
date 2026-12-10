@@ -8,6 +8,8 @@
  * must separately prove system-scope visibility and captured byte transport.
  */
 #include "transfer/CapturedTransferChannelProtocol.h"
+#include "transfer/CapturedTransferChannelBatch.h"
+#include "transfer/CapturedTransferKernelPlan.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <random>
@@ -432,4 +434,70 @@ TEST(CapturedTransferChannelProtocol, PublisherFaultsPrecedeCancellationAndNever
     EXPECT_TRUE(Protocol::preparePublication(cursor,publication,message,
         CapturedTransferExtentSource::FixedMessage,0,identity.nonce).ready());
     EXPECT_EQ(publication.epoch,1u);
+}
+
+/** @test Conditional device-word skip predicate is admitted only for small fixed single-block producers. */
+TEST(CapturedTransferChannelProtocol, ConditionalSkipGuardValidatesSmallFixedProducerOnly)
+{
+    CapturedTransferChannelControl control{};
+    CapturedTransferCursor cursor{};
+    std::int32_t complete_word = 0;
+    std::uint64_t extent_word = 4;
+    std::int32_t rows_word = 1;
+    CapturedTransferSourceSlice slice{};
+    std::uint32_t payload = 0;
+
+    CapturedTransferChannelDeviceBinding valid_small{
+        .control = &control, .cursor = &cursor,
+        .expected = {19, kCapturedTransferSingleBlockBytes * 2},
+        .message = {7, sizeof(std::int32_t)},
+        .role = Role::Producer,
+        .timeout_ticks = 42,
+        .extent_source = CapturedTransferExtentSource::FixedMessage,
+        .skip_if_device_word_nonzero = &complete_word};
+    EXPECT_TRUE(valid_small.valid());
+
+    // Boundary check: exact single-block maximum passes; +1 byte rejects.
+    auto at_limit = valid_small;
+    at_limit.message.bytes = kCapturedTransferSingleBlockBytes;
+    EXPECT_TRUE(at_limit.valid());
+    auto over_limit = valid_small;
+    over_limit.message.bytes = kCapturedTransferSingleBlockBytes + 1;
+    EXPECT_FALSE(over_limit.valid());
+
+    // Consumer role, counted extents, row-counted extents, and sliced sources must reject.
+    auto consumer = valid_small;
+    consumer.role = Role::Consumer;
+    EXPECT_FALSE(consumer.valid());
+
+    auto counted = valid_small;
+    counted.extent_source = CapturedTransferExtentSource::ProducerDevice;
+    counted.device_extent = &extent_word;
+    EXPECT_FALSE(counted.valid());
+
+    auto row_counted = valid_small;
+    row_counted.extent_source = CapturedTransferExtentSource::ProducerDevice;
+    row_counted.device_rows = &rows_word;
+    row_counted.row_bytes = 4;
+    EXPECT_FALSE(row_counted.valid());
+
+    auto sliced = valid_small;
+    sliced.extent_source = CapturedTransferExtentSource::ProducerDevice;
+    sliced.device_extent = &slice.live_bytes;
+    sliced.source_slice = &slice;
+    sliced.source_span_bytes = 16;
+    EXPECT_FALSE(sliced.valid());
+
+    // Batch and packed transports must reject conditional skip predicates.
+    CapturedTransferChannelBatch batch{};
+    batch.count = 1;
+    batch.entries[0] = {.binding = valid_small, .destination = &payload, .source = &payload};
+    EXPECT_FALSE(batch.valid());
+
+    CapturedTransferPackedMessage packed{};
+    packed.binding = valid_small;
+    packed.mapped_payload = &payload;
+    packed.field_count = 1;
+    packed.fields[0] = {.device_bytes = &payload, .payload_offset = 0, .bytes = sizeof(std::int32_t)};
+    EXPECT_FALSE(packed.valid());
 }

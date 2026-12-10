@@ -2189,45 +2189,54 @@ namespace llaminar2
                         std::terminate();
                     }
                 }
-                else if (loop.ordinary_hosted_forward)
-                {
-                    /*
-                     * ExpertOverlay deliberately has no monolithic local
-                     * hosted_transaction child: its retained forward enters a
-                     * rank-wide sparse graph group and must be replayed by all
-                     * participants together. RankOrchestrator has already
-                     * admitted that shared sequence and fans these calls out
-                     * on the persistent TP workers.
-                     */
-                    std::string replay_error;
-                    void *producer_stream = nullptr;
-                    const auto &sampler = loop.ordinary_children[
-                        OrdinaryGenerationGraphPlan::decode_sampler];
-                    if (!loop.ordinary_forward_identity || !sampler ||
-                        !replayHostedOrdinaryExpertOverlayTransaction(
-                            *loop.ordinary_forward_identity,
-                            sampler.get(),
-                            &producer_stream,
-                            &replay_error))
-                    {
-                        LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial ExpertOverlay transaction failed: "
-                                  << replay_error);
-                        std::terminate();
-                    }
-                }
-                else if (!loop.ordinary_children[
-                                 OrdinaryGenerationGraphPlan::hosted_transaction] ||
-                         !loop.ordinary_children[
-                              OrdinaryGenerationGraphPlan::hosted_transaction]
-                              ->launchOnStream(loop.stream.get()))
-                {
-                    LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial captured transaction failed");
-                    std::terminate();
-                }
                 else
                 {
-                    initial_ticket_already_published =
-                        loop.ordinary_hosted_transaction_includes_ticket_publisher;
+                    if (loop.ordinary_early_next_token_initial_send &&
+                        !loop.ordinary_early_next_token_initial_send->launchOnStream(loop.stream.get()))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial early next-token send failed");
+                        std::terminate();
+                    }
+                    if (loop.ordinary_hosted_forward)
+                    {
+                        /*
+                         * ExpertOverlay deliberately has no monolithic local
+                         * hosted_transaction child: its retained forward enters a
+                         * rank-wide sparse graph group and must be replayed by all
+                         * participants together. RankOrchestrator has already
+                         * admitted that shared sequence and fans these calls out
+                         * on the persistent TP workers.
+                         */
+                        std::string replay_error;
+                        void *producer_stream = nullptr;
+                        const auto &sampler = loop.ordinary_children[
+                            OrdinaryGenerationGraphPlan::decode_sampler];
+                        if (!loop.ordinary_forward_identity || !sampler ||
+                            !replayHostedOrdinaryExpertOverlayTransaction(
+                                *loop.ordinary_forward_identity,
+                                sampler.get(),
+                                &producer_stream,
+                                &replay_error))
+                        {
+                            LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial ExpertOverlay transaction failed: "
+                                      << replay_error);
+                            std::terminate();
+                        }
+                    }
+                    else if (!loop.ordinary_children[
+                                     OrdinaryGenerationGraphPlan::hosted_transaction] ||
+                             !loop.ordinary_children[
+                                  OrdinaryGenerationGraphPlan::hosted_transaction]
+                                  ->launchOnStream(loop.stream.get()))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial captured transaction failed");
+                        std::terminate();
+                    }
+                    else
+                    {
+                        initial_ticket_already_published =
+                            loop.ordinary_hosted_transaction_includes_ticket_publisher;
+                    }
                 }
             }
             loop.launched = true;

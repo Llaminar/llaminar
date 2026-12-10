@@ -59,6 +59,83 @@ std::unique_ptr<PipelineMetadataExchange> nativeCommit(ILocalTPContext &context,
         PipelineMetadataExchange::Native{context, participant}, fields);
 }
 
+    struct EarlySamplerNextTokenBundle final
+    {
+        CapturedTransferBinding conditional;
+        CapturedTransferBinding unguarded;
+        std::uint64_t identity = 0;
+    };
+
+}
+
+bool PipelineForwardGraphEdges::supportsEarlySamplerNextTokenPublish() const noexcept
+{
+    return terminal() && domain_ && !rank_forward_only_ &&
+           domain_->metadata_out != nullptr && !domain_->native_metadata_out &&
+           !domain_->metadata_in;
+}
+
+std::shared_ptr<const void> PipelineForwardGraphEdges::prepareEarlySamplerNextTokenBindings(
+    const int32_t *next_token_device, const int32_t *complete_word_device, void *stream) const
+{
+    if (!supportsEarlySamplerNextTokenPublish())
+        throw std::invalid_argument("Early sampler next-token publish requires a terminal heterogeneous metadata producer");
+    if (!arena_ || !transfer_ || !next_token_device || !complete_word_device ||
+        reinterpret_cast<std::uintptr_t>(stream) <= 2)
+        throw std::invalid_argument("Early sampler next-token publish requires canonical arena banks and explicit stream");
+    if (participant_ != 0)
+        return {};
+    const auto token_bank = arenaBank(BufferId::MTP_LOGICAL_SEQUENCE_STATE, next_token_device, 1);
+    const auto control_tensor = arena_->getSharedTensor(BufferId::MTP_GENERATION_CONTROL);
+    if (!control_tensor || !control_tensor->gpu_data_ptr())
+        throw std::invalid_argument("Early sampler next-token publish has no canonical MTP_GENERATION_CONTROL owner");
+    const auto control_base = reinterpret_cast<std::uintptr_t>(control_tensor->gpu_data_ptr());
+    const auto control_addr = reinterpret_cast<std::uintptr_t>(complete_word_device);
+    if (control_addr < control_base ||
+        control_addr - control_base > control_tensor->size_bytes() ||
+        sizeof(int32_t) > control_tensor->size_bytes() - (control_addr - control_base))
+        throw std::invalid_argument("Early sampler next-token complete flag exceeds MTP_GENERATION_CONTROL storage");
+    const size_t control_offset = static_cast<size_t>(control_addr - control_base);
+    const auto msg = PipelineMetadataLayout(PipelineMetadataLayout::Kind::NextToken, 1).message(0);
+    auto unguarded = token_bank.bind(*transfer_, domain_->metadata_out, CapturedTransferEndpoint::Producer, msg);
+    auto conditional = transfer_->bindConditionalCapturedTransfer(unguarded, control_tensor, control_offset);
+    // Join any setup/admission completion events onto the exact capture stream
+    // before graph capture begins so requireDeviceInput succeeds inside capture.
+    const auto token_tensor = arena_->getSharedTensor(BufferId::MTP_LOGICAL_SEQUENCE_STATE);
+    if (!token_tensor)
+        throw std::invalid_argument("Early sampler next-token publish lost MTP_LOGICAL_SEQUENCE_STATE owner");
+    transfer_->requireDeviceInput(token_tensor.get(), device_, stream);
+    transfer_->requireDeviceInput(control_tensor.get(), device_, stream);
+    auto bundle = std::make_shared<EarlySamplerNextTokenBundle>(EarlySamplerNextTokenBundle{
+        .conditional = std::move(conditional),
+        .unguarded = std::move(unguarded),
+        .identity = 0});
+    const auto c_id = bundle->conditional.captureIdentity();
+    const auto u_id = bundle->unguarded.captureIdentity();
+    const auto combined = (c_id ^ (u_id * 1099511628211ULL)) * 1099511628211ULL;
+    bundle->identity = combined ? combined : 1ULL;
+    return bundle;
+}
+
+std::uint64_t PipelineForwardGraphEdges::earlySamplerNextTokenCaptureIdentity(
+    const std::shared_ptr<const void> &bindings) const
+{
+    if (!bindings)
+        return 0;
+    const auto *bundle = static_cast<const EarlySamplerNextTokenBundle *>(bindings.get());
+    return bundle->identity;
+}
+
+void PipelineForwardGraphEdges::enqueueEarlySamplerNextTokenPublish(
+    const std::shared_ptr<const void> &bindings, bool conditional, void *stream) const
+{
+    if (participant_ != 0)
+        return;
+    if (!supportsEarlySamplerNextTokenPublish() || !bindings || !transfer_ ||
+        reinterpret_cast<std::uintptr_t>(stream) <= 2)
+        throw std::invalid_argument("Early sampler next-token enqueue requires prepared bundle and explicit stream");
+    const auto *bundle = static_cast<const EarlySamplerNextTokenBundle *>(bindings.get());
+    transfer_->enqueueCapturedTransfer(conditional ? bundle->conditional : bundle->unguarded, stream);
 }
 
 /** @brief Own only the immutable wire capture; local publication parents borrow it. */
@@ -593,7 +670,15 @@ void PipelineForwardGraphEdges::append(ComputeGraph &graph, const ForwardInput &
     };
     auto receive_stage = receivesActivation() ? activation(CapturedTransferEndpoint::Consumer) : nullptr;
     auto send_stage = sendsActivation() ? activation(CapturedTransferEndpoint::Producer) : nullptr;
-    auto metadata_stage = !rank_forward_only_ && (verifier || condition || (domain_ && !input.device_prefill_chunk))
+    if (input.skip_pipeline_next_token_producer &&
+        (!supportsEarlySamplerNextTokenPublish() ||
+         input.execution_role != ForwardExecutionRole::MainInference ||
+         input.execution_phase != ForwardExecutionPhase::Decode ||
+         input.state_transaction != ForwardStateTransaction::Ordinary ||
+         input.device_prefill_chunk.has_value()))
+        throw std::invalid_argument("Skipping forward Kind::NextToken send requires ordinary decode on a terminal heterogeneous stage");
+    auto metadata_stage = !rank_forward_only_ && !input.skip_pipeline_next_token_producer &&
+        (verifier || condition || (domain_ && !input.device_prefill_chunk))
         ? metadataRows(input) : nullptr;
     std::string preparation;
     if (metadata_stage)

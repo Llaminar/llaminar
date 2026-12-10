@@ -4941,6 +4941,8 @@ namespace llaminar2
          * bit can accidentally authorize segmentation.
          */
         bool hasHeterogeneousCollectiveExecutionDomain() const;
+        /** @brief True only when this stage's local TP/MoE overlay spans mixed device types (excludes cross-stage PP). */
+        bool hasStageLocalHeterogeneousCollectiveDomain() const;
 
         /**
          * @brief Check whether a proven heterogeneous collective domain can
@@ -8517,6 +8519,12 @@ namespace llaminar2
             /** Ordinary sampler recordings and the complete hosted transaction.
              * Destroyed after their enclosing parent, before its arena/stream. */
             std::array<std::unique_ptr<IGPUGraphCapture>, OrdinaryGenerationGraphPlan::child_recordings> ordinary_children;
+            /** Optional 1-kernel unguarded Kind::NextToken send launched on AlreadyEmitted continuation entry. */
+            std::unique_ptr<IGPUGraphCapture> ordinary_early_next_token_initial_send;
+            /** Retained conditional/unguarded channel bindings outliving all captured sampler/initial-send graphs. */
+            std::shared_ptr<const void> ordinary_early_next_token_bindings;
+            /** Immutable capture identity for early sampler Kind::NextToken bindings (0 when inactive/sibling). */
+            uint64_t ordinary_early_next_token_identity = 0;
             /** Command arrival, inbound activation and outbound activation
              * recordings. They borrow this participant's stable arena only. */
             std::array<std::unique_ptr<IGPUGraphCapture>, 3> pipeline_children;
@@ -8676,6 +8684,9 @@ namespace llaminar2
                     capture->reset();
                 for (auto &child : ordinary_children)
                     child.reset();
+                ordinary_early_next_token_initial_send.reset();
+                ordinary_early_next_token_bindings.reset();
+                ordinary_early_next_token_identity = 0;
                 for (auto &child : pipeline_children)
                     child.reset();
                 ordinary_sampling_identity.reset();

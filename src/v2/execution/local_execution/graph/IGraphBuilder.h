@@ -850,6 +850,16 @@ namespace llaminar2
         std::optional<OrdinaryCompactShardArgmaxBinding> ordinary_compact_shard_argmax;
 
         /**
+         * @brief Omit the tail's forward-start Kind::NextToken send when its sampler publishes it early.
+         *
+         * Set only for ordinary output-generating decode on a heterogeneous pipeline tail whose
+         * prefill/decode sampler graphs conditionally publish the next token directly into the
+         * reverse CapturedTransferChannel upon `control[RequestComplete] == 0`. Forward-only
+         * conditions, MTP verifiers, and upstream consumers keep their forward-graph metadata node.
+         */
+        bool skip_pipeline_next_token_producer = false;
+
+        /**
          * @brief Optional captured materialization of one admitted prefill chunk.
          *
          * When present, `token_ids_device`, `position_ids_device`, and

@@ -228,6 +228,10 @@ namespace llaminar2
         const CapturedTransferSourceSlice *source_slice = nullptr; ///< Optional producer descriptor in its original retained Tensor.
         std::uint64_t source_span_bytes = 0; ///< Immutable local source region, independent of maximum/live wire bytes.
         std::uint64_t source_offset_origin = 0; ///< Coordinate origin of that source region in the original descriptor.
+        const std::int32_t *skip_if_device_word_nonzero = nullptr; ///< Optional single-block fixed producer skip guard in retained device storage.
+
+        /** @brief Bound matching kCapturedTransferSingleBlockBytes for conditional single-block producer skip. */
+        static constexpr std::uint64_t kConditionalSingleBlockMaxBytes = 8 * 1024;
 
         /** @return Whether immutable fields can name a bounded native operation. */
         [[nodiscard]] LLAMINAR_TRANSFER_CHANNEL_HD constexpr bool valid() const noexcept
@@ -241,7 +245,12 @@ namespace llaminar2
                     extent_source == CapturedTransferExtentSource::ProducerDevice &&
                     device_extent == &source_slice->live_bytes && source_span_bytes != 0 && source_span_bytes >= message.bytes &&
                     source_offset_origin <= ~std::uint64_t{0} - source_span_bytes
-                    : source_span_bytes == 0 && source_offset_origin == 0);
+                    : source_span_bytes == 0 && source_offset_origin == 0) &&
+                (!skip_if_device_word_nonzero ||
+                    (role == CapturedTransferEndpoint::Producer &&
+                     extent_source == CapturedTransferExtentSource::FixedMessage &&
+                     !source_slice && !device_rows && !device_extent &&
+                     message.bytes <= kConditionalSingleBlockMaxBytes));
         }
     };
 

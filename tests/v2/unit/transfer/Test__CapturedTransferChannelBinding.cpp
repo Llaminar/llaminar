@@ -100,6 +100,11 @@ namespace
             EXPECT_TRUE(binding.valid());
             ++complete_operations;
             native_bindings.push_back(binding);
+            if (binding.skip_if_device_word_nonzero && *binding.skip_if_device_word_nonzero != 0)
+            {
+                calls.push_back({"skipped", stream, 0});
+                return true;
+            }
             calls.push_back({"acquire", stream, static_cast<size_t>(binding.message.bytes)});
             if (fail_boundary) return false;
             const bool counted = binding.extent_source != CapturedTransferExtentSource::FixedMessage;
@@ -2712,4 +2717,87 @@ TEST(PipelineActivationFanoutContract, OriginalBankBOMIncludesNoPayloadOrCapacit
     EXPECT_EQ(PipelineTransferMemory::fanoutHostBytes(), PipelineActivationFanout::hostBytes());
     EXPECT_EQ(PipelineActivationFanout::hostBytes(),
         TransferEngine::mappedHostRegionAllocationBytes(sizeof(PipelineActivationFanoutOperand)));
+}
+
+/** @test Conditional small producer skips acquire/publish when complete word != 0, leaving zero dangling epochs. */
+TEST_F(CapturedTransferChannelBindingTest, ConditionalSmallProducerSkipsWhenCompleteWordNonZero)
+{
+    cuda.record_allocation_owners = true;
+    rocm.record_allocation_owners = true;
+    const auto producer = DeviceId::cuda(0);
+    const auto consumer = DeviceId::rocm(0);
+    auto authority = admission(producer, consumer, 256);
+    auto channel = transfer.createCapturedTransferChannel(*authority, DeviceId::cpu(), producer,
+        producer_stream, consumer, consumer_stream, 256);
+
+    auto token_tensor = std::make_shared<INT32Tensor>(std::vector<size_t>{4});
+    token_tensor->setBackendForTesting(&cuda);
+    TransferEngine::prepareDeviceInput(token_tensor.get(), producer, producer_stream);
+    auto control_tensor = std::make_shared<INT32Tensor>(std::vector<size_t>{8});
+    control_tensor->setBackendForTesting(&cuda);
+    TransferEngine::prepareDeviceInput(control_tensor.get(), producer, producer_stream);
+    auto recv_tensor = std::make_shared<INT32Tensor>(std::vector<size_t>{4});
+    recv_tensor->setBackendForTesting(&rocm);
+    TransferEngine::prepareDeviceInput(recv_tensor.get(), consumer, consumer_stream);
+
+    const auto msg = PipelineMetadataLayout(PipelineMetadataLayout::Kind::NextToken, 1).message(0);
+    auto base_prod = transfer.bindCapturedTransfer(channel, CapturedTransferEndpoint::Producer, msg, token_tensor, 0);
+    auto cond_prod = transfer.bindConditionalCapturedTransfer(base_prod, control_tensor, sizeof(std::int32_t) * 2);
+    auto cond_prod_alt = transfer.bindConditionalCapturedTransfer(base_prod, control_tensor, sizeof(std::int32_t) * 3);
+    auto cons = transfer.bindCapturedTransfer(channel, CapturedTransferEndpoint::Consumer, msg, recv_tensor, 0);
+
+    EXPECT_TRUE(cond_prod.hasSkipPredicate());
+    EXPECT_FALSE(base_prod.hasSkipPredicate());
+    EXPECT_NE(cond_prod.captureIdentity(), base_prod.captureIdentity());
+    EXPECT_NE(cond_prod.captureIdentity(), cond_prod_alt.captureIdentity());
+
+    // Reject consumer role, double-binding, overlap with payload, out-of-bounds, and batch/packed.
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(cons, control_tensor, 0), std::invalid_argument);
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(cond_prod, control_tensor, 0), std::invalid_argument);
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(base_prod, token_tensor, 0), std::invalid_argument);
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(base_prod, control_tensor, 1024), std::out_of_range);
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(base_prod, recv_tensor, 0), std::invalid_argument);
+    const std::array<CapturedTransferBinding, 1> single{cond_prod};
+    EXPECT_THROW(transfer.enqueueCapturedTransferBatch(single, producer_stream), std::invalid_argument);
+    EXPECT_THROW(transfer.enqueueCapturedTransferPacked(single, msg, producer_stream), std::invalid_argument);
+
+    auto *tok = static_cast<std::int32_t *>(token_tensor->gpu_data_ptr());
+    auto *ctrl = static_cast<std::int32_t *>(control_tensor->gpu_data_ptr());
+    auto *dst = static_cast<std::int32_t *>(recv_tensor->gpu_data_ptr());
+
+    // When complete == 0: producer sends and consumer receives exact token.
+    tok[0] = 4242;
+    ctrl[2] = 0;
+    dst[0] = -1;
+    cuda.calls.clear();
+    rocm.calls.clear();
+    transfer.enqueueCapturedTransfer(cond_prod, producer_stream);
+    ASSERT_GE(cuda.calls.size(), 3u);
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 3].operation, "acquire");
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 2].operation, "copy");
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 1].operation, "publish");
+    transfer.enqueueCapturedTransfer(cons, consumer_stream);
+    EXPECT_EQ(dst[0], 4242);
+
+    // When complete == 1 (terminal token / max_tokens == 1): producer skips cleanly with zero acquire/publish.
+    tok[0] = 9999;
+    ctrl[2] = 1;
+    cuda.calls.clear();
+    transfer.enqueueCapturedTransfer(cond_prod, producer_stream);
+    ASSERT_GE(cuda.calls.size(), 1u);
+    EXPECT_EQ(cuda.calls.back().operation, "skipped");
+    for (const auto &c : cuda.calls)
+        EXPECT_TRUE(c.operation == "event" || c.operation == "skipped");
+
+    // Next request (complete == 0) immediately reuses the clean channel with no dangling epoch.
+    tok[0] = 7777;
+    ctrl[2] = 0;
+    cuda.calls.clear();
+    transfer.enqueueCapturedTransfer(cond_prod, producer_stream);
+    ASSERT_GE(cuda.calls.size(), 3u);
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 3].operation, "acquire");
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 2].operation, "copy");
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 1].operation, "publish");
+    transfer.enqueueCapturedTransfer(cons, consumer_stream);
+    EXPECT_EQ(dst[0], 7777);
 }

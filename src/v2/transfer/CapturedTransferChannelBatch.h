@@ -37,6 +37,7 @@ namespace llaminar2
             {
                 const auto &entry = entries[i];
                 if (!entry.binding.valid() || !entry.destination || !entry.source ||
+                    entry.binding.skip_if_device_word_nonzero != nullptr ||
                     entry.binding.role != entries[0].binding.role) return false;
                 for (unsigned j = 0; j < i; ++j)
                     if (entry.binding.cursor == entries[j].binding.cursor ||
@@ -77,7 +78,7 @@ namespace llaminar2
         [[nodiscard]] constexpr bool valid() const noexcept
         {
             if (!binding.valid() || binding.extent_source != CapturedTransferExtentSource::FixedMessage ||
-                binding.source_slice != nullptr || !mapped_payload ||
+                binding.source_slice != nullptr || binding.skip_if_device_word_nonzero != nullptr || !mapped_payload ||
                 field_count == 0 || field_count > kMaxFields ||
                 binding.message.bytes == 0 || (binding.message.bytes % sizeof(std::uint32_t)) != 0)
                 return false;

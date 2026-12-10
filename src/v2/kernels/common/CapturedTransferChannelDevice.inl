@@ -335,6 +335,8 @@ template<bool VectorAligned>
 __global__ __launch_bounds__(256) void capturedTransferFusedKernel(
     CapturedTransferChannelDeviceBinding binding, void *destination, const void *source)
 {
+    if (binding.skip_if_device_word_nonzero && *binding.skip_if_device_word_nonzero != 0)
+        return;
     if (threadIdx.x == 0) capturedTransferAcquire(binding);
     __syncthreads();
     capturedTransferCopyAndPublish<VectorAligned>(binding, destination, source, blockIdx.x, gridDim.x);

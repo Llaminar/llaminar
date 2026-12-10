@@ -233,6 +233,23 @@ public:
     }
     /** @return A compiled inter-vendor boundary, not a backend capability advertisement. */
     bool hasHeterogeneousBoundary() const noexcept { return domain_ && !domain_->native_context; }
+    /** @return Whether this terminal cross-backend stage can publish ordinary Kind::NextToken at sampler end. */
+    [[nodiscard]] bool supportsEarlySamplerNextTokenPublish() const noexcept;
+    /**
+     * @brief Bind conditional and unguarded Kind::NextToken sends for tail ordinary samplers.
+     * @param next_token_device Resident INT32 next-condition token address in MTP_LOGICAL_SEQUENCE_STATE.
+     * @param complete_word_device Resident INT32 request-complete flag in MTP_GENERATION_CONTROL.
+     * @param stream Exact capture/execution stream whose external input events are joined before capture.
+     * @return Opaque retained binding bundle for participant 0, or null for non-leader TP siblings.
+     */
+    [[nodiscard]] std::shared_ptr<const void> prepareEarlySamplerNextTokenBindings(
+        const int32_t *next_token_device, const int32_t *complete_word_device, void *stream) const;
+    /** @return Complete immutable capture identity for a prepared early next-token bundle, or 0 for siblings. */
+    [[nodiscard]] std::uint64_t earlySamplerNextTokenCaptureIdentity(
+        const std::shared_ptr<const void> &bindings) const;
+    /** @brief Enqueue the prepared conditional (sampler end) or unguarded (AlreadyEmitted) Kind::NextToken send. */
+    void enqueueEarlySamplerNextTokenPublish(
+        const std::shared_ptr<const void> &bindings, bool conditional, void *stream) const;
     /** @return Any explicitly typed domain boundary, including original homogeneous native edges. */
     bool hasDomainBoundary() const noexcept { return domain_.has_value(); }
     /** @return Whether this original domain relays exact MTP committed-round evidence to maintenance consumers. */
