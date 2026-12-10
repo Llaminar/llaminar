@@ -16,6 +16,7 @@
 #include "kernels/common/DeviceOrderedRouteFold.h"
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include <bit>
 
 void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts,
@@ -420,7 +421,8 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
 
         const auto &originalOutput = std::get<backend::DecodeOutputBinding>(binding.attention);
         backend::AttentionOutputPartialBinding partialBinding{grouped, originalOutput.outputWeights, span(wo), width, {}, {}};
-        const bool splitWo = hopper && grouped.format == WeightFormat::BF16 && bf16Wave;
+        const bool splitWo = deepSeekV4OutputArithmetic(true, true, hardware.major, hardware.minor) ==
+                DeepSeekV4PrefillMember::CountedHopperSplitOutput && grouped.format == WeightFormat::BF16 && bf16Wave;
         DeviceBuffer<std::uint16_t> splitBank(splitWo ? prefillOutputSplitBytes(capacity, groups, groupWidth, groups*rank)/2u : 0u);
         if (splitWo) partialBinding.splitPlanes = span(splitBank);
         auto foreignCount = partialBinding;
