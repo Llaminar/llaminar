@@ -159,10 +159,23 @@ QwenSparsePreparationGrid qwenSparsePreparationGrid(int rows)
             ? QwenSparsePreparationProgram::FusedGrouped
             : QwenSparsePreparationProgram::SeparatePrefill};
 }
+void validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode mode)
+{
+    switch (mode)
+    {
+    case QwenSparseDecodeScreenMode::Auto:
+    case QwenSparseDecodeScreenMode::FP32:
+    case QwenSparseDecodeScreenMode::TwoSlice:
+    case QwenSparseDecodeScreenMode::OneSlice:
+        return;
+    }
+    throw std::invalid_argument("QSA decode screening mode is unknown");
+}
 void validateQwenSparseIndexer(const QwenSparseIndexer &p)
 {
     const bool noRanking = p.query_demand == QwenSparseQueryDemand::ProvenNoRanking;
     validateQwenSparseSelection(p);
+    validateQwenSparseDecodeScreenMode(p.decode_screen_mode);
     if(p.transaction_prior && (p.replay!=&p.transaction_prior->replay || p.partial_keys!=p.transaction_prior->partial))
         throw std::invalid_argument("QSA indexer immutable prior codec does not own its replay and raw tail");
     if (!p.replay || !p.raw_keys || !p.partial_keys || !p.pooled_keys || !p.key_norm ||

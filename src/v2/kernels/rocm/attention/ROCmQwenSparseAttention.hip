@@ -673,38 +673,95 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
     if (p.pooled_keys_q8 != nullptr && p.query_q8_meta != nullptr && p.block_capacity > QwenSparseBlocks)
     {
         const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
+        auto resolveDecodeMode = [&](int /*rows*/) noexcept -> QwenSparseDecodeScreenMode {
+            if (p.decode_screen_mode != QwenSparseDecodeScreenMode::Auto)
+                return p.decode_screen_mode;
+            // Track 76 ROCm (gfx906/gfx1100) empirical decode dispatch across 16K/32K/64K x M={1,2,4,8,16}:
+            // FP32 Q x K8 (e_q == 0, 4x64 51-VGPR native v_fma_f32) outperforms 2-Slice Q8 sdot4 on
+            // non-IMMA AMD GPUs across M = 1..16 (14/15 outright wins, up to -47.3 us vs 2Q and 1.96x vs Oracle).
+            return QwenSparseDecodeScreenMode::FP32;
+        };
+        auto launchDecodeScreen = [&]<bool ClearMultiHist>(QwenSparseDecodeScreenMode mode) {
+            switch (mode)
+            {
+            case QwenSparseDecodeScreenMode::FP32:
+                rocm_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 1><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                if (p.terminal_row_only || p.row_capacity == 1)
+                {
+                    const int grid_x = (p.block_capacity + 63) / 64;
+                    rocm_sparse_detail::screenPoolsFP32SingleRow256<<<grid_x, 256, 0, stream>>>(p);
+                }
+                else
+                {
+                    constexpr int KChunk = 64;
+                    const dim3 grid((p.row_capacity + 3) / 4, (p.block_capacity + KChunk - 1) / KChunk);
+                    rocm_sparse_detail::screenPoolsFP32Tiled4x64<KChunk><<<grid, 256, 0, stream>>>(p);
+                }
+                checkLaunch();
+                break;
+            case QwenSparseDecodeScreenMode::TwoSlice:
+                rocm_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 2><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                if (p.terminal_row_only || p.row_capacity == 1)
+                {
+                    const int grid_x = (p.block_capacity + 63) / 64;
+                    rocm_sparse_detail::screenPools2QSingleRow256BF16<<<grid_x, 256, 0, stream>>>(p);
+                }
+                else
+                {
+                    constexpr int KChunk = 64;
+                    const dim3 grid((p.row_capacity + 3) / 4, (p.block_capacity + KChunk - 1) / KChunk);
+                    rocm_sparse_detail::screenPools2QTiled4x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+                }
+                checkLaunch();
+                break;
+            case QwenSparseDecodeScreenMode::OneSlice:
+                rocm_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 0><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                if (p.terminal_row_only || p.row_capacity == 1)
+                {
+                    const int grid_x = (p.block_capacity + 63) / 64;
+                    rocm_sparse_detail::screenPools1QSingleRow256BF16<<<grid_x, 256, 0, stream>>>(p);
+                }
+                else
+                {
+                    constexpr int KChunk = 128;
+                    const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+                    rocm_sparse_detail::screenPools1QTiled16x16BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+                }
+                checkLaunch();
+                break;
+            case QwenSparseDecodeScreenMode::Auto:
+                break;
+            }
+        };
+
         const bool use_multi_cta = (select_rows <= 16) && (p.block_capacity >= 2048);
         if (use_multi_cta)
         {
-            rocm_sparse_detail::prepareQueryQ8Kernel<true><<<select_rows, 128, 0, stream>>>(p);
-            checkLaunch();
-            if (p.terminal_row_only || p.row_capacity == 1)
-            {
-                const int grid_x = (p.block_capacity + 255) / 256;
-                rocm_sparse_detail::screenPoolsQ8SingleRow256<<<grid_x, 256, 0, stream>>>(p);
-            }
-            else
-            {
-                constexpr int KChunk = 128;
-                const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
-                rocm_sparse_detail::screenPoolsQ8Tiled16x16<KChunk><<<grid, 256, 0, stream>>>(p);
-            }
-            checkLaunch();
+            launchDecodeScreen.template operator()<true>(resolveDecodeMode(select_rows));
             const int P = std::min(16, p.block_capacity / 1024);
             const int slice_cap = (p.block_capacity / P) & ~1;
-            rocm_sparse_detail::histLo9MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
+            rocm_sparse_detail::histBF16Dual992MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
             rocm_sparse_detail::refineSliceMultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
             rocm_sparse_detail::mergeSlicesMultiCTAKernel<<<select_rows, 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
         }
+        else if (select_rows <= 16)
+        {
+            launchDecodeScreen.template operator()<false>(resolveDecodeMode(select_rows));
+            rocm_sparse_detail::refineAndSelectSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
+            checkLaunch();
+        }
         else
         {
-            // Phase 2A v2 BF16 prefill / single-CTA lane:
+            // Phase 2A v2 BF16 prefill lane:
             // 16x64 uint4 sdot4 + swizzled K-tile grid + LDS-staged branchless BF16 Joint ReLU,
             // paired 1-to-1 with 10-bit dual BF16 hist + DefIn skip + 16-lane zero-ds_bpermute DPP refine.
-            rocm_sparse_detail::prepareQueryQ8Kernel<false><<<select_rows, 128, 0, stream>>>(p);
+            rocm_sparse_detail::prepareQueryQ8Kernel<false, 0><<<select_rows, 128, 0, stream>>>(p);
             checkLaunch();
             constexpr int KChunk = 256;
             const dim3 grid((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
@@ -1127,5 +1184,71 @@ void rocmQwenSparseQuantizePoolsRangeOnStream(
 {
     rocmQwenSparseQuantizePoolsRange(
         pooled_keys, pooled_keys_q8, first_block, block_count, static_cast<hipStream_t>(stream));
+}
+
+void rocmQwenSparseScreenIntervalsOnly(const QwenSparseIndexer &p, hipStream_t stream)
+{
+    requireStream(stream);
+    validateQwenSparseIndexer(p);
+    if (!p.pooled_keys_q8 || !p.query_q8_meta || p.block_capacity <= QwenSparseBlocks)
+        throw std::invalid_argument("rocmQwenSparseScreenIntervalsOnly requires Q8 screening banks and block_capacity > 512");
+    const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
+    if (select_rows > 16)
+    {
+        rocm_sparse_detail::prepareQueryQ8Kernel<false, 0><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        constexpr int KChunk = 256;
+        const dim3 grid((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+        rocm_sparse_detail::screenPoolsQ8Tiled16x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+        checkLaunch();
+        return;
+    }
+    const QwenSparseDecodeScreenMode mode = (p.decode_screen_mode != QwenSparseDecodeScreenMode::Auto)
+        ? p.decode_screen_mode
+        : QwenSparseDecodeScreenMode::FP32;
+    switch (mode)
+    {
+    case QwenSparseDecodeScreenMode::FP32:
+        rocm_sparse_detail::prepareQueryQ8Kernel<false, 1><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        if (p.terminal_row_only || p.row_capacity == 1)
+            rocm_sparse_detail::screenPoolsFP32SingleRow256<<<(p.block_capacity + 63) / 64, 256, 0, stream>>>(p);
+        else
+        {
+            constexpr int KChunk = 64;
+            rocm_sparse_detail::screenPoolsFP32Tiled4x64<KChunk>
+                <<<dim3((p.row_capacity + 3) / 4, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        }
+        checkLaunch();
+        break;
+    case QwenSparseDecodeScreenMode::TwoSlice:
+        rocm_sparse_detail::prepareQueryQ8Kernel<false, 2><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        if (p.terminal_row_only || p.row_capacity == 1)
+            rocm_sparse_detail::screenPools2QSingleRow256BF16<<<(p.block_capacity + 63) / 64, 256, 0, stream>>>(p);
+        else
+        {
+            constexpr int KChunk = 64;
+            rocm_sparse_detail::screenPools2QTiled4x64BF16<KChunk>
+                <<<dim3((p.row_capacity + 3) / 4, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        }
+        checkLaunch();
+        break;
+    case QwenSparseDecodeScreenMode::OneSlice:
+        rocm_sparse_detail::prepareQueryQ8Kernel<false, 0><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        if (p.terminal_row_only || p.row_capacity == 1)
+            rocm_sparse_detail::screenPools1QSingleRow256BF16<<<(p.block_capacity + 63) / 64, 256, 0, stream>>>(p);
+        else
+        {
+            constexpr int KChunk = 128;
+            rocm_sparse_detail::screenPools1QTiled16x16BF16<KChunk>
+                <<<dim3((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        }
+        checkLaunch();
+        break;
+    case QwenSparseDecodeScreenMode::Auto:
+        break;
+    }
 }
 }

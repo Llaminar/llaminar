@@ -137,26 +137,43 @@ struct alignas(8) QwenSparsePoolQ8Record
 };
 static_assert(sizeof(QwenSparsePoolQ8Record) == 136 && alignof(QwenSparsePoolQ8Record) == 8);
 
+/** @brief Explicit decode screening query format for Track 76 zero-query-error indexing. */
+enum class QwenSparseDecodeScreenMode : std::uint8_t
+{
+    Auto,     ///< Backend-tuned empirically optimal exact decode dispatch (production default).
+    FP32,     ///< Exact FP32 Q x K8 (identically zero query quantization error + 16-subset Joint ReLU).
+    TwoSlice, ///< 2-slice Q8 (q = s1*q1 + s2*q2 + e2, exact int32 dots + gamma_3 combine guard + 16-subset Joint ReLU).
+    OneSlice  ///< 1-slice Q8 baseline (for matched A/B benchmarking and parity sweeps).
+};
+
+/**
+ * @brief Reject an unknown decode screening query mode before capture or enqueue.
+ * @param mode Closed Track 76 decode screening mode.
+ * @throws std::invalid_argument For an unknown enum representation.
+ */
+void validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode mode);
+
 /**
  * @brief Per-row quantized query and 16-subset Joint ReLU outward certificates (896 B).
  *
  * Precomputed once per live ranking row from `prepared_query[row, 0..3, 0..127]`.
  * Subset `mask in [0, 15]` sums head vectors `{h : (mask >> h) & 1}` so all 16
- * ReLU support masks can be enclosed simultaneously across 16 lanes without
- * dead-head erasure hazards.
+ * ReLU support masks can be enclosed simultaneously without dead-head erasure hazards.
+ * Keeps `sizeof == 896` (exact 224 INT32 words) unchanged across 1-slice, FP32, and 2-slice modes.
  */
 struct alignas(16) QwenSparseQueryQ8Meta
 {
-    std::int32_t q_packed[QwenSparseIndexHeads][QwenSparseIndexDim / 4]; ///< 4 heads x 32 packed int8x4 words (512 B).
-    float q_scale[QwenSparseIndexHeads];    ///< Per-head symmetric FP32 scale (16 B).
+    std::int32_t q_packed[QwenSparseIndexHeads][QwenSparseIndexDim / 4]; ///< 4 heads x 32 packed int8x4 words (slice 1, 512 B).
+    float q_scale[QwenSparseIndexHeads];    ///< Per-head slice-1 symmetric FP32 scale (16 B).
     float sub_q_l2[16];                     ///< Outward upper bound on `||q_S||_2` (64 B).
     float sub_q_l1[16];                     ///< Outward upper bound on `||q_S||_1` (64 B).
-    float sub_u_l2[16];                     ///< Outward upper bound on `||q_hat_S||_2` (64 B).
-    float sub_u_l1[16];                     ///< Outward upper bound on `||q_hat_S||_1` (64 B).
-    float sub_eq_l2[16];                    ///< Outward upper bound on `||q_S - q_hat_S||_2` (64 B).
+    float sub_u_l2[16];                     ///< Outward upper bound on `||u_S||_2` (reconstructed proxy norm, 64 B).
+    float sub_u_l1[16];                     ///< Outward upper bound on `||u_S||_1` (64 B).
+    float sub_eq_l2[16];                    ///< Outward upper bound on `||q_S - u_S||_2` (0 for FP32, e2 for 2-slice, e1 for 1-slice, 64 B).
     float sum_q_l2;                         ///< Outward upper bound on `sum_{h=0..3} ||q_h||_2` for `gamma_14 A` (4 B).
     std::uint32_t flags;                    ///< Bit 0: degenerate/nonfinite query scale (forces full FP32 refinement) (4 B).
-    std::uint32_t pad[10];                  ///< Pad to 896 B (16-byte aligned, exact 224 INT32 words) (40 B).
+    float q2_scale[QwenSparseIndexHeads];   ///< Per-head slice-2 symmetric FP32 scale `||e_1||_inf / 127` (0 if inactive) (16 B).
+    std::uint32_t pad[6];                   ///< Pad to 896 B (16-byte aligned, exact 224 INT32 words) (24 B).
 };
 static_assert(sizeof(QwenSparseQueryQ8Meta) == 896 && alignof(QwenSparseQueryQ8Meta) == 16);
 
@@ -226,6 +243,8 @@ struct QwenSparseIndexer
     QwenSparsePoolQ8Record *pooled_keys_q8 = nullptr;
     /** @brief Optional per-row Q8 query and 16-subset Joint ReLU metadata scratch `[row_capacity]`. */
     QwenSparseQueryQ8Meta *query_q8_meta = nullptr;
+    /** @brief Track 76 decode screening query format (`Auto` selects empirically optimal exact path). */
+    QwenSparseDecodeScreenMode decode_screen_mode = QwenSparseDecodeScreenMode::Auto;
 };
 
 /**

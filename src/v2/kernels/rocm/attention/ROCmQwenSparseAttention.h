@@ -91,4 +91,10 @@ void rocmQwenSparseCommitPartialBatched(const QwenSparsePartialCommit *params, s
 void rocmQwenSparseQuantizePoolsRange(
     const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
     int first_block, int block_count, hipStream_t stream);
+/**
+ * @brief Diagnostic helper: run only Track 76 query preparation and BF16 interval screening into `params.scores`.
+ * @details Used by enclosure-soundness tests and ambiguity telemetry benchmarks; writes packed
+ * `(safe_hi << 16) | lo16` BF16 intervals into `params.scores` without invoking refinement or selection.
+ */
+void rocmQwenSparseScreenIntervalsOnly(const QwenSparseIndexer &params, hipStream_t stream);
 }

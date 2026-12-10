@@ -89,4 +89,10 @@ void cudaQwenSparseQuantizePoolsRange(
     int first_block,
     int block_count,
     cudaStream_t stream);
+/**
+ * @brief Diagnostic helper: run only Track 76 query preparation and BF16 interval screening into `params.scores`.
+ * @details Used by enclosure-soundness tests and ambiguity telemetry benchmarks; writes packed
+ * `(safe_hi << 16) | lo16` BF16 intervals into `params.scores` without invoking refinement or selection.
+ */
+void cudaQwenSparseScreenIntervalsOnly(const QwenSparseIndexer &params, cudaStream_t stream);
 }

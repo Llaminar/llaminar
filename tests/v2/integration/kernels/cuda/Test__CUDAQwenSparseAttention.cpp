@@ -1387,4 +1387,627 @@ TEST(CUDAQwenSparseAttention, DISABLED_LongContext64KBench)
         }
     }
 }
+
+/**
+ * @test Track 76 zero-query-error decode screening (`FP32 Q x K8`, `2-Slice Q8`, `1-Slice Q8`, `Auto`):
+ *       proves 0 enclosure violations on every pool, `memcmp == 0` on selected IDs and counts,
+ *       `0B` local memory / register spills in captured graphs, Track 76 `0x3f800000` nearest-even
+ *       combine-rounding witness + full-slice cancellation witness, heavy `DefIn` bypass + ties,
+ *       extreme ranges, and dynamic large-to-small replay across `M = {1, 2, 4, 8, 16}` + `terminal_row_only`.
+ */
+TEST(CUDAQwenSparseAttention, Track76DecodeZeroQueryErrorParityAndWitnesses)
+{
+    auto bf16ToFloat = [](std::uint16_t bits) -> float {
+        return detail::bitsFloat(static_cast<std::uint32_t>(bits) << 16);
+    };
+    auto modeName = [](QwenSparseDecodeScreenMode m) -> const char * {
+        switch (m)
+        {
+        case QwenSparseDecodeScreenMode::Auto: return "Auto";
+        case QwenSparseDecodeScreenMode::FP32: return "FP32";
+        case QwenSparseDecodeScreenMode::TwoSlice: return "TwoSlice";
+        case QwenSparseDecodeScreenMode::OneSlice: return "OneSlice";
+        }
+        return "Unknown";
+    };
+    struct IntervalStats { double ambigPct; double defInPct; double meanHw; int violations; };
+    auto analyzeIntervals = [&](const std::vector<float> &packedScores,
+                                const std::vector<float> &refScores,
+                                int rows, int blockCap, int prefix, bool terminalOnly) -> IntervalStats {
+        const auto *pk = reinterpret_cast<const std::uint32_t *>(packedScores.data());
+        std::uint64_t totPools = 0, totAmbig = 0, totDefIn = 0;
+        double hwSum = 0.0;
+        int violations = 0;
+        const int rBeg = terminalOnly ? (rows - 1) : 0;
+        const int rEnd = rows;
+        for (int r = rBeg; r < rEnd; ++r)
+        {
+            const int blocks = (prefix + r + 1) / 4;
+            if (blocks <= QwenSparseBlocks)
+                continue;
+            std::vector<std::uint16_t> los(blocks), his(blocks);
+            for (int b = 0; b < blocks; ++b)
+            {
+                const std::uint32_t w = pk[std::size_t(r) * blockCap + b];
+                const auto lo16 = static_cast<std::uint16_t>(w & 0xffffu);
+                const auto hi16 = static_cast<std::uint16_t>(w >> 16);
+                los[b] = lo16;
+                his[b] = hi16;
+                const float loF = bf16ToFloat(lo16);
+                const float hiF = bf16ToFloat(hi16);
+                const float refS = refScores[std::size_t(r) * blockCap + b];
+                if (!(loF <= refS && refS <= hiF))
+                    ++violations;
+                if (std::isfinite(hiF) && std::isfinite(loF))
+                    hwSum += 0.5 * (double(hiF) - double(loF));
+            }
+            auto loSort = los;
+            auto hiSort = his;
+            std::nth_element(loSort.begin(), loSort.begin() + (blocks - QwenSparseBlocks), loSort.end());
+            std::nth_element(hiSort.begin(), hiSort.begin() + (blocks - QwenSparseBlocks), hiSort.end());
+            const std::uint16_t tL = loSort[blocks - QwenSparseBlocks];
+            const std::uint16_t tH = hiSort[blocks - QwenSparseBlocks];
+            for (int b = 0; b < blocks; ++b)
+            {
+                if (los[b] > tH) ++totDefIn;
+                else if (his[b] >= tL) ++totAmbig;
+            }
+            totPools += static_cast<std::uint64_t>(blocks);
+        }
+        if (totPools == 0u)
+            return {0.0, 0.0, 0.0, violations};
+        return {100.0 * double(totAmbig) / double(totPools),
+                100.0 * double(totDefIn) / double(totPools),
+                hwSum / double(totPools),
+                violations};
+    };
+
+    const QwenSparseDecodeScreenMode allModes[] = {
+        QwenSparseDecodeScreenMode::Auto,
+        QwenSparseDecodeScreenMode::FP32,
+        QwenSparseDecodeScreenMode::TwoSlice,
+        QwenSparseDecodeScreenMode::OneSlice,
+    };
+
+    // 1) Track 76 nearest-even combine-rounding witness (`0x3f800000`) + full-slice cancellation witness!
+    //    q = [127, 1, -2^-25, 127*2^-25, 0, 127, 22, 5, 0...] has sum(q^2)/128 == 256.0f EXACT,
+    //    so with query_norm == 16.0f and cos == 1, sin == 0, prepareQueries preserves EVERY coordinate
+    //    bit-for-bit! k_witness = [0, 1, 1, 0, 127, 0...] gives d1 = +1, d2 = -1, s1 = 1, s2 = 2^-25,
+    //    e2 == 0, e_k == 0, where RN-even rounds 1 - 2^-25 UP to 0x3f800000!
+    for (const int blocks : {600, 2048})
+    {
+        const int cap = blocks * 4;
+        const int prefix = cap - 4;
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.0f);
+        std::vector<float> hQuery(512, 0.0f);
+        const float eps25 = std::ldexp(1.0f, -25);
+        for (int h = 0; h < 4; ++h)
+        {
+            float *qh = hQuery.data() + h * 128;
+            qh[0] = 127.0f;
+            qh[1] = (h == 0) ? 1.0f : 0.0f;
+            qh[2] = (h == 0) ? -eps25 : 0.0f;
+            qh[3] = (h == 0) ? (127.0f * eps25) : 0.0f;
+            qh[5] = 127.0f;
+            qh[6] = (h == 0) ? 22.0f : 22.0f;
+            qh[7] = (h == 0) ? 5.0f : 5.0f;
+            if (h != 0) qh[8] = 1.0f; // keeps sum(q^2) == 32768.0f exact on all 4 heads
+        }
+        for (int b = 0; b < blocks; ++b)
+        {
+            float *kb = hPools.data() + std::size_t(b) * 128;
+            if (b < 510)
+            {
+                kb[0] = 2.0f; kb[4] = 127.0f; // dominant DefIn pools
+            }
+            else if (b == 510 || b == 511 || b == 512)
+            {
+                // Exact Track 76 0x3f800000 witness right at ranks 511/512/513!
+                kb[1] = 1.0f; kb[2] = 1.0f; kb[4] = 127.0f;
+            }
+            else if (b == 513)
+            {
+                // Exact 1.0f neighbor (beats 1 - 2^-25 by 2^-25!)
+                kb[1] = 1.0f; kb[4] = 127.0f;
+            }
+            else if (b == 514)
+            {
+                // Full slice-1/slice-2 cancellation witness (d1 = +1, d2 = -127 with large scale contrast)
+                kb[1] = 1.0f; kb[2] = 127.0f; kb[4] = 127.0f;
+            }
+            else
+            {
+                kb[1] = 0.25f; kb[4] = 127.0f;
+            }
+        }
+        for (const auto mode : allModes)
+        {
+            SCOPED_TRACE(::testing::Message() << "Track76Witness blocks=" << blocks << " mode=" << modeName(mode));
+            Fixture f(1, prefix, cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+            std::vector<float> qNorm16(128, 16.0f), ones(f.cosine.size(), 1.0f), zeros(f.sine.size(), 0.0f);
+            f.query_norm.upload(qNorm16.data(), f.stream);
+            f.cos.upload(ones.data(), f.stream);
+            f.sin.upload(zeros.data(), f.stream);
+            f.pools.upload(hPools.data(), f.stream);
+            f.query.upload(hQuery.data(), f.stream);
+
+            const std::vector<std::int32_t> selPoison(f.selected.size, -77);
+            const std::vector<std::int32_t> cntPoison(f.count.size, -99);
+            f.selected.upload(selPoison.data(), f.stream);
+            f.count.upload(cntPoison.data(), f.stream);
+
+            auto refIdx = f.indexer;
+            refIdx.pool_selection = QwenSparsePoolSelection::Bounded1024_1024;
+            refIdx.norm_epsilon = 1.0e-20f;
+            refIdx.pooled_keys_q8 = nullptr;
+            refIdx.query_q8_meta = nullptr;
+            cudaQwenSparseIndexer(refIdx, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            const auto sRef = f.selected.download(f.stream);
+            const auto cRef = f.count.download(f.stream);
+            const auto refScores = f.scores.download(f.stream);
+
+            Buffer<QwenSparsePoolQ8Record> dPoolsQ8(blocks);
+            Buffer<QwenSparseQueryQ8Meta> dQueryMeta(1);
+            Buffer<std::int32_t> dSel(f.selected.size), dCnt(f.count.size);
+            Buffer<float> dScores(f.scores.size);
+
+            // Quantize the exact prepared pools left in f.pools by refIdx so intervals match refScores 1:1.
+            cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, blocks, f.stream);
+
+            auto q8Idx = refIdx;
+            q8Idx.decode_screen_mode = mode;
+            q8Idx.pooled_keys_q8 = dPoolsQ8.data;
+            q8Idx.query_q8_meta = dQueryMeta.data;
+            q8Idx.scores = dScores.data;
+            q8Idx.selected = dSel.data;
+            q8Idx.selected_count = dCnt.data;
+
+            // Check strict interval enclosure on every pool (including 0x3f800000 witness at 510..512)!
+            cudaQwenSparseScreenIntervalsOnly(q8Idx, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            const auto hPacked = dScores.download(f.stream);
+            const auto stats = analyzeIntervals(hPacked, refScores, 1, blocks, prefix, false);
+            ASSERT_EQ(stats.violations, 0) << "Enclosure violation on Track 76 0x3f800000 witness!";
+
+            // Verify exact two-slice scale witness hit (s1 == 1.0f, s2 == 2^-25) in TwoSlice mode!
+            if (mode == QwenSparseDecodeScreenMode::TwoSlice)
+            {
+                const auto hMeta = dQueryMeta.download(f.stream);
+                EXPECT_EQ(hMeta[0].q_scale[0], 1.0f);
+                EXPECT_EQ(hMeta[0].q2_scale[0], eps25);
+                EXPECT_EQ(hMeta[0].flags, 0u);
+            }
+
+            // Capture and run full production indexer graph, proving 0B spills & memcmp == 0!
+            LocalCudaCapGraph capG(f.stream);
+            check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+            cudaQwenSparseIndexer(q8Idx, f.stream);
+            check(cudaStreamEndCapture(f.stream, &capG.graph));
+            assertZeroLocalMemory(capG.graph, modeName(mode), 32u);
+            check(cudaGraphInstantiate(&capG.exec, capG.graph, nullptr, nullptr, 0));
+
+            f.pools.upload(hPools.data(), f.stream);
+            cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, blocks, f.stream);
+            dSel.upload(selPoison.data(), f.stream);
+            dCnt.upload(cntPoison.data(), f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            capG.launch();
+
+            const auto sQ8 = dSel.download(f.stream);
+            const auto cQ8 = dCnt.download(f.stream);
+            ASSERT_EQ(std::memcmp(sRef.data(), sQ8.data(), sRef.size() * sizeof(std::int32_t)), 0);
+            ASSERT_EQ(std::memcmp(cRef.data(), cQ8.data(), cRef.size() * sizeof(std::int32_t)), 0);
+        }
+    }
+
+    // 2) Calibrated 16K sweep across M = {1, 2, 4, 8, 16} + terminal_row_only x all 4 modes:
+    //    verifies 0 enclosure violations, memcmp == 0, 0B spills, AND proves FP32/TwoSlice strictly
+    //    reduce ambiguity vs OneSlice!
+    auto makeQfnData = [](std::vector<float> &pools, std::vector<float> &queries,
+                          int nPools, int nRows, std::uint32_t seed) {
+        auto nextU = [&]() -> std::uint32_t {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            return seed;
+        };
+        auto nextN = [&]() -> float {
+            float s = 0.0f;
+            for (int i = 0; i < 6; ++i) s += float(nextU() >> 8) * (1.0f / 8388608.0f) - 1.0f;
+            return s * 0.70710678f;
+        };
+        std::vector<float> cur(128, 0.0f);
+        for (int d = 0; d < 128; ++d) cur[d] = nextN();
+        pools.resize(std::size_t(nPools) * 128);
+        for (int b = 0; b < nPools; ++b)
+        {
+            float sum2 = 0.0f;
+            for (int d = 0; d < 128; ++d) { cur[d] = 0.76f * cur[d] + 0.65f * nextN(); sum2 += cur[d] * cur[d]; }
+            const float inv = 11.0f / std::sqrt(sum2 + 1e-6f);
+            for (int d = 0; d < 128; ++d) pools[std::size_t(b) * 128 + d] = cur[d] * inv;
+        }
+        queries.resize(std::size_t(nRows) * 512);
+        std::vector<float> qcur(512, 0.0f);
+        for (int i = 0; i < 512; ++i) qcur[i] = nextN();
+        for (int r = 0; r < nRows; ++r)
+            for (int h = 0; h < 4; ++h)
+            {
+                float sum2 = 0.0f;
+                for (int d = 0; d < 128; ++d)
+                {
+                    const int idx = h * 128 + d;
+                    qcur[idx] = 0.85f * qcur[idx] + 0.52f * nextN();
+                    sum2 += qcur[idx] * qcur[idx];
+                }
+                const float inv = 11.0f / std::sqrt(sum2 + 1e-6f);
+                for (int d = 0; d < 128; ++d)
+                    queries[(std::size_t(r) * 4 + h) * 128 + d] = qcur[h * 128 + d] * inv;
+            }
+    };
+
+    struct Case { int rows; bool termOnly; };
+    for (const auto cs : {Case{1, false}, Case{2, false}, Case{4, false}, Case{8, false}, Case{16, false}, Case{16, true}})
+    {
+        constexpr int cap = 16384, blocks = cap / 4;
+        const int prefix = cap - cs.rows;
+        Fixture f(cs.rows, prefix, cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+        std::vector<float> hPools, hQueries;
+        makeQfnData(hPools, hQueries, blocks, cs.rows, 0x76001234u ^ std::uint32_t(cs.rows * 97 + cs.termOnly));
+        f.pools.upload(hPools.data(), f.stream);
+        f.query.upload(hQueries.data(), f.stream);
+
+        const std::vector<std::int32_t> selPoison(f.selected.size, -77);
+        const std::vector<std::int32_t> cntPoison(f.count.size, -99);
+        f.selected.upload(selPoison.data(), f.stream);
+        f.count.upload(cntPoison.data(), f.stream);
+
+        auto refIdx = f.indexer;
+        refIdx.pool_selection = QwenSparsePoolSelection::Bounded1024_1024;
+        refIdx.terminal_row_only = cs.termOnly;
+        refIdx.pooled_keys_q8 = nullptr;
+        refIdx.query_q8_meta = nullptr;
+        cudaQwenSparseIndexer(refIdx, f.stream);
+        check(cudaStreamSynchronize(f.stream));
+        const auto sRef = f.selected.download(f.stream);
+        const auto cRef = f.count.download(f.stream);
+        const auto refScores = f.scores.download(f.stream);
+        const auto hPreparedPools = f.pools.download(f.stream);
+
+        Buffer<QwenSparsePoolQ8Record> dPoolsQ8(blocks);
+        Buffer<QwenSparseQueryQ8Meta> dQueryMeta(cs.rows);
+        Buffer<std::int32_t> dSel(f.selected.size), dCnt(f.count.size);
+        Buffer<float> dScores(f.scores.size);
+
+        double ambig1Q = 0.0, ambigFP32 = 0.0, ambig2Q = 0.0;
+        for (const auto mode : allModes)
+        {
+            SCOPED_TRACE(::testing::Message() << "M=" << cs.rows << " term=" << cs.termOnly << " mode=" << modeName(mode));
+            auto q8Idx = refIdx;
+            q8Idx.decode_screen_mode = mode;
+            q8Idx.pooled_keys_q8 = dPoolsQ8.data;
+            q8Idx.query_q8_meta = dQueryMeta.data;
+            q8Idx.scores = dScores.data;
+            q8Idx.selected = dSel.data;
+            q8Idx.selected_count = dCnt.data;
+
+            f.pools.upload(hPreparedPools.data(), f.stream);
+            cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, blocks, f.stream);
+            cudaQwenSparseScreenIntervalsOnly(q8Idx, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            const auto stats = analyzeIntervals(dScores.download(f.stream), refScores, cs.rows, blocks, prefix, cs.termOnly);
+            ASSERT_EQ(stats.violations, 0);
+            if (mode == QwenSparseDecodeScreenMode::OneSlice) ambig1Q = stats.ambigPct;
+            if (mode == QwenSparseDecodeScreenMode::FP32) ambigFP32 = stats.ambigPct;
+            if (mode == QwenSparseDecodeScreenMode::TwoSlice) ambig2Q = stats.ambigPct;
+
+            LocalCudaCapGraph capG(f.stream);
+            check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+            cudaQwenSparseIndexer(q8Idx, f.stream);
+            check(cudaStreamEndCapture(f.stream, &capG.graph));
+            assertZeroLocalMemory(capG.graph, modeName(mode), 32u);
+            check(cudaGraphInstantiate(&capG.exec, capG.graph, nullptr, nullptr, 0));
+
+            f.pools.upload(hPools.data(), f.stream);
+            cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, blocks, f.stream);
+            dSel.upload(selPoison.data(), f.stream);
+            dCnt.upload(cntPoison.data(), f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            capG.launch();
+
+            const auto sQ8 = dSel.download(f.stream);
+            const auto cQ8 = dCnt.download(f.stream);
+            ASSERT_EQ(std::memcmp(sRef.data(), sQ8.data(), sRef.size() * sizeof(std::int32_t)), 0);
+            ASSERT_EQ(std::memcmp(cRef.data(), cQ8.data(), cRef.size() * sizeof(std::int32_t)), 0);
+        }
+        EXPECT_LT(ambigFP32, ambig1Q) << "M=" << cs.rows << " FP32 must strictly beat 1Q ambiguity";
+        EXPECT_LT(ambig2Q, ambig1Q) << "M=" << cs.rows << " TwoSlice must strictly beat 1Q ambiguity";
+    }
+
+    // 3) Adversarial heavy DefIn (480 dominant pools) + exact rank 511/512/513 ties + extreme range +
+    //    dynamic large-to-small replay inside ONE captured graph for BOTH FP32 and TwoSlice!
+    for (const auto mode : {QwenSparseDecodeScreenMode::FP32, QwenSparseDecodeScreenMode::TwoSlice, QwenSparseDecodeScreenMode::OneSlice})
+    {
+        SCOPED_TRACE(::testing::Message() << "AdversarialDefInAndReplay mode=" << modeName(mode));
+        constexpr int rows = 8, blocks = 2048, cap = blocks * 4, prefix = cap - rows;
+        Fixture f(rows, prefix, cap, QwenSparseScalar::FP32, /*core_heads=*/1);
+        std::vector<float> ones(f.cosine.size(), 1.0f), zeros(f.sine.size(), 0.0f);
+        f.cos.upload(ones.data(), f.stream);
+        f.sin.upload(zeros.data(), f.stream);
+        std::vector<float> hPools(std::size_t(blocks) * 128, 0.0f);
+        std::vector<float> hQuery(std::size_t(rows) * 512, 0.0f);
+        for (int r = 0; r < rows; ++r)
+            for (int h = 0; h < 4; ++h)
+                for (int d = 0; d < 128; ++d)
+                    hQuery[(r * 4 + h) * 128 + d] = (r == 7 && d == 0) ? 1.0e19f : ((d & 1) ? 1.0f : -1.0f);
+        const float alpha = 0.05f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            const float sc = (b < 480) ? (alpha * 6.0f)
+                           : (b < 511) ? (alpha * 1.4f)
+                           : (b < 515) ? alpha
+                           : (b == 520) ? 90000.0f
+                           : (b == 521) ? 1.0e-35f
+                           : (b == 522) ? 0.0f
+                           : (b == 523) ? -0.0f
+                                        : (alpha * 0.25f);
+            for (int d = 0; d < 128; ++d)
+                hPools[std::size_t(b) * 128 + d] = (d & 1) ? sc : -sc;
+        }
+        Buffer<QwenSparsePoolQ8Record> dPoolsQ8(blocks);
+        Buffer<QwenSparseQueryQ8Meta> dQueryMeta(rows);
+        Buffer<std::int32_t> dSel(f.selected.size), dCnt(f.count.size);
+        Buffer<float> dScores(f.scores.size);
+
+        auto refIdx = f.indexer;
+        refIdx.pool_selection = QwenSparsePoolSelection::Bounded1024_1024;
+        refIdx.pooled_keys_q8 = nullptr;
+        refIdx.query_q8_meta = nullptr;
+        auto q8Idx = refIdx;
+        q8Idx.decode_screen_mode = mode;
+        q8Idx.pooled_keys_q8 = dPoolsQ8.data;
+        q8Idx.query_q8_meta = dQueryMeta.data;
+        q8Idx.scores = dScores.data;
+        q8Idx.selected = dSel.data;
+        q8Idx.selected_count = dCnt.data;
+
+        LocalCudaCapGraph capG(f.stream);
+        check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+        cudaQwenSparseIndexer(q8Idx, f.stream);
+        check(cudaStreamEndCapture(f.stream, &capG.graph));
+        assertZeroLocalMemory(capG.graph, modeName(mode), 32u);
+        check(cudaGraphInstantiate(&capG.exec, capG.graph, nullptr, nullptr, 0));
+
+        const std::vector<std::int32_t> selPoison(f.selected.size, -55);
+        const std::vector<std::int32_t> cntPoison(f.count.size, -66);
+        for (const auto [pfx, live] : {std::pair{prefix, 8}, std::pair{2048, 1}, std::pair{100, 4}, std::pair{prefix, 0}, std::pair{prefix, 6}})
+        {
+            f.pools.upload(hPools.data(), f.stream);
+            f.query.upload(hQuery.data(), f.stream);
+            f.selected.upload(selPoison.data(), f.stream);
+            f.count.upload(cntPoison.data(), f.stream);
+            f.replay = {pfx, live, 17};
+            f.state.upload(&f.replay, f.stream);
+            cudaQwenSparseIndexer(refIdx, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            const auto sRef = f.selected.download(f.stream);
+            const auto cRef = f.count.download(f.stream);
+
+            f.pools.upload(hPools.data(), f.stream);
+            cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, blocks, f.stream);
+            dSel.upload(selPoison.data(), f.stream);
+            dCnt.upload(cntPoison.data(), f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            capG.launch();
+
+            const auto sQ8 = dSel.download(f.stream);
+            const auto cQ8 = dCnt.download(f.stream);
+            ASSERT_EQ(std::memcmp(sRef.data(), sQ8.data(), sRef.size() * sizeof(std::int32_t)), 0);
+            ASSERT_EQ(std::memcmp(cRef.data(), cQ8.data(), cRef.size() * sizeof(std::int32_t)), 0);
+        }
+    }
+}
+
+/**
+ * @test Track 76 empirical dispatch benchmark across 16K/32K/64K x M={1,2,4,8,16} on RTX 3090 (sm_86),
+ *       comparing FP32 Oracle vs OneSlice vs FP32 Q x K8 vs TwoSlice Q8 (IMMA) vs Auto with exact
+ *       captured latency (`us`), ambiguity `%`, `DefIn %`, mean halfwidth, and `memcmp == 0`.
+ */
+TEST(CUDAQwenSparseAttention, DISABLED_Track76DecodeZeroQErrBench)
+{
+    auto bf16ToFloat = [](std::uint16_t bits) -> float {
+        return detail::bitsFloat(static_cast<std::uint32_t>(bits) << 16);
+    };
+    auto makeQfnPoolsAndQ = [](std::vector<float> &pools, std::vector<float> &queries,
+                               int nPools, int nRows, std::uint32_t seed) {
+        auto nextU = [&]() -> std::uint32_t {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            return seed;
+        };
+        auto nextN = [&]() -> float {
+            float s = 0.0f;
+            for (int i = 0; i < 6; ++i) s += float(nextU() >> 8) * (1.0f / 8388608.0f) - 1.0f;
+            return s * 0.70710678f;
+        };
+        std::vector<float> cur(128, 0.0f);
+        for (int d = 0; d < 128; ++d) cur[d] = nextN();
+        pools.resize(std::size_t(nPools) * 128);
+        for (int b = 0; b < nPools; ++b)
+        {
+            float sum2 = 0.0f;
+            for (int d = 0; d < 128; ++d) { cur[d] = 0.76f * cur[d] + 0.65f * nextN(); sum2 += cur[d] * cur[d]; }
+            const float inv = 11.0f / std::sqrt(sum2 + 1e-6f);
+            for (int d = 0; d < 128; ++d) pools[std::size_t(b) * 128 + d] = cur[d] * inv;
+        }
+        queries.resize(std::size_t(nRows) * 512);
+        std::vector<float> qcur(512, 0.0f);
+        for (int i = 0; i < 512; ++i) qcur[i] = nextN();
+        for (int r = 0; r < nRows; ++r)
+            for (int h = 0; h < 4; ++h)
+            {
+                float sum2 = 0.0f;
+                for (int d = 0; d < 128; ++d)
+                {
+                    const int idx = h * 128 + d;
+                    qcur[idx] = 0.85f * qcur[idx] + 0.52f * nextN();
+                    sum2 += qcur[idx] * qcur[idx];
+                }
+                const float inv = 11.0f / std::sqrt(sum2 + 1e-6f);
+                for (int d = 0; d < 128; ++d)
+                    queries[(std::size_t(r) * 4 + h) * 128 + d] = qcur[h * 128 + d] * inv;
+            }
+    };
+
+    std::cout << "CUDA_T76_BENCH,ctx,M,oracle_us,1q_us,fp32_us,2q_us,auto_us,ambig_1q_pct,ambig_fp32_pct,ambig_2q_pct,defin_fp32_pct,hw_1q,hw_fp32,hw_2q\n";
+    for (const int ctx : {16384, 32768, 65536})
+    {
+        for (const int m : {1, 2, 4, 8, 16})
+        {
+            const int prefix = ctx - m;
+            Fixture f(m, prefix, ctx, QwenSparseScalar::FP16, /*core_heads=*/1);
+            std::vector<float> hPools, hQueries;
+            makeQfnPoolsAndQ(hPools, hQueries, f.blocks, m, 0x76c0da01u ^ std::uint32_t(ctx + m * 31));
+            f.pools.upload(hPools.data(), f.stream);
+            f.query.upload(hQueries.data(), f.stream);
+
+            Buffer<QwenSparsePoolQ8Record> dPoolsQ8(f.blocks);
+            Buffer<QwenSparseQueryQ8Meta> dQueryMeta(m);
+            Buffer<std::int32_t> dSel(f.selected.size), dCnt(f.count.size);
+            Buffer<float> dScores(f.scores.size);
+            cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, f.blocks, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+
+            auto idxOracle = f.indexer;
+            idxOracle.pool_selection = QwenSparsePoolSelection::Bounded1024_1024;
+            idxOracle.pooled_keys_q8 = nullptr;
+            idxOracle.query_q8_meta = nullptr;
+
+            const std::vector<std::int32_t> selPoison(f.selected.size, -77);
+            const std::vector<std::int32_t> cntPoison(f.count.size, -99);
+            f.selected.upload(selPoison.data(), f.stream);
+            f.count.upload(cntPoison.data(), f.stream);
+            cudaQwenSparseIndexer(idxOracle, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            const auto sOracle = f.selected.download(f.stream);
+            const auto cOracle = f.count.download(f.stream);
+            const auto refScores = f.scores.download(f.stream);
+            const auto hPreparedPools = f.pools.download(f.stream);
+
+            constexpr int repeats = 16;
+            auto timeMode = [&](const QwenSparseIndexer &cfg) -> float {
+                LocalCudaCapGraph capG(f.stream);
+                check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+                for (int r = 0; r < repeats; ++r)
+                    cudaQwenSparseIndexer(cfg, f.stream);
+                check(cudaStreamEndCapture(f.stream, &capG.graph));
+                check(cudaGraphInstantiate(&capG.exec, capG.graph, nullptr, nullptr, 0));
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                check(cudaEventCreate(&ev0));
+                check(cudaEventCreate(&ev1));
+                for (int w = 0; w < 3; ++w)
+                    check(cudaGraphLaunch(capG.exec, f.stream));
+                check(cudaStreamSynchronize(f.stream));
+                std::vector<float> samples;
+                for (int s = 0; s < 11; ++s)
+                {
+                    check(cudaEventRecord(ev0, f.stream));
+                    check(cudaGraphLaunch(capG.exec, f.stream));
+                    check(cudaEventRecord(ev1, f.stream));
+                    check(cudaEventSynchronize(ev1));
+                    float ms = 0.0f;
+                    check(cudaEventElapsedTime(&ms, ev0, ev1));
+                    samples.push_back(ms * 1000.0f / float(repeats));
+                }
+                check(cudaEventDestroy(ev0));
+                check(cudaEventDestroy(ev1));
+                std::sort(samples.begin(), samples.end());
+                return samples[samples.size() / 2];
+            };
+
+            auto measureStats = [&](QwenSparseDecodeScreenMode mode, double &ambigPct, double &defInPct, double &meanHw) {
+                auto cfg = idxOracle;
+                cfg.decode_screen_mode = mode;
+                cfg.pooled_keys_q8 = dPoolsQ8.data;
+                cfg.query_q8_meta = dQueryMeta.data;
+                cfg.scores = dScores.data;
+                cfg.selected = dSel.data;
+                cfg.selected_count = dCnt.data;
+                f.pools.upload(hPreparedPools.data(), f.stream);
+                cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, f.blocks, f.stream);
+                cudaQwenSparseScreenIntervalsOnly(cfg, f.stream);
+                check(cudaStreamSynchronize(f.stream));
+                const auto hPk = dScores.download(f.stream);
+                const auto *pk = reinterpret_cast<const std::uint32_t *>(hPk.data());
+                std::uint64_t tot = 0, amb = 0, din = 0;
+                double hw = 0.0;
+                for (int r = 0; r < m; ++r)
+                {
+                    const int blks = (prefix + r + 1) / 4;
+                    std::vector<std::uint16_t> los(blks), his(blks);
+                    for (int b = 0; b < blks; ++b)
+                    {
+                        const std::uint32_t w = pk[std::size_t(r) * f.blocks + b];
+                        los[b] = static_cast<std::uint16_t>(w & 0xffffu);
+                        his[b] = static_cast<std::uint16_t>(w >> 16);
+                        const float loF = bf16ToFloat(los[b]), hiF = bf16ToFloat(his[b]);
+                        const float rs = refScores[std::size_t(r) * f.blocks + b];
+                        ASSERT_LE(loF, rs);
+                        ASSERT_GE(hiF, rs);
+                        hw += 0.5 * (double(hiF) - double(loF));
+                    }
+                    auto ls = los, hs = his;
+                    std::nth_element(ls.begin(), ls.begin() + (blks - QwenSparseBlocks), ls.end());
+                    std::nth_element(hs.begin(), hs.begin() + (blks - QwenSparseBlocks), hs.end());
+                    const auto tL = ls[blks - QwenSparseBlocks], tH = hs[blks - QwenSparseBlocks];
+                    for (int b = 0; b < blks; ++b)
+                    {
+                        if (los[b] > tH) ++din;
+                        else if (his[b] >= tL) ++amb;
+                    }
+                    tot += static_cast<std::uint64_t>(blks);
+                }
+                ambigPct = 100.0 * double(amb) / double(tot);
+                defInPct = 100.0 * double(din) / double(tot);
+                meanHw = hw / double(tot);
+            };
+
+            const float oracleUs = timeMode(idxOracle);
+            float modeUs[4]{};
+            double amb1 = 0, ambF = 0, amb2 = 0, dinF = 0, hw1 = 0, hwF = 0, hw2 = 0, tmp = 0;
+            const QwenSparseDecodeScreenMode modes[4] = {
+                QwenSparseDecodeScreenMode::OneSlice,
+                QwenSparseDecodeScreenMode::FP32,
+                QwenSparseDecodeScreenMode::TwoSlice,
+                QwenSparseDecodeScreenMode::Auto,
+            };
+            for (int mi = 0; mi < 4; ++mi)
+            {
+                auto cfg = idxOracle;
+                cfg.decode_screen_mode = modes[mi];
+                cfg.pooled_keys_q8 = dPoolsQ8.data;
+                cfg.query_q8_meta = dQueryMeta.data;
+                cfg.scores = dScores.data;
+                cfg.selected = dSel.data;
+                cfg.selected_count = dCnt.data;
+                f.pools.upload(hPools.data(), f.stream);
+                cudaQwenSparseQuantizePoolsRange(f.pools.data, dPoolsQ8.data, 0, f.blocks, f.stream);
+                dSel.upload(selPoison.data(), f.stream);
+                dCnt.upload(cntPoison.data(), f.stream);
+                cudaQwenSparseIndexer(cfg, f.stream);
+                check(cudaStreamSynchronize(f.stream));
+                const auto sM = dSel.download(f.stream);
+                const auto cM = dCnt.download(f.stream);
+                ASSERT_EQ(std::memcmp(sOracle.data(), sM.data(), sOracle.size() * sizeof(std::int32_t)), 0);
+                ASSERT_EQ(std::memcmp(cOracle.data(), cM.data(), cOracle.size() * sizeof(std::int32_t)), 0);
+                if (mi == 0) measureStats(modes[mi], amb1, tmp, hw1);
+                if (mi == 1) measureStats(modes[mi], ambF, dinF, hwF);
+                if (mi == 2) measureStats(modes[mi], amb2, tmp, hw2);
+                modeUs[mi] = timeMode(cfg);
+            }
+            std::cout << "CUDA_T76_BENCH," << ctx << ',' << m << ','
+                      << std::fixed << std::setprecision(2)
+                      << oracleUs << ',' << modeUs[0] << ',' << modeUs[1] << ',' << modeUs[2] << ',' << modeUs[3] << ','
+                      << amb1 << ',' << ambF << ',' << amb2 << ',' << dinF << ','
+                      << std::setprecision(4) << hw1 << ',' << hwF << ',' << hw2 << '\n';
+        }
+    }
+}
 } // namespace llaminar2::qwen4exp::CUDAQwenSparseAttention

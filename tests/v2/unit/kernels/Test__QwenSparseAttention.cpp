@@ -1586,6 +1586,29 @@ TEST(QwenSparseAttention, CPUFP32IndexerEnclosuresSoundAcrossISAsAndL47TieWitnes
     }
 }
 
+/** @test Track 76 decode screen mode enum validation and zero-ABI-churn record sizes (136 B / 896 B). */
+TEST(QwenSparseAttention, Track76DecodeScreenModeContractAndABI)
+{
+    static_assert(sizeof(QwenSparsePoolQ8Record) == 136u && alignof(QwenSparsePoolQ8Record) == 8u);
+    static_assert(sizeof(QwenSparseQueryQ8Meta) == 896u && alignof(QwenSparseQueryQ8Meta) == 16u);
+    EXPECT_NO_THROW(validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode::Auto));
+    EXPECT_NO_THROW(validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode::FP32));
+    EXPECT_NO_THROW(validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode::TwoSlice));
+    EXPECT_NO_THROW(validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode::OneSlice));
+    EXPECT_THROW(validateQwenSparseDecodeScreenMode(static_cast<QwenSparseDecodeScreenMode>(4)), std::invalid_argument);
+    EXPECT_THROW(validateQwenSparseDecodeScreenMode(static_cast<QwenSparseDecodeScreenMode>(255)), std::invalid_argument);
+
+    SparseFixture f(16, 2, 64, 0);
+    f.p.decode_screen_mode = QwenSparseDecodeScreenMode::FP32;
+    EXPECT_NO_THROW(validateQwenSparseIndexer(f.p));
+    f.p.decode_screen_mode = QwenSparseDecodeScreenMode::TwoSlice;
+    EXPECT_NO_THROW(validateQwenSparseIndexer(f.p));
+    f.p.decode_screen_mode = QwenSparseDecodeScreenMode::OneSlice;
+    EXPECT_NO_THROW(validateQwenSparseIndexer(f.p));
+    f.p.decode_screen_mode = static_cast<QwenSparseDecodeScreenMode>(99);
+    EXPECT_THROW(validateQwenSparseIndexer(f.p), std::invalid_argument);
+}
+
 /** @test Release CPU M=8/16 64K multi-row shared-pool indexer scaling benchmark. */
 TEST(QwenSparseAttention, DISABLED_CPUIndexerMultiRow64KPerf)
 {

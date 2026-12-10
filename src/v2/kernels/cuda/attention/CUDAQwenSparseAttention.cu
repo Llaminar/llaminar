@@ -707,38 +707,89 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
     if (p.pooled_keys_q8 != nullptr && p.query_q8_meta != nullptr && p.block_capacity > QwenSparseBlocks)
     {
         const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
+        auto resolveDecodeMode = [&](int rows) noexcept -> QwenSparseDecodeScreenMode {
+            if (p.decode_screen_mode != QwenSparseDecodeScreenMode::Auto)
+                return p.decode_screen_mode;
+            // Track 76 RTX 3090 (sm_86) decode dispatch: FP32 Q x K8 (e_q == 0) through M <= 5,
+            // 2-Slice Q8 IMMA m16n8k32 for M = 6..16.
+            return (rows <= 5) ? QwenSparseDecodeScreenMode::FP32 : QwenSparseDecodeScreenMode::TwoSlice;
+        };
+        auto launchDecodeScreen = [&]<bool ClearMultiHist>(QwenSparseDecodeScreenMode mode) {
+            switch (mode)
+            {
+            case QwenSparseDecodeScreenMode::FP32:
+                cuda_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 1><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                if (p.terminal_row_only || p.row_capacity == 1)
+                {
+                    const int grid_x = (p.block_capacity + 63) / 64;
+                    cuda_sparse_detail::screenPoolsFP32SingleRow256<<<grid_x, 256, 0, stream>>>(p);
+                }
+                else
+                {
+                    constexpr int KChunk = 64;
+                    const dim3 grid((p.row_capacity + 7) / 8, (p.block_capacity + KChunk - 1) / KChunk);
+                    cuda_sparse_detail::screenPoolsFP32Tiled8x32<KChunk><<<grid, 256, 0, stream>>>(p);
+                }
+                checkLaunch();
+                break;
+            case QwenSparseDecodeScreenMode::TwoSlice:
+            {
+                cuda_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 2><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                constexpr int KChunk = 64;
+                const dim3 grid((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+                cuda_sparse_detail::screenPools2QImma16x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+                checkLaunch();
+                break;
+            }
+            case QwenSparseDecodeScreenMode::OneSlice:
+                cuda_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 0><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                if (p.terminal_row_only || p.row_capacity == 1)
+                {
+                    const int grid_x = (p.block_capacity + 63) / 64;
+                    cuda_sparse_detail::screenPools1QSingleRow256BF16<<<grid_x, 256, 0, stream>>>(p);
+                }
+                else
+                {
+                    constexpr int KChunk = 128;
+                    const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+                    cuda_sparse_detail::screenPools1QTiled16x16BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+                }
+                checkLaunch();
+                break;
+            case QwenSparseDecodeScreenMode::Auto:
+                break;
+            }
+        };
+
         const bool use_multi_cta = (select_rows <= 16) && (p.block_capacity >= 2048);
         if (use_multi_cta)
         {
-            // Decode / grouped MTP (M <= 16, block_capacity >= 2048): FP16 interval + P-way parallel slices.
-            cuda_sparse_detail::prepareQueryQ8Kernel<true><<<select_rows, 128, 0, stream>>>(p);
-            checkLaunch();
-            if (p.terminal_row_only || p.row_capacity == 1)
-            {
-                const int grid_x = (p.block_capacity + 255) / 256;
-                cuda_sparse_detail::screenPoolsQ8SingleRow256<<<grid_x, 256, 0, stream>>>(p);
-            }
-            else
-            {
-                constexpr int KChunk = 128;
-                const dim3 grid((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
-                cuda_sparse_detail::screenPoolsQ8Tiled16x16<KChunk><<<grid, 256, 0, stream>>>(p);
-            }
-            checkLaunch();
+            // Decode / grouped MTP (M <= 16, block_capacity >= 2048): Track 76 zero-query-error
+            // directed-BF16 Joint-16 screening + dual 992-bin (t_L, t_H) DefIn + P-way 16-lane refine.
+            launchDecodeScreen.template operator()<true>(resolveDecodeMode(select_rows));
             const int P = std::min(16, p.block_capacity / 1024);
             const int slice_cap = (p.block_capacity / P) & ~1;
-            cuda_sparse_detail::histLo9MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
+            cuda_sparse_detail::histBF16Dual992MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
             cuda_sparse_detail::refineSliceMultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
             cuda_sparse_detail::mergeSlicesMultiCTAKernel<<<select_rows, 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
         }
+        else if (select_rows <= 16)
+        {
+            // Small-context decode (M <= 16, 512 < block_capacity < 2048): Track 76 screening + fused 1-CTA refine.
+            launchDecodeScreen.template operator()<false>(resolveDecodeMode(select_rows));
+            cuda_sparse_detail::refineAndSelectSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
+            checkLaunch();
+        }
         else
         {
-            // Prefill (M > 16) and small block_capacity (< 2048): IMMA m16n8k32 BF16 interval +
-            // fused 1-CTA/row 2048-bin dual-cutoff (t_L, t_H) DefIn + dyn_tL exact refinement.
-            cuda_sparse_detail::prepareQueryQ8Kernel<false><<<select_rows, 128, 0, stream>>>(p);
+            // Prefill (M > 16): IMMA m16n8k32 BF16 interval + fused 1-CTA/row 2048-bin dual-cutoff refine.
+            cuda_sparse_detail::prepareQueryQ8Kernel<false, 0><<<select_rows, 128, 0, stream>>>(p);
             checkLaunch();
             constexpr int KChunk = 256;
             const dim3 grid((select_rows + 31) / 32, (p.block_capacity + KChunk - 1) / KChunk);
@@ -978,6 +1029,69 @@ void cudaQwenSparseQuantizePoolsRangeOnStream(
 {
     cudaQwenSparseQuantizePoolsRange(
         pooled_keys, pooled_keys_q8, first_block, block_count, static_cast<cudaStream_t>(stream));
+}
+
+void cudaQwenSparseScreenIntervalsOnly(const QwenSparseIndexer &p, cudaStream_t stream)
+{
+    requireStream(stream);
+    validateQwenSparseIndexer(p);
+    if (!p.pooled_keys_q8 || !p.query_q8_meta || p.block_capacity <= QwenSparseBlocks)
+        throw std::invalid_argument("cudaQwenSparseScreenIntervalsOnly requires Q8 screening banks and block_capacity > 512");
+    const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
+    if (select_rows > 16)
+    {
+        cuda_sparse_detail::prepareQueryQ8Kernel<false, 0><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        constexpr int KChunk = 256;
+        const dim3 grid((select_rows + 31) / 32, (p.block_capacity + KChunk - 1) / KChunk);
+        cuda_sparse_detail::screenPoolsQ8Imma32x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+        checkLaunch();
+        return;
+    }
+    const QwenSparseDecodeScreenMode mode = (p.decode_screen_mode != QwenSparseDecodeScreenMode::Auto)
+        ? p.decode_screen_mode
+        : ((select_rows <= 5) ? QwenSparseDecodeScreenMode::FP32 : QwenSparseDecodeScreenMode::TwoSlice);
+    switch (mode)
+    {
+    case QwenSparseDecodeScreenMode::FP32:
+        cuda_sparse_detail::prepareQueryQ8Kernel<false, 1><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        if (p.terminal_row_only || p.row_capacity == 1)
+            cuda_sparse_detail::screenPoolsFP32SingleRow256<<<(p.block_capacity + 63) / 64, 256, 0, stream>>>(p);
+        else
+        {
+            constexpr int KChunk = 64;
+            cuda_sparse_detail::screenPoolsFP32Tiled8x32<KChunk>
+                <<<dim3((p.row_capacity + 7) / 8, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        }
+        checkLaunch();
+        break;
+    case QwenSparseDecodeScreenMode::TwoSlice:
+    {
+        cuda_sparse_detail::prepareQueryQ8Kernel<false, 2><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        constexpr int KChunk = 64;
+        cuda_sparse_detail::screenPools2QImma16x64BF16<KChunk>
+            <<<dim3((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        checkLaunch();
+        break;
+    }
+    case QwenSparseDecodeScreenMode::OneSlice:
+        cuda_sparse_detail::prepareQueryQ8Kernel<false, 0><<<select_rows, 128, 0, stream>>>(p);
+        checkLaunch();
+        if (p.terminal_row_only || p.row_capacity == 1)
+            cuda_sparse_detail::screenPools1QSingleRow256BF16<<<(p.block_capacity + 63) / 64, 256, 0, stream>>>(p);
+        else
+        {
+            constexpr int KChunk = 128;
+            cuda_sparse_detail::screenPools1QTiled16x16BF16<KChunk>
+                <<<dim3((p.row_capacity + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        }
+        checkLaunch();
+        break;
+    case QwenSparseDecodeScreenMode::Auto:
+        break;
+    }
 }
 
 namespace

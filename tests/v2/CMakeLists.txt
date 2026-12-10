@@ -35473,8 +35473,15 @@ foreach(QSA_OBSERVATION_BACKEND IN ITEMS CUDA ROCm)
             LABELS "V2;Integration;ProductionTestPreflight;${QSA_OBSERVATION_BACKEND};Qwen4Exp;Capture;ByteExact;Regression"
             ENVIRONMENT ${QSA_OBSERVATION_ENV} MPI_PROCS 1 NO_MODELS TIMEOUT 120
             RESOURCE_LOCK ${QSA_OBSERVATION_DIR}_gpu_0)
+        add_v2_test(V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseTrack76DecodeZeroQueryError
+            COMMAND $<TARGET_FILE:v2_test_${QSA_OBSERVATION_DIR}_qwen_sparse_attention>
+                --gtest_filter=${QSA_OBSERVATION_BACKEND}QwenSparseAttention.Track76DecodeZeroQueryErrorParityAndWitnesses
+            LABELS "V2;Integration;ProductionTestPreflight;${QSA_OBSERVATION_BACKEND};Qwen4Exp;Capture;ByteExact;Replay;Regression"
+            ENVIRONMENT ${QSA_OBSERVATION_ENV} MPI_PROCS 1 NO_MODELS TIMEOUT 180
+            RESOURCE_LOCK ${QSA_OBSERVATION_DIR}_gpu_0)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-            V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseObservationNeutrality)
+            V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseObservationNeutrality
+            V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseTrack76DecodeZeroQueryError)
     endif()
 endforeach()
 
