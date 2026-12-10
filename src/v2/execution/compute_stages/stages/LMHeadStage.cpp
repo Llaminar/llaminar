@@ -723,12 +723,12 @@ namespace llaminar2
                             1.0,
                             "gemm",
                             params_.device_id.to_string(),
-                            {{"route", "fused_q6_coalesced"}});
+                            {{"route", cuda_gemm->nativeCodebookId() == 19u ? "fused_q8_coalesced" : "fused_q6_coalesced"}});
                         return true;
                     }
                     if (status == cuda::CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus::Error)
                     {
-                        LOG_ERROR("[LMHeadStage] Fused CUDA Q6_K LM-head + shard-local argmax failed");
+                        LOG_ERROR("[LMHeadStage] Fused CUDA Q6_K/Q8_0 LM-head + shard-local argmax failed");
                         return false;
                     }
                 }

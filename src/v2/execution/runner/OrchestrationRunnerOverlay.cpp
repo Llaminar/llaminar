@@ -300,9 +300,62 @@ namespace llaminar2
                     selected_local_capacity;
                 std::optional<MoEOverlayCapacityDraft> selected_capacity_draft;
                 std::optional<MoEOverlayResolvedCapacityPlan> selected_capacity;
+                std::optional<LMHeadShadowAdmissionRequest> selected_shadow_req;
                 std::size_t selected_model_graph_identity_count = 0u;
                 int selected_prefill_segment_rows = 0;
                 std::string last_capacity_error;
+                const auto fallback_allocators = [&]() {
+                    std::vector<PhysicalMemoryAllocatorIdentity> allocs;
+                    for (const auto &tier : config_.moe_routed_expert_plan->routed_tiers)
+                    {
+                        if (!tier.fallback)
+                            continue;
+                        for (const auto &domain : config_.moe_routed_expert_plan->domains)
+                        {
+                            if (domain.name != tier.domain)
+                                continue;
+                            for (std::size_t idx = 0; idx < domain.participants.size(); ++idx)
+                            {
+                                const int world_rank =
+                                    (idx < domain.world_ranks.size() && domain.world_ranks[idx] >= 0)
+                                        ? domain.world_ranks[idx]
+                                        : (domain.owner_rank >= 0 ? domain.owner_rank : 0);
+                                allocs.push_back({
+                                    .world_rank = world_rank,
+                                    .device = domain.participants[idx].toLocalDeviceId(),
+                                });
+                            }
+                        }
+                    }
+                    return allocs;
+                }();
+                const auto all_tiers_automatic = std::all_of(
+                    config_.moe_routed_expert_plan->routed_tiers.begin(),
+                    config_.moe_routed_expert_plan->routed_tiers.end(),
+                    [](const RoutedExpertTier &tier) { return tier.resolved_live_experts_per_layer.empty(); });
+                const auto try_apply_shadow_pre_reserve =
+                    [&](const LMHeadShadowAdmissionRequest &req,
+                        const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &budgets)
+                        -> std::optional<std::vector<MoEOverlayBoundPhysicalMemoryBudget>> {
+                    if (!lmHeadShadowShouldPreReserveAheadOfOverlayExperts(req, fallback_allocators))
+                        return std::nullopt;
+                    PhysicalMemoryPlanBuilder base_builder;
+                    for (const auto &b : budgets)
+                        base_builder.add(b.bom());
+                    const auto sel = selectLMHeadShadowAdmission(req, base_builder.build());
+                    if (sel.policy != LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt)
+                        return std::nullopt;
+                    auto cert = std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(sel.physical_plan);
+                    std::vector<MoEOverlayBoundPhysicalMemoryBudget> reserved;
+                    reserved.reserve(budgets.size());
+                    for (const auto &b : budgets)
+                    {
+                        reserved.emplace_back(
+                            b.resourceId(), cert,
+                            PhysicalMemoryAllocatorIdentity{b.worldRank(), b.device()});
+                    }
+                    return reserved;
+                };
                 const auto host_service_projection=RetainedHostServiceBudgetProjection::original();
                 for (const int candidate_rows : graph_row_candidates)
                 {
@@ -339,13 +392,104 @@ namespace llaminar2
                     }
 
                     std::optional<MoEOverlayCapacityDraft> candidate_capacity;
+                    auto candidate_shadow_req = buildLMHeadShadowAdmissionRequest(
+                        profile, local_candidate->capacity.device_inputs);
                     const auto complete_result = capacity_phase(
                         {static_cast<std::uint32_t>(candidate_rows), "overlay-candidate.complete-bom"}, [&]
                     {
+                        const bool multi_rank = overlay_world && overlay_world->world_size() > 1;
+                        if (multi_rank)
+                        {
+                            // For rank-local terminal shards (single-GPU or rank-local TP on a
+                            // non-fallback tier), gather both unreserved and shadow-pre-reserved
+                            // budgets so every MPI rank attempts Track 70 reservation in lockstep
+                            // and cleanly retries unreserved if a tight fallback tier exhausts.
+                            const auto unreserved_budgets = gatherOverlayCapacityBudgets(
+                                local_candidate->capacity.physical_budgets, overlay_world);
+                            std::vector<MoEOverlayBoundPhysicalMemoryBudget> local_reserved_budgets =
+                                local_candidate->capacity.physical_budgets;
+                            bool local_pre_reserved = false;
+                            bool all_terminal_shards_local = candidate_shadow_req.eligible();
+                            if (all_terminal_shards_local)
+                            {
+                                int expected_shards = 0;
+                                for (const auto &cfg : local_candidate->capacity.device_inputs)
+                                {
+                                    if (!cfg.device.is_gpu() ||
+                                        cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph ||
+                                        !cfg.weight_residency.includesNonRoutedWeights())
+                                        continue;
+                                    const int main_layers = profile.mainLayerCount();
+                                    const int last = (cfg.last_layer < 0) ? (main_layers - 1) : cfg.last_layer;
+                                    if (last >= main_layers - 1)
+                                        expected_shards = std::max(expected_shards, std::max(1, cfg.total_shards));
+                                }
+                                all_terminal_shards_local =
+                                    expected_shards > 0 &&
+                                    candidate_shadow_req.participants.size() == static_cast<std::size_t>(expected_shards);
+                            }
+                            if (all_tiers_automatic && all_terminal_shards_local)
+                            {
+                                if (auto reserved = try_apply_shadow_pre_reserve(candidate_shadow_req, local_reserved_budgets))
+                                {
+                                    local_reserved_budgets = std::move(*reserved);
+                                    local_pre_reserved = true;
+                                }
+                            }
+                            const auto reserved_budgets = gatherOverlayCapacityBudgets(
+                                local_reserved_budgets, overlay_world);
+                            try
+                            {
+                                candidate_capacity =
+                                    MoEOverlayCapacityAdmission::resolveCapacityDraft(
+                                        *config_.moe_routed_expert_plan,
+                                        metadata.num_experts,
+                                        layer_weight_manifest,
+                                        reserved_budgets,
+                                        policy);
+                                if (local_pre_reserved)
+                                    candidate_shadow_req.pre_reserved_in_base_plan = true;
+                                return true;
+                            }
+                            catch (const MoEOverlayCapacityExhausted &)
+                            {
+                                candidate_shadow_req.pre_reserved_in_base_plan = false;
+                            }
+                            candidate_capacity =
+                                MoEOverlayCapacityAdmission::resolveCapacityDraft(
+                                    *config_.moe_routed_expert_plan,
+                                    metadata.num_experts,
+                                    layer_weight_manifest,
+                                    unreserved_budgets,
+                                    policy);
+                            return true;
+                        }
+
                         const auto physical_budgets =
                             gatherOverlayCapacityBudgets(
                                 local_candidate->capacity.physical_budgets,
                                 overlay_world);
+                        if (auto reserved = try_apply_shadow_pre_reserve(candidate_shadow_req, physical_budgets))
+                        {
+                            try
+                            {
+                                candidate_capacity =
+                                    MoEOverlayCapacityAdmission::resolveCapacityDraft(
+                                        *config_.moe_routed_expert_plan,
+                                        metadata.num_experts,
+                                        layer_weight_manifest,
+                                        *reserved,
+                                        policy);
+                                candidate_shadow_req.pre_reserved_in_base_plan = true;
+                                return true;
+                            }
+                            catch (const MoEOverlayCapacityExhausted &)
+                            {
+                                // Explicit fixed quotas or tight non-fallback tier required the shadow bytes;
+                                // fall through cleanly to unreserved resolution.
+                                candidate_shadow_req.pre_reserved_in_base_plan = false;
+                            }
+                        }
                         candidate_capacity =
                             MoEOverlayCapacityAdmission::resolveCapacityDraft(
                                 *config_.moe_routed_expert_plan,
@@ -398,7 +542,11 @@ namespace llaminar2
                             auto finalized = finalizeMoEOverlayRowCandidate(
                                 plan_.runtime.ngram_table_policy, [&]
                             {
-                                auto admitted = candidate_capacity->admit(requests);
+                                auto admitted = candidate_capacity->admit(
+                                    requests,
+                                    candidate_shadow_req.eligible()
+                                        ? std::optional<LMHeadShadowAdmissionRequest>(candidate_shadow_req)
+                                        : std::nullopt);
                                 if (admitted.size() != 1u)
                                     throw std::logic_error("Fixed-head row candidate lost its exact stage");
                                 return std::move(admitted.front());
@@ -439,6 +587,7 @@ namespace llaminar2
 
                     selected_local_capacity = std::move(local_candidate->capacity);
                     selected_capacity_draft = std::move(candidate_capacity);
+                    selected_shadow_req = std::move(candidate_shadow_req);
                     selected_model_graph_identity_count =
                         local_candidate->inputs.model_graph_identity_count;
                     selected_prefill_segment_rows =
@@ -475,7 +624,9 @@ namespace llaminar2
                         throw std::runtime_error(table_inputs.diagnostic("Final ngram local metadata admission"));
                     const auto table_result=capacity_phase({0,"overlay.final-ngram-admission"},[&] {
                         const auto complete_requests=gatherOverlayImmutableTableRequests(*local_table_frame,overlay_world,profile);
-                        const auto shadow_req=buildLMHeadShadowAdmissionRequest(profile,selected_local_capacity->device_inputs);
+                        const auto shadow_req = selected_shadow_req.has_value()
+                            ? *selected_shadow_req
+                            : buildLMHeadShadowAdmissionRequest(profile,selected_local_capacity->device_inputs);
                         auto admitted=selected_capacity_draft->admit(complete_requests,
                             shadow_req.eligible() ? std::optional<LMHeadShadowAdmissionRequest>(shadow_req) : std::nullopt);
                         if(admitted.size()!=1u)throw std::logic_error("Standalone overlay finalization lost its exact stage");

@@ -109,75 +109,12 @@ namespace llaminar2::cuda
         }
 
         // =====================================================================
-        // Kernel 0a: Cold startup block-major -> row-major native transpose
-        // =====================================================================
-        __global__ __launch_bounds__(256, 4) void transposeNativeToRowMajorKernel(
-            const uint8_t *__restrict__ src_pay,
-            ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes src_meta,
-            LMHeadShadowMutableDeviceView dst)
-        {
-            const std::size_t N = static_cast<std::size_t>(dst.N);
-            const std::size_t bpr = static_cast<std::size_t>(dst.blocks_per_row);
-            const std::size_t total_blocks = N * bpr;
-            const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-            const bool is_q8 = (dst.native_codebook_id == kLMHeadShadowCodebookQ8_0);
-
-            for (std::size_t idx = tid; idx < total_blocks; idx += stride)
-            {
-                const std::size_t col = idx / bpr;
-                const std::size_t b = idx - col * bpr;
-                const std::size_t bm_linear = b * N + col;
-
-                if (is_q8)
-                {
-                    const uint4 *src4 = reinterpret_cast<const uint4 *>(src_pay + bm_linear * 32u);
-                    uint4 *dst4 = reinterpret_cast<uint4 *>(dst.rm_native_pay + idx * 32u);
-                    dst4[0] = src4[0];
-                    dst4[1] = src4[1];
-                    dst.rm_native_pri[idx] = src_meta.primary[bm_linear];
-                }
-                else
-                {
-                    const uint2 *src2 = reinterpret_cast<const uint2 *>(src_pay + bm_linear * 24u);
-                    uint2 *dst2 = reinterpret_cast<uint2 *>(dst.rm_native_pay + idx * 24u);
-                    dst2[0] = src2[0];
-                    dst2[1] = src2[1];
-                    dst2[2] = src2[2];
-
-                    if (dst.native_meta_coded)
-                    {
-                        const uint32_t code = ::llaminar2::native_quantised_superblock::loadCode<8>(
-                            src_meta.primary, bm_linear, src_meta.code_bit_shift);
-                        dst.rm_native_pri[idx] = static_cast<uint16_t>(code);
-                    }
-                    else
-                    {
-                        dst.rm_native_pri[idx] = src_meta.primary[bm_linear];
-                        dst.rm_native_sec[idx] =
-                            static_cast<const uint16_t *>(src_meta.secondary)[bm_linear];
-                    }
-                }
-            }
-
-            if (!is_q8 && dst.native_meta_coded && dst.superblocks_per_row > 0)
-            {
-                const std::size_t sbpr = static_cast<std::size_t>(dst.superblocks_per_row);
-                const std::size_t total_sb = N * sbpr;
-                const auto *src_sec = static_cast<const uint16_t *>(src_meta.secondary);
-                for (std::size_t sidx = tid; sidx < total_sb; sidx += stride)
-                {
-                    const std::size_t col = sidx / sbpr;
-                    const std::size_t sb = sidx - col * sbpr;
-                    dst.rm_native_sec[sidx] = src_sec[sb * N + col];
-                }
-            }
-        }
-
-        // =====================================================================
-        // Kernel 0b: Cold startup Q4_0_L2opt shadow quantization + FP16 radii
+        // Kernel 0: Cold startup Q4_0_L2opt shadow quantization + FP16 radii
+        //           (reads directly from resident block-major native weights)
         // =====================================================================
         __global__ __launch_bounds__(128, 4) void buildQ4L2OptShadowAndRadiiKernel(
+            const uint8_t *__restrict__ src_pay,
+            ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes src_meta,
             LMHeadShadowMutableDeviceView dst)
         {
             namespace sb = ::llaminar2::native_quantised_superblock;
@@ -198,33 +135,31 @@ namespace llaminar2::cuda
 
             for (int b = 0; b < bpr; ++b)
             {
-                const std::size_t rm_idx = static_cast<std::size_t>(col) * static_cast<std::size_t>(bpr) +
-                                           static_cast<std::size_t>(b);
+                const std::size_t bm_idx = static_cast<std::size_t>(b) * N + static_cast<std::size_t>(col);
                 float w = 0.0f;
                 if (is_q8)
                 {
-                    const int8_t q = reinterpret_cast<const int8_t *>(dst.rm_native_pay + rm_idx * 32u)[lane];
-                    const float d = __half2float(__ushort_as_half(dst.rm_native_pri[rm_idx]));
+                    const int8_t q = reinterpret_cast<const int8_t *>(src_pay + bm_idx * 32u)[lane];
+                    const float d = __half2float(__ushort_as_half(src_meta.primary[bm_idx]));
                     w = d * static_cast<float>(q);
                 }
                 else
                 {
-                    const uint8_t *bp = dst.rm_native_pay + rm_idx * 24u;
+                    const uint8_t *bp = src_pay + bm_idx * 24u;
                     sb::StagedBlockMetadata meta{};
                     if (dst.native_meta_coded)
                     {
-                        const uint16_t code = dst.rm_native_pri[rm_idx];
+                        const uint32_t code = sb::loadCode<8>(src_meta.primary, bm_idx, src_meta.code_bit_shift);
                         const uint32_t sb_idx = (static_cast<uint32_t>(b) + dst.superblock_phase) >> 3;
                         const uint16_t sb_raw =
-                            dst.rm_native_sec[static_cast<std::size_t>(col) *
-                                                  static_cast<std::size_t>(dst.superblocks_per_row) +
-                                              static_cast<std::size_t>(sb_idx)];
-                        meta = sb::decodeSuperblockMetadata<8>(static_cast<uint32_t>(code), sb_raw);
+                            static_cast<const uint16_t *>(src_meta.secondary)[static_cast<std::size_t>(sb_idx) * N +
+                                                                              static_cast<std::size_t>(col)];
+                        meta = sb::decodeSuperblockMetadata<8>(code, sb_raw);
                     }
                     else
                     {
-                        meta.primary = dst.rm_native_pri[rm_idx];
-                        meta.secondary = dst.rm_native_sec[rm_idx];
+                        meta.primary = src_meta.primary[bm_idx];
+                        meta.secondary = static_cast<const uint16_t *>(src_meta.secondary)[bm_idx];
                     }
                     const auto ds =
                         ::llaminar2::cuda_native_quantised::native_quantised_dual_scales_rn<8>(
@@ -252,7 +187,6 @@ namespace llaminar2::cuda
                 if (__any_sync(0xffffffffu, !isfinite(w)))
                 {
                     row_nonfinite = true;
-                    const std::size_t bm_idx = static_cast<std::size_t>(b) * N + static_cast<std::size_t>(col);
                     if (lane < 16u)
                         dst.shadow_q4_qs[bm_idx * 16u + lane] = 0x88u;
                     if (lane == 0u)
@@ -360,7 +294,6 @@ namespace llaminar2::cuda
 
                 const uint32_t u_lo = static_cast<uint32_t>(qi_final + 8);
                 const uint32_t u_hi = __shfl_down_sync(0xffffffffu, u_lo, 16);
-                const std::size_t bm_idx = static_cast<std::size_t>(b) * N + static_cast<std::size_t>(col);
                 if (lane < 16u)
                 {
                     dst.shadow_q4_qs[bm_idx * 16u + lane] =
@@ -389,17 +322,18 @@ namespace llaminar2::cuda
         }
 
         // =====================================================================
-        // Shared Exact 0-ULP Warp-Parallel Row-Major Native Dot Evaluator
+        // Shared Exact 0-ULP Warp-Parallel Block-Major Native Dot Evaluator
         // =====================================================================
         /**
          * @brief Evaluate one vocabulary row in exact canonical 1-pass M=1 FP32 order.
          *
-         * All 32 lanes in a warp decode and dot 32 contiguous K-blocks in parallel into
-         * `s_warp_blk[32]` (128 B/warp SMEM -> 0B spills for arbitrary K), then lane 0
-         * accumulates `s_warp_blk[0..chunk_n-1]` in exact ascending `b` / `kb`-split order.
+         * All 32 lanes in a warp decode and dot 32 K-blocks directly from the already-resident
+         * block-major native weights (`shadow.bm_native_*`) into `s_warp_blk[32]`
+         * (128 B/warp SMEM -> 0B spills for arbitrary K), then lane 0 accumulates
+         * `s_warp_blk[0..chunk_n-1]` in exact ascending `b` / `kb`-split order.
          */
         template <bool IsQ8, bool IsCoded>
-        __device__ __forceinline__ float evalRowMajorNativeRowExact(
+        __device__ __forceinline__ float evalBlockMajorNativeRowExact(
             int row,
             const int8_t *__restrict__ d_A_int8,
             const float *__restrict__ d_scales_A,
@@ -419,9 +353,8 @@ namespace llaminar2::cuda
             unsigned cur_split_end = ordered_kpar ? min(bpr, blocks_per_split) : bpr;
             int splits_committed = 0;
 
-            const std::size_t row_blk_base = static_cast<std::size_t>(row) * static_cast<std::size_t>(bpr);
-            const std::size_t row_sb_base =
-                static_cast<std::size_t>(row) * static_cast<std::size_t>(shadow.superblocks_per_row);
+            const std::size_t n_sz = static_cast<std::size_t>(shadow.N);
+            const std::size_t row_sz = static_cast<std::size_t>(row);
 
             for (unsigned b0 = 0u; b0 < bpr; b0 += 32u)
             {
@@ -433,13 +366,13 @@ namespace llaminar2::cuda
                     const int4 al = __ldg(a4);
                     const int4 ah = __ldg(a4 + 1);
                     const float scale_a = __ldg(d_scales_A + b);
-                    const std::size_t rm_idx = row_blk_base + static_cast<std::size_t>(b);
+                    const std::size_t bm_idx = static_cast<std::size_t>(b) * n_sz + row_sz;
 
                     if constexpr (IsQ8)
                     {
-                        const int4 *w4 = reinterpret_cast<const int4 *>(shadow.rm_native_pay + rm_idx * 32u);
-                        const int4 wl = w4[0];
-                        const int4 wh = w4[1];
+                        const int4 *w4 = reinterpret_cast<const int4 *>(shadow.bm_native_pay + bm_idx * 32u);
+                        const int4 wl = __ldg(w4);
+                        const int4 wh = __ldg(w4 + 1);
                         int32_t d0 = __dp4a(al.x, wl.x, 0);
                         d0 = __dp4a(al.y, wl.y, d0);
                         d0 = __dp4a(al.z, wl.z, d0);
@@ -448,29 +381,30 @@ namespace llaminar2::cuda
                         d1 = __dp4a(ah.y, wh.y, d1);
                         d1 = __dp4a(ah.z, wh.z, d1);
                         d1 = __dp4a(ah.w, wh.w, d1);
-                        const float ws = __half2float(__ushort_as_half(shadow.rm_native_pri[rm_idx]));
+                        const float ws = __half2float(__ushort_as_half(__ldg(shadow.bm_native_pri + bm_idx)));
                         c_b = ::llaminar2::device_native_quantised_contract::singleScaleBlock(
                             d0 + d1, ws, scale_a);
                     }
                     else
                     {
-                        const uint2 *p2 = reinterpret_cast<const uint2 *>(shadow.rm_native_pay + rm_idx * 24u);
-                        const uint2 q0 = p2[0];
-                        const uint2 q1 = p2[1];
-                        const uint2 qh = p2[2];
+                        const uint2 *p2 = reinterpret_cast<const uint2 *>(shadow.bm_native_pay + bm_idx * 24u);
+                        const uint2 q0 = __ldg(p2);
+                        const uint2 q1 = __ldg(p2 + 1);
+                        const uint2 qh = __ldg(p2 + 2);
 
                         sb::StagedBlockMetadata meta{};
                         if constexpr (IsCoded)
                         {
-                            const uint16_t code_u16 = shadow.rm_native_pri[rm_idx];
+                            const uint32_t code = sb::loadCode<8>(shadow.bm_native_pri, bm_idx, shadow.code_bit_shift);
                             const uint32_t sb_idx = (b + shadow.superblock_phase) >> 3;
-                            const uint16_t sb_raw = shadow.rm_native_sec[row_sb_base + sb_idx];
-                            meta = sb::decodeSuperblockMetadata<8>(static_cast<uint32_t>(code_u16), sb_raw);
+                            const uint16_t sb_raw = __ldg(
+                                shadow.bm_native_sec + static_cast<std::size_t>(sb_idx) * n_sz + row_sz);
+                            meta = sb::decodeSuperblockMetadata<8>(code, sb_raw);
                         }
                         else
                         {
-                            meta.primary = shadow.rm_native_pri[rm_idx];
-                            meta.secondary = shadow.rm_native_sec[rm_idx];
+                            meta.primary = __ldg(shadow.bm_native_pri + bm_idx);
+                            meta.secondary = __ldg(shadow.bm_native_sec + bm_idx);
                         }
                         const auto ds =
                             ::llaminar2::cuda_native_quantised::native_quantised_dual_scales_rn<8>(
@@ -811,7 +745,7 @@ namespace llaminar2::cuda
             const int row = static_cast<int>(ws.d_control[kLMHeadShadowCtrlSeedLocalIdx]);
             const int safe_row = (row >= 0 && row < shadow.N) ? row : 0;
 
-            const float seed_val = evalRowMajorNativeRowExact<IsQ8, IsCoded>(
+            const float seed_val = evalBlockMajorNativeRowExact<IsQ8, IsCoded>(
                 safe_row, d_A_int8, d_scales_A, shadow, kb, ordered_kpar, s_blk);
 
             if (threadIdx.x == 0u)
@@ -927,6 +861,22 @@ namespace llaminar2::cuda
             __shared__ uint32_t s_is_last;
 
             const int survivor_count = static_cast<int>(ws.d_control[kLMHeadShadowCtrlSurvivorCount]);
+            if (survivor_count == 0)
+            {
+                // Zero survivors (e.g. non-winning TP shard): publish exact Seed 1 pair directly with zero atomics!
+                if (blockIdx.x == 0u && tid == 0u)
+                {
+                    float fv = -FLT_MAX;
+                    int32_t fi = INT_MAX;
+                    const float seed_v = __uint_as_float(ws.d_control[kLMHeadShadowCtrlSeedTauBits]);
+                    const int32_t seed_gid = static_cast<int32_t>(ws.d_control[kLMHeadShadowCtrlSeedGlobalIdx]);
+                    updateBestPair(fv, fi, seed_v, seed_gid);
+                    d_final_pair_out[0] = fv;
+                    d_final_pair_out[1] = __int_as_float(fi);
+                }
+                return;
+            }
+
             float best_v = -FLT_MAX;
             int32_t best_i = INT_MAX;
 
@@ -943,7 +893,7 @@ namespace llaminar2::cuda
             for (int idx = static_cast<int>(global_warp); idx < survivor_count; idx += static_cast<int>(total_warps))
             {
                 const int row = ws.d_survivor_ids[idx];
-                const float val = evalRowMajorNativeRowExact<IsQ8, IsCoded>(
+                const float val = evalBlockMajorNativeRowExact<IsQ8, IsCoded>(
                     row, d_A_int8, d_scales_A, shadow, kb, ordered_kpar, s_blk[warp]);
                 if (lane == 0u)
                     updateBestPair(best_v, best_i, val, vocab_offset + row);
@@ -1052,20 +1002,9 @@ namespace llaminar2::cuda
         if (cudaSetDevice(cuda_device_id) != cudaSuccess)
             return false;
 
-        const auto &hw = llaminar2::cudaHardwareMetadata().at(cuda_device_id);
-        const int num_sms = std::max(1, hw.sm_count);
-
-        const std::size_t total_blocks =
-            static_cast<std::size_t>(dst.N) * static_cast<std::size_t>(dst.blocks_per_row);
-        const unsigned transpose_grid = static_cast<unsigned>(
-            std::min<std::size_t>((total_blocks + 255u) >> 8, static_cast<std::size_t>(num_sms) * 8u));
-        transposeNativeToRowMajorKernel<<<std::max(1u, transpose_grid), 256u, 0u, stream>>>(
-            src_payload, src_meta, dst);
-        if (cudaGetLastError() != cudaSuccess)
-            return false;
-
         const unsigned build_grid = static_cast<unsigned>((dst.N + 3) / 4);
-        buildQ4L2OptShadowAndRadiiKernel<<<std::max(1u, build_grid), 128u, 0u, stream>>>(dst);
+        buildQ4L2OptShadowAndRadiiKernel<<<std::max(1u, build_grid), 128u, 0u, stream>>>(
+            src_payload, src_meta, dst);
         return cudaGetLastError() == cudaSuccess;
     }
 

@@ -51,12 +51,71 @@ namespace llaminar2
     struct LMHeadShadowAdmissionRequest
     {
         std::vector<LMHeadShadowParticipantCharge> participants;
+        /**
+         * True when overlay setup already billed these exact PMA charges onto the
+         * base physical budgets before greedy preferred-tier expert packing so
+         * `draft.admit(...)` seals `CertifiedQ4_0L2Opt` without double-billing.
+         */
+        bool pre_reserved_in_base_plan = false;
 
         [[nodiscard]] bool eligible() const noexcept
         {
             return !participants.empty();
         }
     };
+
+    /**
+     * @return True iff none of @p request's terminal GPU participants appear in @p excluded.
+     *
+     * Used by TieredOverlay pre-reservation to ensure Track 70 shadow VRAM is reserved
+     * ahead of greedy automatic preferred-tier packing only on non-fallback tiers, never
+     * starving mandatory fallback expert coverage.
+     */
+    [[nodiscard]] inline bool lmHeadShadowParticipantsExcludeAllocators(
+        const LMHeadShadowAdmissionRequest &request,
+        std::span<const PhysicalMemoryAllocatorIdentity> excluded) noexcept
+    {
+        if (!request.eligible())
+            return false;
+        for (const auto &p : request.participants)
+        {
+            const PhysicalMemoryAllocatorIdentity id{
+                .world_rank = p.resource.world_rank,
+                .device = p.resource.device,
+            };
+            if (std::find(excluded.begin(), excluded.end(), id) != excluded.end())
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * @return True iff pre-reserving Track 70 shadow VRAM ahead of greedy preferred-tier
+     *         overlay expert packing is net-economical on @p request.
+     *
+     * Economy basis (vs already-coalesced 1-launch fused-argmax):
+     *   - `Q8_0` (`CB = 19`, `1.0625 B/elem` -> `0.5625 B/elem`, `-47%` traffic, `1.75x`
+     *     speedup, `-160..-185 us/hop`) strongly dominates displacing `~1.4..2.3` preferred-tier
+     *     experts/layer across all decode modes (`off`, `f7`, `f15`, `dyn15`).
+     *   - `Q6_K` (`CB = 8`, `0.8125 B/elem` -> `0.5625 B/elem`) already executes via the
+     *     1-launch coalesced Q6_K fused-argmax (`~299 us/hop`), so actively evicting tiny
+     *     low-bit experts (`~5..9 experts/L`) from a preferred GPU tier regresses `M=1` and
+     *     prefill. `Q6_K` still admits Track 70 automatically at zero expert cost whenever
+     *     post-quota headroom fits (standalone GPUs or pinned/headroom-available overlays).
+     */
+    [[nodiscard]] inline bool lmHeadShadowShouldPreReserveAheadOfOverlayExperts(
+        const LMHeadShadowAdmissionRequest &request,
+        std::span<const PhysicalMemoryAllocatorIdentity> fallback_allocators) noexcept
+    {
+        if (!lmHeadShadowParticipantsExcludeAllocators(request, fallback_allocators))
+            return false;
+        for (const auto &p : request.participants)
+        {
+            if (p.native_codebook_id != kLMHeadShadowCodebookQ8_0)
+                return false;
+        }
+        return true;
+    }
 
     /** @brief Immutable BOM selection returned before minting PhysicalMemoryPlanAdmissionCertificate. */
     struct LMHeadShadowAdmissionSelection
@@ -139,8 +198,8 @@ namespace llaminar2
                 return req;
             }
 
-            // Price Q6_K conservatively at PerBlock upper bound (covers both Coded 2100 B/row and PerBlock 2240 B/row);
-            // Q8_0 has identical Coded/PerBlock size (2720 B/row).
+            // Slimmed Track 70 Q4_0_L2opt shadow slab (`qs + ds + radii`, ~171 MiB/GPU at N=124160, K=2560);
+            // sparse Seed1/Pass2 refinement reads directly from already-resident block-major native weights.
             const auto geom = computeLMHeadShadowMemoryGeometry(
                 vocab_local, profile.d_model, cb, /*native_meta_coded=*/false, 0u);
             if (!geom.valid())
@@ -183,6 +242,31 @@ namespace llaminar2
         };
         if (!request.eligible() || !base_plan.fits())
             return out;
+
+        if (request.pre_reserved_in_base_plan)
+        {
+            std::size_t max_bytes = 0u;
+            for (const auto &p : request.participants)
+            {
+                const PhysicalMemoryAllocatorIdentity id{
+                    .world_rank = p.resource.world_rank,
+                    .device = p.resource.device,
+                };
+                const PhysicalMemoryBOM *bom = base_plan.find(id);
+                if (!bom)
+                    return out;
+                if (bom->bytes(PhysicalMemoryOwner::AdditionalModelWeights) < p.shadow_weight_bytes ||
+                    bom->bytes(PhysicalMemoryOwner::ExecutionWorkspace) < p.shadow_workspace_bytes)
+                {
+                    return out;
+                }
+                max_bytes = std::max(max_bytes, p.shadow_weight_bytes + p.shadow_workspace_bytes);
+            }
+            out.policy = LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt;
+            out.physical_plan = base_plan;
+            out.max_per_device_bytes = max_bytes;
+            return out;
+        }
 
         PhysicalMemoryPlanBuilder builder(base_plan);
         std::size_t max_bytes = 0u;

@@ -591,8 +591,8 @@ namespace
             }
             EXPECT_EQ(violations, 0) << "Certified upper bound violated on " << violations << " rows";
 
-            // For Q6_K also cross-check against 1-pass fused shard-local argmax when eligible (num_tiles >= num_sms * 4)
-            if (!is_q8 && N >= 32768)
+            // Cross-check BOTH Q8_0 and Q6_K against 1-pass fused shard-local argmax (0-ULP + repeated replay!)
+            if (N >= 32768)
             {
                 auto *ctr_1pass = static_cast<uint32_t *>(
                     workspace->getBuffer(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION));
@@ -602,7 +602,7 @@ namespace
                 const auto fstatus = cuda_gemm->multiply_m1_fused_shard_local_argmax(
                     &hidden_tensor, &fused_pair, N, K, 0, vocab_offset, nullptr,
                     d_partial_vals.ptr, d_partial_idxs.ptr, partial_cap, ctr_1pass, workspace.get());
-                if (N >= 65536)
+                if (is_q8 || N >= 65536)
                 {
                     EXPECT_EQ(fstatus,
                               llaminar2::cuda::CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus::FusedLaunched);
@@ -615,7 +615,26 @@ namespace
                                 "D2H fused 1pass");
                     requireCUDA(cudaStreamSynchronize(stream.stream), "sync fused 1pass");
                     EXPECT_TRUE(pairBitEqual(got_1, decodePair(fp_h)))
-                        << "Q6_K shadow screen must be 0-ULP identical to multiply_m1_fused_shard_local_argmax";
+                        << (is_q8 ? "Q8_0" : "Q6_K")
+                        << " shadow screen must be 0-ULP identical to multiply_m1_fused_shard_local_argmax";
+
+                    // Second replay without re-zeroing counter proves self-resetting completion_counter!
+                    const auto fstatus2 = cuda_gemm->multiply_m1_fused_shard_local_argmax(
+                        &hidden_tensor, &fused_pair, N, K, 0, vocab_offset, nullptr,
+                        d_partial_vals.ptr, d_partial_idxs.ptr, partial_cap, ctr_1pass, workspace.get());
+                    EXPECT_EQ(fstatus2,
+                              llaminar2::cuda::CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus::FusedLaunched);
+                    std::vector<float> fp_h2(2, 0.0f);
+                    uint32_t ctr_after = 0xDEADBEEFu;
+                    requireCUDA(cudaMemcpyAsync(fp_h2.data(), fused_pair.gpu_data_ptr(),
+                                                2u * sizeof(float), cudaMemcpyDeviceToHost, stream.stream),
+                                "D2H fused 1pass #2");
+                    requireCUDA(cudaMemcpyAsync(&ctr_after, ctr_1pass, sizeof(uint32_t),
+                                                cudaMemcpyDeviceToHost, stream.stream),
+                                "D2H ctr_after");
+                    requireCUDA(cudaStreamSynchronize(stream.stream), "sync fused 1pass #2");
+                    EXPECT_EQ(ctr_after, 0u) << "Fused argmax completion_counter must self-reset to 0";
+                    EXPECT_TRUE(pairBitEqual(oracle, decodePair(fp_h2)));
                 }
             }
         }
@@ -762,7 +781,7 @@ namespace
             requireCUDA(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
             const double shadow_us = (static_cast<double>(ms) * 1000.0) / static_cast<double>(kIters);
 
-            // Capture matched 1-pass baseline graph on same stream for apples-to-apples comparison
+            // Capture matched 1-pass fused-argmax graph on same stream for apples-to-apples comparison
             double baseline_us = 0.0;
             CUDAGraphCapture base_graph(stream.stream, dev_id);
             {
@@ -771,9 +790,9 @@ namespace
                 requireCUDA(cudaMemsetAsync(ctr_1pass, 0, sizeof(uint32_t), stream.stream), "zero base ctr");
                 TransferEngine::requireDeviceInput(&hidden_tensor, device, stream.stream);
                 requireCUDA(cudaStreamSynchronize(stream.stream), "sync base ctr");
-                ScopedBackendGraphCapture rec(base_graph, "track70 1pass baseline");
+                ScopedBackendGraphCapture rec(base_graph, "track70 1pass fused argmax baseline");
                 ASSERT_TRUE(rec.begin());
-                if (!is_q8 && N >= 65536)
+                if (is_q8 || N >= 65536)
                 {
                     EXPECT_EQ(cuda_gemm->multiply_m1_fused_shard_local_argmax(
                                   &hidden_tensor, &final_pair, N, K, 0, vocab_offset, nullptr,
@@ -806,7 +825,7 @@ namespace
                       << " slab=" << (static_cast<double>(geom.total_device_bytes) / (1024.0 * 1024.0)) << " MiB"
                       << " surv=" << ctrl[kLMHeadShadowCtrlSurvivorCount] << "/" << N
                       << " shadow_captured_us=" << shadow_us
-                      << " baseline_1pass_us=" << baseline_us
+                      << " fused_1pass_us=" << baseline_us
                       << " speedup=" << (baseline_us / shadow_us) << "x\n";
             (void)cudaEventDestroy(ev0);
             (void)cudaEventDestroy(ev1);
@@ -931,6 +950,93 @@ namespace
             const auto ctrl = d_ctrl.download(stream.stream);
             EXPECT_EQ(ctrl[kLMHeadShadowCtrlPass1RetireCtr], 0u);
             EXPECT_EQ(ctrl[kLMHeadShadowCtrlPass2RetireCtr], 0u);
+        }
+    }
+
+    TEST(Test__CUDALMHeadShadowScreenReplay, Q8FusedCoalescedArgmaxOddNTieBreakAndCapturedReplay)
+    {
+        const int dev_id = selectVisibleCUDA0();
+        const DeviceId device = DeviceId::cuda(dev_id);
+        ScopedCUDAStream stream;
+
+        // Odd N >= 32768 exercises partial 128-col tail & tie at the final odd column.
+        const int N = 32771;
+        const int K = 2560;
+        const int vocab_offset = 124160;
+        const int tie_lo = 137;
+        const int tie_hi = N - 1;
+        const auto query_dir = makeQueryVector(K, 909u, 145.0f);
+
+        auto host_weight = makeSyntheticLMHeadTensor(
+            /*is_q8=*/true, N, K, 99u, tie_lo, tie_hi, /*planted_winner_row=*/-1, query_dir);
+        auto prepared = makeGpuPreparedGemm(
+            host_weight.get(), device, "t70_q8_fused_odd_tie", ModelContextId{7021u});
+        auto *cuda_gemm = dynamic_cast<llaminar2::cuda::CUDAQuantisedGemmKernel *>(prepared.kernel);
+        ASSERT_NE(cuda_gemm, nullptr);
+        cuda_gemm->setGPUStream(stream.stream);
+
+        auto workspace = makeLMHeadWorkspace(device, N, K, prepared.kernel);
+        cuda_gemm->bindWorkspace(workspace.get());
+
+        DeviceBuf<float> d_pv(1024);
+        DeviceBuf<int32_t> d_pi(1024);
+        auto *ctr = static_cast<uint32_t *>(
+            workspace->getBuffer(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION));
+        requireCUDA(cudaMemsetAsync(ctr, 0, sizeof(uint32_t), stream.stream), "zero ctr");
+
+        FP32Tensor hidden(std::vector<size_t>{1u, static_cast<size_t>(K)});
+        FP32Tensor logits_1p(std::vector<size_t>{1u, static_cast<size_t>(N)});
+        FP32Tensor fused_pair(std::vector<size_t>{1u, 2u});
+        ASSERT_TRUE(hidden.allocateOnDevice(device, stream.stream));
+        ASSERT_TRUE(logits_1p.allocateOnDevice(device, stream.stream));
+        ASSERT_TRUE(fused_pair.allocateOnDevice(device, stream.stream));
+        requireCUDA(cudaMemcpyAsync(hidden.gpu_data_ptr(), query_dir.data(),
+                                    static_cast<size_t>(K) * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream.stream),
+                    "H2D hidden");
+        TransferEngine::instance().publishDeviceWrite(&hidden, device, stream.stream);
+        TransferEngine::requireDeviceInput(&hidden, device, stream.stream);
+        requireCUDA(cudaStreamSynchronize(stream.stream), "pre-oracle sync");
+
+        ASSERT_TRUE(cuda_gemm->multiply_tensor(
+            &hidden, &logits_1p, 1, N, K, true, 1.0f, 0.0f, nullptr, nullptr, dev_id, workspace.get(), 0));
+        std::vector<float> exact(static_cast<std::size_t>(N));
+        requireCUDA(cudaMemcpyAsync(exact.data(), logits_1p.gpu_data_ptr(),
+                                    static_cast<size_t>(N) * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream.stream),
+                    "D2H exact");
+        requireCUDA(cudaStreamSynchronize(stream.stream), "oracle sync");
+        ASSERT_EQ(exact[static_cast<std::size_t>(tie_lo)], exact[static_cast<std::size_t>(tie_hi)]);
+        const ArgmaxPair oracle = hostExactArgmax(exact, vocab_offset);
+        ASSERT_EQ(oracle.global_id, vocab_offset + tie_lo);
+
+        CUDAGraphCapture graph(stream.stream, dev_id);
+        {
+            ScopedBackendGraphCapture rec(graph, "q8 fused coalesced argmax odd-N");
+            ASSERT_TRUE(rec.begin());
+            const auto st = cuda_gemm->multiply_m1_fused_shard_local_argmax(
+                &hidden, &fused_pair, N, K, 0, vocab_offset, nullptr,
+                d_pv.ptr, d_pi.ptr, 1024, ctr, workspace.get());
+            EXPECT_EQ(st, llaminar2::cuda::CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus::FusedLaunched);
+            rec.finish();
+            ASSERT_TRUE(graph.instantiate());
+        }
+
+        // 5 consecutive captured graph replays verify 0-ULP tie-break + self-resetting completion counter
+        for (int rep = 0; rep < 5; ++rep)
+        {
+            ASSERT_TRUE(graph.launch());
+            std::vector<float> got_h(2, 0.0f);
+            uint32_t ctr_h = 0xDEADBEEFu;
+            requireCUDA(cudaMemcpyAsync(got_h.data(), fused_pair.gpu_data_ptr(),
+                                        2u * sizeof(float), cudaMemcpyDeviceToHost, stream.stream),
+                        "D2H got");
+            requireCUDA(cudaMemcpyAsync(&ctr_h, ctr, sizeof(uint32_t),
+                                        cudaMemcpyDeviceToHost, stream.stream),
+                        "D2H ctr");
+            requireCUDA(cudaStreamSynchronize(stream.stream), "sync replay");
+            EXPECT_EQ(ctr_h, 0u) << "rep=" << rep;
+            EXPECT_TRUE(pairBitEqual(decodePair(got_h), oracle)) << "rep=" << rep;
         }
     }
 

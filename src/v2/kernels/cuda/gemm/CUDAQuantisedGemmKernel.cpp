@@ -215,7 +215,7 @@ namespace llaminar2
                 int *uses_ordered_reducer,
                 int *k_partitions);
 
-            int cudaNativeQuantisedGemv_m1_q6k_fused_shard_local_argmax_fp32(
+            int cudaNativeQuantisedGemv_m1_fused_shard_local_argmax_fp32(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,
                 ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
@@ -4705,7 +4705,7 @@ namespace llaminar2
                 countedVerifierRows(1) ||
                 explicitSmallMVerifierScopeActive() ||
                 !impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
-                impl_->native_codebook_id != 8u ||
+                (impl_->native_codebook_id != 8u && impl_->native_codebook_id != 19u) ||
                 !canUseNativeQuantisedBlockwise(impl_.get(), 1, k) ||
                 n < 32768 || k < 2048 || (k & 31) != 0)
             {
@@ -4748,7 +4748,7 @@ namespace llaminar2
                 impl_->native_source_identity.present
                     ? canonicalDeviceVnniCodebookId(impl_->native_source_identity.codebook_id)
                     : impl_->native_codebook_id;
-            const int launch_rc = cudaNativeQuantisedGemv_m1_q6k_fused_shard_local_argmax_fp32(
+            const int launch_rc = cudaNativeQuantisedGemv_m1_fused_shard_local_argmax_fp32(
                 d_A_int8,
                 impl_->d_weights_native_quantised,
                 impl_->nativeMetadataPlanes(),
@@ -4773,8 +4773,13 @@ namespace llaminar2
             if (launch_rc == 0)
                 return FusedShardLocalArgmaxStatus::GeneralRequired;
 
-            LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Fused Q6_K argmax launch failed");
+            LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Fused Q6_K/Q8_0 argmax launch failed");
             return FusedShardLocalArgmaxStatus::Error;
+        }
+
+        uint8_t CUDAQuantisedGemmKernel::nativeCodebookId() const noexcept
+        {
+            return impl_ ? impl_->native_codebook_id : 0u;
         }
 
         std::optional<LMHeadShadowSourceDescriptor>
@@ -4802,6 +4807,9 @@ namespace llaminar2
             desc.native_meta_coded = planes.coded();
             desc.superblock_phase = planes.superblock_phase;
             desc.code_bit_shift = planes.code_bit_shift;
+            desc.bm_native_pay = impl_->d_weights_native_quantised;
+            desc.bm_native_pri = planes.primary;
+            desc.bm_native_sec = static_cast<const std::uint16_t *>(planes.secondary);
 
             if (desc.native_codebook_id == kLMHeadShadowCodebookQ6_K && !planes.secondary)
                 return std::nullopt;

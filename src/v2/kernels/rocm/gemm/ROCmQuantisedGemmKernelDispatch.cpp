@@ -3156,6 +3156,9 @@ namespace llaminar2
             desc.native_meta_coded = planes.coded();
             desc.superblock_phase = planes.superblock_phase;
             desc.code_bit_shift = planes.code_bit_shift;
+            desc.bm_native_pay = impl_->d_weights_native_quantised;
+            desc.bm_native_pri = static_cast<const std::uint16_t *>(planes.primary);
+            desc.bm_native_sec = static_cast<const std::uint16_t *>(planes.secondary);
             if (!desc.eligible())
                 return std::nullopt;
             return desc;

@@ -416,6 +416,327 @@ __global__ __launch_bounds__(128, 6) void nativeQuantisedGemvDirectPublishQ6M1Co
     (void)partial_vals; (void)partial_idxs; (void)completion_counter; (void)out_pairs;
 #endif
 }
+
+/**
+ * @brief 1-launch fused Q8_0 (`CB = 19`) M=1 coalesced LMHead + shard-local argmax -> `(best_val, __int_as_float(global_idx))`.
+ *
+ * Uses zero weight SMEM and zero inner-loop `__syncwarp()` via 2-lane-pair coalesced 16B streaming loads
+ * (`ld.global.cs.v4.u32`, 512 B contiguous per warp per column group = 100% 32B/128B sector efficiency),
+ * 2 columns per lane-pair (128 columns/CTA, 2x activation reuse & memory ILP), 1-block-ahead register
+ * prefetch, and exact canonical FP32 accumulation (both `OrderedKpar = false` WIDE/DIRECT and
+ * `OrderedKpar = true` KPAR reduction trees -> strict 0-ULP bit-identity to canonical 1-pass Q8_0 GEMV).
+ * Self-resets `completion_counter` on the last retiring CTA for capture-safe infinite graph replay.
+ */
+template <bool OrderedKpar>
+__global__ __launch_bounds__(128, 6) void nativeQuantisedGemvDirectPublishQ8M1CoalescedFusedArgmax(
+    const int8_t *__restrict__ d_A_int8,
+    const uint8_t *__restrict__ d_payload,
+    const uint16_t *__restrict__ d_scales,
+    const float *__restrict__ d_scales_A,
+    int N,
+    int K,
+    int kb,
+    int vocab_offset,
+    float *__restrict__ partial_vals,
+    int32_t *__restrict__ partial_idxs,
+    uint32_t *__restrict__ completion_counter,
+    float *__restrict__ out_pairs)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned pair = lane >> 1;
+    const unsigned half = lane & 1u;
+    const unsigned n = static_cast<unsigned>(N);
+    const unsigned num_tiles = (n + 127u) >> 7;
+    const unsigned blocks_per_row = static_cast<unsigned>(K >> 5);
+    const unsigned blocks_per_split = OrderedKpar
+        ? ((blocks_per_row + static_cast<unsigned>(kb) - 1u) / static_cast<unsigned>(kb))
+        : blocks_per_row;
+
+    __shared__ float s_warp_v[4];
+    __shared__ int32_t s_warp_i[4];
+    __shared__ uint32_t s_is_last;
+
+    auto ld_cs_i4 = [](const int4 *ptr) __attribute__((always_inline)) -> int4 {
+        int4 v;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(ptr));
+        return v;
+    };
+    auto ld_cs_u16 = [](const uint16_t *ptr) __attribute__((always_inline)) -> uint16_t {
+        uint16_t v;
+        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+        return v;
+    };
+
+    float best_val = -FLT_MAX;
+    int32_t best_idx = INT_MAX;
+
+    auto update_best = [&](float v, int32_t idx) __attribute__((always_inline)) {
+        if (v > best_val || (v == best_val && idx < best_idx))
+        {
+            best_val = v;
+            best_idx = idx;
+        }
+    };
+
+#pragma unroll 1
+    for (unsigned tile = blockIdx.x; tile < num_tiles; tile += gridDim.x)
+    {
+        const unsigned col_base32 = tile * 128u + warp * 32u;
+        const unsigned col0 = col_base32 + pair;
+        const unsigned col1 = col_base32 + 16u + pair;
+        const bool valid0 = (col0 < n);
+        const bool valid1 = (col1 < n);
+
+        auto prefetch_blk = [&](unsigned blk, int4 &w0, int4 &w1, uint16_t &s0, uint16_t &s1)
+            __attribute__((always_inline)) {
+            const std::size_t row_off = static_cast<std::size_t>(blk) * n;
+            if (valid0)
+            {
+                const std::size_t elem0 = row_off + col0;
+                w0 = ld_cs_i4(reinterpret_cast<const int4 *>(d_payload + elem0 * 32u + half * 16u));
+                if (half == 0u)
+                    s0 = ld_cs_u16(d_scales + elem0);
+            }
+            if (valid1)
+            {
+                const std::size_t elem1 = row_off + col1;
+                w1 = ld_cs_i4(reinterpret_cast<const int4 *>(d_payload + elem1 * 32u + half * 16u));
+                if (half == 0u)
+                    s1 = ld_cs_u16(d_scales + elem1);
+            }
+        };
+
+        int4 cur_w0{}, cur_w1{};
+        uint16_t cur_s0 = 0u, cur_s1 = 0u;
+        if (blocks_per_row > 0u)
+            prefetch_blk(0u, cur_w0, cur_w1, cur_s0, cur_s1);
+
+        float tot0 = 0.0f;
+        float tot1 = 0.0f;
+
+        if constexpr (OrderedKpar)
+        {
+            unsigned b = 0u;
+#pragma unroll 1
+            for (int split_index = 0; split_index < kb; ++split_index)
+            {
+                const unsigned b_end = min(blocks_per_row, static_cast<unsigned>(split_index + 1) * blocks_per_split);
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+#pragma unroll 1
+                for (; b < b_end; ++b)
+                {
+                    int4 next_w0{}, next_w1{};
+                    uint16_t next_s0 = 0u, next_s1 = 0u;
+                    const unsigned b_next = b + 1u;
+                    if (b_next < blocks_per_row)
+                        prefetch_blk(b_next, next_w0, next_w1, next_s0, next_s1);
+
+                    const int4 a4 = __ldg(reinterpret_cast<const int4 *>(d_A_int8 + b * 32u) + half);
+                    const float scale_a = __ldg(d_scales_A + b);
+
+                    int32_t dot0 = 0;
+                    if (valid0)
+                    {
+                        dot0 = __dp4a(a4.x, cur_w0.x, 0);
+                        dot0 = __dp4a(a4.y, cur_w0.y, dot0);
+                        dot0 = __dp4a(a4.z, cur_w0.z, dot0);
+                        dot0 = __dp4a(a4.w, cur_w0.w, dot0);
+                    }
+                    int32_t dot1 = 0;
+                    if (valid1)
+                    {
+                        dot1 = __dp4a(a4.x, cur_w1.x, 0);
+                        dot1 = __dp4a(a4.y, cur_w1.y, dot1);
+                        dot1 = __dp4a(a4.z, cur_w1.z, dot1);
+                        dot1 = __dp4a(a4.w, cur_w1.w, dot1);
+                    }
+                    const int32_t peer0 = __shfl_xor_sync(0xffffffffu, dot0, 1);
+                    const int32_t peer1 = __shfl_xor_sync(0xffffffffu, dot1, 1);
+                    if (half == 0u)
+                    {
+                        if (valid0)
+                        {
+                            const float ws0 = __half2float(__ushort_as_half(cur_s0));
+                            acc0 = __fadd_rn(acc0,
+                                ::llaminar2::device_native_quantised_contract::singleScaleBlock(dot0 + peer0, ws0, scale_a));
+                        }
+                        if (valid1)
+                        {
+                            const float ws1 = __half2float(__ushort_as_half(cur_s1));
+                            acc1 = __fadd_rn(acc1,
+                                ::llaminar2::device_native_quantised_contract::singleScaleBlock(dot1 + peer1, ws1, scale_a));
+                        }
+                    }
+                    cur_w0 = next_w0;
+                    cur_w1 = next_w1;
+                    cur_s0 = next_s0;
+                    cur_s1 = next_s1;
+                }
+                if (half == 0u)
+                {
+                    tot0 = __fadd_rn(tot0, __fmul_rn(1.0f, acc0));
+                    tot1 = __fadd_rn(tot1, __fmul_rn(1.0f, acc1));
+                }
+            }
+        }
+        else
+        {
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+#pragma unroll 1
+            for (unsigned b = 0u; b < blocks_per_row; ++b)
+            {
+                int4 next_w0{}, next_w1{};
+                uint16_t next_s0 = 0u, next_s1 = 0u;
+                const unsigned b_next = b + 1u;
+                if (b_next < blocks_per_row)
+                    prefetch_blk(b_next, next_w0, next_w1, next_s0, next_s1);
+
+                const int4 a4 = __ldg(reinterpret_cast<const int4 *>(d_A_int8 + b * 32u) + half);
+                const float scale_a = __ldg(d_scales_A + b);
+
+                int32_t dot0 = 0;
+                if (valid0)
+                {
+                    dot0 = __dp4a(a4.x, cur_w0.x, 0);
+                    dot0 = __dp4a(a4.y, cur_w0.y, dot0);
+                    dot0 = __dp4a(a4.z, cur_w0.z, dot0);
+                    dot0 = __dp4a(a4.w, cur_w0.w, dot0);
+                }
+                int32_t dot1 = 0;
+                if (valid1)
+                {
+                    dot1 = __dp4a(a4.x, cur_w1.x, 0);
+                    dot1 = __dp4a(a4.y, cur_w1.y, dot1);
+                    dot1 = __dp4a(a4.z, cur_w1.z, dot1);
+                    dot1 = __dp4a(a4.w, cur_w1.w, dot1);
+                }
+                const int32_t peer0 = __shfl_xor_sync(0xffffffffu, dot0, 1);
+                const int32_t peer1 = __shfl_xor_sync(0xffffffffu, dot1, 1);
+                if (half == 0u)
+                {
+                    if (valid0)
+                    {
+                        const float ws0 = __half2float(__ushort_as_half(cur_s0));
+                        acc0 = __fadd_rn(acc0,
+                            ::llaminar2::device_native_quantised_contract::singleScaleBlock(dot0 + peer0, ws0, scale_a));
+                    }
+                    if (valid1)
+                    {
+                        const float ws1 = __half2float(__ushort_as_half(cur_s1));
+                        acc1 = __fadd_rn(acc1,
+                            ::llaminar2::device_native_quantised_contract::singleScaleBlock(dot1 + peer1, ws1, scale_a));
+                    }
+                }
+                cur_w0 = next_w0;
+                cur_w1 = next_w1;
+                cur_s0 = next_s0;
+                cur_s1 = next_s1;
+            }
+            if (half == 0u)
+            {
+                tot0 = __fmul_rn(1.0f, acc0);
+                tot1 = __fmul_rn(1.0f, acc1);
+            }
+        }
+
+        if (half == 0u)
+        {
+            if (valid0)
+                update_best(tot0, vocab_offset + static_cast<int32_t>(col0));
+            if (valid1)
+                update_best(tot1, vocab_offset + static_cast<int32_t>(col1));
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+    {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_val, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_idx, off);
+        if (ov > best_val || (ov == best_val && oi < best_idx))
+        {
+            best_val = ov;
+            best_idx = oi;
+        }
+    }
+    if (lane == 0u)
+    {
+        s_warp_v[warp] = best_val;
+        s_warp_i[warp] = best_idx;
+    }
+    __syncthreads();
+
+    if (tid == 0u)
+    {
+        float bv = s_warp_v[0];
+        int32_t bi = s_warp_i[0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w)
+        {
+            const float ov = s_warp_v[w];
+            const int32_t oi = s_warp_i[w];
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        partial_vals[blockIdx.x] = bv;
+        partial_idxs[blockIdx.x] = bi;
+        __threadfence();
+        const uint32_t arrived = atomicAdd(completion_counter, 1u) + 1u;
+        s_is_last = (arrived == gridDim.x) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (s_is_last != 0u)
+    {
+        float fv = -FLT_MAX;
+        int32_t fi = INT_MAX;
+        for (unsigned i = tid; i < gridDim.x; i += 128u)
+        {
+            const float v = __ldcg(partial_vals + i);
+            const int32_t idx = __ldcg(partial_idxs + i);
+            if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            const float ov = __shfl_xor_sync(0xffffffffu, fv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, fi, off);
+            if (ov > fv || (ov == fv && oi < fi)) { fv = ov; fi = oi; }
+        }
+        if (lane == 0u)
+        {
+            s_warp_v[warp] = fv;
+            s_warp_i[warp] = fi;
+        }
+        __syncthreads();
+        if (tid == 0u)
+        {
+            float gv = s_warp_v[0];
+            int32_t gi = s_warp_i[0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w)
+            {
+                const float ov = s_warp_v[w];
+                const int32_t oi = s_warp_i[w];
+                if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+            }
+            out_pairs[0] = gv;
+            out_pairs[1] = __int_as_float(gi);
+            *completion_counter = 0u;
+        }
+    }
+#else
+    (void)d_A_int8; (void)d_payload; (void)d_scales; (void)d_scales_A;
+    (void)N; (void)K; (void)kb; (void)vocab_offset;
+    (void)partial_vals; (void)partial_idxs; (void)completion_counter; (void)out_pairs;
+#endif
+}
 } // namespace
 
 extern "C"
@@ -922,10 +1243,10 @@ int cudaNativeQuantisedGemvTuned_getSerialPartitionN()
 }
 
 /**
- * @brief Launch 1-kernel fused wide Q6_K M=1 LMHead + shard-local argmax -> `(best_val, __int_as_float(global_idx))`.
+ * @brief Launch 1-kernel fused wide Q6_K (`CB = 8`) or Q8_0 (`CB = 19`) M=1 LMHead + shard-local argmax -> `(best_val, __int_as_float(global_idx))`.
  * @return 1 if fused kernel launched, 0 if shape/codebook requires general two-stage path, -1 on CUDA error.
  */
-int cudaNativeQuantisedGemv_m1_q6k_fused_shard_local_argmax_fp32(
+int cudaNativeQuantisedGemv_m1_fused_shard_local_argmax_fp32(
     const int8_t *d_A_int8,
     const uint8_t *d_payload,
     ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
@@ -951,12 +1272,16 @@ int cudaNativeQuantisedGemv_m1_q6k_fused_shard_local_argmax_fp32(
     {
         return -1;
     }
-    if (codebook_id != 8u || N < 32768 || K < 2048 || (K & 31) != 0 ||
+    const bool is_q6 = (codebook_id == 8u);
+    const bool is_q8 = (codebook_id == 19u);
+    if ((!is_q6 && !is_q8) || N < 32768 || K < 2048 || (K & 31) != 0 ||
         cudaNativeQuantisedGemvSweep_isActive() ||
         cudaNativeQuantisedGemvTuned_getSerialPartitionN() != 0)
     {
         return 0;
     }
+    if (is_q8 && ((reinterpret_cast<uintptr_t>(d_payload) & 15u) != 0u))
+        return 0;
 
     const auto &hw = llaminar2::cudaHardwareMetadata().at(cuda_device_id);
     const int num_sms = std::max(1, hw.sm_count);
@@ -964,23 +1289,49 @@ int cudaNativeQuantisedGemv_m1_q6k_fused_shard_local_argmax_fp32(
     int ordered_kpar = 0;
     if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
             arithmetic_policy_codebook_id, N, K, num_sms, &ordered_kpar, &kb_capped) ||
-        kb_capped <= 0 || ordered_kpar == 0)
+        kb_capped <= 0)
     {
         return 0;
     }
 
     const int num_tiles = (N + 127) / 128;
-    if (static_cast<size_t>(num_tiles) < static_cast<size_t>(num_sms) * 4u)
-        return 0;
+    if (is_q6)
+    {
+        if (ordered_kpar == 0 || static_cast<size_t>(num_tiles) < static_cast<size_t>(num_sms) * 4u)
+            return 0;
+        const int grid_x = std::min(num_tiles, partial_capacity);
+        if (cudaSetDevice(cuda_device_id) != cudaSuccess)
+            return -1;
+        nativeQuantisedGemvDirectPublishQ6M1CoalescedFusedArgmax<<<
+            static_cast<unsigned>(grid_x), 128u, 0u, stream>>>(
+            d_A_int8, d_payload, d_meta, d_scales_A,
+            N, K, kb_capped, vocab_offset,
+            partial_vals, partial_idxs, completion_counter, out_pairs);
+        return (cudaGetLastError() == cudaSuccess) ? 1 : -1;
+    }
 
-    const int grid_x = std::min(num_tiles, partial_capacity);
+    if (static_cast<size_t>(num_tiles) < static_cast<size_t>(num_sms))
+        return 0;
+    const int grid_x = std::min(num_tiles, std::min(num_sms * 6, partial_capacity));
     if (cudaSetDevice(cuda_device_id) != cudaSuccess)
         return -1;
-    nativeQuantisedGemvDirectPublishQ6M1CoalescedFusedArgmax<<<
-        static_cast<unsigned>(grid_x), 128u, 0u, stream>>>(
-        d_A_int8, d_payload, d_meta, d_scales_A,
-        N, K, kb_capped, vocab_offset,
-        partial_vals, partial_idxs, completion_counter, out_pairs);
+    const auto *d_scales = static_cast<const uint16_t *>(d_meta.primary);
+    if (ordered_kpar != 0)
+    {
+        nativeQuantisedGemvDirectPublishQ8M1CoalescedFusedArgmax<true><<<
+            static_cast<unsigned>(grid_x), 128u, 0u, stream>>>(
+            d_A_int8, d_payload, d_scales, d_scales_A,
+            N, K, kb_capped, vocab_offset,
+            partial_vals, partial_idxs, completion_counter, out_pairs);
+    }
+    else
+    {
+        nativeQuantisedGemvDirectPublishQ8M1CoalescedFusedArgmax<false><<<
+            static_cast<unsigned>(grid_x), 128u, 0u, stream>>>(
+            d_A_int8, d_payload, d_scales, d_scales_A,
+            N, K, 1, vocab_offset,
+            partial_vals, partial_idxs, completion_counter, out_pairs);
+    }
     return (cudaGetLastError() == cudaSuccess) ? 1 : -1;
 }
 } // extern "C"

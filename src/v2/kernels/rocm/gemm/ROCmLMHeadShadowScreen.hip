@@ -212,7 +212,6 @@ namespace
         const int blocks = dst.blocks_per_row;
         const std::size_t col_sz = static_cast<std::size_t>(col);
         const std::size_t n_sz = static_cast<std::size_t>(N);
-        const std::size_t b_sz = static_cast<std::size_t>(blocks);
         const std::uint32_t sb_phase = dst.superblock_phase;
 
         double e2 = 0.0;
@@ -245,7 +244,6 @@ namespace
         for (int b = 0; b < blocks; ++b)
         {
             const std::size_t bm_idx = static_cast<std::size_t>(b) * n_sz + col_sz;
-            const std::size_t rm_idx = col_sz * b_sz + static_cast<std::size_t>(b);
 
             int4 q8_w0{}, q8_w1{};
             std::uint32_t q6_ql0 = 0u, q6_ql1 = 0u, q6_ql2 = 0u, q6_ql3 = 0u, q6_qh0 = 0u, q6_qh1 = 0u;
@@ -260,11 +258,6 @@ namespace
                 const std::uint16_t s_u16 = static_cast<const std::uint16_t *>(bm_meta.primary)[bm_idx];
                 ws_lo = shadowHalfToFloat(s_u16);
                 ws_hi = ws_lo;
-
-                auto *dst_p = reinterpret_cast<int4 *>(dst.rm_native_pay + rm_idx * 32u);
-                dst_p[0] = q8_w0;
-                dst_p[1] = q8_w1;
-                dst.rm_native_pri[rm_idx] = s_u16;
             }
             else
             {
@@ -276,14 +269,6 @@ namespace
                 q6_qh0 = src_p[4];
                 q6_qh1 = src_p[5];
 
-                auto *dst_p = reinterpret_cast<std::uint32_t *>(dst.rm_native_pay + rm_idx * 24u);
-                dst_p[0] = q6_ql0;
-                dst_p[1] = q6_ql1;
-                dst_p[2] = q6_ql2;
-                dst_p[3] = q6_ql3;
-                dst_p[4] = q6_qh0;
-                dst_p[5] = q6_qh1;
-
                 std::uint16_t d_word = 0u;
                 std::uint16_t sc_word = 0u;
                 if constexpr (Coded)
@@ -294,17 +279,13 @@ namespace
                     {
                         cached_sb = sb;
                         cached_sb_d = static_cast<const std::uint16_t *>(bm_meta.secondary)[static_cast<std::size_t>(sb) * n_sz + col_sz];
-                        dst.rm_native_sec[col_sz * static_cast<std::size_t>(dst.superblocks_per_row) + sb] = cached_sb_d;
                     }
                     d_word = cached_sb_d;
-                    dst.rm_native_pri[rm_idx] = sc_word;
                 }
                 else
                 {
                     d_word = static_cast<const std::uint16_t *>(bm_meta.primary)[bm_idx];
                     sc_word = static_cast<const std::uint16_t *>(bm_meta.secondary)[bm_idx];
-                    dst.rm_native_pri[rm_idx] = d_word;
-                    dst.rm_native_sec[rm_idx] = sc_word;
                 }
                 const auto ds = rocm_native_quantised_load_dual_weight_scales<8>(d_word, sc_word);
                 ws_lo = ds.low;
@@ -424,7 +405,8 @@ namespace
     {
         const int blocks = shadow.blocks_per_row;
         const int per = (blocks + partitions - 1) / partitions;
-        const std::size_t row_base_blk = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks);
+        const std::size_t n_sz = static_cast<std::size_t>(shadow.N);
+        const std::size_t row_sz = static_cast<std::size_t>(row);
         const int4 *a4_src = reinterpret_cast<const int4 *>(A);
 
         float tot = 0.0f;
@@ -439,14 +421,14 @@ namespace
             float blk_term = 0.0f;
             if (b < blocks)
             {
-                const std::size_t rm_idx = row_base_blk + static_cast<std::size_t>(b);
+                const std::size_t bm_idx = static_cast<std::size_t>(b) * n_sz + row_sz;
                 const int4 alo = a4_src[b << 1];
                 const int4 ahi = a4_src[(b << 1) + 1];
                 const float as = block_scales[b];
 
                 if constexpr (!IsQ6K)
                 {
-                    const auto *wp = reinterpret_cast<const int4 *>(shadow.rm_native_pay + rm_idx * 32u);
+                    const auto *wp = reinterpret_cast<const int4 *>(shadow.bm_native_pay + bm_idx * 32u);
                     const int4 w0 = wp[0];
                     const int4 w1 = wp[1];
                     int32_t d = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, w0.x, 0);
@@ -458,12 +440,12 @@ namespace
                     d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, w1.z, d);
                     d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, w1.w, d);
                     const float ws = rocm_native_quantised_load_single_weight_scale<19>(
-                        shadow.rm_native_pri[rm_idx], 0u);
+                        shadow.bm_native_pri[bm_idx], 0u);
                     blk_term = llaminar2::device_native_quantised_contract::singleScaleBlock(d, ws, as);
                 }
                 else
                 {
-                    const auto *wp = reinterpret_cast<const std::uint32_t *>(shadow.rm_native_pay + rm_idx * 24u);
+                    const auto *wp = reinterpret_cast<const std::uint32_t *>(shadow.bm_native_pay + bm_idx * 24u);
                     const std::uint32_t ql0 = wp[0];
                     const std::uint32_t ql1 = wp[1];
                     const std::uint32_t ql2 = wp[2];
@@ -493,16 +475,14 @@ namespace
                     std::uint16_t sc_word = 0u;
                     if constexpr (Coded)
                     {
-                        sc_word = shadow.rm_native_pri[rm_idx];
+                        sc_word = shadow.bm_native_pri[bm_idx];
                         const std::uint32_t sb = (static_cast<std::uint32_t>(b) + shadow.superblock_phase) >> 3;
-                        d_word = shadow.rm_native_sec[static_cast<std::size_t>(row) *
-                                                          static_cast<std::size_t>(shadow.superblocks_per_row) +
-                                                      sb];
+                        d_word = shadow.bm_native_sec[static_cast<std::size_t>(sb) * n_sz + row_sz];
                     }
                     else
                     {
-                        d_word = shadow.rm_native_pri[rm_idx];
-                        sc_word = shadow.rm_native_sec[rm_idx];
+                        d_word = shadow.bm_native_pri[bm_idx];
+                        sc_word = shadow.bm_native_sec[bm_idx];
                     }
                     const auto ws = rocm_native_quantised_load_dual_weight_scales<8>(d_word, sc_word);
                     blk_term = llaminar2::device_native_quantised_contract::dualScaleBlock(

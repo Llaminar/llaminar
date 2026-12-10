@@ -297,13 +297,13 @@ namespace llaminar2
             /** @brief Outcome of M=1 fused LM-head + shard-local argmax dispatch. */
             enum class FusedShardLocalArgmaxStatus
             {
-                FusedLaunched,   ///< 1-launch fused Q6_K kernel wrote compact `(value, global_idx)` pair.
+                FusedLaunched,   ///< 1-launch fused Q6_K/Q8_0 kernel wrote compact `(value, global_idx)` pair.
                 GeneralRequired, ///< Shape, codebook, or policy requires general two-stage GEMM + argmax.
                 Error            ///< Contract violation or CUDA launch failure (fatal).
             };
 
             /**
-             * @brief Launch 1-kernel fused wide Q6_K M=1 LM-head + shard-local argmax directly into `pairs_output`.
+             * @brief Launch 1-kernel fused wide Q6_K / Q8_0 M=1 LM-head + shard-local argmax directly into `pairs_output`.
              */
             FusedShardLocalArgmaxStatus multiply_m1_fused_shard_local_argmax(
                 const TensorBase *hidden_states,
@@ -318,6 +318,9 @@ namespace llaminar2
                 int partial_capacity,
                 uint32_t *completion_counter_device,
                 DeviceWorkspaceManager *workspace);
+
+            /** @return Prepared NativeQuantised codebook ID (`8` Q6_K, `19` Q8_0, etc.), or `0` if unprepared. */
+            [[nodiscard]] uint8_t nativeCodebookId() const noexcept;
 
             // =========================================================================
             // Track 70 Certified Q4_0_L2opt M=1 LMHead Shadow Screen (ILMHeadShadowProvider)

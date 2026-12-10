@@ -1349,29 +1349,63 @@ namespace
         const bool active = (n < N);
         const int blocks_per_row = K / BLOCK_K;
 
+        auto ld_cs_i4 = [](const int4 *ptr) __attribute__((always_inline)) -> int4 {
+            int4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(ptr));
+            return v;
+        };
+        auto ld_cs_u16 = [](const uint16_t *ptr) __attribute__((always_inline)) -> uint16_t {
+            uint16_t v;
+            asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+            return v;
+        };
+
+        int4 cur_w{};
+        uint16_t cur_s = 0u;
+        if (active && blocks_per_row > 0)
+        {
+            const size_t linear0 = static_cast<size_t>(n);
+            cur_w = ld_cs_i4(reinterpret_cast<const int4 *>(d_payload + linear0 * 32u + half * 16));
+            if (half == 0)
+                cur_s = ld_cs_u16(d_scales + linear0);
+        }
+
         float acc = 0.0f;
+#pragma unroll 1
         for (int blk = 0; blk < blocks_per_row; ++blk)
         {
-            const int4 a4 = reinterpret_cast<const int4 *>(d_A_int8 + blk * BLOCK_K)[half];
+            int4 next_w{};
+            uint16_t next_s = 0u;
+            const int next_blk = blk + 1;
+            if (active && next_blk < blocks_per_row)
+            {
+                const size_t linear_n = static_cast<size_t>(next_blk) * static_cast<size_t>(N) + static_cast<size_t>(n);
+                next_w = ld_cs_i4(reinterpret_cast<const int4 *>(d_payload + linear_n * 32u + half * 16));
+                if (half == 0)
+                    next_s = ld_cs_u16(d_scales + linear_n);
+            }
+
+            const int4 a4 = __ldg(reinterpret_cast<const int4 *>(d_A_int8 + blk * BLOCK_K) + half);
             int32_t dot = 0;
             if (active)
             {
-                const size_t linear = static_cast<size_t>(blk) * static_cast<size_t>(N) + static_cast<size_t>(n);
-                const int4 w4 = *reinterpret_cast<const int4 *>(d_payload + linear * 32u + half * 16);
-                dot = __dp4a(a4.x, w4.x, 0);
-                dot = __dp4a(a4.y, w4.y, dot);
-                dot = __dp4a(a4.z, w4.z, dot);
-                dot = __dp4a(a4.w, w4.w, dot);
+                dot = __dp4a(a4.x, cur_w.x, 0);
+                dot = __dp4a(a4.y, cur_w.y, dot);
+                dot = __dp4a(a4.z, cur_w.z, dot);
+                dot = __dp4a(a4.w, cur_w.w, dot);
             }
             const int32_t peer = __shfl_xor_sync(0xffffffffu, dot, 1);
             if (active && half == 0)
             {
-                const size_t linear = static_cast<size_t>(blk) * static_cast<size_t>(N) + static_cast<size_t>(n);
-                const float ws = __half2float(__ushort_as_half(d_scales[linear]));
+                const float ws = __half2float(__ushort_as_half(cur_s));
                 const float contribution = llaminar2::device_native_quantised_contract::singleScaleBlock(
-                    dot + peer, ws, d_scales_A[blk]);
+                    dot + peer, ws, __ldg(d_scales_A + blk));
                 acc = __fadd_rn(acc, contribution);
             }
+            cur_w = next_w;
+            cur_s = next_s;
         }
         if (active && half == 0)
         {
@@ -3843,6 +3877,19 @@ namespace
             {
             case 32 * 100 + 1:
             {
+                if constexpr (CB == 19)
+                {
+                    if (!g_sweep.active && N >= 16384 && ((reinterpret_cast<uintptr_t>(d_payload) & 15u) == 0u))
+                    {
+                        const int pair_grid = (N + 64 - 1) / 64;
+                        llaminar2::dispatchProjectionRows(1, nullptr, [&](auto work) {
+                            nativeQuantisedGemv_wide_q8_pair<64><<<pair_grid, 128, 0, stream>>>(
+                                d_A_int8, d_payload, static_cast<const uint16_t *>(d_meta.primary), d_C,
+                                d_scales_A, N, K, alpha, beta, d_C_existing, d_bias, work);
+                        });
+                        return cudaGetLastError() == cudaSuccess;
+                    }
+                }
                 const int grid_n = (N + 32 - 1) / 32;
                 llaminar2::dispatchProjectionRows(1,nullptr,[&](auto work) {
                 nativeQuantisedGemv_wide<32, 1, CB><<<grid_n, 32, 0, stream>>>(

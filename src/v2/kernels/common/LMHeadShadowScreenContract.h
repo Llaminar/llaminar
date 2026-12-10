@@ -7,8 +7,10 @@
  *   1. Coalesced block-major Q4_0_L2opt shadow weights (`[blocks_per_row, N, 16]` uint8
  *      packed nibbles + `[blocks_per_row, N]` FP16 scales) and exact outward-rounded FP16
  *      per-row Cauchy-Schwarz + IEEE-754 rounding radii (`[N]` uint16).
- *   2. Coalesced row-major native Q8_0 or Q6_K weights (`[N, blocks_per_row, ...]`) for
- *      sparse Pass 2 evaluation without block-major cacheline overfetch.
+ *
+ * Sparse Seed1 / Pass 2 refinement reads the few surviving rows directly from the
+ * already-resident block-major native Q8_0 or Q6_K planes (`bm_native_*`), eliminating
+ * the redundant row-major weight copy (`-65%` shadow VRAM: `493 -> 171 MiB/GPU` at TP=2).
  *
  * Execution invariant:
  *   - Strict 0-ULP (`memcmp == 0`) bit-identical winning `(logit, global_id)` against the
@@ -71,6 +73,9 @@ namespace llaminar2
         bool native_meta_coded = false;                 ///< True for Q6_K superblock-coded metadata.
         std::uint32_t superblock_phase = 0;             ///< Q6_K superblock phase offset (0..7).
         std::uint32_t code_bit_shift = 0;               ///< Q6_K coded metadata bit shift.
+        const std::uint8_t *bm_native_pay = nullptr;    ///< Borrowed immutable block-major native payload.
+        const std::uint16_t *bm_native_pri = nullptr;   ///< Borrowed immutable block-major primary metadata.
+        const std::uint16_t *bm_native_sec = nullptr;   ///< Borrowed immutable block-major secondary metadata (Q6_K).
 
         [[nodiscard]] constexpr bool eligible() const noexcept
         {
@@ -88,17 +93,11 @@ namespace llaminar2
         std::size_t shadow_q4_qs_bytes = 0;  ///< `[blocks_per_row, N, 16]` uint8 packed Q4_0 nibbles.
         std::size_t shadow_q4_ds_bytes = 0;  ///< `[blocks_per_row, N]` uint16 IEEE-754 FP16 scales.
         std::size_t shadow_radii_bytes = 0;  ///< `[N]` uint16 outward-rounded FP16 residual + rounding radii.
-        std::size_t rm_native_pay_bytes = 0; ///< `[N, blocks_per_row, 32 or 24]` uint8 row-major native payload.
-        std::size_t rm_native_pri_bytes = 0; ///< `[N, blocks_per_row]` uint16 row-major primary metadata.
-        std::size_t rm_native_sec_bytes = 0; ///< Q8_0: 0; Q6_K Coded: `[N, sb_per_row]` u16; PerBlock: `[N, blocks_per_row]` u16.
         std::size_t total_device_bytes = 0;  ///< Exact 256B-aligned PMA claim size.
 
         std::size_t off_shadow_qs = 0;
         std::size_t off_shadow_ds = 0;
         std::size_t off_shadow_radii = 0;
-        std::size_t off_rm_pay = 0;
-        std::size_t off_rm_pri = 0;
-        std::size_t off_rm_sec = 0;
 
         int blocks_per_row = 0;
         int superblocks_per_row = 0;
@@ -115,7 +114,7 @@ namespace llaminar2
     }
 
     /**
-     * @brief Compute exact single-slab shadow + row-major native Pass 2 BOM geometry.
+     * @brief Compute exact single-slab Q4_0_L2opt shadow BOM geometry.
      *
      * Identical arithmetic for MemoryPlanner / PhysicalMemoryAuthority admission and
      * PreparedWeightStore materialization so claimed bytes equal allocated bytes identically.
@@ -147,16 +146,6 @@ namespace llaminar2
         g.shadow_q4_ds_bytes = b_sz * n_sz * sizeof(std::uint16_t);
         g.shadow_radii_bytes = n_sz * sizeof(std::uint16_t);
 
-        const std::size_t pay_per_blk = (native_codebook_id == kLMHeadShadowCodebookQ8_0) ? 32u : 24u;
-        g.rm_native_pay_bytes = n_sz * b_sz * pay_per_blk;
-        g.rm_native_pri_bytes = n_sz * b_sz * sizeof(std::uint16_t);
-        if (native_codebook_id == kLMHeadShadowCodebookQ6_K)
-        {
-            g.rm_native_sec_bytes = native_meta_coded
-                                        ? (n_sz * static_cast<std::size_t>(sb_per_row) * sizeof(std::uint16_t))
-                                        : (n_sz * b_sz * sizeof(std::uint16_t));
-        }
-
         std::size_t off = 0u;
         g.off_shadow_qs = off;
         off += alignUp256(g.shadow_q4_qs_bytes);
@@ -164,13 +153,6 @@ namespace llaminar2
         off += alignUp256(g.shadow_q4_ds_bytes);
         g.off_shadow_radii = off;
         off += alignUp256(g.shadow_radii_bytes);
-        g.off_rm_pay = off;
-        off += alignUp256(g.rm_native_pay_bytes);
-        g.off_rm_pri = off;
-        off += alignUp256(g.rm_native_pri_bytes);
-        g.off_rm_sec = (g.rm_native_sec_bytes > 0u) ? off : 0u;
-        if (g.rm_native_sec_bytes > 0u)
-            off += alignUp256(g.rm_native_sec_bytes);
         g.total_device_bytes = off;
         return g;
     }
@@ -185,6 +167,9 @@ namespace llaminar2
      * Radius invariant in `shadow_radii[col]` (IEEE-754 FP16):
      *   `r_col >= sqrt(sum_j (w_{col,j} - q_{col,j})^2) + (blocks_per_row + 4) * 1.2e-7 * (||w_col||_2 + ||q_col||_2)`
      *   computed in FP64 and rounded outward to FP16 so `z_hat + r * anorm >= exact_z` holds with 0 violations.
+     *
+     * `bm_native_*` borrow the already-resident block-major prepared weight planes owned by
+     * the same PreparedWeightRef for sparse exact 0-ULP Seed1 / Pass 2 evaluation.
      */
     struct LMHeadShadowDeviceView
     {
@@ -192,9 +177,9 @@ namespace llaminar2
         const std::uint16_t *shadow_q4_ds = nullptr;
         const std::uint16_t *shadow_radii = nullptr;
 
-        const std::uint8_t *rm_native_pay = nullptr;
-        const std::uint16_t *rm_native_pri = nullptr;
-        const std::uint16_t *rm_native_sec = nullptr;
+        const std::uint8_t *bm_native_pay = nullptr;
+        const std::uint16_t *bm_native_pri = nullptr;
+        const std::uint16_t *bm_native_sec = nullptr;
 
         int N = 0;
         int K = 0;
@@ -212,10 +197,10 @@ namespace llaminar2
             return shadow_q4_qs != nullptr &&
                    shadow_q4_ds != nullptr &&
                    shadow_radii != nullptr &&
-                   rm_native_pay != nullptr &&
-                   rm_native_pri != nullptr &&
+                   bm_native_pay != nullptr &&
+                   bm_native_pri != nullptr &&
                    (native_codebook_id == kLMHeadShadowCodebookQ8_0 ||
-                    (native_codebook_id == kLMHeadShadowCodebookQ6_K && rm_native_sec != nullptr)) &&
+                    (native_codebook_id == kLMHeadShadowCodebookQ6_K && bm_native_sec != nullptr)) &&
                    N > 0 && K > 0 && blocks_per_row == (K >> 5);
         }
     };
@@ -227,9 +212,9 @@ namespace llaminar2
         std::uint16_t *shadow_q4_ds = nullptr;
         std::uint16_t *shadow_radii = nullptr;
 
-        std::uint8_t *rm_native_pay = nullptr;
-        std::uint16_t *rm_native_pri = nullptr;
-        std::uint16_t *rm_native_sec = nullptr;
+        const std::uint8_t *bm_native_pay = nullptr;
+        const std::uint16_t *bm_native_pri = nullptr;
+        const std::uint16_t *bm_native_sec = nullptr;
 
         int N = 0;
         int K = 0;
@@ -248,9 +233,9 @@ namespace llaminar2
                 .shadow_q4_qs = shadow_q4_qs,
                 .shadow_q4_ds = shadow_q4_ds,
                 .shadow_radii = shadow_radii,
-                .rm_native_pay = rm_native_pay,
-                .rm_native_pri = rm_native_pri,
-                .rm_native_sec = rm_native_sec,
+                .bm_native_pay = bm_native_pay,
+                .bm_native_pri = bm_native_pri,
+                .bm_native_sec = bm_native_sec,
                 .N = N,
                 .K = K,
                 .blocks_per_row = blocks_per_row,
@@ -278,11 +263,9 @@ namespace llaminar2
         v.shadow_q4_qs = base + geom.off_shadow_qs;
         v.shadow_q4_ds = reinterpret_cast<std::uint16_t *>(base + geom.off_shadow_ds);
         v.shadow_radii = reinterpret_cast<std::uint16_t *>(base + geom.off_shadow_radii);
-        v.rm_native_pay = base + geom.off_rm_pay;
-        v.rm_native_pri = reinterpret_cast<std::uint16_t *>(base + geom.off_rm_pri);
-        v.rm_native_sec = (geom.rm_native_sec_bytes > 0u)
-                              ? reinterpret_cast<std::uint16_t *>(base + geom.off_rm_sec)
-                              : nullptr;
+        v.bm_native_pay = src.bm_native_pay;
+        v.bm_native_pri = src.bm_native_pri;
+        v.bm_native_sec = src.bm_native_sec;
         v.N = src.N;
         v.K = src.K;
         v.blocks_per_row = geom.blocks_per_row;

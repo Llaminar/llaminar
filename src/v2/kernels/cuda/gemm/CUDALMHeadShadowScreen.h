@@ -4,16 +4,16 @@
  *
  * Implements the backend-symmetric CUDA execution half of
  * `LMHeadShadowScreenContract.h`:
- *   1. Cold startup builder (`cudaLMHeadShadow_buildWeights`): transposes native
- *      block-major Q8_0 / Q6_K weights to row-major Pass 2 storage, fits 5-iteration
- *      L2-optimal Q4_0_L2opt block-major shadow weights, and computes FP64 outward-rounded
+ *   1. Cold startup builder (`cudaLMHeadShadow_buildWeights`): fits 5-iteration
+ *      L2-optimal Q4_0_L2opt block-major shadow weights directly from native
+ *      block-major Q8_0 / Q6_K weights, and computes FP64 outward-rounded
  *      FP16 Cauchy-Schwarz + IEEE-754 rounding radii (`shadow_radii`).
  *   2. Hot Pass 1 + Seed 1 (`cudaLMHeadShadow_pass1AndSeed1`): coalesced streaming
  *      Q4_0_L2opt upper-bound sweep + matched blk32-Q8 activation norm + exact 0-ULP
  *      Seed 1 native row evaluation -> `(seed_val, __int_as_float(vocab_offset + seed_idx))`.
  *   3. Hot Compact + Pass 2 (`cudaLMHeadShadow_compactAndRefine`): warp-aggregated
  *      survivor compaction against global gathered seed `tau*` + bounded persistent
- *      row-major native Q8_0 / Q6_K exact 0-ULP evaluation + shard-local argmax.
+ *      block-major native Q8_0 / Q6_K exact 0-ULP evaluation + shard-local argmax.
  *
  * All hot-path launches are 100% CUDA Graph capture-safe (exact non-null streams,
  * zero host syncs/readbacks, zero dynamic allocations, self-resetting retire counters,
