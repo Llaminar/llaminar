@@ -25,6 +25,32 @@ __device__ __forceinline__ std::uint64_t capturedTransferPeerWord(const std::uin
 #endif
 }
 
+/** @return Device/agent-scope acquire load from endpoint-private VRAM cursor state. */
+__device__ __forceinline__ std::uint64_t capturedTransferDeviceAcquire64(const std::uint64_t *word)
+{
+#if defined(__CUDA_ARCH__)
+    ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_device> ref(*const_cast<std::uint64_t *>(word));
+    return ref.load(::cuda::memory_order_acquire);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __hip_atomic_load(word, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *word;
+#endif
+}
+
+/** @brief Device/agent-scope release store into endpoint-private VRAM cursor state. */
+__device__ __forceinline__ void capturedTransferDeviceRelease64(std::uint64_t *word, std::uint64_t value)
+{
+#if defined(__CUDA_ARCH__)
+    ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_device> ref(*word);
+    ref.store(value, ::cuda::memory_order_release);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    __hip_atomic_store(word, value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    *word = value;
+#endif
+}
+
 /**
  * @return A fixed-rate device wall timer, independent of shader DVFS.
  * A stalled peer must fail at the declared deadline even while this GPU is
@@ -79,6 +105,8 @@ __device__ __forceinline__ void capturedTransferFail(
         atomicExch(phase, static_cast<unsigned int>(CapturedTransferPhase::Failed));
     auto *publication = binding.role == CapturedTransferEndpoint::Producer
         ? &binding.control->producer : &binding.control->consumer;
+    if (binding.role == CapturedTransferEndpoint::Producer)
+        mappedSystemRelease64(&binding.control->producer_header.epoch, kCapturedTransferAbortEpoch);
     mappedSystemRelease64(&publication->epoch, kCapturedTransferAbortEpoch);
     if (drain)
     {
@@ -109,8 +137,10 @@ __device__ __forceinline__ void capturedTransferFail(
  * proof. Only the consumer loads the descriptor, and only after acquiring its
  * exact new epoch. The timeout is per no-progress boundary, not per request.
  */
-__device__ __forceinline__ void capturedTransferAcquire(CapturedTransferChannelDeviceBinding binding)
+__device__ __forceinline__ void capturedTransferAcquire(
+    CapturedTransferChannelDeviceBinding binding, bool allow_striped = false)
 {
+    const bool striped = allow_striped && capturedTransferUsesStripedPipeline(binding.message.bytes);
     auto *phase = reinterpret_cast<unsigned int *>(&binding.cursor->phase);
     const auto previous = atomicCAS(phase, static_cast<unsigned int>(CapturedTransferPhase::Idle),
         static_cast<unsigned int>(CapturedTransferPhase::Acquired));
@@ -150,12 +180,37 @@ __device__ __forceinline__ void capturedTransferAcquire(CapturedTransferChannelD
     for (;;)
     {
         CapturedTransferPublication observed;
-        observed.epoch = mappedSystemAcquire64(&peer->epoch);
-        if (binding.role == CapturedTransferEndpoint::Consumer &&
-            observed.epoch != kCapturedTransferAbortEpoch && observed.epoch == cursor.completed_epoch + 1)
+        const auto full_epoch = mappedSystemAcquire64(&peer->epoch);
+        if (binding.role == CapturedTransferEndpoint::Consumer && striped)
         {
-            observed.message.key = capturedTransferPeerWord(&peer->message.key);
-            observed.message.bytes = capturedTransferPeerWord(&peer->message.bytes);
+            const auto header_epoch = mappedSystemAcquire64(&binding.control->producer_header.epoch);
+            if (full_epoch == kCapturedTransferAbortEpoch || header_epoch == kCapturedTransferAbortEpoch)
+                observed.epoch = kCapturedTransferAbortEpoch;
+            else if (header_epoch == cursor.completed_epoch + 1u)
+            {
+                observed.epoch = header_epoch;
+                observed.message.key = capturedTransferPeerWord(&binding.control->producer_header.message.key);
+                observed.message.bytes = capturedTransferPeerWord(&binding.control->producer_header.message.bytes);
+            }
+            else
+            {
+                observed.epoch = full_epoch;
+                if (full_epoch == cursor.completed_epoch + 1u)
+                {
+                    observed.message.key = capturedTransferPeerWord(&peer->message.key);
+                    observed.message.bytes = capturedTransferPeerWord(&peer->message.bytes);
+                }
+            }
+        }
+        else
+        {
+            observed.epoch = full_epoch;
+            if (binding.role == CapturedTransferEndpoint::Consumer &&
+                observed.epoch != kCapturedTransferAbortEpoch && observed.epoch == cursor.completed_epoch + 1u)
+            {
+                observed.message.key = capturedTransferPeerWord(&peer->message.key);
+                observed.message.bytes = capturedTransferPeerWord(&peer->message.bytes);
+            }
         }
         const auto decision = CapturedTransferChannelProtocol::acquire(
             binding.role, binding.expected, actual, cursor, observed, binding.message,
@@ -175,6 +230,23 @@ __device__ __forceinline__ void capturedTransferAcquire(CapturedTransferChannelD
             // cohort. All copy blocks follow this write through the stream
             // dependency or the single-block barrier.
             binding.cursor->completed_payload_blocks = 0;
+            if (striped)
+            {
+                if (binding.role == CapturedTransferEndpoint::Producer)
+                {
+                    for (unsigned s = 0u; s < kCapturedTransferProtocolStripeCount; ++s)
+                        binding.cursor->stripe_completed[s] = 0u;
+                    // Publish early header so the consumer can enter its striped copy
+                    // grid immediately and overlap H2D with producer D2H across PCIe.
+                    binding.control->producer_header.message = cursor.acquired_message;
+                    mappedSystemRelease64(&binding.control->producer_header.epoch, decision.epoch);
+                }
+                else
+                {
+                    for (unsigned s = 0u; s < kCapturedTransferProtocolStripeCount; ++s)
+                        binding.cursor->stripe_poller[s] = 0u;
+                }
+            }
             if (binding.extent_source == CapturedTransferExtentSource::ProducerPublication && binding.device_extent)
                 *binding.device_extent = cursor.acquired_message.bytes;
             return;
@@ -260,7 +332,98 @@ __device__ __forceinline__ void capturedTransferPublish(CapturedTransferChannelD
  * the same rule before acknowledging, so a producer cannot overwrite a slot
  * while any consumer lane still reads it. Empty extents still release once.
  */
-template<bool VectorAligned>
+/**
+ * @brief Wait until producer stripe s is published and system-coherent for this consumer CTA.
+ *
+ * Uses a single-claimant VRAM-cached poller so at most one CTA polls PCIe while
+ * all other CTAs spin on L2-cached VRAM (zero PCIe polling storm, zero inter-block
+ * residency deadlock even on a 1-SM device). After observing readiness, every
+ * non-poller CTA performs one system-scope acquire load against the exact producer
+ * release address to guarantee L1/L2 coherence on both CUDA PTX and AMD HSA/gfx906.
+ *
+ * @return 0 if ready, 1 on PeerAborted, 2 on Cancelled, 3 on TimedOut.
+ */
+__device__ __forceinline__ unsigned int capturedTransferAwaitConsumerStripe(
+    CapturedTransferChannelDeviceBinding binding, unsigned int s, std::uint64_t lease_epoch)
+{
+    const auto acquire_exact_peer = [&]() {
+        if (s + 1u < kCapturedTransferProtocolStripeCount)
+        {
+            const auto se = mappedSystemAcquire64(&binding.control->producer_stripe_epoch[s]);
+            if (se != lease_epoch)
+                (void)mappedSystemAcquire64(&binding.control->producer.epoch);
+        }
+        else
+        {
+            (void)mappedSystemAcquire64(&binding.control->producer.epoch);
+        }
+    };
+
+    const auto local_ready = capturedTransferDeviceAcquire64(&binding.cursor->consumer_stripe_ready[s]);
+    if (local_ready == lease_epoch)
+    {
+        acquire_exact_peer();
+        return 0u;
+    }
+    if (local_ready == kCapturedTransferAbortEpoch)
+        return capturedTransferCancellationRequested(binding) ? 2u : 1u;
+
+    if (atomicCAS(&binding.cursor->stripe_poller[s], 0u, 1u) == 0u)
+    {
+        const auto started = capturedTransferWallClock();
+        for (;;)
+        {
+            const auto full_ep = mappedSystemAcquire64(&binding.control->producer.epoch);
+            if (full_ep == kCapturedTransferAbortEpoch)
+            {
+                capturedTransferDeviceRelease64(&binding.cursor->consumer_stripe_ready[s], kCapturedTransferAbortEpoch);
+                return capturedTransferCancellationRequested(binding) ? 2u : 1u;
+            }
+            const auto stripe_ep = (s + 1u < kCapturedTransferProtocolStripeCount)
+                ? mappedSystemAcquire64(&binding.control->producer_stripe_epoch[s])
+                : full_ep;
+            if (stripe_ep == lease_epoch || full_ep == lease_epoch)
+            {
+                capturedTransferDeviceRelease64(&binding.cursor->consumer_stripe_ready[s], lease_epoch);
+                return 0u;
+            }
+            if (capturedTransferCancellationRequested(binding))
+            {
+                capturedTransferDeviceRelease64(&binding.cursor->consumer_stripe_ready[s], kCapturedTransferAbortEpoch);
+                return 2u;
+            }
+            if (capturedTransferWallClock() - started >= binding.timeout_ticks)
+            {
+                capturedTransferDeviceRelease64(&binding.cursor->consumer_stripe_ready[s], kCapturedTransferAbortEpoch);
+                return 3u;
+            }
+#if defined(__CUDA_ARCH__)
+            __nanosleep(64u);
+#elif defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_s_sleep(1u);
+#endif
+        }
+    }
+
+    for (;;)
+    {
+        const auto v = capturedTransferDeviceAcquire64(&binding.cursor->consumer_stripe_ready[s]);
+        if (v == lease_epoch)
+        {
+            acquire_exact_peer();
+            return 0u;
+        }
+        if (v == kCapturedTransferAbortEpoch)
+            return capturedTransferCancellationRequested(binding) ? 2u : 1u;
+#if defined(__CUDA_ARCH__)
+        __nanosleep(64u);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_s_sleep(1u);
+#endif
+    }
+}
+
+template<bool VectorAligned, bool AllowStriped = false>
 __device__ __forceinline__ void capturedTransferCopyAndPublish(
     CapturedTransferChannelDeviceBinding binding, void *destination, const void *source,
     unsigned copy_block, unsigned copy_blocks)
@@ -287,6 +450,104 @@ __device__ __forceinline__ void capturedTransferCopyAndPublish(
     // Only producers have a source slice. Acquire retained this offset before
     // any wait; copy never reloads a later descriptor or sends its source span.
     source = static_cast<const std::uint8_t *>(source) + source_offset;
+
+    if constexpr (AllowStriped)
+    {
+        if (capturedTransferUsesStripedPipeline(binding.message.bytes))
+        {
+            const std::uint64_t lease_epoch = binding.cursor->completed_epoch + 1u;
+            auto *const dst_bytes = static_cast<std::uint8_t *>(destination);
+            const auto *const src_bytes = static_cast<const std::uint8_t *>(source);
+            if (binding.role == CapturedTransferEndpoint::Producer)
+            {
+                for (unsigned s = 0u; s < kCapturedTransferProtocolStripeCount; ++s)
+                {
+                    const auto span = capturedTransferStripeSpan(bytes, s, kCapturedTransferProtocolStripeCount);
+                    const std::uint64_t stripe_bytes = span.end - span.begin;
+                    if (stripe_bytes > 0u)
+                    {
+                        if constexpr (VectorAligned)
+                            mappedHostCopyVectorBody(
+                                reinterpret_cast<uint4 *>(dst_bytes + span.begin),
+                                reinterpret_cast<const uint4 *>(src_bytes + span.begin),
+                                stripe_bytes, copy_block, copy_blocks);
+                        else
+                            mappedHostCopyByteBody(
+                                dst_bytes + span.begin, src_bytes + span.begin,
+                                stripe_bytes, copy_block, copy_blocks);
+                    }
+                    __syncthreads();
+                    if (threadIdx.x == 0u)
+                    {
+                        const auto completed = copy_blocks == 1u ? 0u
+                            : capturedTransferJoinBlock(&binding.cursor->stripe_completed[s]);
+                        if (completed >= copy_blocks)
+                            capturedTransferFail(binding, CapturedTransferStatus::InvalidPhase);
+                        else if (completed + 1u == copy_blocks)
+                        {
+                            if (s + 1u < kCapturedTransferProtocolStripeCount)
+                                mappedSystemRelease64(&binding.control->producer_stripe_epoch[s], lease_epoch);
+                            else
+                                capturedTransferPublish(binding);
+                        }
+                    }
+                }
+                return;
+            }
+            else
+            {
+                // One shared status slot per stripe avoids any cross-iteration WAR hazard
+                // between warps when a stripe is empty (e.g. live_bytes == 0 replays).
+                __shared__ unsigned int s_stripe_status[kCapturedTransferProtocolStripeCount];
+                for (unsigned s = 0u; s < kCapturedTransferProtocolStripeCount; ++s)
+                {
+                    if (threadIdx.x == 0u)
+                        s_stripe_status[s] = capturedTransferAwaitConsumerStripe(binding, s, lease_epoch);
+                    __syncthreads();
+                    const unsigned int status_code = s_stripe_status[s];
+                    if (status_code != 0u)
+                    {
+                        if (threadIdx.x == 0u)
+                        {
+                            const auto status = (status_code == 2u)
+                                ? CapturedTransferStatus::Cancelled
+                                : (status_code == 3u
+                                    ? CapturedTransferStatus::TimedOut
+                                    : CapturedTransferStatus::PeerAborted);
+                            capturedTransferFail(binding, status);
+                        }
+                        return;
+                    }
+                    const auto span = capturedTransferStripeSpan(bytes, s, kCapturedTransferProtocolStripeCount);
+                    const std::uint64_t stripe_bytes = span.end - span.begin;
+                    if (stripe_bytes > 0u)
+                    {
+                        if constexpr (VectorAligned)
+                            mappedHostCopyVectorBody(
+                                reinterpret_cast<uint4 *>(dst_bytes + span.begin),
+                                reinterpret_cast<const uint4 *>(src_bytes + span.begin),
+                                stripe_bytes, copy_block, copy_blocks);
+                        else
+                            mappedHostCopyByteBody(
+                                dst_bytes + span.begin, src_bytes + span.begin,
+                                stripe_bytes, copy_block, copy_blocks);
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x == 0u)
+                {
+                    const auto completed = copy_blocks == 1u ? 0u
+                        : capturedTransferJoinBlock(&binding.cursor->completed_payload_blocks);
+                    if (completed >= copy_blocks)
+                        capturedTransferFail(binding, CapturedTransferStatus::InvalidPhase);
+                    else if (completed + 1u == copy_blocks)
+                        capturedTransferPublish(binding);
+                }
+                return;
+            }
+        }
+    }
+
     if constexpr (VectorAligned)
         mappedHostCopyVectorBody(static_cast<uint4 *>(destination), static_cast<const uint4 *>(source), bytes, copy_block, copy_blocks);
     else
@@ -311,7 +572,7 @@ __device__ __forceinline__ void capturedTransferCopyAndPublish(
  * @param binding Complete immutable message and private cursor. */
 __global__ void capturedTransferAcquireKernel(CapturedTransferChannelDeviceBinding binding)
 {
-    if (threadIdx.x == 0) capturedTransferAcquire(binding);
+    if (threadIdx.x == 0) capturedTransferAcquire(binding, /*allow_striped=*/true);
 }
 
 /** @brief Large-message parallel copy with completion-owned publication.
@@ -323,7 +584,7 @@ template<bool VectorAligned>
 __global__ __launch_bounds__(256) void capturedTransferCopyPublishKernel(
     CapturedTransferChannelDeviceBinding binding, void *destination, const void *source)
 {
-    capturedTransferCopyAndPublish<VectorAligned>(binding, destination, source, blockIdx.x, gridDim.x);
+    capturedTransferCopyAndPublish<VectorAligned, true>(binding, destination, source, blockIdx.x, gridDim.x);
 }
 
 /** @brief Complete bounded message in one cooperative block, without a host boundary.

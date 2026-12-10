@@ -1194,8 +1194,10 @@ namespace
             EXPECT_EQ(capturedTransferKernelPlan(bytes), CapturedTransferKernelPlan::SingleBlock);
         for (const auto bytes : {kCapturedTransferSingleBlockBytes + 1, std::numeric_limits<std::uint64_t>::max()})
             EXPECT_EQ(capturedTransferKernelPlan(bytes), CapturedTransferKernelPlan::ParallelCopy);
-        EXPECT_EQ(sizeof(CapturedTransferCursor), 40u);
-        EXPECT_EQ(CapturedTransferChannel::memoryFor(1024).cursor_bytes_per_device, 40u);
+        EXPECT_EQ(sizeof(CapturedTransferCursor), 296u);
+        EXPECT_EQ(CapturedTransferChannel::memoryFor(1024).cursor_bytes_per_device, 296u);
+        EXPECT_FALSE(capturedTransferUsesStripedPipeline(kCapturedTransferStripedMinBytes - 1u));
+        EXPECT_TRUE(capturedTransferUsesStripedPipeline(kCapturedTransferStripedMinBytes));
     }
 
     /** @test Batch capacity owns dispatch at both boundaries; individual controls stay unchanged. */
@@ -1211,8 +1213,8 @@ namespace
         EXPECT_EQ(capturedTransferKernelPlan(8193), CapturedTransferKernelPlan::ParallelCopy);
         EXPECT_EQ(capturedTransferKernelPlan(10240), CapturedTransferKernelPlan::ParallelCopy);
         EXPECT_EQ(capturedTransferKernelPlan(16384), CapturedTransferKernelPlan::ParallelCopy);
-        EXPECT_EQ(sizeof(CapturedTransferCursor), 40u);
-        EXPECT_EQ(CapturedTransferChannel::memoryFor(16384).cursor_bytes_per_device, 40u);
+        EXPECT_EQ(sizeof(CapturedTransferCursor), 296u);
+        EXPECT_EQ(CapturedTransferChannel::memoryFor(16384).cursor_bytes_per_device, 296u);
     }
 
     /** @test Actual cold readiness polling retains all original resources through repeated Pending. */

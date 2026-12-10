@@ -145,6 +145,38 @@ namespace llaminar2
         CapturedTransferMessage message;
     };
 
+    /** @brief Number of contiguous stripes used by striped D2H||H2D pipelined transfers. */
+    inline constexpr unsigned int kCapturedTransferProtocolStripeCount = 16u;
+
+    /** @brief Contiguous 16-byte-aligned byte span [begin, end) for one stripe of a live message. */
+    struct CapturedTransferStripeSpan
+    {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+    };
+
+    /**
+     * @brief Partition [0, bytes) into num_stripes disjoint, complete 16-byte-aligned stripes.
+     *
+     * Every stripe start is a multiple of 16 bytes (preserving uint4 vector alignment for
+     * VectorAligned=true kernels); the final stripe carries any odd <16-byte tail.
+     * Empty messages (bytes == 0) yield [0, 0) for every stripe without memory accesses.
+     */
+    [[nodiscard]] LLAMINAR_TRANSFER_CHANNEL_HD constexpr CapturedTransferStripeSpan
+    capturedTransferStripeSpan(
+        std::uint64_t bytes, unsigned int stripe_index,
+        unsigned int num_stripes = kCapturedTransferProtocolStripeCount) noexcept
+    {
+        if (num_stripes == 0u || stripe_index >= num_stripes)
+            return {bytes, bytes};
+        const std::uint64_t vecs = bytes >> 4u;
+        const std::uint64_t v_begin = (vecs * stripe_index) / num_stripes;
+        const std::uint64_t v_end = (vecs * (stripe_index + 1u)) / num_stripes;
+        const std::uint64_t begin = v_begin << 4u;
+        const std::uint64_t end = (stripe_index + 1u == num_stripes) ? bytes : (v_end << 4u);
+        return {begin, end};
+    }
+
     /** @brief Endpoint-private lease; never a host shadow of GPU live state. */
     struct CapturedTransferCursor
     {
@@ -153,6 +185,9 @@ namespace llaminar2
         std::uint32_t completed_payload_blocks = 0; ///< GPU-only completion cohort; occupies former alignment padding.
         CapturedTransferMessage acquired_message;
         std::uint64_t acquired_source_offset = 0; ///< Producer-private snapshot; never a wire extent or host observation.
+        std::uint32_t stripe_completed[kCapturedTransferProtocolStripeCount] = {}; ///< Producer per-stripe block completion counters.
+        std::uint32_t stripe_poller[kCapturedTransferProtocolStripeCount] = {}; ///< Consumer single-claimant PCIe poller gates.
+        std::uint64_t consumer_stripe_ready[kCapturedTransferProtocolStripeCount] = {}; ///< Consumer VRAM-cached per-stripe ready epochs.
     };
 
     /** @brief Original admission outcome after the enclosing owner has proved native endpoint retirement. */
@@ -178,14 +213,20 @@ namespace llaminar2
     {
         CapturedTransferChannelIdentity identity;
         std::uint64_t cancelled_nonce = 0; ///< Sole CPU parent publication; endpoints never clear or write it.
-        CapturedTransferPublication producer;
-        CapturedTransferPublication consumer;
+        CapturedTransferPublication producer; ///< Complete whole-message producer publication (offset 64).
+        CapturedTransferPublication consumer; ///< Complete consumer acknowledgement (offset 128).
+        CapturedTransferPublication producer_header; ///< Early striped-mode header publication written at acquire (offset 192).
+        alignas(64) std::uint64_t producer_stripe_epoch[kCapturedTransferProtocolStripeCount] = {}; ///< Per-stripe producer release epochs (offset 256).
     };
 
-    // Cancellation occupies the identity cache line's existing alignment padding.
-    // The shared memoryFor() BOM and physical producer/consumer offsets stay exact.
-    static_assert(sizeof(CapturedTransferChannelControl) == 192);
+    // Five cache-line-isolated control regions stay well inside the first 4 KiB
+    // mapped page (384 bytes), adding zero page overhead for page-aligned capacities
+    // while keeping producer/consumer offsets at 64/128 bytes.
+    static_assert(sizeof(CapturedTransferChannelControl) == 384);
     static_assert(offsetof(CapturedTransferChannelControl, producer) == 64);
+    static_assert(offsetof(CapturedTransferChannelControl, consumer) == 128);
+    static_assert(offsetof(CapturedTransferChannelControl, producer_header) == 192);
+    static_assert(offsetof(CapturedTransferChannelControl, producer_stripe_epoch) == 256);
 
     /** @brief Checked lowering of a device-owned logical row count; no second scalar or wire authority. */
     struct CapturedTransferRowBytes
@@ -544,8 +585,8 @@ namespace llaminar2
     static_assert(std::is_trivially_copyable_v<CapturedTransferPublication>);
     static_assert(std::is_trivially_copyable_v<CapturedTransferCursor>);
     static_assert(sizeof(CapturedTransferPublication) == 64);
-    static_assert(sizeof(CapturedTransferCursor) == 40);
-    static_assert(sizeof(CapturedTransferChannelControl) == 192);
+    static_assert(sizeof(CapturedTransferCursor) == 296);
+    static_assert(sizeof(CapturedTransferChannelControl) == 384);
 }
 
 #undef LLAMINAR_TRANSFER_CHANNEL_HD
