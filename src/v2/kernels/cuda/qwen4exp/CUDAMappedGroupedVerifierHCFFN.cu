@@ -32,6 +32,12 @@ namespace detail
     const void *lookupMappedVerifierHCFFNShard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupMappedVerifierHCFFNShard5Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupMappedVerifierHCFFNShard6Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupMappedVerifierHCFFNM1Shard1Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupMappedVerifierHCFFNM1Shard2Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupMappedVerifierHCFFNM1Shard3Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupMappedVerifierHCFFNM1Shard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupMappedVerifierHCFFNM1Shard5Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupMappedVerifierHCFFNM1Shard6Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupMappedVerifierHCFFNShardCompatEntry() noexcept;
 } // namespace detail
 
@@ -107,9 +113,14 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
     const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
     const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
-    const bool hc_allwarp_ok = (inv.hc_down.weights.codebook_id == 19u) && (inv.hc_up_weights.codebook_id == 19u) &&
+    const bool hc_q8_ok = (inv.hc_down.weights.codebook_id == 19u) && (inv.hc_up_weights.codebook_id == 19u);
+    const bool hc_iq4_ok =
+        (inv.hc_down.weights.codebook_id == 19u || inv.hc_down.weights.codebook_id == 4u) &&
+        (inv.hc_up_weights.codebook_id == 19u || inv.hc_up_weights.codebook_id == 4u);
+    const bool hc_allwarp_shape_ok =
         (!inj_quant || inj_cb == 19) && !router_quant && (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
         (hd_kb <= hd_slots0 + hd_slots1) && (hardware.sm_count >= 24);
+    const bool hc_allwarp_ok = hc_q8_ok && hc_allwarp_shape_ok;
     const bool fast_fp32_gu_ok =
         (inv.routed_intermediate <= 1024) && ((inv.routed_intermediate & 31) == 0) &&
         (!has_shared || (inv.shared_intermediate <= 1024 && (inv.shared_intermediate & 31) == 0 &&
@@ -133,7 +144,20 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         shard = PrefillHCFFNCodebookShard::GeneralCompat;
     }
 
+    const bool hc_m1_ok = hc_allwarp_shape_ok &&
+        (hc_q8_ok || (shard == PrefillHCFFNCodebookShard::ShardIQd && hc_iq4_ok));
     const void *entry = nullptr;
+    bool uses_m1_kernel = false;
+    if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat && hc_m1_ok)
+    {
+        entry = detail::lookupMappedVerifierHCFFNM1Shard1Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard2Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard3Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard4Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard5Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard6Entry(shard);
+        uses_m1_kernel = (entry != nullptr);
+    }
     if (!entry) entry = detail::lookupMappedVerifierHCFFNShard1Entry(shard);
     if (!entry) entry = detail::lookupMappedVerifierHCFFNShard2Entry(shard);
     if (!entry) entry = detail::lookupMappedVerifierHCFFNShard3Entry(shard);
@@ -170,6 +194,7 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
     if (shard != PrefillHCFFNCodebookShard::GeneralCompat && admitted.maximumGrid() <= 32u)
     {
         shard = PrefillHCFFNCodebookShard::GeneralCompat;
+        uses_m1_kernel = false;
         entry = detail::lookupMappedVerifierHCFFNShardCompatEntry();
         admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
             device, entry, kThreads, 0u, workspace_generation,
@@ -181,7 +206,7 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
     if (grid < 4u)
         throw std::invalid_argument("CUDAMappedGroupedVerifierHCFFN requires at least 4 resident CTAs");
 
-    return {inv, admitted, grid, shard};
+    return {inv, admitted, grid, shard, uses_m1_kernel};
 }
 
 void launchCUDAMappedGroupedVerifierHCFFN(

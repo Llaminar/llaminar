@@ -2096,6 +2096,8 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
         struct RunOutputs
         {
             mgv::PrefillHCFFNCodebookShard shard{};
+            bool uses_m1_kernel = false;
+            unsigned grid = 0u;
             std::vector<float> trunk, hc_norm, hc_inj, hc_mixed, r_idx, r_w, sh_out, partials;
         };
 
@@ -2174,6 +2176,8 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
             EXPECT_EQ(nodes, 1u);
             return {
                 adm.shard,
+                adm.uses_m1_kernel,
+                adm.grid,
                 d_trunk.download(s.stream),
                 d_hc_norm.download(s.stream),
                 d_hc_inj_out.download(s.stream),
@@ -2185,8 +2189,8 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
             };
         };
 
-        // Cover BOTH dedicated M=1 kernel (row_cap=1, live=1) AND grouped kernel (row_cap=16, live=1,4,16)!
-        const std::array<std::pair<int, int>, 4> shapes{{{1, 1}, {16, 1}, {16, 4}, {16, 16}}};
+        // Cover BOTH dedicated <=80-reg M=1 kernel (row_cap=1, live=1) AND grouped kernel (row_cap=16, live=1,4,8,16)!
+        const std::array<std::pair<int, int>, 5> shapes{{{1, 1}, {16, 1}, {16, 4}, {16, 8}, {16, 16}}};
         for (const auto [row_cap, live] : shapes)
         {
             SCOPED_TRACE("cap=" + std::to_string(row_cap) + " live=" + std::to_string(live));
@@ -2194,6 +2198,16 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
             const auto ref  = run_variant(~std::uint64_t{0}, ~std::uint64_t{0}, row_cap, live);
             ASSERT_NE(spec.shard, mgv::PrefillHCFFNCodebookShard::GeneralCompat);
             ASSERT_EQ(ref.shard, mgv::PrefillHCFFNCodebookShard::GeneralCompat);
+            EXPECT_FALSE(ref.uses_m1_kernel);
+            if (row_cap == 1)
+            {
+                EXPECT_TRUE(spec.uses_m1_kernel) << "M=1 specialized TieredOverlay shard must dispatch dedicated M1 kernel";
+                EXPECT_GE(spec.grid, 200u) << "M=1 kernel must achieve 3-CTA/SM occupancy on sm_86";
+            }
+            else
+            {
+                EXPECT_FALSE(spec.uses_m1_kernel);
+            }
 
             ASSERT_EQ(std::memcmp(spec.trunk.data(), ref.trunk.data(), static_cast<std::size_t>(live) * 4u * kH * sizeof(float)), 0) << "trunk_out";
             ASSERT_EQ(std::memcmp(spec.hc_norm.data(), ref.hc_norm.data(), static_cast<std::size_t>(live) * 4u * kH * sizeof(float)), 0) << "hc_norm";
@@ -2582,6 +2596,8 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, SingleRowSharedHiddenDispatchAndDecod
 
     const auto adm = mgv::prepareCUDAMappedGroupedVerifierHCFFN(device, inv, kWsGen);
     ASSERT_NE(adm.shard, mgv::PrefillHCFFNCodebookShard::GeneralCompat);
+    ASSERT_TRUE(adm.uses_m1_kernel) << "SingleRowSharedHidden M=1 must dispatch dedicated M1 kernel";
+    EXPECT_GE(adm.grid, 200u);
     ScopedCUDAGraphExec exec;
     std::size_t nodes = 0u;
     captureAndRunSingleNode(adm, s.stream, kWsGen, exec, &nodes);
@@ -2654,4 +2670,74 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, SingleRowSharedHiddenDispatchAndDecod
         EXPECT_EQ(got_rt[0].topk_expert_ids[slot], is_local ? eid : -1);
         EXPECT_FLOAT_EQ(got_rt[0].topk_weights[slot], is_local ? got_w[slot] : 0.0f);
     }
+
+    // 4. Stage-1 (stage_ordinal = 1, has_admission_wait = 0) exercises M1 1-wave super-overlapped
+    //    `Meta || Hidden || RuntimeLedger || SharedDown || NonLocalZero` vs GeneralCompat (0-ULP)!
+    const std::uint32_t stage1 = 1u;
+    const std::uint32_t bank1 = moeOverlayActivationBufferIndex(stage1);
+    const std::uint64_t tl1 = moeOverlayActivationLeasedTimelineValue(moeOverlayActivationBufferVisit(stage1));
+    for (int l = 0; l < kLanes; ++l)
+    {
+        h_lane_descs[l].packet.stage_ordinal = stage1;
+        h_lane_descs[l].packet.model_layer_index = 1;
+        h_lane_descs[l].has_admission_wait = 0u;
+        h_lane_descs[l].publication = {
+            .signal = &d_ctrls.ptr[l].buffers[bank1].dispatch_signal.value,
+            .value = tl1,
+        };
+    }
+    d_lane_descs.upload(h_lane_descs, s.stream);
+    d_shared_hidden.fillByte(0x33, s.stream);
+    d_partials.fillByte(0x5A, s.stream);
+    d_sh_out.fillByte(0x5A, s.stream);
+    const auto adm_s1 = mgv::prepareCUDAMappedGroupedVerifierHCFFN(device, inv, kWsGen);
+    ASSERT_TRUE(adm_s1.uses_m1_kernel);
+    ScopedCUDAGraphExec exec_s1;
+    std::size_t nodes_s1 = 0u;
+    captureAndRunSingleNode(adm_s1, s.stream, kWsGen, exec_s1, &nodes_s1);
+    ASSERT_EQ(nodes_s1, 1u);
+
+    const auto s1_shared_hidden = d_shared_hidden.download(s.stream);
+    const auto s1_sh_out = d_sh_out.download(s.stream);
+    const auto s1_partials = d_partials.download(s.stream);
+    const auto s1_ctrls = d_ctrls.download(s.stream);
+    const auto s1_grants = d_grants.download(s.stream);
+    const auto s1_rt = d_rt.download(s.stream);
+
+    ASSERT_EQ(std::memcmp(s1_shared_hidden.data(), got_mix.data(), kH * sizeof(float)), 0)
+        << "Stage-1 super-overlapped shared hidden mismatch";
+    EXPECT_EQ(s1_grants[0].published_shared_hidden_bytes, 2u * static_cast<std::uint64_t>(kH) * sizeof(float));
+    for (int l = 0; l < kLanes; ++l)
+    {
+        EXPECT_EQ(s1_ctrls[l].buffers[bank1].dispatch_signal.value, tl1);
+        EXPECT_EQ(s1_ctrls[l].buffers[bank1].dispatch_descriptor.stage_ordinal, stage1);
+        EXPECT_EQ(s1_grants[l].last_published_stage, 1);
+    }
+    std::uint64_t sel_sum2 = 0u, loc_sum2 = 0u;
+    for (int e = 0; e < kE; ++e)
+    {
+        sel_sum2 += s1_rt[0].decode_histogram[e];
+        loc_sum2 += s1_rt[0].decode_local_histogram[e];
+    }
+    EXPECT_EQ(sel_sum2, 2u * static_cast<std::uint64_t>(kTopK));
+    EXPECT_EQ(loc_sum2, 2u * static_cast<std::uint64_t>(local_total));
+
+    // Verify Stage-1 outputs (sh_out + route_partials) match GeneralCompat bit-for-bit!
+    inv.routed_gate_up_codebook_mask = ~std::uint64_t{0};
+    inv.routed_down_codebook_mask = ~std::uint64_t{0};
+    inv.dispatch_lanes = nullptr;
+    inv.dispatch_lane_count = 0u;
+    inv.publish_runtime_route_ledger = false;
+    d_partials.fillByte(0x5A, s.stream);
+    d_sh_out.fillByte(0x5A, s.stream);
+    const auto adm_ref = mgv::prepareCUDAMappedGroupedVerifierHCFFN(device, inv, kWsGen);
+    ASSERT_EQ(adm_ref.shard, mgv::PrefillHCFFNCodebookShard::GeneralCompat);
+    ScopedCUDAGraphExec exec_ref;
+    captureAndRunSingleNode(adm_ref, s.stream, kWsGen, exec_ref);
+    const auto ref_sh_out = d_sh_out.download(s.stream);
+    const auto ref_partials = d_partials.download(s.stream);
+    ASSERT_EQ(std::memcmp(s1_sh_out.data(), ref_sh_out.data(), kH * sizeof(float)), 0)
+        << "Stage-1 super-overlapped M1 shared_output 0-ULP mismatch vs GeneralCompat";
+    ASSERT_EQ(std::memcmp(s1_partials.data(), ref_partials.data(), static_cast<std::size_t>(kTopK) * kH * sizeof(float)), 0)
+        << "Stage-1 super-overlapped M1 route_partials 0-ULP mismatch vs GeneralCompat";
 }

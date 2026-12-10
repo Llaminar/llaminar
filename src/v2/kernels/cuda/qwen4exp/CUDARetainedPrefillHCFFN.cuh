@@ -1083,7 +1083,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             const std::uint32_t gu_tn32 = static_cast<std::uint32_t>((inv.routed_intermediate + 31) / 32);
             const std::uint32_t gu_tn64 = static_cast<std::uint32_t>((inv.routed_intermediate + 63) / 64);
             const std::uint32_t dn_tn128 = static_cast<std::uint32_t>((inv.hidden + 127) / 128);
-            const std::uint32_t dn_grp_hot = (live_rows >= 32) ? 4u : 1u;
+            const std::uint32_t dn_grp_hot = (live_rows >= 32) ? ((dn_tn128 % 5u == 0u) ? 5u : 4u) : 1u;
             const auto *rt_exp_p = inv.runtime_layer
                 ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
 #pragma unroll 1
@@ -1112,7 +1112,10 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         }
                         else if (kShardHasLargeQuantMoe || iqd_use_lq_gu())
                         {
-                            gu_w = ((cnt + 63u) / 64u) * gu_tn32;
+                            constexpr bool kShardQ6 = (Shard == PrefillHCFFNCodebookShard::ShardQ6);
+                            const bool use_lq_bn64 = (bkt != 0) && ((inv.routed_intermediate & 63) == 0) &&
+                                (!kShardQ6 || inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 8));
+                            gu_w = use_lq_bn64 ? gu_tn64 : (((cnt + 63u) / 64u) * gu_tn32);
                         }
                         else
                         {
@@ -1507,43 +1510,72 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     }
                     else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a)
                     {
-                        retained_prefill::persistentRoutedGateUpLargeQuant<5, true>(sh.moe, false, 64);
+                        if (sh.moe.args.M <= 32 && (sh.moe.args.w_n & 63) == 0)
+                            retained_prefill::persistentRoutedGateUpLargeQuantBN64<5, true>(sh.moe, false);
+                        else
+                            retained_prefill::persistentRoutedGateUpLargeQuant<5, true>(sh.moe, false, 64);
                     }
                     else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45b)
                     {
+                        const bool bn64 = (sh.moe.args.M <= 32) && ((sh.moe.args.w_n & 63) == 0);
                         if (sh.moe.args.w_codebook_id == 7u)
-                            retained_prefill::persistentRoutedGateUpLargeQuant<7, true>(sh.moe, false, 64);
+                        {
+                            if (bn64) retained_prefill::persistentRoutedGateUpLargeQuantBN64<7, true>(sh.moe, false);
+                            else      retained_prefill::persistentRoutedGateUpLargeQuant<7, true>(sh.moe, false, 64);
+                        }
                         else
-                            retained_prefill::persistentRoutedGateUpLargeQuant<19, false>(sh.moe, false, 64);
+                        {
+                            if (bn64) retained_prefill::persistentRoutedGateUpLargeQuantBN64<19, false>(sh.moe, false);
+                            else      retained_prefill::persistentRoutedGateUpLargeQuant<19, false>(sh.moe, false, 64);
+                        }
                     }
                     else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ6)
                     {
                         if (sh.moe.args.w_codebook_id == 8u)
-                            retained_prefill::persistentRoutedGateUpLargeQuant<8, false>(sh.moe, false, 64);
+                        {
+                            if (sh.moe.args.M <= 32 && (sh.moe.args.w_n & 63) == 0 &&
+                                inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 8))
+                                retained_prefill::persistentRoutedGateUpLargeQuantBN64<8, false>(sh.moe, false);
+                            else
+                                retained_prefill::persistentRoutedGateUpLargeQuant<8, false>(sh.moe, false, 64);
+                        }
                         else if (sh.moe.args.w_codebook_id == 5u)
+                        {
                             retained_prefill::persistentRoutedGateUpLargeQuant<5, false>(sh.moe, false, 64);
+                        }
                         else
+                        {
                             retained_prefill::persistentRoutedGateUpLargeQuant<7, false>(sh.moe, false, 64);
+                        }
                     }
                     else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa)
                     {
-                        retained_prefill::persistentRoutedGateUpLargeQuant<12, false>(sh.moe, true, 64);
+                        if (sh.moe.args.M <= 32 && (sh.moe.args.w_n & 63) == 0)
+                            retained_prefill::persistentRoutedGateUpLargeQuantBN64<12, false>(sh.moe, true);
+                        else
+                            retained_prefill::persistentRoutedGateUpLargeQuant<12, false>(sh.moe, true, 64);
                     }
                     else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQb)
                     {
-                        retained_prefill::persistentRoutedGateUpLargeQuant<24, false>(sh.moe, false, 64);
+                        if (sh.moe.args.M <= 32 && (sh.moe.args.w_n & 63) == 0)
+                            retained_prefill::persistentRoutedGateUpLargeQuantBN64<24, false>(sh.moe, false);
+                        else
+                            retained_prefill::persistentRoutedGateUpLargeQuant<24, false>(sh.moe, false, 64);
                     }
                     else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                     {
+                        const bool bn64 = (sh.moe.args.M <= 32) && ((sh.moe.args.w_n & 63) == 0);
                         if constexpr (IQ2SubMode == 0)
                         {
-                            retained_prefill::persistentRoutedGateUpLargeQuant<4, false>(sh.moe, false, 64);
+                            if (bn64) retained_prefill::persistentRoutedGateUpLargeQuantBN64<4, false>(sh.moe, false);
+                            else      retained_prefill::persistentRoutedGateUpLargeQuant<4, false>(sh.moe, false, 64);
                         }
                         else
                         {
                             if (iqd_use_lq_gu())
                             {
-                                retained_prefill::persistentRoutedGateUpLargeQuant<12, false>(sh.moe, true, 64);
+                                if (bn64) retained_prefill::persistentRoutedGateUpLargeQuantBN64<12, false>(sh.moe, true);
+                                else      retained_prefill::persistentRoutedGateUpLargeQuant<12, false>(sh.moe, true, 64);
                             }
                             else
                             {
@@ -1660,8 +1692,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                     (Shard == PrefillHCFFNCodebookShard::ShardHomA2);
                                 const bool hot_dn = use_bm32_dn_l && (kQ20AlwaysBM64 || cnt > 32 || inv.routed_intermediate > 320);
                                 const bool use_bm64_dn_l = use_bm64_lq_dn();
+                                const int dn_tn128_l = (inv.hidden + 127) / 128;
                                 const int dn_grp = (use_bm64_dn_l || hot_dn)
-                                    ? ((live_rows >= 32) ? 4 : 1)
+                                    ? ((live_rows >= 32) ? ((dn_tn128_l % 5 == 0) ? 5 : 4) : 1)
                                     : (kShardHasQ20Down
                                         ? ((live_rows >= 32) ? 5 : ((live_rows >= 16) ? 2 : 1))
                                         : ((live_rows >= 32) ? 2 : 1));

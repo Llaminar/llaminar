@@ -723,7 +723,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     if (w.codebook_id == 12u && grouped_verifier::verifierUsesPrimaryMetadataForm<12>(w))
                     {
                         grouped_verifier::verifierTile16BestRaw<12, false, true, true, true, false, false>(
-                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
+                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows,
+                            nullptr, nullptr, 0, sh.dp16.iq2_lut);
                         return;
                     }
                     if (w.codebook_id == 4u)
@@ -921,7 +922,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     if (w.codebook_id == 4u)
                     {
-                        grouped_verifier::verifierDirectDownMma256FromF32<4, true, false, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        grouped_verifier::verifierDirectDownMma256FromF32<4, true, true, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
                             act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                         return;
                     }
@@ -2748,7 +2749,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     grouped_verifier::stageVerifierIq2SLutNoSync(sh.proj.iq2_tmma.lut_s, threadIdx.x);
                 }
 #endif
-                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa)
+                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa ||
+                              Shard == PrefillHCFFNCodebookShard::ShardIQd)
                 {
                     sh.proj.dp16.iq2_lut[threadIdx.x] =
                         __ldg(::llaminar2::cuda_native_quantised::d_iq3xxs_grid + threadIdx.x);

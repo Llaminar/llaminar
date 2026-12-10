@@ -216,6 +216,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         NativeCooperativeKernelAdmission native;
         unsigned grid = 0u;
         PrefillHCFFNCodebookShard shard = PrefillHCFFNCodebookShard::GeneralCompat;
+        bool uses_m1_kernel = false;
     };
 
     /**

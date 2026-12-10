@@ -1858,3 +1858,264 @@ TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, VerifierLargeQuantM1AndMult
         }
     }
 }
+
+TEST(Test__CUDARetainedHCFFNRouterAndCodebookReplay, PrefillWholeExpertFr640BN64AndFlatPreloadDownZeroUlpReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+
+    // Production TieredOverlay Region-1 whole-expert geometry (`Fr = 640`, `20` K32 blocks, `640 % 64 == 0`,
+    // `dn_grp_hot = 5` on `H = 2560`): exercises `persistentRoutedGateUpLargeQuantBN64` (`cnt <= 32`) AND
+    // `BN=32` (`cnt > 32`) PLUS dynamic per-`tm` flat `preload_a` (`20 * 16 = 320 <= 320` for `cnt <= 16`
+    // vs streamed `A` for `cnt > 16`) PLUS `fast_u16_meta` 16B `cp.async` PerBlock FP16 scales/mins
+    // (`Q5_1`, `IQ4_NL`, `Q5_0`) AND `Q2_0` flat `preload_a` at `Fr = 640`!
+    constexpr int kM = 100;
+    constexpr int kH = 2560;
+    constexpr int kR = 320;
+    constexpr int kE = 32;
+    constexpr int kTopK = 2;
+    constexpr int kFr = 640;
+    constexpr int kFs = 320;
+
+    auto hc_down = prepareZeroQ8Matrix(kR, 4 * kH, device, "fr640.hc_down", 81001);
+    auto hc_up   = prepareZeroQ8Matrix(4 * kH, kR, device, "fr640.hc_up", 81002);
+    auto hc_inj  = prepareQuantMatrix("Q8_0", 4, 4 * kH, 81003, device, "fr640.hc_inj");
+    auto sh_g_q8 = prepareQuantMatrix("Q8_0", kFs, kH, 81004, device, "fr640.sh_g_q8");
+    auto sh_u_q8 = prepareQuantMatrix("Q8_0", kFs, kH, 81005, device, "fr640.sh_u_q8");
+    auto sh_d_q8 = prepareQuantMatrix("Q8_0", kH, kFs, 81006, device, "fr640.sh_d_q8");
+
+    // 3 distinct expert count buckets inside M=100:
+    //   rows 0..71  (72 rows > 64)   -> experts {0, 1}: BN=32 Gate+Up, tm=0 streamed + tm=1 flat preload_a Down!
+    //   rows 72..91 (20 rows 17..32) -> experts {2, 3}: BN=64 2-mc Gate+Up, streamed Down
+    //   rows 92..99 ( 8 rows <= 16)  -> experts {4, 5}: BN=64 1-mc Gate+Up, flat preload_a Down!
+    std::vector<float> h_trunk(static_cast<std::size_t>(kM) * 4 * kH);
+    for (int r = 0; r < kM; ++r)
+    {
+        for (int b = 0; b < 4; ++b)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                const uint32_t h = static_cast<uint32_t>((r * 131 + b * 29 + c * 17 + 9) * 2654435761u);
+                float v = (static_cast<int>(h & 0xFFu) - 128) * 0.0078125f;
+                if (c == 0) v = (r < 72) ? 3.0f : -1.0f;
+                if (c == 1) v = (r >= 72 && r < 92) ? 3.0f : -1.0f;
+                if (c == 2) v = (r >= 92) ? 3.0f : -1.0f;
+                h_trunk[(static_cast<std::size_t>(r) * 4 + b) * kH + c] = v;
+            }
+        }
+    }
+    std::vector<float> h_gain(4 * kH, 1.0f);
+    std::vector<float> h_sh_gate(kH, 0.0f);
+    // Exact Q8_0 router guaranteeing 0-ULP bit-identical routing_weights_out between fast IMMA & GeneralCompat
+    // across all 64 rows while routing rows 0..35 -> {0,1}, 36..55 -> {2,3}, 56..63 -> {4,5}.
+    const std::size_t r_bpr = static_cast<std::size_t>(kH) / Q8_0Block::BLOCK_SIZE;
+    std::vector<uint8_t> r_raw(static_cast<std::size_t>(kE) * r_bpr * sizeof(Q8_0Block), 0u);
+    auto setRouterQ8 = [&](int e, int c, int8_t qv) {
+        auto *blk = reinterpret_cast<Q8_0Block *>(r_raw.data()) + static_cast<std::size_t>(e) * r_bpr + (c / 32);
+        blk->d = floatToHalfBits(0.125f);
+        blk->qs[c & 31] = qv;
+    };
+    setRouterQ8(0, 0, 64); setRouterQ8(1, 0, 32);
+    setRouterQ8(2, 1, 64); setRouterQ8(3, 1, 32);
+    setRouterQ8(4, 2, 64); setRouterQ8(5, 2, 32);
+    PreparedCUDAQuantMatrix router_q8;
+    router_q8.host_tensor = std::make_unique<Q8_0Tensor>(
+        std::vector<size_t>{static_cast<size_t>(kE), static_cast<size_t>(kH)}, r_raw);
+    router_q8.prepared = makeGpuPreparedGemm(
+        router_q8.host_tensor.get(), device, "fr640.router_q8", ModelContextId{81009},
+        GPUPreparedWeightPoolLayout::SourceNative);
+    ASSERT_TRUE(router_q8.prepared.kernel && router_q8.prepared.kernel->exportNativeQuantisedMatrixDesc(router_q8.desc));
+
+    DeviceArray<float> d_trunk(static_cast<std::size_t>(kM) * 4 * kH);
+    DeviceArray<float> d_gain(4 * kH);
+    DeviceArray<float> d_norm(static_cast<std::size_t>(kM) * 4 * kH);
+    DeviceArray<float> d_inj_out(static_cast<std::size_t>(kM) * 4);
+    DeviceArray<float> d_raw_down(static_cast<std::size_t>(kM) * kR);
+    DeviceArray<float> d_act_down(static_cast<std::size_t>(kM) * kR);
+    DeviceArray<float> d_read_logits(static_cast<std::size_t>(kM) * 4 * kH);
+    DeviceArray<float> d_mixed(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<float> d_r_idx(static_cast<std::size_t>(kM) * kTopK);
+    DeviceArray<float> d_r_wts(static_cast<std::size_t>(kM) * kTopK);
+    DeviceArray<float> d_sh_gate(kH);
+    DeviceArray<float> d_sh_out(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<float> d_partials(static_cast<std::size_t>(kM) * kTopK * kH);
+    DeviceArray<float> d_routed(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<float> d_combined(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<std::int32_t> d_live_rows(1);
+
+    const std::size_t scratch_bytes = pf::retainedCUDAPrefillHCFFNScratchBytes(kM, kH, kR, kE, kTopK, kFr, kFs);
+    DeviceArray<uint8_t> d_scratch(scratch_bytes);
+    d_trunk.upload(h_trunk, s.stream);
+    d_gain.upload(h_gain, s.stream);
+    d_sh_gate.upload(h_sh_gate, s.stream);
+
+    struct Fr640Case
+    {
+        const char *label;
+        const char *gu_fmt;
+        const char *dn_fmt;
+        int gu_cb;
+        int dn_cb;
+        pf::PrefillHCFFNCodebookShard expected_shard;
+    };
+    const std::array<Fr640Case, 7> cases = {{
+        {"Fr640_Q4K_Q51_BN64_PreloadA",     "Q4_K",    "Q5_1",   5,  7,  pf::PrefillHCFFNCodebookShard::ShardQ45a},
+        {"Fr640_Q5K_Q80_BN64_PreloadA",     "Q5_K",    "Q8_0",   7,  19, pf::PrefillHCFFNCodebookShard::ShardQ45b},
+        {"Fr640_Q80_Q80_BN64_PreloadA",     "Q8_0",    "Q8_0",   19, 19, pf::PrefillHCFFNCodebookShard::ShardQ45b},
+        {"Fr640_Q6K_Q6K_BN64_PreloadA",     "Q6_K",    "Q6_K",   8,  8,  pf::PrefillHCFFNCodebookShard::ShardQ6},
+        {"Fr640_IQ3XXS_IQ4NL_BN64_Preload", "IQ3_XXS", "IQ4_NL", 12, 4,  pf::PrefillHCFFNCodebookShard::ShardIQa},
+        {"Fr640_IQ4XS_Q50_BN64_Preload",    "IQ4_XS",  "Q5_0",   24, 6,  pf::PrefillHCFFNCodebookShard::ShardIQb},
+        {"Fr640_IQ2XXS_Q20_PreloadA",       "IQ2_XXS", "Q2_0",   15, 26, pf::PrefillHCFFNCodebookShard::ShardIQ2},
+    }};
+
+    std::uint64_t next_gen = 91001u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const uint32_t base_seed = 82000u + static_cast<uint32_t>(ci) * 100u;
+        const bool pow2_iq2 = (tc.gu_cb == 15);
+        std::array<PreparedCUDAQuantMatrix, 6> g_mats, u_mats, d_mats;
+        for (int e = 0; e < 6; ++e)
+        {
+            g_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, base_seed + e * 3 + 0, device,
+                                           std::string("fr640.g.") + std::to_string(ci) + "." + std::to_string(e), pow2_iq2);
+            u_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, base_seed + e * 3 + 1, device,
+                                           std::string("fr640.u.") + std::to_string(ci) + "." + std::to_string(e), pow2_iq2);
+            d_mats[e] = prepareQuantMatrix(tc.dn_fmt, kH, kFr, base_seed + e * 3 + 2, device,
+                                           std::string("fr640.d.") + std::to_string(ci) + "." + std::to_string(e));
+        }
+        std::vector<DeviceNativeQuantisedMatrixDesc> h_gd(kE), h_ud(kE), h_dd(kE);
+        for (int e = 0; e < kE; ++e)
+        {
+            const int m = e % 6;
+            h_gd[e] = g_mats[m].desc;
+            h_ud[e] = u_mats[m].desc;
+            h_dd[e] = d_mats[m].desc;
+        }
+        DeviceArray<DeviceNativeQuantisedMatrixDesc> d_gd(kE), d_ud(kE), d_dd(kE);
+        d_gd.upload(h_gd, s.stream);
+        d_ud.upload(h_ud, s.stream);
+        d_dd.upload(h_dd, s.stream);
+
+        const bool all_coded = (g_mats[0].desc.metadata_layout & 0x80u) != 0u;
+        auto makeInv = [&](bool force_compat) -> pf::PrefillHCFFNInvocation {
+            pf::PrefillHCFFNInvocation inv{};
+            inv.row_capacity = kM;
+            inv.live_rows = d_live_rows.ptr;
+            inv.hidden = kH;
+            inv.low_rank = kR;
+            inv.num_experts = kE;
+            inv.top_k = kTopK;
+            inv.routed_intermediate = kFr;
+            inv.shared_intermediate = kFs;
+            inv.hc_eps = 1e-6f;
+            inv.norm_topk_prob = true;
+            inv.trunk_out = d_trunk.ptr;
+            inv.hc_norm_gain = d_gain.ptr;
+            inv.hc_normalized_out = d_norm.ptr;
+            inv.hc_injection = makePrefillQuantOp(hc_inj.desc);
+            inv.hc_injection_out = d_inj_out.ptr;
+            inv.hc_down = makePrefillQuantOp(hc_down.desc);
+            inv.hc_raw_down_out = d_raw_down.ptr;
+            inv.hc_activated_down_out = d_act_down.ptr;
+            inv.hc_up = makePrefillQuantOp(hc_up.desc);
+            inv.hc_read_logits_out = d_read_logits.ptr;
+            inv.hc_mixed_out = d_mixed.ptr;
+            inv.router_weights = makePrefillQuantOp(router_q8.desc);
+            inv.routing_indices_out = d_r_idx.ptr;
+            inv.routing_weights_out = d_r_wts.ptr;
+            inv.shared_gate = makePrefillQuantOp(sh_g_q8.desc);
+            inv.shared_up   = makePrefillQuantOp(sh_u_q8.desc);
+            inv.shared_down = makePrefillQuantOp(sh_d_q8.desc);
+            inv.shared_gate_inp = d_sh_gate.ptr;
+            inv.shared_output = d_sh_out.ptr;
+            inv.direct_gate_descs = d_gd.ptr;
+            inv.direct_up_descs = d_ud.ptr;
+            inv.direct_down_descs = d_dd.ptr;
+            inv.routed_gate_up_codebook_mask = (std::uint64_t{1} << tc.gu_cb) | (force_compat ? std::uint64_t{1} : 0u);
+            inv.routed_down_codebook_mask = (std::uint64_t{1} << tc.dn_cb);
+            inv.routed_gate_up_all_coded = all_coded;
+            inv.route_partials = d_partials.ptr;
+            inv.routed_out = d_routed.ptr;
+            inv.combined_out = d_combined.ptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+            return inv;
+        };
+
+        auto runCaptured = [&](bool force_compat, int live,
+                               std::vector<float> &sh_out,
+                               std::vector<float> &r_idx_out,
+                               std::vector<float> &r_wts_out,
+                               std::vector<float> &comb_out) {
+            const std::uint64_t gen = next_gen++;
+            const auto adm = pf::prepareCUDARetainedPrefillHCFFN(device, makeInv(force_compat), gen);
+            ASSERT_EQ(adm.shard, force_compat ? pf::PrefillHCFFNCodebookShard::GeneralCompat : tc.expected_shard);
+            ScopedCUDAGraphExec g;
+            requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeRelaxed), "beginCapture fr640");
+            pf::launchCUDARetainedPrefillHCFFN(adm, s.stream, gen);
+            requireCUDA(cudaStreamEndCapture(s.stream, &g.graph), "endCapture fr640");
+            requireCUDA(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0), "instantiate fr640");
+
+            d_live_rows.upload(std::vector<std::int32_t>{live}, s.stream);
+            d_sh_out.zero(s.stream);
+            d_combined.zero(s.stream);
+            requireCUDA(cudaGraphLaunch(g.exec, s.stream), "launch fr640 #1");
+            sh_out = d_sh_out.download(s.stream);
+            r_idx_out = d_r_idx.download(s.stream);
+            r_wts_out = d_r_wts.download(s.stream);
+            comb_out = d_combined.download(s.stream);
+
+            d_combined.zero(s.stream);
+            requireCUDA(cudaGraphLaunch(g.exec, s.stream), "launch fr640 #2");
+            const auto comb2 = d_combined.download(s.stream);
+            EXPECT_EQ(std::memcmp(comb_out.data(), comb2.data(), static_cast<std::size_t>(live) * kH * sizeof(float)), 0)
+                << "Non-deterministic reset replay on " << tc.label << " live=" << live;
+        };
+
+        for (const int live : {kM, 19})
+        {
+            std::vector<float> sh_fast, r_idx_fast, r_wts_fast, comb_fast;
+            std::vector<float> sh_ref, r_idx_ref, r_wts_ref, comb_ref;
+            runCaptured(false, live, sh_fast, r_idx_fast, r_wts_fast, comb_fast);
+            runCaptured(true,  live, sh_ref,  r_idx_ref,  r_wts_ref,  comb_ref);
+            const std::size_t row_bytes = static_cast<std::size_t>(live) * kH * sizeof(float);
+            double l2 = 0.0;
+            for (int i = 0; i < live * kH; ++i)
+            {
+                ASSERT_TRUE(std::isfinite(comb_fast[i]));
+                l2 += static_cast<double>(comb_fast[i]) * comb_fast[i];
+            }
+            ASSERT_GT(l2, 1e-3) << "Non-vacuity guard failed on " << tc.label;
+            const bool sh_eq = (std::memcmp(sh_fast.data(), sh_ref.data(), row_bytes) == 0);
+            const bool ridx_eq = (std::memcmp(r_idx_fast.data(), r_idx_ref.data(), static_cast<std::size_t>(live) * kTopK * sizeof(float)) == 0);
+            const bool rwts_eq = (std::memcmp(r_wts_fast.data(), r_wts_ref.data(), static_cast<std::size_t>(live) * kTopK * sizeof(float)) == 0);
+            const bool comb_eq = (std::memcmp(comb_fast.data(), comb_ref.data(), row_bytes) == 0);
+            if (!comb_eq || !sh_eq || !ridx_eq || !rwts_eq)
+            {
+                int first_r = -1, first_c = -1, b0_m = 0, b1_m = 0, b2_m = 0;
+                float fv = 0.0f, rv = 0.0f;
+                for (int r = 0; r < live; ++r)
+                {
+                    bool row_diff = false;
+                    for (int c = 0; c < kH; ++c)
+                    {
+                        const int idx = r * kH + c;
+                        if (std::memcmp(&comb_fast[idx], &comb_ref[idx], sizeof(float)) != 0)
+                        {
+                            if (first_r < 0) { first_r = r; first_c = c; fv = comb_fast[idx]; rv = comb_ref[idx]; }
+                            row_diff = true;
+                        }
+                    }
+                    if (row_diff) { if (r < 72) ++b0_m; else if (r < 92) ++b1_m; else ++b2_m; }
+                }
+                ADD_FAILURE() << "Fr=640 0-ULP mismatch on " << tc.label << " live=" << live
+                              << " sh_eq=" << sh_eq << " ridx_eq=" << ridx_eq << " rwts_eq=" << rwts_eq
+                              << " diff_rows(b0/b1/b2)=" << b0_m << "/" << b1_m << "/" << b2_m
+                              << " first=(" << first_r << "," << first_c << ") fast=" << fv << " ref=" << rv;
+            }
+        }
+    }
+}
