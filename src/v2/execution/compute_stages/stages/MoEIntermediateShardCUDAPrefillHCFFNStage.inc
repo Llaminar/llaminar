@@ -679,6 +679,7 @@ public:
                         ? std::uint8_t{1u}
                         : std::uint8_t{0u},
                 .record_prefill_demand = record_prefill_demand ? std::uint8_t{1u} : std::uint8_t{0u},
+                .skip_nonlocal_zero = (d_peer_publish != nullptr) ? std::uint8_t{1u} : std::uint8_t{0u},
             };
             const std::vector<cuda_mapped_overlay::Region1OverlayBinding> ov_vec{ov};
             if (!uploadCUDAMappedOverlayArray(

@@ -325,11 +325,29 @@ public:
                             .identity = "cuda_overlay_return_lane_valid",
                         });
                 }
-                if (!return_lanes_storage_->requireInput(stream) || !lane_valid_storage_->requireOutput(stream))
+                if (decl_.route_reduce && decl_.top_k > 0 && lanes.size() <= 63u && !slot_remote_tag_storage_)
+                {
+                    const std::size_t tag_bytes =
+                        static_cast<std::size_t>(decl_.row_capacity) * static_cast<std::size_t>(decl_.top_k);
+                    const std::size_t tag_words = (tag_bytes + sizeof(std::int32_t) - 1u) / sizeof(std::int32_t);
+                    slot_remote_tag_storage_ = std::make_shared<MoEOverlayPersistentGraphStorage>(
+                        MoEOverlayPersistentGraphStorage::Config{
+                            .device = device(),
+                            .type = MoEOverlayGraphStorageType::Int32,
+                            .shape = {std::max<std::size_t>(1u, tag_words)},
+                            .immutable_input = false,
+                            .identity = "cuda_overlay_return_slot_remote_tag",
+                        });
+                }
+                if (!return_lanes_storage_->requireInput(stream) || !lane_valid_storage_->requireOutput(stream) ||
+                    (slot_remote_tag_storage_ && !slot_remote_tag_storage_->requireOutput(stream)))
                     throw std::runtime_error("CUDAMappedOverlayReturnFoldGate return storage not ready");
                 inv.return_lanes = static_cast<const cuda_return_fold_gate::MappedOverlayReturnLane *>(
                     return_lanes_storage_->deviceData());
                 inv.lane_valid = static_cast<std::int32_t *>(lane_valid_storage_->deviceData());
+                inv.slot_remote_tag = slot_remote_tag_storage_
+                    ? static_cast<std::uint8_t *>(slot_remote_tag_storage_->deviceData())
+                    : nullptr;
                 inv.return_lane_count = static_cast<std::uint32_t>(lanes.size());
                 inv.retire_final_stage = retire_final;
             }
@@ -486,6 +504,7 @@ public:
         {
             mix(inv_.return_lane_count);
             mix(reinterpret_cast<std::uintptr_t>(inv_.return_lanes));
+            mix(reinterpret_cast<std::uintptr_t>(inv_.slot_remote_tag));
             mix(reinterpret_cast<std::uintptr_t>(inv_.combined_output));
         }
         return h ? h : 1u;
@@ -543,6 +562,8 @@ private:
             throw std::logic_error("CUDAMappedOverlayReturnFoldGate return lanes storage invalid");
         if (lane_valid_storage_ && !lane_valid_storage_->requireOutput(stream))
             throw std::logic_error("CUDAMappedOverlayReturnFoldGate lane_valid storage invalid");
+        if (slot_remote_tag_storage_ && !slot_remote_tag_storage_->requireOutput(stream))
+            throw std::logic_error("CUDAMappedOverlayReturnFoldGate slot_remote_tag storage invalid");
         if (peer_bindings_storage_ && !peer_bindings_storage_->requireInput(stream))
             throw std::logic_error("CUDAMappedOverlayReturnFoldGate peer bindings storage invalid");
         if (validation_status_storage_ && !validation_status_storage_->requireOutput(stream))
@@ -558,6 +579,7 @@ private:
     std::vector<TensorBase *> weights_;
     std::shared_ptr<MoEOverlayPersistentGraphStorage> return_lanes_storage_;
     std::shared_ptr<MoEOverlayPersistentGraphStorage> lane_valid_storage_;
+    std::shared_ptr<MoEOverlayPersistentGraphStorage> slot_remote_tag_storage_;
     std::shared_ptr<MoEOverlayPersistentGraphStorage> peer_bindings_storage_;
     std::shared_ptr<MoEOverlayPersistentGraphStorage> validation_status_storage_;
     std::shared_ptr<MoEOverlayPersistentGraphStorage> gate_factors_storage_;

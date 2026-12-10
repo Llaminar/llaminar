@@ -972,3 +972,615 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         }
     }
 }
+
+/**
+ * @test Zero-copy direct-from-mapped remote return fold (`slot_remote_tag != nullptr`) and
+ *       vectorized 128-bit FP32 0-ULP fold (including `-0.0f` sign-bit preservation, `M=1`
+ *       Phase-1 gate overlap, partial live rows, multi-route Fixed16 rows with wide 32-bit
+ *       fallback, and proof that remote slots in root VRAM are NEVER written/materialized).
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2DirectRemoteFoldAndVec4FP32ZeroULP)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+    constexpr int kH = 256;
+    constexpr int kTopK = 10;
+    constexpr std::uint32_t kReturnLanes = 2u;
+    constexpr float kRootRemotePoison = 777.25f;
+
+    struct DirectCase
+    {
+        const char *label;
+        int row_cap;
+        int live_rows;
+        MoENodeLocalRoutePayloadPrecision precision;
+        bool fuse_peer_shared_reduce;
+    };
+    const std::array<DirectCase, 4> cases = {{
+        {"M1_DirectRemote_FP32_NegZero_GateOverlap",   1,  1, MoENodeLocalRoutePayloadPrecision::FP32,                   true},
+        {"M8_DirectRemote_FP32_Vec4",                  8,  8, MoENodeLocalRoutePayloadPrecision::FP32,                   false},
+        {"M16_Live11_DirectRemote_FP32_Vec4",         16, 11, MoENodeLocalRoutePayloadPrecision::FP32,                   true},
+        {"M64_Live13_DirectRemote_Fixed16_WideMix",   64, 13, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true},
+    }};
+
+    std::uint64_t next_gen = 19501u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const int M = tc.row_cap;
+        const int live_M = tc.live_rows;
+        const std::uint32_t total_slots = static_cast<std::uint32_t>(M * kTopK);
+        const bool fixed_pt =
+            (M > 1 && tc.precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16);
+        const MoEOverlayInferenceGraphRole graph_role =
+            fixed_pt ? MoEOverlayInferenceGraphRole::MainPrefill
+                     : MoEOverlayInferenceGraphRole::MTPGroupedVerifier;
+        const MoEOverlayActivationPrefillWirePolicy wire_policy =
+            fixed_pt ? MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16
+                     : MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+
+        // Assign slots across root (0), peer (1), remote lane 0 (-1, even remote), remote lane 1 (-1, odd remote).
+        // Each row has multiple slots owned by remote lane 0 (k=2,5,8) and lane 1 (k=4,7) to test
+        // multi-route-per-row Fixed16 folding (orig0 carries row sum, orig1..k-1 stay untagged!).
+        std::vector<std::int32_t> h_parts(total_slots, -1);
+        std::vector<int> h_remote_lane(total_slots, -1);
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                if (k == 0 || k == 3 || k == 6 || k == 9)
+                {
+                    h_parts[sl] = 0;
+                }
+                else if (k == 1)
+                {
+                    h_parts[sl] = 1;
+                }
+                else if (k == 2 || k == 5 || k == 8)
+                {
+                    h_parts[sl] = -1;
+                    h_remote_lane[sl] = 0;
+                }
+                else
+                {
+                    h_parts[sl] = -1;
+                    h_remote_lane[sl] = 1;
+                }
+            }
+        }
+
+        // Pre-poison root_slots for remote slots with kRootRemotePoison to prove zero-copy!
+        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, kRootRemotePoison);
+        std::vector<float> h_peer_fp32(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<float> h_peer_wire(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<std::uint64_t> h_slot_epochs(total_slots, 0u);
+        std::vector<float> h_norm_in(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> h_sh_gate(kH, 0.0f); // dot == 0 -> exact sigmoid(0) == 0.5f
+        std::vector<float> h_sh_out(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> h_peer_sh_out(static_cast<std::size_t>(M) * kH, 0.0f);
+
+        std::array<std::vector<float>, kReturnLanes> h_ret_fp32;
+        std::array<std::vector<float>, kReturnLanes> h_ret_wire;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_row_ids;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_entry_offsets;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_orig_slots;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_compact_slots;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_row_wide;
+        for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+        {
+            h_ret_fp32[li].assign(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+            h_ret_wire[li].assign(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+            h_ret_entry_offsets[li].push_back(0);
+        }
+
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                const std::uint32_t h = static_cast<std::uint32_t>((r * 67 + c * 19 + ci * 31) * 2654435761u);
+                h_norm_in[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>(h & 0x3Fu) - 32) * 0.015625f;
+                h_sh_out[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>((h >> 6) & 0x3Fu) - 32) * 0.03125f;
+                h_peer_sh_out[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>((h >> 12) & 0x3Fu) - 32) * 0.03125f;
+            }
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                const std::int32_t part = h_parts[sl];
+                const bool make_peer_wide = fixed_pt && (part == 1) && ((r & 1) == 1);
+                for (int c = 0; c < kH; ++c)
+                {
+                    const std::uint32_t h = static_cast<std::uint32_t>((sl * 131 + c * 17 + ci * 13) * 2654435761u);
+                    float v = (static_cast<int>(h & 0x7Fu) - 64) * 0.015625f;
+                    // On M=1 col 0, make every route -0.0f to verify exact IEEE -0.0f + 0.0f = +0.0f!
+                    if (M == 1 && c == 0)
+                        v = -0.0f;
+                    if (make_peer_wide && c == 0)
+                        v = 10.5f;
+                    if (part == 0)
+                        h_root_slots[base + c] = v;
+                    else if (part == 1)
+                        h_peer_fp32[base + c] = v;
+                    else
+                        h_ret_fp32[static_cast<std::size_t>(h_remote_lane[sl])][base + c] = v;
+                }
+                if (part == 1)
+                {
+                    if (fixed_pt)
+                    {
+                        if (make_peer_wide)
+                        {
+                            auto *dst_i32 = reinterpret_cast<std::int32_t *>(h_peer_wire.data() + base);
+                            for (int c = 0; c < kH; ++c)
+                                dst_i32[c] = hostQuantizePrefillFixed32(h_peer_fp32[base + c]);
+                            h_slot_epochs[sl] = (std::uint64_t{1} << 63u) | 1u;
+                        }
+                        else
+                        {
+                            auto *dst_i16 = reinterpret_cast<std::int16_t *>(h_peer_wire.data() + base);
+                            for (int c = 0; c < kH; ++c)
+                                dst_i16[c] = static_cast<std::int16_t>(hostQuantizePrefillFixed32(h_peer_fp32[base + c]));
+                            h_slot_epochs[sl] = 1u;
+                        }
+                    }
+                    else
+                    {
+                        std::memcpy(h_peer_wire.data() + base, h_peer_fp32.data() + base, kH * sizeof(float));
+                        h_slot_epochs[sl] = 1u;
+                    }
+                }
+            }
+
+            // Build compact dispatch metadata + return wire payload for each remote lane on this row.
+            for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+            {
+                std::vector<std::int32_t> lane_slots;
+                for (int k = 0; k < kTopK; ++k)
+                {
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    if (h_remote_lane[sl] == static_cast<int>(li))
+                        lane_slots.push_back(static_cast<std::int32_t>(sl));
+                }
+                if (lane_slots.empty())
+                    continue;
+                const int cr = static_cast<int>(h_ret_row_ids[li].size());
+                h_ret_row_ids[li].push_back(r);
+                for (std::size_t idx = 0u; idx < lane_slots.size(); ++idx)
+                {
+                    h_ret_orig_slots[li].push_back(lane_slots[idx]);
+                    h_ret_compact_slots[li].push_back(cr * kTopK + static_cast<int>(idx));
+                }
+                h_ret_entry_offsets[li].push_back(static_cast<std::int32_t>(h_ret_orig_slots[li].size()));
+
+                if (fixed_pt)
+                {
+                    // Sum all routes for this lane/row into orig0 in Q14 (matches ROCm FixedPoint32Adaptive16 wire).
+                    const bool row_wide = ((r + static_cast<int>(li)) & 1) != 0;
+                    h_ret_row_wide[li].push_back(row_wide ? 1 : 0);
+                    const std::size_t orig0_base = static_cast<std::size_t>(lane_slots[0]) * kH;
+                    if (row_wide)
+                    {
+                        auto *dst32 = reinterpret_cast<std::int32_t *>(h_ret_wire[li].data() + orig0_base);
+                        for (int c = 0; c < kH; ++c)
+                        {
+                            std::int32_t acc = 0;
+                            for (std::int32_t sl : lane_slots)
+                            {
+                                float v = h_ret_fp32[li][static_cast<std::size_t>(sl) * kH + c];
+                                if (c == 0 && sl == lane_slots[0])
+                                {
+                                    v = 11.25f; // force wide 32-bit value
+                                    h_ret_fp32[li][static_cast<std::size_t>(sl) * kH + c] = v;
+                                }
+                                acc += hostQuantizePrefillFixed32(v);
+                            }
+                            dst32[c] = acc;
+                        }
+                    }
+                    else
+                    {
+                        auto *dst16 = reinterpret_cast<std::int16_t *>(h_ret_wire[li].data() + orig0_base);
+                        for (int c = 0; c < kH; ++c)
+                        {
+                            std::int32_t acc = 0;
+                            for (std::int32_t sl : lane_slots)
+                                acc += hostQuantizePrefillFixed32(h_ret_fp32[li][static_cast<std::size_t>(sl) * kH + c]);
+                            dst16[c] = static_cast<std::int16_t>(acc);
+                        }
+                    }
+                }
+                else
+                {
+                    h_ret_row_wide[li].push_back(0);
+                    for (std::int32_t sl : lane_slots)
+                    {
+                        const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                        std::memcpy(h_ret_wire[li].data() + base, h_ret_fp32[li].data() + base, kH * sizeof(float));
+                    }
+                }
+            }
+        }
+
+        // Compute independent host reference.
+        std::vector<float> ref_routed(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> ref_combined(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> ref_shared_gated(static_cast<std::size_t>(M) * kH, 0.0f);
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                float routed_val = 0.0f;
+                if (fixed_pt)
+                {
+                    std::int32_t acc = 0;
+                    for (int k = 0; k < kTopK; ++k)
+                    {
+                        const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                        const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                        const std::int32_t part = h_parts[sl];
+                        if (part == 0)
+                            acc += hostQuantizePrefillFixed32(h_root_slots[base + c]);
+                        else if (part == 1)
+                            acc += hostQuantizePrefillFixed32(h_peer_fp32[base + c]);
+                        else
+                            acc += hostQuantizePrefillFixed32(
+                                h_ret_fp32[static_cast<std::size_t>(h_remote_lane[sl])][base + c]);
+                    }
+                    routed_val = static_cast<float>(acc) * kPrefillFixedInvScale;
+                }
+                else
+                {
+                    float acc = 0.0f;
+                    for (int k = 0; k < kTopK; ++k)
+                    {
+                        const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                        const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                        const std::int32_t part = h_parts[sl];
+                        float contrib = 0.0f;
+                        if (part == 0)
+                            contrib = h_root_slots[base + c];
+                        else if (part == 1)
+                            contrib = h_peer_fp32[base + c];
+                        else
+                            contrib = h_ret_fp32[static_cast<std::size_t>(h_remote_lane[sl])][base + c];
+                        acc = acc + contrib;
+                    }
+                    routed_val = acc;
+                }
+                const std::size_t idx = static_cast<std::size_t>(r) * kH + c;
+                ref_routed[idx] = routed_val;
+                const float sh_sum = tc.fuse_peer_shared_reduce
+                    ? (h_sh_out[idx] + h_peer_sh_out[idx])
+                    : h_sh_out[idx];
+                const float sg = 0.5f * sh_sum;
+                ref_shared_gated[idx] = sg;
+                ref_combined[idx] = routed_val + sg;
+            }
+        }
+
+        // Allocate device arrays.
+        DeviceArray<std::int32_t> d_parts(total_slots);
+        DeviceArray<float> d_root_slots(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<float> d_peer_wire(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<std::uint64_t> d_slot_epochs(total_slots);
+        DeviceArray<MoENodeLocalRouteLaneControl> d_peer_ctrl(1);
+        DeviceArray<MoENodeLocalRoutePeerDeviceBinding> d_peers(1);
+        DeviceArray<std::int32_t> d_val_status(1);
+        DeviceArray<std::int32_t> d_live_rows(1);
+        DeviceArray<float> d_dense_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_norm_in(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_sh_gate(kH);
+        DeviceArray<float> d_sh_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_peer_sh_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_combined_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_gate_scratch(M);
+        DeviceArray<std::int32_t> d_lane_valid(kReturnLanes);
+        DeviceArray<std::uint8_t> d_slot_remote_tag(total_slots);
+
+        d_parts.upload(h_parts, s.stream);
+        d_root_slots.upload(h_root_slots, s.stream);
+        d_peer_wire.upload(h_peer_wire, s.stream);
+        d_slot_epochs.upload(h_slot_epochs, s.stream);
+        d_live_rows.uploadOne(live_M, s.stream);
+        d_norm_in.upload(h_norm_in, s.stream);
+        d_sh_gate.upload(h_sh_gate, s.stream);
+        d_peer_sh_out.upload(h_peer_sh_out, s.stream);
+
+        struct RetLaneDev
+        {
+            DeviceArray<MoEOverlayActivationEpochControl> ctrl;
+            DeviceArray<MoEOverlayActivationDeviceEpochGrant> grant;
+            DeviceArray<float> dummy_hidden;
+            DeviceArray<float> ret_buf;
+            DeviceArray<std::int32_t> row_ids, entry_offsets, expert_ids, orig_slots, compact_slots, row_wide;
+            DeviceArray<float> dummy_weights;
+            MoEOverlayActivationEpochControl h_ctrl{};
+            MoEOverlayActivationDeviceEpochGrant h_grant{};
+        };
+        std::vector<RetLaneDev> ret_devs;
+        ret_devs.reserve(kReturnLanes);
+        std::vector<r2::MappedOverlayReturnLane> h_return_lanes(kReturnLanes);
+
+        const std::uint32_t stage_ord = 0u;
+        const std::uint32_t buf_idx = moeOverlayActivationBufferIndex(stage_ord);
+        const std::uint64_t expected_tl = moeOverlayActivationLeasedTimelineValue(
+            moeOverlayActivationBufferVisit(stage_ord));
+
+        for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+        {
+            const std::uint64_t l_rows = h_ret_row_ids[li].size();
+            const std::uint64_t l_entries = h_ret_orig_slots[li].size();
+            RetLaneDev rd{
+                DeviceArray<MoEOverlayActivationEpochControl>(1),
+                DeviceArray<MoEOverlayActivationDeviceEpochGrant>(1),
+                DeviceArray<float>(static_cast<std::size_t>(M) * kH),
+                DeviceArray<float>(static_cast<std::size_t>(total_slots) * kH),
+                DeviceArray<std::int32_t>(M),
+                DeviceArray<std::int32_t>(M + 1),
+                DeviceArray<std::int32_t>(total_slots),
+                DeviceArray<std::int32_t>(total_slots),
+                DeviceArray<std::int32_t>(total_slots),
+                DeviceArray<std::int32_t>(M),
+                DeviceArray<float>(total_slots),
+            };
+            rd.dummy_hidden.zero(s.stream);
+            rd.expert_ids.zero(s.stream);
+            rd.dummy_weights.zero(s.stream);
+            rd.ret_buf.upload(h_ret_wire[li], s.stream);
+            h_ret_row_ids[li].resize(static_cast<std::size_t>(M), 0);
+            rd.row_ids.upload(h_ret_row_ids[li], s.stream);
+            h_ret_entry_offsets[li].resize(static_cast<std::size_t>(M) + 1u, static_cast<std::int32_t>(l_entries));
+            rd.entry_offsets.upload(h_ret_entry_offsets[li], s.stream);
+            h_ret_orig_slots[li].resize(total_slots, 0);
+            h_ret_compact_slots[li].resize(total_slots, 0);
+            rd.orig_slots.upload(h_ret_orig_slots[li], s.stream);
+            rd.compact_slots.upload(h_ret_compact_slots[li], s.stream);
+            h_ret_row_wide[li].resize(static_cast<std::size_t>(M), 0);
+            rd.row_wide.upload(h_ret_row_wide[li], s.stream);
+
+            auto &c = rd.h_ctrl;
+            c.channel.magic = kMoEOverlayActivationMagic;
+            c.channel.abi_version = kMoEOverlayActivationABIVersion;
+            c.channel.buffer_count = kMoEOverlayActivationBufferCount;
+            c.channel.stage_count = 1u;
+            c.channel.lane_ordinal = li;
+            c.channel.return_role = static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary);
+            c.channel.cohort_target = -1;
+            c.channel.channel_nonce = 0x55AA1100ULL + li;
+            c.channel.workspace_generation = next_gen;
+            c.channel.stage_manifest_digest = 0xDEADBEEF12340001ULL;
+            c.channel.source_world_rank = 0;
+            c.channel.target_world_rank = 1;
+            c.channel.source_participant_id = 0;
+            c.channel.target_participant_id = static_cast<std::int32_t>(2 + li);
+            c.channel.source_tier_priority = 0u;
+            c.channel.target_tier_priority = 1u;
+            c.channel.source_domain_ordinal = 0u;
+            c.channel.target_domain_ordinal = 1u;
+            c.channel.graph_role_mask = (1u << static_cast<std::uint32_t>(graph_role));
+
+            c.identity.epoch_generation = 1u;
+            c.identity.placement_epoch_floor = 7u;
+            c.identity.stage_count = c.channel.stage_count;
+            c.identity.lane_ordinal = c.channel.lane_ordinal;
+            c.identity.return_role = c.channel.return_role;
+            c.identity.cohort_target = c.channel.cohort_target;
+            c.identity.channel_nonce = c.channel.channel_nonce;
+            c.identity.workspace_generation = c.channel.workspace_generation;
+            c.identity.stage_manifest_digest = c.channel.stage_manifest_digest;
+            c.identity.source_world_rank = c.channel.source_world_rank;
+            c.identity.target_world_rank = c.channel.target_world_rank;
+            c.identity.source_participant_id = c.channel.source_participant_id;
+            c.identity.target_participant_id = c.channel.target_participant_id;
+            c.identity.source_tier_priority = c.channel.source_tier_priority;
+            c.identity.target_tier_priority = c.channel.target_tier_priority;
+            c.identity.source_domain_ordinal = c.channel.source_domain_ordinal;
+            c.identity.target_domain_ordinal = c.channel.target_domain_ordinal;
+            c.identity.graph_role = static_cast<std::uint32_t>(graph_role);
+            c.identity.request_count = 1u;
+            c.identity.physical_rows_per_request = static_cast<std::uint32_t>(M);
+            c.identity.digest = moeOverlayActivationIdentityDigest(c.identity);
+
+            c.admission.ready_signal = kMoEOverlayActivationAdmissionTimeline;
+            c.admission.state = static_cast<std::uint32_t>(MoEOverlayActivationAdmissionState::Armed);
+            c.admission.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+            c.admission.digest = c.identity.digest;
+            c.admission.last_generation = 1u;
+
+            c.continuation_status.digest = c.identity.digest;
+            c.continuation_status.generation = 1u;
+            c.continuation_status.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Armed);
+            c.continuation_status.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+            c.continuation_status.last_published_stage = 0;
+            c.continuation_status.last_consumed_stage = -1;
+
+            auto &buf = c.buffers[buf_idx];
+            buf.return_signal.value = expected_tl;
+            buf.return_descriptor.digest = c.identity.digest;
+            buf.return_descriptor.timeline = expected_tl;
+            buf.return_descriptor.placement_epoch = 7u;
+            buf.return_descriptor.stage_ordinal = stage_ord;
+            buf.return_descriptor.model_layer_index = 0;
+            buf.return_descriptor.live_rows = l_rows;
+            buf.return_descriptor.live_entries = l_entries;
+            buf.return_descriptor.payload_bytes = moeOverlayReturnPayloadBytesWithPolicy(
+                l_rows, l_entries, static_cast<std::uint32_t>(kH), fixed_pt);
+
+            auto &g = rd.h_grant;
+            g.digest = c.identity.digest;
+            g.generation = 1u;
+            g.placement_epoch = 7u;
+            g.live_rows = static_cast<std::uint32_t>(l_rows);
+            g.live_entries = static_cast<std::uint32_t>(l_entries);
+            g.stage_count = 1u;
+            g.physical_rows = M;
+            g.last_published_stage = 0;
+            g.last_consumed_stage = -1;
+            g.endpoint = static_cast<std::uint32_t>(MoEOverlayActivationEndpoint::Continuation);
+            g.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active);
+            g.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+            g.graph_role = graph_role;
+            g.channel_cohort_target = -1;
+            g.channel_return_role = c.channel.return_role;
+
+            rd.ctrl.uploadOne(c, s.stream);
+            rd.grant.uploadOne(g, s.stream);
+
+            auto &rl = h_return_lanes[li];
+            rl.packet.dispatch.row_ids = rd.row_ids.ptr;
+            rl.packet.dispatch.entry_offsets = rd.entry_offsets.ptr;
+            rl.packet.dispatch.expert_ids = rd.expert_ids.ptr;
+            rl.packet.dispatch.route_weights = rd.dummy_weights.ptr;
+            rl.packet.dispatch.original_route_slots = rd.orig_slots.ptr;
+            rl.packet.dispatch.compact_route_slots = rd.compact_slots.ptr;
+            rl.packet.dispatch.hidden_rows_fp32 = rd.dummy_hidden.ptr;
+            rl.packet.dispatch.row_capacity = static_cast<std::size_t>(M);
+            rl.packet.dispatch.entry_capacity = total_slots;
+            rl.packet.dispatch.d_model = kH;
+            rl.packet.dispatch.top_k = kTopK;
+            rl.packet.returned.canonical_route_contributions_fp32 = rd.ret_buf.ptr;
+            rl.packet.returned.route_slot_capacity = total_slots;
+            rl.packet.returned.d_model = kH;
+            rl.packet.returned.row_wide_flags = rd.row_wide.ptr;
+            rl.packet.control = rd.ctrl.ptr;
+            rl.packet.grant = rd.grant.ptr;
+            rl.packet.canonical_route_contributions_fp32 = d_root_slots.ptr;
+            rl.packet.retained_stage_count = 1u;
+            rl.packet.physical_rows = M;
+            rl.packet.stage_ordinal = stage_ord;
+            rl.packet.model_layer_index = 0;
+            rl.packet.prefill_wire_policy = wire_policy;
+            rl.wait.signal = &rd.ctrl.ptr->buffers[buf_idx].return_signal.value;
+            rl.wait.value = expected_tl;
+
+            ret_devs.push_back(std::move(rd));
+        }
+
+        DeviceArray<r2::MappedOverlayReturnLane> d_return_lanes(kReturnLanes);
+        d_return_lanes.upload(h_return_lanes, s.stream);
+
+        MoENodeLocalRouteLaneControl h_ctrl{};
+        h_ctrl.producer_participant = 1;
+        h_ctrl.root_participant = 0;
+        h_ctrl.route_capacity = total_slots;
+        h_ctrl.d_model = kH;
+        h_ctrl.produced_epoch = 1u;
+        h_ctrl.consumed_epoch = 0u;
+        d_peer_ctrl.uploadOne(h_ctrl, s.stream);
+
+        MoENodeLocalRoutePeerDeviceBinding h_peer{};
+        h_peer.control = d_peer_ctrl.ptr;
+        h_peer.slot_epochs = d_slot_epochs.ptr;
+        h_peer.route_payload = d_peer_wire.ptr;
+        h_peer.mapped_route_payload = d_peer_wire.ptr; // direct P2P peer
+        h_peer.producer_participant = 1;
+        h_peer.route_capacity = total_slots;
+        h_peer.d_model = kH;
+        h_peer.shared_payload = d_peer_sh_out.ptr;
+        h_peer.mapped_shared_payload = d_peer_sh_out.ptr;
+        d_peers.uploadOne(h_peer, s.stream);
+
+        r2::MappedOverlayReturnFoldGateInvocation inv{};
+        inv.row_capacity = M;
+        inv.top_k = kTopK;
+        inv.d_model = kH;
+        inv.live_rows = d_live_rows.ptr;
+        inv.return_lanes = d_return_lanes.ptr;
+        inv.lane_valid = d_lane_valid.ptr;
+        inv.slot_remote_tag = d_slot_remote_tag.ptr;
+        inv.return_lane_count = kReturnLanes;
+        inv.retire_final_stage = false;
+        inv.has_route_fold = true;
+        inv.route_consume.peers = d_peers.ptr;
+        inv.route_consume.peer_count = 1u;
+        inv.route_consume.root_canonical_route_contributions = d_root_slots.ptr;
+        inv.route_consume.domain_assignment.participant_ids = d_parts.ptr;
+        inv.route_consume.domain_assignment.capacity = total_slots;
+        inv.route_consume.external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank;
+        inv.route_consume.dense_output = d_dense_out.ptr;
+        inv.route_consume.validation_status = d_val_status.ptr;
+        inv.route_consume.root_participant = 0;
+        inv.route_consume.physical_rows = static_cast<std::uint32_t>(M);
+        inv.route_consume.top_k = static_cast<std::uint32_t>(kTopK);
+        inv.route_consume.d_model = static_cast<std::uint32_t>(kH);
+        inv.route_consume.ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        inv.route_consume.payload_precision = tc.precision;
+        inv.has_shared_gate = true;
+        inv.fuse_peer_shared_reduce = tc.fuse_peer_shared_reduce;
+        inv.normalized_input = d_norm_in.ptr;
+        inv.shared_gate_inp = d_sh_gate.ptr;
+        inv.shared_output = d_sh_out.ptr;
+        inv.combined_output = d_combined_out.ptr;
+        inv.gate_factors_scratch = d_gate_scratch.ptr;
+
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, next_gen++));
+
+        ScopedCUDAGraphExec cap;
+        requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal), "BeginCapture DirectR2");
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
+        requireCUDA(cudaStreamEndCapture(s.stream, &cap.graph), "EndCapture DirectR2");
+        EXPECT_EQ(countCapturedKernelNodes(cap.graph), 1u);
+        requireCUDA(cudaGraphInstantiate(&cap.exec, cap.graph, nullptr, nullptr, 0), "Instantiate DirectR2");
+
+        for (std::uint64_t epoch = 1u; epoch <= 2u; ++epoch)
+        {
+            h_ctrl.produced_epoch = epoch;
+            h_ctrl.consumed_epoch = epoch - 1u;
+            d_peer_ctrl.uploadOne(h_ctrl, s.stream);
+            for (std::uint32_t sl = 0u; sl < total_slots; ++sl)
+            {
+                if (h_parts[sl] == 1)
+                    h_slot_epochs[sl] = (h_slot_epochs[sl] & (std::uint64_t{1} << 63u)) | epoch;
+            }
+            d_slot_epochs.upload(h_slot_epochs, s.stream);
+            for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+            {
+                ret_devs[li].h_grant.last_consumed_stage = -1;
+                ret_devs[li].grant.uploadOne(ret_devs[li].h_grant, s.stream);
+            }
+            // Re-poison root_slots & outputs before each replay!
+            d_root_slots.upload(h_root_slots, s.stream);
+            std::vector<float> poison_out(static_cast<std::size_t>(M) * kH, -123.5f);
+            d_dense_out.upload(poison_out, s.stream);
+            d_sh_out.upload(h_sh_out, s.stream);
+            d_combined_out.upload(poison_out, s.stream);
+
+            requireCUDA(cudaGraphLaunch(cap.exec, s.stream), "GraphLaunch DirectR2");
+            requireCUDA(cudaStreamSynchronize(s.stream), "Sync DirectR2");
+
+            EXPECT_EQ(d_val_status.downloadOne(s.stream),
+                      static_cast<std::int32_t>(MoENodeLocalRouteExchangeCode::Success));
+            EXPECT_EQ(d_peer_ctrl.downloadOne(s.stream).consumed_epoch, epoch);
+            const auto got_lv = d_lane_valid.download(s.stream);
+            for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+                EXPECT_EQ(got_lv[li], 1) << "lane " << li << " failed return validation";
+
+            const auto got_routed = d_dense_out.download(s.stream);
+            const auto got_shared = d_sh_out.download(s.stream);
+            const auto got_combined = d_combined_out.download(s.stream);
+            ASSERT_EQ(std::memcmp(got_routed.data(), ref_routed.data(), got_routed.size() * sizeof(float)), 0)
+                << "DirectRemoteFold 0-ULP routed mismatch on epoch=" << epoch;
+            ASSERT_EQ(std::memcmp(got_shared.data(), ref_shared_gated.data(), got_shared.size() * sizeof(float)), 0)
+                << "DirectRemoteFold 0-ULP shared mismatch on epoch=" << epoch;
+            ASSERT_EQ(std::memcmp(got_combined.data(), ref_combined.data(), got_combined.size() * sizeof(float)), 0)
+                << "DirectRemoteFold 0-ULP combined mismatch on epoch=" << epoch;
+
+            // Prove zero-copy: remote slots in root VRAM were NEVER written!
+            const auto got_root = d_root_slots.download(s.stream);
+            for (std::uint32_t sl = 0u; sl < total_slots; ++sl)
+            {
+                if (h_parts[sl] == -1)
+                {
+                    EXPECT_EQ(got_root[static_cast<std::size_t>(sl) * kH], kRootRemotePoison)
+                        << "Zero-copy violated: remote slot " << sl << " was copied into root VRAM!";
+                }
+            }
+        }
+    }
+}

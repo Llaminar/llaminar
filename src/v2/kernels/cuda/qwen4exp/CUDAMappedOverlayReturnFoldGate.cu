@@ -69,10 +69,12 @@ namespace llaminar2::cuda::mapped_overlay
             volatile std::uint32_t active;
             volatile std::uint32_t use_q8;
             volatile std::uint32_t is_shared;
+            volatile std::uint32_t cached_member_count;
             volatile std::size_t width;
             const float *volatile src_row;
             float *volatile dst_row;
             unsigned long long *volatile shared_bytes_ptr;
+            MoEOverlayCachedSharedMember cached_members[16];
             float abs_buf[2][256];
             Q8DispatchWireScratch q8;
         };
@@ -640,6 +642,25 @@ namespace llaminar2::cuda::mapped_overlay
                     ? (is_compact ? launch.physical_rows : live_rows)
                     : 0;
                 sm.r = static_cast<std::int32_t>(blockIdx.x);
+                sm.cached_member_count = 0u;
+                if (is_shared_writer && !is_compact &&
+                    launch.shared_row_target_count == overlay->mapped_dispatch_lane_count &&
+                    overlay->mapped_dispatch_lane_count > 0u &&
+                    overlay->mapped_dispatch_lane_count <= 16u)
+                {
+                    sm.cached_member_count = overlay->mapped_dispatch_lane_count;
+                }
+            }
+            __syncthreads();
+            if (sm.cached_member_count != 0u && threadIdx.x < sm.cached_member_count)
+            {
+                const auto &ml = overlay->mapped_dispatch_lanes[threadIdx.x].pack;
+                const bool is_joint = ml.joint_route_target.enabled();
+                sm.cached_members[threadIdx.x] = {
+                    .target_participant_id = ml.target_participant_id,
+                    .cohort_target = is_joint ? ml.joint_route_target.cohortTarget() : -1,
+                    .is_joint = is_joint ? std::uint8_t{1u} : std::uint8_t{0u},
+                };
             }
             __syncthreads();
 
@@ -677,8 +698,13 @@ namespace llaminar2::cuda::mapped_overlay
                             static_cast<std::uint32_t>(launch.placement.ticket->selector & 1u);
                         const std::int32_t *routes =
                             selectPlacementBank(launch.placement, pbank).route_participants;
-                        want = (selectMoEOverlaySharedRow(launch, routes, launch.grant->placement_epoch, r) ==
-                                MoEOverlaySharedRowDecision::Needed);
+                        const auto decision = (sm.cached_member_count != 0u)
+                            ? selectMoEOverlaySharedRowWithCachedMembers(
+                                  launch, routes, launch.grant->placement_epoch, r,
+                                  sm.cached_members, sm.cached_member_count)
+                            : selectMoEOverlaySharedRow(
+                                  launch, routes, launch.grant->placement_epoch, r);
+                        want = (decision == MoEOverlaySharedRowDecision::Needed);
                     }
                     if (want)
                     {
@@ -777,14 +803,17 @@ namespace llaminar2::cuda::mapped_overlay
         const int total_slots = live_rows * top_k;
         const bool aligned4 = ((hidden & 3) == 0);
         const int hidden4 = hidden >> 2;
+        const bool skip_nonlocal_zero = (overlay->skip_nonlocal_zero != 0u);
 #pragma unroll 1
         for (int flat_slot = cta_id; flat_slot < total_slots; flat_slot += num_ctas)
         {
             const std::int32_t eid = static_cast<std::int32_t>(routing_indices[flat_slot]);
             const bool is_local = (local_mask == nullptr) || (__ldg(local_mask + eid) != 0u);
-            float *slot_ptr = route_partials + static_cast<std::size_t>(flat_slot) * hidden;
             if (!is_local)
             {
+                if (skip_nonlocal_zero)
+                    continue;
+                float *slot_ptr = route_partials + static_cast<std::size_t>(flat_slot) * hidden;
                 if (aligned4)
                 {
                     auto *slot4 = reinterpret_cast<float4 *>(slot_ptr);
@@ -799,6 +828,7 @@ namespace llaminar2::cuda::mapped_overlay
             }
             else if (preweight)
             {
+                float *slot_ptr = route_partials + static_cast<std::size_t>(flat_slot) * hidden;
                 const float w = routing_weights[flat_slot];
                 if (aligned4)
                 {
@@ -887,8 +917,75 @@ namespace llaminar2::cuda::mapped_overlay
             std::uint64_t epoch_word = next_epoch;
             if (fixed_pt)
             {
+                const bool fast_aligned =
+                    (width & 7u) == 0u && width <= static_cast<std::size_t>(blockDim.x) * 16u &&
+                    (((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) & 15u) == 0u);
                 bool is_wide = true;
-                if (q_scratch != nullptr)
+                if (fast_aligned)
+                {
+                    // Vectorized 128-bit float4 loads -> register buffer -> 128-bit uint4/int4 P2P stores
+                    // (eliminates 20 MB/layer global cta_scratch round-trip & 4x narrower 32-bit P2P stores!).
+                    const std::size_t chunks = width >> 3u;
+                    const auto *src4 = reinterpret_cast<const float4 *>(src);
+                    std::int32_t qb[2][8];
+                    int local_wide = 0;
+                    for (std::size_t pass = 0u; pass < 2u; ++pass)
+                    {
+                        const std::size_t c = threadIdx.x + pass * blockDim.x;
+                        if (c < chunks)
+                        {
+                            const float4 lo = src4[c * 2u];
+                            const float4 hi = src4[c * 2u + 1u];
+                            qb[pass][0] = quantizePrefillFixed32(lo.x);
+                            qb[pass][1] = quantizePrefillFixed32(lo.y);
+                            qb[pass][2] = quantizePrefillFixed32(lo.z);
+                            qb[pass][3] = quantizePrefillFixed32(lo.w);
+                            qb[pass][4] = quantizePrefillFixed32(hi.x);
+                            qb[pass][5] = quantizePrefillFixed32(hi.y);
+                            qb[pass][6] = quantizePrefillFixed32(hi.z);
+                            qb[pass][7] = quantizePrefillFixed32(hi.w);
+#pragma unroll
+                            for (int j = 0; j < 8; ++j)
+                                if (qb[pass][j] < -32768 || qb[pass][j] > 32767)
+                                    local_wide = 1;
+                        }
+                    }
+                    is_wide = (__syncthreads_or(local_wide) != 0);
+                    if (!is_wide)
+                    {
+                        auto *dst_u4 = reinterpret_cast<uint4 *>(dst);
+                        auto pk2 = [](std::int32_t a, std::int32_t b) -> std::uint32_t {
+                            return static_cast<std::uint32_t>(static_cast<std::uint16_t>(static_cast<std::int16_t>(a))) |
+                                   (static_cast<std::uint32_t>(static_cast<std::uint16_t>(static_cast<std::int16_t>(b))) << 16u);
+                        };
+                        for (std::size_t pass = 0u; pass < 2u; ++pass)
+                        {
+                            const std::size_t c = threadIdx.x + pass * blockDim.x;
+                            if (c < chunks)
+                            {
+                                dst_u4[c] = make_uint4(
+                                    pk2(qb[pass][0], qb[pass][1]),
+                                    pk2(qb[pass][2], qb[pass][3]),
+                                    pk2(qb[pass][4], qb[pass][5]),
+                                    pk2(qb[pass][6], qb[pass][7]));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        auto *dst_i4 = reinterpret_cast<int4 *>(dst);
+                        for (std::size_t pass = 0u; pass < 2u; ++pass)
+                        {
+                            const std::size_t c = threadIdx.x + pass * blockDim.x;
+                            if (c < chunks)
+                            {
+                                dst_i4[c * 2u] = make_int4(qb[pass][0], qb[pass][1], qb[pass][2], qb[pass][3]);
+                                dst_i4[c * 2u + 1u] = make_int4(qb[pass][4], qb[pass][5], qb[pass][6], qb[pass][7]);
+                            }
+                        }
+                    }
+                }
+                else if (q_scratch != nullptr)
                 {
                     int local_wide = 0;
                     for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
@@ -1269,11 +1366,27 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 inv.return_lane_count + (inv.has_route_fold ? 1u : 0u);
             const bool overlap_gate_in_phase1 =
                 inv.has_shared_gate && (num_ctas > gate_cta_base);
+            const bool direct_remote_fold =
+                (inv.slot_remote_tag != nullptr &&
+                 inv.has_route_fold &&
+                 inv.return_lane_count > 0u &&
+                 inv.return_lane_count <= 63u &&
+                 inv.route_consume.peer_count > 0u &&
+                 inv.route_consume.external_route_source ==
+                     MoEExternalCanonicalRouteSource::RootCanonicalRouteBank &&
+                 inv.route_consume.ownership != MoENodeLocalRouteOwnership::ContinuationCohort);
 
             // =========================================================================
             // Phase 1: Concurrent remote return acquire/validate + peer consume acquire
             //          (+ overlapped SharedExpertGate sigmoid dots on idle CTAs)
             // =========================================================================
+            if (direct_remote_fold && cta_id == 0u)
+            {
+                const std::uint32_t clear_slots =
+                    static_cast<std::uint32_t>(active_rows) * inv.route_consume.top_k;
+                for (std::uint32_t s = tid; s < clear_slots; s += kRegion2Threads)
+                    inv.slot_remote_tag[s] = 0u;
+            }
             if (inv.return_lane_count > 0u && inv.return_lanes != nullptr)
             {
 #pragma unroll 1
@@ -1404,6 +1517,53 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     const std::uint64_t lane_entries = sh.work.live_entries_lane;
                     if (lane_entries > pkt.returned.route_slot_capacity)
                         continue;
+
+                    if (direct_remote_fold)
+                    {
+                        // Zero-copy direct-from-mapped fold: scatter 1-byte (lane_id+1 | wide_bit)
+                        // per live remote route slot instead of copying 25-52 MB through root VRAM.
+                        const std::uint32_t gtid = cta_id * kRegion2Threads + tid;
+                        const std::uint32_t gstride = num_ctas * kRegion2Threads;
+                        if (sh.work.use_fixed_wire != 0u)
+                        {
+#pragma unroll 1
+                            for (std::uint64_t row = gtid; row < lane_rows; row += gstride)
+                            {
+                                const std::int32_t sb = loadPeerPublished(pkt.dispatch.entry_offsets + row);
+                                const std::int32_t se = loadPeerPublished(pkt.dispatch.entry_offsets + row + 1u);
+                                if (se > sb && sb >= 0 && static_cast<std::uint64_t>(se) <= lane_entries)
+                                {
+                                    const std::int32_t orig0 =
+                                        loadPeerPublished(pkt.dispatch.original_route_slots + sb);
+                                    if (orig0 >= 0 &&
+                                        static_cast<std::size_t>(orig0) < pkt.returned.route_slot_capacity)
+                                    {
+                                        const std::int32_t rw = pkt.returned.row_wide_flags
+                                            ? loadPeerPublished(pkt.returned.row_wide_flags + row)
+                                            : 1;
+                                        inv.slot_remote_tag[orig0] = static_cast<std::uint8_t>(
+                                            (li + 1u) | (rw != 0 ? 0x80u : 0u));
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+#pragma unroll 1
+                            for (std::uint64_t ce = gtid; ce < lane_entries; ce += gstride)
+                            {
+                                const std::int32_t orig =
+                                    loadPeerPublished(pkt.dispatch.original_route_slots + ce);
+                                if (orig >= 0 &&
+                                    static_cast<std::size_t>(orig) < pkt.returned.route_slot_capacity)
+                                {
+                                    inv.slot_remote_tag[orig] = static_cast<std::uint8_t>(li + 1u);
+                                }
+                            }
+                        }
+                        __syncthreads();
+                        continue;
+                    }
 
                     const std::size_t width = static_cast<std::size_t>(pkt.returned.d_model);
                     if (sh.work.use_fixed_wire != 0u)
@@ -1757,9 +1917,14 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     continue;
                 }
 
-                // Live row: resolve fixed-point route descriptors into shared memory once per tile.
+                // Live row: resolve route descriptors into shared memory once per tile.
                 const bool use_vec4_fixed =
                     fixed_point_fold && aligned_vec4 && inv.route_consume.top_k <= 32u;
+                const bool use_vec4_fp32 =
+                    inv.has_route_fold && !fixed_point_fold && aligned_vec4 &&
+                    inv.route_consume.top_k <= 32u &&
+                    (inv.route_consume.peer_count == 0u ||
+                     inv.route_consume.ownership != MoENodeLocalRouteOwnership::ContinuationCohort);
                 if (use_vec4_fixed && validation_ok)
                 {
                     const auto &rc = inv.route_consume;
@@ -1780,8 +1945,22 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                  rc.external_route_source ==
                                      MoEExternalCanonicalRouteSource::RootCanonicalRouteBank)
                         {
-                            kind = 2u;
-                            ptr = rc.root_canonical_route_contributions + slot_base;
+                            if (direct_remote_fold)
+                            {
+                                const std::uint8_t rtag = inv.slot_remote_tag[slot];
+                                if (rtag != 0u)
+                                {
+                                    const std::uint32_t rli = static_cast<std::uint32_t>(rtag & 0x7fu) - 1u;
+                                    ptr = inv.return_lanes[rli].packet.returned.canonical_route_contributions_fp32 +
+                                          slot_base;
+                                    kind = ((rtag & 0x80u) != 0u) ? 4u : 3u;
+                                }
+                            }
+                            else
+                            {
+                                kind = 2u;
+                                ptr = rc.root_canonical_route_contributions + slot_base;
+                            }
                         }
                         else if (participant >= 0)
                         {
@@ -1838,10 +2017,21 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 else if (kind == 3u)
                                 {
                                     const auto *src16 = static_cast<const std::int16_t *>(ptr) + col4;
-                                    a0 += static_cast<std::int32_t>(loadPeerPublished(src16 + 0u));
-                                    a1 += static_cast<std::int32_t>(loadPeerPublished(src16 + 1u));
-                                    a2 += static_cast<std::int32_t>(loadPeerPublished(src16 + 2u));
-                                    a3 += static_cast<std::int32_t>(loadPeerPublished(src16 + 3u));
+                                    if ((reinterpret_cast<std::uintptr_t>(src16) & 7u) == 0u)
+                                    {
+                                        const uint2 packed = __ldcv(reinterpret_cast<const uint2 *>(src16));
+                                        a0 += static_cast<std::int32_t>(static_cast<std::int16_t>(packed.x & 0xffffu));
+                                        a1 += static_cast<std::int32_t>(static_cast<std::int16_t>(packed.x >> 16u));
+                                        a2 += static_cast<std::int32_t>(static_cast<std::int16_t>(packed.y & 0xffffu));
+                                        a3 += static_cast<std::int32_t>(static_cast<std::int16_t>(packed.y >> 16u));
+                                    }
+                                    else
+                                    {
+                                        a0 += static_cast<std::int32_t>(loadPeerPublished(src16 + 0u));
+                                        a1 += static_cast<std::int32_t>(loadPeerPublished(src16 + 1u));
+                                        a2 += static_cast<std::int32_t>(loadPeerPublished(src16 + 2u));
+                                        a3 += static_cast<std::int32_t>(loadPeerPublished(src16 + 3u));
+                                    }
                                 }
                                 else if (kind == 4u)
                                 {
@@ -1858,6 +2048,173 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 static_cast<float>(a1) * kInv,
                                 static_cast<float>(a2) * kInv,
                                 static_cast<float>(a3) * kInv);
+                        }
+                        if (inv.route_consume.dense_output != nullptr)
+                            reinterpret_cast<float4 *>(inv.route_consume.dense_output)[v_idx] = r4;
+                        if (inv.has_shared_gate)
+                        {
+                            const float gate = inv.gate_factors_scratch[row];
+                            float4 s4 = reinterpret_cast<const float4 *>(inv.shared_output)[v_idx];
+                            if (inv.fuse_peer_shared_reduce && inv.route_consume.peer_count > 0u)
+                            {
+                                const auto &rc = inv.route_consume;
+                                bool added_root = false;
+                                bool added_any = false;
+                                float4 acc4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 1
+                                for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
+                                {
+                                    const auto &peer = rc.peers[p];
+                                    if (!added_root && rc.root_participant < peer.producer_participant)
+                                    {
+                                        acc4 = added_any
+                                            ? make_float4(
+                                                  device_fp32_contract::add(acc4.x, s4.x),
+                                                  device_fp32_contract::add(acc4.y, s4.y),
+                                                  device_fp32_contract::add(acc4.z, s4.z),
+                                                  device_fp32_contract::add(acc4.w, s4.w))
+                                            : s4;
+                                        added_root = true;
+                                        added_any = true;
+                                    }
+                                    const float *psh = peer.mapped_shared_payload
+                                        ? peer.mapped_shared_payload
+                                        : peer.shared_payload;
+                                    if (psh != nullptr)
+                                    {
+                                        const float4 p4 = loadPeerPublishedFloat4(
+                                            reinterpret_cast<const float4 *>(psh) + v_idx);
+                                        acc4 = added_any
+                                            ? make_float4(
+                                                  device_fp32_contract::add(acc4.x, p4.x),
+                                                  device_fp32_contract::add(acc4.y, p4.y),
+                                                  device_fp32_contract::add(acc4.z, p4.z),
+                                                  device_fp32_contract::add(acc4.w, p4.w))
+                                            : p4;
+                                        added_any = true;
+                                    }
+                                }
+                                if (!added_root)
+                                {
+                                    acc4 = added_any
+                                        ? make_float4(
+                                              device_fp32_contract::add(acc4.x, s4.x),
+                                              device_fp32_contract::add(acc4.y, s4.y),
+                                              device_fp32_contract::add(acc4.z, s4.z),
+                                              device_fp32_contract::add(acc4.w, s4.w))
+                                        : s4;
+                                }
+                                s4 = acc4;
+                            }
+                            const float4 g4 = make_float4(
+                                device_fp32_contract::multiply(gate, s4.x),
+                                device_fp32_contract::multiply(gate, s4.y),
+                                device_fp32_contract::multiply(gate, s4.z),
+                                device_fp32_contract::multiply(gate, s4.w));
+                            reinterpret_cast<float4 *>(inv.shared_output)[v_idx] = g4;
+                            reinterpret_cast<float4 *>(inv.combined_output)[v_idx] = make_float4(
+                                device_fp32_contract::add(r4.x, g4.x),
+                                device_fp32_contract::add(r4.y, g4.y),
+                                device_fp32_contract::add(r4.z, g4.z),
+                                device_fp32_contract::add(r4.w, g4.w));
+                        }
+                    }
+                    __syncthreads();
+                    continue;
+                }
+
+                // Vectorized 128-bit float4 strict 0-ULP ascending-slot FP32 fold (M=1..16 decode/verifier & FP32 prefill).
+                if (use_vec4_fp32)
+                {
+                    if (validation_ok)
+                    {
+                        const auto &rc = inv.route_consume;
+                        if (tid < rc.top_k)
+                        {
+                            const std::uint32_t slot = static_cast<std::uint32_t>(row) * rc.top_k + tid;
+                            const std::size_t slot_base = static_cast<std::size_t>(slot) * rc.d_model;
+                            std::uint8_t kind = 0u;
+                            const void *ptr = nullptr;
+                            if (rc.peer_count == 0u)
+                            {
+                                kind = 1u;
+                                ptr = rc.root_canonical_route_contributions + slot_base;
+                            }
+                            else
+                            {
+                                const std::int32_t participant =
+                                    moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot);
+                                if (participant == rc.root_participant)
+                                {
+                                    kind = 1u;
+                                    ptr = rc.root_canonical_route_contributions + slot_base;
+                                }
+                                else if (participant < 0 &&
+                                         rc.external_route_source ==
+                                             MoEExternalCanonicalRouteSource::RootCanonicalRouteBank)
+                                {
+                                    if (direct_remote_fold)
+                                    {
+                                        const std::uint8_t rtag = inv.slot_remote_tag[slot];
+                                        if (rtag != 0u)
+                                        {
+                                            const std::uint32_t rli = static_cast<std::uint32_t>(rtag & 0x7fu) - 1u;
+                                            kind = 2u;
+                                            ptr = inv.return_lanes[rli].packet.returned.canonical_route_contributions_fp32 +
+                                                  slot_base;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        kind = 1u;
+                                        ptr = rc.root_canonical_route_contributions + slot_base;
+                                    }
+                                }
+                                else if (participant >= 0)
+                                {
+                                    const auto *peer = moe_node_local_route_device::peerForParticipant(rc, participant);
+                                    if (peer)
+                                    {
+                                        ptr = peer->route_payload + slot_base;
+                                        kind = (peer->mapped_route_payload == peer->route_payload) ? 2u : 1u;
+                                    }
+                                }
+                            }
+                            sh.fold.route_kind[tid] = kind;
+                            sh.fold.route_ptr[tid] = ptr;
+                        }
+                        __syncthreads();
+                    }
+
+                    const std::uint32_t vec_col = col_tile * kRegion2Threads + tid;
+                    const std::uint32_t col4 = vec_col * 4u;
+                    if (col4 < static_cast<std::uint32_t>(inv.d_model))
+                    {
+                        const std::size_t v_idx = (row_off >> 2u) + vec_col;
+                        float4 r4 = make_float4(qnan, qnan, qnan, qnan);
+                        if (validation_ok)
+                        {
+                            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll 1
+                            for (std::uint32_t route = 0u; route < inv.route_consume.top_k; ++route)
+                            {
+                                const std::uint8_t kind = sh.fold.route_kind[route];
+                                float4 c4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                if (kind == 1u)
+                                {
+                                    c4 = reinterpret_cast<const float4 *>(sh.fold.route_ptr[route])[vec_col];
+                                }
+                                else if (kind == 2u)
+                                {
+                                    c4 = loadPeerPublishedFloat4(
+                                        reinterpret_cast<const float4 *>(sh.fold.route_ptr[route]) + vec_col);
+                                }
+                                s0 = device_fp32_contract::add(s0, c4.x);
+                                s1 = device_fp32_contract::add(s1, c4.y);
+                                s2 = device_fp32_contract::add(s2, c4.z);
+                                s3 = device_fp32_contract::add(s3, c4.w);
+                            }
+                            r4 = make_float4(s0, s1, s2, s3);
                         }
                         if (inv.route_consume.dense_output != nullptr)
                             reinterpret_cast<float4 *>(inv.route_consume.dense_output)[v_idx] = r4;
@@ -1973,10 +2330,36 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                          rc.external_route_source ==
                                              MoEExternalCanonicalRouteSource::RootCanonicalRouteBank)
                                 {
-                                    std::int32_t q = 0;
-                                    const float raw_val = rc.root_canonical_route_contributions[elem];
-                                    __builtin_memcpy(&q, &raw_val, sizeof(q));
-                                    acc += q;
+                                    if (direct_remote_fold)
+                                    {
+                                        const std::uint8_t rtag = inv.slot_remote_tag[slot];
+                                        if (rtag != 0u)
+                                        {
+                                            const std::uint32_t rli = static_cast<std::uint32_t>(rtag & 0x7fu) - 1u;
+                                            const float *rbase =
+                                                inv.return_lanes[rli].packet.returned.canonical_route_contributions_fp32 +
+                                                slot_base;
+                                            if ((rtag & 0x80u) == 0u)
+                                            {
+                                                const auto *src16 = reinterpret_cast<const std::int16_t *>(rbase);
+                                                acc += static_cast<std::int32_t>(loadPeerPublished(src16 + col));
+                                            }
+                                            else
+                                            {
+                                                std::int32_t q = 0;
+                                                const float raw_val = loadPeerPublished(rbase + col);
+                                                __builtin_memcpy(&q, &raw_val, sizeof(q));
+                                                acc += q;
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        std::int32_t q = 0;
+                                        const float raw_val = rc.root_canonical_route_contributions[elem];
+                                        __builtin_memcpy(&q, &raw_val, sizeof(q));
+                                        acc += q;
+                                    }
                                 }
                                 else if (participant >= 0)
                                 {
@@ -2063,12 +2446,29 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                         contribution = device_fp32_contract::multiply(
                                             contribution, rc.cohort_route_weights[slot]);
                                     }
-                                    else if (participant == rc.root_participant ||
-                                             (participant < 0 &&
-                                              rc.external_route_source ==
-                                                  MoEExternalCanonicalRouteSource::RootCanonicalRouteBank))
+                                    else if (participant == rc.root_participant)
                                     {
                                         contribution = rc.root_canonical_route_contributions[elem];
+                                    }
+                                    else if (participant < 0 &&
+                                             rc.external_route_source ==
+                                                 MoEExternalCanonicalRouteSource::RootCanonicalRouteBank)
+                                    {
+                                        if (direct_remote_fold)
+                                        {
+                                            const std::uint8_t rtag = inv.slot_remote_tag[slot];
+                                            if (rtag != 0u)
+                                            {
+                                                const std::uint32_t rli = static_cast<std::uint32_t>(rtag & 0x7fu) - 1u;
+                                                contribution = loadPeerPublished(
+                                                    inv.return_lanes[rli].packet.returned.canonical_route_contributions_fp32 +
+                                                    elem);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            contribution = rc.root_canonical_route_contributions[elem];
+                                        }
                                     }
                                     else if (participant >= 0)
                                     {
@@ -2328,6 +2728,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
 
         const std::uint32_t acquire_ctas =
             inv.return_lane_count + (inv.has_route_fold ? 1u : 0u);
+        const std::uint32_t overlap_gate_ctas =
+            inv.has_shared_gate ? std::min<std::uint32_t>(static_cast<std::uint32_t>(inv.row_capacity), 4u) : 0u;
         const std::uint32_t tile_cols = ((inv.d_model & 3) == 0) ? (kRegion2Threads * 4u) : kRegion2Threads;
         const std::uint32_t tiles_per_row =
             (static_cast<std::uint32_t>(inv.d_model) + tile_cols - 1u) / tile_cols;
@@ -2335,7 +2737,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             static_cast<std::uint32_t>(inv.row_capacity) * tiles_per_row;
         const std::uint32_t ctas = std::min(
             max_coop_ctas,
-            std::max({1u, acquire_ctas, work_ctas}));
+            std::max({1u, acquire_ctas + overlap_gate_ctas, work_ctas}));
 
         MappedOverlayReturnFoldGateInvocation arg = inv;
         void *args[] = {&arg};

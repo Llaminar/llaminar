@@ -57,6 +57,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
 
         const MappedOverlayReturnLane *return_lanes = nullptr; ///< Device array `[return_lane_count]`.
         std::int32_t *lane_valid = nullptr;                    ///< Device scratch `[return_lane_count]`.
+        std::uint8_t *slot_remote_tag = nullptr;               ///< Optional `[row_capacity * top_k]` zero-copy direct-from-mapped remote slot tag (`0`=none, `(li+1)|wide_bit`).
         std::uint32_t return_lane_count = 0u;                  ///< Number of remote mapped return lanes (`>= 0`).
         bool retire_final_stage = false;                       ///< True on final MoE layer to publish native receipts.
 

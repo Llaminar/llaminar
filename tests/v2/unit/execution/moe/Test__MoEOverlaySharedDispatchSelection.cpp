@@ -163,3 +163,67 @@ TEST(MoEOverlaySharedDispatchSelection, SignedZerosAndSubnormalWeightsHaveExactL
     source.weights[1] = std::bit_cast<float>(std::uint32_t{1});
     EXPECT_EQ(source.replay(), SharedRows::width * sizeof(float));
 }
+
+/** @test Pre-cached member descriptor fast path matches uncached selection bit-for-bit. */
+TEST(MoEOverlaySharedDispatchSelection, CachedMembersExactEquivalence)
+{
+    auto checkAllRows = [](const SharedRows &f, std::uint64_t epoch)
+    {
+        std::vector<MoEOverlayCachedSharedMember> cached(f.controls.size());
+        for (std::size_t i = 0; i < f.controls.size(); ++i)
+        {
+            const auto &ch = f.controls[i].channel;
+            cached[i].target_participant_id = ch.target_participant_id;
+            cached[i].cohort_target = ch.cohort_target;
+            cached[i].is_joint =
+                (ch.return_role !=
+                 static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary))
+                    ? 1u
+                    : 0u;
+        }
+        for (int row = 0; row < SharedRows::capacity; ++row)
+        {
+            const auto ref = selectMoEOverlaySharedRow(f.launch, f.routes.data(), epoch, row);
+            const auto fast = selectMoEOverlaySharedRowWithCachedMembers(
+                f.launch, f.routes.data(), epoch, row,
+                cached.data(), static_cast<std::uint32_t>(cached.size()));
+            EXPECT_EQ(fast, ref) << "row=" << row << " count=" << cached.size();
+        }
+    };
+
+    for (int degree : {1, 2, 4, 8})
+    {
+        SharedRows f(degree);
+        for (int reverse : {0, 1})
+        {
+            if (reverse)
+            {
+                std::reverse(f.targets.begin(), f.targets.end());
+                f.bind();
+            }
+            for (int live : {0, 1, 17, 65})
+            {
+                f.active = live;
+                checkAllRows(f, 41);
+            }
+        }
+        // Negative-zero and subnormal weight edge cases
+        f.active = 4;
+        f.weights.fill(-0.0f);
+        checkAllRows(f, 41);
+        f.weights[3] = std::bit_cast<float>(std::uint32_t{0x80000001u});
+        checkAllRows(f, 41);
+        // NaN expert id and out-of-bounds active_row_count rejection must match exactly
+        f.ids[2] = std::numeric_limits<float>::quiet_NaN();
+        checkAllRows(f, 41);
+        f.ids[2] = 1.0f;
+        f.active = SharedRows::capacity + 1;
+        checkAllRows(f, 41);
+    }
+    // Null/empty cached members must reject cleanly as Invalid
+    SharedRows empty_case(2);
+    EXPECT_EQ(
+        selectMoEOverlaySharedRowWithCachedMembers(
+            empty_case.launch, empty_case.routes.data(), 41, 0, nullptr, 0u),
+        MoEOverlaySharedRowDecision::Invalid);
+}

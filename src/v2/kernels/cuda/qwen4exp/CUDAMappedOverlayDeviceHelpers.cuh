@@ -55,7 +55,7 @@ namespace llaminar2::cuda::mapped_overlay
         std::uint8_t publish_runtime_route_ledger = 0u;
         std::uint8_t preweight_route_slots = 1u;
         std::uint8_t record_prefill_demand = 0u;
-        std::uint8_t pad1 = 0u;
+        std::uint8_t skip_nonlocal_zero = 0u;
     };
 
     static_assert(sizeof(Region1OverlayBinding) % sizeof(std::int32_t) == 0u);
