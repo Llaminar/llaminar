@@ -127,6 +127,10 @@ TEST(Test__PrefixMTPConfig, PrefixRestoreDefaultsToBoundedTieredStorage)
     EXPECT_EQ(config.mtp.max_request_batch, 1);
     EXPECT_EQ(config.mtp.verify_mode, MTPVerifyMode::SpeculativeSampling);
     EXPECT_EQ(
+        config.mtp.sidecar_dense_policy,
+        MTPSidecarDensePolicy::Automatic)
+        << "Public authoring leaves sidecar dense/KV placement to topology compilation.";
+    EXPECT_EQ(
         config.mtp.terminal_head_policy,
         MTPTerminalHeadPolicy::Automatic)
         << "Public authoring leaves terminal weights to topology compilation; "
@@ -559,6 +563,7 @@ TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)
         "--mtp-graph-capacity-draft-tokens", "15",
         "--mtp-max-request-batch", "4",
         "--mtp-verify-mode", "speculative-sampling",
+        "--mtp-sidecar-dense-policy", "tensor-parallel",
         "--mtp-terminal-head-policy", "mirrored-full-vocabulary",
         "--mtp-depth-policy", "dynamic",
         "--mtp-min-draft-tokens", "1",
@@ -591,6 +596,9 @@ TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)
     EXPECT_EQ(config.mtp.graph_capacity_draft_tokens, 15);
     EXPECT_EQ(config.mtp.max_request_batch, 4);
     EXPECT_EQ(config.mtp.verify_mode, MTPVerifyMode::SpeculativeSampling);
+    EXPECT_EQ(
+        config.mtp.sidecar_dense_policy,
+        MTPSidecarDensePolicy::TensorParallel);
     EXPECT_EQ(
         config.mtp.terminal_head_policy,
         MTPTerminalHeadPolicy::MirroredFullVocabulary);

@@ -395,6 +395,11 @@ batch size one, and MTP disabled with no reserved draft capacity. Other CUDA
 and ROCm configurations keep a mirrored head.
 For experiments, `--mtp-terminal-head-policy vocabulary-sharded` or
 `--mtp-terminal-head-policy mirrored-full-vocabulary` overrides that choice.
+Similarly, `--mtp-sidecar-dense-policy auto` defaults to `tensor-parallel` on
+homogeneous multi-GPU Qwen Flash Next domains (reusing the TP-sharded predictor
+weights and shifted KV cache) and `replicated-per-participant` elsewhere, and
+can be overridden with `--mtp-sidecar-dense-policy tensor-parallel` or
+`--mtp-sidecar-dense-policy replicated-per-participant`.
 
 Wait for the server to become ready, then use another terminal:
 

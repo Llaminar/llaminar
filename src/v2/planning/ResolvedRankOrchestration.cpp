@@ -466,6 +466,7 @@ namespace llaminar2
                 }))
                 throw std::invalid_argument("MoE prepared global stages require original rank-local devices or a real cross-rank CPU domain");
             config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+            config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
             config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
             if (rank_plan.runtime.routed_expert_compute_policy == RoutedExpertComputePolicy::Automatic)
                 rank_plan.runtime.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
@@ -563,6 +564,7 @@ namespace llaminar2
             requireValid(rank_plan.validate(), "Pipeline plan validation failed");
             requirePipelineGeometry(rank_plan, model);
             config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+            config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
             config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
             // The parent only coordinates stages. Retain Automatic as authored
             // configuration intent so resolving the result again derives the
@@ -642,6 +644,7 @@ namespace llaminar2
             rank_plan.runtime.routed_expert_compute_policy = config.routed_expert_compute_policy;
         }
         config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+        config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
         config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
         std::optional<MoEExpertOverlayExecutionPlan> overlay_execution;
         if (config.moe_routed_expert_plan && config.moe_routed_expert_plan->usesExpertOverlayAuthority())

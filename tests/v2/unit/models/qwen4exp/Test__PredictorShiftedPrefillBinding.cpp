@@ -11,7 +11,11 @@
  */
 #include "../../../utils/CPUPreparedStoreTestAdmission.h"
 #include "../../../utils/CPUActivationArenaFixture.h"
+#include "../../../mocks/MockLocalTPContext.h"
+#include "config/TensorParallelConfig.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorResidualBinding.h"
+#include "kernels/cpu/CPURingKVCache.h"
+#include "utils/MPIContext.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <limits>
@@ -138,6 +142,7 @@ public:
     using Qwen35MoEGraph::Qwen35MoEGraph;
     using Qwen35Graph::buildMTPFAKVCacheAppendGraphForLayer;
     using Qwen35Graph::buildFAAttentionGraphForLayer;
+    using QwenGraphBase::addKVCacheAppend;
     using Qwen35MoEGraph::buildFFNGraphForLayer;
     /**
      * @brief Compose the actual predictor HC while an intentionally incompatible main input remains scoped.
@@ -259,4 +264,135 @@ TEST(PredictorShiftedPrefillBinding, HCCountFixCannotCaptureEnclosingMainAuthori
                 QuantizedActivationOperandPrecision::SingleQ8);
         }
     }
+}
+
+/** @test TP=2 TensorParallel predictor KV caches are validated against local_n_kv_heads() and kv_head_start(), never global n_kv_heads(). */
+TEST(PredictorShiftedPrefillBinding, TensorParallelShardedPredictorCacheAdmitsLocalKVHeads)
+{
+    FrozenResidualFixture f;
+    auto tp_ctx = std::make_shared<test::MockLocalTPContext>();
+    tp_ctx->setDevices({GlobalDeviceAddress::cpu(), GlobalDeviceAddress::cpu()});
+    f.config.dense_tp_enabled = true;
+    f.config.qkv_column_parallel = true;
+    f.config.mtp.sidecar_dense_policy = MTPSidecarDensePolicy::TensorParallel;
+    f.config.tp_config = std::make_shared<TensorParallelConfig>(
+        TensorParallelConfig::equalSplit(
+            2, 24, 2, 640, 248320,
+            std::vector<DeviceId>{DeviceId::cpu(), DeviceId::cpu()}));
+    f.config.tp_ctx = tp_ctx.get();
+    f.config.local_rank = 1;
+    f.config.local_n_heads = 12;
+    f.config.local_n_kv_heads = 1;
+    f.config.head_start = 12;
+
+    // Replace attention/shared projections with exact TP=2 sharded shapes.
+    auto shardedRowParallel = [&](const std::string &role, size_t n, size_t local_k, size_t full_k) {
+        auto tensor = std::make_shared<Q8_0Tensor>(std::vector<size_t>{n, local_k}, std::vector<uint8_t>(n * local_k / 32 * 34));
+        auto binding = test::makePreparedWeightTestBinding(tensor.get(), DeviceId::cpu(), "blk.48." + role + ".weight", f.store.modelId());
+        binding.tensor_owner = std::move(tensor);
+        binding.slice.source_rows = n;
+        binding.slice.row_count = n;
+        binding.slice.source_cols = full_k;
+        binding.slice.col_count = local_k;
+        binding.prepared = f.store.registerPreparedForTest(binding, PreparedWeightKind::CpuPackedGemm, DeviceId::cpu());
+        f.bindings.push_back(std::move(binding));
+        return &f.bindings.back();
+    };
+    auto &fa = f.weights.fa_block;
+    fa.wq = f.matrix("attn_q", 6144, 2560);
+    fa.wk = f.matrix("attn_k", 256, 2560);
+    fa.wv = f.matrix("attn_v", 256, 2560);
+    fa.wo = shardedRowParallel("attn_output", 2560, 3072, 6144);
+    fa.shared_expert_gate = f.matrix("ffn_gate_shexp", 320, 2560);
+    fa.shared_expert_up = f.matrix("ffn_up_shexp", 320, 2560);
+    fa.shared_expert_down = shardedRowParallel("ffn_down_shexp", 2560, 320, 640);
+
+    const auto policy = resolveMTPShiftedKVHeadLayout(f.config.mtp, f.config.dense_tp_enabled, 2);
+    ASSERT_EQ(policy, MTPShiftedKVHeadLayout::PrimaryTensorParallelShard);
+    const auto layout = Qwen4ExpPredictorProjectionLayout::fromFrozen(policy, f.config, f.weights, DeviceId::cpu());
+    ASSERT_EQ(layout.kvHeads(), 1);
+    ASSERT_EQ(layout.kvHeadStart(), 1);
+
+    MPIContext mpi{0, 1, MPI_COMM_WORLD};
+    auto sharded_rank1 = createShardedCPURingKVCache(
+        ActivationPrecision::FP32, mpi, 1, 1, 16, /*n_kv_heads=*/2, /*local_n_kv_heads=*/1,
+        /*kv_head_start=*/1, /*head_dim=*/256, DeviceId::cpu());
+    auto sharded_wrong_origin = createShardedCPURingKVCache(
+        ActivationPrecision::FP32, mpi, 1, 1, 16, /*n_kv_heads=*/2, /*local_n_kv_heads=*/1,
+        /*kv_head_start=*/0, /*head_dim=*/256, DeviceId::cpu());
+    auto unsharded_full = createCPURingKVCache(
+        ActivationPrecision::FP32, mpi, 1, 1, 16, /*n_kv_heads=*/2, /*head_dim=*/256, DeviceId::cpu());
+
+    ASSERT_EQ(sharded_rank1->n_kv_heads(), 2);
+    ASSERT_EQ(sharded_rank1->local_n_kv_heads(), 1);
+    ASSERT_EQ(sharded_rank1->kv_head_start(), 1);
+
+    // 1. Direct QwenGraphBase::addKVCacheAppend admits the exact TP=2 sharded cache and rejects mismatches.
+    ResidualBodyProbe probe(f.config);
+    ActivationBuffers append_buffers;
+    FP32Tensor k_buf{{1, 256}}, v_buf{{1, 256}};
+    append_buffers.K = &k_buf;
+    append_buffers.V = &v_buf;
+    const auto attn_policy = attention::AttentionExecutionPolicy{};
+    {
+        ComputeGraph g;
+        g.addNode("mtp0_rope", nullptr, DeviceId::cpu());
+        EXPECT_NO_THROW((void)probe.addKVCacheAppend(
+            g, "mtp0_", append_buffers, /*layer_idx=*/0, /*seq_len=*/1, /*batch_size=*/1,
+            sharded_rank1.get(), nullptr, DeviceId::cpu(), attn_policy, "mtp0_rope", {"mtp0_rope"},
+            /*layer_idx_is_cache_local=*/true, /*first_seq_idx=*/0, &layout));
+        EXPECT_THROW((void)probe.addKVCacheAppend(
+            g, "mtp0_", append_buffers, 0, 1, 1, sharded_wrong_origin.get(), nullptr, DeviceId::cpu(),
+            attn_policy, "mtp0_rope", {"mtp0_rope"}, true, 0, &layout), std::invalid_argument);
+        EXPECT_THROW((void)probe.addKVCacheAppend(
+            g, "mtp0_", append_buffers, 0, 1, 1, unsharded_full.get(), nullptr, DeviceId::cpu(),
+            attn_policy, "mtp0_rope", {"mtp0_rope"}, true, 0, &layout), std::invalid_argument);
+    }
+
+    // 2. Qwen35Graph::buildMTPFAKVCacheAppendGraphForLayer and buildFAAttentionGraphForLayer
+    //    must reject mismatched local_n_kv_heads()/kv_head_start(), and admit exact TP=2 rank 1.
+    const auto layer = toLegacyLayerWeights(f.weights.fa_block);
+    const auto identity = FullAttentionLayerIdentity::qwen4ExpSharedPredictor(f.identity);
+    std::vector<int> live{1};
+    const auto read_binding = Qwen4ExpPredictorResidualBinding::forShiftedPrefill(
+        f.identity, f.weights, Qwen4ExpPredictorRows::admit(1, 1, DeviceId::cpu(), &live, nullptr), layout);
+    BufferArena arena{::llaminar2::test::cpuArenaFixtureConfig()};
+    ASSERT_TRUE(arena.registerBuffer(BufferId::MTP_PROJECTED, 1, 10240, "FP32", DeviceId::cpu()));
+    ASSERT_TRUE(arena.registerBuffer(BufferId::MTP_HIDDEN, 1, 10240, "FP32", DeviceId::cpu()));
+    ASSERT_TRUE(arena.allocate());
+    const auto draft_binding = Qwen4ExpPredictorResidualBinding::fromArena(
+        Qwen4ExpPredictorInvocation::Draft, f.identity, f.weights,
+        Qwen4ExpPredictorRows::admit(1, 1, DeviceId::cpu(), nullptr, nullptr), layout, arena, 10240);
+
+    for (IKVCache *bad_cache : {static_cast<IKVCache *>(sharded_wrong_origin.get()),
+                                static_cast<IKVCache *>(unsharded_full.get())})
+    {
+        EXPECT_THROW((void)probe.buildMTPFAKVCacheAppendGraphForLayer(
+            layer, append_buffers, identity, 1, 1, bad_cache, nullptr, nullptr, nullptr,
+            DeviceId::cpu(), "mtp0_", 0, &read_binding), std::invalid_argument);
+        EXPECT_THROW((void)probe.buildFAAttentionGraphForLayer(
+            layer, append_buffers, identity, 1, 1, bad_cache, nullptr, nullptr,
+            DeviceId::cpu(), nullptr, nullptr, "mtp0_", &draft_binding), std::invalid_argument);
+    }
+
+    // Admitted TP=2 sharded cache clears the local_n_kv_heads/kv_head_start guard on both entrypoints
+    // (any subsequent failure on this minimal fixture is missing HC buffers, never the cache head guard).
+    auto assertPassesCacheHeadGuard = [](auto fn) {
+        try {
+            fn();
+        } catch (const std::invalid_argument &e) {
+            EXPECT_EQ(std::string(e.what()).find("Dense0 predictor cache"), std::string::npos) << e.what();
+        } catch (const std::exception &) {
+        }
+    };
+    assertPassesCacheHeadGuard([&] {
+        (void)probe.buildMTPFAKVCacheAppendGraphForLayer(
+            layer, append_buffers, identity, 1, 1, sharded_rank1.get(), nullptr, nullptr, nullptr,
+            DeviceId::cpu(), "mtp0_", 0, &read_binding);
+    });
+    assertPassesCacheHeadGuard([&] {
+        (void)probe.buildFAAttentionGraphForLayer(
+            layer, append_buffers, identity, 1, 1, sharded_rank1.get(), nullptr, nullptr,
+            DeviceId::cpu(), nullptr, nullptr, "mtp0_", &draft_binding);
+    });
 }

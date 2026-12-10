@@ -777,6 +777,141 @@ TEST(MTPHardwareDefaults, TerminalHeadConsumersRejectUnresolvedAutomaticIntent)
     EXPECT_THROW(resolveAdditionalPersistentWeightSets(DenseParallelPolicy::TensorParallel, 2, pending), std::logic_error);
 }
 
+/** @test CLI/YAML and saved plans preserve automatic versus explicit sidecar-dense intent. */
+TEST(MTPHardwareDefaults, SidecarDensePolicyRoundTripsWithoutErasingExplicitIntent)
+{
+    OrchestrationConfigParser parser;
+    for (const auto policy : {MTPSidecarDensePolicy::Automatic,
+             MTPSidecarDensePolicy::TensorParallel, MTPSidecarDensePolicy::ReplicatedPerParticipant})
+    {
+        const char *spelling = mtpSidecarDensePolicyToString(policy);
+        const char *argv[] = {"llaminar2", "--mtp-sidecar-dense-policy", spelling};
+        const auto config = parser.parseArgs(3, const_cast<char **>(argv));
+        EXPECT_EQ(config.mtp.sidecar_dense_policy, policy);
+        EXPECT_NE(config.toString().find(std::string("sidecar_dense_policy: ") + spelling), std::string::npos);
+        EXPECT_EQ(parser.parseYamlString(std::string("mtp:\n  sidecar_dense_policy: ") + spelling + "\n")
+                      .mtp.sidecar_dense_policy, policy);
+        EXPECT_EQ(deserializeOrchestrationConfig(serializeOrchestrationConfig(config))
+                      .mtp.sidecar_dense_policy, policy);
+    }
+    EXPECT_FALSE(parseMTPSidecarDensePolicy("invalid-policy").has_value());
+    const char *bad_argv[] = {"llaminar2", "--mtp-sidecar-dense-policy", "invalid-policy"};
+    EXPECT_THROW((void)parser.parseArgs(3, const_cast<char **>(bad_argv)), std::invalid_argument);
+}
+
+/** @test Uncompiled sidecar-dense intent cannot silently choose KV layout or weight charges. */
+TEST(MTPHardwareDefaults, SidecarDenseConsumersRejectUnresolvedAutomaticIntent)
+{
+    auto pending = OrchestrationConfig{}.mtp;
+    EXPECT_EQ(pending.sidecar_dense_policy, MTPSidecarDensePolicy::Automatic);
+    EXPECT_THROW((void)mtpSidecarDenseIsReplicated(pending.sidecar_dense_policy), std::logic_error);
+    EXPECT_THROW((void)resolveMTPShiftedKVHeadLayout(pending, true, 2), std::logic_error);
+    // Seal terminal_head_policy so the throw specifically proves sidecar_dense_policy enforcement.
+    pending.terminal_head_policy = MTPTerminalHeadPolicy::VocabularySharded;
+    EXPECT_THROW((void)resolveAdditionalPersistentWeightSets(DenseParallelPolicy::TensorParallel, 2, pending),
+        std::logic_error);
+    EXPECT_THROW((void)resolveAdditionalPersistentWeightSets(DenseParallelPolicy::TensorParallel, 1, pending),
+        std::logic_error);
+}
+
+/** @test Multi-GPU QFN selects TensorParallel sidecar by default; non-QFN/CPU/single-GPU remain replicated. */
+TEST(MTPHardwareDefaults, QFNSidecarDenseDefaultsSelectTensorParallelForMultiGPUAndReplicatedOtherwise)
+{
+    const auto qfn = ordinaryQFN();
+    ExecutionPlanBuilder builder;
+
+    for (const auto type : {DeviceType::ROCm, DeviceType::CUDA})
+    {
+        for (const int count : {2, 3, 4})
+        {
+            SCOPED_TRACE(::testing::Message() << deviceTypeToString(type) << " count=" << count);
+            OrchestrationConfig config;
+            config.mtp.enabled = true;
+            std::vector<DeviceInfo> devices;
+            for (int ordinal = 0; ordinal < count; ++ordinal)
+            {
+                devices.push_back(card(type, ordinal));
+                config.tp_devices.push_back(address(type, ordinal));
+            }
+            const auto cluster = inventory({devices});
+            const auto result = builder.buildAllPlans(config, qfn, cluster);
+            ASSERT_EQ(result.size(), 1u);
+            const auto &mtp = result.front().runtime.mtp;
+            EXPECT_EQ(mtp.sidecar_dense_policy, MTPSidecarDensePolicy::TensorParallel);
+            EXPECT_EQ(config.mtp.sidecar_dense_policy, MTPSidecarDensePolicy::Automatic);
+            const auto sets = resolveAdditionalPersistentWeightSets(DenseParallelPolicy::TensorParallel, count, mtp);
+            EXPECT_EQ(std::count(sets.begin(), sets.end(), AdditionalPersistentWeightSet::ReplicatedMTPSidecarDense), 0);
+            EXPECT_EQ(resolveMTPShiftedKVHeadLayout(mtp, true, count),
+                MTPShiftedKVHeadLayout::PrimaryTensorParallelShard);
+
+            // Explicit replicated override must be honored verbatim.
+            auto replicated_cfg = config;
+            replicated_cfg.mtp.sidecar_dense_policy = MTPSidecarDensePolicy::ReplicatedPerParticipant;
+            const auto rep_result = builder.buildAllPlans(replicated_cfg, qfn, cluster);
+            ASSERT_EQ(rep_result.size(), 1u);
+            EXPECT_EQ(rep_result.front().runtime.mtp.sidecar_dense_policy,
+                MTPSidecarDensePolicy::ReplicatedPerParticipant);
+            const auto rep_sets = resolveAdditionalPersistentWeightSets(
+                DenseParallelPolicy::TensorParallel, count, rep_result.front().runtime.mtp);
+            EXPECT_EQ(std::count(rep_sets.begin(), rep_sets.end(),
+                AdditionalPersistentWeightSet::ReplicatedMTPSidecarDense), 1);
+
+            // Non-QFN models keep ReplicatedPerParticipant under Automatic.
+            auto qwen35 = qfn;
+            qwen35.name = "qwen35moe";
+            const auto other_result = builder.buildAllPlans(config, qwen35, cluster);
+            ASSERT_EQ(other_result.size(), 1u);
+            EXPECT_EQ(other_result.front().runtime.mtp.sidecar_dense_policy,
+                MTPSidecarDensePolicy::ReplicatedPerParticipant);
+        }
+
+        // Named-domain multi-GPU QFN (including PP terminal domain) also selects TensorParallel.
+        {
+            OrchestrationConfig named_cfg;
+            named_cfg.mtp.enabled = true;
+            named_cfg.domain_definitions = {
+                domain("stage0", {address(DeviceType::CUDA, 0), address(DeviceType::CUDA, 1)}, {0, 0}),
+                domain("terminal", {address(type, 0), address(type, 1)}, {1, 1}),
+            };
+            named_cfg.pp_stage_definitions = {
+                {.stage_id = 0, .domain_name = "stage0", .first_layer = 0, .last_layer = 23},
+                {.stage_id = 1, .domain_name = "terminal", .first_layer = 24, .last_layer = 47},
+            };
+            const auto cluster = inventory({
+                {card(DeviceType::CUDA, 0), card(DeviceType::CUDA, 1)},
+                {card(type, 0), card(type, 1)},
+            });
+            const auto result = builder.buildAllPlans(named_cfg, qfn, cluster);
+            ASSERT_EQ(result.size(), 2u);
+            for (const auto &plan : result)
+                EXPECT_EQ(plan.runtime.mtp.sidecar_dense_policy, MTPSidecarDensePolicy::TensorParallel);
+        }
+
+        // Single-GPU QFN resolves to ReplicatedPerParticipant.
+        {
+            OrchestrationConfig single_cfg;
+            single_cfg.mtp.enabled = true;
+            single_cfg.tp_devices = {address(type, 0)};
+            const auto result = builder.buildAllPlans(single_cfg, qfn, inventory({{card(type, 0)}}));
+            ASSERT_EQ(result.size(), 1u);
+            EXPECT_EQ(result.front().runtime.mtp.sidecar_dense_policy,
+                MTPSidecarDensePolicy::ReplicatedPerParticipant);
+        }
+    }
+
+    // Multi-rank CPU QFN resolves to ReplicatedPerParticipant.
+    {
+        OrchestrationConfig cpu_cfg;
+        cpu_cfg.mtp.enabled = true;
+        cpu_cfg.domain_definitions = {domain("cpu-tp",
+            {GlobalDeviceAddress::cpu(0, "node"), GlobalDeviceAddress::cpu(1, "node")}, {0, 1})};
+        const auto result = builder.buildAllPlans(cpu_cfg, qfn, inventory({{}, {}}));
+        ASSERT_EQ(result.size(), 2u);
+        for (const auto &plan : result)
+            EXPECT_EQ(plan.runtime.mtp.sidecar_dense_policy, MTPSidecarDensePolicy::ReplicatedPerParticipant);
+    }
+}
+
 TEST(MTPHardwareDefaults, RequestsRetainTopologyWhileExplicitThresholdsTakePrecedence)
 {
     MTPRuntimeConfig retained;

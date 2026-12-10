@@ -521,6 +521,7 @@ namespace llaminar2
          */
         MTPActivationPolicy mtp_activation_policy = MTPActivationPolicy::Automatic;
         MTPRuntimeConfig mtp{
+            .sidecar_dense_policy = MTPSidecarDensePolicy::Automatic,
             .terminal_head_policy = MTPTerminalHeadPolicy::Automatic,
             .depth_policy = {.mode = MTPDepthPolicyMode::Dynamic}};
 

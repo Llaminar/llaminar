@@ -803,6 +803,17 @@ namespace llaminar2
                     throw std::invalid_argument("Invalid mtp verify_mode: '" + value + "'");
                 config.mtp.verify_mode = *parsed;
             }
+            else if (key == "sidecar_dense_policy")
+            {
+                auto parsed = parseMTPSidecarDensePolicy(value);
+                if (!parsed)
+                {
+                    throw std::invalid_argument(
+                        "Invalid mtp sidecar_dense_policy: '" + value +
+                        "' (valid: auto, tensor-parallel, replicated-per-participant)");
+                }
+                config.mtp.sidecar_dense_policy = *parsed;
+            }
             else if (key == "terminal_head_policy")
             {
                 auto parsed = parseMTPTerminalHeadPolicy(value);
@@ -3090,6 +3101,25 @@ namespace llaminar2
                             "' (valid: greedy, speculative-sampling)");
                     }
                     c.mtp.verify_mode = *parsed;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-sidecar-dense-policy",
+            .category = "MTP",
+            .value_label = "<policy>",
+            .description = "MTP predictor dense/KV placement: auto (QFN multi-GPU tensor-parallel, otherwise replicated), tensor-parallel, or replicated-per-participant",
+            .valid_values = {"auto", "tensor-parallel", "replicated-per-participant"},
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    auto parsed = parseMTPSidecarDensePolicy(v);
+                    if (!parsed)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid value for --mtp-sidecar-dense-policy: '" + v +
+                            "' (valid: auto, tensor-parallel, replicated-per-participant)");
+                    }
+                    c.mtp.sidecar_dense_policy = *parsed;
                 }),
         });
         spec.add({

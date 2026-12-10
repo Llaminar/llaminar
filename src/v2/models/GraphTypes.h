@@ -389,7 +389,7 @@ namespace llaminar2
          * sparse execution remain authoritative in the ExpertOverlay plan even
          * when the compact predictor block is replicated.
          */
-        [[nodiscard]] bool mtpUsesReplicatedDenseSidecarBinding() const noexcept
+        [[nodiscard]] bool mtpUsesReplicatedDenseSidecarBinding() const
         {
             const int participant_count =
                 tp_config ? tp_config->worldSize() : 1;

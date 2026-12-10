@@ -5425,7 +5425,7 @@ namespace llaminar2
         int first_seq_idx,
         const Qwen4ExpPredictorProjectionLayout *predictor_layout)
     {
-        if (predictor_layout && (!kv_cache || kv_cache->n_kv_heads()!=predictor_layout->kvHeads() ||
+        if (predictor_layout && (!kv_cache || kv_cache->local_n_kv_heads()!=predictor_layout->kvHeads() ||
             kv_cache->kv_head_start()!=predictor_layout->kvHeadStart() || device!=predictor_layout->device()))
             throw std::invalid_argument("Predictor append must preserve its authenticated native cache projection/head/device layout");
         int total_tokens = batch_size * seq_len;

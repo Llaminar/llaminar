@@ -24,6 +24,7 @@ namespace detail
     const void *getQSAPreVerifierCompact8KernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierCompact8KernelFast(int wo) noexcept;
     const void *getDenseFAM1PreVerifierKernelFast() noexcept;
+    const void *getDenseFAM1WithInputMixVerifierKernelFast() noexcept;
     const void *getDenseFAM1PostVerifierKernelFast() noexcept;
     const void *getQSAPreVerifierKernelGen() noexcept;
     const void *getQSAPostVerifierKernelGen() noexcept;
@@ -36,6 +37,11 @@ namespace
     const void *selectQSAPreKernel(const GroupedVerifierQSAPreInvocation &inv, bool &needs_iq) noexcept
     {
         needs_iq = false;
+        if (inv.has_mtp_input_mix)
+        {
+            needs_iq = true;
+            return detail::getQSAPreVerifierKernelGen();
+        }
         const bool aux_ok =
             (inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
              inv.hc.injection.quantised.codebook_id == 19) &&
@@ -92,7 +98,14 @@ const void *resolveROCmGroupedVerifierQSAPostKernel(
 
 std::size_t groupedVerifierQSAPreScratchBytes(int row_capacity, int hidden, int low_rank) noexcept
 {
-    return hcPrefixScratchBytes(row_capacity, hidden, low_rank);
+    const std::size_t hc_bytes = hcPrefixScratchBytes(row_capacity, hidden, low_rank);
+    const std::size_t m = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1);
+    const std::size_t h = static_cast<std::size_t>(hidden > 0 ? hidden : 64);
+    const std::size_t mix_bytes =
+        align64(kBarrierBytes) +
+        align64(m * 4u * 2u * h * sizeof(std::int8_t)) +
+        align64(m * 4u * 2u * (h / 32u) * sizeof(float2));
+    return std::max(hc_bytes, mix_bytes);
 }
 
 std::size_t groupedVerifierQSAPostScratchBytes(int row_capacity, int feature_dim) noexcept
@@ -117,6 +130,23 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     {
         return hipErrorInvalidValue;
     }
+    if (invocation.has_dense_kv_append &&
+        (invocation.has_qsa_indexer || !invocation.d_ring_head || !invocation.d_cached_tokens ||
+         !invocation.d_ring_head_mut || !invocation.d_cached_tokens_mut ||
+         invocation.kv_token_capacity <= 0 || !invocation.kv_keys_data || !invocation.kv_values_data))
+    {
+        return hipErrorInvalidValue;
+    }
+    if (invocation.has_mtp_input_mix &&
+        (invocation.has_qsa_indexer || invocation.hc.has_previous_write ||
+         !invocation.mtp_mix.hidden_in || !invocation.mtp_mix.hidden_norm_gamma ||
+         !invocation.mtp_mix.norm_hidden_out || !invocation.mtp_mix.embedding_in ||
+         !invocation.mtp_mix.embedding_norm_gamma || !invocation.mtp_mix.norm_embedding_out ||
+         !invocation.mtp_mix.projected_out ||
+         invocation.mtp_mix.fc.encoding != WeightEncoding::NativeQuantised))
+    {
+        return hipErrorInvalidValue;
+    }
 
     bool needs_iq = false;
     const void *fn = selectQSAPreKernel(invocation, needs_iq);
@@ -125,37 +155,6 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     hipError_t st = hipSetDevice(device_ordinal);
     if (st != hipSuccess) return st;
 
-    const bool uses_gen = (fn == detail::getQSAPreVerifierKernelGen());
-    if (uses_gen)
-    {
-        static std::atomic<bool> warned_qsa_pre_compat{false};
-        if (!warned_qsa_pre_compat.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN(
-                "ROCmGroupedVerifierQSA: entering guarded ShardGen Pre-Attention compatibility path "
-                "(hc_down/hc_up/wq/wk/wv=" +
-                std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
-                std::to_string(invocation.hc.hc_up.quantised.codebook_id) + "/" +
-                std::to_string(invocation.wq.quantised.codebook_id) + "/" +
-                std::to_string(invocation.wk.quantised.codebook_id) + "/" +
-                std::to_string(invocation.wv.quantised.codebook_id) +
-                "). Add a specialized grouped verifier QSA Pre shard for production performance.");
-        }
-        llaminar2::PerfStatsCollector::Tags tags;
-        tags.emplace("codebooks",
-            std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
-            std::to_string(invocation.wq.quantised.codebook_id) + "/" +
-            std::to_string(invocation.wk.quantised.codebook_id) + "/" +
-            std::to_string(invocation.wv.quantised.codebook_id));
-        llaminar2::PerfStatsCollector::addCounter(
-            "forward_graph",
-            "rocm_grouped_verifier_qsa_compat_codebook_dispatches",
-            1.0,
-            "prepare_pre",
-            "ROCm:" + std::to_string(device_ordinal),
-            std::move(tags));
-    }
-    const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
     int warp_size = 0;
     int arch_major = 0;
@@ -165,12 +164,36 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     if (st == hipSuccess)
         st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
 
+    bool uses_gen = (fn == detail::getQSAPreVerifierKernelGen());
     GroupedVerifierQSAPreInvocation bound = invocation;
     if (bound.hc.optional_read_logits_omittable && !uses_gen &&
         bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
     {
         bound.hc.read_logits_out = nullptr;
     }
+
+    const bool dense_fa_m1_geometry_ok =
+        st == hipSuccess && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+        bound.row_capacity == 1 && !bound.has_qsa_indexer &&
+        bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
+        bound.hc.hc_down.quantised.codebook_id == 19 &&
+        bound.hc.hc_up.quantised.codebook_id == 19 &&
+        bound.hc.hc_down.k_partitions == 16 && bound.hc.hc_up.k_partitions == 1 &&
+        ((bound.hc.injection.encoding == WeightEncoding::Absent) ||
+         (bound.hc.injection.encoding == WeightEncoding::NativeQuantised &&
+          bound.hc.injection.quantised.codebook_id == 19 &&
+          bound.hc.injection.n == 4 && bound.hc.injection.k == 10240 &&
+          bound.hc.injection.k_partitions == 16) ||
+         (bound.hc.injection.encoding == WeightEncoding::FP32 &&
+          bound.hc.injection.n == 4 && bound.hc.injection.k == 10240)) &&
+        bound.wq.quantised.codebook_id == 19 && bound.wk.quantised.codebook_id == 19 &&
+        bound.wv.quantised.codebook_id == 19 &&
+        bound.wq.k_partitions == 16 && bound.wk.k_partitions == 16 && bound.wv.k_partitions == 16 &&
+        ((bound.local_kv_heads == 2 &&
+          ((bound.local_q_heads == 24 && bound.wq.n == 12288) ||
+           (bound.local_q_heads == 6 && bound.wq.n == 3072))) ||
+         (bound.local_kv_heads == 1 &&
+          bound.local_q_heads == 12 && bound.wq.n == 6144));
 
     if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
@@ -206,28 +229,54 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
             }
         }
     }
-    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
-             bound.row_capacity == 1 && !bound.has_qsa_indexer &&
-             bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
-             bound.hc.hc_down.quantised.codebook_id == 19 &&
-             bound.hc.hc_up.quantised.codebook_id == 19 &&
-             bound.hc.hc_down.k_partitions == 16 && bound.hc.hc_up.k_partitions == 1 &&
-             ((bound.hc.injection.encoding == WeightEncoding::Absent) ||
-              (bound.hc.injection.encoding == WeightEncoding::NativeQuantised &&
-               bound.hc.injection.quantised.codebook_id == 19 &&
-               bound.hc.injection.n == 4 && bound.hc.injection.k == 10240 &&
-               bound.hc.injection.k_partitions == 16) ||
-              (bound.hc.injection.encoding == WeightEncoding::FP32 &&
-               bound.hc.injection.n == 4 && bound.hc.injection.k == 10240)) &&
-             bound.wq.quantised.codebook_id == 19 && bound.wk.quantised.codebook_id == 19 &&
-             bound.wv.quantised.codebook_id == 19 &&
-             bound.wq.k_partitions == 16 && bound.wk.k_partitions == 16 && bound.wv.k_partitions == 16 &&
-             bound.local_kv_heads == 2 &&
-             ((bound.local_q_heads == 24 && bound.wq.n == 12288) ||
-              (bound.local_q_heads == 6 && bound.wq.n == 3072)))
+    else if (dense_fa_m1_geometry_ok && bound.has_mtp_input_mix &&
+             !bound.hc.has_previous_write &&
+             bound.mtp_mix.fc.encoding == WeightEncoding::NativeQuantised &&
+             bound.mtp_mix.fc.quantised.codebook_id == 19 &&
+             bound.mtp_mix.fc.k_partitions == 16 &&
+             bound.mtp_mix.fc.n == 2560 && bound.mtp_mix.fc.k == 5120)
+    {
+        fn = detail::getDenseFAM1WithInputMixVerifierKernelFast();
+        uses_gen = false;
+        needs_iq = false;
+        if (bound.hc.optional_read_logits_omittable)
+            bound.hc.read_logits_out = nullptr;
+    }
+    else if (!uses_gen && dense_fa_m1_geometry_ok && !bound.has_mtp_input_mix)
     {
         fn = detail::getDenseFAM1PreVerifierKernelFast();
     }
+
+    if (uses_gen)
+    {
+        static std::atomic<bool> warned_qsa_pre_compat{false};
+        if (!warned_qsa_pre_compat.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN(
+                "ROCmGroupedVerifierQSA: entering guarded ShardGen Pre-Attention compatibility path "
+                "(hc_down/hc_up/wq/wk/wv=" +
+                std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
+                std::to_string(invocation.hc.hc_up.quantised.codebook_id) + "/" +
+                std::to_string(invocation.wq.quantised.codebook_id) + "/" +
+                std::to_string(invocation.wk.quantised.codebook_id) + "/" +
+                std::to_string(invocation.wv.quantised.codebook_id) +
+                "). Add a specialized grouped verifier QSA Pre shard for production performance.");
+        }
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks",
+            std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wq.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wk.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wv.quantised.codebook_id));
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph",
+            "rocm_grouped_verifier_qsa_compat_codebook_dispatches",
+            1.0,
+            "prepare_pre",
+            "ROCm:" + std::to_string(device_ordinal),
+            std::move(tags));
+    }
+    const int launch_threads = uses_gen ? kThreads : 1024;
 
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
@@ -329,7 +378,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     }
     else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
              invocation.row_capacity == 1 && invocation.hidden == 2560 &&
-             (invocation.feature_dim == 6144 || invocation.feature_dim == 1536) &&
+             (invocation.feature_dim == 6144 || invocation.feature_dim == 3072 || invocation.feature_dim == 1536) &&
              invocation.wo.quantised.codebook_id == 19 &&
              invocation.wo.k_partitions == 16)
     {

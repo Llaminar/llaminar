@@ -230,6 +230,62 @@ namespace llaminar2
          * Other architectures, unauthenticated/absent sources, distributed cliques
          * and explicit choices retain their own policies. No model path or filename participates.
          */
+        /** @brief Return true when a domain owns >=2 distinct homogeneous local GPUs on one rank. */
+        bool isDistinctLocalGPUDomain(
+            const std::vector<GlobalDeviceAddress> &devices,
+            const std::vector<int> &ranks) noexcept
+        {
+            if (devices.size() < 2 || ranks.size() != devices.size())
+                return false;
+            for (std::size_t index = 0; index < devices.size(); ++index)
+            {
+                if ((devices[index].device_type != DeviceType::ROCm &&
+                     devices[index].device_type != DeviceType::CUDA) ||
+                    devices[index].device_type != devices.front().device_type ||
+                    ranks[index] != ranks.front())
+                    return false;
+                for (std::size_t prior = 0; prior < index; ++prior)
+                    if (devices[prior].device_type == devices[index].device_type &&
+                        devices[prior].device_ordinal == devices[index].device_ordinal)
+                        return false;
+            }
+            return true;
+        }
+
+        /**
+         * @brief Seal sidecar dense/KV placement intent using the terminal execution domain.
+         * @param requested Automatic intent or an explicit physical policy.
+         * @param devices Terminal/continuation participants, excluding expert-only tiers.
+         * @param ranks Aligned physical owners, including repeated remote ordinals.
+         * @param model Authenticated architecture and geometry.
+         * @return TensorParallel for homogeneous multi-GPU QFN domains, else ReplicatedPerParticipant.
+         * @throws std::invalid_argument if automatic intent has no domain to inspect.
+         *
+         * Qwen4Exp (QFN) predictor `blk.48` dense Q/K/V/Wo and shifted KV cache are
+         * already TP-sharded in the primary weight set; replicating them in
+         * `AdditionalModelWeights` duplicates ~97 MiB/GPU and doubles/quadruples
+         * predictor Q/Wo DRAM traffic. Homogeneous multi-GPU QFN domains therefore
+         * default to `TensorParallel`, while non-QFN architectures (Qwen3.5/3.6) and
+         * single-device/CPU domains retain `ReplicatedPerParticipant`.
+         */
+        MTPSidecarDensePolicy mtpSidecarDensePolicyForDomain(
+            MTPSidecarDensePolicy requested,
+            const std::vector<GlobalDeviceAddress> &devices,
+            const std::vector<int> &ranks,
+            const ModelConfig &model)
+        {
+            if (requested != MTPSidecarDensePolicy::Automatic)
+            {
+                (void)mtpSidecarDenseIsReplicated(requested); // Reject invalid enum values.
+                return requested;
+            }
+            if (devices.empty())
+                throw std::invalid_argument("MTP sidecar-dense defaults require a resolved execution domain");
+            if (model.name == "qwen4exp" && isDistinctLocalGPUDomain(devices, ranks))
+                return MTPSidecarDensePolicy::TensorParallel;
+            return MTPSidecarDensePolicy::ReplicatedPerParticipant;
+        }
+
         MTPTerminalHeadPolicy mtpHeadPolicyForDomain(
             MTPTerminalHeadPolicy requested,
             const std::vector<GlobalDeviceAddress> &devices,
@@ -257,16 +313,7 @@ namespace llaminar2
                 model.hidden_size == 2560 && model.intermediate_size == 640 && model.vocab_size == 248320 &&
                 model.n_heads == 24 && model.n_kv_heads == 2 && model.head_dim == 256 &&
                 model.terminal_head_source.present;
-            bool distinct_local_gpu_domain = devices.size() >= 2 && ranks.size() == devices.size();
-            for (std::size_t index = 0; distinct_local_gpu_domain && index < devices.size(); ++index)
-                distinct_local_gpu_domain =
-                    (devices[index].device_type == DeviceType::ROCm ||
-                     devices[index].device_type == DeviceType::CUDA) &&
-                    devices[index].device_type == devices.front().device_type &&
-                    ranks[index] == ranks.front() &&
-                    std::none_of(devices.begin(), devices.begin() + index,
-                        [&](const auto &prior) { return prior.device_type == devices[index].device_type &&
-                            prior.device_ordinal == devices[index].device_ordinal; });
+            const bool distinct_local_gpu_domain = isDistinctLocalGPUDomain(devices, ranks);
             const bool measured_cards = profile == MTPDepthDefaultsProfile::CUDARTX3090 ||
                 profile == MTPDepthDefaultsProfile::ROCmMI50;
             // Any homogeneous rank-local MI50 / RTX 3090 domain (>=2 distinct GPUs) benefits from
@@ -278,9 +325,11 @@ namespace llaminar2
                   ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow) ||
                  (mtp.enabled && mtp.max_request_batch == 1)))
                 return MTPTerminalHeadPolicy::VocabularySharded;
+            const auto resolved_sidecar_policy = mtpSidecarDensePolicyForDomain(
+                mtp.sidecar_dense_policy, devices, ranks, model);
             if (measured_model && mtp.enabled && mtp.max_request_batch == 1 &&
                 mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic && measured_verifier &&
-                mtp.sidecar_dense_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant &&
+                resolved_sidecar_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant &&
                 distinct_local_gpu_domain && measured_cards)
                 return MTPTerminalHeadPolicy::VocabularySharded;
             return std::all_of(devices.begin(), devices.end(), [](const auto &device)
@@ -380,9 +429,15 @@ namespace llaminar2
                         pp_stages.front().domain_name == terminal->name &&
                         pp_stages.front().first_layer == 0 &&
                         pp_stages.front().last_layer == model_config.n_layers - 1));
+            const auto sidecar_policy = mtpSidecarDensePolicyForDomain(
+                config.mtp.sidecar_dense_policy,
+                terminal ? terminal->devices : std::vector<GlobalDeviceAddress>{},
+                terminal ? terminal->device_ranks : std::vector<int>{},
+                model_config);
             for (auto &plan : plans)
             {
                 plan.runtime.mtp.depth_defaults_profile = profile;
+                plan.runtime.mtp.sidecar_dense_policy = sidecar_policy;
                 plan.runtime.mtp.terminal_head_policy = head_policy;
             }
         }
@@ -446,6 +501,10 @@ namespace llaminar2
                     config.pp_degree == 1));
             for (auto &plan : plans)
                 plan.runtime.mtp.terminal_head_policy = head_policy;
+            const auto sidecar_policy = mtpSidecarDensePolicyForDomain(
+                config.mtp.sidecar_dense_policy, terminal_devices, terminal_ranks, model_config);
+            for (auto &plan : plans)
+                plan.runtime.mtp.sidecar_dense_policy = sidecar_policy;
         }
 
         // Declared ngram source/cache roles may be outside compute domains,

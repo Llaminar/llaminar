@@ -27,6 +27,7 @@
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.h"
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -293,6 +294,7 @@ namespace
         float hc_eps = 1e-6f;
         Qwen4ExpStageRows hc_rows{};
         std::optional<Qwen4ExpPrimitiveStage::ResidualWrite> prev_write;
+        std::optional<RetainedROCmGroupedVerifierMTPInputMixDecl> mtp_input_mix;
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
@@ -328,14 +330,33 @@ namespace
 
             auto addIn = [&](TensorBase *t, BufferId id, std::size_t off, std::size_t bytes) {
                 require(t != nullptr, "RetainedROCmGroupedVerifierQSAPre input tensor missing");
+                for (const auto &p : inputs_)
+                    if (p.tensor == t && p.id == id && p.off == off)
+                        return;
                 inputs_.push_back({t, id, off, bytes, {}});
             };
             auto addOut = [&](TensorBase *t, BufferId id, std::size_t off, std::size_t bytes) {
                 require(t != nullptr, "RetainedROCmGroupedVerifierQSAPre output tensor missing");
+                for (const auto &p : outputs_)
+                    if (p.tensor == t && p.id == id && p.off == off)
+                        return;
                 outputs_.push_back({t, id, off, bytes, {}});
             };
 
-            if (decl_.prev_write)
+            if (decl_.mtp_input_mix)
+            {
+                require(!decl_.prev_write,
+                    "RetainedROCmGroupedVerifierQSAPre cannot combine prev_write and mtp_input_mix");
+                const auto &mix = *decl_.mtp_input_mix;
+                addIn(mix.hidden_in, mix.hidden_in_id, 0, mix.hidden_in->size_bytes());
+                addIn(mix.embedding_in, mix.embedding_in_id, 0, mix.embedding_in->size_bytes());
+                addOut(mix.norm_hidden_out, mix.norm_hidden_out_id, 0, mix.norm_hidden_out->size_bytes());
+                addOut(mix.norm_embedding_out, mix.norm_embedding_out_id, 0, mix.norm_embedding_out->size_bytes());
+                if (mix.concat_out)
+                    addOut(mix.concat_out, mix.concat_out_id, 0, mix.concat_out->size_bytes());
+                addOut(mix.projected_out, mix.projected_out_id, 0, mix.projected_out->size_bytes());
+            }
+            else if (decl_.prev_write)
             {
                 addIn(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, 0, m * 4u * H * sizeof(float));
                 addIn(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, 0, m * H * sizeof(float));
@@ -411,6 +432,13 @@ namespace
             }
 
             weights_.push_back(const_cast<TensorBase *>(decl_.branch_norm.gain.tensor));
+            if (decl_.mtp_input_mix)
+            {
+                if (decl_.mtp_input_mix->hidden_gain)
+                    weights_.push_back(decl_.mtp_input_mix->hidden_gain);
+                if (decl_.mtp_input_mix->embedding_gain)
+                    weights_.push_back(decl_.mtp_input_mix->embedding_gain);
+            }
             if (decl_.q_norm && decl_.q_norm->gamma) weights_.push_back(const_cast<ITensor *>(decl_.q_norm->gamma));
             if (decl_.k_norm && decl_.k_norm->gamma) weights_.push_back(const_cast<ITensor *>(decl_.k_norm->gamma));
         }
@@ -420,6 +448,7 @@ namespace
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
         bool isGraphCapturable() const override { return true; }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+        bool supportsPaddedPrefillRealLengthContract() const override { return true; }
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
         {
             return GraphLaunchPreparationPolicy::CaptureOnly;
@@ -561,7 +590,15 @@ namespace
                 if (const auto *a = std::get_if<Qwen4ExpIntBinding>(&decl_.hc_rows.liveRows->value))
                     c.addInput(a->buffer);
             }
+            if (decl_.mtp_input_mix && decl_.mtp_input_mix->live_rows_input)
+            {
+                if (const auto *a = std::get_if<Qwen4ExpIntBinding>(&decl_.mtp_input_mix->live_rows_input->value))
+                    c.addInput(a->buffer);
+            }
             for (auto *w : weights_) c.addWeight(w);
+            if (decl_.mtp_input_mix && decl_.mtp_input_mix->fc_store && decl_.mtp_input_mix->fc_ref)
+                c.addPreparedWeight(const_cast<ITensor *>(decl_.mtp_input_mix->fc_weight),
+                    decl_.mtp_input_mix->fc_store, *decl_.mtp_input_mix->fc_ref);
             if (decl_.injection && decl_.injection->prepared_store && decl_.injection->prepared_ref)
                 c.addPreparedWeight(const_cast<ITensor *>(decl_.injection->B),
                     decl_.injection->prepared_store, *decl_.injection->prepared_ref);
@@ -661,15 +698,44 @@ namespace
             native::GroupedVerifierQSAPreInvocation inv{};
             inv.row_capacity = decl_.row_capacity;
             inv.has_qsa_indexer = decl_.has_qsa_indexer;
+            const std::int32_t *live_fallback =
+                (decl_.kv_append && decl_.kv_append->request_sequence_lengths_device)
+                    ? decl_.kv_append->request_sequence_lengths_device
+                    : decl_.live_rows_fallback;
+            if (!live_fallback && decl_.mtp_input_mix)
+                live_fallback = decl_.mtp_input_mix->live_rows_fallback;
             inv.live_rows = resolveLiveRowsPtr(
-                decl_.hc_rows.liveRows,
-                decl_.kv_append ? decl_.kv_append->request_sequence_lengths_device : decl_.live_rows_fallback,
+                decl_.hc_rows.liveRows ? decl_.hc_rows.liveRows
+                                       : (decl_.mtp_input_mix ? decl_.mtp_input_mix->live_rows_input : std::nullopt),
+                live_fallback,
                 device());
             inv.hc.hidden = decl_.hidden;
             inv.hc.low_rank = decl_.low_rank;
             inv.hc.hc_eps = decl_.hc_eps;
 
-            if (decl_.prev_write)
+            if (decl_.mtp_input_mix)
+            {
+                const auto &mix = *decl_.mtp_input_mix;
+                require(mix.hidden_gain && mix.hidden_gain->gpu_data_ptr() &&
+                        mix.embedding_gain && mix.embedding_gain->gpu_data_ptr(),
+                    "RetainedROCmGroupedVerifierQSAPre MTP InputMix norm gains not on device");
+                inv.has_mtp_input_mix = true;
+                inv.mtp_mix.eps = mix.eps;
+                inv.mtp_mix.hidden_in = static_cast<const float *>(mix.hidden_in->gpu_data_ptr());
+                inv.mtp_mix.hidden_norm_gamma = static_cast<const float *>(mix.hidden_gain->gpu_data_ptr());
+                inv.mtp_mix.norm_hidden_out = static_cast<float *>(mix.norm_hidden_out->gpu_data_ptr());
+                inv.mtp_mix.embedding_in = static_cast<const float *>(mix.embedding_in->gpu_data_ptr());
+                inv.mtp_mix.embedding_norm_gamma = static_cast<const float *>(mix.embedding_gain->gpu_data_ptr());
+                inv.mtp_mix.norm_embedding_out = static_cast<float *>(mix.norm_embedding_out->gpu_data_ptr());
+                inv.mtp_mix.concat_out = mix.concat_out ? static_cast<float *>(mix.concat_out->gpu_data_ptr()) : nullptr;
+                inv.mtp_mix.projected_out = static_cast<float *>(mix.projected_out->gpu_data_ptr());
+                auto *efc = resolveEngineFromParams(mix.fc_store, mix.fc_ref, std::nullopt, mix.fc_weight, device());
+                require(exportVerifierOperand(efc, decl_.hidden, decl_.hidden, 2 * decl_.hidden, false, std::nullopt, inv.mtp_mix.fc),
+                    "RetainedROCmGroupedVerifierQSAPre unsupported MTP InputMix fc operand");
+                inv.hc.has_previous_write = false;
+                inv.hc.trunk_out = inv.mtp_mix.projected_out;
+            }
+            else if (decl_.prev_write)
             {
                 inv.hc.has_previous_write = true;
                 inv.hc.prev_write_residual = static_cast<const float *>(decl_.prev_write->residual.tensor->gpu_data_ptr());
@@ -816,6 +882,35 @@ namespace
                     inv.retain_work_counters = ret.terminalCounters ? ret.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{};
                 }
             }
+            else if (decl_.kv_append)
+            {
+                const auto &kva = *decl_.kv_append;
+                const auto ring_view = kva.kv_cache->describeDeviceReadStorage({
+                    .layer = kva.layer_idx,
+                    .first_sequence = kva.seq_idx,
+                    .request_count = 1,
+                    .kind = IKVCache::DeviceReadStorageKind::NativeRing,
+                });
+                require(ring_view.has_value() && ring_view->type == TensorType::FP16 &&
+                        ring_view->key && ring_view->value &&
+                        ring_view->columns == static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kHeadDim,
+                    "RetainedROCmGroupedVerifierQSAPre dense FA requires native FP16 ring KV storage");
+                int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
+                int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
+                require(ring_head && cached_tokens,
+                    "RetainedROCmGroupedVerifierQSAPre dense FA missing canonical KV ring cursors");
+                inv.has_dense_kv_append = true;
+                inv.d_ring_head = ring_head;
+                inv.d_cached_tokens = cached_tokens;
+                inv.d_ring_head_mut = ring_head;
+                inv.d_cached_tokens_mut = cached_tokens;
+                inv.kv_token_capacity = kva.kv_cache->max_seq_len();
+                inv.local_kv_heads = kva.kv_cache->local_n_kv_heads();
+                inv.kv_keys_data = ring_view->key;
+                inv.kv_values_data = ring_view->value;
+                inv.kv_token_stride_bytes = ring_view->columns * sizeof(std::uint16_t);
+                inv.kv_head_stride_bytes = static_cast<std::size_t>(kHeadDim) * sizeof(std::uint16_t);
+            }
 
             inv.scratch = scratch_->data();
             inv.scratch_bytes = scratch_bytes;
@@ -866,6 +961,8 @@ namespace
             mix(static_cast<uint64_t>(decl_.split.n_heads));
             mix(static_cast<uint64_t>(decl_.has_qsa_indexer));
             mix(static_cast<uint64_t>(decl_.prev_write.has_value()));
+            mix(static_cast<uint64_t>(decl_.mtp_input_mix.has_value()));
+            mix(static_cast<uint64_t>(decl_.kv_append.has_value()));
             mix(static_cast<uint64_t>(decl_.query_proj.has_value()));
             mix(static_cast<uint64_t>(decl_.snapshot_prior_stage.has_value()));
             mix(static_cast<uint64_t>(decl_.retain_candidates_stage.has_value()));
@@ -875,8 +972,22 @@ namespace
                 validateStorage(stream_);
                 mix(reinterpret_cast<std::uintptr_t>(admission_->function));
                 mix(admission_->grid_blocks);
+                mix(admission_->block_threads);
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
+                mix(static_cast<uint64_t>(admission_->invocation.has_dense_kv_append));
+                mix(static_cast<uint64_t>(admission_->invocation.has_mtp_input_mix));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.kv_keys_data));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.kv_values_data));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.d_ring_head_mut));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.d_cached_tokens_mut));
+                mix(static_cast<uint64_t>(admission_->invocation.kv_token_capacity));
+                if (admission_->invocation.has_mtp_input_mix)
+                {
+                    mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.mtp_mix.fc.quantised.payload));
+                    mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.mtp_mix.hidden_norm_gamma));
+                    mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.mtp_mix.embedding_norm_gamma));
+                }
                 mix(reinterpret_cast<std::uintptr_t>(stream_));
                 mix(workspace_id_);
                 for (const auto &in : inputs_) mix(reinterpret_cast<std::uintptr_t>(in.tensor->gpu_data_ptr()));
@@ -1025,6 +1136,7 @@ namespace
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
         bool isGraphCapturable() const override { return true; }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+        bool supportsPaddedPrefillRealLengthContract() const override { return true; }
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
         {
             return GraphLaunchPreparationPolicy::CaptureOnly;
@@ -1550,6 +1662,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
     const std::string q_norm_name = layerPrefix + "q_norm";
     const std::string k_norm_name = layerPrefix + "k_norm";
     const std::string rope_name = layerPrefix + "rope";
+    const std::string kv_append_name = layerPrefix + "kv_append";
     const std::string gate_name = layerPrefix + "attn_output_gate";
     const std::string wo_name = layerPrefix + "wo_proj";
 
@@ -1688,15 +1801,94 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
     const std::int32_t *live_rows_fallback =
         qkv.verifier_row_range ? qkv.verifier_row_range->countOwner() : nullptr;
 
+    // Optional inline FP16 KV-cache append fusion (matches CUDA DenseFA Pre + KVAppend).
+    std::optional<KVCacheAppendStage::Params> kv_append_opt;
+    if (const auto *kva_node = graph.getNode(kv_append_name))
+    {
+        if (const auto *kva_stage = dynamic_cast<const KVCacheAppendStage *>(kva_node->stage.get()))
+        {
+            const auto &kva = kva_stage->getParams();
+            const bool kva_depends_on_rope =
+                std::find(kva_node->dependencies.begin(), kva_node->dependencies.end(), rope_name) !=
+                kva_node->dependencies.end();
+            const bool live_rows_compatible =
+                !kva.request_sequence_lengths_device || !live_rows_fallback ||
+                kva.request_sequence_lengths_device == live_rows_fallback;
+            if (kva_depends_on_rope && live_rows_compatible &&
+                kva.K == qkv.output_k && kva.V == qkv.output_v &&
+                !kva.V_dequant_out && !kva.turboquant_ctx && !kva.kv_rotation &&
+                kva.kv_cache && kva.kv_cache->isGraphCaptureReady() &&
+                kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+                kva.kv_cache->v_precision() == ActivationPrecision::FP16 &&
+                kva.num_tokens == M && kva.batch_size == 1 &&
+                (kva.append_semantics == KVCacheAppendSemantics::Standard ||
+                 kva.append_semantics == KVCacheAppendSemantics::DecodeEquivalentVerifier) &&
+                qkv.n_k == kva.kv_cache->local_n_kv_heads() * kHeadDim &&
+                qkv.n_v == kva.kv_cache->local_n_kv_heads() * kHeadDim &&
+                kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx) != nullptr &&
+                kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx) != nullptr)
+            {
+                const auto ring_view = kva.kv_cache->describeDeviceReadStorage({
+                    .layer = kva.layer_idx,
+                    .first_sequence = kva.seq_idx,
+                    .request_count = 1,
+                    .kind = IKVCache::DeviceReadStorageKind::NativeRing,
+                });
+                if (ring_view.has_value() && ring_view->type == TensorType::FP16 &&
+                    ring_view->key && ring_view->value &&
+                    ring_view->columns == static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kHeadDim)
+                {
+                    kv_append_opt = kva;
+                    if (!live_rows_fallback)
+                        live_rows_fallback = kva.request_sequence_lengths_device;
+                }
+            }
+        }
+    }
+
+    // Optional inline M=1 MTP InputMix prefix fusion (norm_hidden + norm_embedding + concat + eh_proj
+    // fused directly into the resident 60x1024 DenseFA Pre launch with strict 0-ULP equivalence).
+    std::optional<RetainedROCmGroupedVerifierMTPInputMixDecl> mtp_mix_opt;
+    std::string mtp_mix_node_name;
+    if (!prev_write_opt && !previousInputBoundary.empty() && M == 1)
+    {
+        if (const auto *mix_node = graph.getNode(previousInputBoundary); mix_node && mix_node->stage)
+        {
+            if (auto mix = inspectRetainedROCmGroupedVerifierMTPInputMixDecl(*mix_node->stage))
+            {
+                const bool mix_live_compatible =
+                    !mix->live_rows_fallback || !live_rows_fallback ||
+                    mix->live_rows_fallback == live_rows_fallback;
+                if (mix_live_compatible &&
+                    mix->device == dev && mix->row_capacity == M && mix->hidden == H &&
+                    mix->hidden_in && mix->hidden_gain && mix->norm_hidden_out &&
+                    mix->embedding_in && mix->embedding_gain && mix->norm_embedding_out &&
+                    mix->projected_out &&
+                    mix->projected_out == norm_op->input.tensor &&
+                    mix->projected_out_id == norm_op->input.buffer &&
+                    norm_op->input.byteOffset == 0 &&
+                    isSupportedEngine(mix->fc_store, mix->fc_ref, std::nullopt, mix->fc_weight, dev, H, 2 * H, false))
+                {
+                    if (!live_rows_fallback)
+                        live_rows_fallback = mix->live_rows_fallback;
+                    mtp_mix_opt = std::move(*mix);
+                    mtp_mix_node_name = previousInputBoundary;
+                }
+            }
+        }
+    }
+
+    const std::string pre_terminal_name = kv_append_opt ? kv_append_name : rope_name;
     GroupedVerifierQSAPreDecl pre_decl{
         .device = dev,
-        .terminal_name = rope_name,
+        .terminal_name = pre_terminal_name,
         .row_capacity = M,
         .hidden = H,
         .low_rank = dp.n,
         .hc_eps = norm_op->epsilon,
         .hc_rows = norm_stage->getParams().rows,
         .prev_write = std::move(prev_write_opt),
+        .mtp_input_mix = std::move(mtp_mix_opt),
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
@@ -1712,7 +1904,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         .replay_stage = std::nullopt,
         .snapshot_prior_stage = std::nullopt,
         .retain_candidates_stage = std::nullopt,
-        .kv_append = std::nullopt,
+        .kv_append = std::move(kv_append_opt),
         .key_proj = std::nullopt,
         .query_proj = std::nullopt,
     };
@@ -1721,6 +1913,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
     {
         GraphComposer composer(graph);
         std::vector<GraphNodeRef> members;
+        if (!mtp_mix_node_name.empty()) members.push_back(composer.ref(mtp_mix_node_name));
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
         members.push_back(composer.ref(region.branch_norm));
         members.push_back(composer.ref(region.down));
@@ -1731,8 +1924,10 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         members.push_back(composer.ref(split_name));
         if (q_norm_stage) members.push_back(composer.ref(q_norm_name));
         if (k_norm_stage) members.push_back(composer.ref(k_norm_name));
-        GraphNodeRef pre_terminal = composer.ref(rope_name);
-        members.push_back(pre_terminal);
+        members.push_back(composer.ref(rope_name));
+        GraphNodeRef pre_terminal = composer.ref(pre_terminal_name);
+        if (pre_terminal_name != rope_name)
+            members.push_back(pre_terminal);
         try
         {
             (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{

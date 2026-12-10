@@ -668,6 +668,13 @@ namespace llaminar2
          * and preserves the single-participant Q8 accumulation contract.
          */
         ReplicatedPerParticipant,
+
+        /**
+         * Frontend intent only: resolve from the complete terminal/continuation
+         * domain and model architecture before memory admission. Never legal in
+         * an executable graph or memory plan.
+         */
+        Automatic,
     };
 
     /**
@@ -700,6 +707,8 @@ namespace llaminar2
             return "tensor-parallel";
         case MTPSidecarDensePolicy::ReplicatedPerParticipant:
             return "replicated-per-participant";
+        case MTPSidecarDensePolicy::Automatic:
+            return "auto";
         }
         return "unknown";
     }
@@ -713,11 +722,35 @@ namespace llaminar2
         const std::string &value)
     {
         const std::string normalized = normalizeRoutedExpertPolicyToken(value);
+        if (normalized == "auto")
+            return MTPSidecarDensePolicy::Automatic;
         if (normalized == "tensor-parallel")
             return MTPSidecarDensePolicy::TensorParallel;
         if (normalized == "replicated-per-participant")
             return MTPSidecarDensePolicy::ReplicatedPerParticipant;
         return std::nullopt;
+    }
+
+    /**
+     * @brief Return whether a sidecar dense policy binds a complete predictor block locally.
+     * @param policy Sealed physical sidecar dense placement policy.
+     * @return True only for `ReplicatedPerParticipant`.
+     * @throws std::logic_error if unresolved frontend automatic intent reaches a consumer.
+     */
+    inline bool mtpSidecarDenseIsReplicated(
+        MTPSidecarDensePolicy policy)
+    {
+        switch (policy)
+        {
+        case MTPSidecarDensePolicy::TensorParallel:
+            return false;
+        case MTPSidecarDensePolicy::ReplicatedPerParticipant:
+            return true;
+        case MTPSidecarDensePolicy::Automatic:
+            throw std::logic_error(
+                "MTP sidecar-dense auto policy must be resolved by topology compilation before admission or graph construction");
+        }
+        throw std::logic_error("Invalid MTP sidecar-dense policy");
     }
 
     /**
@@ -1082,13 +1115,13 @@ namespace llaminar2
     resolveMTPShiftedKVHeadLayout(
         const MTPRuntimeConfig &config,
         bool dense_tensor_parallel,
-        int participant_count) noexcept
+        int participant_count)
     {
+        const bool replicated = mtpSidecarDenseIsReplicated(config.sidecar_dense_policy);
         return retainsMTPGraphCapacity(config) &&
                        dense_tensor_parallel &&
                        participant_count > 1 &&
-                       config.sidecar_dense_policy ==
-                           MTPSidecarDensePolicy::ReplicatedPerParticipant
+                       replicated
                    ? MTPShiftedKVHeadLayout::FullModelPerParticipant
                    : MTPShiftedKVHeadLayout::PrimaryTensorParallelShard;
     }

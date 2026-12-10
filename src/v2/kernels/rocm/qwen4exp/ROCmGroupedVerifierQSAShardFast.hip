@@ -39,9 +39,314 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         return nullptr;
     }
 
+    /**
+     * @brief Persistent 60x1024 M=1 Q8_0 Fused MTPInputMix + DenseFA Pre + inline FP16 KV Append megakernel.
+     *
+     * Collapses `MTPInputMix` (`norm_hidden` + `norm_embedding` + `concat` + `eh_proj` across 4 branches)
+     * directly ahead of `DenseFA Pre` (`hc_attn_norm/down/up/read/inject` + `QKV` + `QGateSplit` +
+     * `QKNorm` + `RoPE` + inline FP16 `KV_CACHE_APPEND` with ring cursor advance) into ONE cooperative
+     * launch on 60-CU GFX9 (`0-ULP` bit-identical to unfused stages, `0B` spills).
+     */
+    __global__ __launch_bounds__(kThreads1024, 1)
+    void groupedVerifierDenseFAM1WithInputMixKernel(GroupedVerifierQSAPreInvocation inv)
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int H = 2560;
+        constexpr int R = 320;
+        constexpr int kGrid = 60;
+        __shared__ VerifierQSA1024Shared shared;
+
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        if (live == 0)
+            return;
+
+        int tid = static_cast<int>(threadIdx.x);
+        asm volatile("" : "+v"(tid));
+        const int bid = static_cast<int>(blockIdx.x);
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+        const int lane = tid & 63;
+
+        unsigned bp = 0u;
+
+        // =====================================================================
+        // Phase 0a: 5-CTA exact 0-ULP norm_hidden (bid=0..3) || norm_embedding (bid=4)
+        // =====================================================================
+        {
+            auto *raw = static_cast<std::uint8_t *>(inv.scratch);
+            auto *bar = reinterpret_cast<std::uint32_t *>(raw);
+            auto *concat_q8 = reinterpret_cast<std::int8_t *>(raw + align64(kBarrierBytes));
+            auto *concat_meta = reinterpret_cast<float2 *>(
+                raw + align64(kBarrierBytes) + align64(4u * 2u * static_cast<std::size_t>(H) * sizeof(std::int8_t)));
+
+            if (bid < 4)
+            {
+                const std::size_t base = static_cast<std::size_t>(bid) * 2560u;
+                const float *src = fast_cb::uniformPtr(inv.mtp_mix.hidden_in + base);
+                const float *gain = fast_cb::uniformPtr(inv.mtp_mix.hidden_norm_gamma + base);
+                float *nh_dst = inv.mtp_mix.norm_hidden_out + base;
+                float *cc_hi = inv.mtp_mix.concat_out
+                    ? (inv.mtp_mix.concat_out + (static_cast<std::size_t>(bid) * 2u + 1u) * 2560u)
+                    : nullptr;
+                std::int8_t *q8_hi = concat_q8 + static_cast<std::size_t>(bid + 1) * 2560u;
+                float2 *meta_hi = concat_meta + static_cast<std::size_t>(bid + 1) * 80u;
+                float *lds_red = shared.prefix;
+                float *lds_vals = reinterpret_cast<float *>(shared.raw + 1024u);
+                auto *lds_vals4 = reinterpret_cast<float4 *>(lds_vals);
+                if (tid < 640)
+                {
+                    const uint4 pu = fast_cb::loadG4<false>(src + (tid << 2));
+                    lds_vals4[tid] = make_float4(__uint_as_float(pu.x), __uint_as_float(pu.y),
+                                                 __uint_as_float(pu.z), __uint_as_float(pu.w));
+                }
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                float partial = 0.0f;
+                if (tid < 256)
+                {
+#pragma unroll 1
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        float v = lds_vals[tid + k * 256];
+                        asm volatile("" : "+v"(v));
+                        partial = fmaf(v, v, partial);
+                    }
+                }
+                (void)qwen4exp::branch_norm_native::squareSum<
+                    qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                    partial, lds_red, static_cast<unsigned>(tid), tid < 256);
+                if (tid < 640)
+                {
+                    const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(
+                        lds_red[0], 2560, inv.mtp_mix.eps);
+                    const float4 my_p4 = lds_vals4[tid];
+                    const uint4 gu = fast_cb::loadG4<false>(gain + (tid << 2));
+                    float4 n4;
+                    n4.x = qwen4exp::branch_norm_native::normalizedElement(my_p4.x, inv_rms, __uint_as_float(gu.x));
+                    n4.y = qwen4exp::branch_norm_native::normalizedElement(my_p4.y, inv_rms, __uint_as_float(gu.y));
+                    n4.z = qwen4exp::branch_norm_native::normalizedElement(my_p4.z, inv_rms, __uint_as_float(gu.z));
+                    n4.w = qwen4exp::branch_norm_native::normalizedElement(my_p4.w, inv_rms, __uint_as_float(gu.w));
+                    reinterpret_cast<float4 *>(nh_dst)[tid] = n4;
+                    if (cc_hi)
+                        reinterpret_cast<float4 *>(cc_hi)[tid] = n4;
+                    quantizeQuad8LaneExact(
+                        n4, q8_hi + static_cast<std::size_t>(tid << 2),
+                        meta_hi, static_cast<std::size_t>(tid >> 3), tid & 7);
+                }
+            }
+            else if (bid == 4)
+            {
+                float *warp_sums = shared.prefix;
+                auto *lds_vals4 = reinterpret_cast<float4 *>(shared.raw + 256u);
+                if (tid < 640)
+                {
+                    const uint4 vu = fast_cb::loadG4<false>(fast_cb::uniformPtr(inv.mtp_mix.embedding_in) + (tid << 2));
+                    lds_vals4[tid] = make_float4(__uint_as_float(vu.x), __uint_as_float(vu.y),
+                                                 __uint_as_float(vu.z), __uint_as_float(vu.w));
+                }
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                if (tid < 256)
+                {
+                    float sum_sq = 0.0f;
+                    for (int i = tid; i < 640; i += 256)
+                    {
+                        const float4 v = lds_vals4[i];
+                        sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                    }
+                    sum_sq += __shfl_xor(sum_sq, 32);
+                    sum_sq += __shfl_xor(sum_sq, 16);
+                    sum_sq += __shfl_xor(sum_sq, 8);
+                    sum_sq += __shfl_xor(sum_sq, 4);
+                    sum_sq += __shfl_xor(sum_sq, 2);
+                    sum_sq += __shfl_xor(sum_sq, 1);
+                    if ((tid & 63) == 0)
+                        warp_sums[tid >> 6] = sum_sq;
+                }
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                if (tid < 4)
+                {
+                    float ts = warp_sums[tid];
+                    ts += __shfl_xor(ts, 2);
+                    ts += __shfl_xor(ts, 1);
+                    if (tid == 0)
+                        warp_sums[0] = ts;
+                }
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                const float inv_rms = rsqrtf(warp_sums[0] * (1.0f / 2560.0f) + inv.mtp_mix.eps);
+                if (tid < 640)
+                {
+                    const float4 my_v4 = lds_vals4[tid];
+                    const uint4 gu = fast_cb::loadG4<false>(
+                        fast_cb::uniformPtr(inv.mtp_mix.embedding_norm_gamma) + (tid << 2));
+                    const float4 res = make_float4(
+                        my_v4.x * inv_rms * __uint_as_float(gu.x),
+                        my_v4.y * inv_rms * __uint_as_float(gu.y),
+                        my_v4.z * inv_rms * __uint_as_float(gu.z),
+                        my_v4.w * inv_rms * __uint_as_float(gu.w));
+                    reinterpret_cast<float4 *>(inv.mtp_mix.norm_embedding_out)[tid] = res;
+                    quantizeQuad8LaneExact(
+                        res, concat_q8 + static_cast<std::size_t>(tid << 2),
+                        concat_meta, static_cast<std::size_t>(tid >> 3), tid & 7);
+                    if (inv.mtp_mix.concat_out)
+                    {
+#pragma unroll
+                        for (int br = 0; br < 4; ++br)
+                        {
+                            reinterpret_cast<float4 *>(
+                                inv.mtp_mix.concat_out + static_cast<std::size_t>(br * 2) * 2560u)[tid] = res;
+                        }
+                    }
+                }
+            }
+            gridBarrier1024<false>(bar, kGrid, bp, bid < 5);
+
+            // =====================================================================
+            // Phase 0b: 60x1024 16-wave 1-lane/col (42..43 cols/CTA) Pipe=2 Q8_0 eh_proj
+            //   - waves 0..7: shared norm_embedding pi = wave (bk = wave*10..wave*10+9)
+            //   - waves 8..15: 4-branch norm_hidden[0..3] pi = wave (4x weight reuse!)
+            //   - Exact ascending pi = 0..15 FP32 fold -> 0-ULP!
+            // =====================================================================
+            auto *lds_u4 = reinterpret_cast<uint4 *>(shared.raw);             // 5 * 2560 = 12,800 B (800 uint4)
+            const auto *lds_i4 = reinterpret_cast<const int4 *>(shared.raw);
+            float *lds_sc = reinterpret_cast<float *>(shared.raw + 12800u);   // 5 * 80 * 4 = 1,600 B (400 floats)
+            float *lds_fold = reinterpret_cast<float *>(shared.raw + 14464u); // 40 * 44 * 4 = 7,040 B (ends 21,504 B)
+            const auto *src_u4 = reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(concat_q8));
+            if (tid < 800)
+                lds_u4[tid] = fast_cb::loadG4<false>(src_u4 + tid);
+            const float2 *src_m = fast_cb::uniformPtr(concat_meta);
+            if (tid < 400)
+                lds_sc[tid] = src_m[tid].x;
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+            const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
+            const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
+            const int nc = c1 - c0; // 42 or 43
+            if (lane < nc)
+            {
+                const auto up = fast_cb::hoistUniformPlanes(inv.mtp_mix.fc.quantised, static_cast<std::uint32_t>(H));
+                const auto r_wp = fast_cb::makeSlcBufferRsrc(up.payload);
+                const auto r_ws = fast_cb::makeSlcBufferRsrc(up.scales);
+                const std::uint32_t col_u = static_cast<std::uint32_t>(c0 + lane);
+                const std::uint32_t pv0 = col_u << 5u;
+                const std::uint32_t sv0 = (col_u & ~1u) << 1u;
+                const bool odd = (col_u & 1u) != 0u;
+                auto ld = [&](int bk, uint4 &w0, uint4 &w1, std::uint32_t &s32) __attribute__((always_inline)) {
+                    const std::uint32_t bku = static_cast<std::uint32_t>(bk);
+                    w0 = fast_cb::loadBufSlc4(r_wp, pv0, bku * (2560u << 5u));
+                    w1 = fast_cb::loadBufSlc4(r_wp, pv0 | 16u, bku * (2560u << 5u));
+                    s32 = fast_cb::loadBufSlc32(r_ws, sv0 + bku * (2560u << 1u));
+                };
+                auto dot8 = [](const int4 &a0, const int4 &a1, const uint4 &w0, const uint4 &w1)
+                    __attribute__((always_inline)) -> int {
+                    int acc = rocm_integer_contract::signedDot4(a0.x, static_cast<int>(w0.x), 0);
+                    acc = rocm_integer_contract::signedDot4(a0.y, static_cast<int>(w0.y), acc);
+                    acc = rocm_integer_contract::signedDot4(a0.z, static_cast<int>(w0.z), acc);
+                    acc = rocm_integer_contract::signedDot4(a0.w, static_cast<int>(w0.w), acc);
+                    acc = rocm_integer_contract::signedDot4(a1.x, static_cast<int>(w1.x), acc);
+                    acc = rocm_integer_contract::signedDot4(a1.y, static_cast<int>(w1.y), acc);
+                    acc = rocm_integer_contract::signedDot4(a1.z, static_cast<int>(w1.z), acc);
+                    return rocm_integer_contract::signedDot4(a1.w, static_cast<int>(w1.w), acc);
+                };
+
+                if (wave < 8)
+                {
+                    const int b0 = wave * 10;
+                    float ac = 0.0f;
+                    auto cs1 = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint32_t s32) __attribute__((always_inline)) {
+                        const int dm = dot8(lds_i4[bk << 1], lds_i4[(bk << 1) | 1], w0, w1);
+                        const std::uint16_t sv = odd
+                            ? static_cast<std::uint16_t>(s32 >> 16u)
+                            : static_cast<std::uint16_t>(s32 & 0xFFFFu);
+                        ac = device_fp32_contract::add(
+                            ac, device_native_quantised_contract::singleScaleBlock(
+                                    dm, __half2float(__ushort_as_half(sv)), lds_sc[bk]));
+                    };
+                    uint4 w0A{}, w1A{}, w0B{}, w1B{};
+                    std::uint32_t sA = 0u, sB = 0u;
+                    ld(b0 + 0, w0A, w1A, sA);
+                    ld(b0 + 1, w0B, w1B, sB);
+#pragma unroll 1
+                    for (int j = 0; j < 8; j += 2)
+                    {
+                        cs1(b0 + j + 0, w0A, w1A, sA); ld(b0 + j + 2, w0A, w1A, sA);
+                        cs1(b0 + j + 1, w0B, w1B, sB); ld(b0 + j + 3, w0B, w1B, sB);
+                    }
+                    cs1(b0 + 8, w0A, w1A, sA);
+                    cs1(b0 + 9, w0B, w1B, sB);
+                    lds_fold[wave * 44 + lane] = ac;
+                }
+                else
+                {
+                    const int hw = wave - 8;
+                    const int b0 = 80 + hw * 10;
+                    float ac0 = 0.0f, ac1 = 0.0f, ac2 = 0.0f, ac3 = 0.0f;
+                    auto cs4 = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint32_t s32) __attribute__((always_inline)) {
+                        const int i0 = bk, i1 = bk + 80, i2 = bk + 160, i3 = bk + 240;
+                        const int d0 = dot8(lds_i4[i0 << 1], lds_i4[(i0 << 1) | 1], w0, w1);
+                        const int d1 = dot8(lds_i4[i1 << 1], lds_i4[(i1 << 1) | 1], w0, w1);
+                        const int d2 = dot8(lds_i4[i2 << 1], lds_i4[(i2 << 1) | 1], w0, w1);
+                        const int d3 = dot8(lds_i4[i3 << 1], lds_i4[(i3 << 1) | 1], w0, w1);
+                        const std::uint16_t sv = odd
+                            ? static_cast<std::uint16_t>(s32 >> 16u)
+                            : static_cast<std::uint16_t>(s32 & 0xFFFFu);
+                        const float wsf = __half2float(__ushort_as_half(sv));
+                        ac0 = device_fp32_contract::add(ac0, device_native_quantised_contract::singleScaleBlock(d0, wsf, lds_sc[i0]));
+                        ac1 = device_fp32_contract::add(ac1, device_native_quantised_contract::singleScaleBlock(d1, wsf, lds_sc[i1]));
+                        ac2 = device_fp32_contract::add(ac2, device_native_quantised_contract::singleScaleBlock(d2, wsf, lds_sc[i2]));
+                        ac3 = device_fp32_contract::add(ac3, device_native_quantised_contract::singleScaleBlock(d3, wsf, lds_sc[i3]));
+                    };
+                    uint4 w0A{}, w1A{}, w0B{}, w1B{};
+                    std::uint32_t sA = 0u, sB = 0u;
+                    ld(b0 + 0, w0A, w1A, sA);
+                    ld(b0 + 1, w0B, w1B, sB);
+#pragma unroll 1
+                    for (int j = 0; j < 8; j += 2)
+                    {
+                        cs4(b0 + j + 0, w0A, w1A, sA); ld(b0 + j + 2, w0A, w1A, sA);
+                        cs4(b0 + j + 1, w0B, w1B, sB); ld(b0 + j + 3, w0B, w1B, sB);
+                    }
+                    cs4(b0 + 8, w0A, w1A, sA);
+                    cs4(b0 + 9, w0B, w1B, sB);
+                    lds_fold[(8 + 0 * 8 + hw) * 44 + lane] = ac0;
+                    lds_fold[(8 + 1 * 8 + hw) * 44 + lane] = ac1;
+                    lds_fold[(8 + 2 * 8 + hw) * 44 + lane] = ac2;
+                    lds_fold[(8 + 3 * 8 + hw) * 44 + lane] = ac3;
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (wave < 4 && lane < nc)
+            {
+                const float *fp_emb = lds_fold + lane;
+                const float *fp_hid = lds_fold + (8 + wave * 8) * 44 + lane;
+                float s = 0.0f;
+#pragma unroll
+                for (int pi = 0; pi < 8; ++pi)
+                    s = device_fp32_contract::add(s, fp_emb[pi * 44]);
+#pragma unroll
+                for (int pi = 0; pi < 8; ++pi)
+                    s = device_fp32_contract::add(s, fp_hid[pi * 44]);
+                inv.mtp_mix.projected_out[static_cast<std::size_t>(wave) * static_cast<std::size_t>(H) +
+                                          static_cast<std::size_t>(c0 + lane)] = s;
+            }
+            gridBarrier1024<false>(bar, kGrid, bp, true);
+        }
+
+        // Phases 1-5: Shared 60x1024 DenseFA Pre + inline FP16 KV append body
+        std::size_t tail_off = 0;
+        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
+        runGroupedVerifierDenseFAM1Body(inv, hc_sc, shared, bp, bid, tid, wave, lane);
+#else
+        (void)inv;
+        __builtin_trap();
+#endif
+    }
+
     const void *getDenseFAM1PreVerifierKernelFast() noexcept
     {
         return reinterpret_cast<const void *>(groupedVerifierDenseFAM1Kernel);
+    }
+
+    const void *getDenseFAM1WithInputMixVerifierKernelFast() noexcept
+    {
+        return reinterpret_cast<const void *>(groupedVerifierDenseFAM1WithInputMixKernel);
     }
 
     const void *getDenseFAM1PostVerifierKernelFast() noexcept

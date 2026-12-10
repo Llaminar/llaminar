@@ -1619,6 +1619,8 @@ namespace llaminar2
             << mtp.graph_capacity_draft_tokens << "\n";
         oss << "    max_request_batch: " << mtp.max_request_batch << "\n";
         oss << "    verify_mode: " << mtpVerifyModeToString(mtp.verify_mode) << "\n";
+        oss << "    sidecar_dense_policy: "
+            << mtpSidecarDensePolicyToString(mtp.sidecar_dense_policy) << "\n";
         oss << "    terminal_head_policy: "
             << mtpTerminalHeadPolicyToString(mtp.terminal_head_policy) << "\n";
         oss << "    depth_policy: " << mtpDepthPolicyModeToString(mtp.depth_policy.mode) << "\n";

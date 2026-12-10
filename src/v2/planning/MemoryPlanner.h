@@ -113,6 +113,8 @@ resolveAdditionalPersistentWeightSets(
 {
     const bool mirrored_mtp_head =
         mtpTerminalHeadIsMirrored(mtp.terminal_head_policy);
+    const bool replicated_mtp_sidecar =
+        mtpSidecarDenseIsReplicated(mtp.sidecar_dense_policy);
     if (tensor_parallel_degree <= 1)
         return {};
     if (denseParallelPolicyReplicatesDecode(policy))
@@ -129,9 +131,7 @@ resolveAdditionalPersistentWeightSets(
         sets.push_back(
             AdditionalPersistentWeightSet::MirroredMTPTerminalHead);
     }
-    if (retainsMTPGraphCapacity(mtp) &&
-        mtp.sidecar_dense_policy ==
-            MTPSidecarDensePolicy::ReplicatedPerParticipant)
+    if (retainsMTPGraphCapacity(mtp) && replicated_mtp_sidecar)
     {
         sets.push_back(
             AdditionalPersistentWeightSet::ReplicatedMTPSidecarDense);

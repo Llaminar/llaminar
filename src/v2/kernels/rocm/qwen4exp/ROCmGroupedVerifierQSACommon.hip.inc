@@ -272,6 +272,194 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         unsigned barrier_phase = 0u;
 
         // =====================================================================
+        // Optional Phase 0: Exact 0-ULP MTP InputMix (`norm_hidden` +
+        //                   `norm_embedding` + `concat` + `eh_proj` across 4*live)
+        // =====================================================================
+        if (inv.has_mtp_input_mix)
+        {
+            const int H = __builtin_amdgcn_readfirstlane(inv.hc.hidden);
+            const int K = 2 * H;
+            const int b_per_h = H >> 5;
+            const std::size_t m_cap = static_cast<std::size_t>(inv.row_capacity);
+            const std::size_t h_u = static_cast<std::size_t>(H);
+            const std::size_t bh_u = static_cast<std::size_t>(b_per_h);
+
+            auto *raw = static_cast<std::uint8_t *>(inv.scratch);
+            auto *concat_q8 = reinterpret_cast<std::int8_t *>(raw + align64(kBarrierBytes));
+            auto *concat_meta = reinterpret_cast<float2 *>(
+                raw + align64(kBarrierBytes) + align64(m_cap * 4u * 2u * h_u * sizeof(std::int8_t)));
+
+            const int n_hidden_tasks = live * 4;
+            const int total_p1_tasks = n_hidden_tasks + live;
+            for (int task = static_cast<int>(blockIdx.x); task < total_p1_tasks; task += static_cast<int>(grid_size))
+            {
+                if (task < n_hidden_tasks)
+                {
+                    const int branch = task & 3;
+                    const std::size_t base = static_cast<std::size_t>(task) * h_u;
+                    const float *src = inv.mtp_mix.hidden_in + base;
+                    const float *gain = inv.mtp_mix.hidden_norm_gamma + static_cast<std::size_t>(branch) * h_u;
+                    float *nh_dst = inv.mtp_mix.norm_hidden_out + base;
+                    float *cc_hi = inv.mtp_mix.concat_out
+                        ? (inv.mtp_mix.concat_out + (static_cast<std::size_t>(task) * 2u + 1u) * h_u)
+                        : nullptr;
+                    const std::size_t q8_slot = static_cast<std::size_t>(task) * 2u + 1u;
+                    std::int8_t *q8_hi = concat_q8 + q8_slot * h_u;
+                    float2 *meta_hi = concat_meta + q8_slot * bh_u;
+
+                    float partial = 0.0f;
+                    for (int c = tid; c < H; c += kThreads)
+                    {
+                        const float x = src[c];
+                        partial = fmaf(x, x, partial);
+                    }
+                    (void)qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        partial, shared.fold, static_cast<unsigned>(tid), true);
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(
+                        shared.fold[0], H, inv.mtp_mix.eps);
+                    for (int c = tid; c < H; c += kThreads)
+                    {
+                        const float nv = qwen4exp::branch_norm_native::normalizedElement(src[c], inv_rms, gain[c]);
+                        nh_dst[c] = nv;
+                        if (cc_hi) cc_hi[c] = nv;
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::GlobalAndLDS>();
+                    const int sg = tid >> 5;
+                    const int wl = tid & 31;
+                    constexpr int kSgStride = kThreads >> 5;
+                    for (int b = sg; b < b_per_h; b += kSgStride)
+                    {
+                        const std::size_t c_off = static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(wl);
+                        quantizeBlock32Exact<false>(nh_dst[c_off], q8_hi, meta_hi, c_off, static_cast<std::size_t>(b));
+                    }
+                }
+                else
+                {
+                    const int row = task - n_hidden_tasks;
+                    const std::size_t row_off = static_cast<std::size_t>(row) * h_u;
+                    const std::size_t b0_q8 = (static_cast<std::size_t>(row) * 8u) * h_u;
+                    const std::size_t b0_meta = (static_cast<std::size_t>(row) * 8u) * bh_u;
+                    const float *row_in = inv.mtp_mix.embedding_in + row_off;
+                    const float *gamma = inv.mtp_mix.embedding_norm_gamma;
+                    float *row_out = inv.mtp_mix.norm_embedding_out + row_off;
+
+                    float *warp_sums = shared.fold;
+                    const int cols4 = H >> 2;
+                    const auto *in4 = reinterpret_cast<const float4 *>(row_in);
+                    const auto *g4 = reinterpret_cast<const float4 *>(gamma);
+                    auto *out4 = reinterpret_cast<float4 *>(row_out);
+
+                    float sum_sq = 0.0f;
+                    for (int i = tid; i < cols4; i += kThreads)
+                    {
+                        const float4 v = in4[i];
+                        sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                    }
+                    const int tail_start = cols4 << 2;
+                    for (int i = tail_start + tid; i < H; i += kThreads)
+                    {
+                        const float v = row_in[i];
+                        sum_sq += v * v;
+                    }
+#if defined(__GFX9__)
+                    sum_sq += __shfl_xor(sum_sq, 32);
+                    sum_sq += __shfl_xor(sum_sq, 16);
+                    sum_sq += __shfl_xor(sum_sq, 8);
+                    sum_sq += __shfl_xor(sum_sq, 4);
+                    sum_sq += __shfl_xor(sum_sq, 2);
+                    sum_sq += __shfl_xor(sum_sq, 1);
+                    if ((tid & 63) == 0)
+                        warp_sums[tid >> 6] = sum_sq;
+#else
+                    sum_sq += __shfl_xor(sum_sq, 16, 32);
+                    sum_sq += __shfl_xor(sum_sq, 8, 32);
+                    sum_sq += __shfl_xor(sum_sq, 4, 32);
+                    sum_sq += __shfl_xor(sum_sq, 2, 32);
+                    sum_sq += __shfl_xor(sum_sq, 1, 32);
+                    if ((tid & 31) == 0)
+                        warp_sums[tid >> 5] = sum_sq;
+#endif
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+#if defined(__GFX9__)
+                    if (tid < 4)
+                    {
+                        float ts = warp_sums[tid];
+                        ts += __shfl_xor(ts, 2);
+                        ts += __shfl_xor(ts, 1);
+                        if (tid == 0)
+                            warp_sums[0] = ts;
+                    }
+#else
+                    if (tid == 0)
+                    {
+                        const float w0 = warp_sums[0] + warp_sums[1];
+                        const float w1 = warp_sums[2] + warp_sums[3];
+                        const float w2 = warp_sums[4] + warp_sums[5];
+                        const float w3 = warp_sums[6] + warp_sums[7];
+                        warp_sums[0] = (w0 + w2) + (w1 + w3);
+                    }
+#endif
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    const float inv_rms = rsqrtf(warp_sums[0] * (1.0f / static_cast<float>(H)) + inv.mtp_mix.eps);
+                    for (int i = tid; i < cols4; i += kThreads)
+                    {
+                        const float4 v = in4[i];
+                        const float4 g = g4[i];
+                        const float4 res = make_float4(v.x * inv_rms * g.x, v.y * inv_rms * g.y,
+                                                       v.z * inv_rms * g.z, v.w * inv_rms * g.w);
+                        out4[i] = res;
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::GlobalAndLDS>();
+                    const int sg = tid >> 5;
+                    const int wl = tid & 31;
+                    constexpr int kSgStride = kThreads >> 5;
+                    for (int b = sg; b < b_per_h; b += kSgStride)
+                    {
+                        const int off = (b << 5) + wl;
+                        quantizeBlock32Exact<false>(
+                            row_out[off], concat_q8 + b0_q8, concat_meta + b0_meta,
+                            static_cast<std::size_t>(off), static_cast<std::size_t>(b));
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::GlobalAndLDS>();
+                    const int h_u4 = H >> 4;
+                    const auto *src_q8_u4 = reinterpret_cast<const uint4 *>(concat_q8 + b0_q8);
+                    for (int br = 1; br < 4; ++br)
+                    {
+                        auto *dst_q8_u4 = reinterpret_cast<uint4 *>(
+                            concat_q8 + (static_cast<std::size_t>(row * 4 + br) * 2u) * h_u);
+                        for (int i = tid; i < h_u4; i += kThreads)
+                            dst_q8_u4[i] = src_q8_u4[i];
+                        auto *dst_meta = concat_meta + (static_cast<std::size_t>(row * 4 + br) * 2u) * bh_u;
+                        for (int b = tid; b < b_per_h; b += kThreads)
+                            dst_meta[b] = concat_meta[b0_meta + static_cast<std::size_t>(b)];
+                    }
+                    if (inv.mtp_mix.concat_out)
+                    {
+                        const auto *ne4 = reinterpret_cast<const float4 *>(row_out);
+                        for (int br = 0; br < 4; ++br)
+                        {
+                            auto *cc_lo4 = reinterpret_cast<float4 *>(
+                                inv.mtp_mix.concat_out + (static_cast<std::size_t>(row * 4 + br) * 2u) * h_u);
+                            for (int i = tid; i < cols4; i += kThreads)
+                                cc_lo4[i] = ne4[i];
+                        }
+                    }
+                }
+                if (task + static_cast<int>(grid_size) < total_p1_tasks)
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            }
+            gridBarrier(hc_sc.bar, grid_size, barrier_phase);
+
+            orderedQuantisedProjMultiRow<-1, false>(
+                inv.mtp_mix.fc.quantised, inv.mtp_mix.fc.k_partitions, live * 4, H, K,
+                concat_q8, concat_meta, decoder, shared.fold,
+                DirectRowMajorStore{inv.mtp_mix.projected_out, H});
+            gridBarrier(hc_sc.bar, grid_size, barrier_phase);
+        }
+
+        // =====================================================================
         // Phases 1-3: Exact 0-ULP HC Prefix -> mixed_out + mixed_q8 + mixed_meta
         // =====================================================================
         executeVerifierHCPrefix<HcCB, HcCB>(
@@ -403,12 +591,23 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 }
             }
         }
+        const bool do_kv_append = inv.has_qsa_indexer || inv.has_dense_kv_append;
+        const int orig_ring_head = do_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_ring_head) : 0;
+        const int orig_cached_tokens = inv.has_dense_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) : 0;
         gridBarrierEx(hc_sc.bar, grid_size, barrier_phase, p4_wrote);
 
         // =====================================================================
-        // Phase 5: Q/K RMSNorm + 64-dim RoPE + Verifier FP16 KV Append (NO ring advance)
+        // Phase 5: Q/K RMSNorm + 64-dim RoPE + Verifier FP16 KV Append
+        //          (advances ring cursors ONLY when has_dense_kv_append is true)
         //          + RetainCandidates
         // =====================================================================
+        if (inv.has_dense_kv_append && blockIdx.x == 0u && tid == 0)
+        {
+            const int cap = inv.kv_token_capacity;
+            *inv.d_ring_head_mut = (orig_ring_head + live) % cap;
+            const int next_cached = orig_cached_tokens + live;
+            *inv.d_cached_tokens_mut = (next_cached > cap) ? cap : next_cached;
+        }
         {
             const int total_q_heads = live * inv.local_q_heads;
             const int total_kv_heads = live * inv.local_kv_heads;
@@ -434,13 +633,12 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     const int row = kv_task / inv.local_kv_heads;
                     const int kh = kv_task - row * inv.local_kv_heads;
                     const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
-                    const bool write_kv = inv.has_qsa_indexer;
+                    const bool write_kv = do_kv_append;
                     std::size_t kv_off = 0u;
                     if (write_kv)
                     {
-                        const int ring_head = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
                         const int cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
-                        const int slot = (ring_head + row) % cap;
+                        const int slot = (orig_ring_head + row) % cap;
                         kv_off =
                             static_cast<std::size_t>(slot) * inv.kv_token_stride_bytes +
                             static_cast<std::size_t>(kh) * inv.kv_head_stride_bytes;

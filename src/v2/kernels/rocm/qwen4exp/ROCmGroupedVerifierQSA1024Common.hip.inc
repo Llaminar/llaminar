@@ -1482,11 +1482,21 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             }
             }
         }
+        const bool do_kv_append = inv.has_qsa_indexer || inv.has_dense_kv_append;
+        const int orig_ring_head = do_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_ring_head) : 0;
+        const int orig_cached_tokens = inv.has_dense_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) : 0;
         gridBarrier1024(hc_sc.bar, grid_size, barrier_phase, p4_wrote);
 
         // =====================================================================
         // Phase 5: 60-CU-Wide Q/K RMSNorm + RoPE + FP16 KV Append + RetainCandidates
         // =====================================================================
+        if (inv.has_dense_kv_append && bid == 0 && tid == 0)
+        {
+            const int cap = inv.kv_token_capacity;
+            *inv.d_ring_head_mut = (orig_ring_head + live) % cap;
+            const int next_cached = orig_cached_tokens + live;
+            *inv.d_cached_tokens_mut = (next_cached > cap) ? cap : next_cached;
+        }
         {
             const int total_q_heads = live * inv.local_q_heads;
             const int total_kv_heads = live * inv.local_kv_heads;
@@ -1518,13 +1528,12 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         const int row = kv_task / inv.local_kv_heads;
                         const int kh = kv_task - row * inv.local_kv_heads;
                         const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
-                        const bool write_kv = inv.has_qsa_indexer;
+                        const bool write_kv = do_kv_append;
                         std::size_t kv_off = 0u;
                         if (write_kv)
                         {
-                            const int ring_head = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
                             const int cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
-                            const int slot = (ring_head + row) % cap;
+                            const int slot = (orig_ring_head + row) % cap;
                             kv_off =
                                 static_cast<std::size_t>(slot) * inv.kv_token_stride_bytes +
                                 static_cast<std::size_t>(kh) * inv.kv_head_stride_bytes;
@@ -1585,12 +1594,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         kv_row = kv_task / inv.local_kv_heads;
                         kv_kh = kv_task - kv_row * inv.local_kv_heads;
                         pos = inv.position_ids_device ? inv.position_ids_device[kv_row] : (inv.first_position + kv_row);
-                        write_kv = inv.has_qsa_indexer;
+                        write_kv = do_kv_append;
                         if (write_kv)
                         {
-                            const int ring_head = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
                             const int cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
-                            const int slot = (ring_head + kv_row) % cap;
+                            const int slot = (orig_ring_head + kv_row) % cap;
                             kv_off =
                                 static_cast<std::size_t>(slot) * inv.kv_token_stride_bytes +
                                 static_cast<std::size_t>(kv_kh) * inv.kv_head_stride_bytes;
@@ -3195,27 +3203,20 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
      *   - P4: 120-group (`90` Q+gate + `15` K + `15` V) continuous 10-block `Pipe=2` `QKV`
      *   - P5: 8-CTA wave-0 Q/K RMSNorm + RoPE (0-ULP bit-identical to `groupedVerifierQSAPre1024Kernel<19,19>`).
      */
-    __global__ __launch_bounds__(kThreads1024, 1)
-    void groupedVerifierDenseFAM1Kernel(GroupedVerifierQSAPreInvocation inv)
+    /** @brief Shared Phases 1-5 body of 60x1024 M=1 Q8_0 DenseFA Pre (with optional inline FP16 KV append). */
+    __device__ __forceinline__ void runGroupedVerifierDenseFAM1Body(
+        const GroupedVerifierQSAPreInvocation &inv,
+        const VerifierHCScratch &hc_sc,
+        VerifierQSA1024Shared &shared,
+        unsigned &bp,
+        int bid,
+        int tid,
+        int wave,
+        int lane) noexcept
     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int H = 2560;
-        constexpr int R = 320;
         constexpr int kGrid = 60;
-        __shared__ VerifierQSA1024Shared shared;
-
-        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
-        if (live == 0)
-            return;
-
-        const int tid = static_cast<int>(threadIdx.x);
-        const int bid = static_cast<int>(blockIdx.x);
-        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
-        const int lane = tid & 63;
-
-        std::size_t tail_off = 0;
-        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
-        unsigned bp = 0u;
 
         // Phase 1: 4-CTA Immediate-Flush BranchRMSNorm (FlushInP1)
         const bool do_norm = (bid < 4);
@@ -3767,11 +3768,20 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
             }
-            gridBarrier1024<false>(hc_sc.bar, kGrid, bp, true);
         }
+        const int orig_ring_head = inv.has_dense_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_ring_head) : 0;
+        const int orig_cached_tokens = inv.has_dense_kv_append ? __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) : 0;
+        gridBarrier1024<false>(hc_sc.bar, kGrid, bp, true);
 
-        // Phase 5: Q/K RMSNorm + RoPE (bid < local_q_heads + local_kv_heads <= 26)
+        // Phase 5: Q/K RMSNorm + RoPE + optional inline FP16 KV append (bid < local_q_heads + local_kv_heads <= 26)
         //          || 100%-overlapped Q8_0 / FP32 Injection on free CTAs 40..43 (0.00 us!).
+        if (inv.has_dense_kv_append && bid == 0 && tid == 0)
+        {
+            const int cap = inv.kv_token_capacity;
+            *inv.d_ring_head_mut = (orig_ring_head + 1) % cap;
+            const int next_cached = orig_cached_tokens + 1;
+            *inv.d_cached_tokens_mut = (next_cached > cap) ? cap : next_cached;
+        }
         if (wave == 0 && bid < inv.local_q_heads + inv.local_kv_heads)
         {
             const int pos = inv.position_ids_device ? inv.position_ids_device[0] : inv.first_position;
@@ -3784,9 +3794,27 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             else
             {
                 const int kh = bid - inv.local_q_heads;
+                std::size_t kv_off = 0u;
+                if (inv.has_dense_kv_append)
+                {
+                    kv_off = static_cast<std::size_t>(orig_ring_head) * inv.kv_token_stride_bytes +
+                             static_cast<std::size_t>(kh) * inv.kv_head_stride_bytes;
+                }
                 qsaNormAndRoPE256Wave64(
                     inv.K_out + static_cast<std::size_t>(kh) * 256u, inv.k_norm_gamma, inv.qk_norm_eps,
-                    !inv.skip_k_rope, pos, inv.rotary_dim, inv.rope_neg_log_theta, false, nullptr, lane);
+                    !inv.skip_k_rope, pos, inv.rotary_dim, inv.rope_neg_log_theta,
+                    inv.has_dense_kv_append,
+                    inv.has_dense_kv_append ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr,
+                    lane);
+                if (inv.has_dense_kv_append)
+                {
+                    const float *v_head = inv.V_out + static_cast<std::size_t>(kh) * 256u;
+                    const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
+                    auto *dst_v2 = reinterpret_cast<uint2 *>(
+                                       static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off) +
+                                   lane;
+                    *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                }
             }
         }
         else if (bid >= 40 && bid < 44 && inv.hc.injection_out != nullptr)
@@ -3880,6 +3908,33 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 }
             }
         }
+#else
+        (void)inv; (void)hc_sc; (void)shared; (void)bp; (void)bid; (void)tid; (void)wave; (void)lane;
+        __builtin_trap();
+#endif
+    }
+
+    __global__ __launch_bounds__(1024, 1)
+    void groupedVerifierDenseFAM1Kernel(GroupedVerifierQSAPreInvocation inv)
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int H = 2560;
+        constexpr int R = 320;
+        __shared__ VerifierQSA1024Shared shared;
+
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        if (live == 0)
+            return;
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int bid = static_cast<int>(blockIdx.x);
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+        const int lane = tid & 63;
+
+        std::size_t tail_off = 0;
+        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
+        unsigned bp = 0u;
+        runGroupedVerifierDenseFAM1Body(inv, hc_sc, shared, bp, bid, tid, wave, lane);
 #else
         (void)inv;
         __builtin_trap();

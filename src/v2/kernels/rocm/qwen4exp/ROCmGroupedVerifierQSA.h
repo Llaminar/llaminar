@@ -31,6 +31,21 @@ namespace llaminar2::rocm::grouped_verifier_qsa
     using grouped_verifier::VerifierMatrixOperand;
     using grouped_verifier::WeightEncoding;
 
+    /** @brief Optional fused MTP InputMix prefix (`norm_hidden` + `norm_embedding` + `concat` + `eh_proj`). */
+    struct VerifierMTPInputMixPrefixArgs
+    {
+        float eps = 1e-6f;
+        const float *hidden_in = nullptr;           ///< [M, 4*H]
+        const float *hidden_norm_gamma = nullptr;   ///< [4*H]
+        float *norm_hidden_out = nullptr;           ///< [M, 4*H]
+        const float *embedding_in = nullptr;        ///< [M, H]
+        const float *embedding_norm_gamma = nullptr;///< [H]
+        float *norm_embedding_out = nullptr;        ///< [M, H]
+        float *concat_out = nullptr;                ///< Optional [4*M, 2*H]
+        VerifierMatrixOperand fc{};                 ///< [H, 2*H] NativeQuantised
+        float *projected_out = nullptr;             ///< [4*M, H] (also == hc.trunk_out)
+    };
+
     /** @brief Complete immutable grouped verifier QSA Pre-Attention invocation. */
     struct GroupedVerifierQSAPreInvocation
     {
@@ -38,13 +53,21 @@ namespace llaminar2::rocm::grouped_verifier_qsa
         int row_capacity = 0;
         const std::int32_t *live_rows = nullptr;
 
+        // Optional Phase 0: MTP predictor InputMix fused directly ahead of DenseFA HC Prefix
+        bool has_mtp_input_mix = false;
+        VerifierMTPInputMixPrefixArgs mtp_mix{};
+
         // Phases 1-3: HC Prefix
         VerifierHCPrefixArgs hc{};
 
         // QSA Replay & SnapshotPrior (executed before KV append / indexer when has_qsa_indexer is true)
         bool has_qsa_indexer = true;
+        // Dense FA inline FP16 KV append WITH ring-head & cached-token advance (blk.48 predictor).
+        bool has_dense_kv_append = false;
         const std::int32_t *d_cached_tokens = nullptr;
         const std::int32_t *d_ring_head = nullptr;
+        std::int32_t *d_cached_tokens_mut = nullptr;
+        std::int32_t *d_ring_head_mut = nullptr;
         const std::int32_t *position_ids_device = nullptr;
         int first_position = 0;
         int kv_token_capacity = 0;

@@ -2887,6 +2887,8 @@ namespace llaminar2
                     size_t arena_bytes = 0;
                     int stream_index = 0;
                     size_t required_bytes = 0;
+                    size_t desired_bytes = 0;
+                    size_t granted_bytes = 0;
                     size_t offset_bytes = 0;
                 };
 
@@ -2956,10 +2958,11 @@ namespace llaminar2
                         const int scratch_rows =
                             nativeQuantisedPersistentVerifierWorkspaceRows(
                                 m, binding.n, k);
-                        plan.required_bytes =
+                        const size_t bytes_per_row =
                             static_cast<size_t>(k_partitions) *
-                            static_cast<size_t>(scratch_rows) *
                             static_cast<size_t>(binding.n) * sizeof(float);
+                        plan.required_bytes =
+                            static_cast<size_t>(scratch_rows) * bytes_per_row;
 
                         const char *arena_name =
                             plan.stream_index == 0
@@ -2975,6 +2978,20 @@ namespace llaminar2
                             complete_plan = false;
                             break;
                         }
+
+                        // Large-M decode-equivalent shifted prefill (e.g. M=512,
+                        // TP=2 K/V width N=256) may use an ordered KPAR schedule
+                        // whose persistent workspace arena already holds far more
+                        // than the 16-row minimum. Request up to full-M bytes so
+                        // available arena headroom avoids fragmenting the captured
+                        // graph into dozens of tiny KPAR/reduce tiles.
+                        const size_t full_m_bytes =
+                            (bytes_per_row > 0 &&
+                             static_cast<size_t>(m) <= arena_bytes / bytes_per_row)
+                                ? static_cast<size_t>(m) * bytes_per_row
+                                : arena_bytes;
+                        const size_t desired_bytes =
+                            std::max(plan.required_bytes, full_m_bytes);
 
                         auto slot = std::find_if(
                             scratch_slots.begin(),
@@ -2992,6 +3009,8 @@ namespace llaminar2
                                 arena_bytes,
                                 plan.stream_index,
                                 plan.required_bytes,
+                                desired_bytes,
+                                plan.required_bytes,
                                 0});
                             plan.slot_index = scratch_slots.size() - 1;
                         }
@@ -3000,6 +3019,10 @@ namespace llaminar2
                             slot->required_bytes = std::max(
                                 slot->required_bytes,
                                 plan.required_bytes);
+                            slot->desired_bytes = std::max(
+                                slot->desired_bytes,
+                                desired_bytes);
+                            slot->granted_bytes = slot->required_bytes;
                             plan.slot_index = static_cast<size_t>(
                                 std::distance(scratch_slots.begin(), slot));
                         }
@@ -3042,6 +3065,129 @@ namespace llaminar2
                             "is missing or undersized; the workspace family "
                             "must declare every side-stream KPAR slice before "
                             "capture");
+                    }
+
+                    // Expand slots within each pre-bound physical arena up to
+                    // their full-M desired_bytes without allocating any extra
+                    // memory or violating alignment/non-overlap invariants.
+                    std::vector<void *> visited_arenas;
+                    for (size_t si = 0; si < scratch_slots.size(); ++si)
+                    {
+                        void *const arena = scratch_slots[si].arena;
+                        if (std::find(visited_arenas.begin(),
+                                      visited_arenas.end(),
+                                      arena) != visited_arenas.end())
+                            continue;
+                        visited_arenas.push_back(arena);
+
+                        std::vector<size_t> arena_slots;
+                        for (size_t sj = si; sj < scratch_slots.size(); ++sj)
+                            if (scratch_slots[sj].arena == arena)
+                                arena_slots.push_back(sj);
+
+                        const size_t arena_bytes =
+                            scratch_slots[arena_slots.front()].arena_bytes;
+                        bool any_expand = false;
+                        for (size_t idx : arena_slots)
+                            if (scratch_slots[idx].desired_bytes >
+                                scratch_slots[idx].required_bytes)
+                                any_expand = true;
+                        if (!any_expand)
+                            continue;
+
+                        size_t sim_cursor = 0;
+                        bool desired_fits = true;
+                        for (size_t pos = 0; pos < arena_slots.size(); ++pos)
+                        {
+                            const auto &s = scratch_slots[arena_slots[pos]];
+                            if (pos > 0)
+                                sim_cursor =
+                                    (sim_cursor + kScratchAlignment - 1) &
+                                    ~(kScratchAlignment - 1);
+                            if (sim_cursor > arena_bytes ||
+                                s.desired_bytes > arena_bytes - sim_cursor)
+                            {
+                                desired_fits = false;
+                                break;
+                            }
+                            sim_cursor += s.desired_bytes;
+                        }
+
+                        if (desired_fits)
+                        {
+                            for (size_t idx : arena_slots)
+                                scratch_slots[idx].granted_bytes =
+                                    scratch_slots[idx].desired_bytes;
+                        }
+                        else if (arena_slots.size() == 1)
+                        {
+                            auto &s = scratch_slots[arena_slots.front()];
+                            s.granted_bytes =
+                                std::min(s.desired_bytes, arena_bytes);
+                        }
+                        else
+                        {
+                            const auto &last_slot =
+                                scratch_slots[arena_slots.back()];
+                            size_t slack =
+                                arena_bytes -
+                                (last_slot.offset_bytes +
+                                 last_slot.required_bytes);
+                            while (slack >= kScratchAlignment)
+                            {
+                                std::vector<size_t> needy_positions;
+                                for (size_t pos = 0; pos < arena_slots.size();
+                                     ++pos)
+                                {
+                                    const auto &s =
+                                        scratch_slots[arena_slots[pos]];
+                                    if (s.granted_bytes < s.desired_bytes)
+                                        needy_positions.push_back(pos);
+                                }
+                                if (needy_positions.empty())
+                                    break;
+                                size_t share =
+                                    (slack / needy_positions.size()) &
+                                    ~(kScratchAlignment - 1);
+                                if (share == 0)
+                                    share = slack & ~(kScratchAlignment - 1);
+                                size_t granted_round = 0;
+                                for (size_t pos : needy_positions)
+                                {
+                                    auto &s = scratch_slots[arena_slots[pos]];
+                                    size_t add = std::min(
+                                        s.desired_bytes - s.granted_bytes,
+                                        std::min(share, slack));
+                                    if (pos + 1 < arena_slots.size())
+                                        add &= ~(kScratchAlignment - 1);
+                                    if (add == 0)
+                                        continue;
+                                    s.granted_bytes += add;
+                                    slack -= add;
+                                    granted_round += add;
+                                }
+                                if (granted_round == 0)
+                                    break;
+                            }
+                        }
+
+                        size_t cursor = 0;
+                        for (size_t pos = 0; pos < arena_slots.size(); ++pos)
+                        {
+                            auto &s = scratch_slots[arena_slots[pos]];
+                            if (pos > 0)
+                                cursor = (cursor + kScratchAlignment - 1) &
+                                         ~(kScratchAlignment - 1);
+                            if (cursor > arena_bytes ||
+                                s.granted_bytes > arena_bytes - cursor)
+                            {
+                                throw std::logic_error(
+                                    "[GroupedVerifier] Expanded KPAR scratch "
+                                    "layout overflowed physical arena");
+                            }
+                            s.offset_bytes = cursor;
+                            cursor += s.granted_bytes;
+                        }
                     }
                     verifier_schedule =
                         GroupedVerifierProjectionSchedule::
@@ -3125,7 +3271,7 @@ namespace llaminar2
                             cudaGemvContext_bindWorkspace(
                                 binding.kernel->impl_->gemv_ctx,
                                 slice,
-                                slot.required_bytes);
+                                slot.granted_bytes);
                         }
                         if (!launch_projection(
                                 pi,

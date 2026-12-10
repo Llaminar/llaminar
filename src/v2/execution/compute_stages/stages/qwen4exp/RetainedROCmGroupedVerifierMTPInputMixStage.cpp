@@ -84,36 +84,7 @@ namespace
         return true;
     }
 
-    struct GroupedVerifierMTPInputMixDecl
-    {
-        DeviceId device{};
-        int row_capacity = 0;
-        int hidden = 0;
-        float eps = 1e-6f;
-        std::optional<Qwen4ExpIntInput> live_rows_input;
-        const std::int32_t *live_rows_fallback = nullptr;
-
-        TensorBase *hidden_in = nullptr;
-        BufferId hidden_in_id{};
-        TensorBase *hidden_gain = nullptr;
-        TensorBase *norm_hidden_out = nullptr;
-        BufferId norm_hidden_out_id{};
-
-        TensorBase *embedding_in = nullptr;
-        BufferId embedding_in_id{};
-        TensorBase *embedding_gain = nullptr;
-        TensorBase *norm_embedding_out = nullptr;
-        BufferId norm_embedding_out_id{};
-
-        TensorBase *concat_out = nullptr;
-        BufferId concat_out_id{};
-        TensorBase *projected_out = nullptr;
-        BufferId projected_out_id{};
-
-        PreparedWeightStore *fc_store = nullptr;
-        std::optional<PreparedWeightRef> fc_ref;
-        const ITensor *fc_weight = nullptr;
-    };
+    using GroupedVerifierMTPInputMixDecl = RetainedROCmGroupedVerifierMTPInputMixDecl;
 
     class RetainedROCmGroupedVerifierMTPInputMixStage final
         : public IComputeStage, public IWorkspaceConsumer
@@ -141,6 +112,8 @@ namespace
             addOut(decl_.concat_out, decl_.concat_out_id);
             addOut(decl_.projected_out, decl_.projected_out_id);
         }
+
+        const GroupedVerifierMTPInputMixDecl &decl() const noexcept { return decl_; }
 
         ComputeStageType type() const override { return ComputeStageType::GEMM; }
         std::string name() const override { return "RetainedROCmGroupedVerifierMTPInputMixStage"; }
@@ -476,6 +449,14 @@ bool lowerRetainedROCmGroupedVerifierMTPInputMix(
         return false;
     }
 }
+
+std::optional<RetainedROCmGroupedVerifierMTPInputMixDecl>
+inspectRetainedROCmGroupedVerifierMTPInputMixDecl(const IComputeStage &stage)
+{
+    if (const auto *mix = dynamic_cast<const RetainedROCmGroupedVerifierMTPInputMixStage *>(&stage))
+        return mix->decl();
+    return std::nullopt;
+}
 } // namespace llaminar2
 #else
 namespace llaminar2
@@ -483,6 +464,12 @@ namespace llaminar2
 bool lowerRetainedROCmGroupedVerifierMTPInputMix(ComputeGraph &, const std::string &, BufferArena &)
 {
     return false;
+}
+
+std::optional<RetainedROCmGroupedVerifierMTPInputMixDecl>
+inspectRetainedROCmGroupedVerifierMTPInputMixDecl(const IComputeStage &)
+{
+    return std::nullopt;
 }
 } // namespace llaminar2
 #endif
