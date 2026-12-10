@@ -308,19 +308,92 @@ namespace
             {
                 if constexpr (CodebookId == 19u)
                 {
-                    const unsigned col_in_tile = lane >> 1; // 0..15
-                    const unsigned half_part = lane & 1u;   // 0..1
                     const auto *w_scales = static_cast<const uint16_t *>(w.scales);
-#pragma unroll 1
-                    for (unsigned dp = warp; dp < chunk; dp += 8u)
+                    if (col_count <= 8u)
                     {
-                        const unsigned p = p_base + dp;
-                        const unsigned blk_begin = p * bps;
-                        const unsigned blk_end = min(blocks, blk_begin + bps);
-                        const float sum = subtile_detail::accumulateQ8SubTile16Pipelined(
-                            w, w_scales, act_codes, act_scales, col_base, col_count, blk_begin, blk_end, lane);
-                        if (half_part == 0u && col_in_tile < col_count)
-                            partials[dp][col_in_tile] = sum;
+                        // 4 threads/col uint2 (8 cols/warp, 256B coalesced .cs + 1-blk prefetch; quad_mask safe for col_count < 8)
+                        const unsigned col_in_tile = lane >> 2; // 0..7
+                        const unsigned q4 = lane & 3u;          // 0..3
+                        const unsigned quad_mask = 0xfu << (col_in_tile << 2);
+                        const unsigned col = col_base + col_in_tile;
+                        const bool valid_col = (col_in_tile < col_count) && (col < n);
+                        const auto *w_u2 = reinterpret_cast<const uint2 *>(w.payload);
+                        const auto *a_u2 = reinterpret_cast<const uint2 *>(act_codes);
+#pragma unroll 1
+                        for (unsigned dp = warp; dp < chunk; dp += 8u)
+                        {
+                            const unsigned p = p_base + dp;
+                            const unsigned blk_begin = p * bps;
+                            const unsigned blk_end = min(blocks, blk_begin + bps);
+                            float sum = 0.0f;
+                            if (valid_col && blk_begin < blk_end)
+                            {
+                                std::size_t elem = static_cast<std::size_t>(blk_begin) * n + col;
+                                uint2 w_cur{};
+                                uint16_t sc_cur = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                                             : "=r"(w_cur.x), "=r"(w_cur.y)
+                                             : "l"(w_u2 + elem * 4u + q4));
+                                if (q4 == 0u)
+                                    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(sc_cur) : "l"(w_scales + elem));
+#else
+                                w_cur = w_u2[elem * 4u + q4];
+                                if (q4 == 0u) sc_cur = w_scales[elem];
+#endif
+#pragma unroll 1
+                                for (unsigned b = blk_begin; b < blk_end; ++b)
+                                {
+                                    uint2 w_nxt{};
+                                    uint16_t sc_nxt = 0u;
+                                    if (b + 1u < blk_end)
+                                    {
+                                        const std::size_t e_nxt = elem + n;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                                        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                                                     : "=r"(w_nxt.x), "=r"(w_nxt.y)
+                                                     : "l"(w_u2 + e_nxt * 4u + q4));
+                                        if (q4 == 0u)
+                                            asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(sc_nxt) : "l"(w_scales + e_nxt));
+#else
+                                        w_nxt = w_u2[e_nxt * 4u + q4];
+                                        if (q4 == 0u) sc_nxt = w_scales[e_nxt];
+#endif
+                                    }
+                                    const uint2 av = a_u2[b * 4u + q4];
+                                    int32_t d = __dp4a(static_cast<int32_t>(w_cur.y), static_cast<int32_t>(av.y),
+                                                       __dp4a(static_cast<int32_t>(w_cur.x), static_cast<int32_t>(av.x), 0));
+                                    d += __shfl_xor_sync(quad_mask, d, 1);
+                                    d += __shfl_xor_sync(quad_mask, d, 2);
+                                    if (q4 == 0u)
+                                    {
+                                        const float ws = __half2float(__ushort_as_half(sc_cur));
+                                        sum = __fadd_rn(sum, device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
+                                    }
+                                    elem += n;
+                                    w_cur = w_nxt;
+                                    sc_cur = sc_nxt;
+                                }
+                            }
+                            if (q4 == 0u && col_in_tile < col_count)
+                                partials[dp][col_in_tile] = sum;
+                        }
+                    }
+                    else
+                    {
+                        const unsigned col_in_tile = lane >> 1; // 0..15
+                        const unsigned half_part = lane & 1u;   // 0..1
+#pragma unroll 1
+                        for (unsigned dp = warp; dp < chunk; dp += 8u)
+                        {
+                            const unsigned p = p_base + dp;
+                            const unsigned blk_begin = p * bps;
+                            const unsigned blk_end = min(blocks, blk_begin + bps);
+                            const float sum = subtile_detail::accumulateQ8SubTile16Pipelined(
+                                w, w_scales, act_codes, act_scales, col_base, col_count, blk_begin, blk_end, lane);
+                            if (half_part == 0u && col_in_tile < col_count)
+                                partials[dp][col_in_tile] = sum;
+                        }
                     }
                 }
                 else
