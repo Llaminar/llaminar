@@ -1467,6 +1467,34 @@ namespace llaminar2
         virtual bool supportsBroadcastSingleDeviceOnStream() const { return false; }
 
         /**
+         * @brief Execute participant-local fused FP32->FP16->FP32 peer-push broadcast on one stream.
+         *
+         * Both root (even in-place) and non-root participants receive the identical
+         * widened `FP32(FP16(x))` bit pattern without separate scratch staging.
+         */
+        virtual bool broadcastFP32ViaFP16SingleDeviceOnStream(
+            const void *send_buf,
+            void *recv_buf,
+            size_t count,
+            int root,
+            int device_idx,
+            void *stream)
+        {
+            (void)send_buf;
+            (void)recv_buf;
+            (void)count;
+            (void)root;
+            (void)device_idx;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Whether fused FP32->FP16->FP32 direct-P2P broadcast is ready on this communicator.
+         */
+        virtual bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept { return false; }
+
+        /**
          * @brief Broadcast up to 8 small 32-bit fields in one direct-P2P kernel launch.
          *
          * Only called when supportsPackedBroadcastSingleDeviceOnStream() is true.

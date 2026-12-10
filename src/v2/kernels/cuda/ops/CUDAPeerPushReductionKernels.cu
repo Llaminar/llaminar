@@ -489,53 +489,129 @@ namespace llaminar2
             return aborted;
         }
 
-        /**
-         * @brief Bit-exact 32-bit (FP32/INT32) rooted broadcast via LL64 (<32 KB) or Bulk128 (>=32 KB, up to bank_elements).
-         *
-         * Copies raw 32-bit words without FP instructions so every INT32 and FP32
-         * bit pattern (including signaling NaNs and negative zero) is preserved bit-for-bit.
-         * Bulk128 uses the exact same 4,096 B per-block inbox slice as LL64 and zeroes the
-         * receiver's local inbox slice in L2 before acknowledging root, preserving 100%
-         * collision-free interoperability with interleaved LL64 collectives.
-         * Root broadcasts are 1-way fire-and-forget on epoch `e` (zero current-epoch ACK
-         * round-trip wait), draining `epoch - 1` only if the immediately prior op was also
-         * a broadcast from this rank on the same block.
-         */
+        /** @brief Poll every remote peer's `+1u` broadcast ack word until `>= target_epoch`. */
+        __device__ __forceinline__ bool drainAllPeerBroadcastAcks(
+            const PeerPushBinding &binding,
+            const PeerPushEndpoint &own,
+            std::size_t blk,
+            std::uint64_t target_epoch) noexcept
+        {
+            bool aborted = false;
+            const auto layout = binding.layout;
+            for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
+            {
+                if (peer != binding.rank)
+                {
+                    const auto ack_idx = (std::size_t(peer) * layout.blocks + blk) * layout.flag_stride + 1u;
+                    if (pollAcquireFlagEpoch(own.flags + ack_idx, target_epoch, binding.abort))
+                    {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+            return aborted;
+        }
+
+        /** @brief Pack up to 8 FP32 elements into 4 __half2 lanes inside one 16B uint4 (RN rounding). */
+        __device__ __forceinline__ uint4 packFloat8ToHalf8U4(
+            const float *input, std::size_t elem_base, std::size_t total_elements, bool full8) noexcept
+        {
+            if (full8 && ((reinterpret_cast<std::uintptr_t>(input + elem_base) & 15u) == 0u))
+            {
+                const float4 a = *reinterpret_cast<const float4 *>(input + elem_base);
+                const float4 b = *reinterpret_cast<const float4 *>(input + elem_base + 4u);
+                const __half2 h0 = __floats2half2_rn(a.x, a.y);
+                const __half2 h1 = __floats2half2_rn(a.z, a.w);
+                const __half2 h2 = __floats2half2_rn(b.x, b.y);
+                const __half2 h3 = __floats2half2_rn(b.z, b.w);
+                return make_uint4(
+                    *reinterpret_cast<const std::uint32_t *>(&h0),
+                    *reinterpret_cast<const std::uint32_t *>(&h1),
+                    *reinterpret_cast<const std::uint32_t *>(&h2),
+                    *reinterpret_cast<const std::uint32_t *>(&h3));
+            }
+            auto pack_pair = [&](std::size_t e) -> std::uint32_t {
+                const float f0 = (e < total_elements) ? input[e] : 0.0f;
+                const float f1 = (e + 1u < total_elements) ? input[e + 1u] : 0.0f;
+                const __half2 h2 = __floats2half2_rn(f0, f1);
+                return *reinterpret_cast<const std::uint32_t *>(&h2);
+            };
+            return make_uint4(
+                pack_pair(elem_base + 0u),
+                pack_pair(elem_base + 2u),
+                pack_pair(elem_base + 4u),
+                pack_pair(elem_base + 6u));
+        }
+
+        /** @brief Unpack 4 __half2 lanes inside one 16B uint4 and store up to 8 FP32 outputs. */
+        __device__ __forceinline__ void unpackHalf8U4ToFloat8(
+            float *output, std::size_t elem_base, std::size_t total_elements, bool full8, uint4 u4) noexcept
+        {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&u4.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&u4.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&u4.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&u4.w));
+            if (full8 && ((reinterpret_cast<std::uintptr_t>(output + elem_base) & 15u) == 0u))
+            {
+                *reinterpret_cast<float4 *>(output + elem_base) = make_float4(f0.x, f0.y, f1.x, f1.y);
+                *reinterpret_cast<float4 *>(output + elem_base + 4u) = make_float4(f2.x, f2.y, f3.x, f3.y);
+                return;
+            }
+            auto store_pair = [&](std::size_t e, float2 v) {
+                if (e < total_elements) output[e] = v.x;
+                if (e + 1u < total_elements) output[e + 1u] = v.y;
+            };
+            store_pair(elem_base + 0u, f0);
+            store_pair(elem_base + 2u, f1);
+            store_pair(elem_base + 4u, f2);
+            store_pair(elem_base + 6u, f3);
+        }
+
+        /** @brief Pipelined chain Bulk128 32-bit broadcast for P > 2 multi-chunk payloads (1x per-link egress). */
         __global__ __launch_bounds__(PeerPushLayout::threads, 5)
-        void cudaPeerPushBroadcastFP32Kernel(PeerPushBinding binding, const float *input,
+        void cudaPeerPushBroadcastChainFP32Kernel(PeerPushBinding binding, const float *input,
             float *output, int root, std::size_t total_elements)
         {
             const auto layout = binding.layout;
-            const std::size_t ll_stride = layout.bank_elements / 2u;
-            const bool use_bulk128 = (total_elements >= kBulk128MinFP32Elements) || (total_elements > ll_stride);
-            const std::size_t block_base = std::size_t(blockIdx.x) *
-                (use_bulk128 ? PeerPushLayout::elements_per_block : kLLPacketsPerBlock);
-            if (block_base >= total_elements)
+            const std::size_t total_chunks =
+                (total_elements + PeerPushLayout::elements_per_block - 1u) / PeerPushLayout::elements_per_block;
+            if (std::size_t(blockIdx.x) >= total_chunks)
                 return;
 
+            const int P = layout.participants;
             const auto own = binding.endpoints[binding.rank];
             const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
-            const std::uint64_t epoch = nextEpoch(__ldcv(own.flags + flag_index));
-            const std::uint32_t epoch32 = static_cast<std::uint32_t>(epoch);
+            const std::size_t inbox_block_base = std::size_t(blockIdx.x) * PeerPushLayout::elements_per_block;
             const auto *in_u32 = reinterpret_cast<const std::uint32_t *>(input);
             auto *out_u32 = reinterpret_cast<std::uint32_t *>(output);
 
+            const int s = (binding.rank - root + P) % P;
+            const int prev_peer = (binding.rank + P - 1) % P;
+            const int next_peer = (binding.rank + 1) % P;
+            const auto prev_flag_idx = (std::size_t(prev_peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const auto next_ack_idx = (std::size_t(next_peer) * layout.blocks + blockIdx.x) * layout.flag_stride + 1u;
+
+            std::uint64_t epoch = __ldcv(own.flags + flag_index);
+            const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
             bool aborted = false;
-            if (use_bulk128)
+            std::uint64_t prev_ep = epoch;
+            std::size_t iter = 0u;
+            for (std::size_t chunk = blockIdx.x; chunk < total_chunks; chunk += gridDim.x, ++iter)
             {
-                const std::size_t slot_base_u32 =
-                    (epoch & 1u) * std::size_t(layout.participants) * layout.bank_elements;
-                const std::size_t peer_off_u32 =
-                    slot_base_u32 + std::size_t(root) * layout.bank_elements + block_base;
-                const std::size_t base = block_base + std::size_t(threadIdx.x) * 4u;
+                prev_ep = epoch;
+                epoch = nextEpoch(epoch);
+                const bool is_last = (chunk + std::size_t(gridDim.x) >= total_chunks);
+                const std::size_t slot_base_u32 = (epoch & 1u) * std::size_t(P) * layout.bank_elements;
+                const std::size_t base = chunk * PeerPushLayout::elements_per_block + std::size_t(threadIdx.x) * 4u;
                 const bool active = base < total_elements;
                 const bool full4 = active && (base + 4u <= total_elements);
 
-                if (binding.rank == root)
+                uint4 v = zero4;
+                if (s == 0)
                 {
                     if (active)
                     {
-                        uint4 v = make_uint4(0u, 0u, 0u, 0u);
                         if (full4 && ((reinterpret_cast<std::uintptr_t>(in_u32 + base) & 15u) == 0u))
                         {
                             v = *reinterpret_cast<const uint4 *>(in_u32 + base);
@@ -547,21 +623,15 @@ namespace llaminar2
                             if (base + 2u < total_elements) v.z = in_u32[base + 2u];
                             if (base + 3u < total_elements) v.w = in_u32[base + 3u];
                         }
-                        for (int peer = 0; peer < layout.participants; ++peer)
-                        {
-                            if (peer != root)
-                            {
-                                auto *dst = reinterpret_cast<uint4 *>(
-                                    reinterpret_cast<std::uint32_t *>(binding.endpoints[peer].inbox) + peer_off_u32);
-                                storeRelaxedSysU128(dst + threadIdx.x, v);
-                            }
-                        }
+                        const std::size_t send_off_u32 =
+                            slot_base_u32 + std::size_t(binding.rank) * layout.bank_elements + inbox_block_base;
+                        auto *dst = reinterpret_cast<uint4 *>(
+                            reinterpret_cast<std::uint32_t *>(binding.endpoints[next_peer].inbox) + send_off_u32);
+                        storeRelaxedSysU128(dst + threadIdx.x, v);
                         if (out_u32 != in_u32)
                         {
                             if (full4 && ((reinterpret_cast<std::uintptr_t>(out_u32 + base) & 15u) == 0u))
-                            {
                                 *reinterpret_cast<uint4 *>(out_u32 + base) = v;
-                            }
                             else
                             {
                                 out_u32[base] = v.x;
@@ -572,60 +642,239 @@ namespace llaminar2
                         }
                     }
                     __syncthreads();
-                    for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
-                    {
-                        if (peer != root)
-                            storeReleaseSysU64(binding.endpoints[peer].flags + flag_index, epoch);
-                    }
-                    aborted = drainPriorPendingBroadcast(binding, own, flag_index, blockIdx.x, epoch);
-                    if (__syncthreads_or(aborted))
-                        return;
                     if (threadIdx.x == 0u)
                     {
-                        __stwt(own.flags + flag_index + 1u, epoch);
-                        __stwt(own.flags + flag_index, epoch);
+                        storeReleaseSysU64(binding.endpoints[next_peer].flags + flag_index, epoch);
+                        if (iter == 0u || is_last)
+                            aborted = pollAcquireFlagEpoch(own.flags + next_ack_idx, epoch, binding.abort);
+                        else if (iter >= 2u)
+                            aborted = pollAcquireFlagEpoch(own.flags + next_ack_idx, prev_ep, binding.abort);
                     }
-                    return;
+                    if (__syncthreads_or(aborted))
+                        return;
                 }
-
-                if (threadIdx.x == 0u)
+                else
                 {
-                    const auto root_idx = (std::size_t(root) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                    if (pollAcquireFlagEpoch(own.flags + root_idx, epoch, binding.abort))
-                        aborted = true;
-                }
-                if (__syncthreads_or(aborted))
-                    return;
-                if (active)
-                {
-                    auto *src = reinterpret_cast<uint4 *>(
-                        reinterpret_cast<std::uint32_t *>(own.inbox) + peer_off_u32);
-                    const uint4 rv = loadRelaxedSysU128(src + threadIdx.x);
-                    storeRelaxedGpuU128(src + threadIdx.x, make_uint4(0u, 0u, 0u, 0u));
-                    if (full4 && ((reinterpret_cast<std::uintptr_t>(out_u32 + base) & 15u) == 0u))
+                    if (threadIdx.x == 0u)
+                        aborted = pollAcquireFlagEpoch(own.flags + prev_flag_idx, epoch, binding.abort);
+                    if (__syncthreads_or(aborted))
+                        return;
+                    if (active)
                     {
-                        *reinterpret_cast<uint4 *>(out_u32 + base) = rv;
+                        const std::size_t recv_off_u32 =
+                            slot_base_u32 + std::size_t(prev_peer) * layout.bank_elements + inbox_block_base;
+                        auto *src = reinterpret_cast<uint4 *>(
+                            reinterpret_cast<std::uint32_t *>(own.inbox) + recv_off_u32);
+                        v = loadRelaxedSysU128(src + threadIdx.x);
+                        storeRelaxedGpuU128(src + threadIdx.x, zero4);
+                        if (s < P - 1)
+                        {
+                            const std::size_t send_off_u32 =
+                                slot_base_u32 + std::size_t(binding.rank) * layout.bank_elements + inbox_block_base;
+                            auto *dst = reinterpret_cast<uint4 *>(
+                                reinterpret_cast<std::uint32_t *>(binding.endpoints[next_peer].inbox) + send_off_u32);
+                            storeRelaxedSysU128(dst + threadIdx.x, v);
+                        }
+                        if (full4 && ((reinterpret_cast<std::uintptr_t>(out_u32 + base) & 15u) == 0u))
+                            *reinterpret_cast<uint4 *>(out_u32 + base) = v;
+                        else
+                        {
+                            out_u32[base] = v.x;
+                            if (base + 1u < total_elements) out_u32[base + 1u] = v.y;
+                            if (base + 2u < total_elements) out_u32[base + 2u] = v.z;
+                            if (base + 3u < total_elements) out_u32[base + 3u] = v.w;
+                        }
+                    }
+                    __syncthreads();
+                    if (s < P - 1)
+                    {
+                        if (threadIdx.x == 0u)
+                        {
+                            storeReleaseSysU64(binding.endpoints[next_peer].flags + flag_index, epoch);
+                            if (iter == 0u || is_last)
+                            {
+                                aborted = pollAcquireFlagEpoch(own.flags + next_ack_idx, epoch, binding.abort);
+                                if (!aborted)
+                                    storeReleaseSysU64(binding.endpoints[prev_peer].flags + flag_index + 1u, epoch);
+                            }
+                            else
+                            {
+                                storeReleaseSysU64(binding.endpoints[prev_peer].flags + flag_index + 1u, epoch);
+                                if (iter >= 2u)
+                                    aborted = pollAcquireFlagEpoch(own.flags + next_ack_idx, prev_ep, binding.abort);
+                            }
+                        }
+                        if (__syncthreads_or(aborted))
+                            return;
                     }
                     else
                     {
-                        out_u32[base] = rv.x;
-                        if (base + 1u < total_elements) out_u32[base + 1u] = rv.y;
-                        if (base + 2u < total_elements) out_u32[base + 2u] = rv.z;
-                        if (base + 3u < total_elements) out_u32[base + 3u] = rv.w;
+                        if (threadIdx.x == 0u)
+                            storeReleaseSysU64(binding.endpoints[prev_peer].flags + flag_index + 1u, epoch);
                     }
                 }
-                __syncthreads();
-                if (threadIdx.x == 0u)
-                    storeReleaseSysU64(binding.endpoints[root].flags + flag_index + 1u, epoch);
-                if (drainPriorPendingBroadcast(binding, own, flag_index, blockIdx.x, epoch))
-                    aborted = true;
-                if (__syncthreads_or(aborted))
+            }
+            if (threadIdx.x == 0u)
+                __stwt(own.flags + flag_index, epoch);
+        }
+
+        /**
+         * @brief Bit-exact 32-bit (FP32/INT32) rooted broadcast via LL64 (<32 KB) or streaming Bulk128 (>=32 KB, arbitrary count).
+         */
+        __global__ __launch_bounds__(PeerPushLayout::threads, 5)
+        void cudaPeerPushBroadcastFP32Kernel(PeerPushBinding binding, const float *input,
+            float *output, int root, std::size_t total_elements)
+        {
+            const auto layout = binding.layout;
+            const std::size_t ll_stride = layout.bank_elements / 2u;
+            const bool use_bulk128 = (total_elements >= kBulk128MinFP32Elements) || (total_elements > ll_stride);
+
+            const auto own = binding.endpoints[binding.rank];
+            const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const auto *in_u32 = reinterpret_cast<const std::uint32_t *>(input);
+            auto *out_u32 = reinterpret_cast<std::uint32_t *>(output);
+
+            bool aborted = false;
+            if (use_bulk128)
+            {
+                const std::size_t total_chunks =
+                    (total_elements + PeerPushLayout::elements_per_block - 1u) / PeerPushLayout::elements_per_block;
+                if (std::size_t(blockIdx.x) >= total_chunks)
                     return;
+
+                const std::size_t inbox_block_base = std::size_t(blockIdx.x) * PeerPushLayout::elements_per_block;
+                std::uint64_t epoch = __ldcv(own.flags + flag_index);
+                const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+                const bool multi_chunk = (std::size_t(blockIdx.x) + std::size_t(gridDim.x)) < total_chunks;
+                std::uint64_t prev_ep = epoch;
+                std::size_t iter = 0u;
+                for (std::size_t chunk = blockIdx.x; chunk < total_chunks; chunk += gridDim.x, ++iter)
+                {
+                    prev_ep = epoch;
+                    epoch = nextEpoch(epoch);
+                    const std::size_t slot_base_u32 =
+                        (epoch & 1u) * std::size_t(layout.participants) * layout.bank_elements;
+                    const std::size_t peer_off_u32 =
+                        slot_base_u32 + std::size_t(root) * layout.bank_elements + inbox_block_base;
+                    const std::size_t base = chunk * PeerPushLayout::elements_per_block + std::size_t(threadIdx.x) * 4u;
+                    const bool active = base < total_elements;
+                    const bool full4 = active && (base + 4u <= total_elements);
+
+                    if (binding.rank == root)
+                    {
+                        if (active)
+                        {
+                            uint4 v = zero4;
+                            if (full4 && ((reinterpret_cast<std::uintptr_t>(in_u32 + base) & 15u) == 0u))
+                            {
+                                v = *reinterpret_cast<const uint4 *>(in_u32 + base);
+                            }
+                            else
+                            {
+                                v.x = in_u32[base];
+                                if (base + 1u < total_elements) v.y = in_u32[base + 1u];
+                                if (base + 2u < total_elements) v.z = in_u32[base + 2u];
+                                if (base + 3u < total_elements) v.w = in_u32[base + 3u];
+                            }
+                            for (int peer = 0; peer < layout.participants; ++peer)
+                            {
+                                if (peer != root)
+                                {
+                                    auto *dst = reinterpret_cast<uint4 *>(
+                                        reinterpret_cast<std::uint32_t *>(binding.endpoints[peer].inbox) + peer_off_u32);
+                                    storeRelaxedSysU128(dst + threadIdx.x, v);
+                                }
+                            }
+                            if (out_u32 != in_u32)
+                            {
+                                if (full4 && ((reinterpret_cast<std::uintptr_t>(out_u32 + base) & 15u) == 0u))
+                                {
+                                    *reinterpret_cast<uint4 *>(out_u32 + base) = v;
+                                }
+                                else
+                                {
+                                    out_u32[base] = v.x;
+                                    if (base + 1u < total_elements) out_u32[base + 1u] = v.y;
+                                    if (base + 2u < total_elements) out_u32[base + 2u] = v.z;
+                                    if (base + 3u < total_elements) out_u32[base + 3u] = v.w;
+                                }
+                            }
+                        }
+                        __syncthreads();
+                        for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
+                        {
+                            if (peer != root)
+                                storeReleaseSysU64(binding.endpoints[peer].flags + flag_index, epoch);
+                        }
+                        if (!multi_chunk)
+                        {
+                            aborted = drainPriorPendingBroadcast(binding, own, flag_index, blockIdx.x, epoch);
+                        }
+                        else if (iter == 0u)
+                        {
+                            aborted = drainAllPeerBroadcastAcks(binding, own, blockIdx.x, epoch);
+                        }
+                        else if (iter >= 2u)
+                        {
+                            aborted = drainAllPeerBroadcastAcks(binding, own, blockIdx.x, prev_ep);
+                        }
+                        if (__syncthreads_or(aborted))
+                            return;
+                    }
+                    else
+                    {
+                        if (threadIdx.x == 0u)
+                        {
+                            const auto root_idx = (std::size_t(root) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                            if (pollAcquireFlagEpoch(own.flags + root_idx, epoch, binding.abort))
+                                aborted = true;
+                        }
+                        if (__syncthreads_or(aborted))
+                            return;
+                        if (active)
+                        {
+                            auto *src = reinterpret_cast<uint4 *>(
+                                reinterpret_cast<std::uint32_t *>(own.inbox) + peer_off_u32);
+                            const uint4 rv = loadRelaxedSysU128(src + threadIdx.x);
+                            storeRelaxedGpuU128(src + threadIdx.x, zero4);
+                            if (full4 && ((reinterpret_cast<std::uintptr_t>(out_u32 + base) & 15u) == 0u))
+                            {
+                                *reinterpret_cast<uint4 *>(out_u32 + base) = rv;
+                            }
+                            else
+                            {
+                                out_u32[base] = rv.x;
+                                if (base + 1u < total_elements) out_u32[base + 1u] = rv.y;
+                                if (base + 2u < total_elements) out_u32[base + 2u] = rv.z;
+                                if (base + 3u < total_elements) out_u32[base + 3u] = rv.w;
+                            }
+                        }
+                        __syncthreads();
+                        if (threadIdx.x == 0u)
+                            storeReleaseSysU64(binding.endpoints[root].flags + flag_index + 1u, epoch);
+                        if (!multi_chunk)
+                        {
+                            if (drainPriorPendingBroadcast(binding, own, flag_index, blockIdx.x, epoch))
+                                aborted = true;
+                            if (__syncthreads_or(aborted))
+                                return;
+                        }
+                    }
+                }
                 if (threadIdx.x == 0u)
+                {
+                    if (binding.rank == root)
+                        __stwt(own.flags + flag_index + 1u, epoch);
                     __stwt(own.flags + flag_index, epoch);
+                }
                 return;
             }
 
+            const std::size_t block_base = std::size_t(blockIdx.x) * kLLPacketsPerBlock;
+            if (block_base >= total_elements)
+                return;
+            const std::uint64_t epoch = nextEpoch(__ldcv(own.flags + flag_index));
+            const std::uint32_t epoch32 = static_cast<std::uint32_t>(epoch);
             const std::size_t slot_base = (epoch & 1u) * std::size_t(layout.participants) * ll_stride;
             if (binding.rank == root)
             {
@@ -674,6 +923,322 @@ namespace llaminar2
                         break;
                     }
                     out_u32[idx] = pbits;
+                }
+            }
+            if (__syncthreads_or(aborted))
+                return;
+            if (threadIdx.x == 0u)
+                storeReleaseSysU64(binding.endpoints[root].flags + flag_index + 1u, epoch);
+            if (drainPriorPendingBroadcast(binding, own, flag_index, blockIdx.x, epoch))
+                aborted = true;
+            if (__syncthreads_or(aborted))
+                return;
+            if (threadIdx.x == 0u)
+                __stwt(own.flags + flag_index, epoch);
+        }
+
+        /** @brief Pipelined chain Bulk256 FP32->FP16->FP32 broadcast for P > 2 multi-chunk payloads. */
+        __global__ __launch_bounds__(PeerPushLayout::threads, 4)
+        void cudaPeerPushBroadcastChainFP32ViaFP16Kernel(PeerPushBinding binding, const float *input,
+            float *output, int root, std::size_t total_elements)
+        {
+            constexpr std::size_t kBulk256PairsPerChunk = 2u * kLLPacketsPerBlock;
+            const auto layout = binding.layout;
+            const std::size_t live_pairs = (total_elements + 1u) / 2u;
+            const std::size_t total_chunks =
+                (live_pairs + kBulk256PairsPerChunk - 1u) / kBulk256PairsPerChunk;
+            if (std::size_t(blockIdx.x) >= total_chunks)
+                return;
+
+            const int P = layout.participants;
+            const auto own = binding.endpoints[binding.rank];
+            const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const std::size_t ll_stride = layout.bank_elements / 2u;
+            const std::size_t inbox_block_base = std::size_t(blockIdx.x) * kLLPacketsPerBlock;
+
+            const int s = (binding.rank - root + P) % P;
+            const int prev_peer = (binding.rank + P - 1) % P;
+            const int next_peer = (binding.rank + 1) % P;
+            const auto prev_flag_idx = (std::size_t(prev_peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const auto next_ack_idx = (std::size_t(next_peer) * layout.blocks + blockIdx.x) * layout.flag_stride + 1u;
+
+            std::uint64_t epoch = __ldcv(own.flags + flag_index);
+            const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+            bool aborted = false;
+            std::uint64_t prev_ep = epoch;
+            std::size_t iter = 0u;
+            for (std::size_t chunk = blockIdx.x; chunk < total_chunks; chunk += gridDim.x, ++iter)
+            {
+                prev_ep = epoch;
+                epoch = nextEpoch(epoch);
+                const bool is_last = (chunk + std::size_t(gridDim.x) >= total_chunks);
+                const std::size_t slot_base = (epoch & 1u) * std::size_t(P) * ll_stride;
+                const std::size_t pair_base = chunk * kBulk256PairsPerChunk + std::size_t(threadIdx.x) * 4u;
+                const std::size_t elem_base = pair_base * 2u;
+                const bool active = (pair_base < live_pairs);
+                const bool full8 = active && (elem_base + 8u <= total_elements);
+
+                if (s == 0)
+                {
+                    if (active)
+                    {
+                        const uint4 v = packFloat8ToHalf8U4(input, elem_base, total_elements, full8);
+                        const std::size_t send_off = slot_base + std::size_t(binding.rank) * ll_stride + inbox_block_base;
+                        auto *dst = reinterpret_cast<uint4 *>(
+                            reinterpret_cast<std::uint64_t *>(binding.endpoints[next_peer].inbox) + send_off);
+                        storeRelaxedSysU128(dst + threadIdx.x, v);
+                        unpackHalf8U4ToFloat8(output, elem_base, total_elements, full8, v);
+                    }
+                    __syncthreads();
+                    if (threadIdx.x == 0u)
+                    {
+                        storeReleaseSysU64(binding.endpoints[next_peer].flags + flag_index, epoch);
+                        if (iter == 0u || is_last)
+                            aborted = pollAcquireFlagEpoch(own.flags + next_ack_idx, epoch, binding.abort);
+                        else if (iter >= 2u)
+                            aborted = pollAcquireFlagEpoch(own.flags + next_ack_idx, prev_ep, binding.abort);
+                    }
+                    if (__syncthreads_or(aborted))
+                        return;
+                }
+                else
+                {
+                    if (threadIdx.x == 0u)
+                        aborted = pollAcquireFlagEpoch(own.flags + prev_flag_idx, epoch, binding.abort);
+                    if (__syncthreads_or(aborted))
+                        return;
+                    if (active)
+                    {
+                        const std::size_t recv_off = slot_base + std::size_t(prev_peer) * ll_stride + inbox_block_base;
+                        auto *src = reinterpret_cast<uint4 *>(
+                            reinterpret_cast<std::uint64_t *>(own.inbox) + recv_off);
+                        const uint4 v = loadRelaxedSysU128(src + threadIdx.x);
+                        storeRelaxedGpuU128(src + threadIdx.x, zero4);
+                        if (s < P - 1)
+                        {
+                            const std::size_t send_off = slot_base + std::size_t(binding.rank) * ll_stride + inbox_block_base;
+                            auto *dst = reinterpret_cast<uint4 *>(
+                                reinterpret_cast<std::uint64_t *>(binding.endpoints[next_peer].inbox) + send_off);
+                            storeRelaxedSysU128(dst + threadIdx.x, v);
+                        }
+                        unpackHalf8U4ToFloat8(output, elem_base, total_elements, full8, v);
+                    }
+                    __syncthreads();
+                    if (s < P - 1)
+                    {
+                        if (threadIdx.x == 0u)
+                        {
+                            storeReleaseSysU64(binding.endpoints[next_peer].flags + flag_index, epoch);
+                            if (iter == 0u || is_last)
+                            {
+                                aborted = pollAcquireFlagEpoch(own.flags + next_ack_idx, epoch, binding.abort);
+                                if (!aborted)
+                                    storeReleaseSysU64(binding.endpoints[prev_peer].flags + flag_index + 1u, epoch);
+                            }
+                            else
+                            {
+                                storeReleaseSysU64(binding.endpoints[prev_peer].flags + flag_index + 1u, epoch);
+                                if (iter >= 2u)
+                                    aborted = pollAcquireFlagEpoch(own.flags + next_ack_idx, prev_ep, binding.abort);
+                            }
+                        }
+                        if (__syncthreads_or(aborted))
+                            return;
+                    }
+                    else
+                    {
+                        if (threadIdx.x == 0u)
+                            storeReleaseSysU64(binding.endpoints[prev_peer].flags + flag_index + 1u, epoch);
+                    }
+                }
+            }
+            if (threadIdx.x == 0u)
+                __stwt(own.flags + flag_index, epoch);
+        }
+
+        /**
+         * @brief Fused FP32->FP16->FP32 rooted broadcast via LL64 (<32 KB FP16) or streaming Bulk256 (arbitrary count).
+         */
+        __global__ __launch_bounds__(PeerPushLayout::threads, 5)
+        void cudaPeerPushBroadcastFP32ViaFP16Kernel(PeerPushBinding binding, const float *input,
+            float *output, int root, std::size_t total_elements)
+        {
+            const auto layout = binding.layout;
+            const std::size_t live_pairs = (total_elements + 1u) / 2u;
+            const std::size_t ll_stride = layout.bank_elements / 2u;
+            const bool use_bulk256 = (total_elements >= kBulk128MinFP16Elements) || (live_pairs > ll_stride);
+
+            const auto own = binding.endpoints[binding.rank];
+            const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
+
+            bool aborted = false;
+            if (use_bulk256)
+            {
+                constexpr std::size_t kBulk256PairsPerChunk = 2u * kLLPacketsPerBlock;
+                const std::size_t total_chunks =
+                    (live_pairs + kBulk256PairsPerChunk - 1u) / kBulk256PairsPerChunk;
+                if (std::size_t(blockIdx.x) >= total_chunks)
+                    return;
+
+                const std::size_t inbox_block_base = std::size_t(blockIdx.x) * kLLPacketsPerBlock;
+                std::uint64_t epoch = __ldcv(own.flags + flag_index);
+                const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+                const bool multi_chunk = (std::size_t(blockIdx.x) + std::size_t(gridDim.x)) < total_chunks;
+                std::uint64_t prev_ep = epoch;
+                std::size_t iter = 0u;
+                for (std::size_t chunk = blockIdx.x; chunk < total_chunks; chunk += gridDim.x, ++iter)
+                {
+                    prev_ep = epoch;
+                    epoch = nextEpoch(epoch);
+                    const std::size_t slot_base = (epoch & 1u) * std::size_t(layout.participants) * ll_stride;
+                    const std::size_t peer_off = slot_base + std::size_t(root) * ll_stride + inbox_block_base;
+                    const std::size_t pair_base = chunk * kBulk256PairsPerChunk + std::size_t(threadIdx.x) * 4u;
+                    const std::size_t elem_base = pair_base * 2u;
+                    const bool active = (pair_base < live_pairs);
+                    const bool full8 = active && (elem_base + 8u <= total_elements);
+
+                    if (binding.rank == root)
+                    {
+                        if (active)
+                        {
+                            const uint4 own_u4 = packFloat8ToHalf8U4(input, elem_base, total_elements, full8);
+                            for (int peer = 0; peer < layout.participants; ++peer)
+                            {
+                                if (peer != root)
+                                {
+                                    auto *dst = reinterpret_cast<uint4 *>(
+                                        reinterpret_cast<std::uint64_t *>(binding.endpoints[peer].inbox) + peer_off);
+                                    storeRelaxedSysU128(dst + threadIdx.x, own_u4);
+                                }
+                            }
+                            unpackHalf8U4ToFloat8(output, elem_base, total_elements, full8, own_u4);
+                        }
+                        __syncthreads();
+                        for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
+                        {
+                            if (peer != root)
+                                storeReleaseSysU64(binding.endpoints[peer].flags + flag_index, epoch);
+                        }
+                        if (!multi_chunk)
+                        {
+                            aborted = drainPriorPendingBroadcast(binding, own, flag_index, blockIdx.x, epoch);
+                        }
+                        else if (iter == 0u)
+                        {
+                            aborted = drainAllPeerBroadcastAcks(binding, own, blockIdx.x, epoch);
+                        }
+                        else if (iter >= 2u)
+                        {
+                            aborted = drainAllPeerBroadcastAcks(binding, own, blockIdx.x, prev_ep);
+                        }
+                        if (__syncthreads_or(aborted))
+                            return;
+                    }
+                    else
+                    {
+                        if (threadIdx.x == 0u)
+                        {
+                            const auto root_idx = (std::size_t(root) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                            if (pollAcquireFlagEpoch(own.flags + root_idx, epoch, binding.abort))
+                                aborted = true;
+                        }
+                        if (__syncthreads_or(aborted))
+                            return;
+                        if (active)
+                        {
+                            auto *src = reinterpret_cast<uint4 *>(
+                                reinterpret_cast<std::uint64_t *>(own.inbox) + peer_off);
+                            const uint4 rv = loadRelaxedSysU128(src + threadIdx.x);
+                            storeRelaxedGpuU128(src + threadIdx.x, zero4);
+                            unpackHalf8U4ToFloat8(output, elem_base, total_elements, full8, rv);
+                        }
+                        __syncthreads();
+                        if (threadIdx.x == 0u)
+                            storeReleaseSysU64(binding.endpoints[root].flags + flag_index + 1u, epoch);
+                        if (!multi_chunk)
+                        {
+                            if (drainPriorPendingBroadcast(binding, own, flag_index, blockIdx.x, epoch))
+                                aborted = true;
+                            if (__syncthreads_or(aborted))
+                                return;
+                        }
+                    }
+                }
+                if (threadIdx.x == 0u)
+                {
+                    if (binding.rank == root)
+                        __stwt(own.flags + flag_index + 1u, epoch);
+                    __stwt(own.flags + flag_index, epoch);
+                }
+                return;
+            }
+
+            // Overlapped LL64 path (< 16K elements = < 32 KB FP16 -> single wave, 2 FP16/packet).
+            const std::size_t block_base = std::size_t(blockIdx.x) * kLLPacketsPerBlock;
+            if (block_base >= live_pairs)
+                return;
+            const std::uint64_t epoch = nextEpoch(__ldcv(own.flags + flag_index));
+            const std::uint32_t epoch32 = static_cast<std::uint32_t>(epoch);
+            const std::size_t slot_base = (epoch & 1u) * std::size_t(layout.participants) * ll_stride;
+
+            if (binding.rank == root)
+            {
+                const std::size_t send_off = slot_base + std::size_t(root) * ll_stride;
+                #pragma unroll
+                for (std::size_t pass = 0u; pass < 2u; ++pass)
+                {
+                    const std::size_t idx = block_base + pass * PeerPushLayout::threads + threadIdx.x;
+                    if (idx < live_pairs)
+                    {
+                        const std::size_t e = idx * 2u;
+                        const bool has1 = (e + 1u < total_elements);
+                        const __half2 h2 = __floats2half2_rn(input[e], has1 ? input[e + 1u] : 0.0f);
+                        const std::uint32_t bits = *reinterpret_cast<const std::uint32_t *>(&h2);
+                        const std::uint64_t pkt = (static_cast<std::uint64_t>(epoch32) << 32) |
+                            static_cast<std::uint64_t>(bits);
+                        for (int peer = 0; peer < layout.participants; ++peer)
+                        {
+                            if (peer != root)
+                                storeRelaxedSysU64(
+                                    reinterpret_cast<std::uint64_t *>(binding.endpoints[peer].inbox) + send_off + idx,
+                                    pkt);
+                        }
+                        const float2 out_f = __half22float2(h2);
+                        output[e] = out_f.x;
+                        if (has1)
+                            output[e + 1u] = out_f.y;
+                    }
+                }
+                aborted = drainPriorPendingBroadcast(binding, own, flag_index, blockIdx.x, epoch);
+                if (__syncthreads_or(aborted))
+                    return;
+                if (threadIdx.x == 0u)
+                {
+                    __stwt(own.flags + flag_index + 1u, epoch);
+                    __stwt(own.flags + flag_index, epoch);
+                }
+                return;
+            }
+
+            const auto *own_inbox = reinterpret_cast<const std::uint64_t *>(own.inbox) +
+                slot_base + std::size_t(root) * ll_stride;
+            #pragma unroll
+            for (std::size_t pass = 0u; pass < 2u; ++pass)
+            {
+                const std::size_t idx = block_base + pass * PeerPushLayout::threads + threadIdx.x;
+                if (idx < live_pairs)
+                {
+                    std::uint32_t pbits = 0u;
+                    if (pollLLPacket(own_inbox + idx, epoch32, binding.abort, pbits))
+                    {
+                        aborted = true;
+                        break;
+                    }
+                    const float2 out_f = __half22float2(*reinterpret_cast<const __half2 *>(&pbits));
+                    const std::size_t e = idx * 2u;
+                    output[e] = out_f.x;
+                    if (e + 1u < total_elements)
+                        output[e + 1u] = out_f.y;
                 }
             }
             if (__syncthreads_or(aborted))
@@ -1482,13 +2047,18 @@ namespace llaminar2
     bool cudaPeerPushResidentCapacity(std::size_t &capacity)
     {
         capacity = 0;
-        int per_sm_fp32 = 0, per_sm_fp16 = 0, per_sm_fused = 0, per_sm_red = 0, per_sm_bcast = 0, per_sm_bcast_packed = 0, per_sm_ag = 0, device = -1;
+        int per_sm_fp32 = 0, per_sm_fp16 = 0, per_sm_fused = 0, per_sm_red = 0,
+            per_sm_bcast = 0, per_sm_bcast_chain = 0, per_sm_bcast_fp16 = 0, per_sm_bcast_chain_fp16 = 0,
+            per_sm_bcast_packed = 0, per_sm_ag = 0, device = -1;
         if (cudaGetDevice(&device) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_fp32, cudaPeerPushFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_fp16, cudaPeerPushFP16Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_fused, cudaPeerPushFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_red, cudaPeerPushReduceFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_bcast, cudaPeerPushBroadcastFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_bcast_chain, cudaPeerPushBroadcastChainFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_bcast_fp16, cudaPeerPushBroadcastFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_bcast_chain_fp16, cudaPeerPushBroadcastChainFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_bcast_packed, cudaPeerPushBroadcastPackedKernel, PeerPushLayout::threads, 0) != cudaSuccess ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_ag, cudaPeerPushAllGatherFP32Kernel, PeerPushLayout::threads, 0) != cudaSuccess)
         {
@@ -1499,6 +2069,9 @@ namespace llaminar2
         if (per_sm_fused < effective) effective = per_sm_fused;
         if (per_sm_red < effective) effective = per_sm_red;
         if (per_sm_bcast < effective) effective = per_sm_bcast;
+        if (per_sm_bcast_chain < effective) effective = per_sm_bcast_chain;
+        if (per_sm_bcast_fp16 < effective) effective = per_sm_bcast_fp16;
+        if (per_sm_bcast_chain_fp16 < effective) effective = per_sm_bcast_chain_fp16;
         if (per_sm_ag < effective) effective = per_sm_ag;
         if (effective <= 0 || per_sm_bcast_packed <= 0)
             return false;
@@ -1558,18 +2131,66 @@ namespace llaminar2
             binding.rank >= binding.layout.participants || binding.layout.participants < 2 ||
             root < 0 || root >= binding.layout.participants ||
             !input || !output || reinterpret_cast<std::uintptr_t>(stream) <= 2u ||
-            !count || count > binding.layout.bank_elements ||
+            !count || count > (SIZE_MAX / sizeof(float)) ||
+            binding.layout.blocks == 0u ||
             binding.layout.bank_elements / PeerPushLayout::elements_per_block != binding.layout.blocks ||
             reinterpret_cast<std::uintptr_t>(input) % alignof(std::uint32_t) != 0u ||
             reinterpret_cast<std::uintptr_t>(output) % alignof(std::uint32_t) != 0u)
             return false;
         const bool use_bulk128 =
             (count >= kBulk128MinFP32Elements) || (count > (binding.layout.bank_elements / 2u));
-        const std::size_t grid = use_bulk128
+        const std::size_t total_chunks = use_bulk128
             ? PeerPushLayout::blocksFor(count)
             : ((count + kLLPacketsPerBlock - 1u) / kLLPacketsPerBlock);
-        cudaPeerPushBroadcastFP32Kernel<<<dim3(grid), dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(
-            binding, input, output, root, count);
+        const std::size_t grid = (total_chunks < binding.layout.blocks) ? total_chunks : binding.layout.blocks;
+        if (use_bulk128 && binding.layout.participants > 2 && total_chunks > binding.layout.blocks)
+        {
+            cudaPeerPushBroadcastChainFP32Kernel<<<dim3(grid), dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(
+                binding, input, output, root, count);
+        }
+        else
+        {
+            cudaPeerPushBroadcastFP32Kernel<<<dim3(grid), dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(
+                binding, input, output, root, count);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool launchCUDAPeerPushBroadcastFP32ViaFP16(const PeerPushBinding &binding, const float *input,
+        float *output, int root, std::size_t count, void *stream)
+    {
+        if (!binding.endpoints || !binding.abort || binding.rank < 0 ||
+            binding.rank >= binding.layout.participants || binding.layout.participants < 2 ||
+            root < 0 || root >= binding.layout.participants ||
+            !input || !output || reinterpret_cast<std::uintptr_t>(stream) <= 2u ||
+            !count || count > (SIZE_MAX / sizeof(float)) ||
+            binding.layout.blocks == 0u ||
+            binding.layout.bank_elements / PeerPushLayout::elements_per_block != binding.layout.blocks ||
+            reinterpret_cast<std::uintptr_t>(input) % alignof(float) != 0u ||
+            reinterpret_cast<std::uintptr_t>(output) % alignof(float) != 0u)
+            return false;
+        const auto a = reinterpret_cast<std::uintptr_t>(input), b = reinterpret_cast<std::uintptr_t>(output);
+        if (a > UINTPTR_MAX - count * sizeof(float) || b > UINTPTR_MAX - count * sizeof(float) ||
+            (a != b && a < b + count * sizeof(float) && b < a + count * sizeof(float)))
+            return false;
+        const std::size_t live_pairs = (count + 1u) / 2u;
+        const std::size_t ll_stride = binding.layout.bank_elements / 2u;
+        const bool use_bulk256 = (count >= kBulk128MinFP16Elements) || (live_pairs > ll_stride);
+        constexpr std::size_t kBulk256PairsPerChunk = 2u * kLLPacketsPerBlock;
+        const std::size_t total_chunks = use_bulk256
+            ? ((live_pairs + kBulk256PairsPerChunk - 1u) / kBulk256PairsPerChunk)
+            : ((live_pairs + kLLPacketsPerBlock - 1u) / kLLPacketsPerBlock);
+        const std::size_t grid = (total_chunks < binding.layout.blocks) ? total_chunks : binding.layout.blocks;
+        if (use_bulk256 && binding.layout.participants > 2 && total_chunks > binding.layout.blocks)
+        {
+            cudaPeerPushBroadcastChainFP32ViaFP16Kernel<<<dim3(grid), dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(
+                binding, input, output, root, count);
+        }
+        else
+        {
+            cudaPeerPushBroadcastFP32ViaFP16Kernel<<<dim3(grid), dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(
+                binding, input, output, root, count);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
 

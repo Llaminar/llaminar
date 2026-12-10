@@ -2131,6 +2131,51 @@ namespace llaminar2
 #endif
     }
 
+    bool NCCLBackend::supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_NCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLBackend::broadcastFP32ViaFP16SingleDeviceOnStream(
+        const void *send_buf,
+        void *recv_buf,
+        size_t count,
+        int root,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "NCCLBackend not initialized for fused FP32-via-FP16 broadcast";
+            return false;
+        }
+        if (!coordinator_->broadcastFP32ViaFP16SingleDeviceOnStream(
+                send_buf, recv_buf, count, root, device_idx, stream))
+        {
+            last_error_ = "NCCLCoordinator broadcastFP32ViaFP16SingleDeviceOnStream failed: " +
+                          coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf;
+        (void)recv_buf;
+        (void)count;
+        (void)root;
+        (void)device_idx;
+        (void)stream;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
     bool NCCLBackend::supportsPackedBroadcastSingleDeviceOnStream() const
     {
 #ifdef HAVE_NCCL

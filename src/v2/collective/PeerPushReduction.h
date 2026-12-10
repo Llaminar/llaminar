@@ -201,15 +201,30 @@ namespace llaminar2
 
     /**
      * @brief Enqueue one bit-exact 32-bit (FP32/INT32) rooted direct-push broadcast on its exact stream.
+     *
+     * Supports arbitrary positive element counts via 2-slot streaming reuse of the
+     * existing per-block inbox slices without allocating extra device memory.
+     *
      * @param binding Prepared original participant and storage identities.
      * @param input Root 32-bit-aligned source buffer; may alias output.
      * @param output Participant 32-bit-aligned destination buffer.
      * @param root Original communicator index broadcasting its buffer.
-     * @param count Exact live 32-bit element count (must fit admitted bank capacity).
+     * @param count Exact live 32-bit element count.
      * @param stream Exact non-default producer/consumer stream.
      * @return Whether arguments and the launch were accepted.
      */
     bool launchROCmPeerPushBroadcastFP32(const PeerPushBinding &binding, const float *input,
+        float *output, int root, std::size_t count, void *stream);
+
+    /**
+     * @brief Enqueue one fused FP32->FP16->FP32 rooted direct-push broadcast on its exact stream.
+     *
+     * Converts root FP32 activations to FP16 on the fly, streams 2x fewer bytes over P2P
+     * across the existing 2-slot inbox (arbitrary positive count, zero extra VRAM), and
+     * writes the identical widened FP32(FP16(x)) bit pattern to output on BOTH root and
+     * non-root participants so all ranks stay bit-identical and batch-invariant.
+     */
+    bool launchROCmPeerPushBroadcastFP32ViaFP16(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
 
     /** @brief Enqueue one bit-exact packed multi-field 32-bit ROCm direct-push broadcast. */
@@ -295,8 +310,18 @@ namespace llaminar2
     bool launchCUDAPeerPushReduceFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
 
-    /** @brief Enqueue one bit-exact 32-bit (FP32/INT32) CUDA rooted direct-push broadcast (up to bank_elements) on its exact stream. */
+    /** @brief Enqueue one bit-exact 32-bit (FP32/INT32) CUDA rooted direct-push broadcast (arbitrary count) on its exact stream. */
     bool launchCUDAPeerPushBroadcastFP32(const PeerPushBinding &binding, const float *input,
+        float *output, int root, std::size_t count, void *stream);
+
+    /**
+     * @brief Enqueue one fused CUDA FP32->FP16->FP32 rooted direct-push broadcast (arbitrary count) on its exact stream.
+     *
+     * Writes the exact widened FP32(FP16(x)) value on BOTH root and non-root participants
+     * so every rank stays bit-identical and batch-invariant across M=1..512+ while halving
+     * P2P wire bytes with zero extra VRAM.
+     */
+    bool launchCUDAPeerPushBroadcastFP32ViaFP16(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
 
     /** @brief Enqueue one bit-exact packed multi-field 32-bit CUDA direct-push broadcast. */

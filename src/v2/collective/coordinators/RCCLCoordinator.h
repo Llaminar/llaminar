@@ -395,6 +395,14 @@ namespace llaminar2
                                            int device_idx,
                                            void *stream);
 
+        bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept;
+        bool broadcastFP32ViaFP16SingleDeviceOnStream(const void *send_buf,
+                                                      void *recv_buf,
+                                                      size_t count,
+                                                      int root,
+                                                      int device_idx,
+                                                      void *stream);
+
         bool groupedP2PSingleDeviceOnStream(
             const std::vector<CollectiveP2POp> &ops,
             int device_idx,

@@ -79,6 +79,82 @@ namespace
             static_cast<std::uint32_t>(idx & 0xffu);
     }
 
+    /** @brief Exact IEEE-754 binary32 -> binary16 (RN-even) -> binary32 reference matching GPU __float2half / __half2float. */
+    std::uint32_t fp32ViaFp16Bits(float value) noexcept
+    {
+        std::uint32_t bits = 0u;
+        std::memcpy(&bits, &value, sizeof(bits));
+        const std::uint32_t sign = (bits >> 16) & 0x8000u;
+        const std::uint32_t exp = (bits >> 23) & 0xffu;
+        const std::uint32_t mant = bits & 0x007fffffu;
+        std::uint16_t h = 0u;
+        if (exp == 0xffu)
+        {
+            h = static_cast<std::uint16_t>(sign | 0x7c00u | (mant ? (0x0200u | (mant >> 13)) : 0u));
+        }
+        else if (exp > 142u)
+        {
+            h = static_cast<std::uint16_t>(sign | 0x7c00u);
+        }
+        else if (exp < 113u)
+        {
+            if (exp < 102u)
+            {
+                h = static_cast<std::uint16_t>(sign);
+            }
+            else
+            {
+                const std::uint32_t full_mant = 0x00800000u | mant;
+                const unsigned shift = 126u - exp; // 14..24
+                const std::uint32_t half_mant = full_mant >> shift;
+                const std::uint32_t rem_mask = (1u << shift) - 1u;
+                const std::uint32_t rem = full_mant & rem_mask;
+                const std::uint32_t halfway = 1u << (shift - 1u);
+                const std::uint32_t round_up = (rem > halfway || (rem == halfway && (half_mant & 1u))) ? 1u : 0u;
+                h = static_cast<std::uint16_t>(sign | (half_mant + round_up));
+            }
+        }
+        else
+        {
+            const std::uint32_t h_exp = exp - 112u;
+            const std::uint32_t h_mant = mant >> 13;
+            const std::uint32_t rem = mant & 0x1fffu;
+            const std::uint32_t round_up = (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u))) ? 1u : 0u;
+            h = static_cast<std::uint16_t>(sign | ((h_exp << 10) + h_mant + round_up));
+        }
+        // Widen binary16 -> binary32 exactly.
+        const std::uint32_t hs = (static_cast<std::uint32_t>(h & 0x8000u)) << 16;
+        const std::uint32_t he = (h >> 10) & 0x1fu;
+        const std::uint32_t hm = h & 0x03ffu;
+        if (he == 0u)
+        {
+            if (hm == 0u)
+                return hs;
+            std::uint32_t m = hm;
+            int e = -14;
+            while ((m & 0x0400u) == 0u)
+            {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03ffu;
+            return hs | (static_cast<std::uint32_t>(e + 127) << 23) | (m << 13);
+        }
+        if (he == 31u)
+            return hs | 0x7f800000u | (hm << 13);
+        return hs | ((he + 112u) << 23) | (hm << 13);
+    }
+
+    /** @brief Deterministic finite FP32 activation value with non-zero low mantissa bits (forces real FP16 rounding). */
+    float recordedActivationValue(int replay, std::size_t slot, std::size_t idx) noexcept
+    {
+        if (idx == 0u)
+            return -0.0f;
+        const std::uint32_t h = recordedRawWord(replay + 7, slot + 17u, idx + 3u);
+        const int signed_i = static_cast<int>(h & 0xffffu) - 32768;
+        return static_cast<float>(signed_i) * 0.00031789143f + static_cast<float>((idx % 13u) - 6) * 0.13719f;
+    }
+
     struct BroadcastSlice
     {
         std::size_t offset_words;
@@ -146,9 +222,10 @@ namespace
         ::testing::Test::RecordProperty(
             "peer_push_active", tp->hasRankOrderedPeerPush() ? "true" : "false");
 
-        // Build disjoint FP32 broadcast slices separated by 16-word guard stripes.
+        // Build disjoint FP32 lossless broadcast slices separated by 16-word guard stripes,
+        // including multi-chunk payloads exceeding rankOrderedPushMaxElements (262,144) up to PF_512 (5.24 MB).
         constexpr std::size_t kGuard = 16u;
-        const std::array<std::pair<std::size_t, const char *>, 9> kFP32Cases{{
+        const std::array<std::pair<std::size_t, const char *>, 11> kFP32Cases{{
             {1u, "bcast_fp32_1"},
             {33u, "bcast_fp32_33"},
             {513u, "bcast_fp32_513"},
@@ -158,6 +235,8 @@ namespace
             {10240u, "bcast_fp32_m1_40kb"},
             {81920u, "bcast_fp32_f7_320kb"},
             {163840u, "bcast_fp32_f15_640kb"},
+            {262145u, "bcast_fp32_262145_multichunk_edge"},
+            {1310720u, "bcast_fp32_pf512_5242880b"},
         }};
         std::vector<BroadcastSlice> fp32_slices;
         fp32_slices.reserve(kFP32Cases.size());
@@ -168,6 +247,34 @@ namespace
             const std::size_t offset = fp32_total_words + (idx % 2u == 1u ? 1u : 0u);
             fp32_slices.push_back({offset, kFP32Cases[idx].first, static_cast<int>(idx) % degree, kFP32Cases[idx].second});
             fp32_total_words = ((offset + kFP32Cases[idx].first + kGuard + 15u) / 16u) * 16u;
+        }
+
+        // Build disjoint FP32->FP16->FP32 activation broadcast slices (LL64 -> Bulk256 -> multi-chunk PF_512).
+        // Slices 2 (M=1), 6 (M=8), 7 (M=16), and 9 (M=512) share an identical row 0 (2,560 floats)
+        // to prove strict batch-invariant bit-equality on BOTH root and non-root participants.
+        constexpr std::size_t kBatchInvariantRowWidth = 2560u;
+        const std::array<std::pair<std::size_t, const char *>, 10> kFP16BcastCases{{
+            {1u, "bcast_fp16_1_ll64"},
+            {33u, "bcast_fp16_33_ll64_odd"},
+            {kBatchInvariantRowWidth, "bcast_fp16_m1_row0"},
+            {16383u, "bcast_fp16_16383_ll64_edge"},
+            {16384u, "bcast_fp16_16384_bulk256_edge"},
+            {16385u, "bcast_fp16_16385_bulk256_tail"},
+            {8u * kBatchInvariantRowWidth, "bcast_fp16_m8_8rows"},
+            {16u * kBatchInvariantRowWidth, "bcast_fp16_m16_16rows"},
+            {262145u, "bcast_fp16_262145_multichunk_edge"},
+            {512u * kBatchInvariantRowWidth, "bcast_fp16_pf512_512rows"},
+        }};
+        std::vector<BroadcastSlice> fp16_bcast_slices;
+        fp16_bcast_slices.reserve(kFP16BcastCases.size());
+        std::size_t fp16_bcast_total_words = kGuard;
+        for (std::size_t idx = 0; idx < kFP16BcastCases.size(); ++idx)
+        {
+            // Keep M=1/M=8/M=16/M=512 16B-aligned while exercising 4B-aligned odd tails on other slices.
+            const bool force_unaligned = (idx == 1u || idx == 3u || idx == 5u || idx == 8u);
+            const std::size_t offset = fp16_bcast_total_words + (force_unaligned ? 1u : 0u);
+            fp16_bcast_slices.push_back({offset, kFP16BcastCases[idx].first, static_cast<int>(idx) % degree, kFP16BcastCases[idx].second});
+            fp16_bcast_total_words = ((offset + kFP16BcastCases[idx].first + kGuard + 15u) / 16u) * 16u;
         }
 
         // Packed INT32 metadata + single-buffer INT32 arena (every field surrounded by guard words).
@@ -207,18 +314,24 @@ namespace
                     {
                         void *const stream = gpu.getOrCreateAuxiliaryStream("peer_push_broadcast_replay");
                         FP32Tensor fp32_buf({fp32_total_words}, device);
+                        FP32Tensor fp16_bcast_buf({fp16_bcast_total_words}, device);
                         FP32Tensor ar_small({kAllreduceSmallWords}, device);
                         FP32Tensor ar_large({kAllreduceLargeWords}, device);
+                        FP32Tensor ar_fp16({kAllreduceLargeWords}, device);
                         INT32Tensor int32_arena({kInt32ArenaWords}, std::vector<std::int32_t>(kInt32ArenaWords, 0));
 
                         std::memset(fp32_buf.mutable_data(), 0, fp32_total_words * sizeof(float));
+                        std::memset(fp16_bcast_buf.mutable_data(), 0, fp16_bcast_total_words * sizeof(float));
                         std::memset(ar_small.mutable_data(), 0, kAllreduceSmallWords * sizeof(float));
                         std::memset(ar_large.mutable_data(), 0, kAllreduceLargeWords * sizeof(float));
-                        for (auto *t : std::array<TensorBase *, 4>{&fp32_buf, &ar_small, &ar_large, &int32_arena})
+                        std::memset(ar_fp16.mutable_data(), 0, kAllreduceLargeWords * sizeof(float));
+                        for (auto *t : std::array<TensorBase *, 6>{
+                                 &fp32_buf, &fp16_bcast_buf, &ar_small, &ar_large, &ar_fp16, &int32_arena})
                             require(t->ensureOnDevice(device, stream), "device tensor upload failed");
                         require(gpu.synchronizeStreamChecked(stream), "initial upload sync failed");
 
                         auto *fp32_dev = static_cast<float *>(fp32_buf.gpu_data_ptr());
+                        auto *fp16_bcast_dev = static_cast<float *>(fp16_bcast_buf.gpu_data_ptr());
                         auto *int32_dev = static_cast<std::int32_t *>(int32_arena.gpu_data_ptr());
 
                         // Build the 4 packed sideband schemas (Condition with legal pos==len alias,
@@ -313,6 +426,21 @@ namespace
                                             "interleaved large allreduce failed");
                                 }
                             }
+                            for (std::size_t s = 0; s < fp16_bcast_slices.size(); ++s)
+                            {
+                                const auto &sl = fp16_bcast_slices[s];
+                                require(tp->broadcastFP32ViaFP16OnStream(
+                                            fp16_bcast_dev + sl.offset_words, fp16_bcast_dev + sl.offset_words,
+                                            sl.words, sl.root, participant, stream, sl.label),
+                                        "captured FP32-via-FP16 broadcast failed");
+                                if (s + 1u == fp16_bcast_slices.size())
+                                {
+                                    require(tp->allreduceOnStream(
+                                                &ar_fp16, "interleaved_fp16_ar_after_pf512_bcast",
+                                                kAllreduceLargeWords, stream, "fp16"),
+                                            "interleaved FP16 allreduce failed");
+                                }
+                            }
                             require(tp->broadcastRawOnStream(
                                         int32_dev + kInt32SingleOffset, int32_dev + kInt32SingleOffset,
                                         kInt32SingleWords, CollectiveDataType::INT32,
@@ -338,11 +466,15 @@ namespace
                         std::vector<std::uint32_t> fp32_host(fp32_total_words);
                         std::vector<std::uint32_t> fp32_out(fp32_total_words);
                         std::vector<std::uint32_t> fp32_expected(fp32_total_words);
+                        std::vector<std::uint32_t> fp16_bcast_host(fp16_bcast_total_words);
+                        std::vector<std::uint32_t> fp16_bcast_out(fp16_bcast_total_words);
+                        std::vector<std::uint32_t> fp16_bcast_expected(fp16_bcast_total_words);
                         std::vector<std::uint32_t> int32_host(kInt32ArenaWords);
                         std::vector<std::uint32_t> int32_out(kInt32ArenaWords);
                         std::vector<std::uint32_t> int32_expected(kInt32ArenaWords);
                         std::vector<float> ar_small_host(kAllreduceSmallWords), ar_small_out(kAllreduceSmallWords);
                         std::vector<float> ar_large_host(kAllreduceLargeWords), ar_large_out(kAllreduceLargeWords);
+                        std::vector<float> ar_fp16_host(kAllreduceLargeWords), ar_fp16_out(kAllreduceLargeWords);
 
                         for (int replay = 1; replay <= kReplays; ++replay)
                         {
@@ -361,6 +493,27 @@ namespace
                                     fp32_expected[sl.offset_words + i] = expected_bits;
                                     if (participant == sl.root)
                                         fp32_host[sl.offset_words + i] = expected_bits;
+                                }
+                            }
+
+                            for (std::size_t i = 0; i < fp16_bcast_total_words; ++i)
+                            {
+                                fp16_bcast_host[i] = poisonWord(replay + 50, participant, i);
+                                fp16_bcast_expected[i] = fp16_bcast_host[i];
+                            }
+                            for (std::size_t s = 0; s < fp16_bcast_slices.size(); ++s)
+                            {
+                                const auto &sl = fp16_bcast_slices[s];
+                                const bool shared_row0_case = (s == 2u || s == 6u || s == 7u || s == 9u);
+                                for (std::size_t i = 0; i < sl.words; ++i)
+                                {
+                                    const std::size_t seed_slot = (shared_row0_case && i < kBatchInvariantRowWidth) ? 999u : (200u + s);
+                                    const float val = recordedActivationValue(replay, seed_slot, i);
+                                    std::uint32_t raw_bits = 0u;
+                                    std::memcpy(&raw_bits, &val, sizeof(raw_bits));
+                                    fp16_bcast_expected[sl.offset_words + i] = fp32ViaFp16Bits(val);
+                                    if (participant == sl.root)
+                                        fp16_bcast_host[sl.offset_words + i] = raw_bits;
                                 }
                             }
 
@@ -393,12 +546,19 @@ namespace
                                 ar_small_host[i] = static_cast<float>((participant + 1) * replay) +
                                     static_cast<float>((i % 31u) + 1u) * 0.25f;
                             for (std::size_t i = 0; i < kAllreduceLargeWords; ++i)
+                            {
                                 ar_large_host[i] = static_cast<float>((participant + 1) * replay) -
                                     static_cast<float>((i % 19u) + 1u) * 0.125f;
+                                ar_fp16_host[i] = static_cast<float>((participant + 1) * (replay & 7)) +
+                                    static_cast<float>((i % 15u) + 1u) * 0.25f;
+                            }
 
                             require(backend->hostToDeviceOnStream(fp32_dev, fp32_host.data(),
                                         fp32_total_words * sizeof(std::uint32_t), participant, stream),
                                     "fp32 upload failed");
+                            require(backend->hostToDeviceOnStream(fp16_bcast_dev, fp16_bcast_host.data(),
+                                        fp16_bcast_total_words * sizeof(std::uint32_t), participant, stream),
+                                    "fp16_bcast upload failed");
                             require(backend->hostToDeviceOnStream(int32_dev, int32_host.data(),
                                         kInt32ArenaWords * sizeof(std::uint32_t), participant, stream),
                                     "int32 upload failed");
@@ -408,6 +568,9 @@ namespace
                             require(backend->hostToDeviceOnStream(ar_large.gpu_data_ptr(), ar_large_host.data(),
                                         kAllreduceLargeWords * sizeof(float), participant, stream),
                                     "ar_large upload failed");
+                            require(backend->hostToDeviceOnStream(ar_fp16.gpu_data_ptr(), ar_fp16_host.data(),
+                                        kAllreduceLargeWords * sizeof(float), participant, stream),
+                                    "ar_fp16 upload failed");
                             require(gpu.synchronizeStreamChecked(stream), "replay upload sync failed");
 
                             rendezvous.arrive_and_wait();
@@ -415,6 +578,9 @@ namespace
                             require(backend->deviceToHostOnStream(fp32_out.data(), fp32_dev,
                                         fp32_total_words * sizeof(std::uint32_t), participant, stream),
                                     "fp32 download failed");
+                            require(backend->deviceToHostOnStream(fp16_bcast_out.data(), fp16_bcast_dev,
+                                        fp16_bcast_total_words * sizeof(std::uint32_t), participant, stream),
+                                    "fp16_bcast download failed");
                             require(backend->deviceToHostOnStream(int32_out.data(), int32_dev,
                                         kInt32ArenaWords * sizeof(std::uint32_t), participant, stream),
                                     "int32 download failed");
@@ -424,6 +590,9 @@ namespace
                             require(backend->deviceToHostOnStream(ar_large_out.data(), ar_large.gpu_data_ptr(),
                                         kAllreduceLargeWords * sizeof(float), participant, stream),
                                     "ar_large download failed");
+                            require(backend->deviceToHostOnStream(ar_fp16_out.data(), ar_fp16.gpu_data_ptr(),
+                                        kAllreduceLargeWords * sizeof(float), participant, stream),
+                                    "ar_fp16 download failed");
                             require(gpu.synchronizeStreamChecked(stream), "replay download sync failed");
 
                             if (std::memcmp(fp32_out.data(), fp32_expected.data(),
@@ -440,6 +609,36 @@ namespace
                                             " got=" + std::to_string(fp32_out[i]) +
                                             " expected=" + std::to_string(fp32_expected[i]));
                                     }
+                                }
+                            }
+                            if (std::memcmp(fp16_bcast_out.data(), fp16_bcast_expected.data(),
+                                            fp16_bcast_total_words * sizeof(std::uint32_t)) != 0)
+                            {
+                                for (std::size_t i = 0; i < fp16_bcast_total_words; ++i)
+                                {
+                                    if (fp16_bcast_out[i] != fp16_bcast_expected[i])
+                                    {
+                                        throw std::runtime_error(
+                                            "FP32-via-FP16 broadcast bit mismatch replay=" + std::to_string(replay) +
+                                            " rank=" + std::to_string(participant) +
+                                            " word=" + std::to_string(i) +
+                                            " got=" + std::to_string(fp16_bcast_out[i]) +
+                                            " expected=" + std::to_string(fp16_bcast_expected[i]));
+                                    }
+                                }
+                            }
+                            // Batch-invariance check: M=1, M=8, M=16, and M=512 row 0 MUST be bit-identical on every rank.
+                            const std::uint32_t *const row0_m1 = fp16_bcast_out.data() + fp16_bcast_slices[2].offset_words;
+                            for (const std::size_t idx : std::array<std::size_t, 3>{6u, 7u, 9u})
+                            {
+                                const std::uint32_t *const row0_other =
+                                    fp16_bcast_out.data() + fp16_bcast_slices[idx].offset_words;
+                                if (std::memcmp(row0_m1, row0_other, kBatchInvariantRowWidth * sizeof(std::uint32_t)) != 0)
+                                {
+                                    throw std::runtime_error(
+                                        "FP32-via-FP16 broadcast batch-invariance violation replay=" + std::to_string(replay) +
+                                        " rank=" + std::to_string(participant) +
+                                        " slice=" + std::string(fp16_bcast_slices[idx].label));
                                 }
                             }
                             if (std::memcmp(int32_out.data(), int32_expected.data(),
@@ -475,6 +674,15 @@ namespace
                                         static_cast<float>((i % 19u) + 1u) * 0.125f;
                                 if (std::memcmp(&ar_large_out[i], &expected_sum, sizeof(float)) != 0)
                                     throw std::runtime_error("Interleaved Bulk128 allreduce bit mismatch");
+                            }
+                            for (std::size_t i = 0; i < kAllreduceLargeWords; ++i)
+                            {
+                                float expected_sum = 0.0f;
+                                for (int r = 0; r < degree; ++r)
+                                    expected_sum += static_cast<float>((r + 1) * (replay & 7)) +
+                                        static_cast<float>((i % 15u) + 1u) * 0.25f;
+                                if (std::memcmp(&ar_fp16_out[i], &expected_sum, sizeof(float)) != 0)
+                                    throw std::runtime_error("Interleaved FP16 allreduce after PF_512 broadcast bit mismatch");
                             }
                         }
                     });

@@ -4465,6 +4465,8 @@ namespace llaminar2
                             config_.tp_device_idx;
                         broadcast_params.stage_name =
                             prefix + "moe_canonical_routes_broadcast";
+                        broadcast_params.precision =
+                            config_.getAllreducePrecision();
                         broadcast_params.tensor_buffer_id =
                             buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
                         const std::string broadcast_name =

@@ -781,6 +781,7 @@ TEST_F(Test__LocalTPContext, RCCLCoordinatorBindsActualCurrentDeviceWithoutShado
     ASSERT_FALSE(source.empty());
     for (const char *method : {"allreduceSingleDeviceOnStream", "reduceSingleDeviceOnStream",
                               "allgatherSingleDeviceOnStream", "broadcastSingleDeviceOnStream",
+                              "broadcastFP32ViaFP16SingleDeviceOnStream",
                               "groupedP2PSingleDeviceOnStream"})
     {
         SCOPED_TRACE(method);
@@ -1399,6 +1400,7 @@ public:
     std::atomic<int> allreduce_on_stream_call_count{0};
     std::atomic<int> reduce_on_stream_call_count{0};
     std::atomic<int> broadcast_on_stream_call_count{0};
+    std::atomic<int> broadcast_fp16_on_stream_call_count{0};
     std::atomic<int> allgather_call_count{0};
     std::atomic<int> allgather_multi_call_count{0};
     std::atomic<int> allgather_on_stream_call_count{0};
@@ -1420,6 +1422,7 @@ public:
     bool supports_allreduce_on_stream = true;
     bool supports_reduce_on_stream = true;
     bool supports_broadcast_on_stream = true;
+    bool supports_fused_fp16_broadcast_on_stream = false;
     bool supports_allgather_on_stream = true;
     bool supports_graph_capture_tickets = false;
     bool supports_host_completion_tickets = false;
@@ -1842,6 +1845,30 @@ public:
     bool supportsBroadcastSingleDeviceOnStream() const override
     {
         return supports_broadcast_on_stream;
+    }
+
+    bool broadcastFP32ViaFP16SingleDeviceOnStream(
+        const void *send_buf,
+        void *recv_buf,
+        size_t count,
+        int root,
+        int device_idx,
+        void *stream) override
+    {
+        ++broadcast_fp16_on_stream_call_count;
+        last_broadcast_send_buffer = send_buf;
+        last_broadcast_recv_buffer = recv_buf;
+        last_broadcast_count = count;
+        last_dtype = CollectiveDataType::FLOAT16;
+        last_broadcast_root = root;
+        last_broadcast_device_idx = device_idx;
+        last_broadcast_stream = stream;
+        return supports_fused_fp16_broadcast_on_stream && !should_fail_allreduce;
+    }
+
+    bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept override
+    {
+        return supports_fused_fp16_broadcast_on_stream;
     }
 
     bool allgatherMulti(const std::vector<const void *> &send_bufs,
@@ -2467,6 +2494,27 @@ TEST_F(Test__LocalTPContext,
         << "Rooted reduction must not be emulated with allreduce";
     EXPECT_EQ(backend_raw->allgather_on_stream_call_count.load(), 0)
         << "Compact publication must use native broadcast, not allgather";
+
+    backend_raw->supports_fused_fp16_broadcast_on_stream = true;
+    EXPECT_TRUE(ctx->broadcastFP32ViaFP16OnStream(
+        &root_receive,
+        &broadcast_receive,
+        1310720u,
+        /*root_device_index=*/1,
+        /*device_index=*/0,
+        stream,
+        "moe_overlay_combined_broadcast"));
+    EXPECT_EQ(backend_raw->broadcast_fp16_on_stream_call_count.load(), 1);
+    EXPECT_EQ(backend_raw->broadcast_on_stream_call_count.load(), 1)
+        << "Fused FP32-via-FP16 broadcast must dispatch directly without scratch broadcast";
+    EXPECT_EQ(backend_raw->last_broadcast_count, 1310720u);
+    EXPECT_EQ(backend_raw->last_broadcast_root, 1);
+    EXPECT_EQ(backend_raw->last_broadcast_device_idx, 0);
+    EXPECT_EQ(backend_raw->last_broadcast_stream, stream);
+    EXPECT_THROW(
+        ctx->broadcastFP32ViaFP16OnStream(
+            &root_receive, &broadcast_receive, 19, 1, 0, nullptr, "null_stream_bcast_fp16"),
+        std::invalid_argument);
 }
 
 TEST_F(Test__LocalTPContext,

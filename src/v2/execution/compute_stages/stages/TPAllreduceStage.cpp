@@ -1098,6 +1098,28 @@ namespace llaminar2
 
     TPLocalRootedCollectiveStage::~TPLocalRootedCollectiveStage() = default;
 
+    bool TPLocalRootedCollectiveStage::broadcastUsesFP16Transport() const noexcept
+    {
+        if (params_.mapped_dense_publication_exchange ||
+            params_.operation != TPLocalRootedCollectiveOperation::Broadcast ||
+            !params_.device_id.is_gpu() ||
+            params_.dtype != CollectiveDataType::FLOAT32 ||
+            !params_.tensor ||
+            params_.tensor->native_type() != TensorType::FP32)
+        {
+            return false;
+        }
+        const std::string requested_precision =
+            params_.precision.empty()
+                ? debugEnv().allreduce_precision
+                : params_.precision;
+        return fp32SumUsesFP16Transport(
+            requested_precision,
+            params_.count,
+            params_.tensor->cols(),
+            debugEnv().allreduce_fp16_min_elements);
+    }
+
     TPLocalRootedCollectiveTensorRole
     TPLocalRootedCollectiveStage::tensorRole() const noexcept
     {
@@ -1260,6 +1282,7 @@ namespace llaminar2
         }
 
         bool success = false;
+        bool broadcast_modified_root = false;
         switch (params_.operation)
         {
         case TPLocalRootedCollectiveOperation::ReduceSum:
@@ -1275,16 +1298,37 @@ namespace llaminar2
                 params_.stage_name);
             break;
         case TPLocalRootedCollectiveOperation::Broadcast:
-            success = params_.tp_ctx->broadcastRawOnStream(
-                buffer,
-                buffer,
-                params_.count,
-                params_.dtype,
-                params_.root_device_index,
-                params_.participant_device_index,
-                stream,
-                params_.stage_name);
+        {
+            if (broadcastUsesFP16Transport())
+            {
+                success = params_.tp_ctx->broadcastFP32ViaFP16OnStream(
+                    buffer,
+                    buffer,
+                    params_.count,
+                    params_.root_device_index,
+                    params_.participant_device_index,
+                    stream,
+                    params_.stage_name);
+                if (success &&
+                    params_.participant_device_index == params_.root_device_index)
+                {
+                    broadcast_modified_root = true;
+                }
+            }
+            else
+            {
+                success = params_.tp_ctx->broadcastRawOnStream(
+                    buffer,
+                    buffer,
+                    params_.count,
+                    params_.dtype,
+                    params_.root_device_index,
+                    params_.participant_device_index,
+                    stream,
+                    params_.stage_name);
+            }
             break;
+        }
         }
 
         if (!success)
@@ -1340,7 +1384,8 @@ namespace llaminar2
         const auto role = tensorRole();
         if (role == TPLocalRootedCollectiveTensorRole::ReduceRootInOut ||
             role ==
-                TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput)
+                TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput ||
+            broadcast_modified_root)
         {
             execution.publish(params_.tensor);
         }
@@ -1405,8 +1450,17 @@ namespace llaminar2
                 requirements.addInout("tensor", shape, type);
                 break;
             case TPLocalRootedCollectiveTensorRole::ReduceContributorInput:
-            case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
                 requirements.addInput("tensor", shape, type);
+                break;
+            case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
+                if (broadcastUsesFP16Transport())
+                {
+                    requirements.addInout("tensor", shape, type);
+                }
+                else
+                {
+                    requirements.addInput("tensor", shape, type);
+                }
                 break;
             case TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput:
                 requirements.addOutput("tensor", shape, type);
@@ -1428,8 +1482,17 @@ namespace llaminar2
             contract.addPreallocatedInOut(*params_.tensor_buffer_id);
             break;
         case TPLocalRootedCollectiveTensorRole::ReduceContributorInput:
-        case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
             contract.addInput(*params_.tensor_buffer_id);
+            break;
+        case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
+            if (broadcastUsesFP16Transport())
+            {
+                contract.addPreallocatedInOut(*params_.tensor_buffer_id);
+            }
+            else
+            {
+                contract.addInput(*params_.tensor_buffer_id);
+            }
             break;
         case TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput:
             contract.addOutput(*params_.tensor_buffer_id);
@@ -1456,7 +1519,10 @@ namespace llaminar2
             if (role ==
                     TPLocalRootedCollectiveTensorRole::ReduceRootInOut ||
                 role ==
-                    TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput)
+                    TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput ||
+                (role ==
+                     TPLocalRootedCollectiveTensorRole::BroadcastRootInput &&
+                 broadcastUsesFP16Transport()))
             {
                 info.addOutput(
                     "tensor",
@@ -1561,8 +1627,9 @@ namespace llaminar2
                 "tp_rooted_collective_bom"))
             return;
 
-        const size_t element_bytes =
-            collectiveDataTypeBytesForStats(params_.dtype);
+        const size_t element_bytes = broadcastUsesFP16Transport()
+            ? sizeof(uint16_t)
+            : collectiveDataTypeBytesForStats(params_.dtype);
         const PerfStatsCollector::Tags tags{
             {"stage", params_.stage_name.empty()
                           ? "unnamed"

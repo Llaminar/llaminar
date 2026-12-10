@@ -2657,7 +2657,7 @@ namespace llaminar2
         if (rank_ordered_state_ == RankOrderedPreparationState::Ready &&
             rank_ordered_attachment_ &&
             (dtype == CollectiveDataType::FLOAT32 || dtype == CollectiveDataType::INT32) &&
-            count > 0 && count <= rankOrderedPushMaxElements &&
+            count > 0 &&
             (reinterpret_cast<std::uintptr_t>(send_buf) % alignof(std::uint32_t) == 0u) &&
             (reinterpret_cast<std::uintptr_t>(recv_buf) % alignof(std::uint32_t) == 0u))
         {
@@ -2697,6 +2697,72 @@ namespace llaminar2
         (void)recv_buf;
         (void)count;
         (void)dtype;
+        (void)root;
+        (void)device_idx;
+        (void)stream;
+        last_error_ = "NCCL not available";
+        return false;
+#endif
+    }
+
+    bool NCCLCoordinator::supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_NCCL
+        return initialized_.load() &&
+               rank_ordered_state_ == RankOrderedPreparationState::Ready &&
+               rank_ordered_attachment_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    bool NCCLCoordinator::broadcastFP32ViaFP16SingleDeviceOnStream(
+        const void *send_buf,
+        void *recv_buf,
+        size_t count,
+        int root,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_NCCL
+        if (!initialized_.load() ||
+            rank_ordered_state_ != RankOrderedPreparationState::Ready ||
+            !rank_ordered_attachment_ ||
+            device_idx < 0 || device_idx >= num_devices_ ||
+            root < 0 || root >= num_devices_ ||
+            !send_buf || !recv_buf || !stream || count == 0)
+        {
+            last_error_ = "CUDA fused FP32-via-FP16 broadcast invalid state or arguments";
+            return false;
+        }
+        const int ordinal = device_ordinals_[device_idx];
+        const auto binding = bindNativeDevice(ordinal,
+            [](int *observed) { return cudaGetDevice(observed); },
+            [](int selected) { return cudaSetDevice(selected); });
+        if (!binding.succeeded())
+        {
+            last_error_ = std::string(binding.step == NativeDeviceBindingStep::CurrentDeviceQuery
+                ? "cudaGetDevice failed: " : "cudaSetDevice failed: ") +
+                cudaGetErrorString(static_cast<cudaError_t>(binding.native_status));
+            return false;
+        }
+        const bool accepted = launchCUDAPeerPushBroadcastFP32ViaFP16(
+            rank_ordered_attachment_->storage.at(device_idx)->binding(),
+            static_cast<const float *>(send_buf),
+            static_cast<float *>(recv_buf),
+            root,
+            count,
+            static_cast<cudaStream_t>(stream));
+        if (!accepted)
+        {
+            last_error_ = "CUDA fused FP32-via-FP16 peer-push broadcast enqueue failed";
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf;
+        (void)recv_buf;
+        (void)count;
         (void)root;
         (void)device_idx;
         (void)stream;
@@ -2956,7 +3022,7 @@ namespace llaminar2
         if (rank_ordered_state_ == RankOrderedPreparationState::Ready &&
             rank_ordered_attachment_ &&
             (dtype == CollectiveDataType::FLOAT32 || dtype == CollectiveDataType::INT32) &&
-            count > 0 && count <= rankOrderedPushMaxElements)
+            count > 0)
         {
             bool aligned_ok = true;
             for (int i = 0; i < num_devices_; ++i)

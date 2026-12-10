@@ -345,6 +345,14 @@ namespace llaminar2
                                            int device_idx,
                                            void *stream);
 
+        bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept;
+        bool broadcastFP32ViaFP16SingleDeviceOnStream(const void *send_buf,
+                                                      void *recv_buf,
+                                                      size_t count,
+                                                      int root,
+                                                      int device_idx,
+                                                      void *stream);
+
         /**
          * @brief Reduce one participant's device buffer to a fixed root on the
          *        caller's explicit CUDA stream.

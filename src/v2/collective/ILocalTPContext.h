@@ -455,6 +455,33 @@ namespace llaminar2
         }
 
         /**
+         * @brief Broadcast an FP32 activation buffer over FP16 transport on an explicit stream.
+         *
+         * Applies identical per-element RN rounding `FP32 -> FP16 -> FP32` to @p local_recv
+         * on BOTH root (even in-place) and non-root participants so every participant observes
+         * bit-identical outputs and row-level batch invariance across M=1..512+. Directly
+         * graph-capturable with zero host sync or allocation.
+         */
+        virtual bool broadcastFP32ViaFP16OnStream(
+            const void *root_send,
+            void *local_recv,
+            size_t count,
+            int root_device_index,
+            int device_index,
+            void *producer_stream,
+            const std::string &stage_name)
+        {
+            (void)root_send;
+            (void)local_recv;
+            (void)count;
+            (void)root_device_index;
+            (void)device_index;
+            (void)producer_stream;
+            (void)stage_name;
+            return false;
+        }
+
+        /**
          * @brief Execute graph-visible grouped send/recv operations on one participant.
          *
          * This is the directed counterpart to allgatherRawOnStream() for

@@ -3487,6 +3487,171 @@ namespace llaminar2
         return true;
     }
 
+    bool LocalTPContext::broadcastFP32ViaFP16OnStream(
+        const void *root_send,
+        void *local_recv,
+        size_t count,
+        int root_device_index,
+        int device_index,
+        void *producer_stream,
+        const std::string &stage_name)
+    {
+        if (!root_send || !local_recv || count == 0)
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: invalid buffer/count"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            return false;
+        }
+        if (!producer_stream)
+        {
+            throw std::invalid_argument(
+                "LocalTPContext::broadcastFP32ViaFP16OnStream requires a non-null GPU stream");
+        }
+        if (device_index < 0 || device_index >= degree() ||
+            root_device_index < 0 || root_device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: invalid participant/root"
+                      << " device_index=" << device_index
+                      << " root_device_index=" << root_device_index
+                      << " degree=" << degree()
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            return false;
+        }
+        if (degree() <= 1 || !backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL &&
+             backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess() ||
+            !backend_impl_->supportsBroadcastSingleDeviceOnStream())
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: homogeneous native broadcast is unavailable"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                      << " backend=" << collectiveBackendTypeToString(backend_)
+                      << " degree=" << degree());
+            return false;
+        }
+
+        if (backend_impl_->supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() &&
+            (reinterpret_cast<std::uintptr_t>(root_send) % alignof(float) == 0u) &&
+            (reinterpret_cast<std::uintptr_t>(local_recv) % alignof(float) == 0u))
+        {
+            if (!backend_impl_->broadcastFP32ViaFP16SingleDeviceOnStream(
+                    root_send,
+                    local_recv,
+                    count,
+                    root_device_index,
+                    device_index,
+                    producer_stream))
+            {
+                LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: fused peer-push broadcast failed"
+                          << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                          << " backend_error=" << backend_impl_->lastError());
+                requestAbort();
+                return false;
+            }
+            recordLocalTPRuntimeRawRootedCollective(
+                device_group_,
+                backend_,
+                devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+                stage_name,
+                static_cast<size_t>(degree()),
+                device_index,
+                root_device_index,
+                count,
+                CollectiveDataType::FLOAT16,
+                "broadcast_fp32_via_fp16_peer_push",
+                isGraphCaptureActive());
+            return true;
+        }
+
+        // Non-P2P GPU path: borrow pre-admitted FP16 transport scratch and apply
+        // identical FP32 -> FP16 -> FP32 rounding on BOTH root and non-root ranks.
+        void *const fp16_buf = requireReservedFp16Scratch(
+            device_index,
+            count,
+            stage_name,
+            "LocalTPContext::broadcastFP32ViaFP16OnStream");
+        const int ordinal = devices_[static_cast<size_t>(device_index)].device_ordinal;
+        if (device_index == root_device_index)
+        {
+            bool cast_ok = false;
+#ifdef HAVE_CUDA
+            if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::CUDA)
+            {
+                cast_ok = (cudaCastFP32ToFP16(
+                    static_cast<const float *>(root_send), fp16_buf,
+                    count, ordinal, static_cast<cudaStream_t>(producer_stream)) == 0);
+            }
+#endif
+#ifdef HAVE_ROCM
+            if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::ROCm)
+            {
+                cast_ok = (rocmCastFP32ToFP16(
+                    static_cast<const float *>(root_send), fp16_buf,
+                    count, ordinal, producer_stream) == 0);
+            }
+#endif
+            if (!cast_ok)
+            {
+                LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: FP32->FP16 cast failed"
+                          << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+                requestAbort();
+                return false;
+            }
+        }
+        if (!backend_impl_->broadcastSingleDeviceOnStream(
+                fp16_buf,
+                fp16_buf,
+                count,
+                CollectiveDataType::FLOAT16,
+                root_device_index,
+                device_index,
+                producer_stream))
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: native FP16 broadcast failed"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                      << " backend_error=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        bool back_ok = false;
+#ifdef HAVE_CUDA
+        if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::CUDA)
+        {
+            back_ok = (cudaCastFP16ToFP32(
+                fp16_buf, static_cast<float *>(local_recv),
+                count, ordinal, static_cast<cudaStream_t>(producer_stream)) == 0);
+        }
+#endif
+#ifdef HAVE_ROCM
+        if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::ROCm)
+        {
+            back_ok = (rocmCastFP16ToFP32(
+                fp16_buf, static_cast<float *>(local_recv),
+                count, ordinal, producer_stream) == 0);
+        }
+#endif
+        if (!back_ok)
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: FP16->FP32 cast failed"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            requestAbort();
+            return false;
+        }
+        recordLocalTPRuntimeRawRootedCollective(
+            device_group_,
+            backend_,
+            devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+            stage_name,
+            static_cast<size_t>(degree()),
+            device_index,
+            root_device_index,
+            count,
+            CollectiveDataType::FLOAT16,
+            "broadcast_fp32_via_fp16_scratch",
+            isGraphCaptureActive());
+        return true;
+    }
+
     bool LocalTPContext::allgatherRawOnStream(
         const void *local_send,
         void *full_recv,

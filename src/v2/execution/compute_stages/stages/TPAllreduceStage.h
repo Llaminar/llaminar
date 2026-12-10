@@ -420,6 +420,15 @@ namespace llaminar2
             int root_device_index = 0;
             int participant_device_index = -1;
             std::string stage_name;
+            /**
+             * @brief Optional transport precision override for GPU FP32 rooted broadcasts.
+             *
+             * Empty string resolves Llaminar's canonical global collective precision policy
+             * (`AllreducePrecisionPolicy.h`, defaulting to `"fp16"`). Explicit `"fp32"`
+             * selects lossless 0-ULP FP32 transport. Ignored for non-FP32 (e.g. INT32)
+             * and ReduceSum operations.
+             */
+            std::string precision;
             std::optional<BufferId> tensor_buffer_id;
             /**
              * @brief Explicit no-P2P dense publication authority.
@@ -493,6 +502,7 @@ namespace llaminar2
         [[nodiscard]] const Params &params() const { return params_; }
 
     private:
+        [[nodiscard]] bool broadcastUsesFP16Transport() const noexcept;
         void recordBillOfMaterials() const;
 
         Params params_;

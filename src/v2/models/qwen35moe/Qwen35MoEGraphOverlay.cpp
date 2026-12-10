@@ -4245,6 +4245,8 @@ namespace llaminar2
                         broadcast_params.stage_name =
                             prefix +
                             "moe_overlay_continuation_broadcast";
+                        broadcast_params.precision =
+                            config_.getAllreducePrecision();
                         broadcast_params.tensor_buffer_id =
                             buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
                         if (shouldUseMoEOverlayMappedDensePublication(
@@ -4979,6 +4981,7 @@ namespace llaminar2
                     config_.tp_device_idx;
                 broadcast_params.stage_name =
                     prefix + "moe_canonical_publication_broadcast";
+                broadcast_params.precision = config_.getAllreducePrecision();
                 broadcast_params.tensor_buffer_id =
                     buffers.idFor(BufferId::ATTN_PROJ);
 
@@ -5396,6 +5399,8 @@ namespace llaminar2
                         config_.tp_device_idx;
                     broadcast_params.stage_name =
                         prefix + "moe_overlay_combined_broadcast";
+                    broadcast_params.precision =
+                        config_.getAllreducePrecision();
                     broadcast_params.tensor_buffer_id =
                         buffers.idFor(BufferId::ATTN_PROJ);
                     if (shouldUseMoEOverlayMappedDensePublication(

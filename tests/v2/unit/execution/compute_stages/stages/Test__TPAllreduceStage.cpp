@@ -200,6 +200,7 @@ TEST_F(Test__TPAllreduceStage,
     {
         TPLocalRootedCollectiveOperation operation;
         int participant;
+        const char *precision;
         TPLocalRootedCollectiveTensorRole tensor_role;
         BufferRole buffer_role;
         size_t input_count;
@@ -210,6 +211,7 @@ TEST_F(Test__TPAllreduceStage,
     constexpr ExpectedRole cases[] = {
         {.operation = TPLocalRootedCollectiveOperation::ReduceSum,
          .participant = 1,
+         .precision = "",
          .tensor_role =
              TPLocalRootedCollectiveTensorRole::ReduceRootInOut,
          .buffer_role = BufferRole::INOUT,
@@ -218,6 +220,7 @@ TEST_F(Test__TPAllreduceStage,
          .inout_count = 1},
         {.operation = TPLocalRootedCollectiveOperation::ReduceSum,
          .participant = 0,
+         .precision = "",
          .tensor_role =
              TPLocalRootedCollectiveTensorRole::ReduceContributorInput,
          .buffer_role = BufferRole::INPUT,
@@ -226,6 +229,7 @@ TEST_F(Test__TPAllreduceStage,
          .inout_count = 0},
         {.operation = TPLocalRootedCollectiveOperation::Broadcast,
          .participant = 1,
+         .precision = "fp32",
          .tensor_role =
              TPLocalRootedCollectiveTensorRole::BroadcastRootInput,
          .buffer_role = BufferRole::INPUT,
@@ -233,7 +237,17 @@ TEST_F(Test__TPAllreduceStage,
          .output_count = 0,
          .inout_count = 0},
         {.operation = TPLocalRootedCollectiveOperation::Broadcast,
+         .participant = 1,
+         .precision = "",
+         .tensor_role =
+             TPLocalRootedCollectiveTensorRole::BroadcastRootInput,
+         .buffer_role = BufferRole::INOUT,
+         .input_count = 0,
+         .output_count = 0,
+         .inout_count = 1},
+        {.operation = TPLocalRootedCollectiveOperation::Broadcast,
          .participant = 0,
+         .precision = "",
          .tensor_role =
              TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput,
          .buffer_role = BufferRole::OUTPUT,
@@ -246,7 +260,8 @@ TEST_F(Test__TPAllreduceStage,
     {
         SCOPED_TRACE(
             std::string(toString(expected.operation)) + "/participant=" +
-            std::to_string(expected.participant));
+            std::to_string(expected.participant) + "/precision=" +
+            expected.precision);
 
         TPLocalRootedCollectiveStage::Params params;
         params.device_id = DeviceId::cuda(expected.participant);
@@ -258,6 +273,7 @@ TEST_F(Test__TPAllreduceStage,
         params.root_device_index = 1;
         params.participant_device_index = expected.participant;
         params.stage_name = "canonical_routes_rooted_collective";
+        params.precision = expected.precision;
         params.tensor_buffer_id =
             BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS;
 

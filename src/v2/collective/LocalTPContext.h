@@ -151,6 +151,14 @@ namespace llaminar2
             int device_index,
             void *producer_stream,
             const std::string &stage_name) override;
+        bool broadcastFP32ViaFP16OnStream(
+            const void *root_send,
+            void *local_recv,
+            size_t count,
+            int root_device_index,
+            int device_index,
+            void *producer_stream,
+            const std::string &stage_name) override;
         bool groupedP2PRawOnStream(
             const std::vector<CollectiveP2POp> &ops,
             int device_index,
