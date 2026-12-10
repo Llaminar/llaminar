@@ -1688,11 +1688,29 @@ namespace llaminar2
         // Sampling history is a participant-local graph input, not a model row
         // or a new distributed controller. The existing dispatch owns each exact
         // device worker and leaves the prior main-logit publication untouched.
-        return dispatchLocalTPMTPMainCondition("publishMTPDirectTokenHistory",
+        const bool published = dispatchLocalTPMTPMainCondition("publishMTPDirectTokenHistory",
             LocalTPConditionEffect::PublishInput,
             [target_sample_slot, disposition](IInferenceRunner &child, size_t) {
                 return child.publishMTPDirectTokenHistory(target_sample_slot, disposition);
             });
+        if (!published)
+            return false;
+        if (disposition == MTPDirectTokenHistoryDisposition::NewlyEmitted &&
+            device_runners_[0] &&
+            device_runners_[0]->deviceResidentLogicalSequenceState().coversRequest(0))
+        {
+            std::string adoption_error;
+            if (!adoptMirroredLocalTPResidentLogicalStateMailboxes(
+                    /*expected_request_count=*/1,
+                    "direct_token_history_publication",
+                    &adoption_error))
+            {
+                LOG_ERROR("[RankOrchestrator] Direct MTP history publication could not adopt participant mailboxes: "
+                          << adoption_error);
+                return false;
+            }
+        }
+        return true;
     }
 
     bool RankOrchestrator::publishForcedDeviceResidentConditionToken(

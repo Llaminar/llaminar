@@ -421,6 +421,12 @@ TEST(Test__MoEOverlayCollectiveWorkspace,
     EXPECT_EQ(source.find("MPI_Wait("), std::string::npos);
     EXPECT_NE(source.find("config_.mpi_ctx->test("), std::string::npos);
     EXPECT_NE(source.find("control_tickets"), std::string::npos);
+    EXPECT_NE(source.find("class AdaptivePollBackoff"), std::string::npos);
+    EXPECT_NE(source.find("poll_backoff.pause()"), std::string::npos);
+    // Only AdaptivePollBackoff::pause() may yield after its bounded spin window.
+    const size_t first_yield = source.find("std::this_thread::yield()");
+    ASSERT_NE(first_yield, std::string::npos);
+    EXPECT_EQ(source.find("std::this_thread::yield()", first_yield + 1u), std::string::npos);
 }
 
 TEST(Test__MoEOverlayCollectiveWorkspace, EnsureCapacityAndResetReuseStoragePointers)

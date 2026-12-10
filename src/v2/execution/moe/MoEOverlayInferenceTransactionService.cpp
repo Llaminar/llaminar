@@ -21,9 +21,15 @@
 #include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <thread>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace llaminar2
 {
@@ -33,6 +39,48 @@ namespace llaminar2
         constexpr int kInferenceTransactionTicketTag = 32742;
         /** Separate direction/tag prevents a scheduler ticket matching a receipt. */
         constexpr int kInferenceTransactionCompletionTag = 32743;
+
+        /**
+         * @brief Bounded pause-then-yield backoff for active MPI/fence poll loops.
+         *
+         * Active cross-NUMA pipeline transactions often complete within a few
+         * microseconds. Spinning with a short bounded CPU pause window absorbs
+         * that round-trip without immediate sched_yield descheduling jitter,
+         * then yields cleanly when a wait extends beyond the hot window so
+         * idle or long-running phases do not burn CPU.
+         */
+        class AdaptivePollBackoff
+        {
+        public:
+            static constexpr std::uint32_t kHotSpinIterations = 128u;
+
+            void reset() noexcept { empty_polls_ = 0u; }
+
+            void pause() noexcept
+            {
+                if (empty_polls_ < kHotSpinIterations)
+                {
+                    ++empty_polls_;
+                    cpuRelax();
+                    return;
+                }
+                std::this_thread::yield();
+            }
+
+        private:
+            static void cpuRelax() noexcept
+            {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                asm volatile("yield" ::: "memory");
+#else
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+            }
+
+            std::uint32_t empty_polls_ = 0u;
+        };
 
         /** @brief Observe exact graph retirement on each endpoint, independently of numerical traffic. */
         void recordGraphCompletion(
@@ -679,6 +727,7 @@ namespace llaminar2
         const auto begin = std::chrono::steady_clock::now();
         const auto deadline = begin + std::chrono::milliseconds(
             collective_timeout_policy::effectiveCollectTimeoutMs(0));
+        AdaptivePollBackoff poll_backoff;
         while (true)
         {
             const auto progress = tryAwaitCompletion(ticket, error);
@@ -691,7 +740,7 @@ namespace llaminar2
             }
             if (std::chrono::steady_clock::now() >= deadline)
                 return fail("Timed out awaiting exact follower graph completion", error);
-            std::this_thread::yield();
+            poll_backoff.pause();
         }
     }
 
@@ -817,6 +866,7 @@ namespace llaminar2
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
             collective_timeout_policy::effectiveCollectTimeoutMs(0));
+        AdaptivePollBackoff poll_backoff;
         while (true)
         {
             auto result = tryReceive();
@@ -826,7 +876,7 @@ namespace llaminar2
                 result.error = "Timed out receiving an inference transaction ticket";
                 return result;
             }
-            std::this_thread::yield();
+            poll_backoff.pause();
         }
     }
 
@@ -3291,6 +3341,7 @@ namespace llaminar2
         {
             if (entry.scope) entry.scope->discard();
             if (entry.submission_progress == MoEOverlayInferenceCompletionFenceProgress::Ready) continue;
+            AdaptivePollBackoff poll_backoff;
             while (true)
             {
                 std::string error;
@@ -3302,7 +3353,7 @@ namespace llaminar2
                     LOG_ERROR("Follower teardown cannot prove retained native producer terminal: " << error);
                     std::terminate();
                 }
-                std::this_thread::yield();
+                poll_backoff.pause();
             }
         }
     }
@@ -3481,6 +3532,7 @@ namespace llaminar2
         };
         auto progress_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
             collective_timeout_policy::effectiveCollectTimeoutMs(0));
+        AdaptivePollBackoff poll_backoff;
         while (true)
         {
             while (!pending.empty())
@@ -3497,6 +3549,7 @@ namespace llaminar2
                     return result;
                 }
                 pending.erase(pending.begin());
+                poll_backoff.reset();
                 progress_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
                     collective_timeout_policy::effectiveCollectTimeoutMs(0));
             }
@@ -3510,9 +3563,10 @@ namespace llaminar2
                     result.error = received.error.empty() ? "Timed out progressing follower transaction events/tickets" : received.error;
                     return result;
                 }
-                std::this_thread::yield();
+                poll_backoff.pause();
                 continue;
             }
+            poll_backoff.reset();
             progress_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
                 collective_timeout_policy::effectiveCollectTimeoutMs(0));
 

@@ -4785,6 +4785,32 @@ namespace llaminar2
             !publishPreparedArenaGraphInput(BufferId::MTP_GREEDY_PENALTY_POLICY,
                 mtp_greedy_penalty_policy_dev_, source.stream, state_.device_id, "direct_mtp_output_history"))
             return fail("exact sample/history event edge or retained executable submission failed");
+        // Preserve canonical target slot zero and publish the matching
+        // device-resident logical condition mailbox on the same producer stream
+        // so budget-one MTP emissions can defer shifted/main state advance
+        // through an AlreadyEmitted resident continuation without host shadows.
+        ready.verifier_consumer_pending = true;
+        if (device_resident_logical_sequence_state_storage_.validFor(1) &&
+            state_.kv_cache &&
+            state_.kv_cache->supportsDeviceResidentSequenceStatePublication())
+        {
+            if (!state_.mtp_kv_caches.empty() &&
+                state_.mtp_kv_caches[0] &&
+                !currentDeviceResidentMTPTransactionLease().valid() &&
+                !recordDeviceResidentMTPTransactionMutation(
+                    /*request_count=*/1,
+                    source.stream,
+                    "direct_mtp_history_transaction_admission"))
+            {
+                return fail("direct MTP history publication could not admit the request-scoped MTP transaction lease");
+            }
+            const int32_t *live_position =
+                state_.kv_cache->deviceSequenceCachedTokenCountPtr(/*seq_idx=*/0);
+            if (!live_position ||
+                !publishDeviceResidentLogicalSequenceStateFromTargetSample(
+                    target_sample_slot, live_position))
+                return fail("direct MTP history publication could not publish the device-resident logical condition");
+        }
         PerfStatsCollector::addCounter("mtp", "direct_token_history_publications", 1.0,
             "decode", state_.device_id.toString(), {{"target_slot", "0"}, {"source", "resident_sample"}});
         return true;

@@ -4881,10 +4881,24 @@ namespace
             }
             if (disposition != MTPDirectTokenHistoryDisposition::NewlyEmitted)
                 return false;
-            mtp_force_device_operations_.emplace_back(MTPForceDeviceOperation::HistoryNewlyEmitted,
-                device_target_sample_tokens_[static_cast<size_t>(target_sample_slot)]);
-            direct_history_tokens_.push_back(
-                device_target_sample_tokens_[static_cast<size_t>(target_sample_slot)]);
+            const int32_t emitted_token =
+                device_target_sample_tokens_[static_cast<size_t>(target_sample_slot)];
+            mtp_force_device_operations_.emplace_back(
+                MTPForceDeviceOperation::HistoryNewlyEmitted,
+                emitted_token);
+            direct_history_tokens_.push_back(emitted_token);
+            if (primary_device_.is_gpu())
+            {
+                resident_target_positions_[0] = position_;
+                resident_target_sequence_lengths_[0] = position_;
+                resident_accepted_state_counts_[0] = 0;
+                resident_next_condition_tokens_[0] = emitted_token;
+                resident_all_drafts_accepted_flags_[0] = 0;
+                resident_stopped_flags_[0] = 0;
+                resident_publication_ok_flags_[0] = 1;
+                resident_logical_state_request_count_ = 1;
+                resident_logical_state_valid_ = true;
+            }
             return true;
         }
 
@@ -18172,6 +18186,15 @@ namespace
      * the main-model state advance and generated-history publication; the host
      * scalar exists only as the response observation.
      */
+    /**
+     * @brief GPU budget-one direct emit defers post-emit state advance until continuation.
+     *
+     * A single-token response after prefill (max_tokens=1) samples into the
+     * persistent target slot, publishes generated history and its resident
+     * logical condition on device, and returns with zero redundant shifted-MTP
+     * or M=1 main forwards. A subsequent budget-one continuation commits that
+     * carried device-resident condition once before sampling the next output.
+     */
     TEST_F(Test__PrefillDecodeTransition,
            MTPGpuBudgetClampDirectEmitUsesOneDeviceTargetSlotEndToEnd)
     {
@@ -18197,22 +18220,38 @@ namespace
         EXPECT_THAT(mock->directHistoryDispositions(),
                     ElementsAre(MTPDirectTokenHistoryDisposition::NewlyEmitted));
         EXPECT_EQ(mock->sampleMainLogitsToDeviceTargetSlotCount(), 1)
-            << "GPU direct emit must persist the sampled output token before "
-               "shifted-state publication.";
-        EXPECT_EQ(mock->deviceTargetShiftedCommitCount(), 1)
-            << "GPU shifted MTP publication must consume the persistent target slot.";
-        EXPECT_EQ(mock->targetSampleMainConditionAdvanceCount(), 1)
-            << "GPU main-state advance must consume the target token and its "
-               "logical position through one typed transaction.";
+            << "GPU direct emit must persist the sampled output token in target slot zero.";
+        EXPECT_EQ(mock->deviceTargetShiftedCommitCount(), 0)
+            << "max_tokens=1 direct emit must defer shifted-MTP commit.";
+        EXPECT_EQ(mock->residentLogicalStateShiftedCommitCount(), 0)
+            << "max_tokens=1 direct emit must defer shifted-MTP commit.";
+        EXPECT_EQ(mock->targetSampleMainConditionAdvanceCount(), 0)
+            << "max_tokens=1 direct emit must defer the post-emit M=1 main forward.";
         EXPECT_EQ(mock->forwardGroupedMTPVerifierWithDeviceTokenIdsCount(), 0)
             << "The generic token-only entry point is verifier-only.";
         EXPECT_EQ(mock->prepareMTPVerifierInputTokensDeviceFirstCount(), 0)
             << "Direct emit must not detour through verifier token staging.";
+        EXPECT_EQ(mock->forwardCallCount(), forward_count_after_prefill);
+
+        runner->setDecodeStepTokenBudget(1);
+        GenerationResult second = runner->decodeStep();
+        runner->setDecodeStepTokenBudget(0);
+
+        ASSERT_TRUE(second.success()) << second.error;
+        ASSERT_THAT(second.tokens, SizeIs(1));
+        EXPECT_EQ(mock->residentLogicalStateShiftedCommitCount(), 1)
+            << "Continuation must commit the carried device-resident condition once.";
+        EXPECT_EQ(mock->targetSampleMainConditionAdvanceCount(), 1)
+            << "Continuation must advance main state once for the carried condition.";
         EXPECT_EQ(mock->forwardCallCount(), forward_count_after_prefill + 1);
         EXPECT_THAT(mock->lastForwardTokens(),
                     ElementsAre(MockInferenceRunner::PREFILL_ARGMAX_TOKEN));
         EXPECT_THAT(mock->conditionForwardPurposes(), ElementsAre(
             MTPConditionForwardPurpose::CommittedSerialToken));
+        EXPECT_THAT(mock->directHistoryDispositions(), ElementsAre(
+            MTPDirectTokenHistoryDisposition::NewlyEmitted,
+            MTPDirectTokenHistoryDisposition::AlreadyPublished,
+            MTPDirectTokenHistoryDisposition::NewlyEmitted));
     }
 
     /** @brief Sampled stop outputs publish history even without a model row. */
@@ -18315,8 +18354,9 @@ namespace
                 EXPECT_EQ(mock->directHistoryTokens(), emitted)
                     << "Each bounded response must publish before the next call.";
             }
+            // Three budget-one responses defer the final post-emit advance,
+            // matching ordinary GPU generation's (N - 1) committed rows.
             EXPECT_THAT(mock->conditionForwardPurposes(), ElementsAre(
-                MTPConditionForwardPurpose::CommittedSerialToken,
                 MTPConditionForwardPurpose::CommittedSerialToken,
                 MTPConditionForwardPurpose::CommittedSerialToken));
             EXPECT_EQ(mock->forwardGroupedMTPVerifierWithDeviceTokenIdsCount(), 0);
@@ -18373,7 +18413,9 @@ namespace
                     ASSERT_EQ(step.tokens.size(), 1u);
                     ASSERT_FALSE(mock->capturedCheckpointRequests().empty());
                     const auto &request = mock->capturedCheckpointRequests().back();
-                    EXPECT_EQ(request.logical_cached_tokens, position);
+                    const int expected_cached =
+                        device.is_gpu() && position > 4080 ? position - 1 : position;
+                    EXPECT_EQ(request.logical_cached_tokens, expected_cached);
                     EXPECT_EQ(request.maximum_main_append_tokens, 1);
                     EXPECT_EQ(request.maximum_shifted_append_tokens, 1);
                     EXPECT_LE(request.logical_cached_tokens +
@@ -18538,28 +18580,49 @@ namespace
                   resident_publications_before)
             << "Grouped publication already owns canonical target slot zero; do not copy it again.";
         EXPECT_EQ(mock->residentLogicalStateShiftedCommitCount(),
-                  resident_commits_before + 1)
-            << "Shifted publication must consume the mailbox-owned token and position.";
+                  resident_commits_before)
+            << "Budget-one direct emit defers shifted publication until continuation.";
         EXPECT_EQ(mock->deviceTargetShiftedCommitCount(),
-                  device_target_commits_before)
-            << "Shifted publication already owns the exact mailbox token and "
-               "must not duplicate that work through the target slot.";
+                  device_target_commits_before);
         EXPECT_EQ(mock->targetSampleMainConditionAdvanceCount(),
-                  target_condition_advances_before + 1)
-            << "The resident continuation is itself the emitted condition; it "
-               "must enter the main graph exactly once.";
+                  target_condition_advances_before)
+            << "Budget-one direct emit defers the M=1 main advance until continuation.";
         EXPECT_EQ(mock->residentNextConditionTokenObservationCount(),
                   observations_before + 1)
             << "Only the compact terminal result may cross to the host.";
-        EXPECT_EQ(direct.tokens.front(),
-                  mock->lastResidentLogicalStateShiftedCommitToken());
         using Op = MockInferenceRunner::MTPForceDeviceOperation;
         using Observation = std::pair<Op, int32_t>;
         const int32_t token = direct.tokens.front();
-        const std::vector<Observation> expected{{Op::HistoryNewlyEmitted, token},
-            {Op::ResidentShiftedCommit, token}, {Op::TargetMainAdvance, token}};
         const auto &operations = mock->mtpForceDeviceOperations();
-        EXPECT_EQ(std::vector<Observation>(operations.begin() + operations_before, operations.end()), expected);
+        EXPECT_EQ(std::vector<Observation>(operations.begin() + operations_before, operations.end()),
+                  (std::vector<Observation>{{Op::HistoryNewlyEmitted, token}}));
+
+        const size_t operations_before_followup = operations.size();
+        runner->setDecodeStepTokenBudget(1);
+        GenerationResult followup = runner->decodeStep();
+        runner->setDecodeStepTokenBudget(0);
+        ASSERT_TRUE(followup.success()) << followup.error;
+        ASSERT_THAT(followup.tokens, SizeIs(1));
+        EXPECT_EQ(mock->residentLogicalStateShiftedCommitCount(),
+                  resident_commits_before + 1)
+            << "Follow-up continuation must commit the carried mailbox token once.";
+        EXPECT_EQ(mock->deviceTargetShiftedCommitCount(),
+                  device_target_commits_before)
+            << "Shifted publication consumes the resident mailbox directly.";
+        EXPECT_EQ(mock->targetSampleMainConditionAdvanceCount(),
+                  target_condition_advances_before + 1)
+            << "Follow-up continuation must enter the main graph once for the carried token.";
+        EXPECT_EQ(token, mock->lastResidentLogicalStateShiftedCommitToken());
+        const int32_t followup_token = followup.tokens.front();
+        const std::vector<Observation> expected_followup{
+            {Op::ResidentToTarget, token},
+            {Op::HistoryAlreadyPublished, token},
+            {Op::ResidentShiftedCommit, token},
+            {Op::TargetMainAdvance, token},
+            {Op::HistoryNewlyEmitted, followup_token},
+        };
+        EXPECT_EQ(std::vector<Observation>(operations.begin() + operations_before_followup, operations.end()),
+                  expected_followup);
     }
 
     /**
@@ -18629,6 +18692,10 @@ namespace
 
         ASSERT_TRUE(direct.success()) << direct.error;
         ASSERT_THAT(direct.tokens, SizeIs(1));
+        using Op = MockInferenceRunner::MTPForceDeviceOperation;
+        using Observation = std::pair<Op, int32_t>;
+        const int32_t token = direct.tokens.front();
+        std::array<size_t, 2> operations_before_followup{};
         for (size_t child_index = 0; child_index < children.size(); ++child_index)
         {
             MockInferenceRunner *const child = children[child_index];
@@ -18636,14 +18703,50 @@ namespace
                 child->residentConditionTokenTargetPublicationCount(),
                 resident_target_publications_before[child_index])
                 << "Each participant already owns its published canonical target; no duplicate D2D copy.";
-            using Op = MockInferenceRunner::MTPForceDeviceOperation;
-            using Observation = std::pair<Op, int32_t>;
-            const int32_t token = direct.tokens.front();
-            const std::vector<Observation> expected{{Op::HistoryNewlyEmitted, token},
-                {Op::ResidentShiftedCommit, token}, {Op::TargetMainAdvance, token}};
             const auto &operations = child->mtpForceDeviceOperations();
             EXPECT_EQ(std::vector<Observation>(operations.begin() + operations_before[child_index],
-                operations.end()), expected);
+                operations.end()), (std::vector<Observation>{{Op::HistoryNewlyEmitted, token}}));
+            EXPECT_EQ(
+                child->residentLogicalStateShiftedCommitCount(),
+                resident_commits_before[child_index])
+                << "Budget-one direct emit defers shifted commit on every TP participant.";
+            EXPECT_EQ(
+                child->deviceTargetShiftedCommitCount(),
+                device_target_commits_before[child_index]);
+            EXPECT_EQ(
+                child->targetSampleMainConditionAdvanceCount(),
+                target_advances_before[child_index])
+                << "Budget-one direct emit defers main advance on every TP participant.";
+            EXPECT_EQ(
+                child->residentNextConditionTokenObservationCount(),
+                observations_before[child_index] +
+                    (child_index == 0 ? 1 : 0))
+                << "Only the primary mirrored head publishes the terminal host result.";
+            operations_before_followup[child_index] = operations.size();
+        }
+
+        harness.runner->setDecodeStepTokenBudget(1);
+        GenerationResult followup = harness.runner->decodeStep();
+        harness.runner->setDecodeStepTokenBudget(0);
+        ASSERT_TRUE(followup.success()) << followup.error;
+        ASSERT_THAT(followup.tokens, SizeIs(1));
+        const int32_t followup_token = followup.tokens.front();
+        for (size_t child_index = 0; child_index < children.size(); ++child_index)
+        {
+            MockInferenceRunner *const child = children[child_index];
+            const std::vector<Observation> expected_followup{
+                {Op::ResidentToTarget, token},
+                {Op::HistoryAlreadyPublished, token},
+                {Op::ResidentShiftedCommit, token},
+                {Op::TargetMainAdvance, token},
+                {Op::ForcedTargetStage, followup_token},
+                {Op::HistoryNewlyEmitted, followup_token},
+            };
+            const auto &operations = child->mtpForceDeviceOperations();
+            EXPECT_EQ(std::vector<Observation>(
+                          operations.begin() + operations_before_followup[child_index],
+                          operations.end()),
+                      expected_followup);
             EXPECT_EQ(
                 child->residentLogicalStateShiftedCommitCount(),
                 resident_commits_before[child_index] + 1);
@@ -18658,19 +18761,92 @@ namespace
             EXPECT_EQ(
                 child->targetSampleMainConditionAdvanceCount(),
                 target_advances_before[child_index] + 1)
-                << "Every participant advances the resident terminal condition "
+                << "Every participant advances the carried terminal condition "
                    "exactly once on device.";
             ASSERT_FALSE(child->conditionForwardPurposes().empty());
             EXPECT_EQ(child->conditionForwardPurposes().back(),
                       MTPConditionForwardPurpose::CommittedSerialToken)
                 << "Rank dispatch must preserve commit ownership for every child.";
-            EXPECT_EQ(
-                child->residentNextConditionTokenObservationCount(),
-                observations_before[child_index] +
-                    (child_index == 0 ? 1 : 0))
-                << "Only the primary mirrored head publishes the terminal host result.";
-            EXPECT_EQ(direct.tokens.front(),
-                      child->lastResidentLogicalStateShiftedCommitToken());
+            EXPECT_EQ(token, child->lastResidentLogicalStateShiftedCommitToken());
+        }
+    }
+
+    /**
+     * @brief max_tokens=1 MTP defers post-emit blk.48 + M=1 main forward and stays byte-exact on continuation/force/reset.
+     */
+    TEST_F(Test__PrefillDecodeTransition,
+           MTPGpuMaxTokensOneDefersStateAdvanceAndPreservesMultiTurnAndResetReplay)
+    {
+        ScopedEnv enable_stats("LLAMINAR_PERF_STATS_JSON", "1");
+        for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+        {
+            SCOPED_TRACE(device.toString());
+            PerfStatsCollector::reset();
+
+            auto [runner, mock] = createRunner(
+                /*mtp_enabled=*/true,
+                /*mtp_accept=*/true,
+                /*mtp_unsupported_reason=*/{},
+                /*mpi_ctx=*/nullptr,
+                /*mtp_token_coordination=*/true,
+                /*hide_local_logits=*/false,
+                device,
+                /*mtp_draft_tokens=*/1,
+                /*chained_mtp_support=*/false,
+                /*sidecar_sample_fusion=*/false);
+            mock->enableGroupedOutcomeDeviceResidentPublication(/*rows=*/4);
+            mock->enableDeviceResidentMTPSpecStatePublication();
+            mock->hideMTPSpecStatePublicationFromPolicy();
+            mock->enableMTPSidecarPreservesMainState();
+            mock->enableMTPShiftedRowReuseFromSidecar();
+            mock->enableMTPDeviceDraftTokenInput();
+            mock->setVerifierAcceptedPrefixScript({1});
+
+            // 1. max_tokens=1 after prefill: zero blk.48 shifted commits and zero M=1 main forwards.
+            ASSERT_TRUE(runner->prefill({1, 2, 3, 4, 5}));
+            const int forwards_after_prefill = mock->forwardCallCount();
+            const GenerationResult first = decodeWithBudget(runner, 1);
+            ASSERT_TRUE(first.success()) << first.error;
+            ASSERT_THAT(first.tokens, ElementsAre(MockInferenceRunner::PREFILL_ARGMAX_TOKEN));
+            EXPECT_EQ(mock->deviceTargetShiftedCommitCount(), 0);
+            EXPECT_EQ(mock->residentLogicalStateShiftedCommitCount(), 0);
+            EXPECT_EQ(mock->targetSampleMainConditionAdvanceCount(), 0);
+            EXPECT_EQ(mock->forwardCallCount(), forwards_after_prefill);
+            double deferred_counter = 0.0;
+            for (const auto &record : PerfStatsCollector::snapshot({"mtp"}))
+            {
+                if (record.kind == PerfStatRecord::Kind::Counter &&
+                    record.name == "budget_limited_direct_emit_deferred_state_advances")
+                {
+                    deferred_counter += record.value;
+                }
+            }
+            EXPECT_EQ(deferred_counter, 1.0);
+
+            // 2. Multi-turn grouped continuation: consumes carried AlreadyEmitted condition directly.
+            const GenerationResult grouped = decodeWithBudget(runner, 2);
+            ASSERT_TRUE(grouped.success()) << grouped.error;
+            EXPECT_FALSE(grouped.tokens.empty());
+            EXPECT_THAT(mock->deviceGenerationAdmissionDispositions(),
+                        ElementsAre(sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted));
+            EXPECT_GT(mock->publishDeviceResidentMTPSpecStateCount(), 0);
+
+            // 3. Reset + prefill + budget=1 -> forceDecodeToken commits carried condition cleanly.
+            runner->clearCache();
+            ASSERT_TRUE(runner->prefill({1, 2, 3, 4, 5}));
+            const int forwards_after_reset_prefill = mock->forwardCallCount();
+            const GenerationResult replayed = decodeWithBudget(runner, 1);
+            ASSERT_TRUE(replayed.success()) << replayed.error;
+            EXPECT_EQ(replayed.tokens, first.tokens);
+            EXPECT_EQ(mock->forwardCallCount(), forwards_after_reset_prefill);
+
+            const int shifted_before_force = mock->residentLogicalStateShiftedCommitCount();
+            const int advances_before_force = mock->targetSampleMainConditionAdvanceCount();
+            const GenerationResult forced = runner->forceDecodeToken(7);
+            ASSERT_TRUE(forced.success()) << forced.error;
+            EXPECT_THAT(forced.tokens, ElementsAre(7));
+            EXPECT_EQ(mock->residentLogicalStateShiftedCommitCount(), shifted_before_force + 1);
+            EXPECT_EQ(mock->targetSampleMainConditionAdvanceCount(), advances_before_force + 2);
         }
     }
 

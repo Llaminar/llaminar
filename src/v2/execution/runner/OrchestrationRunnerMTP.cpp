@@ -518,8 +518,26 @@ namespace llaminar2
             use_pending_condition_row ||
             (use_ready_logits && ready_condition.has_value() &&
              ready_condition->wasAlreadyEmitted());
+        /*
+         * A one-token response step following a previously deferred
+         * AlreadyEmitted GPU condition must commit that carried condition once
+         * on the serial path, then sample the requested next output token
+         * without launching a full grouped speculative verifier for one token.
+         */
+        const bool serial_budget_one_already_emitted_commit =
+            use_ready_logits &&
+            ready_condition.has_value() &&
+            ready_condition->isDeviceResidentOnly() &&
+            ready_condition->wasAlreadyEmitted() &&
+            ready_condition->isDeferredBudgetOneDirectEmit() &&
+            decode_step_token_budget_ == 1 &&
+            use_grouped_outcome_device_resident_publication_verifier &&
+            runner_->primaryDeviceId().is_gpu() &&
+            runner_->supportsMTPDeviceDraftTokenInput();
         const int first_token_output_budget_cost =
-            first_condition_was_already_emitted ? 0 : 1;
+            (first_condition_was_already_emitted &&
+             !serial_budget_one_already_emitted_commit)
+                ? 0 : 1;
         const int pre_sample_effective_draft_count = mtpTransactionDraftCount(
             transaction_draft_capacity, decode_step_token_budget_,
             first_token_output_budget_cost, MTPCommitBudgetAuthority::Host);
@@ -542,7 +560,8 @@ namespace llaminar2
         {
             first_token_resident_state = pending_condition_resident_state;
         }
-        else if (ready_condition_has_resident_state)
+        else if (ready_condition_has_resident_state &&
+                 !serial_budget_one_already_emitted_commit)
         {
             first_token_resident_state = ready_condition->resident_state;
         }
@@ -671,7 +690,12 @@ namespace llaminar2
         {
             if (!capture_rollback_checkpoint(
                     speculative_draft_count,
-                    !use_ready_logits && !use_pending_condition_row ? 1 : 0))
+                    (!use_ready_logits && !use_pending_condition_row) ||
+                            (serial_budget_one_already_emitted_commit &&
+                             (verify_commit_replay_check ||
+                              verify_sidecar_preserves_main_state))
+                        ? 1
+                        : 0))
                 return fail_without_checkpoint("MTP decode could not capture live prefix state");
             verifier_base_checkpoint = rollback_checkpoint;
         }
@@ -1432,6 +1456,138 @@ namespace llaminar2
                 return fail_after_checkpoint(*sequence_error);
             }
         }
+        else if (serial_budget_one_already_emitted_commit)
+        {
+            /*
+             * A previous budget-one GPU MTP emission or grouped terminal left
+             * an AlreadyEmitted resident condition uncommitted in main and
+             * shifted KV. Commit that single carried row on device now so the
+             * sampler below draws the requested next output token from fresh
+             * terminal logits without launching a grouped speculative verifier.
+             */
+            const DeviceResidentLogicalSequenceStateHandle carried_state =
+                *ready_condition->resident_state;
+            constexpr int kCarriedTargetSampleSlot = 0;
+            if (!runner_->publishDeviceResidentConditionTokenToTargetSampleSlot(
+                    carried_state,
+                    /*request_index=*/0,
+                    kCarriedTargetSampleSlot))
+            {
+                return fail_after_checkpoint(
+                    "MTP GPU budget-one continuation could not stage its carried resident condition token");
+            }
+            if (!runner_->publishMTPDirectTokenHistory(
+                    kCarriedTargetSampleSlot,
+                    MTPDirectTokenHistoryDisposition::AlreadyPublished))
+            {
+                return fail_after_checkpoint(
+                    "MTP GPU budget-one continuation could not close carried direct-token history");
+            }
+            {
+                PerfStatsCollector::ScopedTimer timer(
+                    "mtp",
+                    "budget_one_carried_condition_shifted_commit",
+                    "decode");
+                if (!runner_->commitMTPShiftedRowFromDeviceResidentLogicalState(
+                        carried_state,
+                        /*request_index=*/0,
+                        /*already_appended_tokens=*/0,
+                        /*allow_speculative_discard=*/true))
+                {
+                    return fail_after_checkpoint(
+                        "MTP GPU budget-one continuation shifted-cache commit failed");
+                }
+            }
+            if (auto sequence_error = begin_overlay_graph_sequence(
+                    /*draft_depth=*/0,
+                    "budget-one carried condition advance"))
+            {
+                return fail_after_checkpoint(*sequence_error);
+            }
+            bool carried_advance_ok = false;
+            {
+                PerfStatsCollector::ScopedTimer timer(
+                    "mtp",
+                    "budget_one_carried_condition_forward",
+                    "decode");
+                runner_->setMTPMainDecodeSyncDeferralEnabled(
+                    can_defer_main_decode_sync);
+                carried_advance_ok =
+                    runner_->advanceMTPMainConditionFromDeviceTargetSample(
+                        last_token_,
+                        kCarriedTargetSampleSlot,
+                        MTPConditionForwardPurpose::CommittedSerialToken);
+                if (!carried_advance_ok)
+                {
+                    runner_->setMTPMainDecodeSyncDeferralEnabled(false);
+                }
+            }
+            if (!carried_advance_ok)
+            {
+                return fail_after_checkpoint(
+                    "MTP GPU budget-one continuation main-state advance failed");
+            }
+            if (!advanceDecodeTransactionPlanningPositionAfterForward(
+                    "mtp_budget_one_carried_condition_forward"))
+            {
+                return fail_after_checkpoint(last_error_);
+            }
+            std::string carried_position_error;
+            const std::optional<int> committed_position =
+                currentDecodeTransactionPositionForPlanning(
+                    "budget-one carried condition base",
+                    &carried_position_error);
+            if (!committed_position)
+            {
+                return fail_after_checkpoint(carried_position_error);
+            }
+            transaction_base_cached_tokens = *committed_position;
+            if (can_synthesize_verifier_base_checkpoint ||
+                (!verify_commit_replay_check &&
+                 !verify_sidecar_preserves_main_state))
+            {
+                verifier_base_checkpoint =
+                    makeLogicalMTPVerifierBaseSnapshot(
+                        transaction_base_cached_tokens,
+                        architecture() == "qwen4exp"
+                            ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero
+                            : MTPShiftedCacheOrigin::SuccessorPairsOnly);
+            }
+            else
+            {
+                if (!runner_->ensureMTPCheckpointTerminalHidden())
+                {
+                    return fail_after_checkpoint(
+                        "MTP GPU budget-one continuation could not materialize terminal hidden");
+                }
+                std::string capture_error;
+                const auto capture_request =
+                    current_checkpoint_capture_request(
+                        speculative_draft_count,
+                        /*preceding_condition_rows=*/0,
+                        "budget-one carried condition checkpoint capture",
+                        &capture_error);
+                if (!capture_request)
+                    return fail_after_checkpoint(capture_error);
+                verifier_base_checkpoint =
+                    runner_->captureLivePrefixCheckpoint(*capture_request);
+                if (!verifier_base_checkpoint.valid)
+                {
+                    return fail_after_checkpoint(
+                        "MTP GPU budget-one continuation could not capture verifier base checkpoint");
+                }
+            }
+            if (auto sequence_error = retire_overlay_graph_sequence(
+                    "budget-one carried condition advance"))
+            {
+                return fail_after_checkpoint(*sequence_error);
+            }
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "budget_one_carried_condition_commits",
+                1.0,
+                "decode");
+        }
         else if (use_ready_logits)
         {
             PerfStatsCollector::addCounter("mtp", "condition_forward_skipped_ready_logits", 1.0, "decode");
@@ -1526,7 +1682,8 @@ namespace llaminar2
         int32_t first_token = -1;
         bool first_token_device_target_slot_available = false;
         const bool first_token_is_already_emitted_condition =
-            first_condition_was_already_emitted;
+            first_condition_was_already_emitted &&
+            !serial_budget_one_already_emitted_commit;
         if (use_pending_condition_row)
         {
             first_token = condition_token;
@@ -1552,7 +1709,8 @@ namespace llaminar2
                 {{"token", std::to_string(first_token)}});
         }
         else if (use_ready_logits && ready_condition.has_value() &&
-                 ready_condition->isDeviceResidentOnly())
+                 ready_condition->isDeviceResidentOnly() &&
+                 !serial_budget_one_already_emitted_commit)
         {
             /*
              * The terminal generation loop sampled this condition on device
@@ -2051,6 +2209,71 @@ namespace llaminar2
                 std::find(stop_tokens_.begin(), stop_tokens_.end(), first_token) != stop_tokens_.end();
             if (!publish_direct_output_history())
                 return fail_after_checkpoint("Direct MTP output could not publish its original device-token history");
+            const bool defer_gpu_direct_emit_state_advance =
+                !first_token_is_stop &&
+                use_grouped_outcome_device_resident_publication_verifier &&
+                runner_->primaryDeviceId().is_gpu() &&
+                runner_->supportsMTPDeviceDraftTokenInput() &&
+                !verify_commit_replay_check &&
+                !verify_sidecar_preserves_main_state;
+            if (defer_gpu_direct_emit_state_advance)
+            {
+                /*
+                 * Defer the post-emit shifted-KV commit and M=1 main forward on
+                 * GPU budget-one responses using the same AlreadyEmitted
+                 * resident continuation contract as ordinary GPU generation.
+                 * Single-token requests (max_tokens=1 / prefill benchmarks)
+                 * therefore execute zero redundant post-prefill decode layers,
+                 * while any subsequent decodeStep() or forceDecodeToken()
+                 * commits this exact device-resident condition before sampling
+                 * or verifying further output.
+                 */
+                DeviceResidentLogicalSequenceStateHandle deferred_resident =
+                    runner_->deviceResidentLogicalSequenceState();
+                if (!deferred_resident.coversRequest(0) &&
+                    first_token_resident_state.has_value() &&
+                    first_token_resident_state->coversRequest(0))
+                {
+                    deferred_resident = *first_token_resident_state;
+                }
+                if (!deferred_resident.coversRequest(0))
+                {
+                    return fail_after_checkpoint(
+                        "MTP GPU budget-limited direct emit requires a live device-resident logical condition after history publication");
+                }
+                ReadyMTPCondition continuation =
+                    ReadyMTPCondition::deviceResident(
+                        active_sampling_params_,
+                        std::move(deferred_resident),
+                        sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted,
+                        ReadyMTPCondition::Origin::DeferredBudgetOneDirectEmit);
+                if (!continuation.valid())
+                {
+                    return fail_after_checkpoint(
+                        "MTP GPU budget-limited direct emit produced an invalid deferred resident continuation");
+                }
+                if (auto commit_error = commit_mtp_transaction_outputs(
+                        "budget_limited_direct_emit_deferred",
+                        verifier_base_checkpoint,
+                        std::vector<int32_t>{first_token},
+                        std::nullopt,
+                        /*terminal_logits_ready=*/true,
+                        /*is_complete=*/false,
+                        PrefixStateProvenance::DecodeEquivalent,
+                        /*state_advanced=*/false))
+                {
+                    return fail_after_checkpoint(*commit_error);
+                }
+                ready_mtp_condition_ = std::move(continuation);
+                prefill_logits_ready_ = true;
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "budget_limited_direct_emit_deferred_state_advances",
+                    1.0,
+                    "decode",
+                    runner_->primaryDeviceId().toString());
+                return result;
+            }
             if (!first_token_is_stop)
             {
                 if (auto sequence_error = begin_overlay_graph_sequence(

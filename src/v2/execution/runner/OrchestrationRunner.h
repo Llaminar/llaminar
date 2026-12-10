@@ -1857,10 +1857,17 @@ namespace llaminar2
             SamplingParams sampling_params;
             std::optional<DeviceResidentLogicalSequenceStateHandle>
                 resident_state;
+            enum class Origin : uint8_t
+            {
+                VerifierOrGenerationTerminal = 0,
+                DeferredBudgetOneDirectEmit = 1,
+            };
+
             sampling_math::DeviceGenerationLeadingRowDisposition
                 response_disposition =
                     sampling_math::DeviceGenerationLeadingRowDisposition::
                         PendingResponse;
+            Origin origin = Origin::VerifierOrGenerationTerminal;
 
             /**
              * @brief Construct a host-visible ready condition.
@@ -1883,6 +1890,7 @@ namespace llaminar2
                         sampling_math::
                             DeviceGenerationLeadingRowDisposition::
                                 PendingResponse,
+                    .origin = Origin::VerifierOrGenerationTerminal,
                 };
             }
 
@@ -1892,12 +1900,16 @@ namespace llaminar2
              * @param resident Exact terminal mailbox retained by the GPU.
              * @param disposition Whether the retained row is still owed to the
              *        response or was emitted by the preceding controller.
+             * @param condition_origin Whether this continuation came from a
+             *        completed verifier/generation loop or a deferred
+             *        budget-one direct emit.
              */
             [[nodiscard]] static ReadyMTPCondition deviceResident(
                 const SamplingParams &params,
                 DeviceResidentLogicalSequenceStateHandle resident,
                 sampling_math::DeviceGenerationLeadingRowDisposition
-                    disposition)
+                    disposition,
+                Origin condition_origin = Origin::VerifierOrGenerationTerminal)
             {
                 return ReadyMTPCondition{
                     .authority = Authority::DeviceResident,
@@ -1905,6 +1917,7 @@ namespace llaminar2
                     .sampling_params = params,
                     .resident_state = std::move(resident),
                     .response_disposition = disposition,
+                    .origin = condition_origin,
                 };
             }
 
@@ -1918,6 +1931,7 @@ namespace llaminar2
                 case Authority::HostVisible:
                     return host_token.has_value() && *host_token >= 0 &&
                            resident_valid &&
+                           origin == Origin::VerifierOrGenerationTerminal &&
                            response_disposition ==
                                sampling_math::
                                    DeviceGenerationLeadingRowDisposition::
@@ -1928,7 +1942,9 @@ namespace llaminar2
                            resident_state->coversRequest(0) &&
                            sampling_math::
                                valid_device_generation_leading_row_disposition(
-                                   response_disposition);
+                                   response_disposition) &&
+                           (origin != Origin::DeferredBudgetOneDirectEmit ||
+                            wasAlreadyEmitted());
                 }
                 return false;
             }
@@ -1945,6 +1961,12 @@ namespace llaminar2
                 return response_disposition ==
                        sampling_math::DeviceGenerationLeadingRowDisposition::
                            AlreadyEmitted;
+            }
+
+            /** @return true when a prior budget-one direct emit deferred its commit. */
+            [[nodiscard]] bool isDeferredBudgetOneDirectEmit() const noexcept
+            {
+                return origin == Origin::DeferredBudgetOneDirectEmit;
             }
         };
 
