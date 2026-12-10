@@ -25,7 +25,7 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
     constexpr int hidden = ExactQueryA ? 544 : 256;
     constexpr int rank = ExactQueryA ? 163 : 160;
     constexpr int hc = 4, mixWidth = (2 + hc) * hc, heads = 3, dim = 128;
-    constexpr int idxHeads = 2, idxDim = 128, wide = 2 * dim;
+    constexpr int idxHeads = 11, idxDim = 128, wide = 2 * dim; // Single-row replay leaves a partial head tile.
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     const bool hopper = hardware.major == 9 && hardware.minor == 0;
@@ -243,6 +243,13 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
         auto foreign = binding;
         foreign.operators.rawFinish.extent.liveRows = count.data;
         EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
+        if (inv.indexer)
+        {
+            foreign = binding;
+            foreign.operators.indexer->queryFinish.headDim = 96;
+            foreign.operators.indexer->query.columns = idxHeads * 96;
+            EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
+        }
         if (compressed)
         {
             foreign = binding;

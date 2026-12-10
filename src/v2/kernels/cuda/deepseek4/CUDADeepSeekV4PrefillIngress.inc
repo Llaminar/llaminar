@@ -10,6 +10,7 @@
  */
 #include "CUDADeepSeekV4PrefillIngress.h"
 #include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
+#include "CUDADeepSeekV4PrefillIndexQuery.cuh"
 #include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -27,6 +28,7 @@ namespace
 {
     namespace wave = ::llaminar2::cuda::resident_projection;
     using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
+    static_assert(counted_index_query::kWarpsPerCTA == counted_query::kWarpsPerCTA);
 
     /** @brief Original fixed draft/verifier or original counted prefill query ownership. */
     enum class QueryFinishOwner : std::uint8_t { FixedCTA, CountedWarp };
@@ -66,8 +68,9 @@ namespace
         const auto queries = static_cast<unsigned>(a.queryFinish.heads) * rows;
         const auto indexHeads = static_cast<unsigned>(a.indexFinish.heads) * rows;
         const auto queryCTAs = (queries + counted_query::kWarpsPerCTA - 1) / counted_query::kWarpsPerCTA;
+        const auto indexCTAs = counted_index_query::tiles(indexHeads);
         const auto headCTAs = a.queryOwner == QueryFinishOwner::CountedWarp
-            ? (queryCTAs > indexHeads ? queryCTAs : indexHeads)
+            ? (queryCTAs > indexCTAs ? queryCTAs : indexCTAs)
             : queries + indexHeads;
         auto peak = headCTAs > 2u * rows ? headCTAs : 2u * rows;
         const auto mix = wave::residentProjectionWavePeak(a.mix, rows), normalized = wave::residentProjectionWavePeak(a.normalized, rows);
@@ -160,13 +163,9 @@ namespace
             const auto first = blockIdx.x * counted_query::kWarpsPerCTA + threadIdx.x / 32u;
             for (auto task = first; task < primary; task += gridDim.x * counted_query::kWarpsPerCTA)
                 counted_query::publishHead(a.queryFinish, task);
-            // Index QAT has separate source/target ranges and still owns the
-            // original CTA-sized scratch. Query warps use no shared memory.
-            for (auto task = blockIdx.x; task < indexHeads; task += gridDim.x)
-            {
-                cuda_detail::executeHeadNormRopeTile(a.indexFinish, static_cast<int>(task), scratch.head);
-                __syncthreads();
-            }
+            // Index QAT owns disjoint heads; no scratch reuse edge from the
+            // primary query warps, and compact state reads other projections.
+            counted_index_query::publish(a.indexFinish, indexHeads);
         }
         else
         {
@@ -318,6 +317,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         throw std::invalid_argument("DeepSeek-V4 prefill ingress requires its original exact eligible prefix and operator roles");
     if (extent.count && !counted_query::admits(b.queryFinish))
         throw std::invalid_argument("DeepSeek-V4 counted prefill query requires the original FP32 RMS/RoPE role");
+    if (extent.count && b.indexer && !counted_index_query::admits(b.indexer->queryFinish))
+        throw std::invalid_argument("DeepSeek-V4 counted prefill index query requires the original packed FP4 head geometry");
     PrefillIngressArgs a{.rows = inv.rows,
         .mix = {.input = b.read.trunk, .reduction = static_cast<unsigned>(b.read.hc * b.read.hidden)}, .read = b.read,
         .normalized = {.input = b.read.output, .reduction = static_cast<unsigned>(b.read.hidden)},

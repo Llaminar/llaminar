@@ -41,12 +41,18 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <random>
 #include <tuple>
 #include <vector>
 
 using namespace llaminar2::deepseek4;
+
+namespace llaminar2::test
+{
+    cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream);
+}
 
 namespace
 {
@@ -154,6 +160,101 @@ TEST_F(DeepSeekV4CUDAKernels, QATPostOperationsAreByteExact)
         const auto gpu = download(dData);
         for (std::size_t i = 0; i < gpu.size(); ++i) ASSERT_EQ(gpu[i], cpu[i]) << static_cast<int>(quant) << " at " << i;
     }
+}
+
+/** @brief Replay adversarial projection words against the unchanged CTA CUDA implementation. */
+TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
+{
+    constexpr int rows = 5, heads = 11; // 55 heads: a non-power-of-two and a partial final CTA.
+    const std::vector<std::int32_t> pos{0, 3, 4095, 8193, 32767};
+    DeviceBuffer<std::int32_t> positions(rows);
+    upload(positions, pos);
+    for (const int width : {32, 64, 128, 256, 512})
+    {
+        const auto cells = static_cast<std::size_t>(rows) * heads * width;
+        auto input = randomVector(cells + 2, 7103 + width, 0.125f);
+        auto *const values = input.data() + 1;
+        std::fill_n(values, width, +0.0f);
+        std::fill_n(values + width, width, -0.0f);
+        for (int c = 0; c < width; ++c)
+        {
+            values[2 * width + c] = (c & 1) ? -0.125f : +0.125f;
+            values[3 * width + c] = qat::floatOf((c & 1 ? 0x80000000u : 0u) | (1u + 123457u * (c % 32)));
+        }
+        // Largest finite impulse does not overflow a butterfly. The original
+        // CTA applies its ordinary arithmetic to non-finite projections too;
+        // it does not trap on a NaN/Inf input word. Match its raw publication.
+        for (int h = 4; h <= 8; ++h) std::fill_n(values + h * width, width, 0.0f);
+        values[4 * width] = std::numeric_limits<float>::max();
+        values[5 * width] = -std::numeric_limits<float>::max();
+        values[6 * width] = qat::floatOf(0x7f800000u);
+        values[7 * width] = qat::floatOf(0xff800000u);
+        values[8 * width] = qat::floatOf(0x7fc00100u);
+        DeviceBuffer<float> ref(input.size()), candidate(input.size());
+        for (const int rotary : {0, 2, width / 2 + 2, width})
+        {
+            SCOPED_TRACE(::testing::Message() << "width=" << width << " rope=" << rotary);
+            const auto rope = rotary ? RopePolicy::make(rotary, 10000.0f, 4096, 8.0f, 32.0f, 1.0f) :
+                RopePolicy{.ropeDim = 0};
+            HeadNormRopeArgs a{{rows, nullptr}, heads, width, false, 1.e-6f, nullptr, rope, rotary == width,
+                              ActivationQuant::HadamardFP4, positions.data, candidate.data + 1};
+            int device = -1;
+            CUDA_OK(cudaGetDevice(&device));
+            llaminar2::CUDAGraphCapture graph(stream_, device);
+            ASSERT_TRUE(graph.beginCapture());
+            CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_));
+            ASSERT_TRUE(graph.endCapture());
+            ASSERT_TRUE(graph.instantiate());
+            auto original = a;
+            original.data = ref.data + 1;
+            for (float guard : {-913.125f, 2039.5f})
+            {
+                input.front() = input.back() = guard;
+                upload(ref, input);
+                upload(candidate, input);
+                gpu_->headNormRope(original, stream_);
+                ASSERT_TRUE(graph.launch());
+                const auto expected = download(ref);
+                const auto actual = download(candidate);
+                ASSERT_EQ(qat::bitsOf(actual.front()), qat::bitsOf(guard));
+                ASSERT_EQ(qat::bitsOf(actual.back()), qat::bitsOf(guard));
+                ASSERT_TRUE(std::any_of(expected.begin() + 1 + 11 * width, expected.end() - 1,
+                    [](float x) { return std::isfinite(x) && x != 0.0f; }));
+                for (std::size_t i = 0; i < actual.size(); ++i)
+                    ASSERT_EQ(qat::bitsOf(actual[i]), qat::bitsOf(expected[i])) << "word=" << i;
+            }
+        }
+        const HeadNormRopeArgs bad{{rows, nullptr}, heads, 96, false, 1.e-6f, nullptr, {}, false,
+                                  ActivationQuant::HadamardFP4, positions.data, candidate.data + 1};
+        EXPECT_THROW(gpu_->headNormRope(bad, stream_), std::invalid_argument);
+        EXPECT_THROW(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(bad, stream_), std::invalid_argument);
+    }
+
+    // Replay the real P6 arithmetic frontier that the nominal random vectors
+    // missed: switching the odd rotary FMA moves an E2M1 rounding decision.
+    constexpr std::array<std::uint32_t, 128> tieWords{
+#include "data/DeepSeekV4IndexQueryRopeTie.inc"
+    };
+    std::vector<float> tie(tieWords.size());
+    std::transform(tieWords.begin(), tieWords.end(), tie.begin(), qat::floatOf);
+    DeviceBuffer<float> tieReference(tie.size()), tieCandidate(tie.size());
+    const auto rope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    upload(positions, std::vector<std::int32_t>{3248});
+    HeadNormRopeArgs a{{1, nullptr}, 1, 128, false, 1.e-6f, nullptr, rope, false, ActivationQuant::HadamardFP4,
+                      positions.data, upload(tieReference, tie)};
+    gpu_->headNormRope(a, stream_);
+    a.data = upload(tieCandidate, tie);
+    int device = -1;
+    CUDA_OK(cudaGetDevice(&device));
+    llaminar2::CUDAGraphCapture graph(stream_, device);
+    ASSERT_TRUE(graph.beginCapture());
+    CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_));
+    ASSERT_TRUE(graph.endCapture());
+    ASSERT_TRUE(graph.instantiate());
+    ASSERT_TRUE(graph.launch());
+    const auto expected = download(tieReference), actual = download(tieCandidate);
+    ASSERT_EQ(qat::bitsOf(expected[112]), qat::bitsOf(0.25f));
+    ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);
 }
 
 /**

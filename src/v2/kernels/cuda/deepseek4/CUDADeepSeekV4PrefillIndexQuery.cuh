@@ -1,0 +1,154 @@
+/**
+ * @file CUDADeepSeekV4PrefillIndexQuery.cuh
+ * @brief Register-owned RoPE and Hadamard/FP4 finish for the counted index query.
+ *
+ * Each warp owns one disjoint FP32 head from load through publication. The
+ * ingress projection join precedes the loads. Neither compressor reads these
+ * heads; the scorer observes the original completed ingress graph edge.
+ */
+#pragma once
+
+#include "kernels/deepseek4/DeepSeekV4Math.h"
+
+namespace llaminar2::deepseek4::cuda::counted_index_query
+{
+    constexpr unsigned kWarp = 32;
+    constexpr unsigned kWarpsPerCTA = 8;
+    constexpr unsigned kMask = 0xffffffffu;
+    static_assert(kWarp == kFP4BlockSize && kMaxHeadDim == 512);
+
+    /** @brief Match the original graph-owned index QAT binding on all packed index head widths. */
+    [[nodiscard]] inline bool admits(const HeadNormRopeArgs &a) noexcept
+    {
+        return !a.normalize && !a.gain && a.quant == ActivationQuant::HadamardFP4 &&
+            a.headDim <= kMaxHeadDim && PackedIndexerKeyFormat{a.headDim}.valid();
+    }
+
+    /** @brief CTA work count for the live head wave, independent of capacity. */
+    __device__ __host__ constexpr unsigned tiles(unsigned heads)
+    {
+        return heads / kWarpsPerCTA + (heads % kWarpsPerCTA != 0u);
+    }
+
+    /** @brief Rounded, FTZ product at the FP32 RoPE (not Hadamard) cut. */
+    __device__ __forceinline__ float ropeProduct(float a, float b)
+    {
+        float out;
+        asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(out) : "f"(a), "f"(b));
+        return out;
+    }
+
+    /** @brief Fuse the original low-channel operand with its sine/cosine. */
+    __device__ __forceinline__ float ropeFma(float a, float b, float c)
+    {
+        float out;
+        asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(out) : "f"(a), "f"(b), "f"(c));
+        return out;
+    }
+
+    /** @brief Finish one complete head; width specialization keeps every plane in registers. */
+    template<unsigned Width>
+    __device__ __forceinline__ void publishHead(const HeadNormRopeArgs &a, unsigned task)
+    {
+        constexpr unsigned planes = Width / kWarp;
+        const unsigned lane = threadIdx.x % kWarp;
+        float *const vec = a.data + static_cast<std::size_t>(task) * Width;
+        float value[planes];
+#pragma unroll
+        for (unsigned p = 0; p < planes; ++p) value[p] = vec[p * kWarp + lane];
+
+        if (a.rope.ropeDim > 0)
+        {
+            // Even-aligned suffix: XOR 1 never crosses a register plane.
+            // Even lanes evaluate the original two expressions for the pair.
+            const unsigned start = Width - static_cast<unsigned>(a.rope.ropeDim);
+            const int position = a.positions[task / static_cast<unsigned>(a.heads)];
+#pragma unroll
+            for (unsigned p = 0; p < planes; ++p)
+            {
+                const unsigned c0 = p * kWarp + (lane & ~1u);
+                if ((p + 1u) * kWarp > start)
+                {
+                    const float x1 = __shfl_xor_sync(kMask, value[p], 1);
+                    float odd = 0.0f;
+                    if (!(lane & 1u) && c0 >= start)
+                    {
+                        const float angle = static_cast<float>(position) * math::ropeFrequency(a.rope,
+                            static_cast<int>((c0 - start) / 2u));
+                        const float c = cosf(angle), s = a.inverse ? -sinf(angle) : sinf(angle);
+                        const float x0 = value[p];
+                        // The original CTA image rounds both x1 terms first.
+                        // Expression contraction of the odd result in this
+                        // layout can instead fuse x1*c, moving FP4 ties.
+                        value[p] = ropeFma(c, x0, -ropeProduct(s, x1));
+                        odd = ropeFma(s, x0, ropeProduct(c, x1));
+                    }
+                    const float paired = __shfl_xor_sync(kMask, odd, 1);
+                    if ((lane & 1u) && c0 >= start) value[p] = paired;
+                }
+            }
+        }
+
+        // The upper lane computes lower minus upper, never its negated
+        // converse. This also preserves signed zero and explicit non-FTZ RN.
+#pragma unroll
+        for (unsigned p = 0; p < planes; ++p)
+        {
+#pragma unroll
+            for (unsigned stride = 1u; stride < kWarp; stride *= 2u)
+            {
+                const float peer = __shfl_xor_sync(kMask, value[p], static_cast<int>(stride));
+                value[p] = (lane & stride) ? qat::subRn(peer, value[p]) : qat::addRn(value[p], peer);
+            }
+        }
+#pragma unroll
+        for (unsigned stride = 1u; stride < planes; stride *= 2u)
+        {
+#pragma unroll
+            for (unsigned p = 0; p < planes; ++p)
+            {
+                if (p & stride) continue;
+                const float x = value[p], y = value[p + stride];
+                value[p] = qat::addRn(x, y);
+                value[p + stride] = qat::subRn(x, y);
+            }
+        }
+        const float hScale = qat::hadamardScale(Width);
+#pragma unroll
+        for (unsigned p = 0; p < planes; ++p)
+        {
+            const float rotated = qat::mulRn(value[p], hScale);
+            const unsigned magnitude = qat::bitsOf(rotated) & 0x7fffffffu;
+            // fmaxf(abs(x), max) ignores NaN. Positive IEEE magnitude bits
+            // are ordered integers, so integer warp max is exact; its floor
+            // likewise masks any subnormal comparison differences under FTZ.
+            const float amax = qat::floatOf(__reduce_max_sync(kMask, magnitude <= 0x7f800000u ? magnitude : 0u));
+            const int exponent = qat::fp4ScaleExponent(amax);
+            const auto code = qat::encodeE2M1(qat::mulRn(rotated, qat::exp2i(-exponent)));
+            vec[p * kWarp + lane] = qat::mulRn(qat::decodeE2M1(code), qat::exp2i(exponent));
+        }
+    }
+
+    template<unsigned Width>
+    __device__ __forceinline__ void publishHeads(const HeadNormRopeArgs &a, unsigned heads)
+    {
+        const auto first = blockIdx.x * kWarpsPerCTA + threadIdx.x / kWarp;
+        for (auto task = first; task < heads; task += gridDim.x * kWarpsPerCTA)
+            publishHead<Width>(a, task);
+    }
+
+    /** @brief All admitted packed index widths; the shape is immutable across replay. */
+    __device__ __forceinline__ void publish(const HeadNormRopeArgs &a, unsigned heads)
+    {
+        if (!heads) return;
+        switch (a.headDim)
+        {
+            case 32: return publishHeads<32>(a, heads);
+            case 64: return publishHeads<64>(a, heads);
+            case 128: return publishHeads<128>(a, heads);
+            case 256: return publishHeads<256>(a, heads);
+            case 512: return publishHeads<512>(a, heads);
+        }
+        __trap(); // Cold binding proves this switch is exhaustive.
+    }
+}
