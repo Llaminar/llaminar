@@ -1,0 +1,253 @@
+/**
+ * @file CUDAResidentRoutedImmaMXFP4Wide.cuh
+ * @brief Participant-local W128 MXFP4 stripe for the Hopper prefill post program.
+ *
+ * One activation fragment feeds four column fragments instead of two. Two
+ * packed K128 stages and a shared ordered partition bank fit the existing
+ * 70 KiB team admission; register totals or an out-of-line call to this
+ * wide body exceed its production register budget. The narrow general
+ * format tiles share the same team primitives and scratch ownership.
+ */
+#pragma once
+
+#include "CUDAResidentRoutedImmaTeam.cuh"
+#include "CUDANativeQuantisedDecodeCommon.cuh"
+#include "kernels/common/DeviceNativeQuantisedContributionContract.h"
+#include "kernels/common/MoEProjectionNumericalContract.h"
+#include "tensors/MXFP4Format.h"
+
+namespace llaminar2::cuda::moe::wide_routed_mxfp4
+{
+using namespace routed_imma_team;
+namespace decode = ::llaminar2::cuda_native_quantised;
+namespace scale = ::llaminar2::native_quantised_scale;
+namespace q8 = ::llaminar2::device_q8_activation_contract;
+using Matrix = DeviceNativeQuantisedMatrixDesc;
+
+inline constexpr int kWideRows=64, kWideWidth=128, kWideChunk=4, kWideDepth=2;
+inline constexpr int kGateReduction=4096, kDownReduction=1024;
+inline constexpr int kPartCount=MoEProjectionNumericalContract::ordered_k_partitions;
+struct alignas(16) WideStage
+{
+    uint32_t activation[kWideChunk][kWideRows*8];
+    float activationScales[kWideChunk][kWideRows];
+    uint32_t weights[kWideChunk][kWideWidth*4];
+    alignas(16) uint8_t exponents[kWideChunk][kWideWidth];
+};
+struct alignas(16) WideBank
+{
+    int sourceRows[kWideRows];
+    float totals[kWideWidth*kWideRows];
+    WideStage ring[kWideDepth];
+};
+static_assert(sizeof(WideBank)==68864);
+
+/**
+ * @brief Consume one positive wide MXFP4 ticket in the enclosing captured kernel.
+ * @details Each lane folds the canonical K32 dots, in ascending order, into
+ * the same 16 partitions as the general tile. The fixed K extent makes
+ * every Gate/Up chunk cover half a partition and every Down chunk cover
+ * two complete partitions. A ragged column stripe publishes only full Q8
+ * packets within the original column extent.
+ */
+template<bool Gate, class IO>
+__device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImmaTicket work, unsigned team)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    static_assert(sizeof(WideBank)<=kGeometry.teamScratchBytes);
+    static_assert(kGeometry.rowCapacity==kWideRows);
+    constexpr int K=Gate?kGateReduction:kDownReduction, Blocks=K/32, Chunks=Blocks/kWideChunk, PerPart=Blocks/kPartCount;
+    constexpr int PartsPerChunk=kWideChunk>PerPart?kWideChunk/PerPart:1, KSteps=kWideChunk/PartsPerChunk;
+    constexpr int NStripe=Gate?kWideWidth/2:kWideWidth, ColsPerWarp=kWideWidth/4, Mmas=ColsPerWarp/8;
+    constexpr int RowGroups=kWideRows/16;
+    const auto &first=[&]() -> const Matrix & {
+        if constexpr(Gate) return a.gate[work.expert];
+        else return a.down[work.expert];
+    }();
+    const auto &second=[&]() -> const Matrix & {
+        if constexpr(Gate) return a.up[work.expert];
+        else return first;
+    }();
+    const int n=a.columns,n0=work.column,live=work.liveRows;
+    const auto check=[&](const Matrix &m) {
+        return m.codebook_id==kNativeQuantisedMXFP4Codebook && m.payload && m.scales && m.n==n && m.k==K && m.blocks_per_row==Blocks;
+    };
+    if(!check(first) || (Gate&&!check(second)) || a.reduction!=K || a.parts!=kPartCount || n%32 ||
+            live<=0 || live>kWideRows || n0<0 || n0>=n || n0%NStripe) __trap();
+    auto &bank=*reinterpret_cast<WideBank *>(teamBank(team));
+    const int tid=static_cast<int>(threadIdx.x)%kThreads,lane=tid%32,warp=tid/32;
+    const int r0=lane/4,c0=warp*ColsPerWarp+2*(lane%4);
+    const auto *const input=[&] {
+        if constexpr(Gate) return a.hiddenCodes;
+        else return a.swigluCodes;
+    }();
+    const auto *const scales=[&] {
+        if constexpr(Gate) return a.hiddenScales;
+        else return a.swigluScales;
+    }();
+    if(tid<kWideRows)
+    {
+        const int group=work.firstGroupedRow+tid;
+        if constexpr(Gate) bank.sourceRows[tid]=tid<live?a.sourceRows.sourceRow(group):-1;
+        else bank.sourceRows[tid]=tid<live?group:-1;
+    }
+#pragma unroll 1
+    for(int i=tid;i<kWideWidth*kWideRows;i+=kThreads) bank.totals[i]=0.0f;
+    join(team); // Source indices and ordered initial +0 are now published by this team.
+    const auto prefetch=[&](WideStage &stage,int chunk) {
+        if(chunk<Chunks)
+        {
+#pragma unroll 1
+            for(int i=tid;i<kWideChunk*kWideRows*2;i+=kThreads)
+            {
+                const int k=i/(kWideRows*2),r=i/2%kWideRows,half=i%2,original=bank.sourceRows[r];
+                const auto p=static_cast<std::size_t>(max(original,0))*K+(chunk*kWideChunk+k)*32+half*16;
+                copyOperand<16>(stage.activation[k]+swizzled(r,half*4),input+p,original>=0);
+            }
+#pragma unroll 1
+            for(int i=tid;i<kWideChunk*kWideRows;i+=kThreads)
+            {
+                const int k=i/kWideRows,r=i%kWideRows,original=bank.sourceRows[r];
+                const auto p=static_cast<std::size_t>(max(original,0))*Blocks+chunk*kWideChunk+k;
+                copyOperand<4>(stage.activationScales[k]+r,scales+p,original>=0);
+            }
+#pragma unroll 1
+            for(int i=tid;i<kWideChunk*kWideWidth;i+=kThreads)
+            {
+                const int k=i/kWideWidth,c=i%kWideWidth, local=c%NStripe;
+                const auto &m=Gate&&c>=NStripe?second:first;
+                const bool valid=local<n-n0;
+                const auto p=static_cast<std::size_t>(chunk*kWideChunk+k)*n+n0+(valid?local:0);
+                copyOperand<16>(stage.weights[k]+c*4,m.payload+p*16,valid);
+            }
+            for(int i=tid;i<kWideChunk*kWideWidth/16;i+=kThreads)
+            {
+                const int k=i/(kWideWidth/16),c=(i%(kWideWidth/16))*16,local=c%NStripe;
+                const auto &m=Gate&&c>=NStripe?second:first;
+                const bool valid=local<n-n0;
+                const auto p=static_cast<std::size_t>(chunk*kWideChunk+k)*n+n0+(valid?local:0);
+                copyOperand<16>(stage.exponents[k]+c,static_cast<const uint8_t *>(m.scales)+p,valid);
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+#pragma unroll 1
+    for(int p=0;p<kWideDepth;++p) prefetch(bank.ring[p],p);
+    float partial[RowGroups][Mmas][4]{};
+    const auto totalWord=[&](int r,int j,int e) -> float & {
+        return bank.totals[((r*Mmas+j)*4+e)*kThreads+tid];
+    };
+#pragma unroll 1
+    for(int chunk=0;chunk<Chunks;++chunk)
+    {
+        asm volatile("cp.async.wait_group %0;" :: "n"(kWideDepth-1):"memory");
+        join(team);
+        auto &stage=bank.ring[chunk%kWideDepth];
+#pragma unroll
+        for(int p=0;p<PartsPerChunk;++p)
+        {
+#pragma unroll 1
+            for(int kk=0;kk<KSteps;++kk)
+            {
+                const int k=p*KSteps+kk;
+                uint32_t av[RowGroups][4];
+                float as[RowGroups][2];
+#pragma unroll
+                for(int r=0;r<RowGroups;++r)
+                    if(r*16<live)
+                    {
+                        readA(av[r],stage.activation[k]+r*16*8,lane);
+                        as[r][0]=stage.activationScales[k][r*16+r0];
+                        as[r][1]=stage.activationScales[k][r*16+r0+8];
+                    }
+#pragma unroll
+                for(int j=0;j<Mmas;++j)
+                {
+                    const int c=c0+j*8, index=warp*ColsPerWarp+j*8+lane/4;
+                    uint32_t w0,w1;
+                    decode::nibble_lut_decode_word<kNativeQuantisedMXFP4Codebook>(stage.weights[k][index*4+lane%4],w0,w1);
+                    const auto *exp=stage.exponents[k];
+                    const float s0=scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(exp[c]));
+                    const float s1=scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(exp[c+1]));
+#pragma unroll
+                    for(int r=0;r<RowGroups;++r)
+                        if(r*16<live)
+                        {
+                            int dot[4]; multiply(dot,av[r],w0,w1);
+#pragma unroll
+                            for(int e=0;e<4;++e)
+                            {
+                                const auto v=device_native_quantised_contract::singleScaleBlock(dot[e],e%2?s1:s0,as[r][e/2]);
+                                partial[r][j][e]=__fadd_rn(partial[r][j][e],v);
+                            }
+                        }
+                }
+            }
+            if(kWideChunk>=PerPart || (chunk+1)%(PerPart/kWideChunk?PerPart/kWideChunk:1)==0)
+            {
+#pragma unroll
+                for(int r=0;r<RowGroups;++r)
+#pragma unroll
+                    for(int j=0;j<Mmas;++j)
+#pragma unroll
+                        for(int e=0;e<4;++e)
+                        {
+                            auto &total=totalWord(r,j,e);
+                            total=__fadd_rn(total,partial[r][j][e]);
+                            partial[r][j][e]=0.0f;
+                        }
+            }
+        }
+        join(team);
+        prefetch(stage,chunk+kWideDepth);
+    }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    if constexpr(!Gate)
+    {
+#pragma unroll
+        for(int r=0;r<RowGroups;++r)
+#pragma unroll
+            for(int j=0;j<Mmas;++j)
+#pragma unroll
+                for(int e=0;e<4;++e)
+                {
+                    const int row=r*16+r0+8*(e/2), c=c0+j*8+e%2;
+                    if(row<live && n0+c<n)
+                    {
+                        const int group=work.firstGroupedRow+row;
+                        auto value=totalWord(r,j,e);
+                        if(a.weights) value=__fmul_rn(a.weights[group],value);
+                        a.output[static_cast<std::size_t>(group)*n+n0+c]=value;
+                    }
+                }
+    }
+    else
+    {
+        join(team); // All m16n8 lane owners finished the ordered projection folds.
+        const auto readTotal=[&](int row,int column) {
+            const int owner=32*(column/ColsPerWarp)+4*(row%8)+(column%8)/2;
+            const int frag=((row/16)*Mmas+(column%ColsPerWarp)/8)*4+(row%16)/8*2+column%2;
+            return bank.totals[frag*kThreads+owner];
+        };
+        const int packets=min(NStripe,n-n0)/32;
+        for(int item=warp;item<live*packets;item+=kThreads/32)
+        {
+            const int row=item/packets,column=(item%packets)*32+lane;
+            const auto v=device_swiglu_contract::swigluValue(readTotal(row,column),readTotal(row,NStripe+column),a.operandLimit);
+            float peak=q8::maximumAbsoluteValue(v,0.0f);
+#pragma unroll
+            for(int delta=16;delta;delta>>=1)
+                peak=q8::maximumAbsoluteValue(peak,__shfl_xor_sync(0xffffffffu,peak,delta));
+            const auto s=q8::scale(peak);
+            const auto out=static_cast<std::size_t>(work.firstGroupedRow+row)*n+n0+column;
+            if(!lane) a.swigluScales[out/32]=s;
+            a.swigluCodes[out]=q8::quantize(v,s);
+        }
+    }
+    join(team); // No lane borrows a previous tile's published shared words.
+#else
+    (void)a; (void)work; (void)team;
+    __trap();
+#endif
+}
+} // namespace llaminar2::cuda::moe::wide_routed_mxfp4

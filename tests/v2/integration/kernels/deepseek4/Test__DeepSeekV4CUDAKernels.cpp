@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <tuple>
 #include <vector>
@@ -85,8 +86,12 @@ protected:
      */
     void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles);
 
-    /** @brief Replay original operators versus retained prefill; optional exact router expert extent. */
-    void replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts = 0);
+    /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
+    struct RoutedMXFP4Shape { int hidden, intermediate; };
+
+    /** @brief Replay original operators versus retained prefill at the requested fixture geometry. */
+    void replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts = 0,
+        std::optional<RoutedMXFP4Shape> mxShape = std::nullopt);
 
     /** @brief Compare fixed-format ingress replays, optionally with the BF16 q_a seam/reset matrix. */
     template<bool ExactQueryA> void replayResidentPrefillIngress();

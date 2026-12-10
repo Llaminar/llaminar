@@ -7,7 +7,7 @@
  * other codebooks use the same staged layout and canonical decoder/epilogue,
  * with a narrow accumulator stripe to keep the larger arithmetic spill-free.
  */
-#include "CUDAResidentRoutedImma.cuh"
+#include "CUDAResidentRoutedImmaTeam.cuh"
 #include "CUDANativeQuantisedDecodeCommon.cuh"
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "tensors/MXFP4Format.h"
@@ -20,50 +20,8 @@ namespace
     namespace scale = ::llaminar2::native_quantised_scale;
     namespace q8 = ::llaminar2::device_q8_activation_contract;
     using Matrix = DeviceNativeQuantisedMatrixDesc;
-    using Geometry = ResidentRoutedImmaGeometry;
-    constexpr auto kGeometry = Geometry::compiled();
-    constexpr int kRows = kGeometry.rowCapacity, kThreads = Geometry::teamThreads, kRowGroups=kRows/16;
-
-    /** @brief Join just one of the two independently branching teams. */
-    __device__ __forceinline__ void join(unsigned team)
-    {
-        asm volatile("bar.sync %0, %1;" :: "r"(team + 1), "n"(kThreads) : "memory");
-    }
-
-    /** @brief Each eight-row ldmatrix group touches all eight 16-byte banks once. */
-    __device__ __forceinline__ int swizzled(int row, int word)
-    { return row * 8 + (word ^ (row & 4)); }
-
-    template<int Bytes>
-    __device__ __forceinline__ void copyOperand(void *dst, const void *src, bool live)
-    {
-        const auto address = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
-        if constexpr (Bytes == 16)
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(address), "l"(src), "r"(live ? Bytes : 0) : "memory");
-        else
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(address), "l"(src), "r"(live ? Bytes : 0) : "memory");
-    }
-
-    __device__ __forceinline__ void readA(uint32_t (&a)[4], const uint32_t *p, int lane)
-    {
-        const auto addr=static_cast<uint32_t>(__cvta_generic_to_shared(p+swizzled(lane&15,(lane>>4)*4)));
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
-            : "=r"(a[0]),"=r"(a[1]),"=r"(a[2]),"=r"(a[3]) : "r"(addr));
-    }
-
-    __device__ __forceinline__ void readB(uint32_t (&b)[2], const uint32_t *p, int lane)
-    {
-        const auto addr=static_cast<uint32_t>(__cvta_generic_to_shared(p+swizzled(lane&7,((lane>>3)&1)*4)));
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-            : "=r"(b[0]),"=r"(b[1]) : "r"(addr));
-    }
-
-    __device__ __forceinline__ void multiply(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
-    {
-        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-            : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3])
-            : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b0),"r"(b1),"r"(0));
-    }
+    using namespace routed_imma_team;
+    constexpr int kRows = kGeometry.rowCapacity, kRowGroups = kRows / 16;
 
     template<unsigned CB> inline constexpr bool kDirect =
         CB == kNativeQuantisedMXFP4Codebook || CB == kNativeQuantisedQ8ExecutionCodebook;
@@ -89,13 +47,6 @@ namespace
         // Each lane exclusively owns one word per fragment: unit bank stride.
         alignas(16) float totals[kRows*kWidth];
     };
-
-    /** @return This team's region of the calling entry's admitted dynamic bank. */
-    __device__ __forceinline__ unsigned char *teamBank(unsigned team)
-    {
-        extern __shared__ __align__(16) unsigned char routedTeamBank[];
-        return routedTeamBank+team*kGeometry.teamScratchBytes;
-    }
 
     template<unsigned CB, int Width, int Chunk, int Depth>
     struct alignas(16) TeamBank

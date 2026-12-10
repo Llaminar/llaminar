@@ -10,7 +10,7 @@
 #pragma once
 
 #include "kernels/cuda/gemm/CUDAResidentGroupedExpertTiles.cuh"
-#include "kernels/cuda/gemm/CUDAResidentRoutedImma.cuh"
+#include "kernels/cuda/gemm/CUDAResidentRoutedImmaMXFP4Wide.cuh"
 #include "kernels/cuda/moe/CUDAExpertQ8Activation.cuh"
 #include <cooperative_groups.h>
 
@@ -184,13 +184,64 @@ namespace llaminar2::deepseek4::cuda::post_attention
             if(row>=count || offset<0 || count>a.groups.slots || offset>a.groups.slots-count) __trap();
             return expert::ResidentRoutedImmaTicket{int(ex),offset+row,min(int(geometry.rowCapacity),count-row),int(linear%columns*stripe)};
         };
-        const auto gateCols=groupedTilesFor(a.gateUp.columns,geometry.projectionColumns);
-        for(auto i=first;i<static_cast<std::size_t>(tickets)*gateCols;i+=step)
-            expert::publishResidentRoutedImmaGateUp(a.gateUp,ticket(i,gateCols,geometry.projectionColumns),team);
+        namespace wide = ::llaminar2::cuda::moe::wide_routed_mxfp4;
+        constexpr bool supportsWide = geometry.rowCapacity == wide::kWideRows;
+        constexpr auto mx = kNativeQuantisedMXFP4Codebook;
+        // A wide ticket is two adjacent positive column stripes. A hot
+        // MXFP4 expert reuses one packed ring across the whole ticket. Other
+        // codebooks in that same shape use the canonical stripe bodies,
+        // including the last positive partial stripe. Other shapes and SMs
+        // retain their original ticket geometry and all-format implementation.
+        {
+            constexpr unsigned base = geometry.projectionColumns;
+            const bool paired = supportsWide && a.gateUp.reduction == wide::kGateReduction &&
+                a.gateUp.parts == wide::kPartCount;
+            const unsigned stripe = paired ? 2 * base : base;
+            const auto columns = groupedTilesFor(a.gateUp.columns, stripe);
+            for (auto i = first; i < static_cast<std::size_t>(tickets) * columns; i += step)
+            {
+                auto t = ticket(i, columns, stripe);
+                if constexpr (supportsWide)
+                {
+                    if (paired && a.gateUp.gate[t.expert].codebook_id == mx && a.gateUp.up[t.expert].codebook_id == mx)
+                    {
+                        wide::projectWideMXFP4<true>(a.gateUp, t, team);
+                        continue;
+                    }
+                }
+                expert::publishResidentRoutedImmaGateUp(a.gateUp, t, team);
+                if (paired)
+                {
+                    t.column += base;
+                    if (t.column < a.gateUp.columns) expert::publishResidentRoutedImmaGateUp(a.gateUp, t, team);
+                }
+            }
+        }
         grid.sync(); // all positive SwiGLU Q8 producer tickets retire before Down
-        const auto downCols=groupedTilesFor(a.down.columns,2*geometry.projectionColumns);
-        for(auto i=first;i<static_cast<std::size_t>(tickets)*downCols;i+=step)
-            expert::publishResidentRoutedImmaDown(a.down,ticket(i,downCols,2*geometry.projectionColumns),team);
+        {
+            constexpr unsigned base = 2 * geometry.projectionColumns;
+            const bool paired = supportsWide && a.down.reduction == wide::kDownReduction && a.down.parts == wide::kPartCount;
+            const unsigned stripe = paired ? 2 * base : base;
+            const auto columns = groupedTilesFor(a.down.columns, stripe);
+            for (auto i = first; i < static_cast<std::size_t>(tickets) * columns; i += step)
+            {
+                auto t = ticket(i, columns, stripe);
+                if constexpr (supportsWide)
+                {
+                    if (paired && a.down.down[t.expert].codebook_id == mx)
+                    {
+                        wide::projectWideMXFP4<false>(a.down, t, team);
+                        continue;
+                    }
+                }
+                expert::publishResidentRoutedImmaDown(a.down, t, team);
+                if (paired)
+                {
+                    t.column += base;
+                    if (t.column < a.down.columns) expert::publishResidentRoutedImmaDown(a.down, t, team);
+                }
+            }
+        }
         grid.sync(); // both teams retire before other post phases reuse CTA resources
     }
 
