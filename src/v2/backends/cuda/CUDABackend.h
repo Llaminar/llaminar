@@ -787,6 +787,19 @@ namespace llaminar2
             void *dispatch_tickets_device,
             int device_id,
             void *stream) override;
+        [[nodiscard]] bool supportsMappedHostDispatchTicketPublication() const noexcept override
+        {
+            return true;
+        }
+        bool enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream) override;
         bool enqueuePublishDeviceGenerationDispatchTickets(
             void *control_device,
             int control_stride,

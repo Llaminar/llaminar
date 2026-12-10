@@ -440,6 +440,26 @@ namespace llaminar2
         return true;
     }
 
+    bool StageRunnerRegistry::waitForLastInferenceCompletionForBenchmarkAll()
+    {
+        if (entries_.empty())
+        {
+            LOG_ERROR("[StageRunnerRegistry] Benchmark completion boundary has no stage runners");
+            return false;
+        }
+        for (auto &entry : entries_)
+        {
+            if (!entry.runner ||
+                !entry.runner->waitForLastInferenceCompletionForBenchmark())
+            {
+                LOG_ERROR("[StageRunnerRegistry] Benchmark terminal-event wait failed for stage "
+                          << entry.stage_id << " (domain='" << entry.domain_name << "')");
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool StageRunnerRegistry::configureMTPRequestStopTokensAll(
         const std::vector<int32_t> &stop_tokens)
     {
@@ -2503,6 +2523,11 @@ namespace llaminar2
             return false;
         }
         return local_success;
+    }
+
+    bool GlobalOrchestrator::waitForLastInferenceCompletionForBenchmark()
+    {
+        return stage_runners_.waitForLastInferenceCompletionForBenchmarkAll();
     }
 
     bool StageRunnerRegistry::admitSparseQueryExecutionProgramAll(const DeviceGenerationAdmissionRequest &request)

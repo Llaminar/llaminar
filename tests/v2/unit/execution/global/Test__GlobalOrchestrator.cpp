@@ -16,14 +16,18 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "execution/global/GlobalOrchestrator.h"
+#include "execution/runner/OrchestrationRunner.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "planning/RankMemoryPlanInputs.h"
 #include "execution/global/OriginalCPUPipelineConstruction.h"
@@ -3118,5 +3122,266 @@ TEST_F(Test__GlobalOrchestrator, ColdCPUConstructionWithoutNativeOwnersPreserves
         FAIL()<<"The original nonstandard construction failure was swallowed";
     } catch(int error) {EXPECT_EQ(error,17);}
     EXPECT_FALSE(original_domains.originalCPUOwners());
+}
+
+/** @test GlobalOrchestrator::waitForLastInferenceCompletionForBenchmark delegates to all local stages and propagates failure. */
+TEST_F(Test__GlobalOrchestrator, BenchmarkCompletionWaitDelegatesToAllLocalStagesAndPropagatesFailure)
+{
+    class BenchmarkWaitStageRunner final : public MockDeviceRunner
+    {
+    public:
+        explicit BenchmarkWaitStageRunner(bool ok) : ok_(ok) {}
+        bool waitForLastInferenceCompletionForBenchmark() override
+        {
+            ++wait_calls;
+            return ok_;
+        }
+        int wait_calls = 0;
+        bool ok_ = true;
+    };
+
+    // Empty registry must fail cleanly.
+    {
+        StageRunnerRegistry empty_registry;
+        EXPECT_FALSE(empty_registry.waitForLastInferenceCompletionForBenchmarkAll());
+    }
+
+    // All local stages succeed -> returns true and visits every local stage.
+    {
+        MockMPIContext mpi(0, 2);
+        auto topo = buildNamedDomainHybridTopo(/*gpu_owner_rank=*/0);
+        auto stage0 = std::make_unique<BenchmarkWaitStageRunner>(true);
+        auto stage1 = std::make_unique<BenchmarkWaitStageRunner>(true);
+        auto *stage0_ptr = stage0.get();
+        auto *stage1_ptr = stage1.get();
+
+        GlobalOrchestrator::Config config;
+        config.topology = topo;
+        config.rank = 0;
+        config.world_size = 2;
+        config.mpi_ctx = &mpi;
+        config.stage_runners.push_back(makeStageRunnerEntry(topo, 0, 0, std::move(stage0)));
+        config.stage_runners.push_back(makeStageRunnerEntry(topo, 0, 1, std::move(stage1)));
+        config.vocab_size = VOCAB_SIZE;
+        config.d_model = D_MODEL;
+        config.architecture_name = "test_qwen35moe";
+
+        GlobalOrchestrator orch(admitHostedPipelineFixture(std::move(config), 10));
+        EXPECT_TRUE(orch.waitForLastInferenceCompletionForBenchmark());
+        EXPECT_EQ(stage0_ptr->wait_calls, 1);
+        EXPECT_EQ(stage1_ptr->wait_calls, 1);
+    }
+
+    // Any failing local stage must fail the completion boundary immediately.
+    {
+        MockMPIContext mpi(0, 2);
+        auto topo = buildNamedDomainHybridTopo(/*gpu_owner_rank=*/0);
+        auto stage0 = std::make_unique<BenchmarkWaitStageRunner>(false);
+        auto stage1 = std::make_unique<BenchmarkWaitStageRunner>(true);
+        auto *stage0_ptr = stage0.get();
+        auto *stage1_ptr = stage1.get();
+
+        GlobalOrchestrator::Config config;
+        config.topology = topo;
+        config.rank = 0;
+        config.world_size = 2;
+        config.mpi_ctx = &mpi;
+        config.stage_runners.push_back(makeStageRunnerEntry(topo, 0, 0, std::move(stage0)));
+        config.stage_runners.push_back(makeStageRunnerEntry(topo, 0, 1, std::move(stage1)));
+        config.vocab_size = VOCAB_SIZE;
+        config.d_model = D_MODEL;
+        config.architecture_name = "test_qwen35moe";
+
+        GlobalOrchestrator orch(admitHostedPipelineFixture(std::move(config), 10));
+        EXPECT_FALSE(orch.waitForLastInferenceCompletionForBenchmark());
+        EXPECT_EQ(stage0_ptr->wait_calls, 1);
+        EXPECT_EQ(stage1_ptr->wait_calls, 0);
+    }
+}
+
+/** @test Multi-rank global pipeline movement topology gather seals complete stages in both ROCm->CUDA and CUDA->ROCm orders. */
+TEST_F(Test__GlobalOrchestrator, GlobalMoEPipelineMovementTopologyGatherSealsCompleteStagesAcrossDirections)
+{
+    struct SharedBroadcastBus
+    {
+        explicit SharedBroadcastBus(int n) : world_size(n) {}
+        int world_size = 0;
+        std::mutex mu;
+        std::condition_variable cv;
+        struct Slot
+        {
+            int arrived = 0;
+            bool root_ready = false;
+            std::vector<int32_t> payload;
+        };
+        std::vector<Slot> slots;
+
+        void broadcastInt32(int rank, size_t call_index, int32_t *data, size_t count, int root)
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            if (slots.size() <= call_index)
+                slots.resize(call_index + 1);
+            auto &slot = slots[call_index];
+            if (rank == root)
+            {
+                slot.payload.assign(data, data + count);
+                slot.root_ready = true;
+            }
+            ++slot.arrived;
+            if (slot.arrived == world_size)
+            {
+                cv.notify_all();
+            }
+            else
+            {
+                cv.wait(lock, [&] { return slots[call_index].arrived == world_size; });
+            }
+            if (rank != root)
+            {
+                ASSERT_TRUE(slots[call_index].root_ready);
+                ASSERT_EQ(slots[call_index].payload.size(), count);
+                std::copy(slots[call_index].payload.begin(), slots[call_index].payload.end(), data);
+            }
+        }
+    };
+
+    class InProcessBroadcastMPIContext final : public MockMPIContext
+    {
+    public:
+        InProcessBroadcastMPIContext(int rank, int world_size, std::shared_ptr<SharedBroadcastBus> bus)
+            : MockMPIContext(rank, world_size), bus_(std::move(bus)) {}
+
+        void broadcast_int32(int32_t *data, size_t count, int root = 0) const override
+        {
+            bus_->broadcastInt32(rank(), next_call_++, data, count, root);
+        }
+
+    private:
+        std::shared_ptr<SharedBroadcastBus> bus_;
+        mutable size_t next_call_ = 0;
+    };
+
+    using Entry = OrchestrationRunner::GlobalPipelineStageMovementEntry;
+
+    // Test BOTH stage orders observed on 2xRTX 3090 + 4xMI50 PP:
+    //   1) ROCm(rank 1, L0-31) -> CUDA(rank 0, L32-47 + blk.48)
+    //   2) CUDA(rank 0, L0-15) -> ROCm(rank 1, L16-47 + blk.48)
+    for (const bool cuda_first : {false, true})
+    {
+        const std::vector<GlobalDeviceAddress> cuda_devs = {
+            GlobalDeviceAddress::cuda(0, 0, "node-a"),
+            GlobalDeviceAddress::cuda(1, 0, "node-a"),
+        };
+        const std::vector<GlobalDeviceAddress> rocm_devs = {
+            GlobalDeviceAddress::rocm(0, 1, "node-a"),
+            GlobalDeviceAddress::rocm(1, 1, "node-a"),
+            GlobalDeviceAddress::rocm(2, 1, "node-a"),
+            GlobalDeviceAddress::rocm(3, 1, "node-a"),
+        };
+
+        GlobalPPStageSpec s0;
+        s0.stage_id = 0;
+        s0.domain_name = cuda_first ? "cuda_stage" : "rocm_stage";
+        s0.first_layer = 0;
+        s0.last_layer = cuda_first ? 15 : 31;
+        s0.has_embedding = true;
+        s0.has_lm_head = false;
+        s0.owning_rank = cuda_first ? 0 : 1;
+        s0.inner_mode = InnerParallelism::LOCAL_TP;
+        s0.devices = cuda_first ? cuda_devs : rocm_devs;
+
+        GlobalPPStageSpec s1;
+        s1.stage_id = 1;
+        s1.domain_name = cuda_first ? "rocm_stage" : "cuda_stage";
+        s1.first_layer = s0.last_layer + 1;
+        s1.last_layer = 47;
+        s1.has_embedding = false;
+        s1.has_lm_head = true;
+        s1.owning_rank = cuda_first ? 1 : 0;
+        s1.inner_mode = InnerParallelism::LOCAL_TP;
+        s1.devices = cuda_first ? rocm_devs : cuda_devs;
+
+        const GlobalPPTopology topo = GlobalPPTopology::build({s0, s1}, /*total_layers=*/48, /*world_size=*/2);
+
+        const Entry e0{
+            .stage_id = 0,
+            .first_layer = s0.first_layer,
+            .main_last_layer = s0.last_layer + 1,
+            .routed_last_layer = s0.last_layer + 1,
+            .terminal = false,
+            .participants = s0.devices,
+            .topology = {.authority = MoEOptimizationAuthority::Device,
+                         .axes = MoEOptimizationMovementAxes::TierResidency},
+        };
+        const Entry e1{
+            .stage_id = 1,
+            .first_layer = s1.first_layer,
+            .main_last_layer = s1.last_layer + 1,
+            .routed_last_layer = 49, // includes blk.48 MTP layer on terminal stage
+            .terminal = true,
+            .participants = s1.devices,
+            .topology = {.authority = MoEOptimizationAuthority::Device,
+                         .axes = MoEOptimizationMovementAxes::ParticipantPlacement},
+        };
+
+        auto bus = std::make_shared<SharedBroadcastBus>(2);
+        std::vector<MoEOptimizationMovementTopology> results(2);
+        std::vector<std::exception_ptr> errors(2);
+        std::vector<std::thread> threads;
+        for (int rank = 0; rank < 2; ++rank)
+        {
+            threads.emplace_back([&, rank] {
+                try
+                {
+                    InProcessBroadcastMPIContext mpi(rank, 2, bus);
+                    std::vector<Entry> local;
+                    if (s0.owning_rank == rank) local.push_back(e0);
+                    if (s1.owning_rank == rank) local.push_back(e1);
+                    results[rank] = OrchestrationRunner::gatherGlobalMoEPipelineMovementTopology(
+                        topo, local, mpi);
+                }
+                catch (...)
+                {
+                    errors[rank] = std::current_exception();
+                }
+            });
+        }
+        for (auto &t : threads) t.join();
+        for (int rank = 0; rank < 2; ++rank)
+        {
+            ASSERT_EQ(errors[rank], nullptr);
+            EXPECT_TRUE(results[rank].valid());
+            EXPECT_EQ(results[rank].authority, MoEOptimizationAuthority::Pipeline);
+            EXPECT_EQ(results[rank].axes, MoEOptimizationMovementAxes::Both);
+            ASSERT_EQ(results[rank].stages.entries().size(), 2u);
+            EXPECT_EQ(results[rank].stages.entries()[0].identity.firstLayer(), 0);
+            EXPECT_EQ(results[rank].stages.entries()[0].identity.mainLastLayer(), s0.last_layer + 1);
+            EXPECT_FALSE(results[rank].stages.entries()[0].identity.terminal());
+            EXPECT_EQ(results[rank].stages.entries()[0].identity.participants(), s0.devices);
+            EXPECT_EQ(results[rank].stages.entries()[1].identity.firstLayer(), s1.first_layer);
+            EXPECT_EQ(results[rank].stages.entries()[1].identity.mainLastLayer(), 48);
+            EXPECT_EQ(results[rank].stages.entries()[1].identity.routedLastLayer(), 49);
+            EXPECT_TRUE(results[rank].stages.entries()[1].identity.terminal());
+            EXPECT_EQ(results[rank].stages.entries()[1].identity.participants(), s1.devices);
+        }
+        EXPECT_EQ(results[0], results[1]);
+    }
+
+    // Single-rank missing stage metadata must still fail strictly via seal/validation.
+    {
+        GlobalPPStageSpec s0;
+        s0.stage_id = 0;
+        s0.first_layer = 0;
+        s0.last_layer = 15;
+        s0.has_embedding = true;
+        s0.has_lm_head = true;
+        s0.owning_rank = 0;
+        s0.devices = {GlobalDeviceAddress::cuda(0, 0, "node-a")};
+        const GlobalPPTopology topo = GlobalPPTopology::build({s0}, 16, 1);
+        MockMPIContext mpi(0, 1);
+        EXPECT_THROW(
+            (void)OrchestrationRunner::gatherGlobalMoEPipelineMovementTopology(topo, {}, mpi),
+            std::invalid_argument);
+    }
 }
 }

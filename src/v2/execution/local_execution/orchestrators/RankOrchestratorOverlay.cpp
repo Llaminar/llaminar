@@ -984,7 +984,53 @@ namespace llaminar2
                 if(runner)runner->resetInferenceState(request);
             },[]{},[]{});
         }else{
-            for(auto& runner:device_runners_)if(runner)runner->resetInferenceState(request);
+            // Replay-preserving request/setup resets mutate only per-device
+            // graph session state, streams, and KV/GDN/MTP buffers without
+            // touching shared KernelFactory/PreparedWeightStore dynamic tables.
+            // Dispatch sibling TP participants concurrently across the persistent
+            // worker pool so 4-GPU/2-GPU resets do not serialize on one host thread.
+            if (request.preserve_replay_safe_graphs &&
+                device_runners_.size() > 1)
+            {
+                if (!tp_worker_pool_)
+                {
+                    tp_worker_pool_ = makeParticipantWorkerPool(device_runners_);
+                }
+            }
+            if (request.preserve_replay_safe_graphs &&
+                device_runners_.size() > 1 &&
+                tp_worker_pool_ &&
+                tp_worker_pool_->numWorkers() == device_runners_.size())
+            {
+                tp_worker_pool_->dispatch([this, &request](size_t index) {
+                    if (index < device_runners_.size() && device_runners_[index])
+                    {
+                        device_runners_[index]->resetInferenceState(request);
+                    }
+                    return true;
+                });
+                const int timeout_ms = effectiveTPWorkerJoinTimeoutMs();
+                auto results = tp_worker_pool_->collectAll(timeout_ms);
+                for (const auto &result : results)
+                {
+                    if (!result.completed && timeout_ms > 0)
+                    {
+                        abortAfterTPWorkerTimeout(
+                            "resetInferenceState",
+                            timeout_ms,
+                            result.worker_index,
+                            device_runners_.size());
+                    }
+                    if (result.exception)
+                    {
+                        std::rethrow_exception(result.exception);
+                    }
+                }
+            }
+            else
+            {
+                for(auto& runner:device_runners_)if(runner)runner->resetInferenceState(request);
+            }
         }
 
         // Reset PP stage runners (each has its own KV/GDN owner).

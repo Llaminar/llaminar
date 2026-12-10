@@ -18574,6 +18574,13 @@ add_v2_test(V2_Integration_PipelinePrefixLogicalStateProjection
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_PipelinePrefixLogicalStateProjection)
+add_v2_test(V2_Integration_RankParallelResetAndPipelineDomainArgmax
+    COMMAND $<TARGET_FILE:v2_test_multi_device_orchestrator>
+        --gtest_filter=Test__RankOrchestrator.ResetInferenceStateRunsSiblingTPParticipantsInParallelWhenPreservingReplay:Test__RankOrchestrator.PipelineDomainTailEnablesCompactShardArgmaxContract
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;LocalTP;Pipeline;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_RankParallelResetAndPipelineDomainArgmax)
 
 add_v2_test(V2_Integration_RankOriginalPendingConditionProbeReplay
     COMMAND $<TARGET_FILE:v2_test_multi_device_orchestrator>
@@ -26874,6 +26881,13 @@ add_v2_test(V2_Integration_MPIRepetitionPolicy
     MPI_PROCS 1 NO_MODELS TIMEOUT 30
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPIRepetitionPolicy)
+add_v2_test(V2_Integration_MPIClearCacheCleanSkip
+    COMMAND $<TARGET_FILE:v2_unit_mpi_coordinated_mode>
+        --gtest_filter=Test__MPICoordinatedMode.ClearCacheSkipsRedundantBackToBackCleanResetOnRootButResetsWhenDirty
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MPI;CoordinatedMode;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPIClearCacheCleanSkip)
 message(STATUS "V2 Tests: Added MPI coordinated mode unit tests")
 
 # Exact request payload extents use the real MPI profiling ABI. The three-rank
@@ -27931,6 +27945,12 @@ add_v2_test(V2_Integration_PrefixRestoredChainOwnership_Global
     LABELS "V2;Integration;ProductionTestPreflight;PrefixCache;PP;Lifecycle;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixRestoredChainOwnership_Global)
+add_v2_test(V2_Integration_GlobalPPBenchmarkWaitAndMovementTopology
+    COMMAND $<TARGET_FILE:v2_test_global_orchestrator>
+        --gtest_filter=Test__GlobalOrchestrator.BenchmarkCompletionWaitDelegatesToAllLocalStagesAndPropagatesFailure:Test__GlobalOrchestrator.GlobalMoEPipelineMovementTopologyGatherSealsCompleteStagesAcrossDirections
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GlobalPP;MoE;Pipeline;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GlobalPPBenchmarkWaitAndMovementTopology)
 
 message(STATUS "V2 Tests: Added GlobalOrchestrator unit tests")
 
@@ -29403,6 +29423,12 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;Qwen;GraphCapture;Regression"
                 MPI_PROCS 1 NO_MODELS TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RepetitionPenalty_${_repetition_backend})
+            add_v2_test(V2_Integration_MappedHostDispatchTicketReplay_${_repetition_backend}
+                COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                    --gtest_filter=GPU/GPUSamplingTest.PublishDeviceGenerationDispatchTicketToMappedHostMatchesDeviceReplay/${_repetition_backend}
+                LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;GenerationController;GraphCapture;ByteExact;Replay;Regression"
+                MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MappedHostDispatchTicketReplay_${_repetition_backend})
         endif()
     endforeach()
     if(HAVE_CUDA)

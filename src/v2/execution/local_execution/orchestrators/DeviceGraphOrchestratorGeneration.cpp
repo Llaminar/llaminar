@@ -822,7 +822,7 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     if (!bindRetainedStorageSubmissionStream(loop.stream, error)) return false;
 
     const bool use_compact_shard_argmax =
-        greedy && !law.has_penalties() && !pipeline_tail && !pipeline_domain_tail &&
+        greedy && !law.has_penalties() && !pipeline_tail &&
         state_.device_id.is_gpu() && graph_builder_ &&
         graph_builder_->config().lm_head_column_parallel &&
         graph_builder_->config().hasNativeLocalVocabularyGather() &&

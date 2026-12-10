@@ -2565,6 +2565,7 @@ namespace llaminar2
 
     GenerationResult OrchestrationRunner::decodeStep()
     {
+        request_state_clean_ = false;
         GenerationResult result;
 
         if (debugEnv().runtime_debug.mtp_depth_transaction_trace &&
@@ -3380,6 +3381,7 @@ namespace llaminar2
 
     GenerationResult OrchestrationRunner::forceDecodeToken(int32_t token)
     {
+        request_state_clean_ = false;
         GenerationResult result;
 
         if (host_sparse_query_admission_)
@@ -4120,6 +4122,7 @@ namespace llaminar2
         int max_new_tokens,
         const SamplingParams &sampling)
     {
+        request_state_clean_ = false;
         GenerationResult result;
 
         if (!initialization_lifecycle_.readyForInference())
@@ -4250,6 +4253,8 @@ namespace llaminar2
 
     MoEOptimizationMovementTopology OrchestrationRunner::moeOptimizationMovementTopology() const
     {
+        if (global_pipeline_movement_topology_)
+            return *global_pipeline_movement_topology_;
         if (!moe_pipeline_prepared_plan_)
             return describeMoEOptimizationMovementTopology(config_.moe_routed_expert_plan.get());
         const auto &prepared = moe_pipeline_prepared_plan_->stages();
@@ -4408,6 +4413,7 @@ namespace llaminar2
     bool OrchestrationRunner::maybeApplyMoERebalance(
         uint64_t committed_tokens)
     {
+        request_state_clean_ = false;
         if (committed_tokens == 0u)
         {
             return setError(

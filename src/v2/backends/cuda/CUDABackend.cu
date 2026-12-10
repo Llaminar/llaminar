@@ -2608,6 +2608,15 @@ namespace llaminar2
         sampling_math::DeviceGenerationDispatchTicket *tickets,
         int device_idx,
         void *stream);
+    extern "C" bool cudaOps_publish_device_generation_dispatch_tickets_mapped(
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *maintenance_due,
+        sampling_math::DeviceGenerationDispatchTicket *tickets,
+        sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
+        int device_idx,
+        void *stream);
     extern "C" bool cudaOps_publish_device_generation_dispatch_tickets(
         int *control,
         int control_stride,

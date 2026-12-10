@@ -386,6 +386,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::prefill(const std::vector<int32_t> &prompt_tokens)
     {
+        request_state_clean_ = false;
         if (!initialization_lifecycle_.readyForInference())
         {
             setError("Runner not initialized");
@@ -1300,6 +1301,7 @@ namespace llaminar2
     bool OrchestrationRunner::prefillBatch(
         const std::vector<std::vector<int32_t>> &token_batches)
     {
+        request_state_clean_ = false;
         if (debugEnv().runtime_debug.mtp_depth_transaction_trace)
             return setError("MTP depth-transaction trace requires exactly one logical request");
         if (!initialization_lifecycle_.readyForInference())
@@ -1525,6 +1527,7 @@ namespace llaminar2
 
     GenerationBatchResult OrchestrationRunner::decodeStepBatch(int request_batch)
     {
+        request_state_clean_ = false;
         GenerationBatchResult batch_result;
 
         if (!initialization_lifecycle_.readyForInference())

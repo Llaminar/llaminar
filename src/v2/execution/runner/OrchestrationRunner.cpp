@@ -456,6 +456,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::initialize()
     {
+        request_state_clean_ = false;
         // Direct API callers share the public startup authority boundary.
         // Reject authored scope before MPI, planning, model or graph work.
         if (config_.mtp.depth_policy.scope != MTPDepthPolicyScope{})
@@ -594,6 +595,18 @@ namespace llaminar2
                     [&]
                     {
                         return freezeMoEExpertOverlayPlanForLoadedModel();
+                    }))
+            {
+                return false;
+            }
+
+            // Step 4c.25: Gather and seal the complete global pipeline movement
+            // topology across ranks once every rank has frozen its local stages.
+            if (!run_phase(
+                    "publishGlobalMoEPipelineMovementTopology",
+                    [&]
+                    {
+                        return publishGlobalMoEPipelineMovementTopology();
                     }))
             {
                 return false;
@@ -989,6 +1002,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::initializeForDryRun()
     {
+        request_state_clean_ = false;
         // Direct API callers share the public startup authority boundary.
         // Reject authored scope before MPI, planning, model or graph work.
         if (config_.mtp.depth_policy.scope != MTPDepthPolicyScope{})
@@ -1060,6 +1074,13 @@ namespace llaminar2
                 [&]
                 {
                     return freezeMoEExpertOverlayPlanForLoadedModel();
+                }))
+            return false;
+        if (!run_phase(
+                "publishGlobalMoEPipelineMovementTopology",
+                [&]
+                {
+                    return publishGlobalMoEPipelineMovementTopology();
                 }))
             return false;
         if (!run_phase(
@@ -1273,6 +1294,8 @@ namespace llaminar2
             }
         }
         moe_pipeline_stage_bindings_.clear();
+        global_pipeline_movement_topology_.reset();
+        request_state_clean_ = false;
         model_context_pipeline_host_restored_ = false;
         if (reusable_execution_workspaces_ &&
             !reusable_execution_workspaces_->valid())

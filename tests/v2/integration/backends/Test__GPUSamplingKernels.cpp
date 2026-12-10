@@ -19745,4 +19745,163 @@ namespace
         backend_->free(controller_device, device_id_);
     }
 
+    /**
+     * @test CUDA and ROCm mapped host dispatch ticket publication matches device ticket bit-for-bit inside captured graphs.
+     */
+    TEST_P(GPUSamplingTest, PublishDeviceGenerationDispatchTicketToMappedHostMatchesDeviceReplay)
+    {
+        using namespace llaminar2::sampling_math;
+
+        ASSERT_TRUE(backend_->supportsMappedHostDispatchTicketPublication())
+            << "Backend " << GetParam()
+            << " must support mapped host dispatch ticket publication";
+
+        constexpr uint64_t session_epoch = 0x1122334455667788ull;
+        constexpr uint64_t workspace_generation = 0x8877665544332211ull;
+
+        void *control_device = backend_->allocate(
+            sizeof(int) * kDeviceGenerationControlCount, device_id_);
+        void *maintenance_due_device =
+            backend_->allocate(sizeof(uint32_t), device_id_);
+        void *ticket_device = backend_->allocate(
+            sizeof(DeviceGenerationDispatchTicket), device_id_);
+        void *mapped_ticket_device_alias = nullptr;
+        void *mapped_ticket_host = backend_->allocateMapped(
+            sizeof(DeviceGenerationDispatchTicket),
+            device_id_,
+            &mapped_ticket_device_alias);
+        ASSERT_NE(control_device, nullptr);
+        ASSERT_NE(maintenance_due_device, nullptr);
+        ASSERT_NE(ticket_device, nullptr);
+        ASSERT_NE(mapped_ticket_host, nullptr);
+        ASSERT_NE(mapped_ticket_device_alias, nullptr);
+
+        std::array<int, kDeviceGenerationControlCount> control{};
+        DeviceGenerationPolicy policy{};
+        policy.mode = DeviceGenerationPolicyMode::Dynamic;
+        policy.initial_depth = 7;
+        policy.minimum_depth = 1;
+        policy.maximum_depth = DeviceGenerationPolicy::kMaximumSupportedDraftDepth;
+        ASSERT_TRUE(policy.valid());
+        ASSERT_TRUE(initialize_device_generation_control(
+            /*max_new_tokens=*/64,
+            /*response_capacity=*/64,
+            policy,
+            control.data()));
+
+        ASSERT_TRUE(copyHostToDevice(
+            control_device,
+            control.data(),
+            sizeof(control),
+            device_id_,
+            stream_));
+        ASSERT_TRUE(backend_->enqueueInitializeDeviceGenerationDispatchTicket(
+            session_epoch,
+            workspace_generation,
+            control_device,
+            kDeviceGenerationControlCount,
+            /*request_count=*/1,
+            ticket_device,
+            device_id_,
+            stream_));
+        ASSERT_TRUE(backend_->synchronizeStream(stream_, device_id_));
+
+        const DeviceId device =
+            GetParam() == "CUDA" ? DeviceId::cuda(device_id_)
+                                 : DeviceId::rocm(device_id_);
+        auto &context = GPUDeviceContextPool::instance().getContext(device);
+        auto publication = context.createGraphCapture(stream_);
+        ASSERT_NE(publication, nullptr);
+        ASSERT_TRUE(publication->beginCapture());
+        ASSERT_TRUE(backend_->enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+            control_device,
+            kDeviceGenerationControlCount,
+            /*request_count=*/1,
+            maintenance_due_device,
+            ticket_device,
+            mapped_ticket_device_alias,
+            device_id_,
+            stream_));
+        ASSERT_TRUE(publication->endCapture());
+        ASSERT_TRUE(publication->instantiate());
+
+        void *const replay_stream = backend_->createStream(device_id_);
+        ASSERT_NE(replay_stream, nullptr);
+        void *const ready_event = backend_->createEvent(device_id_);
+        ASSERT_NE(ready_event, nullptr);
+
+        struct ReplayStep
+        {
+            int tx_count;
+            int response_tokens;
+            int draft_depth;
+            int complete;
+            uint32_t maintenance_due;
+        };
+        const std::array<ReplayStep, 3> steps = {{
+            {.tx_count = 4, .response_tokens = 11, .draft_depth = 7, .complete = 0, .maintenance_due = 0u},
+            {.tx_count = 12, .response_tokens = 37, .draft_depth = 15, .complete = 0, .maintenance_due = 1u},
+            {.tx_count = 19, .response_tokens = 64, .draft_depth = 0, .complete = 1, .maintenance_due = 0u},
+        }};
+
+        for (const auto &step : steps)
+        {
+            std::memset(mapped_ticket_host, 0xA5, sizeof(DeviceGenerationDispatchTicket));
+            control[kDeviceGenerationControlTransactionCount] = step.tx_count;
+            control[kDeviceGenerationControlResponseTokenCount] = step.response_tokens;
+            control[kDeviceGenerationControlCurrentDraftDepth] = step.draft_depth;
+            control[kDeviceGenerationControlActiveVerifierRowCount] = step.draft_depth + 1;
+            control[kDeviceGenerationControlRequestComplete] = step.complete;
+
+            ASSERT_TRUE(copyHostToDevice(
+                control_device,
+                control.data(),
+                sizeof(control),
+                device_id_,
+                replay_stream));
+            ASSERT_TRUE(copyHostToDevice(
+                maintenance_due_device,
+                &step.maintenance_due,
+                sizeof(step.maintenance_due),
+                device_id_,
+                replay_stream));
+            ASSERT_TRUE(publication->launchOnStream(replay_stream));
+            ASSERT_TRUE(backend_->recordEvent(ready_event, device_id_, replay_stream));
+            ASSERT_TRUE(backend_->waitForEvent(ready_event, device_id_));
+
+            DeviceGenerationDispatchTicket mapped_observed{};
+            std::memcpy(
+                &mapped_observed,
+                mapped_ticket_host,
+                sizeof(mapped_observed));
+
+            DeviceGenerationDispatchTicket device_observed{};
+            ASSERT_TRUE(copyDeviceToHost(
+                &device_observed,
+                ticket_device,
+                sizeof(device_observed),
+                device_id_,
+                replay_stream));
+
+            EXPECT_EQ(
+                std::memcmp(&mapped_observed, &device_observed, sizeof(DeviceGenerationDispatchTicket)),
+                0)
+                << "Mapped host ticket must match device ticket bit-for-bit on " << GetParam();
+            EXPECT_TRUE(mapped_observed.matchesLifecycle(session_epoch, workspace_generation));
+            EXPECT_EQ(mapped_observed.transaction_count, step.tx_count);
+            EXPECT_EQ(mapped_observed.committed_output_tokens, step.response_tokens);
+            EXPECT_EQ(mapped_observed.next_draft_depth, step.draft_depth);
+            EXPECT_EQ(mapped_observed.complete, step.complete);
+            EXPECT_EQ(mapped_observed.maintenance_due, static_cast<int>(step.maintenance_due));
+            EXPECT_EQ(mapped_observed.healthy, 1);
+        }
+
+        backend_->destroyEvent(ready_event, device_id_);
+        backend_->destroyStream(replay_stream, device_id_);
+        backend_->freeMapped(mapped_ticket_host, device_id_);
+        backend_->free(ticket_device, device_id_);
+        backend_->free(maintenance_due_device, device_id_);
+        backend_->free(control_device, device_id_);
+    }
+
 } // anonymous namespace

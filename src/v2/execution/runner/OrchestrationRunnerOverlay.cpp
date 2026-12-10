@@ -752,6 +752,326 @@ namespace llaminar2
         }
     }
 
+    MoEOptimizationMovementTopology
+    OrchestrationRunner::gatherGlobalMoEPipelineMovementTopology(
+        const GlobalPPTopology &global_topology,
+        const std::vector<GlobalPipelineStageMovementEntry> &local_stages,
+        const IMPIContext &mpi_ctx)
+    {
+        constexpr int32_t kHeaderWords = 7;
+        constexpr int32_t kMaxWireWords = 65536;
+        constexpr int32_t kMaxHostnameBytes = 4096;
+
+        const int world_size = mpi_ctx.world_size();
+        const int my_rank = mpi_ctx.rank();
+        if (global_topology.stages.empty() || world_size <= 0 ||
+            my_rank < 0 || my_rank >= world_size ||
+            global_topology.world_size != world_size)
+        {
+            throw std::invalid_argument(
+                "Global MoE pipeline movement topology requires a valid all-rank topology and MPI context");
+        }
+
+        const auto decode_authority = [](int32_t raw) -> MoEOptimizationAuthority {
+            switch (raw)
+            {
+            case static_cast<int32_t>(MoEOptimizationAuthority::None):
+                return MoEOptimizationAuthority::None;
+            case static_cast<int32_t>(MoEOptimizationAuthority::Host):
+                return MoEOptimizationAuthority::Host;
+            case static_cast<int32_t>(MoEOptimizationAuthority::Device):
+                return MoEOptimizationAuthority::Device;
+            default:
+                throw std::invalid_argument(
+                    "Global MoE pipeline movement topology received an invalid stage authority");
+            }
+        };
+        const auto decode_axes = [](int32_t raw) -> MoEOptimizationMovementAxes {
+            switch (raw)
+            {
+            case static_cast<int32_t>(MoEOptimizationMovementAxes::None):
+                return MoEOptimizationMovementAxes::None;
+            case static_cast<int32_t>(MoEOptimizationMovementAxes::TierResidency):
+                return MoEOptimizationMovementAxes::TierResidency;
+            case static_cast<int32_t>(MoEOptimizationMovementAxes::ParticipantPlacement):
+                return MoEOptimizationMovementAxes::ParticipantPlacement;
+            case static_cast<int32_t>(MoEOptimizationMovementAxes::Both):
+                return MoEOptimizationMovementAxes::Both;
+            default:
+                throw std::invalid_argument(
+                    "Global MoE pipeline movement topology received invalid movement axes");
+            }
+        };
+        const auto decode_device_type = [](int32_t raw) -> DeviceType {
+            switch (raw)
+            {
+            case static_cast<int32_t>(DeviceType::CPU):
+                return DeviceType::CPU;
+            case static_cast<int32_t>(DeviceType::CUDA):
+                return DeviceType::CUDA;
+            case static_cast<int32_t>(DeviceType::ROCm):
+                return DeviceType::ROCm;
+            case static_cast<int32_t>(DeviceType::Vulkan):
+                return DeviceType::Vulkan;
+            case static_cast<int32_t>(DeviceType::Metal):
+                return DeviceType::Metal;
+            default:
+                throw std::invalid_argument(
+                    "Global MoE pipeline movement topology received an invalid participant device type");
+            }
+        };
+
+        std::vector<MoEOptimizationStages<MoEOptimizationMovementTopology>::Entry> sealed_entries;
+        sealed_entries.reserve(global_topology.stages.size());
+
+        for (std::size_t stage_index = 0; stage_index < global_topology.stages.size(); ++stage_index)
+        {
+            const auto &spec = global_topology.stages[stage_index];
+            if (spec.stage_id != static_cast<int>(stage_index))
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline movement topology stages must be densely ordered from 0");
+            }
+            const int source_rank = spec.is_global_tp
+                ? (spec.participating_ranks.empty() ? -1 : spec.participating_ranks.front())
+                : spec.owning_rank;
+            if (source_rank < 0 || source_rank >= world_size)
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage has no valid owning rank");
+            }
+
+            std::vector<int32_t> wire;
+            if (my_rank == source_rank)
+            {
+                const GlobalPipelineStageMovementEntry *matched = nullptr;
+                for (const auto &entry : local_stages)
+                {
+                    if (entry.stage_id != spec.stage_id)
+                        continue;
+                    if (matched != nullptr)
+                    {
+                        throw std::invalid_argument(
+                            "Global MoE pipeline movement topology found duplicate local stage ownership");
+                    }
+                    matched = &entry;
+                }
+                if (matched == nullptr)
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline owning rank is missing its frozen stage movement metadata");
+                }
+                if (!matched->topology.stages.empty() || !matched->topology.valid() ||
+                    matched->first_layer != spec.first_layer ||
+                    matched->main_last_layer != spec.last_layer + 1 ||
+                    matched->terminal != spec.has_lm_head ||
+                    matched->participants.empty())
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline local stage metadata disagrees with global stage topology");
+                }
+
+                wire.reserve(static_cast<std::size_t>(kHeaderWords) + matched->participants.size() * 20u);
+                wire.push_back(matched->first_layer);
+                wire.push_back(matched->main_last_layer);
+                wire.push_back(matched->routed_last_layer);
+                wire.push_back(matched->terminal ? 1 : 0);
+                wire.push_back(static_cast<int32_t>(matched->topology.authority));
+                wire.push_back(static_cast<int32_t>(matched->topology.axes));
+                wire.push_back(static_cast<int32_t>(matched->participants.size()));
+                for (const auto &participant : matched->participants)
+                {
+                    if (participant.hostname.size() > static_cast<std::size_t>(kMaxHostnameBytes))
+                    {
+                        throw std::invalid_argument(
+                            "Global MoE pipeline participant hostname exceeds wire limit");
+                    }
+                    wire.push_back(participant.numa_node);
+                    wire.push_back(static_cast<int32_t>(participant.device_type));
+                    wire.push_back(participant.device_ordinal);
+                    wire.push_back(static_cast<int32_t>(participant.hostname.size()));
+                    for (unsigned char ch : participant.hostname)
+                    {
+                        wire.push_back(static_cast<int32_t>(ch));
+                    }
+                }
+                if (wire.size() > static_cast<std::size_t>(kMaxWireWords))
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline stage movement payload exceeds wire limit");
+                }
+            }
+
+            if (world_size > 1)
+            {
+                int32_t wire_words = (my_rank == source_rank)
+                    ? static_cast<int32_t>(wire.size())
+                    : 0;
+                mpi_ctx.broadcast_int32(&wire_words, 1, source_rank);
+                if (wire_words < kHeaderWords || wire_words > kMaxWireWords)
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline stage movement payload length is invalid");
+                }
+                if (my_rank != source_rank)
+                {
+                    wire.resize(static_cast<std::size_t>(wire_words));
+                }
+                mpi_ctx.broadcast_int32(wire.data(), wire.size(), source_rank);
+            }
+
+            if (wire.size() < static_cast<std::size_t>(kHeaderWords))
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement payload is truncated");
+            }
+            const int first_layer = wire[0];
+            const int main_last_layer = wire[1];
+            const int routed_last_layer = wire[2];
+            const bool terminal = (wire[3] != 0);
+            const auto authority = decode_authority(wire[4]);
+            const auto axes = decode_axes(wire[5]);
+            const int32_t participant_count = wire[6];
+            if (wire[3] != 0 && wire[3] != 1)
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement terminal flag is malformed");
+            }
+            if (participant_count <= 0 ||
+                first_layer != spec.first_layer ||
+                main_last_layer != spec.last_layer + 1 ||
+                terminal != spec.has_lm_head)
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement header disagrees with global topology");
+            }
+
+            std::size_t cursor = static_cast<std::size_t>(kHeaderWords);
+            std::vector<GlobalDeviceAddress> participants;
+            participants.reserve(static_cast<std::size_t>(participant_count));
+            for (int32_t p = 0; p < participant_count; ++p)
+            {
+                if (cursor + 4u > wire.size())
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline participant metadata is truncated");
+                }
+                GlobalDeviceAddress addr;
+                addr.numa_node = wire[cursor++];
+                addr.device_type = decode_device_type(wire[cursor++]);
+                addr.device_ordinal = wire[cursor++];
+                const int32_t host_len = wire[cursor++];
+                if (host_len < 0 || host_len > kMaxHostnameBytes ||
+                    cursor + static_cast<std::size_t>(host_len) > wire.size())
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline participant hostname payload is malformed");
+                }
+                addr.hostname.resize(static_cast<std::size_t>(host_len));
+                for (int32_t c = 0; c < host_len; ++c)
+                {
+                    const int32_t byte_val = wire[cursor++];
+                    if (byte_val < 0 || byte_val > 255)
+                    {
+                        throw std::invalid_argument(
+                            "Global MoE pipeline participant hostname contains non-byte value");
+                    }
+                    addr.hostname[static_cast<std::size_t>(c)] = static_cast<char>(byte_val);
+                }
+                participants.push_back(std::move(addr));
+            }
+            if (cursor != wire.size())
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement payload has trailing bytes");
+            }
+
+            MoEOptimizationMovementTopology stage_topology{
+                .authority = authority,
+                .axes = axes,
+            };
+            if (!stage_topology.valid())
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement topology is invalid");
+            }
+            sealed_entries.push_back({
+                MoEOptimizationStageIdentity{
+                    stage_index,
+                    first_layer,
+                    main_last_layer,
+                    routed_last_layer,
+                    std::move(participants),
+                    terminal},
+                std::move(stage_topology)});
+        }
+
+        return composeMoEOptimizationMovementTopology(
+            MoEOptimizationStages<MoEOptimizationMovementTopology>::seal(
+                std::move(sealed_entries)));
+    }
+
+    bool OrchestrationRunner::publishGlobalMoEPipelineMovementTopology()
+    {
+        global_pipeline_movement_topology_.reset();
+        if (!moe_pipeline_prepared_plan_)
+            return true;
+
+        const auto &admission = *moe_pipeline_prepared_plan_->admission();
+        if (!admission.globalPipeline())
+            return true;
+
+        if (!mpi_ctx_)
+        {
+            return setError(
+                "Global MoE pipeline movement topology requires the original MPI context");
+        }
+
+        try
+        {
+            const auto &prepared = moe_pipeline_prepared_plan_->stages();
+            const auto &admitted = admission.stages();
+            std::vector<GlobalPipelineStageMovementEntry> local_stages;
+            local_stages.reserve(prepared.size());
+            for (std::size_t i = 0; i < prepared.size(); ++i)
+            {
+                const auto &topology = admitted.at(i).topology();
+                const auto &scope = topology.scope();
+                const auto &metadata = prepared[i].metadata;
+                const auto &placement = *prepared[i].placement;
+                const auto continuation = std::find_if(
+                    placement.domains.begin(), placement.domains.end(),
+                    [&](const auto &domain) {
+                        return domain.name == placement.effectiveBaseModelDomain();
+                    });
+                if (continuation == placement.domains.end())
+                {
+                    throw std::logic_error(
+                        "Pipeline movement topology lost its admitted continuation domain");
+                }
+                local_stages.push_back(GlobalPipelineStageMovementEntry{
+                    .stage_id = topology.stageId(),
+                    .first_layer = scope.first_layer,
+                    .main_last_layer = scope.last_layer,
+                    .routed_last_layer = metadata.first_model_layer + metadata.num_layers,
+                    .terminal = scope.has_lm_head,
+                    .participants = continuation->participants,
+                    .topology = describeMoEOptimizationMovementTopology(prepared[i].placement.get()),
+                });
+            }
+            global_pipeline_movement_topology_ = gatherGlobalMoEPipelineMovementTopology(
+                *admission.globalPipeline(), local_stages, *mpi_ctx_);
+            return true;
+        }
+        catch (const std::exception &error)
+        {
+            global_pipeline_movement_topology_.reset();
+            return setError(
+                std::string("Failed to seal global MoE pipeline movement topology: ") +
+                error.what());
+        }
+    }
+
     bool OrchestrationRunner::initializeContinuationRequestGroup()
     {
         if (continuation_request_group_)

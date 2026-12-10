@@ -1314,15 +1314,14 @@ namespace llaminar2
                     (prefill_reset.ready_demoted > 0 || prefill_reset.initialized > 0);
 
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (stage)
                     {
                         if (lazy_prefill_only)
-                            node->stage->resetSessionStatePreservingLazyInitialization();
+                            stage->resetSessionStatePreservingLazyInitialization();
                         else
-                            node->stage->resetSessionStatePreservingCapturedReplay();
+                            stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -1356,11 +1355,10 @@ namespace llaminar2
 
             if (graph)
             {
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
-                        node->stage->resetSessionState();
+                    if (stage)
+                        stage->resetSessionState();
                 }
             }
 

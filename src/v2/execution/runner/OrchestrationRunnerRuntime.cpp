@@ -103,6 +103,7 @@ namespace llaminar2
         {
             return setError(*error);
         }
+        request_state_clean_ = false;
 
         if (mpi_coordinated_mode_ && mpi_ctx_ &&
             mpi_ctx_->world_size() > 1 &&
@@ -297,28 +298,43 @@ namespace llaminar2
                 "serving session");
         }
 
-        // Request-boundary reset: broadcast to worker ranks so they clear
-        // KV/recurrent state in lockstep while preserving reusable graph caches.
-        if (mpi_coordinated_mode_ && mpi_ctx_ &&
-            mpi_ctx_->rank() == mpi_coordinated_root_rank_ &&
-            mpi_ctx_->world_size() > 1)
-            broadcastCommand(MPICommand::CLEAR_CACHE);
+        const bool is_coordinated_worker =
+            mpi_coordinated_mode_ && mpi_ctx_ &&
+            mpi_ctx_->world_size() > 1 &&
+            mpi_ctx_->rank() != mpi_coordinated_root_rank_;
+        const bool can_skip_redundant_reset =
+            !is_coordinated_worker &&
+            request_state_clean_ &&
+            mtpRequestPolicyTransitionIsIdle() &&
+            (!runner_ || runner_->get_position() == 0);
 
-        resetUnderlyingRunnerRequestState("request-clear-cache");
-        if (!advanceMoEOverlayCollectiveRequestGeneration("request-clear-cache"))
+        if (!can_skip_redundant_reset)
         {
-            throw std::runtime_error(
-                "clearCache() could not publish a fresh graph-native MoE "
-                "overlay collective generation");
+            request_state_clean_ = false;
+            // Request-boundary reset: broadcast to worker ranks so they clear
+            // KV/recurrent state in lockstep while preserving reusable graph caches.
+            if (mpi_coordinated_mode_ && mpi_ctx_ &&
+                mpi_ctx_->rank() == mpi_coordinated_root_rank_ &&
+                mpi_ctx_->world_size() > 1)
+                broadcastCommand(MPICommand::CLEAR_CACHE);
+
+            resetUnderlyingRunnerRequestState("request-clear-cache");
+            if (!advanceMoEOverlayCollectiveRequestGeneration("request-clear-cache"))
+            {
+                throw std::runtime_error(
+                    "clearCache() could not publish a fresh graph-native MoE "
+                    "overlay collective generation");
+            }
+            retireMTPRequestContinuationState();
+            device_generation_admission_.reset();
+            generation_request_seeds_.reset();
+            device_generation_terminal_ledger_authoritative_ = false;
+            device_generation_embedded_moe_maintenance_pending_ack_ = false;
+            hosted_device_generation_decode_progress_retired_.store(
+                0u, std::memory_order_release);
+            clearBatchedDecodeState();
+            request_state_clean_ = !is_coordinated_worker;
         }
-        retireMTPRequestContinuationState();
-        device_generation_admission_.reset();
-        generation_request_seeds_.reset();
-        device_generation_terminal_ledger_authoritative_ = false;
-        device_generation_embedded_moe_maintenance_pending_ack_ = false;
-        hosted_device_generation_decode_progress_retired_.store(
-            0u, std::memory_order_release);
-        clearBatchedDecodeState();
         sampler_ = Sampler(active_sampling_params_.seed);
         mtp_bypassed_ = false;
         mtp_bypass_recorded_for_request_ = false;
@@ -347,6 +363,7 @@ namespace llaminar2
                 "channel has closed");
         }
 
+        request_state_clean_ = false;
         if (mpi_coordinated_mode_ && mpi_ctx_ &&
             mpi_ctx_->rank() == mpi_coordinated_root_rank_ &&
             mpi_ctx_->world_size() > 1)
@@ -851,6 +868,7 @@ namespace llaminar2
 
     void OrchestrationRunner::enableSnapshotCapture(const std::string &output_dir)
     {
+        request_state_clean_ = false;
         snapshot_combined_cache_.clear();
         snapshot_capture_setup_.mode = SnapshotCaptureSetup::Mode::Enabled;
         snapshot_capture_setup_.output_directory = output_dir;
@@ -934,6 +952,7 @@ namespace llaminar2
                 "Snapshot activation requires a setup-certified prepared-inactive diagnostic family");
         }
 
+        request_state_clean_ = false;
         snapshot_combined_cache_.clear();
         runner_->setSnapshotCaptureFilter(snapshot_capture_setup_.filter);
         runner_->enableSnapshotCapture(
@@ -962,6 +981,7 @@ namespace llaminar2
 
     void OrchestrationRunner::disableSnapshotCapture()
     {
+        request_state_clean_ = false;
         snapshot_combined_cache_.clear();
         snapshot_capture_setup_.mode = SnapshotCaptureSetup::Mode::Disabled;
         snapshot_capture_setup_.output_directory.clear();
@@ -974,6 +994,7 @@ namespace llaminar2
 
     void OrchestrationRunner::clearSnapshots()
     {
+        request_state_clean_ = false;
         snapshot_combined_cache_.clear();
         if (runner_)
         {
@@ -1451,6 +1472,7 @@ namespace llaminar2
 
     void OrchestrationRunner::setSkipLogitsGatherDecode(bool skip)
     {
+        request_state_clean_ = false;
         // Broadcast to worker ranks
         if (mpi_coordinated_mode_ && mpi_ctx_ &&
             mpi_ctx_->rank() == mpi_coordinated_root_rank_ &&
@@ -1470,6 +1492,7 @@ namespace llaminar2
 
     void OrchestrationRunner::setSkipLogitsGatherPrefill(bool skip)
     {
+        request_state_clean_ = false;
         if (runner_)
         {
             runner_->setSkipLogitsGatherPrefill(skip);
@@ -1486,6 +1509,7 @@ namespace llaminar2
 
     void OrchestrationRunner::setAccumulatePrefill(bool accumulate)
     {
+        request_state_clean_ = false;
         if (runner_)
         {
             runner_->setAccumulatePrefill(accumulate);

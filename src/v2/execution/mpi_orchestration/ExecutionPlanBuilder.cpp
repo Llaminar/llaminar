@@ -133,22 +133,72 @@ namespace llaminar2
             const std::vector<RankExecutionPlan> &plans,
             const std::vector<float> &weights, bool single_full_stage)
         {
-            if (!single_full_stage || plans.size() != 1 || config.batch_size != 1 ||
+            if (plans.empty() || config.batch_size != 1 ||
                 config.disable_gpu_tp || config.heterogeneous_mode)
                 return OrdinaryHeadDomain::Unmeasured;
             if (config.moe_routed_expert_plan && config.moe_routed_expert_plan->enabled &&
                 config.moe_routed_expert_plan->continuation_domain_spec.effectiveDensePolicy() !=
                     DenseParallelPolicy::TensorParallel)
                 return OrdinaryHeadDomain::Unmeasured;
-            const auto &plan = plans.front();
-            if (!plan.has_embedding || !plan.has_lm_head || plan.first_layer != 0 ||
-                plan.last_layer != model.n_layers - 1 || plan.usesPipelineParallel() ||
-                plan.usesLocalPP() || plan.usesGlobalTP() ||
-                (plan.local_tp_backend != CollectiveBackendType::RCCL &&
-                 plan.local_tp_backend != CollectiveBackendType::NCCL) ||
-                plan.runtime.ordinary_terminal_projection.hasExplicitRows())
+
+            const RankExecutionPlan *terminal_plan = nullptr;
+            if (single_full_stage)
+            {
+                if (plans.size() != 1)
+                    return OrdinaryHeadDomain::Unmeasured;
+                const auto &plan = plans.front();
+                if (!plan.has_embedding || !plan.has_lm_head || plan.first_layer != 0 ||
+                    plan.last_layer != model.n_layers - 1 || plan.usesPipelineParallel() ||
+                    plan.usesLocalPP() || plan.usesGlobalTP())
+                    return OrdinaryHeadDomain::Unmeasured;
+                terminal_plan = &plan;
+            }
+            else
+            {
+                // Multi-rank cross-domain full-model pipeline: every rank owns
+                // one contiguous non-overlapping stage slice with no local-PP or
+                // global-TP, covering [0, n_layers - 1] cleanly so the terminal
+                // homogeneous local GPU TP domain can run VocabularySharded
+                // LM_HEAD + compact 8B shard-local argmax on ordinary decode.
+                if (plans.size() < 2)
+                    return OrdinaryHeadDomain::Unmeasured;
+                std::vector<const RankExecutionPlan *> stage_plans;
+                stage_plans.reserve(plans.size());
+                for (const auto &plan : plans)
+                {
+                    if (!plan.usesPipelineParallel() || plan.usesLocalPP() ||
+                        plan.usesGlobalTP() || plan.first_layer < 0 ||
+                        plan.last_layer < plan.first_layer ||
+                        plan.last_layer >= model.n_layers)
+                        return OrdinaryHeadDomain::Unmeasured;
+                    stage_plans.push_back(&plan);
+                }
+                std::sort(stage_plans.begin(), stage_plans.end(),
+                    [](const RankExecutionPlan *a, const RankExecutionPlan *b)
+                    { return a->first_layer < b->first_layer; });
+                if (stage_plans.front()->first_layer != 0 ||
+                    !stage_plans.front()->has_embedding ||
+                    stage_plans.front()->has_lm_head ||
+                    stage_plans.back()->last_layer != model.n_layers - 1 ||
+                    !stage_plans.back()->has_lm_head ||
+                    stage_plans.back()->has_embedding)
+                    return OrdinaryHeadDomain::Unmeasured;
+                for (std::size_t i = 0; i < stage_plans.size(); ++i)
+                {
+                    if (i > 0 && stage_plans[i - 1]->last_layer + 1 != stage_plans[i]->first_layer)
+                        return OrdinaryHeadDomain::Unmeasured;
+                    if (i > 0 && i + 1 < stage_plans.size() &&
+                        (stage_plans[i]->has_embedding || stage_plans[i]->has_lm_head))
+                        return OrdinaryHeadDomain::Unmeasured;
+                }
+                terminal_plan = stage_plans.back();
+            }
+
+            if ((terminal_plan->local_tp_backend != CollectiveBackendType::RCCL &&
+                 terminal_plan->local_tp_backend != CollectiveBackendType::NCCL) ||
+                terminal_plan->runtime.ordinary_terminal_projection.hasExplicitRows())
                 return OrdinaryHeadDomain::Unmeasured;
-            if (!weights.empty() && (weights.size() != plan.local_tp_devices.size() ||
+            if (!weights.empty() && (weights.size() != terminal_plan->local_tp_devices.size() ||
                 !std::isfinite(weights.front()) || weights.front() <= 0 ||
                 !std::all_of(weights.begin(), weights.end(),
                     [&](float weight) { return weight == weights.front(); })))
@@ -379,11 +429,20 @@ namespace llaminar2
                     terminal_ranks.push_back(plan.rank);
                 }
             }
+            std::vector<float> terminal_weights;
+            for (const auto &plan : plans)
+            {
+                if (plan.has_lm_head)
+                {
+                    terminal_weights = plan.local_tp_weights;
+                    break;
+                }
+            }
             const auto head_policy = mtpHeadPolicyForDomain(
                 config.mtp.terminal_head_policy, terminal_devices, terminal_ranks,
                 cluster_inventory, model_config, config.mtp,
                 ordinaryHeadDomain(config, model_config, plans,
-                    plans.empty() ? std::vector<float>{} : plans.front().local_tp_weights,
+                    terminal_weights,
                     config.pp_degree == 1));
             for (auto &plan : plans)
                 plan.runtime.mtp.terminal_head_policy = head_policy;

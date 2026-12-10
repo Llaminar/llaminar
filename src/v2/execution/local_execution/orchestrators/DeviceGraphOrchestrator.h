@@ -7413,11 +7413,10 @@ namespace llaminar2
                 if (graph)
                 {
                     graph->reset();
-                    for (const auto &node_name : graph->getExecutionOrder())
+                    for (IComputeStage *stage : graph->getExecutionStages())
                     {
-                        ComputeNode *node = graph->getNode(node_name);
-                        if (node && node->stage)
-                            node->stage->resetSessionState();
+                        if (stage)
+                            stage->resetSessionState();
                     }
                 }
             }
@@ -7436,11 +7435,10 @@ namespace llaminar2
                 if (graph)
                 {
                     graph->reset();
-                    for (const auto &node_name : graph->getExecutionOrder())
+                    for (IComputeStage *stage : graph->getExecutionStages())
                     {
-                        ComputeNode *node = graph->getNode(node_name);
-                        if (node && node->stage)
-                            node->stage->resetSessionStatePreservingCapturedReplay();
+                        if (stage)
+                            stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8175,13 +8173,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8284,13 +8280,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8385,13 +8379,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8759,13 +8751,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8802,13 +8792,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -9590,11 +9578,10 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
-                        node->stage->resetSessionStatePreservingCapturedReplay();
+                    if (exec_stage)
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                 }
             }
 

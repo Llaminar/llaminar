@@ -453,6 +453,58 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectOtherTopologyAndOwnership
     }
 }
 
+/** @test Multi-rank cross-domain full-model QFN PP enables VocabularySharded on homogeneous GPU tails. */
+TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsAllowMultiRankCrossDomainPipelineTail)
+{
+    const auto model = ordinaryQFN();
+    const auto cluster = inventory({
+        {card(DeviceType::ROCm, 0), card(DeviceType::ROCm, 1),
+         card(DeviceType::ROCm, 2), card(DeviceType::ROCm, 3)},
+        {card(DeviceType::CUDA, 0), card(DeviceType::CUDA, 1)},
+    });
+    for (const bool rocm_first : {true, false})
+    {
+        OrchestrationConfig config;
+        config.domain_definitions = {
+            domain("rocm4",
+                {address(DeviceType::ROCm, 0), address(DeviceType::ROCm, 1),
+                 address(DeviceType::ROCm, 2), address(DeviceType::ROCm, 3)},
+                {0, 0, 0, 0}),
+            domain("cuda2",
+                {address(DeviceType::CUDA, 0), address(DeviceType::CUDA, 1)},
+                {1, 1}),
+        };
+        config.pp_stage_definitions = rocm_first
+            ? std::vector<PPStageDefinition>{
+                  {.stage_id = 0, .domain_name = "rocm4", .first_layer = 0, .last_layer = 31},
+                  {.stage_id = 1, .domain_name = "cuda2", .first_layer = 32, .last_layer = 47},
+              }
+            : std::vector<PPStageDefinition>{
+                  {.stage_id = 0, .domain_name = "cuda2", .first_layer = 0, .last_layer = 15},
+                  {.stage_id = 1, .domain_name = "rocm4", .first_layer = 16, .last_layer = 47},
+              };
+        const auto result = ExecutionPlanBuilder{}.buildAllPlans(config, model, cluster);
+        ASSERT_EQ(result.size(), 2u);
+        for (const auto &plan : result)
+            EXPECT_EQ(plan.runtime.mtp.terminal_head_policy,
+                      MTPTerminalHeadPolicy::VocabularySharded);
+
+        // Unequal terminal weights or batch > 1 stay conservative (MirroredFullVocabulary).
+        auto unequal = config;
+        unequal.domain_definitions[rocm_first ? 1 : 0].weights =
+            rocm_first ? std::vector<float>{0.3f, 0.7f} : std::vector<float>{0.1f, 0.2f, 0.3f, 0.4f};
+        for (const auto &plan : ExecutionPlanBuilder{}.buildAllPlans(unequal, model, cluster))
+            EXPECT_EQ(plan.runtime.mtp.terminal_head_policy,
+                      MTPTerminalHeadPolicy::MirroredFullVocabulary);
+
+        auto batched = config;
+        batched.batch_size = 2;
+        for (const auto &plan : ExecutionPlanBuilder{}.buildAllPlans(batched, model, cluster))
+            EXPECT_EQ(plan.runtime.mtp.terminal_head_policy,
+                      MTPTerminalHeadPolicy::MirroredFullVocabulary);
+    }
+}
+
 /** @test An explicit physical policy remains authoritative even outside the Auto evidence cell. */
 TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsPreserveExplicitOverrides)
 {

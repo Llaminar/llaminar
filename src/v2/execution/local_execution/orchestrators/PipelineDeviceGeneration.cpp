@@ -2850,8 +2850,8 @@ bool PipelineDeviceGeneration::submitOriginalRankFollowerBody(int physical_rows,
                     stage->sparseQueryGraphProgram())) return false;
         }
     }
-    for (auto *stage : stages_)
-    {
+    const auto launch_stage = [this, physical_rows](size_t index) -> bool {
+        auto *stage = stages_[index];
         auto &loop = stage->deviceGenerationLoopGraph();
         if (!loop.launched)
         {
@@ -2860,17 +2860,14 @@ bool PipelineDeviceGeneration::submitOriginalRankFollowerBody(int physical_rows,
             if (!stage->joinPublishedLiveStateHandoffs(loop.stream.get(),
                     DeviceTimelineRole::DeviceGenerationController, "original_rank_follower_submission") ||
                 !stage->consumeDeviceGenerationStateReady(loop.stream.get(),
-                    DeviceTimelineRole::DeviceGenerationController, 1, "original_rank_follower_submission")) return false;
+                    DeviceTimelineRole::DeviceGenerationController, 1, "original_rank_follower_submission"))
+                return false;
             loop.launched = true;
         }
         auto *capture = physical_rows == 1 ? loop.capture.get() :
             loop.pipeline_verifier_branches[stage->mtpPublicationWidthIndex(physical_rows)].capture.get();
         if (!capture->launchOnStream(loop.stream.get()))
-        {
-            phase_ = Phase::Failed;
-            if (error) *error = "Original rank follower failed after partial retained-parent submission";
             return false;
-        }
         // This counter proves a real retained exact-width verifier parent was
         // submitted on this original participant's authenticated graph stream.
         if (physical_rows > 1)
@@ -2879,6 +2876,32 @@ bool PipelineDeviceGeneration::submitOriginalRankFollowerBody(int physical_rows,
                 {{"epoch_boundary", stage->moe_overlay_epoch_execution_binding_ ? "captured" : "not_required"},
                  {"physical_rows", std::to_string(physical_rows)}, {"family", "exact_rows"},
                  {"world_rank", std::to_string(rank_plan_->rank)}, {"authority", "original_rank"}});
+        return true;
+    };
+    bool all_submitted = true;
+    if (stages_.size() > 1 && workers_ && workers_->numWorkers() == stages_.size())
+    {
+        // Launch all TP participants on this follower rank concurrently so
+        // multi-GPU HIP/CUDA graph submission does not serialize on one thread.
+        workers_->dispatch(launch_stage);
+        all_submitted = collectPreparation(*workers_);
+    }
+    else
+    {
+        for (size_t i = 0; i < stages_.size(); ++i)
+        {
+            if (!launch_stage(i))
+            {
+                all_submitted = false;
+                break;
+            }
+        }
+    }
+    if (!all_submitted)
+    {
+        phase_ = Phase::Failed;
+        if (error) *error = "Original rank follower failed after partial retained-parent submission";
+        return false;
     }
     phase_ = Phase::Submitted;
     return true;

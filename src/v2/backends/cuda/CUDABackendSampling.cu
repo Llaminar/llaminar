@@ -1477,6 +1477,37 @@ namespace llaminar2
             stream);
     }
 
+    bool CUDABackend::enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+        void *control_device,
+        int control_stride,
+        int request_count,
+        const void *maintenance_due_device,
+        void *dispatch_tickets_device,
+        void *mapped_host_tickets_device,
+        int device_id,
+        void *stream)
+    {
+        if (device_id < 0 || device_id >= device_count_ || !control_device ||
+            control_stride < sampling_math::kDeviceGenerationControlCount ||
+            request_count <= 0 || !dispatch_tickets_device || !stream)
+        {
+            return false;
+        }
+
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        return cudaOps_publish_device_generation_dispatch_tickets_mapped(
+            static_cast<int *>(control_device),
+            control_stride,
+            request_count,
+            static_cast<const uint32_t *>(maintenance_due_device),
+            static_cast<sampling_math::DeviceGenerationDispatchTicket *>(
+                dispatch_tickets_device),
+            static_cast<sampling_math::DeviceGenerationDispatchTicket *>(
+                mapped_host_tickets_device),
+            device_id,
+            stream);
+    }
+
     bool CUDABackend::enqueuePublishDeviceGenerationDispatchTickets(
         void *control_device,
         int control_stride,

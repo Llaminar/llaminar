@@ -12874,3 +12874,135 @@ TEST_F(Test__RankOrchestrator, PipelinePrefixProbeProjectsOriginalTerminalLogica
             <<"A partial pipeline cannot borrow the head's unrelated publication";
     }
 }
+
+/** @test Replay-preserving RankOrchestrator::resetInferenceState executes sibling TP participants concurrently across tp_worker_pool_. */
+TEST_F(Test__RankOrchestrator, ResetInferenceStateRunsSiblingTPParticipantsInParallelWhenPreservingReplay)
+{
+    struct ConcurrentResetBarrier
+    {
+        explicit ConcurrentResetBarrier(int target) : target_count(target) {}
+        int target_count = 0;
+        std::mutex mu;
+        std::condition_variable cv;
+        int arrived = 0;
+        bool timed_out = false;
+        std::atomic<int> total_resets{0};
+
+        void arrive()
+        {
+            total_resets.fetch_add(1, std::memory_order_relaxed);
+            std::unique_lock<std::mutex> lock(mu);
+            ++arrived;
+            if (arrived >= target_count)
+            {
+                cv.notify_all();
+                return;
+            }
+            if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return arrived >= target_count; }))
+            {
+                timed_out = true;
+            }
+        }
+    };
+
+    class ParallelResetParticipant final : public MockDeviceGraphOrchestrator
+    {
+    public:
+        ParallelResetParticipant(std::shared_ptr<ConcurrentResetBarrier> barrier, bool should_throw = false)
+            : barrier_(std::move(barrier)), should_throw_(should_throw) {}
+
+        void resetInferenceState(const InferenceStateResetRequest &request) override
+        {
+            last_preserve_flag = request.preserve_replay_safe_graphs;
+            if (request.preserve_replay_safe_graphs && barrier_)
+            {
+                barrier_->arrive();
+            }
+            else if (barrier_)
+            {
+                barrier_->total_resets.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (should_throw_)
+            {
+                throw std::runtime_error("injected participant reset failure");
+            }
+        }
+
+        bool last_preserve_flag = false;
+
+    private:
+        std::shared_ptr<ConcurrentResetBarrier> barrier_;
+        bool should_throw_ = false;
+    };
+
+    // 4-way TP replay-preserving reset must reach the 4-way barrier concurrently
+    // (a serial loop would time out on participant 0).
+    {
+        constexpr int kTP = 4;
+        auto barrier = std::make_shared<ConcurrentResetBarrier>(kTP);
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        for (int i = 0; i < kTP; ++i)
+        {
+            auto runner = std::make_unique<ParallelResetParticipant>(barrier);
+            runner->set_primary_device_id(DeviceId::rocm(i));
+            runners.push_back(std::move(runner));
+        }
+        auto rank = RankOrchestrator::createForTest(
+            llaminar2::test::MockModelContext::createMinimal(),
+            std::move(runners),
+            makeTPContextForRunnerCount(kTP),
+            makeRankConfigForRunnerCount(kTP));
+        ASSERT_NE(rank, nullptr);
+
+        rank->resetInferenceState(InferenceStateResetRequest::requestBoundary("parallel-reset-test"));
+        EXPECT_FALSE(barrier->timed_out) << "Sibling TP participants did not execute resetInferenceState concurrently";
+        EXPECT_EQ(barrier->total_resets.load(), kTP);
+
+        // Non-replay-preserving reset (preserve_replay_safe_graphs == false) is
+        // rejected at the RankOrchestrator boundary.
+        InferenceStateResetRequest non_preserving = InferenceStateResetRequest::requestBoundary("hard-reset-test");
+        non_preserving.preserve_replay_safe_graphs = false;
+        EXPECT_THROW(rank->resetInferenceState(non_preserving), std::invalid_argument);
+        EXPECT_EQ(barrier->total_resets.load(), kTP);
+    }
+
+    // Worker exception during parallel reset must propagate to the caller.
+    {
+        constexpr int kTP = 2;
+        auto barrier = std::make_shared<ConcurrentResetBarrier>(kTP);
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        for (int i = 0; i < kTP; ++i)
+        {
+            auto runner = std::make_unique<ParallelResetParticipant>(barrier, /*should_throw=*/i == 1);
+            runner->set_primary_device_id(DeviceId::cuda(i));
+            runners.push_back(std::move(runner));
+        }
+        auto rank = RankOrchestrator::createForTest(
+            llaminar2::test::MockModelContext::createMinimal(),
+            std::move(runners),
+            makeTPContextForRunnerCount(kTP),
+            makeRankConfigForRunnerCount(kTP));
+        ASSERT_NE(rank, nullptr);
+        EXPECT_THROW(
+            rank->resetInferenceState(InferenceStateResetRequest::requestBoundary("parallel-reset-throw")),
+            std::runtime_error);
+    }
+}
+
+/** @test PipelineDomainTail ordinary greedy decode enables compact 8B shard argmax rather than gathering full logits. */
+TEST_F(Test__RankOrchestrator, PipelineDomainTailEnablesCompactShardArgmaxContract)
+{
+    const std::string source = readSourceFileForRankOrchestratorTest(
+        "src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorGeneration.cpp");
+    ASSERT_FALSE(source.empty());
+    const auto pos = source.find("const bool use_compact_shard_argmax =");
+    ASSERT_NE(pos, std::string::npos);
+    const auto end = source.find(';', pos);
+    ASSERT_NE(end, std::string::npos);
+    const std::string expr = source.substr(pos, end - pos);
+    EXPECT_NE(expr.find("greedy && !law.has_penalties()"), std::string::npos);
+    EXPECT_NE(expr.find("lm_head_column_parallel"), std::string::npos);
+    EXPECT_NE(expr.find("hasNativeLocalVocabularyGather()"), std::string::npos);
+    EXPECT_EQ(expr.find("!pipeline_domain_tail"), std::string::npos)
+        << "PipelineDomainTail must permit compact 8B shard argmax on greedy penalty-free TP decode";
+}
