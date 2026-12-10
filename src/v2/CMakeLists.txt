@@ -2500,10 +2500,36 @@ endif()
 # Link GPU Backend Libraries (Phase 3)
 # =============================================================================
 if(HAVE_CUDA)
+    # CUTLASS 3.6 first provides CuTe's SM90::GMMA layouts and MMA types.
+    # This requirement is specific to the split objects, not generic CUTLASS GEMM.
+    set(_dsv4_cutlass_minimum "3.6.0")
+    set(_dsv4_cutlass_version "unknown")
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND LLAMINAR_HAVE_CUTLASS)
+        set(_cutlass_version_header "${CUTLASS_DIR}/include/cutlass/version.h")
+        if(EXISTS "${_cutlass_version_header}")
+            file(STRINGS "${_cutlass_version_header}" _cutlass_version_lines
+                REGEX "^[ \t]*#[ \t]*define[ \t]+CUTLASS_(MAJOR|MINOR|PATCH)[ \t]+[0-9]+")
+            set(_cutlass_version_parts "")
+            foreach(_part IN ITEMS MAJOR MINOR PATCH)
+                if("${_cutlass_version_lines}" MATCHES "CUTLASS_${_part}[ \t]+([0-9]+)([ \t;]|$)")
+                    list(APPEND _cutlass_version_parts "${CMAKE_MATCH_1}")
+                endif()
+            endforeach()
+            list(LENGTH _cutlass_version_parts _cutlass_version_part_count)
+            if(_cutlass_version_part_count EQUAL 3)
+                list(JOIN _cutlass_version_parts "." _dsv4_cutlass_version)
+            endif()
+        endif()
+        if(_dsv4_cutlass_version STREQUAL "unknown" OR
+           _dsv4_cutlass_version VERSION_LESS _dsv4_cutlass_minimum)
+            message(STATUS "V2: DeepSeek-V4 Hopper split prefill disabled: CUTLASS ${_dsv4_cutlass_version} at ${CUTLASS_DIR}; requires CUTLASS >= ${_dsv4_cutlass_minimum}")
+        endif()
+    endif()
+
     # The object set is the authority for the build's arithmetic family. Export
     # the same fact to host admission and public fingerprint/test consumers;
     # these objects expose host handles, with no cross-TU device links.
-    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND LLAMINAR_HAVE_CUTLASS)
+    if(_dsv4_cutlass_version VERSION_GREATER_EQUAL _dsv4_cutlass_minimum)
         add_library(cuda_deepseek4_hopper_output OBJECT
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu)
