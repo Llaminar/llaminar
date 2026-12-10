@@ -2,8 +2,9 @@
 
 ## Status (Dec 9)
 
-The [Dec 10 dashboard](DEEPSEEK_V4_PREFILL_DEC10_DASHBOARD.md) carries tonight's published routed-expert
-tile, the knockout attribution, the private candidates and the accuracy-instrument status.
+The [Dec 10 dashboard](DEEPSEEK_V4_PREFILL_DEC10_DASHBOARD.md) carries the six published exact prefill
+commits with their real-request results, the knockout attribution, the private dense builds and the
+accuracy-instrument status.
 
 Dated measurements live in the [Dec 9 dashboard](DEEPSEEK_V4_PREFILL_DEC09_DASHBOARD.md). The kernel-level
 plan of record is the follow-up,
