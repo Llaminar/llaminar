@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN.h"
+#include "kernels/rocm/moe/ROCmMappedFollowerMoE.h"
 #include "kernels/rocm/moe/ROCmMappedFollowerMoEGrouped.h"
 #include "kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.h"
@@ -67,6 +68,15 @@ TEST(ROCmTieredOverlayMegakernelDispatch, CoversAll19HomogeneousCodebooksWithout
 
     for (std::uint8_t cb : kAllCodebooks)
     {
+        // Single-row M=1 ROCmMappedFollowerMoE
+        const void *m1_spec = fastMappedFollowerMoESpecializedFunction(bit32(cb), bit32(cb));
+        const void *m1_kern = fastMappedFollowerMoEKernelFunction(bit32(cb), bit32(cb));
+        const unsigned m1_bd = fastMappedFollowerMoEKernelBlockDim(bit32(cb), bit32(cb));
+        EXPECT_NE(m1_spec, nullptr) << "M=1 follower homogeneous cb=" << int(cb);
+        EXPECT_EQ(m1_kern, m1_spec) << "M=1 follower homogeneous cb=" << int(cb);
+        EXPECT_FALSE(isFastMappedFollowerMoECompatFunction(m1_kern)) << "cb=" << int(cb);
+        EXPECT_TRUE(m1_bd == 256u || m1_bd == 512u) << "M=1 block_dim cb=" << int(cb);
+
         // Deliverable 1: ROCmMappedFollowerMoEGrouped (M=2..16)
         const void *gf_spec = fastMappedFollowerMoEGroupedSpecializedFunction(bit32(cb), bit32(cb));
         const void *gf_kern = fastMappedFollowerMoEGroupedKernelFunction(bit32(cb), bit32(cb));
@@ -152,6 +162,14 @@ TEST(ROCmTieredOverlayMegakernelDispatch, CoversAll12HFQwen36ModelsWithoutCompat
 
     for (const auto &c : kHFModels)
     {
+        const void *m1_spec = fastMappedFollowerMoESpecializedFunction(c.routed_gate, c.routed_down);
+        const void *m1_kern = fastMappedFollowerMoEKernelFunction(c.routed_gate, c.routed_down);
+        const unsigned m1_bd = fastMappedFollowerMoEKernelBlockDim(c.routed_gate, c.routed_down);
+        EXPECT_NE(m1_spec, nullptr) << "M=1 follower " << c.label;
+        EXPECT_EQ(m1_kern, m1_spec) << "M=1 follower " << c.label;
+        EXPECT_FALSE(isFastMappedFollowerMoECompatFunction(m1_kern)) << c.label;
+        EXPECT_TRUE(m1_bd == 256u || m1_bd == 512u) << c.label;
+
         const void *gf_spec = fastMappedFollowerMoEGroupedSpecializedFunction(c.routed_gate, c.routed_down);
         const void *gf_kern = fastMappedFollowerMoEGroupedKernelFunction(c.routed_gate, c.routed_down);
         EXPECT_NE(gf_spec, nullptr) << "grouped follower " << c.label;
@@ -186,6 +204,12 @@ TEST(ROCmTieredOverlayMegakernelDispatch, IsolatesUnseenCustomMixInExplicitDynam
     custom.routed_down = bit32(4u);
     custom.shared_gate = bit32(19u);
     custom.shared_down = bit32(19u);
+
+    EXPECT_EQ(fastMappedFollowerMoESpecializedFunction(custom.routed_gate, custom.routed_down), nullptr);
+    const void *m1_compat = fastMappedFollowerMoEKernelFunction(custom.routed_gate, custom.routed_down);
+    EXPECT_NE(m1_compat, nullptr);
+    EXPECT_TRUE(isFastMappedFollowerMoECompatFunction(m1_compat));
+    EXPECT_EQ(fastMappedFollowerMoEKernelBlockDim(custom.routed_gate, custom.routed_down), 256u);
 
     EXPECT_EQ(fastMappedFollowerMoEGroupedSpecializedFunction(custom.routed_gate, custom.routed_down), nullptr);
     const void *gf_compat = fastMappedFollowerMoEGroupedKernelFunction(custom.routed_gate, custom.routed_down);

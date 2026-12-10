@@ -125,10 +125,15 @@ namespace llaminar2::rocm
         std::uint64_t generation = 0u;
         const void *fn = nullptr;
         unsigned grid = 0u;
+        unsigned block_dim = 128u;
         unsigned dynamic_bytes = 0u;
         NativeCooperativeKernelResources resources{};
         NativeEmbeddingIQTables iq_tables{};
     };
+
+    /** @brief Return the compile-time block thread count (`512` or `256`) for the single-row follower kernel. */
+    unsigned fastMappedFollowerMoEKernelBlockDim(
+        std::uint32_t gate_mask, std::uint32_t down_mask) noexcept;
 
     /** @brief Lookup Shard 0 mapped follower specializations (standard K-quants & legacy). */
     const void *fastMappedFollowerMoEShard0Function(

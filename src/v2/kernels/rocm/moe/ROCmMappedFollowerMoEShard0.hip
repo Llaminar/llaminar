@@ -25,48 +25,38 @@ namespace llaminar2::rocm
         using namespace mapped_follower_moe;
         std::uint8_t g = 0u, d = 0u;
         bool exp = false;
-        if (!decodeFollowerKey(gate_mask, down_mask, g, d, exp))
+        if (!decodeFollowerKey(gate_mask, down_mask, g, d, exp) || exp)
             return nullptr;
 
-#define LLAMINAR_FOLLOWER_PAIR(G, D, EXP) \
-    if (g == (G) && d == (D) && exp == (EXP)) \
-        return reinterpret_cast<const void *>(&fastMappedFollowerMoEKernel<(G), (D), (EXP)>);
+#define LLAMINAR_FOLLOWER_PAIR(G, D) \
+    if (g == (G) && d == (D)) \
+        return reinterpret_cast<const void *>(&fastMappedFollowerMoEKernel<(G), (D)>);
 
-        // Primary Q4_K / Q5_K / Q6_K / Q8_0 mixed and homogeneous pairs (with dynamic promotion).
-        LLAMINAR_FOLLOWER_PAIR(5u, 7u, false)
-        LLAMINAR_FOLLOWER_PAIR(5u, 7u, true)
-        LLAMINAR_FOLLOWER_PAIR(5u, 19u, false)
-        LLAMINAR_FOLLOWER_PAIR(5u, 19u, true)
-        LLAMINAR_FOLLOWER_PAIR(7u, 19u, false)
-        LLAMINAR_FOLLOWER_PAIR(7u, 19u, true)
-        LLAMINAR_FOLLOWER_PAIR(5u, 8u, false)
-        LLAMINAR_FOLLOWER_PAIR(5u, 8u, true)
-        LLAMINAR_FOLLOWER_PAIR(7u, 8u, false)
-        LLAMINAR_FOLLOWER_PAIR(7u, 8u, true)
-        LLAMINAR_FOLLOWER_PAIR(8u, 19u, false)
-        LLAMINAR_FOLLOWER_PAIR(8u, 19u, true)
-        LLAMINAR_FOLLOWER_PAIR(5u, 5u, false)
-        LLAMINAR_FOLLOWER_PAIR(5u, 5u, true)
-        LLAMINAR_FOLLOWER_PAIR(7u, 7u, false)
-        LLAMINAR_FOLLOWER_PAIR(7u, 7u, true)
-        LLAMINAR_FOLLOWER_PAIR(8u, 8u, false)
-        LLAMINAR_FOLLOWER_PAIR(8u, 8u, true)
-        LLAMINAR_FOLLOWER_PAIR(19u, 19u, false)
-        LLAMINAR_FOLLOWER_PAIR(19u, 19u, true)
+        // Primary Q4_K / Q5_K / Q6_K / Q8_0 mixed and homogeneous pairs.
+        LLAMINAR_FOLLOWER_PAIR(5u, 7u)
+        LLAMINAR_FOLLOWER_PAIR(5u, 19u)
+        LLAMINAR_FOLLOWER_PAIR(7u, 19u)
+        LLAMINAR_FOLLOWER_PAIR(5u, 8u)
+        LLAMINAR_FOLLOWER_PAIR(7u, 8u)
+        LLAMINAR_FOLLOWER_PAIR(8u, 19u)
+        LLAMINAR_FOLLOWER_PAIR(5u, 5u)
+        LLAMINAR_FOLLOWER_PAIR(7u, 7u)
+        LLAMINAR_FOLLOWER_PAIR(8u, 8u)
+        LLAMINAR_FOLLOWER_PAIR(19u, 19u)
 
         // Legacy and remaining K-quant homogeneous & mixed pairs.
-        LLAMINAR_FOLLOWER_PAIR(0u, 0u, false)
-        LLAMINAR_FOLLOWER_PAIR(6u, 6u, false)
-        LLAMINAR_FOLLOWER_PAIR(9u, 9u, false)
-        LLAMINAR_FOLLOWER_PAIR(10u, 10u, false)
-        LLAMINAR_FOLLOWER_PAIR(kNativeQuantisedMXFP4Codebook, kNativeQuantisedMXFP4Codebook, false)
-        LLAMINAR_FOLLOWER_PAIR(kNativeQuantisedQ2_0Codebook, kNativeQuantisedQ2_0Codebook, false)
-        LLAMINAR_FOLLOWER_PAIR(9u, 5u, false)
-        LLAMINAR_FOLLOWER_PAIR(9u, 7u, false)
-        LLAMINAR_FOLLOWER_PAIR(9u, 8u, false)
-        LLAMINAR_FOLLOWER_PAIR(10u, 5u, false)
-        LLAMINAR_FOLLOWER_PAIR(10u, 7u, false)
-        LLAMINAR_FOLLOWER_PAIR(10u, 8u, false)
+        LLAMINAR_FOLLOWER_PAIR(0u, 0u)
+        LLAMINAR_FOLLOWER_PAIR(6u, 6u)
+        LLAMINAR_FOLLOWER_PAIR(9u, 9u)
+        LLAMINAR_FOLLOWER_PAIR(10u, 10u)
+        LLAMINAR_FOLLOWER_PAIR(kNativeQuantisedMXFP4Codebook, kNativeQuantisedMXFP4Codebook)
+        LLAMINAR_FOLLOWER_PAIR(kNativeQuantisedQ2_0Codebook, kNativeQuantisedQ2_0Codebook)
+        LLAMINAR_FOLLOWER_PAIR(9u, 5u)
+        LLAMINAR_FOLLOWER_PAIR(9u, 7u)
+        LLAMINAR_FOLLOWER_PAIR(9u, 8u)
+        LLAMINAR_FOLLOWER_PAIR(10u, 5u)
+        LLAMINAR_FOLLOWER_PAIR(10u, 7u)
+        LLAMINAR_FOLLOWER_PAIR(10u, 8u)
 
 #undef LLAMINAR_FOLLOWER_PAIR
         return nullptr;
@@ -74,14 +64,7 @@ namespace llaminar2::rocm
 
     namespace
     {
-        /**
-         * @brief Dedicated 1-wave Stage 0 admission and grant initializer.
-         *
-         * Runs once per token before Layer 0 while Tier 0 computes Layer 0
-         * attention, isolating the 512B cold control handshake from the
-         * 1024-thread resident follower megakernel so every codebook specialization
-         * compiles with zero spills and zero private memory.
-         */
+        /** @brief Dedicated 1-wave Stage 0 admission and grant initializer. */
         __global__ __launch_bounds__(64) void acquireMappedFollowerStage0GrantKernel(
             MoEOverlayActivationTimelineWaitDeviceBinding admission_acquire,
             MoEOverlayActivationDispatchConsumeLaunch dispatch_pkt)
@@ -121,6 +104,21 @@ namespace llaminar2::rocm
             return ResidentMoEPartitionPolicy{word, word, word, word, parts};
         }
     } // namespace
+
+    unsigned fastMappedFollowerMoEKernelBlockDim(
+        std::uint32_t gate_mask, std::uint32_t down_mask) noexcept
+    {
+        using namespace mapped_follower_moe;
+        std::uint8_t g = 0u, d = 0u;
+        bool exp = false;
+        if (decodeFollowerKey(gate_mask, down_mask, g, d, exp) && !exp &&
+            fastMappedFollowerMoESpecializedFunction(gate_mask, down_mask) != nullptr &&
+            kM1UseWideBlock512(g, d, g))
+        {
+            return 512u;
+        }
+        return 256u;
+    }
 
     PreparedMappedFollowerMoE prepareMappedFollowerMoE(
         DeviceId device,
@@ -162,26 +160,6 @@ namespace llaminar2::rocm
                 "ROCm:" + std::to_string(device.ordinal), std::move(tags));
         }
 
-        constexpr std::size_t static_lds = sizeof(mapped_follower_moe::MappedFollowerStaticLds);
-        if (hardware.compute_units <= 0 || hardware.lds_per_block <= static_lds)
-            throw std::invalid_argument("ROCm mapped follower MoE exceeds device LDS capacity");
-        const std::size_t max_dynamic = (hardware.lds_per_block - static_lds) & ~std::size_t(15u);
-
-        const std::size_t H = static_cast<std::size_t>(args.hidden_columns);
-        const std::size_t F = static_cast<std::size_t>(args.routed_columns);
-        const std::size_t routes = static_cast<std::size_t>(args.top_k);
-        const std::size_t hidden_q8_bytes = (H / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48);
-        const std::size_t slab_blocks = ((H / 32u) + 15u) & ~std::size_t(15u);
-        const std::size_t panel_bytes = 2u * slab_blocks * 64u * sizeof(std::uint32_t);
-        const std::size_t down_q8_bytes =
-            (((routes * F) / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48) + 63u) & ~std::size_t(63u);
-        // Reserve 4 KiB (4 groups x 4 sub-waves x 64 floats) after down_q8 for
-        // 4-wave-per-task exact-order Down folding and coalesced float4 PCIe stores.
-        const std::size_t down_stage_bytes = 4u * 4u * 64u * sizeof(float);
-        const std::size_t dynamic_bytes = std::max(hidden_q8_bytes + panel_bytes, down_q8_bytes + down_stage_bytes);
-        if (!dynamic_bytes || dynamic_bytes > max_dynamic || (dynamic_bytes & 15u))
-            throw std::invalid_argument("ROCm mapped follower MoE dynamic LDS exceeds device capacity");
-
         NativeEmbeddingIQTables iq_tables{};
         if (!rocmNativeEmbeddingIQTableView(device.ordinal, &iq_tables))
             throw std::runtime_error("ROCm mapped follower MoE could not resolve cold IQ grid addresses");
@@ -192,19 +170,23 @@ namespace llaminar2::rocm
         const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
             cus > 8u ? 6u : (cus > 4u ? 4u : 0u));
 
+        const unsigned block_dim = fastMappedFollowerMoEKernelBlockDim(
+            args.gate_execution_mask, args.down_execution_mask);
         const auto adm = NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
-            device, fn, 1024u, dynamic_bytes, generation,
+            device, fn, block_dim, /*dynamic_bytes=*/0u, generation,
             NativeResidentLaunchPolicy::Ordinary, co_residency);
         if (adm.resources().private_bytes != 0u)
             throw std::runtime_error("ROCm mapped follower MoE requires zero private memory and zero register spills");
 
-        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors()));
+        const unsigned target_ctas_per_cu = (block_dim >= 512u) ? 2u : 3u;
+        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors() * target_ctas_per_cu));
         return PreparedMappedFollowerMoE{
             .device = device,
             .generation = generation,
             .fn = fn,
             .grid = grid,
-            .dynamic_bytes = static_cast<unsigned>(dynamic_bytes),
+            .block_dim = block_dim,
+            .dynamic_bytes = 0u,
             .resources = adm.resources(),
             .iq_tables = iq_tables,
         };
@@ -216,7 +198,7 @@ namespace llaminar2::rocm
         void *stream,
         std::uint64_t generation)
     {
-        if (!program.fn || !program.grid || !stream || generation != program.generation)
+        if (!program.fn || !program.grid || !program.block_dim || !stream || generation != program.generation)
             throw std::invalid_argument("ROCm mapped follower MoE launch received invalid program, stream, or generation");
 
         hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
@@ -238,15 +220,14 @@ namespace llaminar2::rocm
         }
 
         auto launch_args = args;
-        unsigned dyn_bytes = program.dynamic_bytes;
         auto iq_tables = program.iq_tables;
-        void *params[] = {&launch_args, &dyn_bytes, &iq_tables};
+        void *params[] = {&launch_args, &iq_tables};
         const hipError_t err = hipLaunchKernel(
             program.fn,
             dim3(program.grid, 1u, 1u),
-            dim3(1024u, 1u, 1u),
+            dim3(program.block_dim, 1u, 1u),
             params,
-            program.dynamic_bytes,
+            0u,
             hip_stream);
         if (err != hipSuccess)
             throw std::runtime_error(std::string("ROCm mapped follower MoE launch failed: ") + hipGetErrorString(err));
