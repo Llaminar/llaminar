@@ -671,9 +671,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 }
                 else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45b)
                 {
-                    if (w.codebook_id == 7u && (EnableLargeQuantMma || grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w)))
+                    if (w.codebook_id == 7u && grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w))
                     {
-                        grouped_verifier::verifierTile16BestRaw<7, false, true, !EnableLargeQuantMma, EnableLargeQuantMma, false, false>(
+                        grouped_verifier::verifierTile16BestRaw<7, false, true, true, false, false, false>(
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
@@ -880,8 +880,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             __syncthreads();
         }
 
-        /** @brief 1-PASS M = 1..16 Down dispatcher (`bps == 1`, mutually-exclusive pre-Q8 or FP32 SwiGLU-Q8!). */
-        template <PrefillHCFFNCodebookShard Shard, bool EnableLargeQuantMma = false>
+        /** @brief 1-PASS M = 1..16 Down dispatcher (`bps == 1` or exact `PartitionedBps`, pre-Q8 or FP32 SwiGLU-Q8!). */
+        template <PrefillHCFFNCodebookShard Shard, bool EnableLargeQuantMma = false, bool PartitionedBps = false, bool AlwaysPreQ8 = false>
         __device__ __forceinline__ void dispatchVerifierDirectDownFromF32(
             const DeviceNativeQuantisedMatrixDesc &w,
             unsigned col_base256,
@@ -896,12 +896,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             float *__restrict__ dst_out,
             int dst_stride_n,
             bool scatter_route_partials,
-            int top_k)
+            int top_k,
+            unsigned bps = 1u)
         {
             constexpr bool kAllowSums = shardNeedsActSums<Shard>();
             const unsigned col = col_base256 + threadIdx.x;
             const bool valid_col = col < static_cast<unsigned>(w.n);
             const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+            const unsigned bps_eff = PartitionedBps ? max(1u, bps) : 1u;
+            (void)bps_eff;
 
             if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
                           Shard == PrefillHCFFNCodebookShard::ShardIQc ||
@@ -909,8 +912,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 if (w.codebook_id == 26u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<26, true, true>(w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    grouped_verifier::verifierDirectDownMma256FromF32<26, true, true, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
                 if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
@@ -918,8 +921,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     if (w.codebook_id == 4u)
                     {
-                        grouped_verifier::verifierDirectDownMma256FromF32<4, true, false, true>(w, col_base256, r_cnt, packed_rows,
-                            act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                        grouped_verifier::verifierDirectDownMma256FromF32<4, true, false, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                            act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                         return;
                     }
                 }
@@ -928,30 +931,34 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 if (w.codebook_id == 16u && grouped_verifier::verifierUsesPrimaryMetadataForm<16>(w))
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<16, true, true>(w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    grouped_verifier::verifierDirectDownMma256FromF32<16, true, true, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
                 if (w.codebook_id == 17u && grouped_verifier::verifierUsesPrimaryMetadataForm<17>(w))
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<17, true, false>(w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    grouped_verifier::verifierDirectDownMma256FromF32<17, true, false, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
             }
             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
                                Shard == PrefillHCFFNCodebookShard::ShardQ45b)
             {
-                if (w.codebook_id == 7u && (EnableLargeQuantMma || grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w)))
+                constexpr bool kQ5PrimaryOnly = (!EnableLargeQuantMma) ||
+                    (PartitionedBps && Shard == PrefillHCFFNCodebookShard::ShardQ45b);
+                constexpr bool kQ5DownMma = EnableLargeQuantMma &&
+                    !(PartitionedBps && Shard == PrefillHCFFNCodebookShard::ShardQ45b);
+                if (w.codebook_id == 7u && ((!kQ5PrimaryOnly) || grouped_verifier::verifierUsesPrimaryMetadataForm<7>(w)))
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<7, !EnableLargeQuantMma, EnableLargeQuantMma>(w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    grouped_verifier::verifierDirectDownMma256FromF32<7, kQ5PrimaryOnly, kQ5DownMma, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
                 if (w.codebook_id == 19u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<19, true, EnableLargeQuantMma>(w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    grouped_verifier::verifierDirectDownMma256FromF32<19, true, EnableLargeQuantMma, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
             }
@@ -959,18 +966,19 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                Shard == PrefillHCFFNCodebookShard::ShardIQb ||
                                Shard == PrefillHCFFNCodebookShard::ShardIQd)
             {
+                constexpr bool kIqDownMma = (Shard != PrefillHCFFNCodebookShard::ShardIQd) || (!PartitionedBps);
                 if (w.codebook_id == 4u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<4, true, true, true>(
+                    grouped_verifier::verifierDirectDownMma256FromF32<4, true, kIqDownMma, true, PartitionedBps, AlwaysPreQ8>(
                         w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
                 if (w.codebook_id == 6u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<6, true, true, true>(
+                    grouped_verifier::verifierDirectDownMma256FromF32<6, true, kIqDownMma, true, PartitionedBps, AlwaysPreQ8>(
                         w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
                 if constexpr (EnableLargeQuantMma &&
@@ -979,9 +987,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     if (w.codebook_id == 8u && grouped_verifier::verifierUsesPrimaryMetadataForm<8>(w))
                     {
-                        grouped_verifier::verifierDirectDownMma256FromF32<8, true, true, true>(
+                        grouped_verifier::verifierDirectDownMma256FromF32<8, true, true, true, PartitionedBps, AlwaysPreQ8>(
                             w, col_base256, r_cnt, packed_rows,
-                            act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                            act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                         return;
                     }
                 }
@@ -989,9 +997,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     if (w.codebook_id == 26u)
                     {
-                        grouped_verifier::verifierDirectDownMma256FromF32<26, true, true, true>(
+                        grouped_verifier::verifierDirectDownMma256FromF32<26, true, !PartitionedBps, true, PartitionedBps, AlwaysPreQ8>(
                             w, col_base256, r_cnt, packed_rows,
-                            act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                            act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                         return;
                     }
                 }
@@ -1000,14 +1008,14 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 if (w.codebook_id == 8u && grouped_verifier::verifierUsesPrimaryMetadataForm<8>(w))
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<8, true, EnableLargeQuantMma>(w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    grouped_verifier::verifierDirectDownMma256FromF32<8, true, EnableLargeQuantMma, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
                 if (w.codebook_id == 19u)
                 {
-                    grouped_verifier::verifierDirectDownMma256FromF32<19, true, EnableLargeQuantMma>(w, col_base256, r_cnt, packed_rows,
-                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k);
+                    grouped_verifier::verifierDirectDownMma256FromF32<19, true, EnableLargeQuantMma && !PartitionedBps, true, PartitionedBps, AlwaysPreQ8>(w, col_base256, r_cnt, packed_rows,
+                        act_p0, act_p1, act_is_pre_q8, row_base, inter_dim, sh, dst_out, dst_stride_n, scatter_route_partials, top_k, bps);
                     return;
                 }
             }
@@ -1017,7 +1025,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             for (int r0 = 0; r0 < r_cnt; r0 += 4)
             {
                 const int rc = min(4, r_cnt - r0);
-                if (act_is_pre_q8)
+                if (AlwaysPreQ8 || act_is_pre_q8)
                 {
                     const auto *q8_c = static_cast<const int8_t *>(act_p0);
                     const auto *q8_s = static_cast<const float *>(act_p1);
@@ -1050,7 +1058,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     }
                     __syncthreads();
                 }
-                else
+                else if constexpr (!AlwaysPreQ8)
                 {
                     stageDnF32SwigluRows<kAllowSums>(
                         sh, static_cast<const float *>(act_p0), static_cast<const float *>(act_p1),
@@ -1058,22 +1066,52 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 }
                 if (valid_col)
                 {
-                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-#pragma unroll 1
-                    for (unsigned b = 0u; b < blocks; ++b)
+                    if constexpr (PartitionedBps)
                     {
-                        int32_t ww[8];
-                        grouped_verifier::DecodedVerifierBlockScale ws;
-                        const uint8_t mode = dispatchDecodeSingleCol<Shard, true>(w, b, col, ww, ws);
-                        a0 = __fadd_rn(a0, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, 0, b, ws));
-                        if (rc > 1) a1 = __fadd_rn(a1, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, 1, b, ws));
-                        if (rc > 2) a2 = __fadd_rn(a2, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, 2, b, ws));
-                        if (rc > 3) a3 = __fadd_rn(a3, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, 3, b, ws));
+                        // Loop 1 row at a time over sh.dn_f32 (0 extra regs vs a0..a3+p0..p3!).
+#pragma unroll 1
+                        for (int ri = 0; ri < rc; ++ri)
+                        {
+                            float acc = 0.0f;
+                            float part = 0.0f;
+                            unsigned rem = bps_eff;
+#pragma unroll 1
+                            for (unsigned b = 0u; b < blocks; ++b)
+                            {
+                                int32_t ww[8];
+                                grouped_verifier::DecodedVerifierBlockScale ws;
+                                const uint8_t mode = dispatchDecodeSingleCol<Shard, true>(w, b, col, ww, ws);
+                                part = __fadd_rn(part, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, ri, b, ws));
+                                if (--rem == 0u || b + 1u == blocks)
+                                {
+                                    acc = __fadd_rn(acc, part);
+                                    part = 0.0f;
+                                    rem = bps_eff;
+                                }
+                            }
+                            acc = __fadd_rn(acc, 0.0f);
+                            grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + ri, acc, scatter_route_partials, packed_rows, top_k);
+                        }
                     }
-                    grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + 0, a0, scatter_route_partials, packed_rows, top_k);
-                    if (rc > 1) grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + 1, a1, scatter_route_partials, packed_rows, top_k);
-                    if (rc > 2) grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + 2, a2, scatter_route_partials, packed_rows, top_k);
-                    if (rc > 3) grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + 3, a3, scatter_route_partials, packed_rows, top_k);
+                    else
+                    {
+                        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll 1
+                        for (unsigned b = 0u; b < blocks; ++b)
+                        {
+                            int32_t ww[8];
+                            grouped_verifier::DecodedVerifierBlockScale ws;
+                            const uint8_t mode = dispatchDecodeSingleCol<Shard, true>(w, b, col, ww, ws);
+                            a0 = __fadd_rn(a0, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, 0, b, ws));
+                            if (rc > 1) a1 = __fadd_rn(a1, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, 1, b, ws));
+                            if (rc > 2) a2 = __fadd_rn(a2, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, 2, b, ws));
+                            if (rc > 3) a3 = __fadd_rn(a3, grouped_verifier::evalDnF32BlockByMode<kAllowSums>(mode, ww, sh.dn_f32, 3, b, ws));
+                        }
+                        grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + 0, a0, scatter_route_partials, packed_rows, top_k);
+                        if (rc > 1) grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + 1, a1, scatter_route_partials, packed_rows, top_k);
+                        if (rc > 2) grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + 2, a2, scatter_route_partials, packed_rows, top_k);
+                        if (rc > 3) grouped_verifier::storeVerifierOutputRow(dst_out, dst_stride_n, col, r0 + 3, a3, scatter_route_partials, packed_rows, top_k);
+                    }
                 }
                 // Always sync before the next r0 chunk OR the next CTA task overwrites sh.dn_f32!
                 __syncthreads();

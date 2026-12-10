@@ -317,7 +317,8 @@ namespace llaminar2::cuda::grouped_verifier
         {
             alignas(16) int8_t codes[16][1024];   // 16,384 B (on-the-fly SwiGLU-Q8 for Shared Down up to 1024!)
             alignas(16) float scales[16][32];     //  2,048 B
-        } shared_act;                             // 18,432 B
+            alignas(16) float acc_buf[4][256];    //  4,096 B (PartitionedBps zero-spill outer accumulators!)
+        } shared_act;                             // 22,528 B <= 23,552 B (ZERO SMEM increase!)
         struct
         {
             alignas(16) float row_reduce[8][256]; // 8,192 B (8-row parallel 256-lane reductions)
@@ -2331,9 +2332,10 @@ namespace llaminar2::cuda::grouped_verifier
                 {
                     uint4 v0 = make_uint4(0u, 0u, 0u, 0u);
                     uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
-                    uint16_t s0 = 0u, s1 = 0u;
-                    ldv(0u, v0, s0);
-                    if (blocks > 1u) ldv(1u, v1, s1);
+                    uint16_t s0_init = 0u, s1_init = 0u;
+                    ldv(0u, v0, s0_init);
+                    if (blocks > 1u) ldv(1u, v1, s1_init);
+                    uint32_t s01 = static_cast<uint32_t>(s0_init) | (static_cast<uint32_t>(s1_init) << 16);
                     const unsigned r0_off = static_cast<unsigned>(row0) * static_cast<unsigned>(shared_intermediate);
                     const unsigned r1_off = static_cast<unsigned>(row1) * static_cast<unsigned>(shared_intermediate);
 #pragma unroll 1
@@ -2354,7 +2356,7 @@ namespace llaminar2::cuda::grouped_verifier
                         };
                         int32_t dot[4] = {0, 0, 0, 0};
                         mmaM16N8K32(dot, a, bm);
-                        const float my_w = valid_l8 ? __half2float(__ushort_as_half(s0)) : 0.0f;
+                        const float my_w = valid_l8 ? __half2float(__ushort_as_half(static_cast<uint16_t>(s01 & 0xffffu))) : 0.0f;
                         const float w0 = __shfl_sync(0xffffffffu, my_w, c_lo);
                         const float w1 = __shfl_sync(0xffffffffu, my_w, c_hi);
                         const float sc0 = sh_q8_s[static_cast<unsigned>(row0) * blocks + b];
@@ -2366,7 +2368,8 @@ namespace llaminar2::cuda::grouped_verifier
                             acc[2] = __fadd_rn(acc[2], device_native_quantised_contract::singleScaleBlock(dot[2], w0, sc1));
                             acc[3] = __fadd_rn(acc[3], device_native_quantised_contract::singleScaleBlock(dot[3], w1, sc1));
                         }
-                        v0 = v1; s0 = s1; v1 = vn; s1 = sn;
+                        v0 = v1; v1 = vn;
+                        s01 = (s01 >> 16) | (static_cast<uint32_t>(sn) << 16);
                     }
                 }
                 const int r_lo = static_cast<int>(lane_row);

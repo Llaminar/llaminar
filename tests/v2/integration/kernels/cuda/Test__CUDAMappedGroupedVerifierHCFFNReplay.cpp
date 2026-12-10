@@ -2034,10 +2034,13 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
     };
 
     struct CaseSpec { const char *name; const char *gu_fmt; const char *dn_fmt; uint32_t seed; };
-    const std::array<CaseSpec, 3> cases{{
-        {"Q4K_Q51_ShardQ45a",   "Q4_K",    "Q5_1", 701u},
-        {"Q5K_Q80_ShardQ45b",   "Q5_K",    "Q8_0", 702u},
-        {"IQ2XXS_Q20_ShardIQ2", "IQ2_XXS", "Q2_0", 703u},
+    const std::array<CaseSpec, 6> cases{{
+        {"Q4K_Q51_ShardQ45a",    "Q4_K",    "Q5_1",   701u},
+        {"Q5K_Q80_ShardQ45b",    "Q5_K",    "Q8_0",   702u},
+        {"IQ2XXS_Q20_ShardIQ2",  "IQ2_XXS", "Q2_0",   703u},
+        {"IQ3XXS_IQ4NL_ShardIQa","IQ3_XXS", "IQ4_NL", 704u},
+        {"IQ4XS_Q50_ShardIQb",   "IQ4_XS",  "Q5_0",   705u},
+        {"Q6K_Q6K_ShardQ6",      "Q6_K",    "Q6_K",   706u},
     }};
 
     const std::size_t scratch_bytes =
@@ -2096,7 +2099,7 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
             std::vector<float> trunk, hc_norm, hc_inj, hc_mixed, r_idx, r_w, sh_out, partials;
         };
 
-        auto run_variant = [&](std::uint64_t gu_mask, std::uint64_t dn_mask, int live_rows) -> RunOutputs {
+        auto run_variant = [&](std::uint64_t gu_mask, std::uint64_t dn_mask, int row_cap, int live_rows) -> RunOutputs {
             DeviceArray<std::int32_t> d_live(1);
             d_live.upload({live_rows}, s.stream);
             DeviceArray<float> d_trunk(static_cast<std::size_t>(kCap) * 4u * kH);
@@ -2114,7 +2117,7 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
             d_sh_out.fillByte(0x5A, s.stream);
 
             mgv::MappedGroupedVerifierHCFFNInvocation inv{};
-            inv.row_capacity = kCap;
+            inv.row_capacity = row_cap;
             inv.live_rows = d_live.ptr;
             inv.hidden = kH;
             inv.low_rank = kR;
@@ -2182,11 +2185,13 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
             };
         };
 
-        for (int live : {1, 4})
+        // Cover BOTH dedicated M=1 kernel (row_cap=1, live=1) AND grouped kernel (row_cap=16, live=1,4,16)!
+        const std::array<std::pair<int, int>, 4> shapes{{{1, 1}, {16, 1}, {16, 4}, {16, 16}}};
+        for (const auto [row_cap, live] : shapes)
         {
-            SCOPED_TRACE("live=" + std::to_string(live));
-            const auto spec = run_variant(1ULL << rt_g.desc.codebook_id, 1ULL << rt_d.desc.codebook_id, live);
-            const auto ref  = run_variant(~std::uint64_t{0}, ~std::uint64_t{0}, live);
+            SCOPED_TRACE("cap=" + std::to_string(row_cap) + " live=" + std::to_string(live));
+            const auto spec = run_variant(1ULL << rt_g.desc.codebook_id, 1ULL << rt_d.desc.codebook_id, row_cap, live);
+            const auto ref  = run_variant(~std::uint64_t{0}, ~std::uint64_t{0}, row_cap, live);
             ASSERT_NE(spec.shard, mgv::PrefillHCFFNCodebookShard::GeneralCompat);
             ASSERT_EQ(ref.shard, mgv::PrefillHCFFNCodebookShard::GeneralCompat);
 
@@ -2200,7 +2205,7 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
             ASSERT_EQ(std::memcmp(spec.partials.data(), ref.partials.data(), static_cast<std::size_t>(live) * kTopK * kH * sizeof(float)), 0) << "route_partials";
 
             // Independent M=1 GEMV oracle check on row 0 (proves NEITHER spec NOR GeneralCompat has a shared math bug!).
-            if (live == 1)
+            if (row_cap == 1 && live == 1)
             {
                 std::vector<int8_t> q_in;
                 std::vector<float> sc_in;
