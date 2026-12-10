@@ -672,29 +672,6 @@ if(HAVE_CUDA)
         message(WARNING "V2: CUTLASS not found at ${CUTLASS_DIR} - Tensor Core kernels disabled")
     endif()
     
-    # Hopper WGMMA/TMA ingress and output require architecture-specific
-    # code objects. They expose host handles, with no cross-TU device links.
-    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND LLAMINAR_HAVE_CUTLASS)
-        add_library(cuda_deepseek4_hopper_output OBJECT
-            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
-            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu)
-        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
-            kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
-            COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_HOPPER_INGRESS=1)
-        set_target_properties(cuda_deepseek4_hopper_output PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
-            CUDA_ARCHITECTURES "90a-real"
-            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
-            POSITION_INDEPENDENT_CODE ON)
-        target_include_directories(cuda_deepseek4_hopper_output PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
-        target_compile_options(cuda_deepseek4_hopper_output PRIVATE
-            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
-        target_link_libraries(cuda_deepseek4_hopper_output PRIVATE CUDA::cudart)
-        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_output>)
-        target_compile_definitions(cuda_backend PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_OUTPUT=1)
-    endif()
-
     # Define HAVE_CUDA for MPIStager and other consumers
     add_compile_definitions(HAVE_CUDA)
     
@@ -2523,6 +2500,28 @@ endif()
 # Link GPU Backend Libraries (Phase 3)
 # =============================================================================
 if(HAVE_CUDA)
+    # The object set is the authority for the build's arithmetic family. Export
+    # the same fact to host admission and public fingerprint/test consumers;
+    # these objects expose host handles, with no cross-TU device links.
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND LLAMINAR_HAVE_CUTLASS)
+        add_library(cuda_deepseek4_hopper_output OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu)
+        set_target_properties(cuda_deepseek4_hopper_output PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_output PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_output PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_link_libraries(cuda_deepseek4_hopper_output PRIVATE CUDA::cudart)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_output>)
+        target_compile_definitions(cuda_deepseek4_hopper_output PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_compile_definitions(cuda_backend PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_compile_definitions(llaminar2_core PUBLIC LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+    endif()
     if(LLAMINAR_SHARED_CORE)
         target_link_libraries(llaminar2_core PRIVATE
             -Wl,--whole-archive cuda_backend -Wl,--no-whole-archive

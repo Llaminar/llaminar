@@ -26,7 +26,7 @@ namespace llaminar2::deepseek4::cuda::ingress
 
     inline constexpr unsigned kHopperIngressDynamicShared = 128u * 1024u;
 
-#if defined(LLAMINAR_CUDA_DSV4_HOPPER_INGRESS)
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     /** @brief Bind original immutable operands and the retained PMA plane storage before native capture. */
     HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<std::uint16_t> bank);
     /** @brief The sm_90a handle; common native admission opts it into the exact dynamic shared envelope. */

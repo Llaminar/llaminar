@@ -1313,7 +1313,7 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 90)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedImageAttentionReplay)
-    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND LLAMINAR_HAVE_CUTLASS)
+    if(TARGET cuda_deepseek4_hopper_output)
         add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedPrefillSplitOutputReplay
             COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                 --gtest_filter=DeepSeekV4CUDAKernels.CountedPrefillSplitOutputReplay

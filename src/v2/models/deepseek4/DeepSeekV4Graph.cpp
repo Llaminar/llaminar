@@ -956,7 +956,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             ? deepseek4::PostAttentionBoundary::LocalIntermediateShard
             : hostedDispatchTopologyForForward(device).has_value() ? deepseek4::PostAttentionBoundary::ColocatedCPU
                                                                    : deepseek4::PostAttentionBoundary::DeviceOnly);
-    if (workspace_declaration && tp && modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
+    if (deepseek4::kDeepSeekV4HopperSplitCompiled && workspace_declaration && tp &&
+        modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
         deepseek4::declareCountedAttentionIngressWorkspace(graph, modelForwardInput(), composer.ref(normalized),
             composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b));
     std::optional<deepseek4::DecodeIngressRegion> ingress;

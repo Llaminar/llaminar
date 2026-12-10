@@ -7,6 +7,7 @@
  */
 #define DSV4_CUDA 1
 #include "../../deepseek4/GPUDeepSeekV4Kernels.cuh"
+#include "utils/Assertions.h"
 #include "CUDADeepSeekV4VerifierIndexer.inc"
 #include "CUDADeepSeekV4VerifierCompressor.inc"
 #include "CUDADeepSeekV4VerifierSparse.inc"

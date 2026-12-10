@@ -68,6 +68,13 @@ namespace llaminar2::deepseek4
         CountedHopperSplitIngress ///< All dense ingress roles; FP32 HC uses three B terms.
     };
 
+    /** @brief Whether this binary contains both dedicated sm_90a members. */
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    inline constexpr bool kDeepSeekV4HopperSplitCompiled = true;
+#else
+    inline constexpr bool kDeepSeekV4HopperSplitCompiled = false;
+#endif
+
     /** @brief The one SM predicate of the counted fixed-K Hopper family. */
     constexpr bool deepSeekV4CountedHopperFixedKSelected(int sm_major, int sm_minor)
     {
@@ -87,8 +94,9 @@ namespace llaminar2::deepseek4
     {
         if (!deepSeekV4OutputFixedKSelected(count_present, sm_major, sm_minor))
             return DeepSeekV4PrefillMember::OriginalFP32;
-        return dedicated ? DeepSeekV4PrefillMember::CountedHopperSplitOutput
-                         : DeepSeekV4PrefillMember::CountedHopperFixedKDouble;
+        return kDeepSeekV4HopperSplitCompiled && dedicated
+            ? DeepSeekV4PrefillMember::CountedHopperSplitOutput
+            : DeepSeekV4PrefillMember::CountedHopperFixedKDouble;
     }
 
     /** @brief Shared role rule as evaluated at PostAttentionProgram.inc:335 with the :558 boundary fact. */
@@ -111,7 +119,9 @@ namespace llaminar2::deepseek4
         switch (boundary)
         {
         case PostAttentionBoundary::ColocatedCPU: return PrefillQueryArithmetic::OriginalFP32;
-        case PostAttentionBoundary::LocalIntermediateShard: return PrefillQueryArithmetic::CountedDenseTensorParallel;
+        case PostAttentionBoundary::LocalIntermediateShard:
+            return kDeepSeekV4HopperSplitCompiled ? PrefillQueryArithmetic::CountedDenseTensorParallel
+                                                 : PrefillQueryArithmetic::CountedHopperFixedKDouble;
         default: return PrefillQueryArithmetic::CountedHopperFixedKDouble;
         }
     }
@@ -119,7 +129,7 @@ namespace llaminar2::deepseek4
     /** @brief One architecture-family decision shared by cold admission, PMA and M15. */
     constexpr bool deepSeekV4SplitIngressSelected(PrefillQueryArithmetic arithmetic, int sm_major, int sm_minor)
     {
-        return arithmetic == PrefillQueryArithmetic::CountedDenseTensorParallel &&
+        return kDeepSeekV4HopperSplitCompiled && arithmetic == PrefillQueryArithmetic::CountedDenseTensorParallel &&
             deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
     }
 

@@ -1149,9 +1149,15 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillDecisionFunctions)
     // Ingress policy (C1a): no SM, no metadata.
     EXPECT_EQ(deepseek4::deepSeekV4QueryPrefillPolicy(DSV4Boundary::ColocatedCPU), PrefillQueryArithmetic::OriginalFP32);
     EXPECT_EQ(deepseek4::deepSeekV4QueryPrefillPolicy(DSV4Boundary::DeviceOnly), PrefillQueryArithmetic::CountedHopperFixedKDouble);
-    EXPECT_EQ(deepseek4::deepSeekV4QueryPrefillPolicy(DSV4Boundary::LocalIntermediateShard),
-        PrefillQueryArithmetic::CountedDenseTensorParallel);
-    EXPECT_TRUE(deepseek4::deepSeekV4SplitIngressSelected(PrefillQueryArithmetic::CountedDenseTensorParallel, 9, 0));
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    constexpr auto tpPolicy = PrefillQueryArithmetic::CountedDenseTensorParallel;
+    constexpr bool hasSplit = true;
+#else
+    constexpr auto tpPolicy = PrefillQueryArithmetic::CountedHopperFixedKDouble;
+    constexpr bool hasSplit = false;
+#endif
+    EXPECT_EQ(deepseek4::deepSeekV4QueryPrefillPolicy(DSV4Boundary::LocalIntermediateShard), tpPolicy);
+    EXPECT_EQ(deepseek4::deepSeekV4SplitIngressSelected(PrefillQueryArithmetic::CountedDenseTensorParallel, 9, 0), hasSplit);
     EXPECT_FALSE(deepseek4::deepSeekV4SplitIngressSelected(PrefillQueryArithmetic::CountedDenseTensorParallel, 8, 6));
     EXPECT_FALSE(deepseek4::deepSeekV4SplitIngressSelected(PrefillQueryArithmetic::CountedHopperFixedKDouble, 9, 0));
     // Query rule (C1b): enum && sm90.
@@ -1181,10 +1187,13 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillDecisionFunctions)
     EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill)),
         (std::array<DSV4Member, 3>{DSV4Member::CountedHopperFixedKDouble,
             DSV4Member::CountedHopperFixedKDouble, DSV4Member::CountedHopperFixedKDouble}));
-    // Dense TP on 9.0: dedicated Wo and split ingress; shared unchanged.
+    // Dense TP on 9.0: both split objects or the published fixed-K members.
+    constexpr auto dedicatedOutput = hasSplit ? DSV4Member::CountedHopperSplitOutput
+                                              : DSV4Member::CountedHopperFixedKDouble;
+    constexpr auto tpIngress = hasSplit ? DSV4Member::CountedHopperSplitIngress
+                                        : DSV4Member::CountedHopperFixedKDouble;
     EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill)),
-        (std::array<DSV4Member, 3>{DSV4Member::CountedHopperSplitOutput,
-            DSV4Member::CountedHopperFixedKDouble, DSV4Member::CountedHopperSplitIngress}));
+        (std::array<DSV4Member, 3>{dedicatedOutput, DSV4Member::CountedHopperFixedKDouble, tpIngress}));
     // ColocatedCPU on non-Hopper (S4d): shared/query original, output original.
     EXPECT_EQ(member_of(cudaFact(8, 6, DSV4Boundary::ColocatedCPU, DSV4Row::CountedMainPrefill)),
         (std::array<DSV4Member, 3>{DSV4Member::OriginalFP32, DSV4Member::OriginalFP32,
@@ -1195,7 +1204,7 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillDecisionFunctions)
             DSV4Member::OriginalFP32, DSV4Member::OriginalFP32}));
     // S2 base FFN 9.0: shared prepared, query counted; non-Hopper query original.
     EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill, true)),
-        (std::array<DSV4Member, 3>{DSV4Member::CountedHopperSplitOutput,
+        (std::array<DSV4Member, 3>{dedicatedOutput,
             DSV4Member::PreparedGeneralChain, DSV4Member::CountedHopperFixedKDouble}));
     EXPECT_EQ(member_of(cudaFact(8, 6, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill, true)),
         (std::array<DSV4Member, 3>{DSV4Member::OriginalFP32, DSV4Member::PreparedGeneralChain,
@@ -1273,15 +1282,22 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillMembersSeparateFamiliesAndLe
     const auto v_mix1 = resolvedValues(m15Cases()[8].roster);
     const auto v_mix2 = resolvedValues(m15Cases()[9].roster);
     const auto v_un = resolvedValues(m15Cases()[7].roster);
+    constexpr auto old_output = "counted-hopper-bf16-fixed-k64-fp64-partitions-v2";
+    constexpr auto old_query = "counted-hopper-bf16-fixed-k64-fp64-v2";
+    const auto published_key = hashPrefixFingerprintFields("runtime", m15Material(false, old_output, v_un[1], old_query));
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     EXPECT_EQ(v_un[0], "counted-hopper-bf16x3-high-k32-rest-k64-ordered-f64-v3");
-    const auto old_output = deepseek4::deepSeekV4PrefillOutputValue(deepseek4::DeepSeekV4PrefillMember::CountedHopperFixedKDouble);
-    const auto old_fields = m15Material(false, old_output, v_un[1], v_un[2]);
-    EXPECT_NE(key_of(m15Cases()[7].roster), hashPrefixFingerprintFields("runtime", old_fields));
     EXPECT_EQ(v_un[2], "counted-hopper-ingress-a3-hc-b3-high-k32-rest-k64-ordered-f64-v3");
-    const auto old_query = deepseek4::deepSeekV4PrefillQueryValue(
-        deepseek4::DeepSeekV4PrefillMember::CountedHopperFixedKDouble, false);
+    EXPECT_NE(key_of(m15Cases()[7].roster), published_key);
+    EXPECT_NE(key_of(m15Cases()[7].roster),
+        hashPrefixFingerprintFields("runtime", m15Material(false, old_output, v_un[1], v_un[2])));
     EXPECT_NE(key_of(m15Cases()[7].roster),
         hashPrefixFingerprintFields("runtime", m15Material(false, v_un[0], v_un[1], old_query)));
+#else
+    EXPECT_EQ(v_un[0], old_output);
+    EXPECT_EQ(v_un[2], old_query);
+    EXPECT_EQ(key_of(m15Cases()[7].roster), published_key);
+#endif
     EXPECT_EQ(v_mix1[1], "mixed-v2:counted-hopper-bf16-fixed-k64-fp64-device-only-v2,original-fp32-family-v2");
     EXPECT_EQ(v_mix2[1], "mixed-v2:original-fp32-family-v2,counted-hopper-bf16-fixed-k64-fp64-device-only-v2");
     EXPECT_NE(v_mix1, v_mix2);

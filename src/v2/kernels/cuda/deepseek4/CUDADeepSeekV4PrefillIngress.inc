@@ -328,12 +328,13 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     std::optional<HopperIngressMaps> maps;
     if (a.split)
     {
-#if defined(LLAMINAR_CUDA_DSV4_HOPPER_INGRESS)
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
         maps.emplace(bindHopperIngressMaps(a, inv.splitPlanes));
         shared = kHopperIngressDynamicShared;
         entry = hopperIngressEntry();
 #else
-        throw std::runtime_error("DeepSeek-V4 counted Hopper dense TP ingress requires the sm_90a split code object");
+        static_assert(!kDeepSeekV4HopperSplitCompiled);
+        LLAMINAR_UNREACHABLE("Uncompiled Hopper split ingress was selected");
 #endif
     }
     auto admission = Native::prepare(device, entry, cuda_detail::kThreads, shared, workspaceGeneration,

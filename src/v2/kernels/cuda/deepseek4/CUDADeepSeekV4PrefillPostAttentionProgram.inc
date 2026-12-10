@@ -429,7 +429,7 @@ namespace llaminar2::deepseek4::cuda
             projection.lowRank.format == WeightFormat::BF16 &&
             projection.output.projections[0].kind == post::wave::ResidentProjectionEncoding::BF16)
         {
-#if defined(LLAMINAR_CUDA_DSV4_HOPPER_OUTPUT)
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
             const auto &g = projection.lowRank;
             const auto &b = projection.output.projections[0];
             const auto needed = prefillOutputSplitBytes(rows.physicalRows(), g.groups, g.groupWidth, projection.output.reduction);
@@ -452,7 +452,8 @@ namespace llaminar2::deepseek4::cuda
                 {rows, projection, a.raw}, reinterpret_cast<const void *>(post::selectNativePrefillProjection),
                 1u, Impl::SplitBinding{a, maps}}));
 #else
-            throw std::runtime_error("DeepSeek-V4 Hopper BF16 output requires the compiled sm_90a TMA/WGMMA code object");
+            static_assert(!kDeepSeekV4HopperSplitCompiled);
+            LLAMINAR_UNREACHABLE("Uncompiled Hopper split output was selected");
 #endif
         }
         if (!binding.splitPlanes.empty())

@@ -364,7 +364,7 @@ contract through that path. Admitted-with-prefix-caching: NOT DETERMINED.
 
 The output family now distinguishes the dedicated counted projection cut
 (dense TP and standalone counted attention) from Wo embedded in resident or
-hosted post-attention. On sm_90 the dedicated BF16 pair selects
+hosted post-attention. On sm_90, when the split code objects are built, the dedicated BF16 pair selects
 `counted-hopper-bf16x3-high-k32-rest-k64-ordered-f64-v3`. The rule is shared by
 pre-lookup resolution and cold projection preparation. As with v2, the
 prepared weight kind is an archive-scope fact; non-BF16 pairs keep their
@@ -384,15 +384,17 @@ BF16 weights. Between the original FP32 publications the dot products use
 ascending K64 groups, ascending B term, then high A K32 twice and middle/low
 A at K64, folding to one binary64 carry. This identity is distinct from the
 old query-only member even when individual words happen to match. The same
-graph-boundary and SM predicates govern PMA admission, the executable
+build, graph-boundary and SM predicates govern PMA admission, the executable
 member, and resolution before lookup. Non-Hopper CUDA, single-participant
 and hosted ingress, exact verifier, draft, decode, and the output/shared
 fields retain their prior arithmetic families.
 
-The Hopper kernel uses a separate `sm_90a` code object (CUDA 13 and CUTLASS),
-64×256×64 tiles, and 112 KiB opt-in dynamic shared memory. Admission fails
-if a Hopper BF16 pair cannot load this code or its exact resource budget;
-there is no runtime FP64 switch. The two projections sequentially overlay
+The split members use `sm_90a` code objects (CUDA 13 and CUTLASS). When
+those objects are not built, Hopper TP keeps the published fixed-K output
+and query members, including their v2 prefix identities, and does not
+reserve the split banks. When the objects are built, an invalid split
+binding or residency budget fails admission; there is no runtime switch.
+The Wo kernel uses 64×256×64 tiles and 112 KiB opt-in dynamic shared memory. The two projections sequentially overlay
 one participant-local split bank in the physical workspace. They accumulate
 in ascending K64 chunks, high first-half then second-half, middle, and low
 into FP64 before their existing FP32 publications. The TP sum and HC write
