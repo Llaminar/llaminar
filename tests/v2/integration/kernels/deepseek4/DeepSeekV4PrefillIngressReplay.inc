@@ -22,7 +22,7 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
     // The BF16 fixture deliberately crosses both K256 and N8 tails, as well
     // as M8 tails. Full model-shaped weights are covered by the body A/B.
-    constexpr int hidden = ExactQueryA ? 544 : 256;
+    static constexpr int hidden = ExactQueryA ? 544 : 256;
     constexpr int rank = ExactQueryA ? 163 : 160;
     constexpr int hc = 4, mixWidth = (2 + hc) * hc, heads = 3, dim = 128;
     constexpr int idxHeads = 11, idxDim = 128, wide = 2 * dim; // Single-row replay leaves a partial head tile.
