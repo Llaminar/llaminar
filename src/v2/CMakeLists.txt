@@ -2556,6 +2556,13 @@ if(HAVE_CUDA)
         target_compile_definitions(cuda_deepseek4_hopper_output PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
         target_compile_definitions(cuda_backend PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
         target_compile_definitions(llaminar2_core PUBLIC LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
+            # The decoded member replaces its three-term Q/P policy; there is
+            # no runtime knob. The same build fact is visible to prefix lookup.
+            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+                COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
+            set(LLAMINAR_DSV4_DECODED_SPARSE_RN_BF16_COMPILED ON)
+        endif()
     endif()
     if(LLAMINAR_SHARED_CORE)
         target_link_libraries(llaminar2_core PRIVATE

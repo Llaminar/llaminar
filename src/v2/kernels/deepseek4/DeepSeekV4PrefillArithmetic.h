@@ -75,6 +75,9 @@ namespace llaminar2::deepseek4
     inline constexpr bool kDeepSeekV4HopperSplitCompiled = false;
 #endif
 
+    /** @brief Arithmetic of the compiled decoded member only; packed and decode members are unaffected. */
+    enum class DecodedSparseQP : std::uint8_t { ThreeTerm, RoundedBF16 };
+
     /** @brief The one SM predicate of the counted fixed-K Hopper family. */
     constexpr bool deepSeekV4CountedHopperFixedKSelected(int sm_major, int sm_minor)
     {
@@ -268,6 +271,31 @@ namespace llaminar2::deepseek4
         }
         return result;
     }
+    /** @brief Prefix identity of the compiled compressed Hopper TP replacement.
+     * @details Unaffected rosters keep the previous fields byte-for-byte;
+     * mixed CUDA rosters identify the unchanged ranks in TP order.
+     */
+    inline std::optional<std::string> deepSeekV4DecodedSparseQPFieldValue(std::span<const DeepSeekV4PrefillFacts> roster,
+        DecodedSparseQP member, bool modelHasCompressedAttention)
+    {
+        if (member != DecodedSparseQP::RoundedBF16 || !modelHasCompressedAttention)
+            return std::nullopt;
+        bool applicable = false;
+        std::vector<std::string_view> values;
+        values.reserve(roster.size());
+        for (const auto &f : roster)
+        {
+            if (!f.cuda) return std::nullopt;
+            const bool usesDecoded = !f.base_ffn && f.row_authority == DeepSeekV4PrefillRowAuthority::CountedMainPrefill &&
+                f.boundary == PostAttentionBoundary::LocalIntermediateShard && deepSeekV4CountedHopperFixedKSelected(f.sm_major, f.sm_minor);
+            applicable |= usesDecoded;
+            values.push_back(usesDecoded ? "counted-hopper-tp-compressed-rn-bf16-qp-ordered-f32-v1"
+                                         : "sparse-three-term-qp-ordered-f32-v1");
+        }
+        if (!applicable) return std::nullopt;
+        return deepSeekV4RosterArithmeticContract(values);
+    }
+
     /**
      * @brief Compose the THREE field values for one admission family (S3).
      * @param ordered_roster Facts in TP participant order (forRank(0..world-1));

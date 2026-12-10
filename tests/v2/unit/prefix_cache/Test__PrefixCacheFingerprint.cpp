@@ -1175,6 +1175,27 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillDecisionFunctions)
     EXPECT_FALSE(deepseek4::deepSeekV4SharedFixedKSelected(false, 9, 0));
     EXPECT_FALSE(deepseek4::deepSeekV4SharedFixedKSelected(true, 8, 0));
 
+    // Decoded Q/P changes only counted local TP compressed prefill. The
+    // old three-term and uncompressed policies add no durable field.
+    {
+        using deepseek4::DecodedSparseQP;
+        using deepseek4::deepSeekV4DecodedSparseQPFieldValue;
+        const auto hopper = cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+        const auto other = cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+        const auto verify = cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::ExactVerifier);
+        const auto singleton = cudaFact(9, 0, DSV4Boundary::DeviceOnly, DSV4Row::CountedMainPrefill);
+        const auto hosted = cudaFact(9, 0, DSV4Boundary::ColocatedCPU, DSV4Row::CountedMainPrefill);
+        EXPECT_FALSE(deepSeekV4DecodedSparseQPFieldValue(std::array{hopper,hopper},DecodedSparseQP::ThreeTerm,true));
+        EXPECT_FALSE(deepSeekV4DecodedSparseQPFieldValue(std::array{hopper,hopper},DecodedSparseQP::RoundedBF16,false));
+        EXPECT_FALSE(deepSeekV4DecodedSparseQPFieldValue(std::array{other,verify,singleton,hosted},DecodedSparseQP::RoundedBF16,true));
+        const auto f = deepSeekV4DecodedSparseQPFieldValue(std::array{hopper,hopper},DecodedSparseQP::RoundedBF16,true);
+        ASSERT_TRUE(f);
+        EXPECT_EQ(*f,"counted-hopper-tp-compressed-rn-bf16-qp-ordered-f32-v1");
+        const auto mixed = deepSeekV4DecodedSparseQPFieldValue(std::array{other,hopper},DecodedSparseQP::RoundedBF16,true);
+        ASSERT_TRUE(mixed);
+        EXPECT_EQ(*mixed,"mixed-v2:sparse-three-term-qp-ordered-f32-v1,counted-hopper-tp-compressed-rn-bf16-qp-ordered-f32-v1");
+    }
+
     // Per-role member table, incl. the S4d cells.
     const auto member_of = [](const DSV4Facts &facts) {
         return std::array<deepseek4::DeepSeekV4PrefillMember, 3>{

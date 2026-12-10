@@ -289,6 +289,7 @@ namespace
             if (decoded_)
             {
                 mix(decoded_->bytes()); mix(decoded_->rowWords()); mix(decoded_->poolRows());
+                mix(static_cast<unsigned>(cuda::prefillDecodedKVArithmetic()));
                 if (workspace_)
                 {
                     pointer(workspace_->getBuffer(kPrefillDecodedKVBank)); mix(workspace_->id());

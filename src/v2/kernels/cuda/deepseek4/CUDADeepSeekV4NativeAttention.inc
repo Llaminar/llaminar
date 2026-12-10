@@ -268,6 +268,11 @@ bool prefillDecodedKVCompiled() noexcept
 #endif
 }
 
+DecodedSparseQP prefillDecodedKVArithmetic() noexcept
+{
+    return backend::kCompiledDecodedSparseQP;
+}
+
 bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio)
 {
     if (!prefillDecodedKVCompiled() || !device.is_cuda() || phase != NativeAttentionPhase::CountedTensorParallelPrefill ||

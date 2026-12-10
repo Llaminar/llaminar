@@ -1,3 +1,5 @@
+#include "DeepSeekV4SparseSingleTermOracle.h"
+
 /** @file DeepSeekV4PrefillDecodedKVReplay.inc
  *  @brief Retained exact sparse replay across chunk seams, restores, and live launch extents. */
 #include <string_view>
@@ -12,6 +14,7 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPDecodedKVReplay)
     llaminar2::initializeCUDAHardwareMetadata();
     constexpr auto phase = backend::NativeAttentionPhase::CountedTensorParallelPrefill;
     if (!backend::prefillDecodedKVSelected(device, phase, 4)) GTEST_SKIP() << "requires the native sm_90 counted TP lane";
+    const bool roundedQP = backend::prefillDecodedKVArithmetic() == DecodedSparseQP::RoundedBF16;
     EXPECT_FALSE(backend::prefillDecodedKVSelected(device, backend::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw, 4));
     EXPECT_FALSE(backend::prefillDecodedKVSelected(device, backend::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw, 4));
     EXPECT_FALSE(backend::prefillDecodedKVSelected(device, phase, 0));
@@ -61,7 +64,9 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPDecodedKVReplay)
         const PackedIndexerKeyFormat keyFormat{idxWidth};
         DeviceBuffer<std::uint8_t> idx(std::size_t(poolRows)*keyFormat.entryBytes());
         DeviceBuffer<unsigned> submitted(6);
-        upload(q,randomVector(q.count,2224,0.3f)); upload(chunk,kv); upload(sinks,randomVector(sinks.count,2225,0.15f));
+        const auto hostQ = randomVector(q.count,2224,0.3f);
+        const auto hostSinks = randomVector(sinks.count,2225,0.15f);
+        upload(q,hostQ); upload(chunk,kv); upload(sinks,hostSinks);
         upload(ring,ringSeed);
         if (ratio == 4)
         {
@@ -170,6 +175,7 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPDecodedKVReplay)
             {0,1,true,false,false},{16379,1,true,false,false},{161,7,true,false,true},{126,cap,true,true,false}};
         std::vector<std::uint16_t> previous(bank.count,bankPoison);
         std::vector<float> firstOut;
+        bool changedArithmeticBytes = false;
         for (const auto [start,n,poisonBank,image,restore] : frames)
         {
             SCOPED_TRACE(start);
@@ -196,7 +202,32 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPDecodedKVReplay)
             for (auto *buffer : {&scores,&controlScores}) upload(*buffer,std::vector<float>(buffer->count,floatPoison));
             ASSERT_TRUE(oldGraph.launch()); ASSERT_TRUE(newGraph.launch());
             const auto reference=download(control), result=download(recorded);
-            ASSERT_EQ(std::memcmp(reference.data(),result.data(),result.size()*sizeof(float)),0);
+            const int different = std::memcmp(reference.data(),result.data(),result.size()*sizeof(float));
+            if (!roundedQP || !n)
+                ASSERT_EQ(different,0);
+            else
+            {
+                changedArithmeticBytes |= different != 0;
+                // Keep the unchanged leaf as scorer/ID control. Independently
+                // evaluate the RN Q/P numerical contract for every live output.
+                auto host=binding.attention;
+                const auto ids=ratio==4 ? download(controlSelected) : std::vector<std::int32_t>{};
+                host.extent={n,nullptr}; host.positions=pos.data(); host.tokens=tok.data();
+                host.query=hostQ.data(); host.sinks=hostSinks.data(); host.chunkKV=kv.data();
+                host.rawRing=ringSeed.data()+byteGuard; host.pool=hPool.data()+byteGuard;
+                host.selected=ratio==4 ? ids.data()+1 : nullptr;
+                for (int row=0; row<n; ++row)
+                {
+                    const auto keys=sparse_replay::readKeys(host,row);
+                    for (int h=0; h<heads; ++h)
+                    {
+                        const auto want=sparse_replay::evaluate(host,row,h,keys);
+                        for (int d=0; d<dim; ++d)
+                            ASSERT_TRUE(sparse_replay::agrees(result[guard+(std::size_t(row)*heads+h)*dim+d],want,d))
+                                << "row " << row << " head " << h << " channel " << d;
+                    }
+                }
+            }
             for (int j=0; j<guard; ++j) EXPECT_EQ(std::bit_cast<std::uint32_t>(result[j]),0x7fc11717u);
             for (std::size_t j=guard+std::size_t(n)*heads*dim; j<result.size(); ++j)
                 ASSERT_EQ(std::bit_cast<std::uint32_t>(result[j]),0x7fc11717u);
@@ -246,6 +277,81 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPDecodedKVReplay)
             EXPECT_EQ(actualGrid[3],n?256u:0u);
         }
         EXPECT_EQ(download(chunk),kv);
+        EXPECT_EQ(changedArithmeticBytes,roundedQP);
+    }
+}
+
+/** @test Binary32 half-way Q rounds to one; with one unit V and a unit sink,
+ * FP32 max/sum and PV give the exact binary32 value 0.5. The three-term
+ * control consumes the retained tie bit, so the same output cannot pass. */
+TEST_F(DeepSeekV4CUDAKernels, CountedSparseSingleTermReplay)
+{
+    using namespace llaminar2::deepseek4;
+    namespace backend = llaminar2::deepseek4::cuda;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    llaminar2::initializeCUDAHardwareMetadata();
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    constexpr auto phase = backend::NativeAttentionPhase::CountedTensorParallelPrefill;
+    if (!backend::prefillDecodedKVSelected(device, phase, 128) ||
+        backend::prefillDecodedKVArithmetic() != DecodedSparseQP::RoundedBF16)
+        GTEST_SKIP() << "requires the counted Hopper TP rounded Q/P member";
+    constexpr int cap = 16, dim = 128, window = 23, poolRows = 64, heads = 2;
+    const PackedKVEntryFormat format{dim,64};
+    const PrefillDecodedKVLayout layout(dim,poolRows,window,cap);
+    DeviceBuffer<float> q(cap*heads*dim), kv(cap*dim), sink(heads), result(q.count), exact(q.count);
+    DeviceBuffer<std::int32_t> live(1), pos(cap);
+    DeviceBuffer<std::uint8_t> ring(window*format.entryBytes()), pool(poolRows*format.entryBytes());
+    DeviceBuffer<std::uint16_t> bank(layout.bytes()/sizeof(std::uint16_t));
+    std::vector<float> query(q.count);
+    for (int h = 0; h < heads; ++h) query[h*dim] = 1.f + 0x1p-8f;
+    upload(q,query);
+    upload(kv,std::vector<float>(kv.count,1.f));
+    upload(sink,std::vector<float>(heads,1.f));
+    upload(ring,std::vector<std::uint8_t>(ring.count));
+    upload(pool,std::vector<std::uint8_t>(pool.count));
+    std::vector<std::int32_t> positions(cap,-1);
+    positions[0] = 0;
+    upload(pos,positions); upload(live,{1});
+    const auto rows = llaminar2::DeviceRowRange::deviceCounted(cap,live.data);
+    const RowExtent e{cap,live.data};
+    backend::NativeAttentionBinding rounded{rows,
+        {.extent=e,.heads=heads,.format=format,.window=window,.ratio=128,.access=CompressedAccess::All,
+         .scale=1.f,.rope={.ropeDim=format.ropeDim},.positions=pos.data,.query=q.data,.chunkKV=kv.data,.rawRing=ring.data,
+         .pool=pool.data,.sinks=sink.data,.output=result.data},
+        {e,format,window,pos.data,kv.data,ring.data},std::nullopt,phase,
+        backend::NativeDecodedKVBinding{bank.data,layout}};
+    auto control = rounded;
+    control.phase = backend::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw;
+    control.decoded.reset();
+    control.attention.output = exact.data;
+    const auto s = backend::NativeAttentionProgram::prepare(device,rounded,31);
+    const auto c = backend::NativeAttentionProgram::prepare(device,control,31);
+    llaminar2::CUDAGraphCapture sGraph(stream_,ordinal), cGraph(stream_,ordinal);
+    for (auto *g : {&sGraph,&cGraph})
+    {
+        ASSERT_TRUE(g->beginCapture());
+        (g == &sGraph ? s : c).record(stream_,31);
+        ASSERT_TRUE(g->endCapture());
+        ASSERT_TRUE(g->instantiate());
+    }
+    constexpr auto poison = std::bit_cast<float>(std::uint32_t{0x7fc11717});
+    for (int replay = 0; replay < 2; ++replay)
+    {
+        upload(result,std::vector<float>(result.count,poison));
+        upload(exact,std::vector<float>(exact.count,poison));
+        upload(bank,std::vector<std::uint16_t>(bank.count,0x7fc5u));
+        ASSERT_TRUE(sGraph.launch()); ASSERT_TRUE(cGraph.launch());
+        const auto actual = download(result), original = download(exact);
+        for (std::size_t i = 0; i < actual.size(); ++i)
+        {
+            if (i < heads*dim)
+            {
+                ASSERT_EQ(std::bit_cast<std::uint32_t>(actual[i]),std::bit_cast<std::uint32_t>(0.5f));
+                ASSERT_GT(original[i],0.5f);
+            }
+            else ASSERT_EQ(std::bit_cast<std::uint32_t>(actual[i]),std::bit_cast<std::uint32_t>(poison));
+        }
     }
 }
 #endif

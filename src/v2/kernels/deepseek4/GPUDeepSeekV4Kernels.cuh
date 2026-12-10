@@ -694,6 +694,18 @@ __device__ __forceinline__ void stageCountedSparseRecords(const SparseAttentionA
 
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillDecodedKVCopies.inc"
 
+#if defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
+inline constexpr auto kCompiledDecodedSparseQP = DecodedSparseQP::RoundedBF16;
+#else
+inline constexpr auto kCompiledDecodedSparseQP = DecodedSparseQP::ThreeTerm;
+#endif
+
+/** @brief Pack just the RN first term of each Q element, with the original BF16 encoder. */
+__device__ inline std::uint32_t roundedSparsePair(float lo, float hi)
+{
+    return std::uint32_t(qat::encodeBF16(lo)) | (std::uint32_t(qat::encodeBF16(hi)) << 16);
+}
+
 /**
  * @brief Compressed sparse MQA on tensor cores: one CTA per logical (row, 16-head group).
  * @details All heads of a row share one MQA key set, so each key record is
@@ -734,7 +746,11 @@ void sparseAttentionKernel(AttentionArgs a)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 900
     if constexpr (predecoded) { invalidDeviceState(); return; }
 #endif
-    constexpr bool countedQTail = NativeLive && kCountedSparseMinBlocksPerSM == 2;
+    constexpr bool roundedQP = predecoded && kCompiledDecodedSparseQP == DecodedSparseQP::RoundedBF16;
+    constexpr int kAttentionSplitTerms = roundedQP ? 1 : DSV4_BACKEND_NAMESPACE::kAttentionSplitTerms;
+    // The decoded single-term operand fits in registers at the unchanged
+    // two-CTA quote. Packed prefill/draft keep their original low-term bank.
+    constexpr bool countedQTail = NativeLive && kCountedSparseMinBlocksPerSM == 2 && !roundedQP;
     constexpr bool sharedQTail = draftBlock || countedQTail;
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int gridRow = static_cast<int>(blockIdx.x) / groups;
@@ -827,7 +843,8 @@ void sparseAttentionKernel(AttentionArgs a)
                 x1 = q[1];
             }
             std::uint32_t terms[kAttentionSplitTerms];
-            splitBF16(x0, x1, terms);
+            if constexpr (roundedQP) terms[0] = roundedSparsePair(x0, x1);
+            else splitBF16(x0, x1, terms);
 #pragma unroll
             for (int k = 0; k < kAttentionSplitTerms; ++k)
             {
@@ -1105,8 +1122,8 @@ void sparseAttentionKernel(AttentionArgs a)
                         current, stagedRowBytes, ahead, rawCount, total, visibleCompressed);
                 else
                     stageCountedSparseRecords(a, current, r, ahead, rawFirst, rawCount, start, total, entryBytes);
-                // The scalar half of splitBF16: identical RN terms before
-                // publication, once per probability rather than per warp.
+                // The scalar half of the same Q encoder. Only the P operand
+                // seen by PV is rounded; rowSum keeps the original FP32 p.
                 float residual = p;
 #pragma unroll
                 for (int term = 0; term < kAttentionSplitTerms; ++term)

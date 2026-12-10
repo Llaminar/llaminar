@@ -28,6 +28,8 @@ namespace llaminar2::deepseek4::cuda
 
     /** @brief Whether the owning TU compiled an explicit real sm_90 resident sparse entry. */
     bool prefillDecodedKVCompiled() noexcept;
+    /** @brief The owning CUDA image's Q/P policy; callers never infer it from device naming. */
+    DecodedSparseQP prefillDecodedKVArithmetic() noexcept;
     /** @brief Exact Hopper dense TP compressed-lane predicate; unaffected roles never bind a bank. */
     bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio);
 

@@ -10,6 +10,7 @@
 #pragma once
 
 #include "DeepSeekV4KVFormat.h"
+#include "DeepSeekV4PrefillArithmetic.h"
 
 #include <cstddef>
 #include <limits>

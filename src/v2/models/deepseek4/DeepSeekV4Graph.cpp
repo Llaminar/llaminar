@@ -54,6 +54,7 @@
 #include "DeepSeekV4TensorParallelGeometry.h"
 #include "DeepSeekV4DenseCUDADomain.h"
 #ifdef HAVE_CUDA
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #endif
 #include "../../execution/compute_stages/ComputeStageFactory.h"
@@ -697,11 +698,26 @@ void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMate
     {
         // S3: the hook only gathers facts; the pure header function composes
         // the values (the same function the device-free tests call).
-        const auto values = deepseek4::deepSeekV4PrefillArithmeticFieldValues(
-            deepSeekV4PrefillArithmeticRosterFacts());
+        const auto roster = deepSeekV4PrefillArithmeticRosterFacts();
+        const auto values = deepseek4::deepSeekV4PrefillArithmeticFieldValues(roster);
         if (values)
             appendDeepSeekV4PrefillArithmeticFingerprintFields(
                 material.runtime, (*values)[0], (*values)[1], (*values)[2]);
+#ifdef HAVE_CUDA
+        const auto qp = deepseek4::cuda::prefillDecodedKVArithmetic();
+        if (qp == deepseek4::DecodedSparseQP::RoundedBF16)
+        {
+            bool hasCompressed = false;
+            const auto &m = *config_.deepseek_v4;
+            for (int layer = 0; layer < m.layers() && !hasCompressed; ++layer)
+            {
+                const auto ratio = m.layer(layer).ratio;
+                hasCompressed = ratio == 4 || ratio == 128;
+            }
+            if (const auto sparse = deepseek4::deepSeekV4DecodedSparseQPFieldValue(roster, qp, hasCompressed))
+                material.runtime.push_back({"deepseek4_prefill_sparse_arithmetic", *sparse});
+        }
+#endif
     }
 }
 
