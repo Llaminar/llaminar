@@ -11,6 +11,7 @@
  */
 #pragma once
 #include "MTPDepthLearnedPolicy.h"
+#include "MTPDepthPolicyBellmanDinkelbach.h"
 #include <cstdint>
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define LLAMINAR_MTP_COST_HD __host__ __device__ __forceinline__
@@ -83,6 +84,20 @@ LLAMINAR_MTP_COST_HD constexpr MTPDepthCostProfile resolveMTPDepthCostProfile(
     if (context.verify_mode==MTPVerifyMode::SpeculativeSampling)
         return {MTPDepthCostProfileKind::Stochastic};
     return {};
+}
+
+/**
+ * @brief Resolve a Track 79B discrete verifier bucket cost model for calibrated
+ *        CUDA and heterogeneous MoE execution scopes.
+ * @param context Canonical immutable backend/model/scope/law plus enabled intent.
+ * @param current_depth Active draft depth (used to scope generic heterogeneous PP).
+ * @return Valid discrete bucket cost model when calibrated; otherwise invalid.
+ */
+LLAMINAR_MTP_COST_HD constexpr MTPDiscreteBucketCostModel
+resolveMTPDiscreteBucketCostModel(
+    const MTPLearnedDepthPolicyContext &context, int current_depth = 7) noexcept
+{
+    return resolveMTPBellmanOnlineCostModel(context, current_depth);
 }
 }
 #undef LLAMINAR_MTP_COST_HD

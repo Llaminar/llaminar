@@ -139,6 +139,10 @@ static constexpr MTPGeneratedDepthPolicyStartup kMTPGeneratedDepthPolicyStartups
     {MTPVerifyMode::SpeculativeSampling, MTPDepthPolicyBackend::CPU, MTPDepthPolicyModelClass::MoE, 3},
     {MTPVerifyMode::Greedy, MTPDepthPolicyBackend::ROCm, MTPDepthPolicyModelClass::MoE, 5, {MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 4, 1, 15, 2560, 48, 512, 10, 90, 6}},
     {MTPVerifyMode::SpeculativeSampling, MTPDepthPolicyBackend::ROCm, MTPDepthPolicyModelClass::MoE, 5, {MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 4, 1, 15, 2560, 48, 512, 10, 90, 6}},
+    {MTPVerifyMode::Greedy, MTPDepthPolicyBackend::CUDA, MTPDepthPolicyModelClass::MoE, 7, {MTPVerifierPhysicalWidthPolicy::DynamicDeviceEnvelope, 2, 1, 15, 2560, 48, 512, 10, 8, 6}},
+    {MTPVerifyMode::SpeculativeSampling, MTPDepthPolicyBackend::CUDA, MTPDepthPolicyModelClass::MoE, 7, {MTPVerifierPhysicalWidthPolicy::DynamicDeviceEnvelope, 2, 1, 15, 2560, 48, 512, 10, 8, 6}},
+    {MTPVerifyMode::Greedy, MTPDepthPolicyBackend::CUDA, MTPDepthPolicyModelClass::MoE, 7, {MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 2, 1, 15, 2560, 48, 512, 10, 8, 6}},
+    {MTPVerifyMode::SpeculativeSampling, MTPDepthPolicyBackend::CUDA, MTPDepthPolicyModelClass::MoE, 7, {MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 2, 1, 15, 2560, 48, 512, 10, 8, 6}},
 };
 
 static constexpr const char *kMTPGeneratedDepthPolicySource =

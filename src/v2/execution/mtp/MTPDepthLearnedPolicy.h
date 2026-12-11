@@ -10,8 +10,10 @@
 
 #include "../config/MTPDepthPolicyTypes.h"
 #include "../config/MTPDepthPolicyScope.h"
+#include "MTPDepthPolicyBellmanDinkelbach.h"
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define LLAMINAR_MTP_POLICY_HD __host__ __device__ inline
@@ -277,6 +279,55 @@ namespace llaminar2
         return {};
     }
     /**
+     * @brief Resolve the 4-byte scalar discrete bucket profile ID for live
+     *        Bellman-Dinkelbach stopping without struct storage on GPU.
+     */
+    LLAMINAR_MTP_POLICY_HD constexpr MTPDiscreteBucketCostProfileId
+    resolveMTPBellmanOnlineProfileId(
+        const MTPLearnedDepthPolicyContext &context, int depth) noexcept
+    {
+        if (!context.enabled ||
+            context.backend != MTPDepthPolicyBackend::CUDA ||
+            context.model_class != MTPDepthPolicyModelClass::MoE ||
+            (context.verify_mode != MTPVerifyMode::Greedy &&
+             context.verify_mode != MTPVerifyMode::SpeculativeSampling) ||
+            depth < 1 || depth > kMaximumSupportedMTPDraftDepth)
+        {
+            return MTPDiscreteBucketCostProfileId::None;
+        }
+        const auto &s = context.scope;
+        if (s.specified())
+        {
+            if (s.tp_width == 2 && s.pp_stages == 1 && s.retained_depth == 15 &&
+                s.hidden_dim == 2560 && s.main_layers == 48 &&
+                s.expert_count == 512 && s.experts_per_token == 10 &&
+                s.compute_capability_major == 8 && s.compute_capability_minor == 6)
+            {
+                if (s.verifier_width_policy == MTPVerifierPhysicalWidthPolicy::DynamicDeviceEnvelope)
+                    return MTPDiscreteBucketCostProfileId::CUDATP2RTX3090Live;
+                if (s.verifier_width_policy == MTPVerifierPhysicalWidthPolicy::ExactLogicalRows)
+                    return MTPDiscreteBucketCostProfileId::CUDATieredOverlay2x3090_4xMI50;
+            }
+            return MTPDiscreteBucketCostProfileId::None;
+        }
+        if (depth >= 4)
+            return MTPDiscreteBucketCostProfileId::HeterogeneousPP2x3090_4xMI50;
+        return MTPDiscreteBucketCostProfileId::None;
+    }
+
+    /**
+     * @brief Resolve the discrete verifier bucket cost model for calibrated
+     *        CUDA/heterogeneous MoE topologies (host/test convenience wrapper).
+     */
+    LLAMINAR_MTP_POLICY_HD constexpr MTPDiscreteBucketCostModel
+    resolveMTPBellmanOnlineCostModel(
+        const MTPLearnedDepthPolicyContext &context, int depth) noexcept
+    {
+        return mtpDiscreteBucketCostModelForProfile(
+            resolveMTPBellmanOnlineProfileId(context, depth));
+    }
+
+    /**
      * @brief Validate and select the measured domain once, then interpret ordered predicates.
      * @param context Frozen admission keys; no mutable execution state.
      * @param depth Current device- or CPU-owned live selector.
@@ -290,6 +341,33 @@ namespace llaminar2
         if (!context.valid()) return {};
         if (!context.enabled || window.attempted == 0 || window.runs == 0)
             return {.valid = true};
+        if constexpr (Index == 0 && std::is_same_v<Tables, MTPInstalledDepthPolicyTables>)
+        {
+            const MTPDiscreteBucketCostProfileId profile_id =
+                resolveMTPBellmanOnlineProfileId(context, depth);
+            if (profile_id != MTPDiscreteBucketCostProfileId::None)
+            {
+                const uint32_t max_depth = context.scope.specified()
+                    ? static_cast<uint32_t>(context.scope.retained_depth)
+                    : kMTPBellmanMaxDepth;
+                const uint32_t target_depth = selectMTPBellmanTargetDepthScalar(
+                    static_cast<uint32_t>(depth),
+                    window.runs,
+                    window.accepted,
+                    window.zero_accepts,
+                    window.full_accepts,
+                    1u,
+                    max_depth,
+                    profile_id);
+                if (target_depth != 0u)
+                {
+                    return {.valid = true,
+                            .match = {.matched = true,
+                                      .depth_delta = static_cast<int>(target_depth) - depth}};
+                }
+                return {.valid = true};
+            }
+        }
         const bool measured_scope = hasMTPMeasuredScope<0, Tables>(context);
         return {.valid = true,
             .match = matchMTPLearnedDepthPolicyInDomain<Index, Tables>(context, depth, window, measured_scope)};

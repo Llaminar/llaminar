@@ -17326,6 +17326,27 @@ foreach(_survival_suite MTPSurvivalScoreInterval MTPSurvivalDepthSelector MTPPub
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${_survival_suite})
 endforeach()
 
+# Track 79B exact Bellman-Dinkelbach stopping proofs and host/device replay (device-free).
+add_executable(v2_test_mtp_bellman_dinkelbach_stopping
+    unit/mtp/Test__MTPBellmanDinkelbachStopping.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/mtp/MTPDepthController.cpp)
+target_include_directories(v2_test_mtp_bellman_dinkelbach_stopping PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_mtp_bellman_dinkelbach_stopping PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_mtp_bellman_dinkelbach_stopping PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_MTPBellmanDinkelbachStopping
+    COMMAND $<TARGET_FILE:v2_test_mtp_bellman_dinkelbach_stopping>
+    LABELS "V2;Unit;DeviceFree;MTP;Utility"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+add_v2_test(V2_Integration_MTPBellmanDinkelbachStopping
+    COMMAND $<TARGET_FILE:v2_test_mtp_bellman_dinkelbach_stopping>
+        --gtest_filter=MTPBellmanDinkelbachStopping.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPBellmanDinkelbachStopping)
+
 # Test: MTP adaptive draft-depth policy
 # Actual controller replay stays device-free and independent of the full core.
 add_executable(v2_test_mtp_depth_trace_replay
