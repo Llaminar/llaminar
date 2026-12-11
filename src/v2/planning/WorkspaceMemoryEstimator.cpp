@@ -21,6 +21,7 @@
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -2473,6 +2474,12 @@ size_t WorkspaceMemoryEstimator::estimate(
                 checkedWorkspaceDimension(fullWidth, "DeepSeek-V4 wo_b K"));
             WorkspaceRequirements peak;
             peak.buffers.push_back({deepseek4::kPrefillOutputSplitBank, split, deepseek4::kSplitOutputAlignment, true});
+            // Only the router's normalized-hidden plane is new; shared Down
+            // continues with the original workspace and arithmetic.
+            const auto post = deepseek4::countedPrefillPostRoundedBytes(
+                checkedWorkspaceDimension(rows, "DeepSeek-V4 post rows"), m.hidden);
+            peak.buffers.push_back({deepseek4::kPrefillPostRoundedBank, post,
+                deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly});
             const auto denseIngress = [&] {
                 if (!geometry.runtime_device_policy_available) return true;
                 const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);

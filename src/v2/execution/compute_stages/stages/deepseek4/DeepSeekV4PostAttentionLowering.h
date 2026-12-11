@@ -63,6 +63,10 @@ namespace llaminar2::deepseek4
     void declareCountedAttentionOutputWorkspace(ComputeGraph &graph, DeviceId device, int capacity,
         GraphNodeRef grouped, GraphNodeRef projection);
 
+    /** @brief Publish the rounded post plane before serial graph-family workspace is sealed. */
+    void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput &input,
+        const PostAttentionFrontier &frontiers);
+
     /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
     void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,
         std::optional<DSparkPrefillHCTapeBinding> tape = std::nullopt);

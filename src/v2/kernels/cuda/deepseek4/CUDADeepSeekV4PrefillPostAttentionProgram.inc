@@ -18,7 +18,8 @@
 namespace llaminar2::deepseek4::cuda::post_attention
 {
     SealedNativePrefillPost sealNativePrefillPost(DeviceId device, NativePrefillPostArguments args,
-        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve, bool exact)
+        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve,
+        bool exact, std::span<std::uint16_t> rounded)
     {
 #if CUDART_VERSION >= 13000
         if (role != NativePrefillPostRole::DeviceOnly && role != NativePrefillPostRole::ColocatedCPU)
@@ -114,7 +115,27 @@ namespace llaminar2::deepseek4::cuda::post_attention
             wave::waveUsesOnlyQ8PackedTiles(prefix.ffnMix) &&
             (!a.commit.shared || (wave::waveUsesOnlyQ8PackedTiles(a.shared.gateUp) &&
                                   wave::waveUsesOnlyQ8PackedTiles(a.shared.down)));
+        const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+        args.compute.prefix.arithmetic = deepSeekV4CountedPostArithmetic({.cuda = true,
+            .sm_major = hardware.sm_major, .sm_minor = hardware.sm_minor,
+            .boundary = sharded ? PostAttentionBoundary::LocalIntermediateShard
+                : hosted ? PostAttentionBoundary::ColocatedCPU : PostAttentionBoundary::DeviceOnly,
+            .row_authority = exact || a.dsparkTape.bank ? DeepSeekV4PrefillRowAuthority::ExactVerifier
+                : DeepSeekV4PrefillRowAuthority::CountedMainPrefill});
+        if (prefix.arithmetic == kCountedPostInlineArithmetic)
+        {
+            const auto need = countedPrefillPostRoundedBytes(capacity, width);
+            if (!rounded.data() || rounded.size_bytes() != need ||
+                reinterpret_cast<std::uintptr_t>(rounded.data()) % kPrefillPostRoundedAlignment)
+                throw std::invalid_argument("DeepSeek-V4 counted Hopper TP post requires its exact rounded BF16 plane");
+        }
+        else if (rounded.data() || !rounded.empty())
+            throw std::invalid_argument("DeepSeek-V4 original post cannot borrow a rounded BF16 plane");
         const auto entry = [&]<bool FloatingRoutes>() -> const void * {
+            if constexpr (kDeepSeekV4HopperSplitCompiled)
+                if (prefix.arithmetic == kCountedPostInlineArithmetic)
+                    return onlyQ8 ? reinterpret_cast<const void *>(nativePrefillInlinePostAttentionKernel<Domain::Q8Only, FloatingRoutes>)
+                                  : reinterpret_cast<const void *>(nativePrefillInlinePostAttentionKernel<Domain::AllCodebooks, FloatingRoutes>);
             if (a.dsparkTape.bank)
                 return onlyQ8 ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::Q8Only,
                                          FloatingRoutes, AttentionHCProducer::LocalProjection, true>)
@@ -165,16 +186,15 @@ namespace llaminar2::deepseek4::cuda::post_attention
         return {NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(device, kernel,
             cuda_detail::kThreads, dynamicShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve,
             packedPrefill?NativeCooperativeOccupancy::OneBlockPerProcessor:NativeCooperativeOccupancy::AnyResident),
-            args, exact ? nullptr : selector, hosted ? 32u : 1u};
+            args, exact ? nullptr : selector, hosted ? 32u : 1u, rounded.data()};
 #else
-        (void)device; (void)args; (void)role; (void)generation; (void)reserve; (void)exact;
+        (void)device; (void)args; (void)role; (void)generation; (void)reserve; (void)exact; (void)rounded;
         throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
 #endif
     }
 
     /** @brief Import a counted control/work pair using immutable admission and the exact capture stream. */
-    template<class Program>
-    void recordCountedPrefill(const Program &program, void *stream, std::uint64_t generation)
+    void recordCountedPrefill(const SealedNativePrefillPost &program, void *stream, std::uint64_t generation)
     {
 #if CUDART_VERSION >= 13000
         const auto native = static_cast<cudaStream_t>(stream);
@@ -184,7 +204,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
         auto resident = program.admission.maximumGrid();
         cudaGraphDeviceNode_t handle{};
         void *selectorArgs[]{&handle, &args, &resident};
-        void *workArgs[]{&args, &resident};
         cudaKernelNodeParams control{}, work{};
         control.func = const_cast<void *>(program.selector);
         control.gridDim = dim3(1u);
@@ -194,8 +213,10 @@ namespace llaminar2::deepseek4::cuda::post_attention
         work.gridDim = dim3(1u);
         work.blockDim = dim3(program.admission.threads());
         work.sharedMemBytes = static_cast<unsigned>(program.admission.dynamicSharedBytes());
-        work.kernelParams = workArgs;
-        const auto status = appendCUDADeferredKernelLaunch(native, control, 3u, work, CUDACapturedKernelGrid::Cooperative);
+        const auto status = program.withWorkArguments([&](void **arguments) {
+            work.kernelParams = arguments;
+            return appendCUDADeferredKernelLaunch(native, control, 3u, work, CUDACapturedKernelGrid::Cooperative);
+        });
         if (status != cudaSuccess)
             throw std::runtime_error(std::string("DeepSeek-V4 native prefill post-attention recording: ") + cudaGetErrorString(status));
 #else
@@ -549,18 +570,25 @@ namespace llaminar2::deepseek4::cuda
     PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::prepare(DeviceId device,
         const PackedPrefillPostAttentionBinding &b, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
     {
-        return seal(device, b, workspaceGeneration, reserve, RowAuthority::Counted);
+        return seal(device, b, workspaceGeneration, reserve, RowAuthority::Counted, {});
+    }
+
+    PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::prepareWithRoundedInput(DeviceId device,
+        const PackedPrefillPostAttentionBinding &b, std::span<std::uint16_t> rounded,
+        std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+    {
+        return seal(device, b, workspaceGeneration, reserve, RowAuthority::Counted, rounded);
     }
 
     PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::prepareExactVerifier(DeviceId device,
         const PackedPrefillPostAttentionBinding &b, std::uint64_t generation)
     {
-        return seal(device, b, generation, NativeCoResidencyReservation::none(), RowAuthority::ExactVerifier);
+        return seal(device, b, generation, NativeCoResidencyReservation::none(), RowAuthority::ExactVerifier, {});
     }
 
     PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::seal(DeviceId device,
         const PackedPrefillPostAttentionBinding &b, std::uint64_t workspaceGeneration,
-        NativeCoResidencyReservation reserve, RowAuthority authority)
+        NativeCoResidencyReservation reserve, RowAuthority authority, std::span<std::uint16_t> rounded)
     {
         const bool exact = authority == RowAuthority::ExactVerifier;
         if (exact ? b.shared.has_value() : b.verifierShared.has_value())
@@ -749,7 +777,7 @@ namespace llaminar2::deepseek4::cuda
             .commit = {b.routed.canonical.data(), topK, b.routed.routed.data(),
                 exact ? verifierShared.output : (b.shared ? b.shared->down.output : nullptr), b.combined.data(), b.terminal},
             .verifierShared = verifierShared, .dsparkTape = dsparkTape,
-        }, ticket}, role, workspaceGeneration, reserve, exact);
+        }, ticket}, role, workspaceGeneration, reserve, exact, rounded);
         return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program)}));
     }
 

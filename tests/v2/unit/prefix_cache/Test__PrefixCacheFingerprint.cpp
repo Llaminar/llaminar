@@ -1213,8 +1213,9 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillDecisionFunctions)
                                               : DSV4Member::CountedHopperFixedKDouble;
     constexpr auto tpIngress = hasSplit ? DSV4Member::CountedHopperSplitIngress
                                         : DSV4Member::CountedHopperFixedKDouble;
+    constexpr auto tpShared = DSV4Member::CountedHopperFixedKDouble;
     EXPECT_EQ(member_of(cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill)),
-        (std::array<DSV4Member, 3>{dedicatedOutput, DSV4Member::CountedHopperFixedKDouble, tpIngress}));
+        (std::array<DSV4Member, 3>{dedicatedOutput, tpShared, tpIngress}));
     // ColocatedCPU on non-Hopper (S4d): shared/query original, output original.
     EXPECT_EQ(member_of(cudaFact(8, 6, DSV4Boundary::ColocatedCPU, DSV4Row::CountedMainPrefill)),
         (std::array<DSV4Member, 3>{DSV4Member::OriginalFP32, DSV4Member::OriginalFP32,
@@ -1340,8 +1341,8 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillMembersSeparateFamiliesAndLe
     EXPECT_EQ(v_un[2], old_query);
     EXPECT_EQ(key_of(m15Cases()[7].roster), published_key);
 #endif
-    EXPECT_EQ(v_mix1[1], "mixed-v2:counted-hopper-bf16-fixed-k64-fp64-device-only-v2,original-fp32-family-v2");
-    EXPECT_EQ(v_mix2[1], "mixed-v2:original-fp32-family-v2,counted-hopper-bf16-fixed-k64-fp64-device-only-v2");
+    EXPECT_EQ(v_mix1[1], "mixed-v2:" + v_un[1] + ",original-fp32-family-v2");
+    EXPECT_EQ(v_mix2[1], "mixed-v2:original-fp32-family-v2," + v_un[1]);
     EXPECT_NE(v_mix1, v_mix2);
     EXPECT_NE(v_mix1, v_un);
     EXPECT_NE(v_mix2, v_un);
@@ -1364,6 +1365,58 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillMembersSeparateFamiliesAndLe
 
 /** @test T5: non-CUDA facts resolve to nullopt and therefore append nothing;
  * QFN material stays byte-identical. */
+/** @test The actual build admits one inline member only on ordinary counted Hopper TP. */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillInlinePostArithmeticIdentity)
+{
+    using namespace deepseek4;
+    const auto hopper = cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+    const auto ampere = cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+    const std::array tp{hopper, hopper}, mixed{hopper, ampere}, reverse{ampere, hopper};
+    const auto v = *deepSeekV4PrefillArithmeticFieldValues(tp);
+    const auto router = deepSeekV4PrefillRouterArithmeticFieldValue(tp);
+    constexpr std::string_view oldShared = "counted-hopper-bf16-fixed-k64-fp64-device-only-v2";
+    constexpr std::string_view routerField = "deepseek4_prefill_router_arithmetic";
+    std::vector<PrefixFingerprintField> d18, now;
+    appendDeepSeekV4PrefillArithmeticFingerprintFields(d18, v[0], oldShared, v[2]);
+    appendDeepSeekV4PrefillArithmeticFingerprintFields(now, v[0], v[1], v[2], router);
+    const auto key = [](const auto &fields) { return hashPrefixFingerprintFields("runtime", fields); };
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    EXPECT_EQ(deepSeekV4CountedPostArithmetic(hopper), kCountedPostInlineArithmetic);
+    static_assert(countedPostRoundsRouter(kCountedPostInlineArithmetic));
+    EXPECT_EQ(v[1], oldShared);
+    EXPECT_EQ(router, "counted-hopper-tp-mma-router-bf16-rn-whole-k-fp32-v1");
+    ASSERT_EQ(now.size(), 4u);
+    EXPECT_EQ(now.back().name, routerField);
+    EXPECT_EQ(now.back().value, router);
+    const std::string original(kDeepSeekV4OriginalRouterValue);
+    EXPECT_EQ(deepSeekV4PrefillRouterArithmeticFieldValue(mixed), "mixed-v2:" + router + "," + original);
+    EXPECT_EQ(deepSeekV4PrefillRouterArithmeticFieldValue(reverse), "mixed-v2:" + original + "," + router);
+    EXPECT_NE(key(d18), key(now));
+#else
+    EXPECT_EQ(deepSeekV4CountedPostArithmetic(hopper), CountedPostArithmetic::Original);
+    EXPECT_EQ(v[1], oldShared);
+    EXPECT_TRUE(router.empty());
+    EXPECT_TRUE(deepSeekV4PrefillRouterArithmeticFieldValue(mixed).empty());
+    EXPECT_TRUE(deepSeekV4PrefillRouterArithmeticFieldValue(reverse).empty());
+    EXPECT_EQ(now.size(), 3u);
+    EXPECT_EQ(key(d18), key(now));
+#endif
+    const std::array absent{ampere, cudaFact(12, 0, hopper.boundary, hopper.row_authority),
+        cudaFact(9, 1, hopper.boundary, hopper.row_authority),
+        cudaFact(9, 0, DSV4Boundary::DeviceOnly, hopper.row_authority),
+        cudaFact(9, 0, DSV4Boundary::ColocatedCPU, hopper.row_authority),
+        cudaFact(9, 0, hopper.boundary, DSV4Row::ExactVerifier),
+        cudaFact(9, 0, hopper.boundary, hopper.row_authority, true), DSV4Facts{}};
+    for (const auto &f : absent)
+    {
+        EXPECT_EQ(deepSeekV4CountedPostArithmetic(f), CountedPostArithmetic::Original);
+        EXPECT_TRUE(deepSeekV4PrefillRouterArithmeticFieldValue({&f, 1u}).empty());
+    }
+    auto duplicate = now;
+    EXPECT_THROW(appendDeepSeekV4PrefillArithmeticFingerprintFields(duplicate, v[0], v[1], v[2], router),
+        std::invalid_argument);
+}
+
 TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillArithmeticDoesNotTouchOtherFamilies)
 {
     DSV4Facts non_cuda;

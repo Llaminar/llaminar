@@ -2,15 +2,15 @@
  * @file CUDADeepSeekV4PrefillPostAttentionPrefix.cuh
  * @brief Participant-local prefill output, HC/FFN read and complete scored router roles.
  *
- * The prepared BF16 router route uses the original BF16 weight traversal and
- * FP32 reduction, not a half-activation policy or the dense projection fold.
- * Route publication remains exact and precedes both CPU ticket release and
+ * The original router and counted Hopper TP tensor router publish the same
+ * FP32 logits view. Both use the same route selection and publication before
  * participant-local expert compute. This is an in-grid phase, not a kernel.
  */
 #pragma once
 
 #include "CUDADeepSeekV4PrefillOutputTiles.cuh"
 #include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
+#include "CUDADeepSeekV4PrefillInlineDense.cuh"
 #include "CUDADeepSeekV4PostAttentionRouting.cuh"
 #include "CUDADeepSeekV4PrefillRouterTile.cuh"
 
@@ -24,12 +24,20 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
         PrefillOutputTiles attention;
         AttentionHCProducer producer;
+        // Seal the selector policy in the existing alignment gap. The next
+        // field, enclosing packet and following `resident` argument keep
+        // their exact offsets for the original verifier and decode work.
+        CountedPostArithmetic arithmetic = CountedPostArithmetic::Original;
         wave::ResidentDenseK32Bank mixBank;
         wave::ResidentProjectionWave<1u> ffnMix;
         HCReadArgs ffnRead;
         const __nv_bfloat16 *routerGate;
         ScoredPostAttentionRoutes routes;
     };
+
+    static_assert(offsetof(PrefillBF16PostAttentionPrefix, mixBank) ==
+        (offsetof(PrefillBF16PostAttentionPrefix, producer) + sizeof(AttentionHCProducer) +
+            alignof(wave::ResidentDenseK32Bank) - 1) / alignof(wave::ResidentDenseK32Bank) * alignof(wave::ResidentDenseK32Bank));
 
     // A tile reuses each original BF16 weight across rows and each hidden
     // word across experts. The same geometry sizes the graph and its live
@@ -56,12 +64,13 @@ namespace llaminar2::deepseek4::cuda::post_attention
 
     /** @return Largest active prefix role; caller further restricts to resources of its full kernel. */
     __device__ __host__ inline unsigned prefillBF16PostAttentionPrefixWork(const PrefillBF16PostAttentionPrefix &a,
-        unsigned rows)
+        unsigned rows, bool roundedRouter = false)
     {
         const auto output = a.producer == AttentionHCProducer::LocalProjection ? prefillOutputWork(a.attention, rows)
             : tiles::residentBK64Tiles(rows * a.attention.trunk.hidden, cuda_detail::kThreads);
         const auto mix = wave::residentProjectionWavePeak(a.ffnMix, rows);
-        const auto scores = prefillBF16RouterWork(rows, static_cast<unsigned>(a.routes.selection.experts));
+        const auto experts = static_cast<unsigned>(a.routes.selection.experts);
+        const auto scores = roundedRouter ? inline_dense::tasks(rows, experts) : prefillBF16RouterWork(rows, experts);
         const auto projection = output > mix ? output : mix;
         return projection > scores ? projection : scores;
     }
@@ -76,10 +85,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
      *      bank is the original hidden operand of the BF16 router. Its mix wave
      *      reuses the already admitted K32 bank (not additional storage).
      */
-    template<tiles::ResidentBK64TileDomain Domain, AttentionHCProducer Producer, int ExpertCapacity, int TopKCapacity>
+    template<tiles::ResidentBK64TileDomain Domain, AttentionHCProducer Producer, bool RoundInThisMember,
+        int ExpertCapacity, int TopKCapacity>
     __device__ __forceinline__ void publishPrefillBF16PostAttentionPrefix(const PrefillBF16PostAttentionPrefix &a,
         unsigned rows, PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch,
-        cooperative_groups::grid_group grid)
+        cooperative_groups::grid_group grid, inline_dense::Scratch *dense, std::uint16_t *plane)
     {
         if constexpr (Producer == AttentionHCProducer::LocalProjection)
             publishPrefillAttentionOutput<Domain>(a.attention, rows, scratch.attention, grid);
@@ -90,17 +100,30 @@ namespace llaminar2::deepseek4::cuda::post_attention
         grid.sync();
         const auto experts = static_cast<unsigned>(a.routes.selection.experts);
         const auto hidden = static_cast<unsigned>(a.ffnRead.hidden);
-        const auto columns = tiles::residentBK64Tiles(experts, kRouterExperts);
-        const auto scores = prefillBF16RouterWork(rows, experts);
-        for (auto task = blockIdx.x; task < scores; task += gridDim.x)
+        constexpr bool roundRouter = RoundInThisMember && countedPostRoundsRouter(kCountedPostInlineArithmetic);
+        if constexpr (roundRouter)
+            inline_dense::publishRounded(a.ffnRead.output, plane, hidden, rows, grid);
+        if constexpr (roundRouter)
         {
-            const auto row = (task / columns) * kRouterRows, expert = (task % columns) * kRouterExperts;
-            prefill_router::publish(a.ffnRead.output + static_cast<std::size_t>(row) * hidden,
-                a.routerGate + static_cast<std::size_t>(expert) * hidden,
-                a.routes.logits + static_cast<std::size_t>(row) * experts + expert,
-                hidden, experts, min(rows - row, kRouterRows), min(experts - expert, kRouterExperts), scratch.router);
+            const inline_dense::Projection p{reinterpret_cast<const std::uint16_t *>(a.routerGate),
+                a.routes.logits, experts, hidden};
+            for (auto task = blockIdx.x; task < inline_dense::tasks(rows, experts); task += gridDim.x)
+                inline_dense::project(p, *dense, task, rows, plane);
         }
-        grid.sync();
+        else
+        {
+            const auto columns = tiles::residentBK64Tiles(experts, kRouterExperts);
+            const auto scores = prefillBF16RouterWork(rows, experts);
+            for (auto task = blockIdx.x; task < scores; task += gridDim.x)
+            {
+                const auto row = (task / columns) * kRouterRows, expert = (task % columns) * kRouterExperts;
+                prefill_router::publish(a.ffnRead.output + static_cast<std::size_t>(row) * hidden,
+                    a.routerGate + static_cast<std::size_t>(expert) * hidden,
+                    a.routes.logits + static_cast<std::size_t>(row) * experts + expert,
+                    hidden, experts, min(rows - row, kRouterRows), min(experts - expert, kRouterExperts), scratch.router);
+            }
+        }
+        grid.sync(); // Router scratch is dead before grouping or routed work begins.
         publishScoredPostAttentionRoutes(a.routes, rows, scratch.routing, grid);
     }
 } // namespace llaminar2::deepseek4::cuda::post_attention

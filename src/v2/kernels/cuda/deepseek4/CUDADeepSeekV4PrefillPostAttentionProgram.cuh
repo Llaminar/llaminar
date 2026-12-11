@@ -21,6 +21,7 @@
 #include "execution/moe/MoERuntimeTable.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 
 namespace llaminar2::deepseek4::cuda::post_attention
 {
@@ -55,8 +56,13 @@ namespace llaminar2::deepseek4::cuda::post_attention
         VerifierSharedTileScratch verifierShared;
         device_integer_scan::Scratch<cuda_detail::kThreads> grouping;
         wave::ResidentProjectionScratch shared;
+        inline_dense::Scratch floatingInlineDense;
         HostedTicketScratch<expert::kResidentGroupedImmaThreads> exchange;
     };
+
+    static_assert(inline_dense::Threads == cuda_detail::kThreads);
+    static_assert(sizeof(inline_dense::Scratch) <= sizeof(PrefillBF16PostAttentionScratch<1024, 16>));
+    static_assert(sizeof(inline_dense::Scratch) <= expert::ResidentRoutedImmaGeometry::forSm(8, 0).sharedBytes());
 
     /**
      * @brief Evaluate the original local experts and commit a packed post-attention layer invocation.
@@ -71,13 +77,23 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param grid Same cooperative group through every phase; joins never submit child kernels.
      */
     template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes, AttentionHCProducer Producer,
-        bool CaptureTape, bool ExactVerifier, int ExpertCapacity, int TopKCapacity>
+        bool CaptureTape, bool ExactVerifier, bool SingleTerm, int ExpertCapacity, int TopKCapacity>
     __device__ __forceinline__ void executeNativePrefillPostAttention(const NativePrefillPostAttention &a,
         const HostedTicketEndpoints &endpoints, unsigned rows,
-        NativePostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch, cooperative_groups::grid_group grid)
+        NativePostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch, cooperative_groups::grid_group grid,
+        std::uint16_t *roundedPlane = nullptr)
     {
         if (!rows) __trap(); // Empty compute is disabled; the selector handles protocol progress.
-        publishPrefillBF16PostAttentionPrefix<Domain, Producer>(a.prefix, rows, scratch.prefix, grid);
+        static_assert(!SingleTerm || (!Hosted && !CaptureTape && !ExactVerifier && Producer == AttentionHCProducer::Reduced));
+        const auto denseScratch = [&]() -> inline_dense::Scratch * {
+            if constexpr (!SingleTerm) return nullptr;
+            else if constexpr (FloatingRoutes) return &scratch.floatingInlineDense;
+            // Exactly the same dynamic base as team 0. No new launch bytes and
+            // no tap into a team bank while either routed phase is live.
+            else return reinterpret_cast<inline_dense::Scratch *>(expert::routed_imma_team::teamBank(0u));
+        };
+        publishPrefillBF16PostAttentionPrefix<Domain, Producer, SingleTerm>(a.prefix, rows, scratch.prefix, grid,
+            denseScratch(), roundedPlane);
         if constexpr (Hosted)
             publishHostedTicket(endpoints.outbound, scratch.exchange, grid);
         // The enclosing cooperative program owns all three phase joins.
@@ -144,10 +160,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
     };
 
     /** @return Bounded useful grid size from the current row prefix and measured loaded entry residency. */
+    template<bool SingleTerm = false>
     __device__ __host__ inline unsigned nativePrefillPostBlocks(const NativePrefillPostArguments &a,
         unsigned rows, unsigned resident)
     {
-        const auto prefix = prefillBF16PostAttentionPrefixWork(a.compute.prefix, rows);
+        constexpr bool roundRouter = SingleTerm && countedPostRoundsRouter(kCountedPostInlineArithmetic);
+        const auto prefix = prefillBF16PostAttentionPrefixWork(a.compute.prefix, rows, roundRouter);
         const auto columns = static_cast<std::size_t>(rows) * a.compute.scatter.width *
             (a.compute.scatter.canonical ? a.compute.scatter.topK : 1);
         const auto scatter = columns / cuda_detail::kThreads + (columns % cuda_detail::kThreads != 0u);
@@ -162,12 +180,22 @@ namespace llaminar2::deepseek4::cuda::post_attention
         }
         else if (a.compute.commit.shared)
         {
-            const auto first = wave::residentProjectionWavePeak(a.compute.shared.gateUp, rows);
-            const auto second = wave::residentProjectionWavePeak(a.compute.shared.down, rows);
+            const auto &s = a.compute.shared;
+            const auto first = wave::residentProjectionWavePeak(s.gateUp, rows);
+            const auto second = wave::residentProjectionWavePeak(s.down, rows);
             const auto shared = first > second ? first : second;
             if (shared > useful) useful = shared;
         }
         return useful < resident ? static_cast<unsigned>(useful) : resident;
+    }
+
+    /** @brief Both selector owners size the exact compiled work member sealed by admission. */
+    __device__ inline unsigned countedPostBlocks(const NativePrefillPostArguments &a, unsigned rows, unsigned resident)
+    {
+        if constexpr (kDeepSeekV4HopperSplitCompiled)
+            if (a.compute.prefix.arithmetic == kCountedPostInlineArithmetic)
+                return nativePrefillPostBlocks<true>(a, rows, resident);
+        return nativePrefillPostBlocks(a, rows, resident);
     }
 
     /** @brief One participant-local packed post-attention compute launch, without child submissions. */
@@ -179,8 +207,21 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         if (!rows || gridDim.x != nativePrefillPostBlocks(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
-        executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer, CaptureTape, ExactVerifier>(a.compute, a.ticket, rows, scratch,
-            cooperative_groups::this_grid());
+        executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer, CaptureTape, ExactVerifier, false>(
+            a.compute, a.ticket, rows, scratch, cooperative_groups::this_grid());
+    }
+
+    /** @brief The counted TP-only arithmetic member lives in the same backend image. */
+    template<tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes>
+    static __global__ __launch_bounds__(cuda_detail::kThreads) void nativePrefillInlinePostAttentionKernel(
+        const __grid_constant__ NativePrefillPostArguments a, unsigned resident, std::uint16_t *roundedPlane)
+    {
+        const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        if (!roundedPlane || a.compute.prefix.arithmetic != kCountedPostInlineArithmetic ||
+            !rows || gridDim.x != nativePrefillPostBlocks<true>(a, rows, resident)) __trap();
+        __shared__ NativePostAttentionScratch<1024, 16> scratch;
+        executeNativePrefillPostAttention<false, Domain, FloatingRoutes, AttentionHCProducer::Reduced, false, false, true>(
+            a.compute, a.ticket, rows, scratch, cooperative_groups::this_grid(), roundedPlane);
     }
 
 #if CUDART_VERSION >= 13000
@@ -190,7 +231,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const __grid_constant__ NativePrefillPostArguments a, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        const auto blocks = nativePrefillPostBlocks(a, rows, resident);
+        const auto blocks = Hosted ? nativePrefillPostBlocks(a, rows, resident) : countedPostBlocks(a, rows, resident);
         if (threadIdx.x == 0u)
         {
             if (blocks && cudaGraphKernelNodeSetGridDim(handle, dim3(blocks)) != cudaSuccess) __trap();
@@ -211,6 +252,22 @@ namespace llaminar2::deepseek4::cuda::post_attention
         NativePrefillPostArguments args;
         const void *selector;
         unsigned selectorThreads;
+        std::uint16_t *roundedPlane; ///< Present only in the inline work ABI; sizing and other entries have no operand.
+
+        /** @brief Expose the exact active work ABI to both capture owners. */
+        template<class Consumer> auto withWorkArguments(Consumer &&consume) const
+        {
+            auto image = args;
+            auto resident = admission.maximumGrid();
+            auto plane = roundedPlane;
+            if (plane)
+            {
+                void *arguments[]{&image, &resident, &plane};
+                return consume(arguments);
+            }
+            void *arguments[]{&image, &resident};
+            return consume(arguments);
+        }
     };
 
     /**
@@ -221,7 +278,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param generation Original immutable arena workspace generation.
      */
     [[nodiscard]] SealedNativePrefillPost sealNativePrefillPost(DeviceId device, NativePrefillPostArguments args,
-        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve, bool exact);
+        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve,
+        bool exact, std::span<std::uint16_t> rounded);
 
     /** @brief Import the selector and one native cooperative compute definition into the exact parent stream. */
     void recordNativePrefillPost(const SealedNativePrefillPost &program, void *stream, std::uint64_t generation);

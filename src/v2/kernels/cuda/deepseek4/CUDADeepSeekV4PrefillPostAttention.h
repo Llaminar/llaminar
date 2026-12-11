@@ -193,6 +193,12 @@ namespace llaminar2::deepseek4::cuda
         [[nodiscard]] static PackedPrefillPostAttentionProgram prepare(DeviceId device,
             const PackedPrefillPostAttentionBinding &binding, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+
+        /** @brief Bind the Hopper TP work entry to the prefill-only rounded operand lease. */
+        [[nodiscard]] static PackedPrefillPostAttentionProgram prepareWithRoundedInput(DeviceId device,
+            const PackedPrefillPostAttentionBinding &binding, std::span<std::uint16_t> rounded,
+            std::uint64_t workspaceGeneration,
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
         /** @brief Record one selector plus one cooperative compute definition on the exact stage stream. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
@@ -202,7 +208,7 @@ namespace llaminar2::deepseek4::cuda
         enum class RowAuthority { Counted, ExactVerifier };
         /** @brief Bind original operands and the authored row authority once. */
         static PackedPrefillPostAttentionProgram seal(DeviceId, const PackedPrefillPostAttentionBinding &,
-            std::uint64_t, NativeCoResidencyReservation, RowAuthority);
+            std::uint64_t, NativeCoResidencyReservation, RowAuthority, std::span<std::uint16_t> rounded);
         explicit PackedPrefillPostAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
         std::shared_ptr<const Impl> impl_;
     };

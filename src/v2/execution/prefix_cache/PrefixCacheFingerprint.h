@@ -134,7 +134,8 @@ namespace llaminar2
         std::vector<PrefixFingerprintField> &fields,
         std::string_view output_value,
         std::string_view shared_value,
-        std::string_view query_value);
+        std::string_view query_value,
+        std::string_view router_value = {});
 
     /**
      * @brief Distinguish Flash Next activation policies before prefix payload I/O.

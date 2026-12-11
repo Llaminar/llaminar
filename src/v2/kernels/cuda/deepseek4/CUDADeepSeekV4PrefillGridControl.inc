@@ -37,7 +37,7 @@ namespace
             setAttentionWork(shortlist, countedShortlistBlocks(a.shortlist, rows, a.shortlistResident));
         setAttentionWork(sparse, sparsePrefillBlocks(a.attention, first, rows));
         setAttentionWork(projection, post::nativePrefillProjectionBlocks(a.projection, a.projectionResident));
-        setAttentionWork(postNode, post::nativePrefillPostBlocks(a.postArgs, rows, a.postResident));
+        setAttentionWork(postNode, post::countedPostBlocks(a.postArgs, rows, a.postResident));
     }
 
     __global__ void selectDensePrefillWindowLayer(cudaGraphDeviceNode_t ingress, cudaGraphDeviceNode_t sparse,
@@ -211,18 +211,15 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
     }
     else
     {
-        const auto record = [&](const auto &program, std::size_t index) {
-            auto args = program.args;
-            unsigned resident = program.admission.maximumGrid();
-            void *arguments[]{&args, &resident};
-            const auto work = denseCooperativeWork(program.admission, arguments);
-            return appendCUDASharedDeferredKernelChain(native, p.group, index, nullptr, 0, {&work, 1});
-        };
         if (role == Role::Projection)
             status = p.projection->withWork([&](const CUDACapturedKernelWork &work) {
                 return appendCUDASharedDeferredKernelChain(native, p.group, roles - 2, nullptr, 0, {&work, 1});
             });
-        else if (role == Role::Post) status = record(p.post->program, roles - 1);
+        else if (role == Role::Post)
+            status = p.post->program.withWorkArguments([&](void **arguments) {
+                const auto work = denseCooperativeWork(p.post->program.admission, arguments);
+                return appendCUDASharedDeferredKernelChain(native, p.group, roles - 1, nullptr, 0, {&work, 1});
+            });
     }
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("DeepSeek-V4 dense prefill grid roster recording: ") + cudaGetErrorString(status));

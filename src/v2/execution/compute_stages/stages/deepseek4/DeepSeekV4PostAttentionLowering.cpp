@@ -15,6 +15,7 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PostAttentionCut.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
@@ -184,17 +185,32 @@ namespace
         return {kPrefillOutputSplitBank, bytes, kSplitOutputAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
     }
 
-    /** @brief Byte quote only: a declaration graph has no canonical live-row
-     * owner with which to construct the retained production Wo program. */
-    class CountedOutputWorkspaceDeclaration final : public IComputeStage, public IWorkspaceConsumer
+    /** @return The ordinary local-TP arithmetic selected for both declaration and capture. */
+    bool selectsRoundedPost(DeviceId device)
+    {
+        const auto &h = cudaHardwareMetadata().at(device.ordinal);
+        return deepSeekV4CountedPostArithmetic({.cuda = true, .sm_major = h.sm_major, .sm_minor = h.sm_minor,
+            .boundary = PostAttentionBoundary::LocalIntermediateShard}) == kCountedPostInlineArithmetic;
+    }
+
+    /** @return The exact prefill-only plane, borrowed by one serial post phase at a time. */
+    WorkspaceDescriptor countedRoundedPostBank(int rows, int hidden)
+    {
+        requirePost(rows > 0 && hidden > 0, "DeepSeek-V4 rounded router requires positive geometry");
+        return {kPrefillPostRoundedBank, countedPrefillPostRoundedBytes(rows, hidden),
+            kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
+    }
+
+    /** @brief Byte quote only: declaration graphs cannot manufacture a live row owner. */
+    class CountedPostWorkspaceDeclaration final : public IComputeStage, public IWorkspaceConsumer
     {
     public:
-        CountedOutputWorkspaceDeclaration(DeviceId device, std::size_t bytes)
-            : IComputeStage(device), bytes_(bytes) {}
+        CountedPostWorkspaceDeclaration(DeviceId device, WorkspaceDescriptor bank)
+            : IComputeStage(device), bank_(std::move(bank)) {}
         WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
         {
             WorkspaceRequirements requirements;
-            requirements.buffers.push_back(countedOutputSplitBank(bytes_));
+            requirements.buffers.push_back(bank_);
             return requirements;
         }
         void bindWorkspace(DeviceWorkspaceManager *workspace) override { workspace_ = workspace; }
@@ -205,10 +221,10 @@ namespace
         StageDumpInfo buildDumpInfoImpl() const override { return {}; }
         bool execute(IDeviceContext *) override
         {
-            throw std::logic_error("DeepSeek-V4 Wo workspace declaration is not executable");
+            throw std::logic_error("DeepSeek-V4 counted workspace declaration is not executable");
         }
     private:
-        const std::size_t bytes_;
+        const WorkspaceDescriptor bank_;
         DeviceWorkspaceManager *workspace_ = nullptr;
     };
 
@@ -658,6 +674,13 @@ namespace
                 for (const auto &p : sharedProjections_) packWidth = std::max(packWidth, densePack(p));
             requirements_ = ResidentPostWorkspaceGeometry{e.rows, read_.hidden, routedIntermediate(),
                 router_.num_experts, router_.top_k, packWidth}.declare();
+            if (prefill() && shard_ && selectsRoundedPost(device))
+            {
+                requirePost(shared_.has_value(), "DeepSeek-V4 counted Hopper TP post requires shared geometry");
+                auto bank = countedRoundedPostBank(e.rows, read_.hidden);
+                postRoundedBytes_ = bank.size_bytes;
+                requirements_.buffers.push_back(std::move(bank));
+            }
 
             GraphArenaDependencyTracker external;
             for (const auto &name : cut.local)
@@ -810,6 +833,16 @@ namespace
                 h = (h ^ reinterpret_cast<std::uintptr_t>(ptr)) * 1099511628211ull;
             if (decodeRoutedFormat_) h = (h ^ static_cast<std::uint64_t>(*decodeRoutedFormat_)) * 1099511628211ull;
             h = (h ^ static_cast<std::uint64_t>(localAttention_.has_value())) * 1099511628211ull;
+            if (postRoundedBytes_)
+            {
+                h = (h ^ postRoundedBytes_) * 1099511628211ull;
+                h = (h ^ static_cast<uint8_t>(kCountedPostInlineArithmetic)) * 1099511628211ull;
+                if (workspace_)
+                {
+                    h = (h ^ workspace_->id()) * 1099511628211ull;
+                    h = (h ^ reinterpret_cast<std::uintptr_t>(workspace_->getBuffer(kPrefillPostRoundedBank))) * 1099511628211ull;
+                }
+            }
             if (const auto *p = prefill(); p && p->denseGrid)
                 h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Post)) * 1099511628211ull;
             if (tape_)
@@ -983,6 +1016,7 @@ namespace
         const std::optional<DSparkPrefillHCTapeBinding> tape_; ///< Same retained arena/window across every replay.
         std::array<PreparedPostProjection, 3> sharedProjections_{};
         WorkspaceRequirements requirements_;
+        std::size_t postRoundedBytes_ = 0;
         StageBufferContract contract_;
         std::vector<std::uint64_t> signatures_;
         size_t flops_ = 0u;
@@ -1155,8 +1189,14 @@ namespace
                 .shared = shared,
                 .combined = combined, .terminal = finalHC, .boundary = endpoints,
                 .dsparkTape = bindTape(), .verifierShared = exactShared};
-            program_ = verifier() ? backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_)
-                : backend::PackedPrefillPostAttentionProgram::prepare(device(), binding, generation_, sealCoResidentProcessors());
+            if (verifier())
+                program_ = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_);
+            else if (postRoundedBytes_)
+                program_ = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(device(), binding,
+                    scratch<std::uint16_t>(kPrefillPostRoundedBank, postRoundedBytes_ / sizeof(std::uint16_t)), generation_,
+                    sealCoResidentProcessors());
+            else
+                program_ = backend::PackedPrefillPostAttentionProgram::prepare(device(), binding, generation_, sealCoResidentProcessors());
             if (p && p->denseGrid) p->denseGrid->bind(std::get<backend::PackedPrefillPostAttentionProgram>(*program_), stream, generation_);
         }
         else
@@ -1250,9 +1290,35 @@ void declareCountedAttentionOutputWorkspace(ComputeGraph &graph, DeviceId device
     if (const auto bytes = countedOutputSplitBytes(device, capacity, stripe, full))
     {
         const auto quote = composer.add({.name = projection.name() + "_split_workspace",
-            .stage = std::make_unique<CountedOutputWorkspaceDeclaration>(device, bytes), .device = device});
+            .stage = std::make_unique<CountedPostWorkspaceDeclaration>(device, countedOutputSplitBank(bytes)), .device = device});
         graph.addDependency(projection.name(), quote.name());
     }
+}
+
+void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput &input,
+    const PostAttentionFrontier &frontiers)
+{
+    const auto device = input.device;
+    requirePost(graph.isWorkspaceDeclaration() && device.is_cuda() && input.seq_len > 0 && input.batch_size == 1 &&
+        input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
+        input.execution_role == ForwardExecutionRole::MainInference && input.execution_phase == ForwardExecutionPhase::Prefill &&
+        !input.device_prefill_chunk, "DeepSeek-V4 rounded post quote requires an ordinary non-executable CUDA prefill graph");
+    if (!selectsRoundedPost(device)) return;
+
+    // Reserve the normalized-hidden plane before the graph seals its addresses.
+    // No counted kernel is constructed here.
+    const auto cut = originalPostAttentionCut(graph, device, frontiers);
+    requirePost(cut.shard && cut.sum && cut.ffnSum && cut.shared,
+        "DeepSeek-V4 rounded post declaration lost its local shared FFN cut");
+    const auto &read = std::get<Primitive::HCRead>(cut.ffnRead->getParams().operation);
+    const auto &shared = cut.shared->declaration();
+    requirePost(cut.ffnRead->getParams().rows.capacity == input.seq_len && shared.seq_len == input.seq_len &&
+        shared.d_model == read.hidden, "DeepSeek-V4 rounded post declaration has foreign shared geometry");
+    GraphComposer composer(graph);
+    const auto quote = composer.add({.name = cut.terminal.name() + "_rounded_post_workspace",
+        .stage = std::make_unique<CountedPostWorkspaceDeclaration>(device,
+            countedRoundedPostBank(input.seq_len, read.hidden)), .device = device});
+    graph.addDependency(cut.terminal.name(), quote.name());
 }
 
 void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection)

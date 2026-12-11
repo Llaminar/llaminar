@@ -389,3 +389,25 @@ BF16 activation plane in the participant workspace; ingress
 overlays one activation plane across its waves and owns a separate rounded HC
 weight plane. At TP2/B4096 the typed ingress/Wo banks are 135,266,304 and
 134,217,728 B/card, respectively, saving 538,968,064 B/card versus v3.
+
+#### Counted local TP Hopper post tiles
+
+The counted, device-only local-intermediate-shard program after the explicit
+FP32 TP attention sum uses one rounded BF16 router and keeps the original
+shared-expert arithmetic. Cold admission and pre-lookup identity share the
+SM 9.0, row-authority and ownership rule; requests cannot switch arithmetic.
+Standalone, reduced complete replicas, hosted, base-FFN, tape, verifier,
+non-Hopper and no-CUTLASS families retain their existing members.
+
+Only rosters selecting the rounded router emit `deepseek4_prefill_router_arithmetic`;
+its member value is `counted-hopper-tp-mma-router-bf16-rn-whole-k-fp32-v1`.
+Mixed CUDA rosters preserve participant order; the shared-expert field is
+unchanged. Router top-six IDs may change even though the score transform,
+bias/hash, tie break, normalization and scaled publication are unchanged.
+
+The router converts each live normalized FP32 activation word once to BF16
+(ties to even) in a named prefill-only PMA bank (33,554,432 bytes per card at
+4096 rows by 4096 hidden). Its original BF16 weights feed ascending K16 steps
+with FP32 accumulation. CTA staging overlays the routed bank for packed work
+and the phase union for floating work. Shared and routed experts never borrow
+the rounded input plane.

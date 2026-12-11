@@ -699,10 +699,9 @@ void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMate
         // S3: the hook only gathers facts; the pure header function composes
         // the values (the same function the device-free tests call).
         const auto roster = deepSeekV4PrefillArithmeticRosterFacts();
-        const auto values = deepseek4::deepSeekV4PrefillArithmeticFieldValues(roster);
-        if (values)
-            appendDeepSeekV4PrefillArithmeticFingerprintFields(
-                material.runtime, (*values)[0], (*values)[1], (*values)[2]);
+        if (const auto values = deepseek4::deepSeekV4PrefillArithmeticFieldValues(roster))
+            appendDeepSeekV4PrefillArithmeticFingerprintFields(material.runtime,
+                (*values)[0], (*values)[1], (*values)[2], deepseek4::deepSeekV4PrefillRouterArithmeticFieldValue(roster));
 #ifdef HAVE_CUDA
         const auto qp = deepseek4::cuda::prefillDecodedKVArithmetic();
         if (qp == deepseek4::DecodedSparseQP::RoundedBF16)
@@ -1256,15 +1255,24 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
     if (hasDenseAttentionTP())
     {
         const auto &input = modelForwardInput();
-        if (input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration) return;
+        const bool declaration = input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+        if (declaration && input.execution_phase != ForwardExecutionPhase::Prefill) return;
+        const auto prefix = "layer" + std::to_string(layer.layer) + "_";
+        const GraphComposer composer(graph);
+        const deepseek4::PostAttentionFrontier frontiers{
+            .attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
+            .projectionSum = composer.ref(prefix + "wo_b_sum"), .ffnSum = composer.ref(prefix + "local_ffn/ffn_sum")};
+        if (declaration)
+        {
+            deepseek4::declareCountedRoundedPostWorkspace(graph, input, frontiers);
+            return;
+        }
         const auto rows = modelExtensionRows(input.seq_len, layer.device);
         const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
         auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, rows, positions);
         const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
         if (!prefill && !decode)
             throw std::invalid_argument("DeepSeek-V4 dense TP post-attention requires its original exact row owner");
-        const auto prefix = "layer" + std::to_string(layer.layer) + "_";
-        const GraphComposer composer(graph);
         if (prefill)
             prefill->denseGrid = deepseek4::requireDensePrefillLayerGrid(graph, composer.ref(prefix + "q_norm_rope"), *prefill);
         if (layer.layer > config_.pp_layer_offset)
@@ -1272,9 +1280,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
                 composer.ref(prefix + "q_norm_rope"));
         deepseek4::lowerPackedPostAttention(graph, prefill ? deepseek4::AttentionIngressRows{*prefill}
                                                          : deepseek4::AttentionIngressRows{*decode},
-            {.attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
-             .projectionSum = composer.ref(prefix + "wo_b_sum"), .ffnSum = composer.ref(prefix + "local_ffn/ffn_sum")},
-            deepseek4::PostAttentionBoundary::LocalIntermediateShard);
+            frontiers, deepseek4::PostAttentionBoundary::LocalIntermediateShard);
         return;
     }
     const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();

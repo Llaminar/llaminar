@@ -118,21 +118,26 @@ namespace llaminar2
         std::vector<PrefixFingerprintField> &fields,
         std::string_view output_value,
         std::string_view shared_value,
-        std::string_view query_value)
+        std::string_view query_value,
+        std::string_view router_value)
     {
         constexpr std::string_view kOutput = "deepseek4_prefill_output_arithmetic";
         constexpr std::string_view kShared = "deepseek4_prefill_shared_arithmetic";
         constexpr std::string_view kQuery = "deepseek4_prefill_query_arithmetic";
+        constexpr std::string_view kRouter = "deepseek4_prefill_router_arithmetic";
         for (const auto &field : fields)
-            if (field.name == kOutput || field.name == kShared || field.name == kQuery)
+            if (field.name == kOutput || field.name == kShared || field.name == kQuery || field.name == kRouter)
                 throw std::invalid_argument("Duplicate DeepSeek-V4 prefill arithmetic fingerprint authority");
         // S8: one spelling of every valid value comes from the resolver header.
         const auto known = deepseek4::deepSeekV4KnownPrefillArithmeticFamilyValue;
-        if (!known(output_value) || !known(shared_value) || !known(query_value))
+        if (!known(output_value) || !known(shared_value) || !known(query_value) ||
+            (!router_value.empty() && router_value != deepseek4::kDeepSeekV4InlineRouterValue &&
+             !router_value.starts_with("mixed-v2:")))
             throw std::invalid_argument("Unknown DeepSeek-V4 prefill arithmetic family value");
         fields.push_back({std::string(kOutput), std::string(output_value)});
         fields.push_back({std::string(kShared), std::string(shared_value)});
         fields.push_back({std::string(kQuery), std::string(query_value)});
+        if (!router_value.empty()) fields.push_back({std::string(kRouter), std::string(router_value)});
     }
 
     void appendQwen4ExpArithmeticFingerprintFields(

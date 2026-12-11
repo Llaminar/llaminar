@@ -65,7 +65,7 @@ namespace llaminar2::deepseek4
         CountedHopperSplitOutput, ///< Dedicated BF16 Wo stage, whole-K FP32 accumulation.
         PreparedGeneralChain,  ///< Base-FFN prepared GEMM chain (no packed DSV4 post program).
         ExactVerifierTriplet,  ///< Exact-verifier native triplet (FP32 kept).
-        CountedHopperSplitIngress ///< All dense ingress roles; FP32 HC uses three B terms.
+        CountedHopperSplitIngress, ///< All dense ingress roles; FP32 HC rounds original weights once.
     };
 
     /** @brief Whether this binary contains both dedicated sm_90a members. */
@@ -148,6 +148,30 @@ namespace llaminar2::deepseek4
         DeepSeekV4PrefillRowAuthority row_authority = DeepSeekV4PrefillRowAuthority::CountedMainPrefill;
         bool base_ffn = false; ///< No packed DSV4 post program (early-return family).
     };
+
+    /** @brief Immutable post arithmetic family shared by cold binding and pre-lookup identity. */
+    enum class CountedPostArithmetic : std::uint8_t { Original, HopperTPRoundedRouter = 2 }; ///< Keep the captured router discriminator.
+
+    /// One immutable arithmetic member is emitted in a backend image.
+    inline constexpr auto kCountedPostInlineArithmetic = CountedPostArithmetic::HopperTPRoundedRouter;
+
+#if defined(__CUDACC__)
+    __host__ __device__
+#endif
+    constexpr bool countedPostRoundsRouter(CountedPostArithmetic arithmetic)
+    { return arithmetic == CountedPostArithmetic::HopperTPRoundedRouter; }
+
+    constexpr CountedPostArithmetic deepSeekV4CountedPostArithmetic(const DeepSeekV4PrefillFacts &f)
+    {
+        return kDeepSeekV4HopperSplitCompiled && f.cuda && !f.base_ffn &&
+            f.row_authority == DeepSeekV4PrefillRowAuthority::CountedMainPrefill &&
+            f.boundary == PostAttentionBoundary::LocalIntermediateShard &&
+            deepSeekV4CountedHopperFixedKSelected(f.sm_major, f.sm_minor)
+            ? kCountedPostInlineArithmetic : CountedPostArithmetic::Original;
+    }
+
+    inline constexpr std::string_view kDeepSeekV4InlineRouterValue = "counted-hopper-tp-mma-router-bf16-rn-whole-k-fp32-v1";
+    inline constexpr std::string_view kDeepSeekV4OriginalRouterValue = "resident-bf16-router-fixed-order-fp32-v2";
 
     /** @brief Output member from the same rule the site calls (count present per row authority). */
     constexpr DeepSeekV4PrefillMember deepSeekV4OutputPrefillMember(const DeepSeekV4PrefillFacts &f)
@@ -296,8 +320,28 @@ namespace llaminar2::deepseek4
         return deepSeekV4RosterArithmeticContract(values);
     }
 
+    /** @brief Emit a router field only for a roster that actually selects the changed member.
+     *
+     * Mixed CUDA rosters include the unchanged participants in their original
+     * order. Entirely unaffected families retain their existing key bytes.
+     */
+    inline std::string deepSeekV4PrefillRouterArithmeticFieldValue(std::span<const DeepSeekV4PrefillFacts> roster)
+    {
+        bool any = false;
+        std::vector<std::string_view> values;
+        values.reserve(roster.size());
+        for (const auto &f : roster)
+        {
+            if (!f.cuda) return {};
+            const bool changed = countedPostRoundsRouter(deepSeekV4CountedPostArithmetic(f));
+            any |= changed;
+            values.push_back(changed ? kDeepSeekV4InlineRouterValue : kDeepSeekV4OriginalRouterValue);
+        }
+        return any ? deepSeekV4RosterArithmeticContract(values) : std::string{};
+    }
+
     /**
-     * @brief Compose the THREE field values for one admission family (S3).
+     * @brief Compose the THREE legacy field roles for one admission family (S3).
      * @param ordered_roster Facts in TP participant order (forRank(0..world-1));
      *        one entry for a single participant.
      * @return std::nullopt when the roster is empty or any participant is not
