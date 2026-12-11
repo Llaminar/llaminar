@@ -565,7 +565,6 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             // persistentFusedHCUpReadQ8 (preserves 0B spills across all shards under -rdc=true).
             if (!inv.skip_hc_prefix)
             {
-            {
                 const int hc_dn_sk = static_cast<volatile int *>(sh.moe.loop_state)[7];
                 retained_prefill::phasePrefillHCDownSiluTwoTerm(
                     live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
@@ -573,10 +572,10 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     reinterpret_cast<int8_t *>(sptr(5)), reinterpret_cast<float *>(sptr(6)),
                     cta_id, num_ctas,
                     (!kCompat && hc_dn_sk > 1) ? inv.hc_read_logits_out : nullptr, hc_dn_sk);
+                grid_sync();
             }
-            grid_sync();
 
-            if (use_fused_hc_up)
+            if (!inv.skip_hc_prefix && use_fused_hc_up)
             {
                 retained_prefill::persistentFusedHCUpReadQ8(
                     sh.two_term,
@@ -589,64 +588,53 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     inv_needs_ffn_sums() ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
                     cta_id, num_ctas);
                 grid_sync();
+                if (inv.shared_gate_inp != nullptr)
+                    retained_prefill::phasePrefillSharedGateDotOnly(
+                        live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp,
+                        reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas);
             }
             else
             {
-                auto *down_p_codes = reinterpret_cast<int8_t *>(sptr(3));
-                auto *down_p_sc    = reinterpret_cast<float *>(sptr(4));
-                auto *down_r_codes = reinterpret_cast<int8_t *>(sptr(5));
-                auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
-                if constexpr (kCompat)
+                if (!inv.skip_hc_prefix)
                 {
-                    retained_prefill::dispatchTwoTermImmaGemmAll19(
-                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
-                }
-                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd && IQ2SubMode == 0)
-                {
-                    if (inv.hc_up.quantised.codebook_id == 4u)
-                        retained_prefill::persistentTwoTermImmaGemm<4>(
+                    auto *down_p_codes = reinterpret_cast<int8_t *>(sptr(3));
+                    auto *down_p_sc    = reinterpret_cast<float *>(sptr(4));
+                    auto *down_r_codes = reinterpret_cast<int8_t *>(sptr(5));
+                    auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
+                    if constexpr (kCompat)
+                    {
+                        retained_prefill::dispatchTwoTermImmaGemmAll19(
                             sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                             inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                    }
+                    else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd && IQ2SubMode == 0)
+                    {
+                        if (inv.hc_up.quantised.codebook_id == 4u)
+                            retained_prefill::persistentTwoTermImmaGemm<4>(
+                                sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                                inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                        else
+                            retained_prefill::persistentTwoTermImmaGemm<19>(
+                                sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                                inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                    }
                     else
+                    {
                         retained_prefill::persistentTwoTermImmaGemm<19>(
                             sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                             inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                    }
+                    grid_sync();
                 }
-                else
-                {
-                    retained_prefill::persistentTwoTermImmaGemm<19>(
-                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
-                }
-                grid_sync();
                 retained_prefill::phasePrefillHCReadNormQ8(
                     sh.norm_work.red, live_rows, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
                     inv.ffn_norm_gain != nullptr, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
                     reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
                     inv_needs_ffn_sums() ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
                     inv.shared_gate_inp, reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas,
-                    sh.norm_work.row);
+                    sh.norm_work.row, inv.skip_hc_prefix);
                 grid_sync();
             }
-            }
-            else
-            {
-                retained_prefill::phasePrefillSkipHCQuantizeMixed<true>(
-                    sh.norm_work.red, live_rows, inv.hidden, inv.hc_mixed_out,
-                    inv.ffn_norm_gain != nullptr, inv.ffn_norm_gain, inv.ffn_eps,
-                    inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
-                    reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
-                    inv_needs_ffn_sums() ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
-                    use_fused_hc_up ? nullptr : inv.shared_gate_inp,
-                    use_fused_hc_up ? nullptr : reinterpret_cast<float *>(sptr(10)),
-                    cta_id, num_ctas);
-                grid_sync();
-            }
-            if (use_fused_hc_up && inv.shared_gate_inp != nullptr)
-                retained_prefill::phasePrefillSharedGateDotOnly(
-                    live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp,
-                    reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas);
 
             auto *ffn_codes     = reinterpret_cast<int8_t *>(sptr(7));
             auto *ffn_scales    = reinterpret_cast<float *>(sptr(8));

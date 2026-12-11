@@ -5117,7 +5117,8 @@ namespace llaminar2::cuda::retained_prefill
         float *__restrict__ shared_gate_out,
         int cta_id,
         int num_ctas,
-        float *row_cache_2560 = nullptr)
+        float *row_cache_2560 = nullptr,
+        bool skip_hc_read = false)
     {
         const unsigned tid = static_cast<unsigned>(localTid());
         const unsigned lane = tid & 31u;
@@ -5137,24 +5138,31 @@ namespace llaminar2::cuda::retained_prefill
                 const int row = q_blk / blocks;
                 const int blk = q_blk - row * blocks;
                 const int ch = blk * 32 + static_cast<int>(lane);
-                const std::size_t r4 = static_cast<std::size_t>(row) * (hidden * 4);
                 const std::size_t r1 = static_cast<std::size_t>(row) * hidden;
-                const float rl0 = ldcs_f32(read_logits + r4 + 0u * hidden + ch);
-                const float nb0 = ldcs_f32(normalized_branches + r4 + 0u * hidden + ch);
-                const float rl1 = ldcs_f32(read_logits + r4 + 1u * hidden + ch);
-                const float nb1 = ldcs_f32(normalized_branches + r4 + 1u * hidden + ch);
-                const float rl2 = ldcs_f32(read_logits + r4 + 2u * hidden + ch);
-                const float nb2 = ldcs_f32(normalized_branches + r4 + 2u * hidden + ch);
-                const float rl3 = ldcs_f32(read_logits + r4 + 3u * hidden + ch);
-                const float nb3 = ldcs_f32(normalized_branches + r4 + 3u * hidden + ch);
                 float sum = 0.0f;
-                sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl0, nb0);
-                sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl1, nb1);
-                sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl2, nb2);
-                sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl3, nb3);
-                sum = __fmul_rn(sum, 0.25f);
-                if (mixed_out != nullptr)
-                    stcs_f32(mixed_out + r1 + ch, sum);
+                if (skip_hc_read)
+                {
+                    sum = mixed_out[r1 + ch];
+                }
+                else
+                {
+                    const std::size_t r4 = static_cast<std::size_t>(row) * (hidden * 4);
+                    const float rl0 = ldcs_f32(read_logits + r4 + 0u * hidden + ch);
+                    const float nb0 = ldcs_f32(normalized_branches + r4 + 0u * hidden + ch);
+                    const float rl1 = ldcs_f32(read_logits + r4 + 1u * hidden + ch);
+                    const float nb1 = ldcs_f32(normalized_branches + r4 + 1u * hidden + ch);
+                    const float rl2 = ldcs_f32(read_logits + r4 + 2u * hidden + ch);
+                    const float nb2 = ldcs_f32(normalized_branches + r4 + 2u * hidden + ch);
+                    const float rl3 = ldcs_f32(read_logits + r4 + 3u * hidden + ch);
+                    const float nb3 = ldcs_f32(normalized_branches + r4 + 3u * hidden + ch);
+                    sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl0, nb0);
+                    sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl1, nb1);
+                    sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl2, nb2);
+                    sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl3, nb3);
+                    sum = __fmul_rn(sum, 0.25f);
+                    if (mixed_out != nullptr)
+                        stcs_f32(mixed_out + r1 + ch, sum);
+                }
                 if (q8_codes_out != nullptr)
                     quantizeWarp32BlockQ8(
                         sum,
@@ -5182,16 +5190,23 @@ namespace llaminar2::cuda::retained_prefill
                 {
                     const int ch = blk * 32 + static_cast<int>(lane);
                     float sum = 0.0f;
-#pragma unroll
-                    for (int br = 0; br < 4; ++br)
+                    if (skip_hc_read)
                     {
-                        const std::size_t idx = r4 + static_cast<std::size_t>(br) * hidden + ch;
-                        sum = qwen4exp::branch_norm_native::appendReadBranch(
-                            sum, ldcs_f32(read_logits + idx), ldcs_f32(normalized_branches + idx));
+                        sum = mixed_out[r1 + ch];
                     }
-                    sum = __fmul_rn(sum, 0.25f);
-                    if (mixed_out != nullptr)
-                        stcs_f32(mixed_out + r1 + ch, sum);
+                    else
+                    {
+#pragma unroll
+                        for (int br = 0; br < 4; ++br)
+                        {
+                            const std::size_t idx = r4 + static_cast<std::size_t>(br) * hidden + ch;
+                            sum = qwen4exp::branch_norm_native::appendReadBranch(
+                                sum, ldcs_f32(read_logits + idx), ldcs_f32(normalized_branches + idx));
+                        }
+                        sum = __fmul_rn(sum, 0.25f);
+                        if (mixed_out != nullptr)
+                            stcs_f32(mixed_out + r1 + ch, sum);
+                    }
                     const std::size_t q_blk = static_cast<std::size_t>(row) * blocks + blk;
                     quantizeWarp32BlockQ8(
                         sum,
@@ -5228,22 +5243,29 @@ namespace llaminar2::cuda::retained_prefill
                 for (int i = 0; i < 10; ++i)
                 {
                     const int ch = static_cast<int>(tid) + i * 256;
-                    const float rl0 = ldcs_f32(read_logits + r4 + 0u * 2560u + ch);
-                    const float nb0 = ldcs_f32(normalized_branches + r4 + 0u * 2560u + ch);
-                    const float rl1 = ldcs_f32(read_logits + r4 + 1u * 2560u + ch);
-                    const float nb1 = ldcs_f32(normalized_branches + r4 + 1u * 2560u + ch);
-                    const float rl2 = ldcs_f32(read_logits + r4 + 2u * 2560u + ch);
-                    const float nb2 = ldcs_f32(normalized_branches + r4 + 2u * 2560u + ch);
-                    const float rl3 = ldcs_f32(read_logits + r4 + 3u * 2560u + ch);
-                    const float nb3 = ldcs_f32(normalized_branches + r4 + 3u * 2560u + ch);
                     float sum = 0.0f;
-                    sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl0, nb0);
-                    sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl1, nb1);
-                    sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl2, nb2);
-                    sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl3, nb3);
-                    sum = __fmul_rn(sum, 0.25f);
+                    if (skip_hc_read)
+                    {
+                        sum = mixed_out[r1 + ch];
+                    }
+                    else
+                    {
+                        const float rl0 = ldcs_f32(read_logits + r4 + 0u * 2560u + ch);
+                        const float nb0 = ldcs_f32(normalized_branches + r4 + 0u * 2560u + ch);
+                        const float rl1 = ldcs_f32(read_logits + r4 + 1u * 2560u + ch);
+                        const float nb1 = ldcs_f32(normalized_branches + r4 + 1u * 2560u + ch);
+                        const float rl2 = ldcs_f32(read_logits + r4 + 2u * 2560u + ch);
+                        const float nb2 = ldcs_f32(normalized_branches + r4 + 2u * 2560u + ch);
+                        const float rl3 = ldcs_f32(read_logits + r4 + 3u * 2560u + ch);
+                        const float nb3 = ldcs_f32(normalized_branches + r4 + 3u * 2560u + ch);
+                        sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl0, nb0);
+                        sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl1, nb1);
+                        sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl2, nb2);
+                        sum = qwen4exp::branch_norm_native::appendReadBranch(sum, rl3, nb3);
+                        sum = __fmul_rn(sum, 0.25f);
+                        stcs_f32(mixed_out + r1 + ch, sum);
+                    }
                     row_cache_2560[ch] = sum;
-                    stcs_f32(mixed_out + r1 + ch, sum);
                     sq_sum = fmaf(sum, sum, sq_sum);
                 }
                 const float total_sq = qwen4exp::branch_norm_native::squareSum(sq_sum, norm_smem_256);
@@ -5293,15 +5315,22 @@ namespace llaminar2::cuda::retained_prefill
                 for (int ch = static_cast<int>(tid); ch < hidden; ch += 256)
                 {
                     float sum = 0.0f;
-#pragma unroll
-                    for (int br = 0; br < 4; ++br)
+                    if (skip_hc_read)
                     {
-                        const std::size_t idx = r4 + static_cast<std::size_t>(br) * hidden + ch;
-                        sum = qwen4exp::branch_norm_native::appendReadBranch(
-                            sum, ldcs_f32(read_logits + idx), ldcs_f32(normalized_branches + idx));
+                        sum = mixed_out[r1 + ch];
                     }
-                    sum = __fmul_rn(sum, 0.25f);
-                    stcs_f32(mixed_out + r1 + ch, sum);
+                    else
+                    {
+#pragma unroll
+                        for (int br = 0; br < 4; ++br)
+                        {
+                            const std::size_t idx = r4 + static_cast<std::size_t>(br) * hidden + ch;
+                            sum = qwen4exp::branch_norm_native::appendReadBranch(
+                                sum, ldcs_f32(read_logits + idx), ldcs_f32(normalized_branches + idx));
+                        }
+                        sum = __fmul_rn(sum, 0.25f);
+                        stcs_f32(mixed_out + r1 + ch, sum);
+                    }
                     if (use_cache)
                         row_cache_2560[ch] = sum;
                     sq_sum = fmaf(sum, sum, sq_sum);
@@ -5380,102 +5409,37 @@ namespace llaminar2::cuda::retained_prefill
         int cta_id,
         int num_ctas)
     {
+        static_assert(!kWithNormAndGate,
+            "HCFFN skip-HC shares phasePrefillHCReadNormQ8(..., /*skip_hc_read=*/true) to avoid .text duplication");
         const unsigned tid = static_cast<unsigned>(localTid());
         const unsigned lane = tid & 31u;
         const int warp = static_cast<int>(tid >> 5);
         const int blocks = hidden / 32;
-
-        if constexpr (!kWithNormAndGate)
+        (void)norm_smem_256;
+        (void)apply_ffn_norm;
+        (void)ffn_norm_gain;
+        (void)ffn_eps;
+        (void)ffn_norm_subtract_one;
+        (void)ffn_normalized_out;
+        (void)shared_gate_vec;
+        (void)shared_gate_out;
+#pragma unroll 1
+        for (int row = cta_id; row < live_rows; row += num_ctas)
         {
-            (void)norm_smem_256;
-            (void)apply_ffn_norm;
-            (void)ffn_norm_gain;
-            (void)ffn_eps;
-            (void)ffn_norm_subtract_one;
-            (void)ffn_normalized_out;
-            (void)shared_gate_vec;
-            (void)shared_gate_out;
+            const std::size_t r1 = static_cast<std::size_t>(row) * static_cast<std::size_t>(hidden);
+            const std::size_t rb = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks);
 #pragma unroll 1
-            for (int row = cta_id; row < live_rows; row += num_ctas)
+            for (int blk = warp; blk < blocks; blk += 8)
             {
-                const std::size_t r1 = static_cast<std::size_t>(row) * static_cast<std::size_t>(hidden);
-                const std::size_t rb = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks);
-#pragma unroll 1
-                for (int blk = warp; blk < blocks; blk += 8)
-                {
-                    const int ch = blk * 32 + static_cast<int>(lane);
-                    const float val = mixed_in[r1 + ch];
-                    const std::size_t q_blk = rb + blk;
-                    quantizeWarp32BlockQ8<false>(
-                        val,
-                        q8_codes_out + q_blk * 32u,
-                        q8_scales_out + q_blk,
-                        q8_sums_out ? (q8_sums_out + q_blk * 4u) : nullptr,
-                        lane);
-                }
-            }
-            return;
-        }
-        else
-        {
-#pragma unroll 1
-            for (int row = cta_id; row < live_rows; row += num_ctas)
-            {
-                const std::size_t r1 = static_cast<std::size_t>(row) * hidden;
-                float inv_rms = 1.0f;
-                if (apply_ffn_norm)
-                {
-                    float sq_sum = 0.0f;
-#pragma unroll 1
-                    for (int ch = static_cast<int>(tid); ch < hidden; ch += 256)
-                    {
-                        const float mv = mixed_in[r1 + ch];
-                        sq_sum = fmaf(mv, mv, sq_sum);
-                    }
-                    const float total_sq = qwen4exp::branch_norm_native::squareSum(sq_sum, norm_smem_256);
-                    inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total_sq, hidden, ffn_eps);
-                }
-                float sh_gate_acc = 0.0f;
-#pragma unroll 1
-                for (int blk = warp; blk < blocks; blk += 8)
-                {
-                    const int ch = blk * 32 + static_cast<int>(lane);
-                    float val = mixed_in[r1 + ch];
-                    if (apply_ffn_norm)
-                    {
-                        const float g = ffn_norm_subtract_one ? (1.0f + __ldg(ffn_norm_gain + ch)) : __ldg(ffn_norm_gain + ch);
-                        val = qwen4exp::branch_norm_native::normalizedElement(val, inv_rms, g);
-                        if (ffn_normalized_out != nullptr)
-                            stcs_f32(ffn_normalized_out + r1 + ch, val);
-                    }
-                    const std::size_t q_blk = static_cast<std::size_t>(row) * blocks + blk;
-                    quantizeWarp32BlockQ8<false>(
-                        val,
-                        q8_codes_out + q_blk * 32u,
-                        q8_scales_out + q_blk,
-                        q8_sums_out ? (q8_sums_out + q_blk * 4u) : nullptr,
-                        lane);
-                    if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
-                        sh_gate_acc = fmaf(val, __ldg(shared_gate_vec + ch), sh_gate_acc);
-                }
-                if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
-                {
-#pragma unroll
-                    for (int mask = 16; mask > 0; mask >>= 1)
-                        sh_gate_acc = __fadd_rn(sh_gate_acc, ptxShflBflyF32(sh_gate_acc, mask));
-                    if (lane == 0u)
-                        norm_smem_256[warp] = sh_gate_acc;
-                    __syncthreads();
-                    if (tid == 0u)
-                    {
-                        float s = 0.0f;
-#pragma unroll
-                        for (int w = 0; w < 8; ++w)
-                            s = __fadd_rn(s, norm_smem_256[w]);
-                        shared_gate_out[row] = 1.0f / (1.0f + expf(-s));
-                    }
-                    __syncthreads();
-                }
+                const int ch = blk * 32 + static_cast<int>(lane);
+                const float val = mixed_in[r1 + ch];
+                const std::size_t q_blk = rb + blk;
+                quantizeWarp32BlockQ8<false>(
+                    val,
+                    q8_codes_out + q_blk * 32u,
+                    q8_scales_out + q_blk,
+                    q8_sums_out ? (q8_sums_out + q_blk * 4u) : nullptr,
+                    lane);
             }
         }
     }
