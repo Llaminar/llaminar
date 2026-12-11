@@ -2479,4 +2479,34 @@ namespace llaminar2::test
         EXPECT_EQ(authority->pendingAbortCount(), 0u);
     }
 
+    /** Completed Prefill progress forces an immediate RuntimeSources probe even below decode window. */
+    TEST(Test__MoEOverlayResidencyMaintenanceService,
+         PrefillProgressTriggersImmediateRuntimeProbeBelowDecodeWindow)
+    {
+        auto histogram = continuation_replay::histogram();
+        auto authority = continuation_replay::authority(*histogram);
+        auto transport = std::make_shared<ControlledTransport>();
+        transport->setStageReady(true);
+        transport->setPrepareReady(true);
+        transport->setPublicationReady(true);
+        auto service = startService(authority, transport);
+        ASSERT_TRUE(waitUntil([&] { return service->stats().committed_waves == 1; }));
+        const auto probes_before = service->stats().histogram_runtime_probes;
+        const auto demand = authority->optimizationDemandWindow();
+        ASSERT_TRUE(demand.valid());
+        ASSERT_GT(demand.remainingRoutedRows(), 4u);
+
+        // Notify a tiny completed prefill (4 tokens << remainingRoutedRows):
+        // Host maintenance must immediately probe RuntimeSources without
+        // stalling behind the full decode window.
+        service->notifyInferenceProgress(
+            {MoEOverlayInferenceProgressPhase::Prefill, 4u});
+        ASSERT_TRUE(waitUntil([&] {
+            return service->stats().histogram_runtime_probes > probes_before;
+        }));
+        service->stopAndDrain(
+            MoEOverlayMaintenanceDrainScope::ProcessLocalComposition);
+        EXPECT_TRUE(service->healthy()) << service->failureMessage();
+    }
+
 } // namespace llaminar2::test

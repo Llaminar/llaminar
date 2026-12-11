@@ -525,10 +525,16 @@ namespace llaminar2
         std::atomic<uint64_t> notifications_{0};
         /** Monotonic logical-token cadence published by inference threads. */
         std::atomic<uint64_t> inference_progress_tokens_{0};
+        /** Monotonic completed-prefill token cadence for immediate PrefillPrime probing. */
+        std::atomic<uint64_t> prefill_progress_tokens_{0};
         /** Last token cadence included in a completed runtime-source probe. */
         uint64_t reconciled_inference_progress_tokens_ = 0u;
+        /** Last prefill-token cadence included in a completed runtime-source probe. */
+        uint64_t reconciled_prefill_progress_tokens_ = 0u;
         /** Worker-owned token watermark for an in-flight runtime drain. */
         uint64_t active_histogram_probe_tokens_ = 0u;
+        /** Worker-owned prefill watermark for an in-flight runtime drain. */
+        uint64_t active_histogram_probe_prefill_tokens_ = 0u;
         /** Notification watermark paired with the in-flight device bank. */
         uint64_t active_histogram_probe_notification_ = 0u;
         /** True only between runtime-source drain admission and completion. */

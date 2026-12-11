@@ -231,7 +231,8 @@ namespace llaminar2
     MoEOverlayMaintenanceBoundaryGate::ReadyWindow
     MoEOverlayMaintenanceBoundaryGate::consumeReadyForPhase(
         MoEOverlayInferencePhase phase,
-        bool admission_open) noexcept
+        bool admission_open,
+        bool authority_follower) noexcept
     {
         const auto phase_index = static_cast<std::size_t>(phase);
         if (!admission_open || phase_index >= pending_tokens_.size())
@@ -241,25 +242,101 @@ namespace llaminar2
         // a diagnostic reader from pairing a reset counter with its old epoch.
         std::lock_guard lock(observation_mutex_);
         const std::uint64_t required_tokens = requiredTokensForPhase(phase);
+        constexpr std::uint64_t kPrefillWaveStride =
+            moe_rebalance_policy::kDefaultPrefillPrimeMultiWaveStrideTokens;
+        constexpr std::uint32_t kMaxPrefillMultiWaves =
+            moe_rebalance_policy::kDefaultPrefillPrimeMaxMultiWaves;
+        constexpr std::uint64_t kMaxRemainingPrefillTokens =
+            static_cast<std::uint64_t>(kMaxPrefillMultiWaves - 1u) *
+            kPrefillWaveStride;
         auto &pending = pending_tokens_[phase_index];
         std::uint64_t observed = pending.load(std::memory_order_acquire);
         while (observed >= required_tokens)
         {
+            /*
+             * Long-context prompts (20K/32K/64K+) retire enough tokens in one
+             * prefill boundary to prime all 48 routed layers across up to
+             * kDefaultPrefillPrimeMaxMultiWaves consecutive waves (6 waves x 8
+             * layers/wave = 48/48 layers within the zero-extra-VRAM 16-slot
+             * migration pool). Because every rank receives the identical
+             * retired_prefill_tokens sideband, deducting the exact same
+             * deterministic stride keeps leader and followers in lockstep with
+             * zero extra MPI traffic while leaving prompts below 2x stride
+             * (<= 19,999 tokens) on the exact single-wave path.
+             */
+            std::uint64_t remaining_after_wave = 0u;
+            if (phase == MoEOverlayInferencePhase::Prefill &&
+                prefill_required_tokens_ > 0u &&
+                kPrefillWaveStride > 0u &&
+                observed >= 2u * kPrefillWaveStride)
+            {
+                remaining_after_wave = std::min(
+                    observed - kPrefillWaveStride,
+                    kMaxRemainingPrefillTokens);
+            }
             if (pending.compare_exchange_weak(
                     observed,
-                    0u,
+                    remaining_after_wave,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire))
             {
                 if (consumed_windows_ == std::numeric_limits<std::uint64_t>::max())
                     LLAMINAR_UNREACHABLE(
                         "ExpertOverlay maintenance observation generation overflowed");
+                const std::uint64_t consumed = observed - remaining_after_wave;
+                if (phase == MoEOverlayInferencePhase::Prefill)
+                {
+                    const std::uint64_t room =
+                        std::numeric_limits<std::uint64_t>::max() -
+                        prefill_burst_consumed_tokens_;
+                    prefill_burst_consumed_tokens_ += std::min(consumed, room);
+                    if (prefill_burst_waves_ <
+                        std::numeric_limits<std::uint32_t>::max())
+                    {
+                        ++prefill_burst_waves_;
+                    }
+                }
+                else
+                {
+                    prefill_burst_consumed_tokens_ = 0u;
+                    prefill_burst_waves_ = 0u;
+                }
                 ++consumed_windows_;
                 return {
                     .phase = phase,
-                    .completed_tokens = observed,
+                    .completed_tokens = consumed,
                 };
             }
+        }
+        /*
+         * Adversarial chunk-coalescing guard for multi-rank followers:
+         * When the leader buffers >= k * stride prefill tokens (k in [2..kMaxPrefillMultiWaves])
+         * before emitting k waves, a follower that observed earlier chunks
+         * below 2 * stride may have drained its pending counter to 0 while
+         * still having observed the full cumulative prefill burst. Permit
+         * authenticated follow-on authority waves only when cumulative prefill
+         * tokens already witnessed by this follower prove the leader could
+         * have strided wave (prefill_burst_waves_ + 1) <= kMaxPrefillMultiWaves.
+         */
+        if (authority_follower &&
+            phase == MoEOverlayInferencePhase::Prefill &&
+            prefill_required_tokens_ > 0u &&
+            kPrefillWaveStride > 0u &&
+            prefill_burst_waves_ >= 1u &&
+            prefill_burst_waves_ < kMaxPrefillMultiWaves &&
+            prefill_burst_consumed_tokens_ >=
+                static_cast<std::uint64_t>(prefill_burst_waves_ + 1u) *
+                    kPrefillWaveStride)
+        {
+            if (consumed_windows_ == std::numeric_limits<std::uint64_t>::max())
+                LLAMINAR_UNREACHABLE(
+                    "ExpertOverlay maintenance observation generation overflowed");
+            ++prefill_burst_waves_;
+            ++consumed_windows_;
+            return {
+                .phase = phase,
+                .completed_tokens = 1u,
+            };
         }
         return {};
     }
@@ -3013,9 +3090,16 @@ namespace llaminar2
                 std::memory_order_release);
             {
                 std::unique_lock<std::mutex> lock(wake_mutex);
+                /* Poll at 100 us while startup movement calibration and
+                 * prepared-target economy certification are active (matching
+                 * host maintenance active-protocol polling) so certification
+                 * finishes without 2 ms inter-edge sleeps before first prefill. */
+                const auto wait_timeout = economy_ready
+                    ? std::chrono::microseconds(2000)
+                    : std::chrono::microseconds(100);
                 wake_cv.wait_for(
                     lock,
-                    std::chrono::milliseconds(2),
+                    wait_timeout,
                     [&]
                     {
                         return stop_token.stop_requested() ||
@@ -3235,7 +3319,8 @@ namespace llaminar2
                     {
                         window = boundary_gate.consumeReadyForPhase(
                             authority_phase,
-                            /*admission_open=*/true);
+                            /*admission_open=*/true,
+                            /*authority_follower=*/true);
                         if (!window)
                             pollPause();
                     }

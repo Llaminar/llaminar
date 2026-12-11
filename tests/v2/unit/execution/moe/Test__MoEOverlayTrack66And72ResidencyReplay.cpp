@@ -1022,4 +1022,206 @@ namespace llaminar2::test
                 pos < kHot ? 0 : 1);
         }
     }
+
+    /**
+     * @brief Gap B: zero-extra-VRAM 16-slot / 2-per-layer PrefillPrime defaults
+     *        + bounded 6-wave 64K PrefillPrime stride cover all 48/48 layers in
+     *        lockstep across leader and followers while leaving < 20K prompts
+     *        single-wave.
+     */
+    TEST(Test__MoEOverlayTrack66And72ResidencyReplay,
+         MultiLayer48Layer64KPrefillPrimeCoversAll48Layers)
+    {
+        // 1. Lockstep BoundaryGate multi-wave stride verification.
+        // Prompts < 2 * kDefaultPrefillPrimeMultiWaveStrideTokens stay 1-wave.
+        {
+            MoEOverlayMaintenanceBoundaryGate gate(
+                moe_rebalance_policy::kDefaultMaintenanceWindowTokens,
+                /*prefill_required_tokens=*/1u,
+                /*reset_cooldown_on_prefill_boundary=*/true);
+            gate.notify(MoEOverlayInferencePhase::Prefill, 595u);
+            const auto w1 = gate.consumeReady();
+            ASSERT_TRUE(w1);
+            EXPECT_EQ(w1.phase, MoEOverlayInferencePhase::Prefill);
+            EXPECT_EQ(w1.completed_tokens, 595u);
+            EXPECT_FALSE(gate.consumeReady());
+        }
+
+        // 64K prompt (64,500 tokens) produces 6 lockstep waves on leader & follower.
+        {
+            MoEOverlayMaintenanceBoundaryGate leader(
+                moe_rebalance_policy::kDefaultMaintenanceWindowTokens, 1u, true);
+            MoEOverlayMaintenanceBoundaryGate follower(
+                moe_rebalance_policy::kDefaultMaintenanceWindowTokens, 1u, true);
+            leader.notify(MoEOverlayInferencePhase::Prefill, 64500u);
+            follower.notify(MoEOverlayInferencePhase::Prefill, 64500u);
+            std::vector<std::uint64_t> leader_waves, follower_waves;
+            while (auto w = leader.consumeReady())
+            {
+                EXPECT_EQ(w.phase, MoEOverlayInferencePhase::Prefill);
+                leader_waves.push_back(w.completed_tokens);
+                const auto fw = follower.consumeReadyForPhase(
+                    MoEOverlayInferencePhase::Prefill);
+                ASSERT_TRUE(fw);
+                follower_waves.push_back(fw.completed_tokens);
+            }
+            EXPECT_FALSE(follower.consumeReady());
+            ASSERT_EQ(leader_waves.size(),
+                      moe_rebalance_policy::kDefaultPrefillPrimeMaxMultiWaves);
+            EXPECT_EQ(leader_waves, follower_waves);
+            std::uint64_t sum = 0u;
+            for (auto t : leader_waves)
+                sum += t;
+            EXPECT_EQ(sum, 64500u);
+        }
+
+        // Arbitrarily huge prompt (1M tokens) stays strictly bounded to <= 6 waves.
+        {
+            MoEOverlayMaintenanceBoundaryGate gate(16u, 1u, true);
+            gate.notify(MoEOverlayInferencePhase::Prefill, 1'000'000u);
+            std::uint32_t waves = 0u;
+            while (auto w = gate.consumeReady())
+            {
+                EXPECT_EQ(w.phase, MoEOverlayInferencePhase::Prefill);
+                ++waves;
+            }
+            EXPECT_EQ(waves,
+                      moe_rebalance_policy::kDefaultPrefillPrimeMaxMultiWaves);
+        }
+
+        // Adversarial asymmetric chunk coalescing: leader buffers 64,000 tokens
+        // (6 waves) while follower drains 19,000 + 19,000 + 19,000 + 7,000
+        // (each < 2*stride). Authority-authenticated follower must complete
+        // all 6 waves without timeout, reject wave 7, reject un-notified wave 2
+        // on < 20K prompts, and reset on decode.
+        {
+            MoEOverlayMaintenanceBoundaryGate leader(16u, 1u, true);
+            MoEOverlayMaintenanceBoundaryGate follower(16u, 1u, true);
+            leader.notify(MoEOverlayInferencePhase::Prefill, 64'000u);
+
+            const std::array<std::uint64_t, 6> follower_arrivals{
+                19'000u, 19'000u, 19'000u, 7'000u, 0u, 0u};
+            for (std::size_t wave = 0u; wave < 6u; ++wave)
+            {
+                const auto lw = leader.consumeReady();
+                ASSERT_TRUE(lw);
+                EXPECT_EQ(lw.phase, MoEOverlayInferencePhase::Prefill);
+                if (follower_arrivals[wave] > 0u)
+                {
+                    follower.notify(
+                        MoEOverlayInferencePhase::Prefill,
+                        follower_arrivals[wave]);
+                }
+                const auto fw = follower.consumeReadyForPhase(
+                    MoEOverlayInferencePhase::Prefill,
+                    /*admission_open=*/true,
+                    /*authority_follower=*/true);
+                ASSERT_TRUE(fw) << "follower stalled on wave " << wave;
+                EXPECT_EQ(fw.phase, MoEOverlayInferencePhase::Prefill);
+            }
+            EXPECT_FALSE(leader.consumeReady());
+            EXPECT_FALSE(follower.consumeReadyForPhase(
+                MoEOverlayInferencePhase::Prefill,
+                /*admission_open=*/true,
+                /*authority_follower=*/true));
+
+            // Decode wave clears the prefill burst so a new <20K prompt stays single-wave.
+            follower.notify(MoEOverlayInferencePhase::Decode, 16u);
+            const auto dw = follower.consumeReadyForPhase(
+                MoEOverlayInferencePhase::Decode,
+                /*admission_open=*/true,
+                /*authority_follower=*/true);
+            ASSERT_TRUE(dw);
+            follower.notify(MoEOverlayInferencePhase::Prefill, 15'000u);
+            ASSERT_TRUE(follower.consumeReadyForPhase(
+                MoEOverlayInferencePhase::Prefill,
+                /*admission_open=*/true,
+                /*authority_follower=*/true));
+            EXPECT_FALSE(follower.consumeReadyForPhase(
+                MoEOverlayInferencePhase::Prefill,
+                /*admission_open=*/true,
+                /*authority_follower=*/true));
+        }
+
+        // 2. Full 48-layer QFN-shaped 64K prefill replay:
+        //    Old (16 slots, 8/layer, 1 wave) primes only 2/48 layers.
+        //    Gap B v2 (16 slots, 2/layer, 6 waves) primes all 48/48 layers
+        //    with zero additional VRAM reservation!
+        EXPECT_EQ(moe_rebalance_policy::kDefaultMigrationTransferSlots, 16u);
+        EXPECT_EQ(moe_rebalance_policy::kDefaultDynamicMaxPlanEntriesPerWave, 32u);
+        constexpr std::uint32_t kLayers = 48u;
+        constexpr std::uint32_t kExperts = 32u;
+        constexpr std::uint32_t kHot = 8u;
+        constexpr std::uint32_t kTopK = 4u;
+        const std::size_t plane =
+            static_cast<std::size_t>(kLayers) * kExperts;
+
+        const auto count_primed_layers =
+            [&](std::uint32_t max_cycles,
+                std::uint32_t max_per_layer,
+                std::uint32_t max_cmds,
+                std::uint32_t max_waves) -> std::uint32_t
+        {
+            TwoTierReplayFixture fixture;
+            fixture.init(
+                kLayers, kExperts, kHot, kTopK,
+                /*gpu_service_ns=*/40'000u,
+                /*cpu_service_ns=*/400'000u,
+                /*migration_ns=*/300'000u);
+            fixture.economy.prefill_prime_max_cycles_per_layer = max_per_layer;
+            std::vector<std::uint64_t> deltas(
+                static_cast<std::size_t>(
+                    kMoEOverlayDeviceControllerDemandPhaseCount) *
+                    plane,
+                0u);
+            // Every layer's 8 hottest experts sit in cold tier [16..23], while
+            // resident tier [0..7] is cold.
+            for (std::uint32_t l = 0u; l < kLayers; ++l)
+            {
+                for (std::uint32_t e = 16u; e < 24u; ++e)
+                {
+                    deltas[static_cast<std::size_t>(
+                               kMoEOverlayDeviceControllerEconomyPrefillPhase) *
+                               plane +
+                           static_cast<std::size_t>(l) * kExperts + e] = 2000u;
+                }
+                for (std::uint32_t e = 0u; e < kHot; ++e)
+                {
+                    deltas[static_cast<std::size_t>(
+                               kMoEOverlayDeviceControllerEconomyPrefillPhase) *
+                               plane +
+                           static_cast<std::size_t>(l) * kExperts + e] = 10u;
+                }
+            }
+            std::vector<bool> touched_layer(kLayers, false);
+            for (std::uint32_t w = 0u; w < max_waves; ++w)
+            {
+                const auto plan = fixture.runWave(
+                    MoEOverlayDeviceDemandPhase::Prefill,
+                    deltas,
+                    max_cycles,
+                    max_per_layer,
+                    max_cmds,
+                    moe_rebalance_policy::kDefaultDynamicMinImprovementPerMille);
+                for (const auto &cmd : plan.commands)
+                {
+                    if (cmd.layer < kLayers)
+                        touched_layer[cmd.layer] = true;
+                }
+            }
+            return static_cast<std::uint32_t>(
+                std::count(touched_layer.begin(), touched_layer.end(), true));
+        };
+
+        const std::uint32_t legacy_layers = count_primed_layers(
+            /*max_cycles=*/16u, /*max_per_layer=*/8u, /*max_cmds=*/32u,
+            /*max_waves=*/1u);
+        const std::uint32_t gapb_layers = count_primed_layers(
+            moe_rebalance_policy::kDefaultMigrationTransferSlots,
+            moe_rebalance_policy::kDefaultPrefillPrimeMaxCyclesPerLayer,
+            moe_rebalance_policy::kDefaultDynamicMaxPlanEntriesPerWave,
+            moe_rebalance_policy::kDefaultPrefillPrimeMaxMultiWaves);
+        EXPECT_EQ(legacy_layers, 2u);
+        EXPECT_EQ(gapb_layers, kLayers);
+    }
 } // namespace llaminar2::test

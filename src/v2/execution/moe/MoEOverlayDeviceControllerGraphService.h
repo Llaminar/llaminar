@@ -252,11 +252,16 @@ namespace llaminar2
          * @param phase Exact authority-selected inference phase.
          * @param admission_open Whether the already-authenticated transaction
          *        may consume its local sideband evidence.
+         * @param authority_follower True when called by a follower rank after
+         *        observing an authenticated authority transaction ticket; permits
+         *        follow-on multi-wave prefill priming without stalling if chunk
+         *        arrivals coalesced asymmetrically across ranks.
          * @return Coalesced boundary count for @p phase, or an empty record.
          */
         [[nodiscard]] ReadyWindow consumeReadyForPhase(
             MoEOverlayInferencePhase phase,
-            bool admission_open = true) noexcept;
+            bool admission_open = true,
+            bool authority_follower = false) noexcept;
 
         /**
          * @brief Advance cadence after device-certified burst convergence.
@@ -358,6 +363,10 @@ namespace llaminar2
         mutable std::mutex observation_mutex_;
         /** Advances on actual window consumption, never on status polling. */
         std::uint64_t consumed_windows_ = 0u;
+        /** Cumulative prefill tokens consumed in the current prefill burst (under observation_mutex_). */
+        std::uint64_t prefill_burst_consumed_tokens_ = 0u;
+        /** Consecutive prefill waves consumed since the last decode wave (under observation_mutex_). */
+        std::uint32_t prefill_burst_waves_ = 0u;
     };
 
     /**
