@@ -16,6 +16,7 @@
 
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillGDNQSACore.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCUp.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillImma128.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillRouter.cuh"
@@ -46,15 +47,17 @@ namespace llaminar2::cuda::retained_prefill_qsa
             PrefillImmaShared imma;
             PrefillTwoTermImmaShared two_term;
             retained_prefill::PrefillImma128Shared imma128;
+            retained_prefill_gdn_qsa::V2Imma128x128Shared v2_imma128;
+            retained_prefill_gdn_qsa::V2Imma64x64Shared v2_imma64;
             struct
             {
-                float vals[256];
+                float vals[2][256];
                 float warp_sums[8];
                 float s_sin[128];
                 float s_cos[128];
             } post;
         };
-        static_assert(sizeof(PrefillQSAPreShared) <= 25600u);
+        static_assert(sizeof(PrefillQSAPreShared) <= 23552u);
 
         /** @brief Exact 256-lane per-head RMSNorm matching CUDARetainedQSA (no __restrict__ smem / no tid==0 overwrite). */
         __device__ __forceinline__ float qsaPrefillHeadRMSNorm256(
@@ -291,77 +294,80 @@ namespace llaminar2::cuda::retained_prefill_qsa
             }
             else
             {
-                // Barrier-free CTA-rotated 328 TOPS Q8_0 IMMA128 across Wq -> Wk -> Wv -> qsa_key -> qsa_query!
-                // Scoped Wq offsets keep 64-bit Q/gate offsets out of BM=128 live ranges; s_prev_t tracks exact
-                // cumulative tiles (including terminal_row_only=true -> fixes L11 rotation bug, -50.6 us B83!).
+                // Unified single-instance barrier-free CTA-rotated IMMA loop across Wq(0) -> Wk(1) -> Wv(2) -> qsa_key(3) -> qsa_query(4):
+                // M>=128 uses 128x128 (V2Imma128x128BK32 for Q6_K, cp.async persistentImma128x128 for Q8_0/Q5_K/Q4_K)
+                // so Wk+Wv+qsa_key+qsa_query (52 tiles <= 128 free Wq wave-2 CTAs) fit with 0 Wave-3 spill;
+                // M<128 / terminal_row_only uses V2Imma64x64BK64 (-32.5 us/L at M=95!).
+                // Single call site per tile shape cuts QSAShard1 .text by ~60 KB and guarantees 0 live loop regs -> 0B spills!
                 __shared__ volatile int s_kv;
-                if (!inv.terminal_row_only && live_rows >= 128)
-                {
-                    retained_prefill::persistentImma128x128<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate, 128>(
-                        sh.imma128,
-                        reinterpret_cast<const int8_t *>(sptr(7)),
-                        reinterpret_cast<const float *>(sptr(8)),
-                        inv.wq.quantised, live_rows, inv.Q, inv.fa_gate, inv.local_q_heads * 256, cta_id, num_ctas);
-                    if (retained_prefill::localTid() == 0)
-                        s_prev_t = ((live_rows + 127) / 128) * ((inv.wq.quantised.n + 127) / 128);
-                }
-                else
-                {
-                    const bool t_only = inv.terminal_row_only;
-                    const int q_rows = t_only ? 1 : live_rows;
-                    const int q_dim = inv.local_q_heads * 256;
-                    const std::size_t q_row_off = t_only ? static_cast<std::size_t>(live_rows - 1) : 0u;
-                    retained_prefill::persistentImma128x128<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate, 64>(
-                        sh.imma128,
-                        reinterpret_cast<const int8_t *>(sptr(7)) + q_row_off * static_cast<std::size_t>(inv.hidden),
-                        reinterpret_cast<const float *>(sptr(8)) + q_row_off * static_cast<std::size_t>(inv.hidden >> 5),
-                        inv.wq.quantised, q_rows,
-                        inv.Q + q_row_off * static_cast<std::size_t>(q_dim),
-                        inv.fa_gate + q_row_off * static_cast<std::size_t>(q_dim),
-                        q_dim, cta_id, num_ctas);
-                    if (retained_prefill::localTid() == 0)
-                        s_prev_t = ((q_rows + 63) / 64) * ((inv.wq.quantised.n + 127) / 128);
-                }
                 if (retained_prefill::localTid() == 0) s_kv = 0;
                 __syncthreads();
 #pragma unroll 1
                 for (;;)
                 {
                     const int kv = s_kv;
-                    if (kv >= 4) break;
-                    bool run_imma = (kv < 2);
-                    if (kv == 2)
+                    if (kv >= 5) break;
+                    bool run_imma = (kv < 3);
+                    if (kv == 3)
                         run_imma = (inv.qsa_key.encoding == WeightEncoding::NativeQuantised &&
                                     inv.qsa_key_out != nullptr && inv.qsa_key.quantised.codebook_id == kProjCb);
-                    else if (kv == 3)
+                    else if (kv == 4)
                         run_imma = (inv.qsa_query.encoding == WeightEncoding::NativeQuantised &&
                                     inv.qsa_query_out != nullptr && inv.qsa_query.quantised.codebook_id == kProjCb &&
                                     (!inv.qsa_query_ranking_only ||
                                      (s_qsa_ctx[0] + live_rows) > llaminar2::qwen4exp::QwenSparseFirstRankingLogicalRow));
                     if (run_imma)
                     {
-                        const bool kv_term = inv.terminal_row_only && (kv == 3);
-                        const int kv_rows = kv_term ? 1 : live_rows;
+                        const bool kv_term = inv.terminal_row_only && (kv == 0 || kv == 4);
+                        const int kv_rows = kv_term ? 1 : static_cast<int>(live_rows);
                         const std::size_t kv_r_off = kv_term ? static_cast<std::size_t>(live_rows - 1) : 0u;
+                        const int q_dim = inv.local_q_heads * 256;
                         const DeviceNativeQuantisedMatrixDesc *w_mat =
-                            (kv == 0) ? &inv.wk.quantised :
-                            (kv == 1) ? &inv.wv.quantised :
-                            (kv == 2) ? &inv.qsa_key.quantised : &inv.qsa_query.quantised;
+                            (kv == 0) ? &inv.wq.quantised :
+                            (kv == 1) ? &inv.wk.quantised :
+                            (kv == 2) ? &inv.wv.quantised :
+                            (kv == 3) ? &inv.qsa_key.quantised : &inv.qsa_query.quantised;
                         float *out_mat =
-                            (kv == 0) ? inv.K :
-                            (kv == 1) ? inv.V :
-                            (kv == 2) ? inv.qsa_key_out :
+                            (kv == 0) ? (inv.Q + kv_r_off * static_cast<std::size_t>(q_dim)) :
+                            (kv == 1) ? inv.K :
+                            (kv == 2) ? inv.V :
+                            (kv == 3) ? inv.qsa_key_out :
                                         (inv.qsa_query_out + kv_r_off * 512u);
+                        float *out_mat1 = (kv == 0) ? (inv.fa_gate + kv_r_off * static_cast<std::size_t>(q_dim)) : nullptr;
                         const int8_t *in_codes = reinterpret_cast<const int8_t *>(sptr(7)) + kv_r_off * static_cast<std::size_t>(inv.hidden);
                         const float *in_scales = reinterpret_cast<const float *>(sptr(8)) + kv_r_off * static_cast<std::size_t>(inv.hidden >> 5);
-                        const int out_ld = (kv < 2) ? (inv.local_kv_heads * 256) : w_mat->n;
+                        const int out_ld = (kv == 0) ? q_dim : ((kv < 3) ? (inv.local_kv_heads * 256) : w_mat->n);
                         const int rot_cta = (cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas;
-                        // Reuse single BM=64 QSASplitQGate instance (dst1==nullptr selects DirectStore -> -45 KB .text!).
-                        retained_prefill::persistentImma128x128<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate, 64>(
-                            sh.imma128, in_codes, in_scales, *w_mat, kv_rows, out_mat,
-                            nullptr, out_ld, rot_cta, num_ctas);
-                        if (retained_prefill::localTid() == 0)
-                            s_prev_t = s_prev_t + ((kv_rows + 63) / 64) * ((w_mat->n + 127) / 128);
+                        if (kv_rows >= 128)
+                        {
+                            __syncthreads();
+                            if (retained_prefill::localTid() == 0)
+                                s_prev_t = s_prev_t + ((kv_rows + 127) / 128) * ((w_mat->n + 127) / 128);
+                            __syncthreads();
+                            if constexpr (kProjCb == 8u)
+                            {
+                                retained_prefill_gdn_qsa::persistentV2Imma128x128BK32<8u, retained_prefill::PrefillEpilogueKind::QSASplitQGate>(
+                                    sh.v2_imma128, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                    out_mat1, out_ld, rot_cta, num_ctas);
+                            }
+                            else
+                            {
+                                retained_prefill::persistentImma128x128<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate, 128>(
+                                    sh.imma128, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                    out_mat1, out_ld, rot_cta, num_ctas, 1, 0, nullptr, true);
+                            }
+                        }
+                        else
+                        {
+                            __syncthreads();
+                            if (retained_prefill::localTid() == 0)
+                                s_prev_t = s_prev_t + ((kv_rows + 63) / 64) * ((w_mat->n + 63) / 64);
+                            __syncthreads();
+                            retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<kProjCb, retained_prefill::PrefillEpilogueKind::QSASplitQGate>(
+                                sh.v2_imma64, in_codes, in_scales, *w_mat, kv_rows, out_mat,
+                                out_mat1, out_ld, rot_cta, num_ctas);
+                        }
+                        asm volatile("" ::: "memory");
                     }
                     __syncthreads();
                     if (retained_prefill::localTid() == 0) s_kv = s_kv + 1;
@@ -400,6 +406,10 @@ namespace llaminar2::cuda::retained_prefill_qsa
                     if (!already_done)
                     {
                         const int idx_cta = !kCompat ? ((cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas) : cta_id;
+                        __syncthreads();
+                        if (!kCompat && retained_prefill::localTid() == 0)
+                            s_prev_t = s_prev_t + ((idx_rows + 63) / 64) * ((w_idx.n + 63) / 64);
+                        __syncthreads();
                         if (w_idx.encoding == WeightEncoding::NativeQuantised)
                         {
                             if constexpr (kCompat)
@@ -411,8 +421,8 @@ namespace llaminar2::cuda::retained_prefill_qsa
                                     w_idx.quantised, idx_rows,
                                     cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{out_idx, w_idx.n});
                             else if (w_idx.quantised.codebook_id == 19u)
-                                retained_prefill::persistentImma128x128<19u, retained_prefill::PrefillEpilogueKind::DirectStore, 64>(
-                                    sh.imma128,
+                                retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<19u, retained_prefill::PrefillEpilogueKind::DirectStore>(
+                                    sh.v2_imma64,
                                     reinterpret_cast<const int8_t *>(sptr(7)) + idx_h_off,
                                     reinterpret_cast<const float *>(sptr(8)) + idx_blk_off,
                                     w_idx.quantised, idx_rows, out_idx, nullptr, w_idx.n, idx_cta, num_ctas);
@@ -434,10 +444,9 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         else
                         {
                             retained_prefill::persistentFloatingProjection<false>(
-                                inv.mixed_out + idx_h_off, w_idx, out_idx, idx_rows, idx_cta, num_ctas, &sh.imma);
+                                inv.mixed_out + idx_h_off, w_idx, out_idx, idx_rows, idx_cta, num_ctas, kCompat ? &sh.imma : nullptr);
                         }
-                        if (!kCompat && retained_prefill::localTid() == 0)
-                            s_prev_t = s_prev_t + ((idx_rows + 63) / 64) * ((w_idx.n + 127) / 128);
+                        asm volatile("" ::: "memory");
                     }
                 }
                 __syncthreads();
@@ -468,78 +477,120 @@ namespace llaminar2::cuda::retained_prefill_qsa
             *inv.d_cached_tokens = (next_cached > cap) ? cap : next_cached;
         }
 
-        // Row-outer loop computes expf/__sincosf ONCE per row (13x fewer transcendentals than per-head!)
-        const int last_row_p5 = live_rows - 1;
-        for (int row = cta_id; row < live_rows; row += num_ctas)
-        {
-            const bool need_q_heads = !inv.terminal_row_only || (row == last_row_p5);
-            if (need_q_heads || !inv.skip_k_rope)
+        // Parallel (row, head_group) schedule eliminates M=95 / wave-3 CTA starvation (0-ULP exact!)
+        // + ping-pong sh.post.vals[2][256] eliminates trailing per-head __syncthreads() (-33% barriers).
+        auto process_head = [&](int row, int phys, int h, int pp) __attribute__((always_inline)) {
+            if (h < n_q)
             {
-                const int pos_r = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
-                if (tid < half_rotary)
-                {
-                    const float exponent = (2.0f * static_cast<float>(tid)) / static_cast<float>(rotary_dim);
-                    const float inv_freq = expf(inv.rope_neg_log_theta * exponent);
-                    __sincosf(static_cast<float>(pos_r) * inv_freq, &sh.post.s_sin[tid], &sh.post.s_cos[tid]);
-                }
+                float *q_head = inv.Q + static_cast<std::size_t>(row) * q_dim + h * 256;
+                float val = q_head[tid];
+                if (inv.q_norm_gamma != nullptr)
+                    val = detail::qsaPrefillHeadRMSNorm256(val, inv.q_norm_gamma, inv.qk_norm_eps, sh.post.warp_sums);
+                sh.post.vals[pp][tid] = val;
                 __syncthreads();
-            }
-
-            const int phys = (cursor + row) % cap;
-            const int h_start = need_q_heads ? 0 : n_q;
-            for (int h = h_start; h < heads_per_row; ++h)
-            {
-                if (h < n_q)
+                float out = val;
+                if (tid < half_rotary)
+                    out = sh.post.vals[pp][tid] * sh.post.s_cos[tid] -
+                          sh.post.vals[pp][tid + half_rotary] * sh.post.s_sin[tid];
+                else if (tid < rotary_dim)
                 {
-                    float *q_head = inv.Q + static_cast<std::size_t>(row) * q_dim + h * 256;
-                    float val = q_head[tid];
-                    if (inv.q_norm_gamma != nullptr)
-                        val = detail::qsaPrefillHeadRMSNorm256(val, inv.q_norm_gamma, inv.qk_norm_eps, sh.post.warp_sums);
-                    sh.post.vals[tid] = val;
+                    const int p = tid - half_rotary;
+                    out = sh.post.vals[pp][p] * sh.post.s_sin[p] + sh.post.vals[pp][tid] * sh.post.s_cos[p];
+                }
+                q_head[tid] = out;
+            }
+            else
+            {
+                const int kv_h = h - n_q;
+                float *k_head = inv.K + static_cast<std::size_t>(row) * kv_dim + kv_h * 256;
+                const float *v_head = inv.V + static_cast<std::size_t>(row) * kv_dim + kv_h * 256;
+                float kval = k_head[tid];
+                const float vval = v_head[tid];
+                if (inv.k_norm_gamma != nullptr)
+                    kval = detail::qsaPrefillHeadRMSNorm256(kval, inv.k_norm_gamma, inv.qk_norm_eps, sh.post.warp_sums);
+                if (!inv.skip_k_rope)
+                {
+                    sh.post.vals[pp][tid] = kval;
                     __syncthreads();
-                    float out = val;
                     if (tid < half_rotary)
-                        out = sh.post.vals[tid] * sh.post.s_cos[tid] -
-                              sh.post.vals[tid + half_rotary] * sh.post.s_sin[tid];
+                        kval = sh.post.vals[pp][tid] * sh.post.s_cos[tid] -
+                               sh.post.vals[pp][tid + half_rotary] * sh.post.s_sin[tid];
                     else if (tid < rotary_dim)
                     {
                         const int p = tid - half_rotary;
-                        out = sh.post.vals[p] * sh.post.s_sin[p] + sh.post.vals[tid] * sh.post.s_cos[p];
+                        kval = sh.post.vals[pp][p] * sh.post.s_sin[p] + sh.post.vals[pp][tid] * sh.post.s_cos[p];
                     }
-                    q_head[tid] = out;
+                }
+                else if (inv.k_norm_gamma != nullptr)
+                {
                     __syncthreads();
+                }
+                k_head[tid] = kval;
+                const std::size_t byte_off =
+                    static_cast<std::size_t>(phys) * inv.kv_token_stride_bytes +
+                    static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
+                auto *k_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
+                auto *v_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
+                k_dst[tid] = __float2half_rn(kval);
+                v_dst[tid] = __float2half_rn(vval);
+            }
+        };
+
+        auto load_rope_row = [&](int row) __attribute__((always_inline)) {
+            __syncthreads();
+            const int pos_r = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
+            if (tid < half_rotary)
+            {
+                const float exponent = (2.0f * static_cast<float>(tid)) / static_cast<float>(rotary_dim);
+                const float inv_freq = expf(inv.rope_neg_log_theta * exponent);
+                __sincosf(static_cast<float>(pos_r) * inv_freq, &sh.post.s_sin[tid], &sh.post.s_cos[tid]);
+            }
+            __syncthreads();
+        };
+
+        if (inv.terminal_row_only)
+        {
+            const int kv_prefix_tasks = (live_rows - 1) * n_kv;
+            const int total_tasks = kv_prefix_tasks + heads_per_row;
+            int pp = 0;
+            for (int task = cta_id; task < total_tasks; task += num_ctas)
+            {
+                int row, h;
+                if (task < kv_prefix_tasks)
+                {
+                    row = task / n_kv;
+                    h = n_q + (task - row * n_kv);
                 }
                 else
                 {
-                    const int kv_h = h - n_q;
-                    float *k_head = inv.K + static_cast<std::size_t>(row) * kv_dim + kv_h * 256;
-                    const float *v_head = inv.V + static_cast<std::size_t>(row) * kv_dim + kv_h * 256;
-                    float kval = k_head[tid];
-                    const float vval = v_head[tid];
-                    if (inv.k_norm_gamma != nullptr)
-                        kval = detail::qsaPrefillHeadRMSNorm256(kval, inv.k_norm_gamma, inv.qk_norm_eps, sh.post.warp_sums);
-                    if (!inv.skip_k_rope)
-                    {
-                        sh.post.vals[tid] = kval;
-                        __syncthreads();
-                        if (tid < half_rotary)
-                            kval = sh.post.vals[tid] * sh.post.s_cos[tid] -
-                                   sh.post.vals[tid + half_rotary] * sh.post.s_sin[tid];
-                        else if (tid < rotary_dim)
-                        {
-                            const int p = tid - half_rotary;
-                            kval = sh.post.vals[p] * sh.post.s_sin[p] + sh.post.vals[tid] * sh.post.s_cos[p];
-                        }
-                        __syncthreads();
-                    }
-                    k_head[tid] = kval;
-                    const std::size_t byte_off =
-                        static_cast<std::size_t>(phys) * inv.kv_token_stride_bytes +
-                        static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
-                    auto *k_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
-                    auto *v_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
-                    k_dst[tid] = __float2half_rn(kval);
-                    v_dst[tid] = __float2half_rn(vval);
+                    row = live_rows - 1;
+                    h = task - kv_prefix_tasks;
+                }
+                if (h < n_q || !inv.skip_k_rope)
+                    load_rope_row(row);
+                process_head(row, (cursor + row) % cap, h, pp);
+                pp ^= 1;
+            }
+        }
+        else
+        {
+            const int grp_sz = (live_rows >= num_ctas) ? heads_per_row : ((live_rows >= 64) ? 2 : 1);
+            const int n_hgrps = (heads_per_row + grp_sz - 1) / grp_sz;
+            const int total_tasks = live_rows * n_hgrps;
+            int pp = 0;
+            for (int task = cta_id; task < total_tasks; task += num_ctas)
+            {
+                const int row = task / n_hgrps;
+                const int hg = task - row * n_hgrps;
+                const int h0 = hg * grp_sz;
+                const int h1 = min(heads_per_row, h0 + grp_sz);
+                if (h0 < n_q || !inv.skip_k_rope)
+                    load_rope_row(row);
+                const int phys = (cursor + row) % cap;
+                for (int h = h0; h < h1; ++h)
+                {
+                    process_head(row, phys, h, pp);
+                    pp ^= 1;
                 }
             }
         }
@@ -549,7 +600,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
      * @brief Resident cooperative sm_86 QSA Post-Attention Prefill megakernel (1 launch per QSA layer).
      *
      * Fuses in-place sigmoid output gating (`attn_in_out *= sigmoid(fa_gate)`) + SingleQ8 +
-     * Tensor-Core Wo projection -> `wo_out`.
+     * Tensor-Core Wo projection (`V2Imma128x128BK32` / `V2Imma64x64BK64`) -> `wo_out`.
      */
     template <PrefillQSAPostCodebookMode Mode>
     __global__ __launch_bounds__(256, 2)
@@ -569,6 +620,8 @@ namespace llaminar2::cuda::retained_prefill_qsa
         {
             PrefillImmaShared imma;
             retained_prefill::PrefillImma128Shared imma128;
+            retained_prefill_gdn_qsa::V2Imma128x128Shared v2_imma128;
+            retained_prefill_gdn_qsa::V2Imma64x64Shared v2_imma64;
         } __shared__ sh;
         __shared__ volatile std::uintptr_t s_post_scratch;
         __shared__ volatile int s_post_ctx[5];
@@ -607,12 +660,14 @@ namespace llaminar2::cuda::retained_prefill_qsa
             const int blocks_per_row = inv.feature_dim / 32;
             const int total_blocks = post_rows * blocks_per_row;
             const int total_warps = num_ctas * 8;
+            const bool stream_io = (post_rows > 128);
             for (int blk = cta_id * 8 + warp; blk < total_blocks; blk += total_warps)
             {
                 const std::size_t off = static_cast<std::size_t>(blk) * 32u + lane;
-                const float g = 1.0f / (1.0f + expf(-gate_base[off]));
+                const float gv = stream_io ? retained_prefill::ldcs_f32(gate_base + off) : gate_base[off];
+                const float g = 1.0f / (1.0f + expf(-gv));
                 const float y = attn_base[off] * g;
-                if (post_rows > 128)
+                if (stream_io)
                     retained_prefill::stcs_f32(attn_base + off, y);
                 else
                     attn_base[off] = y;
@@ -626,7 +681,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
             grid_sync();
         }
 
-        // Phase 2: Wo [H, feature_dim] canonical 328 TOPS Q8_0 IMMA -> wo_out
+        // Phase 2: Wo [H, feature_dim] V2Imma128x128BK32 / V2Imma64x64BK64 (exact BASE sk!) -> wo_out
         if constexpr (kCompat)
         {
             const int post_rows = inv.terminal_row_only ? 1 : v_live_rows;
@@ -686,18 +741,31 @@ namespace llaminar2::cuda::retained_prefill_qsa
             // Keep exact same `post_sk` factor (0-ULP K-reduction order!), writing ks=0 directly to wo_out!
             if (s_post_ctx[3] != 0 && !inv.terminal_row_only)
             {
-                retained_prefill::persistentImma128x128<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 128, retained_prefill::imma128_detail::kSkInPlace>(
-                    sh.imma128,
-                    reinterpret_cast<const int8_t *>(post_sptr(0)),
-                    reinterpret_cast<const float *>(post_sptr(1)),
-                    inv.wo.quantised, v_live_rows,
-                    inv.wo_out, nullptr,
-                    inv.hidden, cta_id, num_ctas, s_post_ctx[4], 2, reinterpret_cast<float *>(post_sptr(2)));
+                if constexpr (kWoCb == 8u)
+                {
+                    retained_prefill_gdn_qsa::persistentV2Imma128x128BK32<8u, retained_prefill::PrefillEpilogueKind::SplitKStore, retained_prefill::imma128_detail::kSkInPlace>(
+                        sh.v2_imma128,
+                        reinterpret_cast<const int8_t *>(post_sptr(0)),
+                        reinterpret_cast<const float *>(post_sptr(1)),
+                        inv.wo.quantised, v_live_rows,
+                        inv.wo_out, nullptr,
+                        inv.hidden, cta_id, num_ctas, s_post_ctx[4], 2, reinterpret_cast<float *>(post_sptr(2)));
+                }
+                else
+                {
+                    retained_prefill::persistentImma128x128<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 128, retained_prefill::imma128_detail::kSkInPlace>(
+                        sh.imma128,
+                        reinterpret_cast<const int8_t *>(post_sptr(0)),
+                        reinterpret_cast<const float *>(post_sptr(1)),
+                        inv.wo.quantised, v_live_rows,
+                        inv.wo_out, nullptr,
+                        inv.hidden, cta_id, num_ctas, s_post_ctx[4], 2, reinterpret_cast<float *>(post_sptr(2)), true);
+                }
             }
             else
             {
-                retained_prefill::persistentImma128x128<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, 64, retained_prefill::imma128_detail::kSkInPlace>(
-                    sh.imma128,
+                retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, retained_prefill::imma128_detail::kSkInPlace>(
+                    sh.v2_imma64,
                     reinterpret_cast<const int8_t *>(post_sptr(0)),
                     reinterpret_cast<const float *>(post_sptr(1)),
                     inv.wo.quantised, inv.terminal_row_only ? 1 : v_live_rows,
