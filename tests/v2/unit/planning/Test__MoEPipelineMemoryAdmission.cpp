@@ -13,6 +13,7 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/OriginalRankCapacityExchange.h"
+#include "planning/LMHeadShadowAdmission.h"
 #include "collective/NativeCPUCollectiveProgram.h"
 #include "../../utils/PlanningHostServiceFixture.h"
 #include "planning/OrchestrationCandidateAdmission.h"
@@ -1827,6 +1828,265 @@ TEST(MoEGlobalPipelineMemory, MultiRankGPUPipelineValidatesOriginalParentAndSync
         }
     }
     EXPECT_TRUE(found_stepdown);
+}
+
+/**
+ * @test Track 70 Certified Q4_0_L2opt M=1 LMHead shadow screening must be
+ *       admitted symmetrically on terminal GPU pipeline stages (both multi-rank
+ *       global PP and local PP) for Q8_0 and Q6_K heads, bill exact shadow +
+ *       workspace bytes ONLY on terminal GPU allocators (zero delta on upstream
+ *       stages), cleanly seal Standard1Pass under tight VRAM or ineligible
+ *       output codebooks, and publish via publishRuntimeCapacity.
+ */
+TEST(MoEGlobalPipelineMemory, Track70LMHeadShadowAdmittedOnTerminalGPUStageOnly)
+{
+    static constexpr std::array prefill_rows{1, 8, 32, 64};
+    constexpr uint32_t kHidden = 2048;
+    constexpr uint32_t kVocab = 65536;
+    const PlanningGGUFFixture::MoEDimensions dims{
+        .hidden_columns = kHidden,
+        .shared_columns = 256,
+        .top_k = 2,
+    };
+
+    for (const auto head_type : {GGUFTensorType::Q8_0, GGUFTensorType::Q6_K})
+    {
+        PlanningGGUFFixture file(
+            /*moe=*/true, /*mtp=*/true, GGUFTensorType::Q4_0, /*expert_width=*/256,
+            /*gdn_projection=*/std::nullopt, /*attention_heads=*/16,
+            PlanningGGUFFixture::Geometry::Directory, /*main_layers=*/2, /*expert_count=*/8,
+            GGUFTensorType::Q4_0, /*routed_types=*/std::nullopt, dims,
+            /*shared_up_type=*/std::nullopt, /*shared_down_type=*/std::nullopt,
+            kVocab, head_type);
+        PlanningModelSource source(file.path());
+
+        // 1. Multi-rank 2-stage GPU PP (Rank 0 CUDA:0..1 upstream, Rank 1 ROCm:0..1 terminal).
+        auto observed = inventory(2);
+        auto peer = observed.ranks.front();
+        peer.rank = peer.local_rank = 1;
+        peer.cpu.numa_node = 17;
+        std::erase_if(observed.ranks.front().gpus, [](const auto &gpu) { return gpu.type != DeviceType::CUDA; });
+        std::erase_if(peer.gpus, [](const auto &gpu) { return gpu.type != DeviceType::ROCm; });
+        for (auto &gpu : peer.gpus) gpu.numa_node = peer.cpu.numa_node;
+        observed.ranks.push_back(std::move(peer));
+        observed.world_size = 2;
+        observed.buildNodeAggregations();
+
+        auto input = proposal(source, 2, false);
+        input.config.mpi_procs = 2;
+        input.config.max_seq_len = 128;
+        input.config.prefill_max_bucket_size = 64;
+        input.config.moe_routed_prefill.overlay_segment_rows = 64;
+        input.config.domain_definitions.back().owner_rank = 1;
+        input.config.mtp_activation_policy = MTPActivationPolicy::Automatic;
+        input.config.mtp.graph_capacity_draft_tokens = 15;
+        input.config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+
+        ExecutionPlanBuilder builder0, builder1;
+        const auto topo0 = ResolvedRankOrchestration::resolve(input.config, source.metadata(), observed, builder0, 0);
+        const auto topo1 = ResolvedRankOrchestration::resolve(input.config, source.metadata(), observed, builder1, 1);
+
+        auto planning_policy = globalSourcePolicy(topo0, source.loader(), prefill_rows);
+        planning_policy.candidate_rank_budgets = {
+            {RetainedHostServiceBudgetProjection::installed({}), planning_policy.native_context_budgets},
+            {RetainedHostServiceBudgetProjection::installed({}), globalSourcePolicy(topo1, source.loader(), prefill_rows).native_context_budgets},
+        };
+        const auto admitted_global = AdmittedMoEPipelineMemory::admit(
+            topo0, source.metadata(), source.loader(), observed, planning_policy);
+        ASSERT_EQ(admitted_global.candidateRankPlans().size(), 2u);
+        EXPECT_EQ(admitted_global.candidateRankPlans()[0].runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+        EXPECT_EQ(admitted_global.candidateRankPlans()[1].runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt);
+
+        const std::uint8_t cb = (head_type == GGUFTensorType::Q8_0) ? kLMHeadShadowCodebookQ8_0 : kLMHeadShadowCodebookQ6_K;
+        const int vocab_local = static_cast<int>(kVocab / 2);
+        const auto expected_geom = computeLMHeadShadowMemoryGeometry(
+            vocab_local, static_cast<int>(kHidden), cb, false, 0u);
+        ASSERT_TRUE(expected_geom.valid());
+        const auto ws_raw = computeLMHeadShadowWorkspaceBytes(vocab_local);
+        const std::size_t expected_ws_bytes =
+            alignUp256(ws_raw.ub_bytes) + alignUp256(ws_raw.survivor_ids_bytes) +
+            alignUp256(ws_raw.control_bytes) + alignUp256(ws_raw.draft_shortlist_bytes);
+
+        // Rank-local live serving admission on Rank 1 alone must admit CertifiedQ4_0L2Opt
+        // and publish it via publishRuntimeCapacity().
+        const auto rank1_policy = globalSourcePolicy(topo1, source.loader(), prefill_rows);
+        const auto admitted_rank1 = AdmittedMoEPipelineMemory::admit(
+            topo1, source.metadata(), source.loader(), observed, rank1_policy);
+        EXPECT_EQ(admitted_rank1.rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt);
+        RuntimeConfig published_rt;
+        admitted_rank1.publishRuntimeCapacity(published_rt);
+        EXPECT_EQ(published_rt.lm_head_shadow_screen_policy, LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt);
+
+        // Rank-local live serving admission on upstream Rank 0 must remain Standard1Pass.
+        const auto rank0_policy = globalSourcePolicy(topo0, source.loader(), prefill_rows);
+        const auto admitted_rank0 = AdmittedMoEPipelineMemory::admit(
+            topo0, source.metadata(), source.loader(), observed, rank0_policy);
+        EXPECT_EQ(admitted_rank0.rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+
+        // 2. Tight VRAM on terminal GPUs (< shadow + 64 MiB margin) seals Standard1Pass cleanly
+        //    without failing pipeline admission; verify exact byte-for-byte BOM delta.
+        size_t roomy_r1_inc = 0;
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto *bom = admitted_rank1.physicalAdmission()->plan().find({1, DeviceId::rocm(i)});
+            ASSERT_NE(bom, nullptr);
+            roomy_r1_inc = std::max(roomy_r1_inc, bom->incrementalBytes());
+        }
+        const size_t base_r1_bytes = roomy_r1_inc - expected_geom.total_device_bytes - expected_ws_bytes;
+        auto tight_obs = observed;
+        for (auto &gpu : tight_obs.ranks[1].gpus)
+            gpu.memory_bytes = gpu.free_memory_bytes = base_r1_bytes + (32ULL << 20);
+        tight_obs.buildNodeAggregations();
+        const auto tight = AdmittedMoEPipelineMemory::admit(
+            topo1, source.metadata(), source.loader(), tight_obs, rank1_policy);
+        EXPECT_EQ(tight.rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto *r0_global = admitted_global.physicalAdmission()->plan().find({0, DeviceId::cuda(i)});
+            const auto *r0_local = admitted_rank0.physicalAdmission()->plan().find({0, DeviceId::cuda(i)});
+            const auto *r1_global = admitted_global.physicalAdmission()->plan().find({1, DeviceId::rocm(i)});
+            const auto *r1_local = admitted_rank1.physicalAdmission()->plan().find({1, DeviceId::rocm(i)});
+            const auto *r1_tight = tight.physicalAdmission()->plan().find({1, DeviceId::rocm(i)});
+            ASSERT_NE(r0_global, nullptr);
+            ASSERT_NE(r0_local, nullptr);
+            ASSERT_NE(r1_global, nullptr);
+            ASSERT_NE(r1_local, nullptr);
+            ASSERT_NE(r1_tight, nullptr);
+            // Upstream Rank 0 GPUs must have ZERO shadow delta.
+            EXPECT_EQ(r0_global->bytes(PhysicalMemoryOwner::AdditionalModelWeights),
+                      r0_local->bytes(PhysicalMemoryOwner::AdditionalModelWeights));
+            EXPECT_EQ(r0_global->bytes(PhysicalMemoryOwner::ExecutionWorkspace),
+                      r0_local->bytes(PhysicalMemoryOwner::ExecutionWorkspace));
+            // Terminal Rank 1 GPUs must carry exact shadow slab + workspace BOM delta.
+            EXPECT_EQ(r1_local->bytes(PhysicalMemoryOwner::AdditionalModelWeights) -
+                          r1_tight->bytes(PhysicalMemoryOwner::AdditionalModelWeights),
+                      expected_geom.total_device_bytes);
+            EXPECT_EQ(r1_local->bytes(PhysicalMemoryOwner::ExecutionWorkspace) -
+                          r1_tight->bytes(PhysicalMemoryOwner::ExecutionWorkspace),
+                      expected_ws_bytes);
+            EXPECT_EQ(r1_global->bytes(PhysicalMemoryOwner::AdditionalModelWeights),
+                      r1_local->bytes(PhysicalMemoryOwner::AdditionalModelWeights));
+        }
+
+        // 3. Local 2-stage PP (world_size=1, Stage 0 CUDA + Stage 1 ROCm terminal).
+        {
+            auto local_obs = inventory(2);
+            auto local_prop = proposal(source, 2, false);
+            local_prop.config.max_seq_len = 128;
+            local_prop.config.prefill_max_bucket_size = 64;
+            local_prop.config.moe_routed_prefill.overlay_segment_rows = 64;
+            local_prop.config.mtp_activation_policy = MTPActivationPolicy::Automatic;
+            local_prop.config.mtp.graph_capacity_draft_tokens = 15;
+            local_prop.config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+            ExecutionPlanBuilder local_builder;
+            const auto local_topo = ResolvedRankOrchestration::resolve(
+                local_prop.config, source.metadata(), local_obs, local_builder, 0);
+            const auto local_policy = globalSourcePolicy(local_topo, source.loader(), prefill_rows);
+            const auto admitted_local = AdmittedMoEPipelineMemory::admit(
+                local_topo, source.metadata(), source.loader(), local_obs, local_policy);
+            ASSERT_EQ(admitted_local.stages().size(), 2u);
+            EXPECT_EQ(admitted_local.stages()[0].rankPlan().runtime.lm_head_shadow_screen_policy,
+                      LMHeadShadowScreenPolicy::Standard1Pass);
+            EXPECT_EQ(admitted_local.stages()[1].rankPlan().runtime.lm_head_shadow_screen_policy,
+                      LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt);
+            RuntimeConfig local_rt;
+            admitted_local.publishRuntimeCapacity(local_rt);
+            EXPECT_EQ(local_rt.lm_head_shadow_screen_policy, LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt);
+            for (int i = 0; i < 2; ++i)
+            {
+                const auto *s0 = admitted_local.physicalAdmission()->plan().find({0, DeviceId::cuda(i)});
+                const auto *s1 = admitted_local.physicalAdmission()->plan().find({0, DeviceId::rocm(i)});
+                const auto *r0_base = admitted_rank0.physicalAdmission()->plan().find({0, DeviceId::cuda(i)});
+                const auto *r1_tight = tight.physicalAdmission()->plan().find({1, DeviceId::rocm(i)});
+                ASSERT_NE(s0, nullptr);
+                ASSERT_NE(s1, nullptr);
+                EXPECT_EQ(s0->bytes(PhysicalMemoryOwner::AdditionalModelWeights),
+                          r0_base->bytes(PhysicalMemoryOwner::AdditionalModelWeights));
+                EXPECT_EQ(s1->bytes(PhysicalMemoryOwner::AdditionalModelWeights) -
+                              r1_tight->bytes(PhysicalMemoryOwner::AdditionalModelWeights),
+                          expected_geom.total_device_bytes);
+            }
+        }
+    }
+
+    // 4. Ineligible output.weight codebook (Q4_K) cleanly seals Standard1Pass even with ample VRAM.
+    {
+        PlanningGGUFFixture q4k_file(
+            /*moe=*/true, /*mtp=*/true, GGUFTensorType::Q4_0, /*expert_width=*/256,
+            /*gdn_projection=*/std::nullopt, /*attention_heads=*/16,
+            PlanningGGUFFixture::Geometry::Directory, /*main_layers=*/2, /*expert_count=*/8,
+            GGUFTensorType::Q4_0, /*routed_types=*/std::nullopt, dims,
+            /*shared_up_type=*/std::nullopt, /*shared_down_type=*/std::nullopt,
+            kVocab, GGUFTensorType::Q4_K);
+        PlanningModelSource q4k_source(q4k_file.path());
+        auto local_obs = inventory(2);
+        auto local_prop = proposal(q4k_source, 2, false);
+        local_prop.config.max_seq_len = 128;
+        local_prop.config.prefill_max_bucket_size = 64;
+        local_prop.config.moe_routed_prefill.overlay_segment_rows = 64;
+        local_prop.config.mtp_activation_policy = MTPActivationPolicy::Automatic;
+        local_prop.config.mtp.graph_capacity_draft_tokens = 15;
+        local_prop.config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+        ExecutionPlanBuilder local_builder;
+        const auto local_topo = ResolvedRankOrchestration::resolve(
+            local_prop.config, q4k_source.metadata(), local_obs, local_builder, 0);
+        const auto local_policy = globalSourcePolicy(local_topo, q4k_source.loader(), prefill_rows);
+        const auto admitted_q4k = AdmittedMoEPipelineMemory::admit(
+            local_topo, q4k_source.metadata(), q4k_source.loader(), local_obs, local_policy);
+        EXPECT_EQ(admitted_q4k.rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+        EXPECT_EQ(admitted_q4k.stages()[1].rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+    }
+
+    // 5. ROCm wide-TP (>= 4 shards, vocab_local < 96K, e.g. 4xMI50 N_local=62080):
+    //    Q8_0 admits CertifiedQ4_0L2Opt while Q6_K seals Standard1Pass cleanly.
+    {
+        constexpr uint32_t kSwitchVocab = 248320;
+        auto runTp4Terminal = [&](GGUFTensorType head_type) {
+            PlanningGGUFFixture f(
+                /*moe=*/true, /*mtp=*/true, GGUFTensorType::Q4_0, /*expert_width=*/256,
+                /*gdn_projection=*/std::nullopt, /*attention_heads=*/16,
+                PlanningGGUFFixture::Geometry::Directory, /*main_layers=*/2, /*expert_count=*/8,
+                GGUFTensorType::Q4_0, /*routed_types=*/std::nullopt, dims,
+                /*shared_up_type=*/std::nullopt, /*shared_down_type=*/std::nullopt,
+                kSwitchVocab, head_type);
+            PlanningModelSource src(f.path());
+            auto obs = inventory(4);
+            auto prop = proposal(src, 4, false);
+            prop.config.max_seq_len = 128;
+            prop.config.prefill_max_bucket_size = 64;
+            prop.config.moe_routed_prefill.overlay_segment_rows = 64;
+            prop.config.mtp_activation_policy = MTPActivationPolicy::Automatic;
+            prop.config.mtp.graph_capacity_draft_tokens = 15;
+            prop.config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+            ExecutionPlanBuilder b;
+            const auto topo = ResolvedRankOrchestration::resolve(prop.config, src.metadata(), obs, b, 0);
+            const auto pol = globalSourcePolicy(topo, src.loader(), prefill_rows);
+            return AdmittedMoEPipelineMemory::admit(topo, src.metadata(), src.loader(), obs, pol);
+        };
+        const auto tp4_q8 = runTp4Terminal(GGUFTensorType::Q8_0);
+        EXPECT_EQ(tp4_q8.stages()[0].rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+        EXPECT_EQ(tp4_q8.stages()[1].rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt);
+        EXPECT_EQ(tp4_q8.rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt);
+
+        const auto tp4_q6 = runTp4Terminal(GGUFTensorType::Q6_K);
+        EXPECT_EQ(tp4_q6.stages()[0].rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+        EXPECT_EQ(tp4_q6.stages()[1].rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+        EXPECT_EQ(tp4_q6.rankPlan().runtime.lm_head_shadow_screen_policy,
+                  LMHeadShadowScreenPolicy::Standard1Pass);
+    }
 }
 #endif // defined(HAVE_CUDA) || defined(HAVE_ROCM)
 
