@@ -1,24 +1,31 @@
 /**
  * @file ROCmMappedFollowerMoEBody.hip.inc
- * @brief Single-kernel 128-thread (up to 6 CTAs/CU = 324 CTAs = 12 waves/CU on gfx906)
- *        resident ROCm mapped-overlay follower megakernel body for M=1 decode.
+ * @brief Single-kernel V4.6 resident ROCm mapped-overlay follower megakernel body for M=1 decode.
  *
  * Included by ROCmMappedFollowerMoEShard0.hip and ROCmMappedFollowerMoEShard1.hip
- * (and protocol helpers shared with ROCmMappedFollowerMoEGroupedBody.hip.inc).
+ * (and protocol/quantization helpers shared with ROCmMappedFollowerMoEGroupedBody.hip.inc).
  *
- * Architectural highlights:
- *   - Compact static templated LDS (~6 KB for Q4/Q5/Q8/IQ1_S -> 6 CTAs/CU = 324 CTAs,
- *     down from 44.8 KB / 54 CTAs), slashing empty-layer and low-expert latency.
- *   - Phase 0 overlaps Wave 0 metadata burst + validation + bank acquisition with
- *     Wave 1 coalesced float4 PCIe hidden read -> L2 SoA Q8 quantization.
- *   - Phase 1 uses 100% coalesced 16-col x 4-K-quarter Gate+Up (40 claims/expert:
- *     all 54 CUs saturated at le>=2, 40 CUs even at le=1), LDS-resident hidden Q8,
- *     hoisted SuperblockCoded(0x80), GFX9 aux=2 SLC 2-in-flight streaming, LDS IQ/Q6_K
- *     LUTs, and exact ordered_k_partitions=16 0-ULP branchless SwiGLU.
- *   - Phase 2 uses 100% coalesced 32-col x 4-subwarp Down (80 claims/expert: all 54 CUs
- *     saturated even at le=1), per-CTA cached expert-only SwiGLU->Q8 quantization,
- *     2-in-flight SLC hoisted-superblock streaming, exact 0-ULP RN fold, and 128B
- *     coalesced float4 nontemporal PCIe stores.
+ * Architectural highlights (V4.6, strictly 0-ULP across all 19 codebooks & gfx906/gfx1100):
+ *   - Phase 0 overlaps Wave 0 dispatch acquire with Wave 3 HBM2 grant (128B) + runtime bank
+ *     resolution, then fires a true 3-wave parallel 1-RTT PCIe metadata burst (Wave 0 desc/offsets/
+ *     row_id, Wave 1 experts/slots, Wave 2 weights/compact), waking CTAs 1..p0b_ctas the instant
+ *     `live_rows` arrives so PCIe hidden->SoA Q8 overlaps 100% with bitwise `&` validation,
+ *     parallel `l32 < le` route validation + `local_compute_mask` filtering, and grant update.
+ *   - 1-full-barrier + producer-only protocol inside existing 64B `barrier_state[0..15]`
+ *     (words[0] = Sync 0 shared cleanly with Grouped; words[6..9] = M=1-dedicated Sync 1,
+ *     Sync 2, layer_gen, p0b_go_gen — never aliased by Grouped's words[0,2,4,10,12]).
+ *     Idle CTAs exit immediately after Sync 0; non-zero P2 CTAs exit fire-and-forget at Sync 2.
+ *   - Deferred PCIe `return_descriptor` (80B) write issued by Block 0 at P2 start so Sync 0
+ *     never stalls on a PCIe write ACK and P3 is stripped to `__threadfence_system()` +
+ *     `storeSystemRelaxed64` (followed by telemetry after CUDA unblocks).
+ *   - Zero-LUT Q6_K (`fastDecodeQ6Word`) moves Q6_K/Q8_0 onto 512t (2 CTAs/CU, V<=64).
+ *   - Runtime-adaptive 1-wave-round compute:
+ *       * P1: 16c x 16q (5 K-blks/thr) at low `le` (1 CTA/CU) -> 32c x 8q direct DPP SoA Q8
+ *             at `le >= 2` (eliminating P2 quantization completely), coalesced `hq8` load,
+ *             and reordered 2-in-flight SLC weight prefetch (`wm` L2-cached).
+ *       * P2: 32c x 16q (2 K-blks/thr) at `le = 1`, 64c x 8q / 128c x 4q at `le >= 2`
+ *             with GFX9 DPP+1-bpermute quantization (14->2 `ds_bpermute`s) and coalesced 128B
+ *             nontemporal PCIe stores.
  */
 #pragma once
 
@@ -126,22 +133,39 @@ namespace llaminar2::rocm::mapped_follower_moe
         status->state = moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Aborted);
     }
 
-    /** @brief Validate local active grant state (already admitted by Stage 0 grant kernel). */
+    /** @brief Branchless bitwise validation of an already-loaded grant snapshot (zero serialized loads). */
+    __device__ __forceinline__ bool m1GrantActiveSnap(
+        const MoEOverlayActivationEpochControl *control,
+        const MoEOverlayActivationDeviceEpochGrant *grant_ptr,
+        const MoEOverlayActivationDeviceEpochGrant &g,
+        std::uint32_t stage_ordinal,
+        std::int32_t physical_rows) noexcept
+    {
+        return (control != nullptr) &
+               (grant_ptr != nullptr) &
+               (physical_rows > 0) &
+               ((g.digest.low != 0u) | (g.digest.high != 0u)) &
+               (g.generation != 0u) &
+               (g.placement_epoch != 0u) &
+               (g.stage_count > stage_ordinal) &
+               (g.physical_rows == physical_rows) &
+               (g.endpoint == moe_activation_packet_device::raw(MoEOverlayActivationEndpoint::Follower)) &
+               (g.graph_role != MoEOverlayInferenceGraphRole::None) &
+               (g.state == moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Active)) &
+               (g.code == moe_activation_packet_device::raw(MoEOverlayActivationStatusCode::Success));
+    }
+
+    /** @brief Validate local active grant state in one burst (shared by M=1 and Grouped). */
     __device__ __forceinline__ bool followerGrantActive(
         const MoEOverlayActivationEpochControl *control,
         const MoEOverlayActivationDeviceEpochGrant *grant,
         std::uint32_t stage_ordinal,
         std::int32_t physical_rows) noexcept
     {
-        return control && grant && physical_rows > 0 &&
-               grant->digest.valid() && grant->generation != 0u &&
-               grant->placement_epoch != 0u &&
-               grant->stage_count > stage_ordinal &&
-               grant->physical_rows == physical_rows &&
-               grant->endpoint == moe_activation_packet_device::raw(MoEOverlayActivationEndpoint::Follower) &&
-               grant->graph_role != MoEOverlayInferenceGraphRole::None &&
-               grant->state == moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Active) &&
-               grant->code == moe_activation_packet_device::raw(MoEOverlayActivationStatusCode::Success);
+        if (!control || !grant || physical_rows <= 0)
+            return false;
+        const MoEOverlayActivationDeviceEpochGrant g = *grant;
+        return m1GrantActiveSnap(control, grant, g, stage_ordinal, physical_rows);
     }
 
     /** @brief Transient Phase-0 LDS staging for single-row PCIe metadata burst. */
@@ -161,140 +185,22 @@ namespace llaminar2::rocm::mapped_follower_moe
     };
     static_assert(sizeof(Phase0BurstLds) <= 512u);
 
-    /** @brief Protocol-exact single-row dispatch validation consuming the parallel LDS PCIe burst. */
-    __device__ __forceinline__ void followerValidateDispatchFromBurst(
-        const MoEOverlayActivationDispatchConsumeLaunch &launch,
-        const Phase0BurstLds *burst) noexcept
+    /** @brief Extended Phase-0 LDS holding burst + preloaded 128B grant + resolved runtime bank. */
+    struct alignas(16) Phase0V4Lds
     {
-        *launch.active_row_count_device = 0;
-        auto *control = const_cast<MoEOverlayActivationEpochControl *>(launch.control);
-        constexpr auto endpoint = MoEOverlayActivationEndpoint::Follower;
-        constexpr auto operation = MoEOverlayActivationOperation::ConsumeDispatch;
-        if (!followerGrantActive(control, launch.grant, launch.stage_ordinal, launch.physical_rows))
-        {
-            followerPublishFailureGranted(
-                control, launch.grant, operation, MoEOverlayActivationStatusCode::InvalidControl,
-                launch.stage_ordinal, launch.model_layer_index, 0u);
-            return;
-        }
-        const std::int32_t expected_previous =
-            launch.stage_ordinal == 0u ? -1 : static_cast<std::int32_t>(launch.stage_ordinal - 1u);
-        if (launch.grant->last_consumed_stage != expected_previous)
-        {
-            followerPublishFailureGranted(
-                control, launch.grant, operation, MoEOverlayActivationStatusCode::OutOfOrder,
-                launch.stage_ordinal, launch.model_layer_index, 0u);
-            return;
-        }
-        const std::uint64_t timeline = moeOverlayActivationLeasedTimelineValue(
-            moeOverlayActivationBufferVisit(launch.stage_ordinal));
-        const std::uint32_t bank = moeOverlayActivationBufferIndex(launch.stage_ordinal);
-        std::uint64_t dispatch_timeline = burst->dispatch_timeline;
-        if (dispatch_timeline < timeline)
-        {
-            dispatch_timeline =
-                moe_activation_packet_device::acquireGrantedDispatchPublication(control, bank, timeline);
-        }
-        if (dispatch_timeline == kMoEOverlayActivationAbortTimeline)
-        {
-            followerPublishFailureGranted(
-                control, launch.grant, operation, MoEOverlayActivationStatusCode::PeerAborted,
-                launch.stage_ordinal, launch.model_layer_index, dispatch_timeline);
-            return;
-        }
-        std::uint64_t desc_tmp[Phase0BurstLds::kDescWords];
-#pragma unroll
-        for (unsigned w = 0u; w < Phase0BurstLds::kDescWords; ++w)
-            desc_tmp[w] = burst->desc_words[w];
-        MoEOverlayActivationPayloadDescriptor descriptor{};
-        __builtin_memcpy(&descriptor, desc_tmp, sizeof(descriptor));
-
-        bool valid = dispatch_timeline == timeline &&
-                     moe_activation_packet_device::validDescriptor(
-                         descriptor, *launch.grant, launch.stage_ordinal, launch.model_layer_index, timeline) &&
-                     descriptor.live_rows <= static_cast<std::uint64_t>(launch.physical_rows) &&
-                     descriptor.live_rows <= launch.packet.row_capacity &&
-                     descriptor.live_rows <= 1u &&
-                     descriptor.live_entries <= launch.packet.entry_capacity &&
-                     descriptor.live_entries <= 16u &&
-                     descriptor.live_entries <= descriptor.live_rows * static_cast<std::uint64_t>(launch.packet.top_k) &&
-                     descriptor.payload_bytes == moeOverlayDispatchPayloadBytes(
-                         descriptor.live_rows, descriptor.live_entries,
-                         static_cast<std::uint32_t>(launch.packet.d_model));
-        std::int32_t prior_offset = 0;
-        if (valid && burst->entry_offsets[0] != 0)
-            valid = false;
-        if (valid && descriptor.live_rows == 1u)
-        {
-            const std::int32_t row_id = burst->row_id0;
-            const std::int32_t begin = burst->entry_offsets[0];
-            const std::int32_t end = burst->entry_offsets[1];
-            if (row_id < 0 || row_id >= launch.physical_rows ||
-                begin != 0 || end <= 0 || end > launch.packet.top_k ||
-                end > static_cast<std::int32_t>(descriptor.live_entries))
-            {
-                valid = false;
-            }
-            else
-            {
-                std::int32_t prior_original_slot = row_id * launch.packet.top_k - 1;
-                for (std::int32_t entry = 0; entry < end; ++entry)
-                {
-                    const std::int32_t original_slot = burst->original_slots[entry];
-                    const std::int32_t compact_slot = burst->compact_slots[entry];
-                    const std::int32_t original_row = original_slot >= 0 ? original_slot / launch.packet.top_k : -1;
-                    const std::int32_t original_route = original_slot >= 0 ? original_slot % launch.packet.top_k : -1;
-                    if (burst->expert_ids[entry] < 0 ||
-                        !isfinite(burst->route_weights[entry]) ||
-                        original_row != row_id || original_route < 0 || original_route >= launch.packet.top_k ||
-                        original_slot <= prior_original_slot || compact_slot != entry)
-                    {
-                        valid = false;
-                        break;
-                    }
-                    prior_original_slot = original_slot;
-                }
-                prior_offset = end;
-            }
-        }
-        if (valid && prior_offset != static_cast<std::int32_t>(descriptor.live_entries))
-            valid = false;
-        if (!valid)
-        {
-            std::uint32_t diag = 0u;
-            if (dispatch_timeline != timeline) diag |= (1u << 0);
-            if (!moe_activation_packet_device::sameDigest(descriptor.digest, launch.grant->digest)) diag |= (1u << 1);
-            if (descriptor.timeline != timeline) diag |= (1u << 2);
-            if (descriptor.placement_epoch != launch.grant->placement_epoch) diag |= (1u << 3);
-            if (descriptor.stage_ordinal != launch.stage_ordinal) diag |= (1u << 4);
-            if (descriptor.model_layer_index != launch.model_layer_index) diag |= (1u << 5);
-            if (descriptor.live_rows > 1u || descriptor.live_entries > 16u) diag |= (1u << 6);
-            if (descriptor.payload_bytes != moeOverlayDispatchPayloadBytes(
-                    descriptor.live_rows, descriptor.live_entries,
-                    static_cast<std::uint32_t>(launch.packet.d_model))) diag |= (1u << 7);
-            if (burst->entry_offsets[0] != 0) diag |= (1u << 8);
-            if (prior_offset != static_cast<std::int32_t>(descriptor.live_entries)) diag |= (1u << 9);
-            followerPublishFailureGranted(
-                control, launch.grant, operation, MoEOverlayActivationStatusCode::PayloadMismatch,
-                launch.stage_ordinal, launch.model_layer_index, dispatch_timeline,
-                diag, static_cast<std::uint32_t>(descriptor.timeline));
-            return;
-        }
-        *launch.active_row_count_device = static_cast<std::int32_t>(descriptor.live_rows);
-        launch.grant->live_rows = static_cast<std::uint32_t>(descriptor.live_rows);
-        launch.grant->live_entries = static_cast<std::uint32_t>(descriptor.live_entries);
-        launch.grant->single_row_id = descriptor.live_rows == 1u ? burst->row_id0 : -1;
-        if (descriptor.live_rows == 1u && descriptor.live_entries > 0u)
-        {
-            moe_activation_packet_device::publishSuccess(
-                control, launch.grant, endpoint, operation, launch.stage_ordinal, launch.model_layer_index,
-                timeline, /*consumed=*/true, /*published=*/false);
-        }
-        else
-        {
-            launch.grant->last_consumed_stage = static_cast<std::int32_t>(launch.stage_ordinal);
-        }
-    }
+        Phase0BurstLds burst;                                                                    // 512 B
+        alignas(16) uint4 grant_raw[sizeof(MoEOverlayActivationDeviceEpochGrant) / sizeof(uint4)]; // 128 B
+        const DeviceMoEExpertDescriptorView *experts_table;
+        const std::uint8_t *local_compute_mask;
+        std::uint64_t *h_sel;
+        std::uint64_t *h_loc;
+        std::uint32_t bank_experts;
+        std::uint32_t rt_ok;
+        std::uint32_t hdr_valid; // 0 = OK, non-zero = raw MoEOverlayActivationStatusCode
+        std::uint32_t le;
+        std::int32_t row_id0;
+        std::uint32_t ret_write_ready;
+    };
 
     /** @brief Protocol-exact return metadata pack using the already-acquired follower grant. */
     __device__ __forceinline__ void followerPackReturnMetadataGranted(
@@ -350,118 +256,6 @@ namespace llaminar2::rocm::mapped_follower_moe
             descriptor.payload_bytes, descriptor.live_rows, descriptor.live_entries);
     }
 
-    /** @brief Acquire validated complete-expert execution bank and update follower histograms. */
-    __device__ __forceinline__ void followerAcquireBankAndFilterRoutes(
-        MappedFollowerScratchHeader *hdr,
-        DeviceMoELayerRuntimeView *runtime,
-        unsigned expected_experts,
-        bool observe_histogram)
-    {
-        if (__builtin_expect(!runtime, 0))
-            __builtin_trap();
-        const auto *rt = asGlobal(runtime);
-        const std::uint32_t active_bank = rt->active_bank;
-        const std::uint32_t active_epoch = rt->active_epoch;
-        const std::uint32_t rt_experts = rt->expert_count;
-        const std::uint32_t llep_transient = rt->current_batch_llep_transient_bank_active;
-        const auto *ticket = rt->overlay_epoch_ticket;
-        const auto *overlay_banks = rt->overlay_placement_banks;
-        auto *hist_banks = rt->runtime_histogram_banks;
-        const std::uint32_t *hist_active = rt->runtime_histogram_active_bank;
-
-        if (__builtin_expect(active_epoch == 0u || rt_experts != expected_experts || llep_transient != 0u, 0))
-            __builtin_trap();
-
-        std::uint32_t bank_idx = active_bank;
-        const DeviceMoEPlacementBankView *banks_ptr = overlay_banks ? overlay_banks : runtime->banks;
-        std::uint64_t expected_bank_epoch = 0u;
-        if (ticket)
-        {
-            const auto *gt = asGlobal(ticket);
-            const std::uint64_t t_epoch = gt->epoch;
-            const std::uint64_t t_selector = gt->selector;
-            const std::uint32_t t_bank = static_cast<std::uint32_t>(t_selector & 1u);
-            const std::uint64_t t_gen = t_selector >> 1u;
-            if (__builtin_expect(t_epoch == 0u || t_gen == 0u || t_bank > 1u || !banks_ptr, 0))
-                __builtin_trap();
-            bank_idx = t_bank;
-            expected_bank_epoch = t_epoch;
-        }
-        else if (__builtin_expect(bank_idx > 1u || !banks_ptr, 0))
-        {
-            __builtin_trap();
-        }
-
-        const auto *bank_g = asGlobal(banks_ptr + bank_idx);
-        const std::uint32_t bank_epoch = bank_g->epoch;
-        const std::uint32_t bank_experts = bank_g->expert_count;
-        if (__builtin_expect(
-                bank_experts != expected_experts ||
-                    (expected_bank_epoch != 0u && std::uint64_t(bank_epoch) != expected_bank_epoch),
-                0))
-        {
-            __builtin_trap();
-        }
-
-        std::uint64_t *h_sel = runtime->decode_histogram;
-        std::uint64_t *h_loc = runtime->decode_local_histogram;
-        if (hist_banks || hist_active)
-        {
-            if (__builtin_expect(!hist_banks || !hist_active, 0))
-                __builtin_trap();
-            const std::uint32_t state = *asGlobal(hist_active);
-            if (__builtin_expect(!llaminar2::moe_runtime_abi::validHistogramWriterState(state), 0))
-                __builtin_trap();
-            if ((state & llaminar2::moe_runtime_abi::kHistogramWriterQuarantineBit) != 0u)
-            {
-                h_sel = nullptr;
-                h_loc = nullptr;
-            }
-            else
-            {
-                auto &writer = asGlobal(hist_banks)[state & llaminar2::moe_runtime_abi::kHistogramWriterBankMask];
-                h_sel = writer.selected[0];
-                h_loc = writer.local[0];
-            }
-        }
-
-        const auto *experts_table = bank_g->experts;
-        const auto *local_mask = bank_g->local_compute_mask;
-        hdr->experts_table = experts_table;
-        hdr->local_compute_mask = local_mask;
-        hdr->expert_count = bank_experts;
-
-        const unsigned le = hdr->live_entries;
-        std::uint32_t local_live = 0u;
-#pragma unroll 1
-        for (unsigned i = 0u; i < le; ++i)
-        {
-            const int eid = hdr->experts[i];
-            const bool is_local = (eid >= 0 && static_cast<unsigned>(eid) < bank_experts &&
-                                   globalWeight<std::uint8_t>(local_mask + eid) != 0u);
-            if (is_local)
-            {
-                ++local_live;
-                if (observe_histogram)
-                {
-                    if (h_sel)
-                        __hip_atomic_fetch_add(
-                            asGlobal(reinterpret_cast<unsigned long long *>(h_sel + eid)),
-                            1ULL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                    if (h_loc)
-                        __hip_atomic_fetch_add(
-                            asGlobal(reinterpret_cast<unsigned long long *>(h_loc + eid)),
-                            1ULL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                }
-            }
-            else
-            {
-                hdr->experts[i] = -1;
-            }
-        }
-        hdr->local_live_count = local_live;
-    }
-
     /** @brief Extract `(gate_cb, down_cb, allow_expanded)` from physical execution masks. */
     inline bool decodeFollowerKey(
         std::uint32_t gate_mask,
@@ -479,11 +273,129 @@ namespace llaminar2::rocm::mapped_follower_moe
     }
 
     // =========================================================================
-    // Tight per-codebook static LDS for M=1 (128 thr -> 4..6 CTAs/CU!)
+    // M=1-dedicated producer-only barrier & generation helpers (barrier_state[6..9])
+    //   Grouped (FastWeightedGridBarrier) ONLY touches words[0,2,4,10,12];
+    //   M=1 uses words[0] (Sync 0, compatible multiple-of-65536 invariant) and
+    //   dedicated words[6]=Sync1, words[7]=Sync2, words[8]=layer_gen, words[9]=p0b_go.
+    // =========================================================================
+    __device__ __forceinline__ std::uint32_t m1LoadBarrierWord(const std::uint32_t *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        std::uint32_t val = 0u;
+        const std::uint32_t *p = readfirstlanePtr(ptr);
+        asm volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                     : "=&s"(val) : "s"(p) : "memory");
+        return val;
+#else
+        return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#endif
+    }
+
+    __device__ __forceinline__ void m1LoadBarrierEpochs3(
+        const std::uint32_t *bar_words,
+        std::uint32_t &w6,
+        std::uint32_t &w7,
+        std::uint32_t &w8) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        const std::uint32_t *p = readfirstlanePtr(bar_words);
+        asm volatile(
+            "s_load_dword %0, %3, 0x18 glc\n\t"
+            "s_load_dword %1, %3, 0x1c glc\n\t"
+            "s_load_dword %2, %3, 0x20 glc\n\t"
+            "s_waitcnt lgkmcnt(0)"
+            : "=&s"(w6), "=&s"(w7), "=&s"(w8) : "s"(p) : "memory");
+#else
+        w6 = __hip_atomic_load(bar_words + 6u, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        w7 = __hip_atomic_load(bar_words + 7u, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        w8 = __hip_atomic_load(bar_words + 8u, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#endif
+    }
+
+    __device__ __forceinline__ void m1StoreBarrierWord(std::uint32_t *ptr, std::uint32_t val) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+        __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#endif
+    }
+
+    __device__ __forceinline__ void m1BarrierArriveWeighted(
+        std::uint32_t *counter,
+        unsigned bid,
+        unsigned members,
+        bool drain_vm) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        if (drain_vm) asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        else          asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+        if (__builtin_amdgcn_readfirstlane(threadIdx.x) < 64u)
+        {
+            const unsigned m = __builtin_amdgcn_readfirstlane(members);
+            const unsigned b0 = __builtin_amdgcn_readfirstlane(bid);
+            unsigned old = __builtin_amdgcn_readfirstlane(
+                (b0 == 0u) ? (FastWeightedGridBarrier::kStride - m + 1u) : 1u);
+            auto *c = const_cast<std::uint32_t *>(readfirstlanePtr(counter));
+            asm volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                         : "+&s"(old) : "s"(c) : "memory");
+        }
+#else
+        (void)drain_vm;
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __syncthreads();
+        if (threadIdx.x == 0u)
+        {
+            const unsigned inc = (bid == 0u) ? (FastWeightedGridBarrier::kStride - members + 1u) : 1u;
+            __hip_atomic_fetch_add(counter, inc, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+#endif
+    }
+
+    __device__ __forceinline__ void m1BarrierWaitEpoch(
+        const std::uint32_t *counter,
+        std::uint32_t before_epoch,
+        bool invalidate_l1,
+        bool join_workgroup) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        if (__builtin_amdgcn_readfirstlane(threadIdx.x) < 64u)
+        {
+            const std::uint32_t *c = readfirstlanePtr(counter);
+            const std::uint32_t be = __builtin_amdgcn_readfirstlane(before_epoch);
+            while (true)
+            {
+                unsigned cur = 0u;
+                asm volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                             : "=&s"(cur) : "s"(c) : "memory");
+                if ((cur & ~FastWeightedGridBarrier::kMask) != be) break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+            if (invalidate_l1)
+                asm volatile("buffer_wbinvl1_vol" ::: "memory");
+        }
+        if (join_workgroup)
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+#else
+        (void)invalidate_l1;
+        if (threadIdx.x == 0u)
+        {
+            while ((__hip_atomic_load(counter, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) &
+                    ~FastWeightedGridBarrier::kMask) == before_epoch)
+                __builtin_amdgcn_s_sleep(1);
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        }
+        if (join_workgroup)
+            __syncthreads();
+#endif
+    }
+
+    // =========================================================================
+    // Tight per-codebook static LDS for M=1 (Q6_K uses zero-LUT fastDecodeQ6Word!)
     // =========================================================================
     template <std::uint8_t GateCB, std::uint8_t UpCB>
     struct M1GuLutStorage { std::uint32_t dummy[1]; };
-    template <> struct M1GuLutStorage<8u, 8u>   { alignas(16) std::uint32_t iq3[256]; };
     template <> struct M1GuLutStorage<12u, 12u> { alignas(16) std::uint32_t iq3[256]; };
     template <> struct M1GuLutStorage<11u, 11u> { alignas(16) std::uint32_t iq3[512]; };
     template <> struct M1GuLutStorage<15u, 15u> { alignas(16) uint2 iq2[256]; };
@@ -497,23 +409,33 @@ namespace llaminar2::rocm::mapped_follower_moe
 
     template <std::uint8_t DownCB>
     struct M1DnLutStorage { std::uint32_t dummy[1]; };
-    template <> struct M1DnLutStorage<8u>  { alignas(16) std::uint32_t iq3[256]; };
     template <> struct M1DnLutStorage<12u> { alignas(16) std::uint32_t iq3[256]; };
     template <> struct M1DnLutStorage<11u> { alignas(16) std::uint32_t iq3[512]; };
     template <> struct M1DnLutStorage<15u> { alignas(16) uint2 iq2[256]; };
     template <> struct M1DnLutStorage<14u> { alignas(16) uint2 iq2[512]; };
     template <> struct M1DnLutStorage<13u> { alignas(16) uint2 iq2[1024]; };
 
-    /** @brief Return whether `(GateCB, DownCB, UpCB)` uses the 512-thread `32c x 8q` + `128c x 4q` M=1 path. */
+    /** @brief Return whether `(GateCB, DownCB, UpCB)` uses the 512-thread adaptive M=1 path.
+     *
+     * Strictly admits pairs whose compiled gfx906 VGPR count is <= 64 so every 512-thread
+     * specialization maintains 2 resident CTAs/CU (grid=108 on MI50). Higher-VGPR down
+     * codebooks (e.g. Q6_K/Q5_0/IQ2_XS/MXFP4) stay on 256t where 3 CTAs/CU (grid=162,
+     * 12 waves/CU) outperforms 512t at 1 CTA/CU (8 waves/CU).
+     */
     constexpr bool kM1UseWideBlock512(
         std::uint8_t gate_cb, std::uint8_t down_cb, std::uint8_t up_cb) noexcept
     {
-        auto is_low_vgpr = [](std::uint8_t cb) noexcept {
-            return cb == 0u || cb == 4u || cb == 5u || cb == 6u || cb == 7u ||
-                   cb == 13u || cb == 14u || cb == 15u || cb == 16u || cb == 19u ||
-                   cb == 25u || cb == 26u;
+        auto is_low_vgpr_gate = [](std::uint8_t cb) noexcept {
+            return cb == 0u || cb == 4u || cb == 5u || cb == 7u ||
+                   cb == 8u || cb == 13u || cb == 14u || cb == 15u ||
+                   cb == 16u || cb == 19u || cb == 26u;
         };
-        return (gate_cb == up_cb) && is_low_vgpr(gate_cb) && is_low_vgpr(down_cb);
+        auto is_low_vgpr_down = [](std::uint8_t cb) noexcept {
+            return cb == 0u || cb == 4u || cb == 5u || cb == 7u ||
+                   cb == 13u || cb == 15u || cb == 16u || cb == 19u ||
+                   cb == 26u;
+        };
+        return (gate_cb == up_cb) && is_low_vgpr_gate(gate_cb) && is_low_vgpr_down(down_cb);
     }
 
     template <std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t UpCB>
@@ -525,24 +447,26 @@ namespace llaminar2::rocm::mapped_follower_moe
     {
         static constexpr unsigned kBlockThreads = kM1BlockThreads<GateCB, DownCB, UpCB>;
         static constexpr unsigned kSubwarps = kBlockThreads >> 5u;
-        static constexpr unsigned kDnTileCols = (kBlockThreads == 512u) ? 128u : 64u;
-        MappedFollowerScratchHeader header; // 256 B
+        static constexpr unsigned kMaxDnCols = (kBlockThreads == 512u) ? 128u : 64u;
+        MappedFollowerScratchHeader header;                                   // 256 B
+        std::uint32_t sync_epochs[4];                                         // [0]=next_gen, [1]=s1, [2]=s2, [3]=p0b
+        alignas(16) std::uint64_t ret_desc_words[Phase0BurstLds::kDescWords]; // 80 B (Block 0 P2 hoisted PCIe write)
         union alignas(16)
         {
-            Phase0BurstLds burst;                  // 512 B
+            Phase0V4Lds p0;                        // ~704 B
             alignas(16) float fbuf[kSubwarps][32]; // 1,024 B (256t) or 2,048 B (512t)
             struct
             {
-                alignas(16) int4 h_q8[kM1CachedHBlocks][2]; // 3,072 B (H <= 3072 100% LDS-resident!)
+                alignas(16) int4 h_q8[kM1CachedHBlocks][2]; // 3,072 B (H <= 3072 100% LDS-resident)
                 alignas(16) float2 h_meta[kM1CachedHBlocks]; // 768 B (scale, sum_f32)
-                alignas(16) float part[2][16][32];           // 4,096 B (Gate & Up exact 16-part x 32-col fold)
+                alignas(16) float part[2][16][32];           // 4,096 B (supports BOTH 16c & 32c adaptive P1)
                 M1GuLutStorage<GateCB, UpCB> lut;
             } p1;
             struct
             {
-                alignas(16) int4 f_q8[kM1CachedFBlocks][2]; // 2,048 B (F <= 2048 100% LDS-resident!)
+                alignas(16) int4 f_q8[kM1CachedFBlocks][2]; // 2,048 B (F <= 2048 100% LDS-resident)
                 alignas(16) float2 f_meta[kM1CachedFBlocks]; // 512 B (scale, sum_f32)
-                alignas(16) float part[16][kDnTileCols];     // 4,096 B (64c) or 8,192 B (128c)
+                alignas(16) float part[16][kMaxDnCols];      // 4,096 B (256t) or 8,192 B (512t)
                 M1DnLutStorage<DownCB> lut;
             } p2;
             struct
@@ -558,13 +482,35 @@ namespace llaminar2::rocm::mapped_follower_moe
     };
 
     // =========================================================================
-    // M=1 exact 0-ULP subwarp Q8 quantize, branchless SwiGLU, and single-row dot
+    // M=1 exact 0-ULP subwarp Q8 quantize (GFX9 DPP+1-bpermute: 14->2 bpermutes),
+    // branchless SwiGLU, and single-row dot
     // =========================================================================
     template <int Offset>
     __device__ __forceinline__ float m1XorF32(float v) noexcept { return __shfl_xor(v, Offset, 32); }
 
     template <int Offset>
     __device__ __forceinline__ std::int32_t m1XorI32(std::int32_t v) noexcept { return __shfl_xor(v, Offset, 32); }
+
+    template <int Ctrl>
+    __device__ __forceinline__ float m1DppF32(float v) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        return __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), Ctrl, 0xF, 0xF, true));
+#else
+        return v;
+#endif
+    }
+
+    template <int Ctrl>
+    __device__ __forceinline__ std::int32_t m1DppI32(std::int32_t v) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        return static_cast<std::int32_t>(
+            __builtin_amdgcn_mov_dpp(static_cast<std::uint32_t>(v), Ctrl, 0xF, 0xF, true));
+#else
+        return v;
+#endif
+    }
 
     __device__ __forceinline__ void m1Quantize32ToSoA(
         float val,
@@ -574,15 +520,36 @@ namespace llaminar2::rocm::mapped_follower_moe
         std::int32_t *__restrict__ dst_sm) noexcept
     {
         float amax = device_q8_activation_contract::maximumAbsoluteValue(val, 0.0f);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        // GFX9 DPP: quad_perm[1,0,3,2](0xB1), [2,3,0,1](0x4E), row_half_mirror(0x141), row_mirror(0x140).
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1DppF32<0xB1>(amax));
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1DppF32<0x4E>(amax));
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1DppF32<0x141>(amax));
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1DppF32<0x140>(amax));
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<16>(amax));
+#else
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<16>(amax));
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<8>(amax));
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<4>(amax));
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<2>(amax));
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<1>(amax));
+#endif
         const float sc = device_q8_activation_contract::scale(amax);
         const float inv_s = device_fp32_contract::reciprocalPositive(sc);
         const std::int32_t q = device_q8_activation_contract::quantizePreparedInverse(val, inv_s);
         std::int32_t s = q;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        s += m1DppI32<0xB1>(s);
+        s += m1DppI32<0x4E>(s);
+        s += m1DppI32<0x141>(s);
+        s += m1DppI32<0x140>(s);
+        s += m1XorI32<16>(s);
+        const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(q));
+        const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
+        const std::uint32_t b1 = static_cast<std::uint32_t>(m1DppI32<0xB1>(qi));
+        const std::uint32_t b2 = static_cast<std::uint32_t>(m1DppI32<0x4E>(qi));
+        const std::uint32_t b3 = static_cast<std::uint32_t>(m1DppI32<0x1B>(qi));
+#else
         s += m1XorI32<16>(s); s += m1XorI32<8>(s); s += m1XorI32<4>(s);
         s += m1XorI32<2>(s);  s += m1XorI32<1>(s);
         const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(q));
@@ -590,6 +557,7 @@ namespace llaminar2::rocm::mapped_follower_moe
         const std::uint32_t b1 = static_cast<std::uint32_t>(m1XorI32<1>(qi));
         const std::uint32_t b2 = static_cast<std::uint32_t>(m1XorI32<2>(qi));
         const std::uint32_t b3 = static_cast<std::uint32_t>(m1XorI32<3>(qi));
+#endif
         if ((l32 & 3u) == 0u)
         {
             *reinterpret_cast<std::uint32_t *>(dst_q8 + l32) =
@@ -609,15 +577,35 @@ namespace llaminar2::rocm::mapped_follower_moe
         float2 *dst_meta) noexcept
     {
         float amax = device_q8_activation_contract::maximumAbsoluteValue(val, 0.0f);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1DppF32<0xB1>(amax));
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1DppF32<0x4E>(amax));
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1DppF32<0x141>(amax));
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1DppF32<0x140>(amax));
+        amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<16>(amax));
+#else
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<16>(amax));
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<8>(amax));
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<4>(amax));
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<2>(amax));
         amax = device_q8_activation_contract::maximumAbsoluteValue(amax, m1XorF32<1>(amax));
+#endif
         const float sc = device_q8_activation_contract::scale(amax);
         const float inv_s = device_fp32_contract::reciprocalPositive(sc);
         const std::int32_t q = device_q8_activation_contract::quantizePreparedInverse(val, inv_s);
         std::int32_t s = q;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        s += m1DppI32<0xB1>(s);
+        s += m1DppI32<0x4E>(s);
+        s += m1DppI32<0x141>(s);
+        s += m1DppI32<0x140>(s);
+        s += m1XorI32<16>(s);
+        const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(q));
+        const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
+        const std::uint32_t b1 = static_cast<std::uint32_t>(m1DppI32<0xB1>(qi));
+        const std::uint32_t b2 = static_cast<std::uint32_t>(m1DppI32<0x4E>(qi));
+        const std::uint32_t b3 = static_cast<std::uint32_t>(m1DppI32<0x1B>(qi));
+#else
         s += m1XorI32<16>(s); s += m1XorI32<8>(s); s += m1XorI32<4>(s);
         s += m1XorI32<2>(s);  s += m1XorI32<1>(s);
         const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(q));
@@ -625,6 +613,7 @@ namespace llaminar2::rocm::mapped_follower_moe
         const std::uint32_t b1 = static_cast<std::uint32_t>(m1XorI32<1>(qi));
         const std::uint32_t b2 = static_cast<std::uint32_t>(m1XorI32<2>(qi));
         const std::uint32_t b3 = static_cast<std::uint32_t>(m1XorI32<3>(qi));
+#endif
         if ((l32 & 3u) == 0u)
         {
             reinterpret_cast<std::uint32_t *>(dst_q8_pair)[l32 >> 2u] =
@@ -715,7 +704,7 @@ namespace llaminar2::rocm::mapped_follower_moe
         }
     }
 
-    /** @brief Stream K-partitions `[p_beg, p_end)` for 1 column (`M=1`) with 2-in-flight SLC + hoisted superblock. */
+    /** @brief Stream K-partitions `[p_beg, p_end)` for 1 column (`M=1`) with true 2-in-flight SLC + L2-cached SB. */
     template <int CB, int LayMode, unsigned MaxCachedBlocks, unsigned ColStride>
     __device__ __forceinline__ void m1StreamPartitionsFast(
         const uint8_t *wp,
@@ -733,7 +722,6 @@ namespace llaminar2::rocm::mapped_follower_moe
         const std::int8_t *glb_q8,
         const float *glb_sc,
         const std::int32_t *glb_sm,
-        const float *glb_fp32,
         const std::uint32_t *iq3_lds,
         const std::uint64_t *iq2_glb,
         const uint2 *iq2_lds,
@@ -749,7 +737,7 @@ namespace llaminar2::rocm::mapped_follower_moe
         constexpr bool kFixedFlat = (LayMode == 0);
         const std::uint8_t eff_lay = CodedZeroPhase ? static_cast<std::uint8_t>(0x80u)
                                    : (kFixedFlat ? static_cast<std::uint8_t>(0u) : w_lay);
-        constexpr bool kUseIq3 = (CB == 11 || CB == 12 || CB == 8);
+        constexpr bool kUseIq3 = (CB == 11 || CB == 12); // Q6_K(8) uses zero-LUT fastDecodeQ6Word!
         constexpr bool kUseIq2 = (CB == 13 || CB == 14 || CB == 15);
 #if defined(__GFX9__)
         constexpr bool kUseSlc = true;
@@ -775,27 +763,14 @@ namespace llaminar2::rocm::mapped_follower_moe
                 const std::uint32_t sb = b >> 3u;
                 if (sb != cached_sb)
                 {
-                    const std::uint32_t sb_word = loadFastSuperblockWord<CB, true>(wm, sb * uN + ucol);
+                    const std::uint32_t sb_word = loadFastSuperblockWord<CB, false>(wm, sb * uN + ucol);
                     pre_d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sb_word & 0xFFFFu)));
                     if constexpr (kFastSBHasDmin<CB>)
                         pre_dmin = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sb_word >> 16u)));
                     cached_sb = sb;
                 }
             }
-            std::int32_t w[8];
-            float wf_sc = 0.0f, wf_mn = 0.0f;
-            unpackFastWeightBlock<CB, false, CodedZeroPhase, kUseIq3, (!CodedZeroPhase), kUseIq2, CodedZeroPhase>(
-                wcur, w, wf_sc, wf_mn, wm, eff_lay, lin, b, uN,
-                CodedZeroPhase, 0u, iq3_lds, iq2_glb, iq2_lds, pre_d, pre_dmin);
-
-            // Issue next K-block prefetch BEFORE dot4!
-            if (b + 1u < b_end)
-            {
-                lin += uN;
-                fetchFastWeightBlockPtrsU32<CB, true, false, true, kUseSlc>(
-                    wp, ws, wm, eff_lay, lin, b + 1u, uN, wcur);
-            }
-
+            // Load activation BEFORE b+1 weight prefetch so no global-load branch sits between prefetch & v_dot4.
             int4 a0{}, a1{};
             float2 meta{};
             if (__builtin_expect(b < MaxCachedBlocks, 1))
@@ -812,7 +787,20 @@ namespace llaminar2::rocm::mapped_follower_moe
                 a1 = make_int4(u1.x, u1.y, u1.z, u1.w);
                 meta = make_float2(glb_sc[b], static_cast<float>(glb_sm[b]));
             }
-            (void)glb_fp32;
+
+            std::int32_t w[8];
+            float wf_sc = 0.0f, wf_mn = 0.0f;
+            unpackFastWeightBlock<CB, false, CodedZeroPhase, kUseIq3, (!CodedZeroPhase), kUseIq2, CodedZeroPhase>(
+                wcur, w, wf_sc, wf_mn, wm, eff_lay, lin, b, uN,
+                CodedZeroPhase, 0u, iq3_lds, iq2_glb, iq2_lds, pre_d, pre_dmin);
+
+            if (b + 1u < b_end)
+            {
+                lin += uN;
+                fetchFastWeightBlockPtrsU32<CB, true, false, true, kUseSlc>(
+                    wp, ws, wm, eff_lay, lin, b + 1u, uN, wcur);
+            }
+
             const float contrib = m1DotBlockExact<CB>(a0, a1, meta, w, wf_sc, wf_mn);
             pacc = device_fp32_contract::add(pacc, contrib);
 
@@ -826,13 +814,37 @@ namespace llaminar2::rocm::mapped_follower_moe
         }
     }
 
+    /** @brief Unified P1 adaptive tile-width selector (`true` = 16-col FP32, `false` = 32-col direct SoA Q8). */
+    template <bool FastPath>
+    __device__ __forceinline__ bool m1UseP1Tile16(
+        unsigned live_entries, unsigned F, unsigned gdim) noexcept
+    {
+        if constexpr (!FastPath)
+            return false;
+        const unsigned t_f16 = (F + 15u) >> 4u;
+        const unsigned p1_cap = max(1u, gdim >> 1u);
+        return (live_entries * t_f16 <= p1_cap) && ((F >> 5u) <= kM1CachedFBlocks);
+    }
+
+    /** @brief Unified P2 adaptive tile-width selector (`0` = 32c, `1` = 64c, `2` = 128c on 512t). */
+    template <bool FastPath, unsigned BlockThreads>
+    __device__ __forceinline__ unsigned m1SelectP2Mode(
+        unsigned live_entries, unsigned H, unsigned gdim) noexcept
+    {
+        if constexpr (!FastPath)
+            return 1u;
+        const unsigned t_h32 = (H + 31u) >> 5u;
+        const unsigned t_h64 = (H + 63u) >> 6u;
+        const unsigned p2_cap = max(1u, gdim >> 1u);
+        if (live_entries * t_h32 <= gdim)
+            return 0u;
+        if constexpr (BlockThreads == 256u)
+            return 1u;
+        return (live_entries * t_h64 <= p2_cap) ? 1u : 2u;
+    }
+
     // =========================================================================
-    // M=1 Single-Kernel V3.5 Resident Follower Megakernel (512t / 256t, 0-ULP)
-    //   - Phase 0a (Block 0): Acquire + metadata burst + validate + bank
-    //   - Phase 0b (5/10 CTAs): 1-burst coalesced PCIe hidden -> L2 SoA Q8
-    //   - Phase 1 (All CTAs): 32-col x (8q on 512t / 4q on 256t) Gate+Up -> direct SoA Q8
-    //   - Phase 2 (All CTAs): (128-col on 512t / 64-col on 256t) x 4q Down (ZERO quantize!)
-    //   - Phase 3 (Block 0): Return descriptor + system release + telemetry
+    // M=1 Single-Kernel V4.6 Resident Follower Megakernel (512t / 256t, 0-ULP)
     // =========================================================================
     template <std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t UpCB = GateCB>
 #if defined(__GFX9__)
@@ -854,573 +866,1038 @@ namespace llaminar2::rocm::mapped_follower_moe
     {
         constexpr unsigned kBlockThreads = kM1BlockThreads<GateCB, DownCB, UpCB>;
         constexpr unsigned kSubwarps = kBlockThreads >> 5u;
-        constexpr unsigned kDnTileCols = (kBlockThreads == 512u) ? 128u : 64u;
+        constexpr unsigned kMaxDnCols = (kBlockThreads == 512u) ? 128u : 64u;
+        constexpr bool kFastPath = kM1FastCB<GateCB> && kM1FastCB<UpCB> && kM1FastCB<DownCB>;
         __shared__ M1SharedLds<GateCB, DownCB, UpCB> smem;
 
+        // Entry validation & single-RTT M=1 barrier epoch snapshot into LDS (0 live SGPRs across phases).
         {
-            FastWeightedGridBarrier entry_grid{LLAMINAR_FOLLOWER_FIELD(barrier_state)};
-            entry_grid.validateEntry();
+            std::uint32_t *const bar_words = LLAMINAR_FOLLOWER_FIELD(barrier_state);
+            FastWeightedGridBarrier{bar_words}.validateEntry();
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if (__builtin_amdgcn_readfirstlane(threadIdx.x) < 64u)
+#else
+            if (threadIdx.x == 0u)
+#endif
+            {
+                std::uint32_t w6 = 0u, w7 = 0u, w8 = 0u;
+                m1LoadBarrierEpochs3(bar_words, w6, w7, w8);
+                if (threadIdx.x == 0u)
+                {
+                    smem.sync_epochs[0] = (w8 == 0x7FFFFFFFu) ? 1u : (w8 + 1u);
+                    smem.sync_epochs[1] = w6 & ~FastWeightedGridBarrier::kMask;
+                    smem.sync_epochs[2] = w7 & ~FastWeightedGridBarrier::kMask;
+                    smem.sync_epochs[3] = 0u;
+                }
+            }
         }
 
-        const unsigned H = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(hidden_columns));
-        const unsigned F = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(routed_columns));
-        const unsigned top_k = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(top_k));
-        const unsigned h_blocks = H >> 5u;
-        const unsigned f_blocks = F >> 5u;
-
-        auto *hq8_base = reinterpret_cast<std::uint8_t *>(LLAMINAR_FOLLOWER_FIELD(scratch_hidden_q8));
-        auto *hq8 = reinterpret_cast<std::int8_t *>(hq8_base);
-        auto *hsc = reinterpret_cast<float *>(hq8_base + H);
-        auto *hsm = reinterpret_cast<std::int32_t *>(hq8_base + H + h_blocks * sizeof(float));
-
-        // Direct SoA Q8 layout inside scratch_gate_partials (top_k * F * 4 B >> top_k * F * 1.25 B).
-        auto *ab = reinterpret_cast<std::uint8_t *>(LLAMINAR_FOLLOWER_FIELD(scratch_gate_partials));
-        const std::size_t a_code_bytes = static_cast<std::size_t>(top_k) * F;
-        const std::size_t a_sc_bytes = static_cast<std::size_t>(top_k) * f_blocks * sizeof(float);
-        auto *aq8 = reinterpret_cast<std::int8_t *>(ab);
-        auto *asc = reinterpret_cast<float *>(ab + a_code_bytes);
-        auto *asm_ = reinterpret_cast<std::int32_t *>(ab + a_code_bytes + a_sc_bytes);
-
         // =====================================================================
-        // Phase 0a (Block 0): Acquire + Metadata Burst + Validate + Bank Filter
+        // Phase 0: Overlapped Block 0 (Poll + Wave 3 Grant/RT + 3-Wave PCIe Burst
+        //          + Early live_rows Wake + Bitwise Val + Parallel LocalMask)
+        //          AND CTAs 1..p0b_ctas (Coalesced PCIe Hidden -> L2 SoA Q8)
         // =====================================================================
-        if (blockIdx.x == 0u)
         {
-            const unsigned tid = threadIdx.x;
-            const unsigned sub = tid >> 5u;
-            const unsigned l32 = tid & 31u;
-            auto *burst = &smem.u.burst;
+            const unsigned bid = blockIdx.x;
+            const unsigned gdim = gridDim.x;
+            const unsigned H = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(hidden_columns));
+            const unsigned h_blocks = H >> 5u;
+            const unsigned ctas_needed_p0b = (h_blocks + kSubwarps - 1u) / kSubwarps;
+            const unsigned p0b_ctas = (gdim > 1u) ? min(gdim - 1u, ctas_needed_p0b) : 0u;
 
-            if (tid == 0u)
+            if (bid == 0u)
             {
-                std::uint64_t observed = 0u;
-                while (true)
-                {
-                    observed = __hip_atomic_load(
-                        args.dispatch_launch.acquire.signal,
-                        __ATOMIC_RELAXED,
-                        __HIP_MEMORY_SCOPE_SYSTEM);
-                    if (observed >= args.dispatch_launch.acquire.value)
-                        break;
-                    __builtin_amdgcn_s_sleep(1u);
-                }
-                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-                burst->dispatch_timeline = observed;
-            }
-            __syncthreads();
+                const unsigned tid = threadIdx.x;
+                const unsigned sub = tid >> 5u;
+                const unsigned l32 = tid & 31u;
+#if defined(__GFX9__)
+                const unsigned wave = tid >> 6u;
+                const unsigned wlane = tid & 63u;
+#else
+                const unsigned wave = tid >> 5u;
+                const unsigned wlane = tid & 31u;
+#endif
+                auto *p0 = &smem.u.p0;
+                auto *burst = &p0->burst;
 
-            const auto &pkt = args.dispatch_launch.packet.packet;
-            if (sub == 0u)
-            {
-                if (l32 < Phase0BurstLds::kDescWords)
+                // Wave 0 polls dispatch_signal while Wave 3 preloads HBM2 grant (128B) + runtime bank!
+                if (wave == 0u)
                 {
-                    const std::uint32_t bank = moeOverlayActivationBufferIndex(args.dispatch_launch.packet.stage_ordinal);
-                    const auto *desc_words = reinterpret_cast<const std::uint64_t *>(
-                        &args.dispatch_launch.packet.control->buffers[bank].dispatch_descriptor);
-                    burst->desc_words[l32] = moe_activation_packet_device::loadPeerPublished(desc_words + l32);
-                }
-                else if (l32 >= 16u && l32 < 18u)
-                {
-                    burst->entry_offsets[l32 - 16u] = moe_activation_packet_device::loadPeerPublished(pkt.entry_offsets + (l32 - 16u));
-                }
-            }
-            __syncthreads();
-
-            constexpr unsigned kLiveRowsWord =
-                offsetof(MoEOverlayActivationPayloadDescriptor, live_rows) / sizeof(std::uint64_t);
-            constexpr unsigned kLiveEntriesWord =
-                offsetof(MoEOverlayActivationPayloadDescriptor, live_entries) / sizeof(std::uint64_t);
-            const std::uint64_t peek_live_rows = burst->desc_words[kLiveRowsWord];
-            const std::uint64_t peek_live_entries = burst->desc_words[kLiveEntriesWord];
-
-            if (peek_live_rows == 0u)
-            {
-                if (tid == 0u)
-                {
-                    followerValidateDispatchFromBurst(args.dispatch_launch.packet, burst);
-                    followerPackReturnMetadataGranted(args.return_launch.packet);
-                    __threadfence_system();
-                    moe_activation_packet_device::storeSystemRelaxed64(args.return_launch.publication);
-                    auto *sample = LLAMINAR_FOLLOWER_FIELD(service_telemetry_sample);
-                    if (sample && sample->magic != kDeviceMoEOverlayServiceTelemetryMagic)
+                    if (wlane == 0u)
                     {
-                        sample->magic = kDeviceMoEOverlayServiceTelemetryMagic;
-                        sample->version = kDeviceMoEOverlayServiceTelemetryVersion;
+                        std::uint64_t observed = 0u;
+                        while (true)
+                        {
+                            observed = __hip_atomic_load(
+                                args.dispatch_launch.acquire.signal,
+                                __ATOMIC_RELAXED,
+                                __HIP_MEMORY_SCOPE_SYSTEM);
+                            if (observed >= args.dispatch_launch.acquire.value)
+                                break;
+                            __builtin_amdgcn_s_sleep(1u);
+                        }
+                        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+                        burst->dispatch_timeline = observed;
+                        p0->ret_write_ready = 0u;
+                        p0->hdr_valid = 0u;
+                        p0->le = 0u;
                     }
-                    smem.header.live_entries = 0u;
-                    asGlobal(LLAMINAR_FOLLOWER_FIELD(scratch_header))->live_entries = 0u;
                 }
-            }
-            else if (sub == 0u)
-            {
+                else if (wave == 3u)
+                {
+                    constexpr unsigned kGrantU4s = sizeof(MoEOverlayActivationDeviceEpochGrant) / sizeof(uint4);
+                    if (wlane < kGrantU4s && args.dispatch_launch.packet.grant)
+                    {
+                        const auto *src_g = reinterpret_cast<const uint4 *>(args.dispatch_launch.packet.grant);
+                        p0->grant_raw[wlane] = src_g[wlane];
+                    }
+                    else if (wlane == 16u)
+                    {
+                        auto *runtime = reinterpret_cast<DeviceMoELayerRuntimeView *>(LLAMINAR_FOLLOWER_FIELD(runtime));
+                        const unsigned expected_experts = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(experts));
+                        bool ok = (runtime != nullptr);
+                        const DeviceMoEExpertDescriptorView *exp_tbl = nullptr;
+                        const std::uint8_t *loc_mask = nullptr;
+                        std::uint64_t *h_sel = nullptr;
+                        std::uint64_t *h_loc = nullptr;
+                        std::uint32_t bank_experts = 0u;
+                        if (ok)
+                        {
+                            const auto *rt = asGlobal(runtime);
+                            const std::uint32_t active_bank = rt->active_bank;
+                            const std::uint32_t active_epoch = rt->active_epoch;
+                            const std::uint32_t rt_experts = rt->expert_count;
+                            const std::uint32_t llep_transient = rt->current_batch_llep_transient_bank_active;
+                            const auto *ticket = rt->overlay_epoch_ticket;
+                            const auto *overlay_banks = rt->overlay_placement_banks;
+                            auto *hist_banks = rt->runtime_histogram_banks;
+                            const std::uint32_t *hist_active = rt->runtime_histogram_active_bank;
+                            ok = (active_epoch != 0u) & (rt_experts == expected_experts) & (llep_transient == 0u);
+
+                            std::uint32_t bank_idx = active_bank;
+                            const DeviceMoEPlacementBankView *banks_ptr = overlay_banks ? overlay_banks : runtime->banks;
+                            std::uint64_t expected_bank_epoch = 0u;
+                            if (ticket)
+                            {
+                                const auto *gt = asGlobal(ticket);
+                                const std::uint64_t t_epoch = gt->epoch;
+                                const std::uint64_t t_selector = gt->selector;
+                                const std::uint32_t t_bank = static_cast<std::uint32_t>(t_selector & 1u);
+                                const std::uint64_t t_gen = t_selector >> 1u;
+                                ok = ok & (t_epoch != 0u) & (t_gen != 0u) & (t_bank <= 1u) & (banks_ptr != nullptr);
+                                bank_idx = t_bank;
+                                expected_bank_epoch = t_epoch;
+                            }
+                            else
+                            {
+                                ok = ok & (bank_idx <= 1u) & (banks_ptr != nullptr);
+                            }
+                            if (ok)
+                            {
+                                const auto *bank_g = asGlobal(banks_ptr + bank_idx);
+                                const std::uint32_t bank_epoch = bank_g->epoch;
+                                bank_experts = bank_g->expert_count;
+                                exp_tbl = bank_g->experts;
+                                loc_mask = bank_g->local_compute_mask;
+                                ok = (bank_experts == expected_experts) &
+                                     ((expected_bank_epoch == 0u) | (std::uint64_t(bank_epoch) == expected_bank_epoch));
+                            }
+                            h_sel = runtime->decode_histogram;
+                            h_loc = runtime->decode_local_histogram;
+                            if (hist_banks || hist_active)
+                            {
+                                if (!hist_banks || !hist_active)
+                                {
+                                    ok = false;
+                                }
+                                else
+                                {
+                                    const std::uint32_t state = *asGlobal(hist_active);
+                                    if (!llaminar2::moe_runtime_abi::validHistogramWriterState(state))
+                                    {
+                                        ok = false;
+                                    }
+                                    else if ((state & llaminar2::moe_runtime_abi::kHistogramWriterQuarantineBit) != 0u)
+                                    {
+                                        h_sel = nullptr;
+                                        h_loc = nullptr;
+                                    }
+                                    else
+                                    {
+                                        auto &writer = asGlobal(hist_banks)[state & llaminar2::moe_runtime_abi::kHistogramWriterBankMask];
+                                        h_sel = writer.selected[0];
+                                        h_loc = writer.local[0];
+                                    }
+                                }
+                            }
+                        }
+                        p0->experts_table = exp_tbl;
+                        p0->local_compute_mask = loc_mask;
+                        p0->h_sel = h_sel;
+                        p0->h_loc = h_loc;
+                        p0->bank_experts = bank_experts;
+                        p0->rt_ok = ok ? 1u : 0u;
+                    }
+                }
+                __syncthreads();
+
+                // True 3-wave parallel 1-RTT PCIe burst; Wave 0 wakes P0b CTAs the instant live_rows lands!
+                const auto &pkt = args.dispatch_launch.packet.packet;
+                const std::uint32_t stage_ord = args.dispatch_launch.packet.stage_ordinal;
+                const std::uint32_t bank = moeOverlayActivationBufferIndex(stage_ord);
                 const unsigned entry_cap = min(16u, static_cast<unsigned>(pkt.entry_capacity));
-                const unsigned live_cap = min(entry_cap, static_cast<unsigned>(peek_live_entries));
-                if (l32 == 0u)
-                    burst->row_id0 = moe_activation_packet_device::loadPeerPublished(pkt.row_ids);
-                if (l32 < live_cap)
+                constexpr unsigned kLiveRowsWord =
+                    offsetof(MoEOverlayActivationPayloadDescriptor, live_rows) / sizeof(std::uint64_t);
+                if (wave == 0u)
                 {
-                    burst->expert_ids[l32] = moe_activation_packet_device::loadPeerPublished(pkt.expert_ids + l32);
-                    burst->original_slots[l32] = moe_activation_packet_device::loadPeerPublished(pkt.original_route_slots + l32);
-                }
-                else if (l32 >= 16u && (l32 - 16u) < live_cap)
-                {
-                    const unsigned idx = l32 - 16u;
-                    burst->route_weights[idx] = moe_activation_packet_device::loadPeerPublished(pkt.route_weights + idx);
-                    burst->compact_slots[idx] = moe_activation_packet_device::loadPeerPublished(pkt.compact_route_slots + idx);
-                }
-#if defined(__HIP_DEVICE_COMPILE__)
-                asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
-#endif
-                if (l32 == 0u)
-                {
-                    followerValidateDispatchFromBurst(args.dispatch_launch.packet, burst);
-                    const auto *grant = args.dispatch_launch.packet.grant;
-                    const bool valid_active =
-                        grant->state == static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active) &&
-                        grant->code == static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success) &&
-                        grant->live_rows == 1u &&
-                        grant->live_entries > 0u;
-                    if (!valid_active)
+                    if (wlane < Phase0BurstLds::kDescWords)
                     {
-                        followerPackReturnMetadataGranted(args.return_launch.packet);
-                        __threadfence_system();
-                        moe_activation_packet_device::storeSystemRelaxed64(args.return_launch.publication);
-                        auto *sample = LLAMINAR_FOLLOWER_FIELD(service_telemetry_sample);
-                        if (sample && sample->magic != kDeviceMoEOverlayServiceTelemetryMagic)
+                        const auto *desc_words = reinterpret_cast<const std::uint64_t *>(
+                            &args.dispatch_launch.packet.control->buffers[bank].dispatch_descriptor);
+                        const std::uint64_t dw = moe_activation_packet_device::loadPeerPublished(desc_words + wlane);
+                        burst->desc_words[wlane] = dw;
+                        if (wlane == kLiveRowsWord && p0b_ctas > 0u)
                         {
-                            sample->magic = kDeviceMoEOverlayServiceTelemetryMagic;
-                            sample->version = kDeviceMoEOverlayServiceTelemetryVersion;
+                            const bool wake_now = (dw > 0u) && (pkt.hidden_rows_fp32 != nullptr);
+                            m1StoreBarrierWord(LLAMINAR_FOLLOWER_FIELD(barrier_state) + 9u,
+                                               (smem.sync_epochs[0] << 1u) | (wake_now ? 1u : 0u));
                         }
-                        smem.header.live_entries = 0u;
-                        asGlobal(LLAMINAR_FOLLOWER_FIELD(scratch_header))->live_entries = 0u;
                     }
-                    else
+                    else if (wlane >= 16u && wlane < 18u)
                     {
-                        auto *sample = LLAMINAR_FOLLOWER_FIELD(service_telemetry_sample);
-                        if (sample)
-                        {
-                            sample->magic = kDeviceMoEOverlayServiceTelemetryMagic;
-                            sample->version = kDeviceMoEOverlayServiceTelemetryVersion;
-                            sample->begin_tick = static_cast<std::uint64_t>(wall_clock64());
-                            sample->armed = 1u;
-                        }
-                        const unsigned le = static_cast<unsigned>(grant->live_entries);
-                        smem.header.live_entries = le;
-                        #pragma unroll 1
-                        for (unsigned e = 0u; e < le; ++e)
-                        {
-                            smem.header.experts[e] = burst->expert_ids[e];
-                            smem.header.weights[e] = burst->route_weights[e];
-                            smem.header.original_slots[e] = burst->original_slots[e];
-                        }
-                        followerAcquireBankAndFilterRoutes(
-                            &smem.header,
-                            reinterpret_cast<DeviceMoELayerRuntimeView *>(LLAMINAR_FOLLOWER_FIELD(runtime)),
-                            static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(experts)),
-                            LLAMINAR_FOLLOWER_FIELD(observe_histogram) != 0u);
+                        burst->entry_offsets[wlane - 16u] =
+                            moe_activation_packet_device::loadPeerPublished(pkt.entry_offsets + (wlane - 16u));
+                    }
+                    else if (wlane == 18u && pkt.row_ids && pkt.row_capacity >= 1u)
+                    {
+                        burst->row_id0 = moe_activation_packet_device::loadPeerPublished(pkt.row_ids);
                     }
                 }
-#if defined(__HIP_DEVICE_COMPILE__)
-                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
-                constexpr unsigned hdr_int4s = sizeof(MappedFollowerScratchHeader) >> 4u;
-                if (l32 < hdr_int4s)
+                else if (wave == 1u)
                 {
-                    auto *dst_hdr = reinterpret_cast<GlobalPtr<RawInt4>>(asGlobal(LLAMINAR_FOLLOWER_FIELD(scratch_header)));
-                    const auto *src_hdr = reinterpret_cast<const RawInt4 *>(&smem.header);
-                    dst_hdr[l32] = src_hdr[l32];
+                    if (wlane < entry_cap)
+                    {
+                        burst->expert_ids[wlane] = moe_activation_packet_device::loadPeerPublished(pkt.expert_ids + wlane);
+                        burst->original_slots[wlane] = moe_activation_packet_device::loadPeerPublished(pkt.original_route_slots + wlane);
+                    }
+                }
+                else if (wave == 2u)
+                {
+                    if (wlane < entry_cap)
+                    {
+                        burst->route_weights[wlane] = moe_activation_packet_device::loadPeerPublished(pkt.route_weights + wlane);
+                        burst->compact_slots[wlane] = moe_activation_packet_device::loadPeerPublished(pkt.compact_route_slots + wlane);
+                    }
+                }
+                __syncthreads();
+
+                const bool wake_p0b = (burst->desc_words[kLiveRowsWord] > 0u) && (pkt.hidden_rows_fp32 != nullptr);
+
+                if (sub == 0u)
+                {
+                    const auto &dlaunch = args.dispatch_launch.packet;
+                    const auto &rlaunch = args.return_launch.packet;
+                    auto *control = const_cast<MoEOverlayActivationEpochControl *>(dlaunch.control);
+                    auto *grant = dlaunch.grant;
+                    const std::uint64_t timeline = moeOverlayActivationLeasedTimelineValue(
+                        moeOverlayActivationBufferVisit(stage_ord));
+                    const std::int32_t expected_prev =
+                        (stage_ord == 0u) ? -1 : static_cast<std::int32_t>(stage_ord - 1u);
+
+                    if (l32 == 0u)
+                    {
+                        *dlaunch.active_row_count_device = 0;
+                        MoEOverlayActivationDeviceEpochGrant g{};
+                        __builtin_memcpy(&g, p0->grant_raw, sizeof(g));
+                        const bool g_active = m1GrantActiveSnap(control, grant, g, stage_ord, dlaunch.physical_rows);
+                        std::uint32_t fail_code = 0u;
+                        std::uint64_t fail_tl = 0u;
+                        if (!g_active)
+                        {
+                            fail_code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::InvalidControl);
+                        }
+                        else if (g.last_consumed_stage != expected_prev || g.last_published_stage != expected_prev)
+                        {
+                            fail_code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::OutOfOrder);
+                        }
+                        else
+                        {
+                            std::uint64_t dt = burst->dispatch_timeline;
+                            if (dt < timeline)
+                                dt = moe_activation_packet_device::acquireGrantedDispatchPublication(control, bank, timeline);
+                            if (dt == kMoEOverlayActivationAbortTimeline)
+                            {
+                                fail_code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::PeerAborted);
+                                fail_tl = dt;
+                            }
+                            else
+                            {
+                                MoEOverlayActivationPayloadDescriptor desc{};
+                                __builtin_memcpy(&desc, burst->desc_words, sizeof(desc));
+                                const std::uint64_t exp_pay_bytes = moeOverlayDispatchPayloadBytes(
+                                    desc.live_rows, desc.live_entries, static_cast<std::uint32_t>(pkt.d_model));
+                                bool ok =
+                                    (dt == timeline) &
+                                    (desc.digest.low == g.digest.low) &
+                                    (desc.digest.high == g.digest.high) &
+                                    (desc.timeline == timeline) &
+                                    (desc.placement_epoch == g.placement_epoch) &
+                                    (desc.stage_ordinal == stage_ord) &
+                                    (desc.model_layer_index == dlaunch.model_layer_index) &
+                                    (desc.live_rows <= static_cast<std::uint64_t>(dlaunch.physical_rows)) &
+                                    (desc.live_rows <= pkt.row_capacity) &
+                                    (desc.live_rows <= 1u) &
+                                    (desc.live_entries <= pkt.entry_capacity) &
+                                    (desc.live_entries <= 16u) &
+                                    (desc.live_entries <= desc.live_rows * static_cast<std::uint64_t>(pkt.top_k)) &
+                                    (desc.live_entries <= rlaunch.returned.route_slot_capacity) &
+                                    (desc.payload_bytes == exp_pay_bytes) &
+                                    (timeline != 0u) &
+                                    (burst->entry_offsets[0] == 0);
+                                if (desc.live_rows == 1u)
+                                {
+                                    const std::int32_t rid = burst->row_id0;
+                                    const std::int32_t end = burst->entry_offsets[1];
+                                    ok = ok & (rid >= 0) & (rid < dlaunch.physical_rows) &
+                                         (end > 0) & (end <= pkt.top_k) &
+                                         (end == static_cast<std::int32_t>(desc.live_entries));
+                                    p0->row_id0 = rid;
+                                }
+                                else
+                                {
+                                    ok = ok & (desc.live_entries == 0u);
+                                    p0->row_id0 = -1;
+                                }
+                                if (ok)
+                                {
+                                    p0->hdr_valid = 0u;
+                                    p0->le = static_cast<std::uint32_t>(desc.live_entries);
+                                }
+                                else
+                                {
+                                    fail_code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::PayloadMismatch);
+                                    fail_tl = dt;
+                                }
+                            }
+                        }
+                        if (__builtin_expect(fail_code != 0u, 0))
+                        {
+                            p0->hdr_valid = fail_code;
+                            burst->dispatch_timeline = fail_tl;
+                        }
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+                    const unsigned fail_hdr = p0->hdr_valid;
+                    const bool hdr_ok = (fail_hdr == 0u);
+                    const unsigned le = p0->le;
+                    bool entries_ok = hdr_ok;
+                    unsigned local_live = 0u;
+                    if (hdr_ok && le > 0u)
+                    {
+                        const int row_base = p0->row_id0 * pkt.top_k;
+                        bool lane_bad = false;
+                        int eid = -1;
+                        float wt = 0.0f;
+                        int os = -1;
+                        if (l32 < le)
+                        {
+                            eid = burst->expert_ids[l32];
+                            wt = burst->route_weights[l32];
+                            os = burst->original_slots[l32];
+                            const int cs = burst->compact_slots[l32];
+                            const int prev_os = (l32 == 0u) ? (row_base - 1) : burst->original_slots[l32 - 1u];
+                            lane_bad = !((eid >= 0) & isfinite(wt) & (os >= row_base) &
+                                         (os < row_base + pkt.top_k) & (os > prev_os) &
+                                         (cs == static_cast<int>(l32)));
+                        }
+                        entries_ok = (__ballot(lane_bad) == 0ULL);
+
+                        if (entries_ok)
+                        {
+                            if (__builtin_expect(p0->rt_ok == 0u, 0))
+                                __builtin_trap();
+                            const unsigned bank_experts = p0->bank_experts;
+                            const auto *loc_mask = p0->local_compute_mask;
+                            bool is_local = false;
+                            if (l32 < le)
+                            {
+                                is_local = (eid >= 0 && static_cast<unsigned>(eid) < bank_experts &&
+                                            globalWeight<std::uint8_t>(loc_mask + eid) != 0u);
+                                smem.header.experts[l32] = is_local ? eid : -1;
+                                smem.header.weights[l32] = wt;
+                                smem.header.original_slots[l32] = os;
+                                if (is_local && LLAMINAR_FOLLOWER_FIELD(observe_histogram) != 0u)
+                                {
+                                    if (p0->h_sel)
+                                        __hip_atomic_fetch_add(
+                                            asGlobal(reinterpret_cast<unsigned long long *>(p0->h_sel + eid)),
+                                            1ULL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                                    if (p0->h_loc)
+                                        __hip_atomic_fetch_add(
+                                            asGlobal(reinterpret_cast<unsigned long long *>(p0->h_loc + eid)),
+                                            1ULL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                                }
+                            }
+                            local_live = static_cast<unsigned>(__popcll(__ballot(is_local)));
+                        }
+                    }
+
+                    if (l32 == 0u)
+                    {
+                        if (__builtin_expect(!entries_ok, 0))
+                        {
+                            const auto code = (fail_hdr != 0u)
+                                ? static_cast<MoEOverlayActivationStatusCode>(fail_hdr)
+                                : MoEOverlayActivationStatusCode::PayloadMismatch;
+                            followerPublishFailureGranted(
+                                control, grant, MoEOverlayActivationOperation::ConsumeDispatch,
+                                code, stage_ord, dlaunch.model_layer_index, burst->dispatch_timeline);
+                            auto *sample = LLAMINAR_FOLLOWER_FIELD(service_telemetry_sample);
+                            if (sample && sample->magic != kDeviceMoEOverlayServiceTelemetryMagic)
+                            {
+                                sample->magic = kDeviceMoEOverlayServiceTelemetryMagic;
+                                sample->version = kDeviceMoEOverlayServiceTelemetryVersion;
+                            }
+                            smem.header.live_entries = 0u;
+                            smem.header.pad0 = (wake_p0b && p0b_ctas > 0u) ? 2u : 0u;
+                            asGlobal(LLAMINAR_FOLLOWER_FIELD(scratch_header))->live_entries = 0u;
+                            if (!(wake_p0b && p0b_ctas > 0u))
+                            {
+                                __threadfence_system();
+                                moe_activation_packet_device::storeSystemRelaxed64(args.return_launch.publication);
+                            }
+                        }
+                        else
+                        {
+                            MoEOverlayActivationDeviceEpochGrant g{};
+                            __builtin_memcpy(&g, p0->grant_raw, sizeof(g));
+                            const std::uint64_t ret_pay_bytes = moeOverlayReturnPayloadBytes(
+                                le, static_cast<std::uint32_t>(rlaunch.returned.d_model));
+                            const std::uint64_t live_rows = (le > 0u) ? 1u : 0u;
+                            const bool is_terminal = (stage_ord + 1u == g.stage_count);
+
+                            *dlaunch.active_row_count_device = static_cast<std::int32_t>(live_rows);
+                            grant->live_rows = static_cast<std::uint32_t>(live_rows);
+                            grant->live_entries = le;
+                            grant->single_row_id = p0->row_id0;
+                            grant->code = moe_activation_packet_device::raw(MoEOverlayActivationStatusCode::Success);
+                            grant->last_consumed_stage = static_cast<std::int32_t>(stage_ord);
+                            grant->last_published_stage = static_cast<std::int32_t>(stage_ord);
+                            grant->published_payload_bytes = g.published_payload_bytes + ret_pay_bytes;
+                            grant->published_live_rows = g.published_live_rows + live_rows;
+                            grant->published_live_entries = g.published_live_entries + le;
+                            grant->published_stage_count = g.published_stage_count + 1u;
+
+                            const MoEOverlayActivationPayloadDescriptor ret_desc{
+                                .digest = g.digest,
+                                .timeline = timeline,
+                                .placement_epoch = g.placement_epoch,
+                                .live_rows = live_rows,
+                                .live_entries = le,
+                                .payload_bytes = ret_pay_bytes,
+                                .stage_ordinal = stage_ord,
+                                .model_layer_index = rlaunch.model_layer_index,
+                            };
+                            __builtin_memcpy(smem.ret_desc_words, &ret_desc, sizeof(ret_desc));
+                            p0->ret_write_ready = 1u;
+
+                            if (le == 0u)
+                            {
+                                auto *sample = LLAMINAR_FOLLOWER_FIELD(service_telemetry_sample);
+                                if (sample && sample->magic != kDeviceMoEOverlayServiceTelemetryMagic)
+                                {
+                                    sample->magic = kDeviceMoEOverlayServiceTelemetryMagic;
+                                    sample->version = kDeviceMoEOverlayServiceTelemetryVersion;
+                                }
+                                smem.header.live_entries = 0u;
+                                smem.header.pad0 = is_terminal ? 1u : 0u;
+                            }
+                            else
+                            {
+                                auto *sample = LLAMINAR_FOLLOWER_FIELD(service_telemetry_sample);
+                                if (sample)
+                                {
+                                    sample->magic = kDeviceMoEOverlayServiceTelemetryMagic;
+                                    sample->version = kDeviceMoEOverlayServiceTelemetryVersion;
+                                    sample->begin_tick = static_cast<std::uint64_t>(wall_clock64());
+                                    sample->armed = 1u;
+                                }
+                                smem.header.live_entries = le;
+                                smem.header.local_live_count = local_live;
+                                smem.header.expert_count = p0->bank_experts;
+                                smem.header.pad0 = is_terminal ? 1u : 0u;
+                                smem.header.experts_table = p0->experts_table;
+                                smem.header.local_compute_mask = p0->local_compute_mask;
+                            }
+                        }
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+                    constexpr unsigned hdr_int4s = sizeof(MappedFollowerScratchHeader) >> 4u;
+                    if (l32 < hdr_int4s)
+                    {
+                        auto *dst_hdr = reinterpret_cast<GlobalPtr<RawInt4>>(
+                            asGlobal(LLAMINAR_FOLLOWER_FIELD(scratch_header)));
+                        const auto *src_hdr = reinterpret_cast<const RawInt4 *>(&smem.header);
+                        dst_hdr[l32] = src_hdr[l32];
+                    }
+                    // Empty layer: immediately publish return_descriptor + terminal status + return_signal.
+                    // Active layer: defer 80B PCIe return_descriptor store to P2 start so Sync 0 never stalls.
+                    if (p0->ret_write_ready != 0u && smem.header.live_entries == 0u)
+                    {
+                        if (l32 < Phase0BurstLds::kDescWords)
+                        {
+                            auto *dst_ret = reinterpret_cast<std::uint64_t *>(
+                                &args.return_launch.packet.control->buffers[bank].return_descriptor);
+                            __builtin_nontemporal_store(smem.ret_desc_words[l32], dst_ret + l32);
+                        }
+                        if (l32 == 0u)
+                        {
+                            if (smem.header.pad0 != 0u)
+                            {
+                                MoEOverlayActivationDeviceEpochGrant g{};
+                                __builtin_memcpy(&g, p0->grant_raw, sizeof(g));
+                                auto *grant_w = args.return_launch.packet.grant;
+                                grant_w->state = moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Complete);
+                                auto *status = &args.return_launch.packet.control->follower_status;
+                                status->digest = g.digest;
+                                status->generation = g.generation;
+                                status->observed_timeline = timeline;
+                                status->operation = moe_activation_packet_device::raw(MoEOverlayActivationOperation::PublishReturn);
+                                status->code = moe_activation_packet_device::raw(MoEOverlayActivationStatusCode::Success);
+                                status->last_model_layer = args.return_launch.packet.model_layer_index;
+                                status->last_consumed_stage = static_cast<std::int32_t>(stage_ord);
+                                status->last_published_stage = static_cast<std::int32_t>(stage_ord);
+                                status->published_payload_bytes = grant_w->published_payload_bytes;
+                                status->published_shared_hidden_bytes = g.published_shared_hidden_bytes;
+                                status->published_live_rows = grant_w->published_live_rows;
+                                status->published_live_entries = grant_w->published_live_entries;
+                                status->published_stage_count = grant_w->published_stage_count;
+                                __threadfence_system();
+                                status->state = moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Complete);
+                            }
+                            __threadfence_system();
+                            moe_activation_packet_device::storeSystemRelaxed64(args.return_launch.publication);
+                        }
+                    }
+                }
+
+                // Single-CTA grid edge case (gdim == 1): Block 0 performs P0b itself before Sync 0.
+                if (__builtin_expect(gdim == 1u, 0))
+                {
+                    __syncthreads();
+                    if (smem.header.live_entries > 0u)
+                    {
+                        auto *hq8_base = reinterpret_cast<std::uint8_t *>(LLAMINAR_FOLLOWER_FIELD(scratch_hidden_q8));
+                        auto *hq8 = reinterpret_cast<std::int8_t *>(hq8_base);
+                        auto *hsc = reinterpret_cast<float *>(hq8_base + H);
+                        auto *hsm = reinterpret_cast<std::int32_t *>(hq8_base + H + h_blocks * sizeof(float));
+                        const float *src_hidden = pkt.hidden_rows_fp32;
+                        const bool f4_ok = ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u) && ((H & 3u) == 0u);
+                        for (unsigned cb = 0u; cb < ctas_needed_p0b; ++cb)
+                        {
+                            const unsigned b0 = cb * kSubwarps;
+                            const unsigned nb = min(kSubwarps, h_blocks - b0);
+                            if (f4_ok)
+                            {
+                                const auto *s4 = reinterpret_cast<const float4 *>(src_hidden);
+                                auto *l4 = reinterpret_cast<float4 *>(smem.u.fbuf[0]);
+                                if (tid < nb * 8u)
+                                    l4[tid] = moe_activation_packet_device::loadPeerPublishedFloat4(s4 + b0 * 8u + tid);
+                                __syncthreads();
+                                if (sub < nb)
+                                    m1Quantize32ToSoA(smem.u.fbuf[sub][l32], l32, hq8 + (b0 + sub) * 32u, hsc + (b0 + sub), hsm + (b0 + sub));
+                                if (cb + 1u < ctas_needed_p0b)
+                                    __syncthreads();
+                            }
+                            else if (sub < nb)
+                            {
+                                const unsigned gb = b0 + sub;
+                                m1Quantize32ToSoA(
+                                    moe_activation_packet_device::loadPeerPublished(src_hidden + gb * 32u + l32),
+                                    l32, hq8 + gb * 32u, hsc + gb, hsm + gb);
+                            }
+                        }
+                    }
                 }
             }
-            __syncthreads();
+            else if (bid <= p0b_ctas)
+            {
+                const unsigned tid = threadIdx.x;
+                const unsigned sub = tid >> 5u;
+                const unsigned l32 = tid & 31u;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                if (__builtin_amdgcn_readfirstlane(tid) < 64u)
+#else
+                if (tid == 0u)
+#endif
+                {
+                    const std::uint32_t *w9 = LLAMINAR_FOLLOWER_FIELD(barrier_state) + 9u;
+                    const std::uint32_t want_gen = smem.sync_epochs[0];
+                    std::uint32_t go_word = 0u;
+                    while (true)
+                    {
+                        go_word = m1LoadBarrierWord(w9);
+                        if ((go_word >> 1u) == want_gen)
+                            break;
+                        __builtin_amdgcn_s_sleep(1u);
+                    }
+                    if (tid == 0u)
+                        smem.sync_epochs[3] = go_word & 1u;
+                }
+                __syncthreads();
+                if (smem.sync_epochs[3] != 0u)
+                {
+                    auto *hq8_base = reinterpret_cast<std::uint8_t *>(LLAMINAR_FOLLOWER_FIELD(scratch_hidden_q8));
+                    auto *hq8 = reinterpret_cast<std::int8_t *>(hq8_base);
+                    auto *hsc = reinterpret_cast<float *>(hq8_base + H);
+                    auto *hsm = reinterpret_cast<std::int32_t *>(hq8_base + H + h_blocks * sizeof(float));
+                    const float *src_hidden = args.dispatch_launch.packet.packet.hidden_rows_fp32;
+                    const bool f4_ok = ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u) && ((H & 3u) == 0u);
+                    for (unsigned cb = bid - 1u; cb < ctas_needed_p0b; cb += p0b_ctas)
+                    {
+                        const unsigned b0 = cb * kSubwarps;
+                        const unsigned nb = min(kSubwarps, h_blocks - b0);
+                        if (f4_ok)
+                        {
+                            const auto *s4 = reinterpret_cast<const float4 *>(src_hidden);
+                            auto *l4 = reinterpret_cast<float4 *>(smem.u.fbuf[0]);
+                            if (tid < nb * 8u)
+                                l4[tid] = moe_activation_packet_device::loadPeerPublishedFloat4(s4 + b0 * 8u + tid);
+                            __syncthreads();
+                            if (sub < nb)
+                                m1Quantize32ToSoA(smem.u.fbuf[sub][l32], l32, hq8 + (b0 + sub) * 32u, hsc + (b0 + sub), hsm + (b0 + sub));
+                            if (cb + p0b_ctas < ctas_needed_p0b)
+                                __syncthreads();
+                        }
+                        else if (sub < nb)
+                        {
+                            const unsigned gb = b0 + sub;
+                            m1Quantize32ToSoA(
+                                moe_activation_packet_device::loadPeerPublished(src_hidden + gb * 32u + l32),
+                                l32, hq8 + gb * 32u, hsc + gb, hsm + gb);
+                        }
+                    }
+                }
+            }
         }
 
-        // Barrier 0: Block 0 published header (or empty return!).
+        // ONLY FULL-GRID BARRIER (Sync 0): scratch_header AND hq8/hsc/hsm are visible in L2!
         FastWeightedGridBarrier{LLAMINAR_FOLLOWER_FIELD(barrier_state)}.sync<0>();
+
+        // Advance M=1 layer_gen AFTER Sync 0 (all CTAs already read cur_gen before Sync 0).
+        if (blockIdx.x == 0u && threadIdx.x == 0u)
+        {
+            m1StoreBarrierWord(LLAMINAR_FOLLOWER_FIELD(barrier_state) + 8u, smem.sync_epochs[0]);
+            if (__builtin_expect((smem.header.pad0 & 2u) != 0u, 0))
+            {
+                __threadfence_system();
+                moe_activation_packet_device::storeSystemRelaxed64(args.return_launch.publication);
+            }
+        }
 
         const unsigned live_entries = __builtin_amdgcn_readfirstlane(
             globalWeight<std::uint32_t>(&LLAMINAR_FOLLOWER_FIELD(scratch_header)->live_entries));
         if (live_entries == 0u)
             return;
 
-        // =====================================================================
-        // Phase 0b: Multi-CTA 1-Burst Coalesced PCIe Hidden -> L2 SoA Q8 + Header Pull
-        // =====================================================================
+        // Early-exit idle CTAs and pull scratch_header into LDS on active non-zero CTAs.
         {
-            const unsigned tid = threadIdx.x;
-            const unsigned bid = blockIdx.x;
+            const unsigned H = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(hidden_columns));
+            const unsigned F = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(routed_columns));
             const unsigned gdim = gridDim.x;
-            const unsigned sub = tid >> 5u;
-            const unsigned l32 = tid & 31u;
+            const bool use_16 = m1UseP1Tile16<kFastPath>(live_entries, F, gdim);
+            const unsigned p1_tiles = use_16 ? ((F + 15u) >> 4u) : ((F + 31u) >> 5u);
+            const unsigned n_p1 = min(gdim, live_entries * p1_tiles);
 
-            if (bid != 0u)
+            const unsigned p2_mode = m1SelectP2Mode<kFastPath, kBlockThreads>(live_entries, H, gdim);
+            const unsigned p2_tiles = (p2_mode == 0u) ? ((H + 31u) >> 5u)
+                                    : ((p2_mode == 1u) ? ((H + 63u) >> 6u) : ((H + 127u) >> 7u));
+            const unsigned n_p2 = min(gdim, live_entries * p2_tiles);
+            if (blockIdx.x >= n_p1 && blockIdx.x >= n_p2)
+                return;
+            if (blockIdx.x != 0u)
             {
                 constexpr unsigned hdr_int4s = sizeof(MappedFollowerScratchHeader) >> 4u;
-                if (tid < hdr_int4s)
+                if (threadIdx.x < hdr_int4s)
                 {
                     const auto *src_hdr = reinterpret_cast<const RawInt4 *>(LLAMINAR_FOLLOWER_FIELD(scratch_header));
-                    reinterpret_cast<RawInt4 *>(&smem.header)[tid] = src_hdr[tid];
+                    reinterpret_cast<RawInt4 *>(&smem.header)[threadIdx.x] = src_hdr[threadIdx.x];
                 }
-            }
-
-            const unsigned ctas_needed = (h_blocks + kSubwarps - 1u) / kSubwarps;
-            const float *src_hidden = args.dispatch_launch.packet.packet.hidden_rows_fp32;
-            const bool f4_ok = ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u) && ((H & 3u) == 0u);
-            for (unsigned cb = bid; cb < ctas_needed; cb += gdim)
-            {
-                const unsigned b0 = cb * kSubwarps;
-                const unsigned nb = min(kSubwarps, h_blocks - b0);
-                if (f4_ok)
-                {
-                    const auto *s4 = reinterpret_cast<const float4 *>(src_hidden);
-                    auto *l4 = reinterpret_cast<float4 *>(smem.u.fbuf[0]);
-                    if (tid < nb * 8u)
-                        l4[tid] = moe_activation_packet_device::loadPeerPublishedFloat4(s4 + b0 * 8u + tid);
-                    __syncthreads();
-                    if (sub < nb)
-                        m1Quantize32ToSoA(smem.u.fbuf[sub][l32], l32, hq8 + (b0 + sub) * 32u, hsc + (b0 + sub), hsm + (b0 + sub));
-                    if (cb + gdim < ctas_needed)
-                        __syncthreads();
-                }
-                else if (sub < nb)
-                {
-                    const unsigned gb = b0 + sub;
-                    m1Quantize32ToSoA(
-                        moe_activation_packet_device::loadPeerPublished(src_hidden + gb * 32u + l32),
-                        l32, hq8 + gb * 32u, hsc + gb, hsm + gb);
-                }
-            }
-            if (bid != 0u)
                 __syncthreads();
+            }
         }
 
-        // Barrier 1: All hidden SoA Q8 visible in L2.
-        FastWeightedGridBarrier{LLAMINAR_FOLLOWER_FIELD(barrier_state)}.sync<1>();
-
         // =====================================================================
-        // Phase 1 (All CTAs): 32-col x (8q / 4q) Gate+Up+SwiGLU -> Direct SoA Q8!
+        // Phase 1 (bid < n_p1): Runtime-Adaptive Gate+Up+SwiGLU
+        //   Fast: 16c x (16q/8q) FP32 when 1 CTA/CU -> 32c x (8q/4q) direct SoA Q8 at le>=2
+        //   Slow/Compat: 32c x 4q direct SoA Q8 (256t)
         // =====================================================================
         {
-            const int tid = freshTid();
-            const unsigned bid = blockIdx.x;
+            const unsigned H = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(hidden_columns));
+            const unsigned F = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(routed_columns));
+            const unsigned h_blocks = H >> 5u;
             const unsigned gdim = gridDim.x;
-            const unsigned tiles_f32 = (F + 31u) >> 5u;
-            const unsigned total_claims = live_entries * tiles_f32;
-            const DeviceMoEExpertDescriptorView *experts_table = readfirstlanePtr(smem.header.experts_table);
-            const unsigned expert_count = __builtin_amdgcn_readfirstlane(smem.header.expert_count);
+            const bool use_16 = m1UseP1Tile16<kFastPath>(live_entries, F, gdim);
+            const unsigned p1_cols = use_16 ? 16u : 32u;
+            const unsigned p1_tiles = use_16 ? ((F + 15u) >> 4u) : ((F + 31u) >> 5u);
+            const unsigned total_claims_p1 = live_entries * p1_tiles;
+            const unsigned n_p1 = min(gdim, total_claims_p1);
 
-            if constexpr (kM1FastCB<GateCB> && kM1FastCB<UpCB>)
+            if (blockIdx.x < n_p1)
             {
-                const unsigned cached_hb = min(h_blocks, kM1CachedHBlocks);
-                if (static_cast<unsigned>(tid) < cached_hb)
-                {
-                    const uint4 u0 = loadSAddrU4(hq8, static_cast<unsigned>(tid) * 32u);
-                    const uint4 u1 = loadSAddrU4(hq8, static_cast<unsigned>(tid) * 32u + 16u);
-                    smem.u.p1.h_q8[tid][0] = make_int4(u0.x, u0.y, u0.z, u0.w);
-                    smem.u.p1.h_q8[tid][1] = make_int4(u1.x, u1.y, u1.z, u1.w);
-                    smem.u.p1.h_meta[tid] = make_float2(hsc[tid], static_cast<float>(hsm[tid]));
-                }
+                const int tid = freshTid();
+                const unsigned bid = blockIdx.x;
+                auto *hq8_base = reinterpret_cast<std::uint8_t *>(LLAMINAR_FOLLOWER_FIELD(scratch_hidden_q8));
+                const auto *hq8 = reinterpret_cast<const std::int8_t *>(hq8_base);
+                const auto *hsc = reinterpret_cast<const float *>(hq8_base + H);
+                const auto *hsm = reinterpret_cast<const std::int32_t *>(hq8_base + H + h_blocks * sizeof(float));
+                float *const gate_sw_fp32 = LLAMINAR_FOLLOWER_FIELD(scratch_gate_partials);
+                const DeviceMoEExpertDescriptorView *experts_table = readfirstlanePtr(smem.header.experts_table);
+                const unsigned expert_count = __builtin_amdgcn_readfirstlane(smem.header.expert_count);
 
-                constexpr bool kGateIq2Lds = (GateCB == 13u || GateCB == 14u || GateCB == 15u);
-                constexpr bool kGateIq3OrQ6Lds = (GateCB == 11u || GateCB == 12u || GateCB == 8u);
-                constexpr bool kUpIq2xxsLds = (GateCB != UpCB && UpCB == 15u);
-                if constexpr (GateCB == 13u)
+                if constexpr (kFastPath)
                 {
-                    const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2s));
-                    for (unsigned i = static_cast<unsigned>(tid); i < 1024u; i += kBlockThreads)
-                        smem.u.p1.lut.iq2[i] = src[i];
-                }
-                else if constexpr (GateCB == 14u)
-                {
-                    const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2xs));
-                    for (unsigned i = static_cast<unsigned>(tid); i < 512u; i += kBlockThreads)
-                        smem.u.p1.lut.iq2[i] = src[i];
-                }
-                else if constexpr (GateCB == 15u)
-                {
-                    const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2xxs));
-                    if (static_cast<unsigned>(tid) < 256u)
-                        smem.u.p1.lut.iq2[tid] = src[tid];
-                }
-                else if constexpr (GateCB == 12u)
-                {
-                    const auto *src = readfirstlanePtr(iq_tables.iq3xxs);
-                    if (static_cast<unsigned>(tid) < 256u)
-                        smem.u.p1.lut.iq3[tid] = src[tid];
-                }
-                else if constexpr (GateCB == 11u)
-                {
-                    const auto *src = readfirstlanePtr(iq_tables.iq3s);
-                    for (unsigned i = static_cast<unsigned>(tid); i < 512u; i += kBlockThreads)
-                        smem.u.p1.lut.iq3[i] = src[i];
-                }
-                else if constexpr (GateCB == 8u)
-                {
-                    if (static_cast<unsigned>(tid) < 256u)
+                    // Coalesced 16B load of hq8 + coalesced h_meta (works for both 256t and 512t).
+                    const unsigned cached_hb = min(h_blocks, kM1CachedHBlocks);
+                    const unsigned utid = static_cast<unsigned>(tid);
+                    if (utid < (cached_hb << 1u))
                     {
-                        const std::uint32_t gt = static_cast<std::uint32_t>(tid);
-                        const std::uint32_t b0 = ((gt & 0x03u) << 4u) - 0x20u;
-                        const std::uint32_t b1 = ((gt & 0x0Cu) << 2u) - 0x20u;
-                        const std::uint32_t b2 = ((gt & 0x30u)      ) - 0x20u;
-                        const std::uint32_t b3 = ((gt & 0xC0u) >> 2u) - 0x20u;
-                        smem.u.p1.lut.iq3[gt] =
-                            (b0 & 0xFFu) | ((b1 & 0xFFu) << 8u) | ((b2 & 0xFFu) << 16u) | ((b3 & 0xFFu) << 24u);
+                        const uint4 u = reinterpret_cast<const uint4 *>(hq8)[utid];
+                        reinterpret_cast<int4 *>(smem.u.p1.h_q8)[utid] = make_int4(u.x, u.y, u.z, u.w);
                     }
-                }
-                if constexpr (kUpIq2xxsLds)
-                {
-                    const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2xxs));
-                    if (static_cast<unsigned>(tid) < 256u)
-                        smem.u.p1.lut.up_iq2xxs[tid] = src[tid];
-                }
-                __syncthreads();
-
-                const std::uint32_t *gate_iq3_lds = nullptr;
-                const uint2 *gate_iq2_lds = nullptr;
-                if constexpr (kGateIq3OrQ6Lds) gate_iq3_lds = smem.u.p1.lut.iq3;
-                if constexpr (kGateIq2Lds)     gate_iq2_lds = smem.u.p1.lut.iq2;
-                const std::uint64_t *gate_iq2_glb =
-                    (GateCB == 16u) ? readfirstlanePtr(iq_tables.iq1s)
-                    : (GateCB == 13u) ? readfirstlanePtr(iq_tables.iq2s)
-                    : (GateCB == 14u) ? readfirstlanePtr(iq_tables.iq2xs)
-                    : (GateCB == 15u) ? readfirstlanePtr(iq_tables.iq2xxs)
-                    : nullptr;
-
-                constexpr unsigned kSplits = (kBlockThreads == 512u) ? 8u : 4u;
-                constexpr unsigned kSplitShift = (kBlockThreads == 512u) ? 3u : 2u;
-                const unsigned is_up = static_cast<unsigned>(tid) >> ((kBlockThreads == 512u) ? 8u : 7u);
-                const unsigned q = (static_cast<unsigned>(tid) >> 5u) & (kSplits - 1u);
-                const unsigned col32 = static_cast<unsigned>(tid & 31);
-                const unsigned k_parts = min(h_blocks, static_cast<unsigned>(MoEProjectionNumericalContract::ordered_k_partitions));
-                const unsigned bpp = k_parts > 0u ? ((h_blocks + k_parts - 1u) / k_parts) : 1u;
-                const unsigned active_parts = (bpp > 0u) ? min(k_parts, (h_blocks + bpp - 1u) / bpp) : 0u;
-                const unsigned p_beg = (q * active_parts) >> kSplitShift;
-                const unsigned p_end = ((q + 1u) * active_parts) >> kSplitShift;
-
-                #pragma unroll 1
-                for (unsigned wi = bid; wi < total_claims; wi += gdim)
-                {
-                    const unsigned k = (tiles_f32 == 20u && wi < 16384u) ? ((wi * 3277u) >> 16u) : (wi / tiles_f32);
-                    const unsigned tile32 = wi - k * tiles_f32;
-                    const int expert = smem.header.experts[k];
-                    const unsigned col = tile32 * 32u + col32;
-                    const bool col_ok = (col < F);
-                    if (__builtin_expect(expert < 0 || static_cast<unsigned>(expert) >= expert_count, 0))
+                    if (utid < cached_hb)
                     {
-                        if (tid < 32 && col_ok)
+                        smem.u.p1.h_meta[utid] = make_float2(hsc[utid], static_cast<float>(hsm[utid]));
+                    }
+
+                    constexpr bool kGateIq2Lds = (GateCB == 13u || GateCB == 14u || GateCB == 15u);
+                    constexpr bool kGateIq3Lds = (GateCB == 11u || GateCB == 12u);
+                    constexpr bool kUpIq2xxsLds = (GateCB != UpCB && UpCB == 15u);
+                    if constexpr (GateCB == 13u)
+                    {
+                        const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2s));
+                        for (unsigned i = utid; i < 1024u; i += kBlockThreads)
+                            smem.u.p1.lut.iq2[i] = src[i];
+                    }
+                    else if constexpr (GateCB == 14u)
+                    {
+                        const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2xs));
+                        for (unsigned i = utid; i < 512u; i += kBlockThreads)
+                            smem.u.p1.lut.iq2[i] = src[i];
+                    }
+                    else if constexpr (GateCB == 15u)
+                    {
+                        const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2xxs));
+                        if (utid < 256u)
+                            smem.u.p1.lut.iq2[utid] = src[utid];
+                    }
+                    else if constexpr (GateCB == 12u)
+                    {
+                        const auto *src = readfirstlanePtr(iq_tables.iq3xxs);
+                        if (utid < 256u)
+                            smem.u.p1.lut.iq3[utid] = src[utid];
+                    }
+                    else if constexpr (GateCB == 11u)
+                    {
+                        const auto *src = readfirstlanePtr(iq_tables.iq3s);
+                        for (unsigned i = utid; i < 512u; i += kBlockThreads)
+                            smem.u.p1.lut.iq3[i] = src[i];
+                    }
+                    if constexpr (kUpIq2xxsLds)
+                    {
+                        const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2xxs));
+                        if (utid < 256u)
+                            smem.u.p1.lut.up_iq2xxs[utid] = src[utid];
+                    }
+                    __syncthreads();
+
+                    const std::uint32_t *gate_iq3_lds = nullptr;
+                    const uint2 *gate_iq2_lds = nullptr;
+                    if constexpr (kGateIq3Lds) gate_iq3_lds = smem.u.p1.lut.iq3;
+                    if constexpr (kGateIq2Lds) gate_iq2_lds = smem.u.p1.lut.iq2;
+                    const std::uint64_t *gate_iq2_glb =
+                        (GateCB == 16u) ? readfirstlanePtr(iq_tables.iq1s)
+                        : (GateCB == 13u) ? readfirstlanePtr(iq_tables.iq2s)
+                        : (GateCB == 14u) ? readfirstlanePtr(iq_tables.iq2xs)
+                        : (GateCB == 15u) ? readfirstlanePtr(iq_tables.iq2xxs)
+                        : nullptr;
+
+                    const unsigned col_shift = use_16 ? 4u : 5u;
+                    const unsigned split_shift = ((kBlockThreads == 512u) ? 8u : 7u) - col_shift;
+                    const unsigned is_up = utid >> ((kBlockThreads == 512u) ? 8u : 7u);
+                    const unsigned q = (utid >> col_shift) & ((1u << split_shift) - 1u);
+                    const unsigned col_in = utid & (p1_cols - 1u);
+                    const unsigned k_parts = min(h_blocks, static_cast<unsigned>(MoEProjectionNumericalContract::ordered_k_partitions));
+                    const unsigned bpp = k_parts > 0u ? ((h_blocks + k_parts - 1u) / k_parts) : 1u;
+                    const unsigned active_parts = (bpp > 0u) ? min(k_parts, (h_blocks + bpp - 1u) / bpp) : 0u;
+                    const unsigned p_beg = (q * active_parts) >> split_shift;
+                    const unsigned p_end = ((q + 1u) * active_parts) >> split_shift;
+
+                    #pragma unroll 1
+                    for (unsigned wi = bid; wi < total_claims_p1; wi += gdim)
+                    {
+                        const unsigned k = (p1_tiles == 40u) ? __umulhi(wi, 107374183u)
+                                         : (p1_tiles == 20u) ? __umulhi(wi, 214748365u)
+                                         : (wi / p1_tiles);
+                        const unsigned tile = wi - k * p1_tiles;
+                        const int expert = smem.header.experts[k];
+                        const unsigned col = tile * p1_cols + col_in;
+                        const bool col_ok = (col < F);
+                        if (__builtin_expect(expert < 0 || static_cast<unsigned>(expert) >= expert_count, 0))
+                            continue;
+
+                        const DeviceNativeQuantisedMatrixDesc wdesc =
+                            (is_up == 0u) ? experts_table[expert].gate : experts_table[expert].up;
+                        const uint8_t *wp = readfirstlanePtr(wdesc.payload);
+                        const uint16_t *ws = readfirstlanePtr(static_cast<const uint16_t *>(wdesc.scales));
+                        const uint16_t *wm = readfirstlanePtr(static_cast<const uint16_t *>(wdesc.mins));
+                        const std::uint8_t w_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(wdesc.metadata_layout));
+
+                        if (col_ok)
                         {
-                            const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + tile32;
-                            m1Quantize32ToSoA(0.0f, col32, aq8 + std::size_t(k) * F + tile32 * 32u, asc + blk, asm_ + blk);
-                        }
-                        continue;
-                    }
-
-                    const DeviceNativeQuantisedMatrixDesc wdesc =
-                        (is_up == 0u) ? experts_table[expert].gate : experts_table[expert].up;
-                    const uint8_t *wp = readfirstlanePtr(wdesc.payload);
-                    const uint16_t *ws = readfirstlanePtr(static_cast<const uint16_t *>(wdesc.scales));
-                    const uint16_t *wm = readfirstlanePtr(static_cast<const uint16_t *>(wdesc.mins));
-                    const std::uint8_t w_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(wdesc.metadata_layout));
-
-                    if (col_ok)
-                    {
-                        auto dispatchRole = [&]<int CB>(
-                            const std::uint32_t *iq3_l, const std::uint64_t *iq2_g, const uint2 *iq2_l) __attribute__((always_inline)) {
-                            if constexpr (kFastIsSBCodedCapable<CB>)
-                            {
-                                if (__builtin_expect(w_lay == 0x80u, 1))
-                                    m1StreamPartitionsFast<CB, 1, kM1CachedHBlocks, 32u>(
-                                        wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
-                                        smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
-                                        iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
-                                else if constexpr (CB == 5 || CB == 7)
+                            auto dispatchRole = [&]<int CB>(
+                                const std::uint32_t *iq3_l, const std::uint64_t *iq2_g, const uint2 *iq2_l) __attribute__((always_inline)) {
+                                if constexpr (kFastIsSBCodedCapable<CB>)
                                 {
-                                    if (__builtin_expect(w_lay == 0u, 1))
-                                        m1StreamPartitionsFast<CB, 0, kM1CachedHBlocks, 32u>(
+                                    if (__builtin_expect(w_lay == 0x80u, 1))
+                                        m1StreamPartitionsFast<CB, 1, kM1CachedHBlocks, 32u>(
                                             wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
-                                            smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
-                                            iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
+                                            smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm,
+                                            iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col_in);
                                     else
                                         m1StreamPartitionsFast<CB, 2, kM1CachedHBlocks, 32u>(
                                             wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
-                                            smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
-                                            iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
+                                            smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm,
+                                            iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col_in);
                                 }
                                 else
-                                    m1StreamPartitionsFast<CB, 2, kM1CachedHBlocks, 32u>(
+                                {
+                                    m1StreamPartitionsFast<CB, 0, kM1CachedHBlocks, 32u>(
                                         wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
-                                        smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
-                                        iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
+                                        smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm,
+                                        iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col_in);
+                                }
+                            };
+                            if constexpr (GateCB == UpCB)
+                                dispatchRole.template operator()<GateCB>(gate_iq3_lds, gate_iq2_glb, gate_iq2_lds);
+                            else if (is_up == 0u)
+                                dispatchRole.template operator()<GateCB>(gate_iq3_lds, gate_iq2_glb, gate_iq2_lds);
+                            else
+                            {
+                                const uint2 *up_iq2_lds = nullptr;
+                                if constexpr (kUpIq2xxsLds) up_iq2_lds = smem.u.p1.lut.up_iq2xxs;
+                                const std::uint64_t *up_iq2_glb =
+                                    (UpCB == 15u) ? readfirstlanePtr(iq_tables.iq2xxs)
+                                    : (UpCB == 13u) ? readfirstlanePtr(iq_tables.iq2s)
+                                    : (UpCB == 14u) ? readfirstlanePtr(iq_tables.iq2xs)
+                                    : (UpCB == 16u) ? readfirstlanePtr(iq_tables.iq1s)
+                                    : nullptr;
+                                dispatchRole.template operator()<UpCB>(nullptr, up_iq2_glb, up_iq2_lds);
+                            }
+                        }
+                        __syncthreads();
+
+                        if (utid < p1_cols && col_ok)
+                        {
+                            float gv = 0.0f, uv = 0.0f;
+                            #pragma unroll 1
+                            for (unsigned p = 0u; p < active_parts; ++p)
+                            {
+                                const float gp = smem.u.p1.part[0][p][col_in];
+                                const float up = smem.u.p1.part[1][p][col_in];
+                                gv = (k_parts == 1u) ? gp : device_fp32_contract::add(gv, gp);
+                                uv = (k_parts == 1u) ? up : device_fp32_contract::add(uv, up);
+                            }
+                            if (k_parts > 1u && active_parts < k_parts)
+                            {
+                                gv = device_fp32_contract::add(gv, 0.0f);
+                                uv = device_fp32_contract::add(uv, 0.0f);
+                            }
+                            const float sw = m1BranchlessSwiGLU(gv, uv);
+                            if (use_16)
+                            {
+                                gate_sw_fp32[std::size_t(k) * F + col] = sw;
                             }
                             else
                             {
-                                m1StreamPartitionsFast<CB, 0, kM1CachedHBlocks, 32u>(
-                                    wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
-                                    smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
-                                    iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
+                                const unsigned top_k_u = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(top_k));
+                                const unsigned f_blks = F >> 5u;
+                                auto *ab = reinterpret_cast<std::uint8_t *>(gate_sw_fp32);
+                                const std::size_t a_code_bytes = static_cast<std::size_t>(top_k_u) * F;
+                                const std::size_t a_sc_bytes = static_cast<std::size_t>(top_k_u) * f_blks * sizeof(float);
+                                auto *aq8 = reinterpret_cast<std::int8_t *>(ab);
+                                auto *asc = reinterpret_cast<float *>(ab + a_code_bytes);
+                                auto *asm_ = reinterpret_cast<std::int32_t *>(ab + a_code_bytes + a_sc_bytes);
+                                const std::size_t blk = static_cast<std::size_t>(k) * f_blks + tile;
+                                m1Quantize32ToSoA(sw, col_in, aq8 + std::size_t(k) * F + tile * 32u, asc + blk, asm_ + blk);
                             }
-                        };
-                        if constexpr (GateCB == UpCB)
-                        {
-                            dispatchRole.template operator()<GateCB>(gate_iq3_lds, gate_iq2_glb, gate_iq2_lds);
                         }
-                        else if (is_up == 0u)
-                        {
-                            dispatchRole.template operator()<GateCB>(gate_iq3_lds, gate_iq2_glb, gate_iq2_lds);
-                        }
-                        else
-                        {
-                            const uint2 *up_iq2_lds = nullptr;
-                            if constexpr (kUpIq2xxsLds) up_iq2_lds = smem.u.p1.lut.up_iq2xxs;
-                            const std::uint64_t *up_iq2_glb =
-                                (UpCB == 15u) ? readfirstlanePtr(iq_tables.iq2xxs)
-                                : (UpCB == 13u) ? readfirstlanePtr(iq_tables.iq2s)
-                                : (UpCB == 14u) ? readfirstlanePtr(iq_tables.iq2xs)
-                                : (UpCB == 16u) ? readfirstlanePtr(iq_tables.iq1s)
-                                : nullptr;
-                            dispatchRole.template operator()<UpCB>(nullptr, up_iq2_glb, up_iq2_lds);
-                        }
+                        if (wi + gdim < total_claims_p1)
+                            __syncthreads();
+                    }
+                }
+                else
+                {
+                    // Slow / Compat all-19-codebook path (Q2_K(10), IQ1_M(17), Compat(255), 256t -> 32c x 4q -> SoA Q8).
+                    rocm_q8_residual::NativeDecoder decoder(iq_tables);
+                    const unsigned cached_hb = min(h_blocks, kM1CachedHBlocks);
+                    if (static_cast<unsigned>(tid) < cached_hb)
+                    {
+                        const uint4 u0 = loadSAddrU4(hq8, static_cast<unsigned>(tid) * 32u);
+                        const uint4 u1 = loadSAddrU4(hq8, static_cast<unsigned>(tid) * 32u + 16u);
+                        auto *dst4 = reinterpret_cast<uint4 *>(smem.u.slow.slow_q8[tid].codes);
+                        dst4[0] = u0;
+                        dst4[1] = u1;
+                        smem.u.slow.slow_q8[tid].scale = hsc[tid];
+                        smem.u.slow.slow_q8[tid].sum = hsm[tid];
                     }
                     __syncthreads();
 
-                    if (tid < 32 && col_ok)
+                    const unsigned top_k_u = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(top_k));
+                    const unsigned f_blocks = F >> 5u;
+                    auto *ab = reinterpret_cast<std::uint8_t *>(gate_sw_fp32);
+                    const std::size_t a_code_bytes = static_cast<std::size_t>(top_k_u) * F;
+                    const std::size_t a_sc_bytes = static_cast<std::size_t>(top_k_u) * f_blocks * sizeof(float);
+                    auto *aq8 = reinterpret_cast<std::int8_t *>(ab);
+                    auto *asc = reinterpret_cast<float *>(ab + a_code_bytes);
+                    auto *asm_ = reinterpret_cast<std::int32_t *>(ab + a_code_bytes + a_sc_bytes);
+
+                    const unsigned is_up = static_cast<unsigned>(tid >> 7);
+                    const unsigned q = static_cast<unsigned>((tid >> 5) & 3);
+                    const unsigned col32 = static_cast<unsigned>(tid & 31);
+                    const unsigned k_parts = min(h_blocks, static_cast<unsigned>(MoEProjectionNumericalContract::ordered_k_partitions));
+                    const unsigned bpp = k_parts > 0u ? ((h_blocks + k_parts - 1u) / k_parts) : 1u;
+                    const unsigned active_parts = (bpp > 0u) ? min(k_parts, (h_blocks + bpp - 1u) / bpp) : 0u;
+                    const unsigned p_beg = (q * active_parts) >> 2u;
+                    const unsigned p_end = ((q + 1u) * active_parts) >> 2u;
+
+                    #pragma unroll 1
+                    for (unsigned wi = bid; wi < total_claims_p1; wi += gdim)
                     {
-                        float gv = 0.0f, uv = 0.0f;
-                        #pragma unroll 1
-                        for (unsigned p = 0u; p < active_parts; ++p)
+                        const unsigned k = wi / p1_tiles;
+                        const unsigned tile32 = wi - k * p1_tiles;
+                        const int expert = smem.header.experts[k];
+                        const unsigned col = tile32 * 32u + col32;
+                        const bool col_ok = (col < F);
+                        if (expert < 0 || static_cast<unsigned>(expert) >= expert_count)
+                            continue;
+
+                        const DeviceNativeQuantisedMatrixDesc wdesc =
+                            (is_up == 0u) ? experts_table[expert].gate : experts_table[expert].up;
+                        if (col_ok)
                         {
-                            const float gp = smem.u.p1.part[0][p][col32];
-                            const float up = smem.u.p1.part[1][p][col32];
-                            gv = (k_parts == 1u) ? gp : device_fp32_contract::add(gv, gp);
-                            uv = (k_parts == 1u) ? up : device_fp32_contract::add(uv, up);
+                            const auto *pay = wdesc.payload;
+                            const auto *sc = static_cast<const std::uint16_t *>(wdesc.scales);
+                            const auto *mn = static_cast<const std::uint16_t *>(wdesc.mins);
+                            const auto *em = static_cast<const std::uint32_t *>(wdesc.emins);
+                            const std::uint8_t lay = wdesc.metadata_layout;
+                            for (unsigned p = p_beg; p < p_end; ++p)
+                            {
+                                const unsigned b0 = p * bpp;
+                                const unsigned b1 = min(h_blocks, b0 + bpp);
+                                float pacc = 0.0f;
+                                for (unsigned b = b0; b < b1; ++b)
+                                {
+                                    if (__builtin_expect(b >= kM1CachedHBlocks, 0))
+                                        __builtin_trap();
+                                    LdsPtr<const FastQ8Block48> qptr = asLds<const FastQ8Block48>(&smem.u.slow.slow_q8[b]);
+                                    float c = 0.0f;
+                                    if constexpr (GateCB == kFastDynamicCodebook || UpCB == kFastDynamicCodebook)
+                                        c = fastStreamBlockContributionIdxDynamic(wdesc.codebook_id, decoder, pay, sc, mn, em, lay, b, col, F, qptr);
+                                    else if (is_up == 0u)
+                                        c = fastStreamBlockContributionIdx<GateCB>(decoder, pay, sc, mn, em, lay, b, col, F, qptr);
+                                    else
+                                        c = fastStreamBlockContributionIdx<UpCB>(decoder, pay, sc, mn, em, lay, b, col, F, qptr);
+                                    pacc = rocm_native_quantised_accumulate_rn(pacc, c);
+                                }
+                                smem.u.slow.part.gu[is_up][p][col32] = device_fp32_contract::multiply(pacc, 1.0f);
+                            }
                         }
-                        if (k_parts > 1u && active_parts < k_parts)
-                        {
-                            gv = device_fp32_contract::add(gv, 0.0f);
-                            uv = device_fp32_contract::add(uv, 0.0f);
-                        }
-                        const float sw = m1BranchlessSwiGLU(gv, uv);
-                        const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + tile32;
-                        m1Quantize32ToSoA(sw, col32, aq8 + std::size_t(k) * F + tile32 * 32u, asc + blk, asm_ + blk);
-                    }
-                    if (wi + gdim < total_claims)
                         __syncthreads();
-                }
-            }
-            else
-            {
-                // Slow / Compat all-19-codebook path (Q2_K(10), IQ1_M(17), Compat(255), 256t -> 32c x 4q -> direct SoA Q8!)
-                rocm_q8_residual::NativeDecoder decoder(iq_tables);
-                const unsigned cached_hb = min(h_blocks, kM1CachedHBlocks);
-                if (static_cast<unsigned>(tid) < cached_hb)
-                {
-                    const uint4 u0 = loadSAddrU4(hq8, static_cast<unsigned>(tid) * 32u);
-                    const uint4 u1 = loadSAddrU4(hq8, static_cast<unsigned>(tid) * 32u + 16u);
-                    auto *dst4 = reinterpret_cast<uint4 *>(smem.u.slow.slow_q8[tid].codes);
-                    dst4[0] = u0; dst4[1] = u1;
-                    smem.u.slow.slow_q8[tid].scale = hsc[tid];
-                    smem.u.slow.slow_q8[tid].sum = hsm[tid];
-                }
-                __syncthreads();
-
-                const unsigned is_up = static_cast<unsigned>(tid >> 7);
-                const unsigned q = static_cast<unsigned>((tid >> 5) & 3);
-                const unsigned col32 = static_cast<unsigned>(tid & 31);
-                const unsigned k_parts = min(h_blocks, static_cast<unsigned>(MoEProjectionNumericalContract::ordered_k_partitions));
-                const unsigned bpp = k_parts > 0u ? ((h_blocks + k_parts - 1u) / k_parts) : 1u;
-                const unsigned active_parts = (bpp > 0u) ? min(k_parts, (h_blocks + bpp - 1u) / bpp) : 0u;
-                const unsigned p_beg = (q * active_parts) >> 2u;
-                const unsigned p_end = ((q + 1u) * active_parts) >> 2u;
-
-                #pragma unroll 1
-                for (unsigned wi = bid; wi < total_claims; wi += gdim)
-                {
-                    const unsigned k = wi / tiles_f32;
-                    const unsigned tile32 = wi - k * tiles_f32;
-                    const int expert = smem.header.experts[k];
-                    const unsigned col = tile32 * 32u + col32;
-                    const bool col_ok = (col < F);
-                    if (expert < 0 || static_cast<unsigned>(expert) >= expert_count)
-                    {
                         if (tid < 32 && col_ok)
                         {
-                            const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + tile32;
-                            m1Quantize32ToSoA(0.0f, col32, aq8 + std::size_t(k) * F + tile32 * 32u, asc + blk, asm_ + blk);
-                        }
-                        continue;
-                    }
-                    const DeviceNativeQuantisedMatrixDesc wdesc =
-                        (is_up == 0u) ? experts_table[expert].gate : experts_table[expert].up;
-                    if (col_ok)
-                    {
-                        const auto *pay = wdesc.payload;
-                        const auto *sc = static_cast<const std::uint16_t *>(wdesc.scales);
-                        const auto *mn = static_cast<const std::uint16_t *>(wdesc.mins);
-                        const auto *em = static_cast<const std::uint32_t *>(wdesc.emins);
-                        const std::uint8_t lay = wdesc.metadata_layout;
-                        for (unsigned p = p_beg; p < p_end; ++p)
-                        {
-                            const unsigned b0 = p * bpp;
-                            const unsigned b1 = min(h_blocks, b0 + bpp);
-                            float pacc = 0.0f;
-                            for (unsigned b = b0; b < b1; ++b)
+                            float gv = 0.0f, uv = 0.0f;
+                            for (unsigned p = 0u; p < active_parts; ++p)
                             {
-                                if (__builtin_expect(b >= kM1CachedHBlocks, 0))
-                                    __builtin_trap();
-                                LdsPtr<const FastQ8Block48> qptr = asLds<const FastQ8Block48>(&smem.u.slow.slow_q8[b]);
-                                float c = 0.0f;
-                                if constexpr (GateCB == kFastDynamicCodebook || UpCB == kFastDynamicCodebook)
-                                    c = fastStreamBlockContributionIdxDynamic(wdesc.codebook_id, decoder, pay, sc, mn, em, lay, b, col, F, qptr);
-                                else if (is_up == 0u)
-                                    c = fastStreamBlockContributionIdx<GateCB>(decoder, pay, sc, mn, em, lay, b, col, F, qptr);
-                                else
-                                    c = fastStreamBlockContributionIdx<UpCB>(decoder, pay, sc, mn, em, lay, b, col, F, qptr);
-                                pacc = rocm_native_quantised_accumulate_rn(pacc, c);
+                                gv = (k_parts == 1u) ? smem.u.slow.part.gu[0][p][col32] : device_fp32_contract::add(gv, smem.u.slow.part.gu[0][p][col32]);
+                                uv = (k_parts == 1u) ? smem.u.slow.part.gu[1][p][col32] : device_fp32_contract::add(uv, smem.u.slow.part.gu[1][p][col32]);
                             }
-                            smem.u.slow.part.gu[is_up][p][col32] = device_fp32_contract::multiply(pacc, 1.0f);
+                            if (k_parts > 1u && active_parts < k_parts)
+                            {
+                                gv = device_fp32_contract::add(gv, 0.0f);
+                                uv = device_fp32_contract::add(uv, 0.0f);
+                            }
+                            const float sw = m1BranchlessSwiGLU(gv, uv);
+                            const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + tile32;
+                            m1Quantize32ToSoA(sw, col32, aq8 + std::size_t(k) * F + tile32 * 32u, asc + blk, asm_ + blk);
                         }
+                        if (wi + gdim < total_claims_p1)
+                            __syncthreads();
                     }
-                    __syncthreads();
-                    if (tid < 32 && col_ok)
-                    {
-                        float gv = 0.0f, uv = 0.0f;
-                        for (unsigned p = 0u; p < active_parts; ++p)
-                        {
-                            gv = (k_parts == 1u) ? smem.u.slow.part.gu[0][p][col32] : device_fp32_contract::add(gv, smem.u.slow.part.gu[0][p][col32]);
-                            uv = (k_parts == 1u) ? smem.u.slow.part.gu[1][p][col32] : device_fp32_contract::add(uv, smem.u.slow.part.gu[1][p][col32]);
-                        }
-                        if (k_parts > 1u && active_parts < k_parts)
-                        {
-                            gv = device_fp32_contract::add(gv, 0.0f);
-                            uv = device_fp32_contract::add(uv, 0.0f);
-                        }
-                        const float sw = m1BranchlessSwiGLU(gv, uv);
-                        const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + tile32;
-                        m1Quantize32ToSoA(sw, col32, aq8 + std::size_t(k) * F + tile32 * 32u, asc + blk, asm_ + blk);
-                    }
-                    if (wi + gdim < total_claims)
-                        __syncthreads();
                 }
+
+                // Producer-only Sync 1 arrival (only n_p1 CTAs arrive!).
+                m1BarrierArriveWeighted(LLAMINAR_FOLLOWER_FIELD(barrier_state) + 6u, bid, n_p1, /*drain_vm=*/true);
             }
         }
 
-        // Barrier 2: All live_entries SoA SwiGLU activations visible in L2.
-        FastWeightedGridBarrier{LLAMINAR_FOLLOWER_FIELD(barrier_state)}.sync<2>();
+        // Producer-only Sync 1 wait (only P2 CTAs wait for n_p1 arrivals; excess P1 CTAs exit now!).
+        {
+            const unsigned H = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(hidden_columns));
+            const unsigned gdim = gridDim.x;
+            const unsigned p2_mode = m1SelectP2Mode<kFastPath, kBlockThreads>(live_entries, H, gdim);
+            const unsigned p2_tiles = (p2_mode == 0u) ? ((H + 31u) >> 5u)
+                                    : ((p2_mode == 1u) ? ((H + 63u) >> 6u) : ((H + 127u) >> 7u));
+            const unsigned n_p2 = min(gdim, live_entries * p2_tiles);
+            if (blockIdx.x >= n_p2)
+                return;
+            m1BarrierWaitEpoch(LLAMINAR_FOLLOWER_FIELD(barrier_state) + 6u, smem.sync_epochs[1],
+                               /*invalidate_l1=*/true, /*join_workgroup=*/true);
+        }
 
         // =====================================================================
-        // Phase 2 (All CTAs): (128-col on 512t / 64-col on 256t) x 4q Down (ZERO quantize!)
+        // Phase 2 (bid < n_p2): Runtime-Adaptive Down + Block 0 Hoisted PCIe ReturnDesc
+        //   Fast: 32c x 16q (le=1) / 64c x 8q / 128c x 4q (le>=2, ZERO quantize!)
+        //   Slow/Compat: 64c x 4q (256t, ZERO quantize!)
         // =====================================================================
         {
             const int tid = freshTid();
             const unsigned bid = blockIdx.x;
             const unsigned gdim = gridDim.x;
-            const unsigned q = (kBlockThreads == 512u)
-                ? (static_cast<unsigned>(tid >> 7) & 3u)
-                : static_cast<unsigned>(tid >> 6);
-            const unsigned col_in = static_cast<unsigned>(tid) & (kDnTileCols - 1u);
+            const unsigned H = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(hidden_columns));
+            const unsigned F = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(routed_columns));
+            const unsigned f_blocks = F >> 5u;
+            const unsigned p2_mode = m1SelectP2Mode<kFastPath, kBlockThreads>(live_entries, H, gdim);
+            const unsigned dn_col_shift = 5u + p2_mode;
+            const unsigned dn_cols = 1u << dn_col_shift;
+            const unsigned dn_split_shift = ((kBlockThreads == 512u) ? 9u : 8u) - dn_col_shift;
+            const unsigned tiles_h = (p2_mode == 0u) ? ((H + 31u) >> 5u)
+                                   : ((p2_mode == 1u) ? ((H + 63u) >> 6u) : ((H + 127u) >> 7u));
+            const unsigned total_claims_p2 = live_entries * tiles_h;
+            const unsigned n_p2 = min(gdim, total_claims_p2);
+            const float *const gate_sw_fp32 = LLAMINAR_FOLLOWER_FIELD(scratch_gate_partials);
+
+            // Issue Block 0's 80B PCIe return_descriptor store NOW so it overlaps 100% with P2
+            // weight streaming and drains for FREE at Sync 2!
+            if (bid == 0u && static_cast<unsigned>(tid) < Phase0BurstLds::kDescWords)
+            {
+                const std::uint32_t bank = moeOverlayActivationBufferIndex(args.return_launch.packet.stage_ordinal);
+                auto *dst_ret = reinterpret_cast<std::uint64_t *>(
+                    &args.return_launch.packet.control->buffers[bank].return_descriptor);
+                __builtin_nontemporal_store(smem.ret_desc_words[tid], dst_ret + tid);
+            }
+
+            const unsigned utid = static_cast<unsigned>(tid);
+            const unsigned q = utid >> dn_col_shift;
+            const unsigned col_in = utid & (dn_cols - 1u);
             const unsigned sub32 = col_in >> 5u;
             const unsigned l32 = col_in & 31u;
-            const unsigned tiles_h = (H + kDnTileCols - 1u) / kDnTileCols;
-            const unsigned total_claims = live_entries * tiles_h;
+            const unsigned sub_all = utid >> 5u;
+            const unsigned l32_all = utid & 31u;
             const DeviceMoEExpertDescriptorView *experts_table = readfirstlanePtr(smem.header.experts_table);
             const unsigned expert_count = __builtin_amdgcn_readfirstlane(smem.header.expert_count);
             float *mapped_out = args.return_launch.packet.returned.canonical_route_contributions_fp32;
@@ -1429,63 +1906,50 @@ namespace llaminar2::rocm::mapped_follower_moe
             const unsigned k_parts = min(f_blocks, static_cast<unsigned>(MoEProjectionNumericalContract::ordered_k_partitions));
             const unsigned bpp = k_parts > 0u ? ((f_blocks + k_parts - 1u) / k_parts) : 1u;
             const unsigned active_parts = (bpp > 0u) ? min(k_parts, (f_blocks + bpp - 1u) / bpp) : 0u;
-            const unsigned p_beg = (q * active_parts) >> 2u;
-            const unsigned p_end = ((q + 1u) * active_parts) >> 2u;
+            const unsigned p_beg = (q * active_parts) >> dn_split_shift;
+            const unsigned p_end = ((q + 1u) * active_parts) >> dn_split_shift;
 
-            if constexpr (kM1FastCB<DownCB>)
+            if constexpr (kFastPath)
             {
                 constexpr bool kDnIq2Lds = (DownCB == 13u || DownCB == 14u || DownCB == 15u);
-                constexpr bool kDnIq3OrQ6Lds = (DownCB == 11u || DownCB == 12u || DownCB == 8u);
+                constexpr bool kDnIq3Lds = (DownCB == 11u || DownCB == 12u);
                 if constexpr (DownCB == 13u)
                 {
                     const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2s));
-                    for (unsigned i = static_cast<unsigned>(tid); i < 1024u; i += kBlockThreads)
+                    for (unsigned i = utid; i < 1024u; i += kBlockThreads)
                         smem.u.p2.lut.iq2[i] = src[i];
                 }
                 else if constexpr (DownCB == 14u)
                 {
                     const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2xs));
-                    for (unsigned i = static_cast<unsigned>(tid); i < 512u; i += kBlockThreads)
+                    for (unsigned i = utid; i < 512u; i += kBlockThreads)
                         smem.u.p2.lut.iq2[i] = src[i];
                 }
                 else if constexpr (DownCB == 15u)
                 {
                     const auto *src = reinterpret_cast<const uint2 *>(readfirstlanePtr(iq_tables.iq2xxs));
-                    if (static_cast<unsigned>(tid) < 256u)
-                        smem.u.p2.lut.iq2[tid] = src[tid];
+                    if (utid < 256u)
+                        smem.u.p2.lut.iq2[utid] = src[utid];
                 }
                 else if constexpr (DownCB == 12u)
                 {
                     const auto *src = readfirstlanePtr(iq_tables.iq3xxs);
-                    if (static_cast<unsigned>(tid) < 256u)
-                        smem.u.p2.lut.iq3[tid] = src[tid];
+                    if (utid < 256u)
+                        smem.u.p2.lut.iq3[utid] = src[utid];
                 }
                 else if constexpr (DownCB == 11u)
                 {
                     const auto *src = readfirstlanePtr(iq_tables.iq3s);
-                    for (unsigned i = static_cast<unsigned>(tid); i < 512u; i += kBlockThreads)
+                    for (unsigned i = utid; i < 512u; i += kBlockThreads)
                         smem.u.p2.lut.iq3[i] = src[i];
                 }
-                else if constexpr (DownCB == 8u)
-                {
-                    if (static_cast<unsigned>(tid) < 256u)
-                    {
-                        const std::uint32_t gt = static_cast<std::uint32_t>(tid);
-                        const std::uint32_t b0 = ((gt & 0x03u) << 4u) - 0x20u;
-                        const std::uint32_t b1 = ((gt & 0x0Cu) << 2u) - 0x20u;
-                        const std::uint32_t b2 = ((gt & 0x30u)      ) - 0x20u;
-                        const std::uint32_t b3 = ((gt & 0xC0u) >> 2u) - 0x20u;
-                        smem.u.p2.lut.iq3[gt] =
-                            (b0 & 0xFFu) | ((b1 & 0xFFu) << 8u) | ((b2 & 0xFFu) << 16u) | ((b3 & 0xFFu) << 24u);
-                    }
-                }
-                if constexpr (kDnIq2Lds || kDnIq3OrQ6Lds)
+                if constexpr (kDnIq2Lds || kDnIq3Lds)
                     __syncthreads();
 
                 const std::uint32_t *dn_iq3_lds = nullptr;
                 const uint2 *dn_iq2_lds = nullptr;
-                if constexpr (kDnIq3OrQ6Lds) dn_iq3_lds = smem.u.p2.lut.iq3;
-                if constexpr (kDnIq2Lds)     dn_iq2_lds = smem.u.p2.lut.iq2;
+                if constexpr (kDnIq3Lds) dn_iq3_lds = smem.u.p2.lut.iq3;
+                if constexpr (kDnIq2Lds) dn_iq2_lds = smem.u.p2.lut.iq2;
                 const std::uint64_t *dn_iq2_glb =
                     (DownCB == 16u) ? readfirstlanePtr(iq_tables.iq1s)
                     : (DownCB == 13u) ? readfirstlanePtr(iq_tables.iq2s)
@@ -1493,14 +1957,21 @@ namespace llaminar2::rocm::mapped_follower_moe
                     : (DownCB == 15u) ? readfirstlanePtr(iq_tables.iq2xxs)
                     : nullptr;
 
+                const bool p1_wrote_fp32 = m1UseP1Tile16<kFastPath>(live_entries, F, gdim);
+                const unsigned top_k_u = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(top_k));
+                const auto *ab = reinterpret_cast<const std::uint8_t *>(gate_sw_fp32);
+                const std::size_t a_code_bytes = static_cast<std::size_t>(top_k_u) * F;
+                const std::size_t a_sc_bytes = static_cast<std::size_t>(top_k_u) * f_blocks * sizeof(float);
+
                 int cached_k = -1;
                 #pragma unroll 1
-                for (unsigned wi = bid; wi < total_claims; wi += gdim)
+                for (unsigned wi = bid; wi < total_claims_p2; wi += gdim)
                 {
-                    const unsigned k = (tiles_h == 20u && wi < 16384u) ? ((wi * 3277u) >> 16u)
-                                     : (tiles_h == 40u && wi < 4096u)  ? ((wi * 1639u) >> 16u)
+                    const unsigned k = (tiles_h == 80u) ? __umulhi(wi, 53687092u)
+                                     : (tiles_h == 40u) ? __umulhi(wi, 107374183u)
+                                     : (tiles_h == 20u) ? __umulhi(wi, 214748365u)
                                      : (wi / tiles_h);
-                    const unsigned first_c = (wi - k * tiles_h) * kDnTileCols;
+                    const unsigned first_c = (wi - k * tiles_h) * dn_cols;
                     const unsigned col = first_c + col_in;
                     const bool col_ok = (col < H);
                     const int orig_slot = smem.header.original_slots[k];
@@ -1509,17 +1980,33 @@ namespace llaminar2::rocm::mapped_follower_moe
 
                     const int expert = smem.header.experts[k];
                     const bool valid_exp = (expert >= 0 && static_cast<unsigned>(expert) < expert_count);
+                    const auto *aq8_k = reinterpret_cast<const std::int8_t *>(ab) + std::size_t(k) * F;
+                    const auto *asc_k = reinterpret_cast<const float *>(ab + a_code_bytes) + std::size_t(k) * f_blocks;
+                    const auto *asm_k = reinterpret_cast<const std::int32_t *>(ab + a_code_bytes + a_sc_bytes) + std::size_t(k) * f_blocks;
+
                     if (valid_exp && static_cast<int>(k) != cached_k)
                     {
                         const unsigned q_blks = min(f_blocks, kM1CachedFBlocks);
-                        if (static_cast<unsigned>(tid) < q_blks)
+                        if (p1_wrote_fp32)
                         {
-                            const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + static_cast<unsigned>(tid);
-                            const uint4 u0 = loadSAddrU4(aq8, static_cast<std::uint32_t>(blk * 32u));
-                            const uint4 u1 = loadSAddrU4(aq8, static_cast<std::uint32_t>(blk * 32u + 16u));
-                            smem.u.p2.f_q8[tid][0] = make_int4(u0.x, u0.y, u0.z, u0.w);
-                            smem.u.p2.f_q8[tid][1] = make_int4(u1.x, u1.y, u1.z, u1.w);
-                            smem.u.p2.f_meta[tid] = make_float2(asc[blk], static_cast<float>(asm_[blk]));
+                            const float *src_sw = gate_sw_fp32 + std::size_t(k) * F;
+                            #pragma unroll 1
+                            for (unsigned b = sub_all; b < q_blks; b += kSubwarps)
+                                m1Quantize32ToLds(src_sw[b * 32u + l32_all], l32_all,
+                                                  smem.u.p2.f_q8[b], &smem.u.p2.f_meta[b]);
+                        }
+                        else
+                        {
+                            if (utid < (q_blks << 1u))
+                            {
+                                const uint4 u = reinterpret_cast<const uint4 *>(aq8_k)[utid];
+                                reinterpret_cast<int4 *>(smem.u.p2.f_q8)[utid] = make_int4(u.x, u.y, u.z, u.w);
+                            }
+                            else if (utid >= 128u && (utid - 128u) < q_blks)
+                            {
+                                const unsigned b = utid - 128u;
+                                smem.u.p2.f_meta[b] = make_float2(asc_k[b], static_cast<float>(asm_k[b]));
+                            }
                         }
                         __syncthreads();
                         cached_k = static_cast<int>(k);
@@ -1532,40 +2019,24 @@ namespace llaminar2::rocm::mapped_follower_moe
                         const uint16_t *ws = readfirstlanePtr(static_cast<const uint16_t *>(wdesc.scales));
                         const uint16_t *wm = readfirstlanePtr(static_cast<const uint16_t *>(wdesc.mins));
                         const std::uint8_t w_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(wdesc.metadata_layout));
-                        const std::int8_t *aq8_k = aq8 + std::size_t(k) * F;
-                        const float *asc_k = asc + std::size_t(k) * f_blocks;
-                        const std::int32_t *asm_k = asm_ + std::size_t(k) * f_blocks;
                         if constexpr (kFastIsSBCodedCapable<DownCB>)
                         {
                             if (__builtin_expect(w_lay == 0x80u, 1))
-                                m1StreamPartitionsFast<DownCB, 1, kM1CachedFBlocks, kDnTileCols>(
+                                m1StreamPartitionsFast<DownCB, 1, kM1CachedFBlocks, kMaxDnCols>(
                                     wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
-                                    smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
+                                    smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k,
                                     dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
-                            else if constexpr (DownCB == 5 || DownCB == 7)
-                            {
-                                if (__builtin_expect(w_lay == 0u, 1))
-                                    m1StreamPartitionsFast<DownCB, 0, kM1CachedFBlocks, kDnTileCols>(
-                                        wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
-                                        smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
-                                        dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
-                                else
-                                    m1StreamPartitionsFast<DownCB, 2, kM1CachedFBlocks, kDnTileCols>(
-                                        wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
-                                        smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
-                                        dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
-                            }
                             else
-                                m1StreamPartitionsFast<DownCB, 2, kM1CachedFBlocks, kDnTileCols>(
+                                m1StreamPartitionsFast<DownCB, 2, kM1CachedFBlocks, kMaxDnCols>(
                                     wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
-                                    smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
+                                    smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k,
                                     dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
                         }
                         else
                         {
-                            m1StreamPartitionsFast<DownCB, 0, kM1CachedFBlocks, kDnTileCols>(
+                            m1StreamPartitionsFast<DownCB, 0, kM1CachedFBlocks, kMaxDnCols>(
                                 wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
-                                smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
+                                smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k,
                                 dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
                         }
                     }
@@ -1610,38 +2081,48 @@ namespace llaminar2::rocm::mapped_follower_moe
                             __builtin_nontemporal_store(out_val, mapped_out + std::size_t(orig_slot) * H + col);
                         }
                     }
-                    if (wi + gdim < total_claims)
+                    if (wi + gdim < total_claims_p2)
                         __syncthreads();
                 }
             }
             else
             {
-                // Slow / Compat Down path (Q2_K(10), IQ1_M(17), Compat(255), 256t -> 64c x 4q, ZERO quantize!)
+                // Slow / Compat Down path (Q2_K(10), IQ1_M(17), Compat(255), 256t -> 64c x 4q, ZERO quantize).
                 rocm_q8_residual::NativeDecoder decoder(iq_tables);
+                const unsigned top_k_u = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(top_k));
+                const auto *ab = reinterpret_cast<const std::uint8_t *>(gate_sw_fp32);
+                const std::size_t a_code_bytes = static_cast<std::size_t>(top_k_u) * F;
+                const std::size_t a_sc_bytes = static_cast<std::size_t>(top_k_u) * f_blocks * sizeof(float);
+                const auto *aq8 = reinterpret_cast<const std::int8_t *>(ab);
+                const auto *asc = reinterpret_cast<const float *>(ab + a_code_bytes);
+                const auto *asm_ = reinterpret_cast<const std::int32_t *>(ab + a_code_bytes + a_sc_bytes);
+
                 int cached_k = -1;
                 #pragma unroll 1
-                for (unsigned wi = bid; wi < total_claims; wi += gdim)
+                for (unsigned wi = bid; wi < total_claims_p2; wi += gdim)
                 {
                     const unsigned k = wi / tiles_h;
-                    const unsigned first_c = (wi - k * tiles_h) * kDnTileCols;
+                    const unsigned first_c = (wi - k * tiles_h) * dn_cols;
                     const unsigned col = first_c + col_in;
                     const bool col_ok = (col < H);
                     const int orig_slot = smem.header.original_slots[k];
-                    if (orig_slot < 0 || static_cast<unsigned>(orig_slot) >= slot_cap) continue;
+                    if (orig_slot < 0 || static_cast<unsigned>(orig_slot) >= slot_cap)
+                        continue;
                     const int expert = smem.header.experts[k];
                     const bool valid_exp = (expert >= 0 && static_cast<unsigned>(expert) < expert_count);
                     if (valid_exp && static_cast<int>(k) != cached_k)
                     {
                         const unsigned q_blks = min(f_blocks, kM1CachedHBlocks);
-                        if (static_cast<unsigned>(tid) < q_blks)
+                        if (utid < q_blks)
                         {
-                            const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + static_cast<unsigned>(tid);
+                            const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + utid;
                             const uint4 u0 = loadSAddrU4(aq8, static_cast<std::uint32_t>(blk * 32u));
                             const uint4 u1 = loadSAddrU4(aq8, static_cast<std::uint32_t>(blk * 32u + 16u));
-                            auto *dst4 = reinterpret_cast<uint4 *>(smem.u.slow.slow_q8[tid].codes);
-                            dst4[0] = u0; dst4[1] = u1;
-                            smem.u.slow.slow_q8[tid].scale = asc[blk];
-                            smem.u.slow.slow_q8[tid].sum = asm_[blk];
+                            auto *dst4 = reinterpret_cast<uint4 *>(smem.u.slow.slow_q8[utid].codes);
+                            dst4[0] = u0;
+                            dst4[1] = u1;
+                            smem.u.slow.slow_q8[utid].scale = asc[blk];
+                            smem.u.slow.slow_q8[utid].sum = asm_[blk];
                         }
                         __syncthreads();
                         cached_k = static_cast<int>(k);
@@ -1709,21 +2190,51 @@ namespace llaminar2::rocm::mapped_follower_moe
                             __builtin_nontemporal_store(out_val, mapped_out + std::size_t(orig_slot) * H + col);
                         }
                     }
-                    if (wi + gdim < total_claims)
+                    if (wi + gdim < total_claims_p2)
                         __syncthreads();
                 }
             }
+
+            // Fire-and-forget producer-only Sync 2 arrival (drains all PCIe Down & ReturnDesc stores!).
+            m1BarrierArriveWeighted(LLAMINAR_FOLLOWER_FIELD(barrier_state) + 7u, bid, n_p2, /*drain_vm=*/true);
         }
 
-        // Barrier 3: Drain all nontemporal PCIe Down stores before system release fence.
-        FastWeightedGridBarrier{LLAMINAR_FOLLOWER_FIELD(barrier_state)}.sync<3>();
+        if (blockIdx.x != 0u)
+            return;
+
+        // Only Block 0 waits for n_p2 arrivals (no workgroupJoin needed; only tid 0 runs P3!).
+        m1BarrierWaitEpoch(LLAMINAR_FOLLOWER_FIELD(barrier_state) + 7u, smem.sync_epochs[2],
+                           /*invalidate_l1=*/false, /*join_workgroup=*/false);
 
         // =====================================================================
-        // Phase 3 (Block 0, Thread 0): Release Return Packet + Record Telemetry
+        // Phase 3 (Block 0, Thread 0): Stripped System Fence + Signal Release + Post-Release Telemetry
         // =====================================================================
-        if (blockIdx.x == 0u && threadIdx.x == 0u)
+        if (threadIdx.x == 0u)
         {
-            followerPackReturnMetadataGranted(args.return_launch.packet);
+            if (__builtin_expect((smem.header.pad0 & 1u) != 0u, 0))
+            {
+                const auto &rlaunch = args.return_launch.packet;
+                auto *grant_w = rlaunch.grant;
+                const std::uint64_t timeline = moeOverlayActivationLeasedTimelineValue(
+                    moeOverlayActivationBufferVisit(rlaunch.stage_ordinal));
+                grant_w->state = moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Complete);
+                auto *status = &rlaunch.control->follower_status;
+                status->digest = grant_w->digest;
+                status->generation = grant_w->generation;
+                status->observed_timeline = timeline;
+                status->operation = moe_activation_packet_device::raw(MoEOverlayActivationOperation::PublishReturn);
+                status->code = moe_activation_packet_device::raw(MoEOverlayActivationStatusCode::Success);
+                status->last_model_layer = rlaunch.model_layer_index;
+                status->last_consumed_stage = grant_w->last_consumed_stage;
+                status->last_published_stage = grant_w->last_published_stage;
+                status->published_payload_bytes = grant_w->published_payload_bytes;
+                status->published_shared_hidden_bytes = grant_w->published_shared_hidden_bytes;
+                status->published_live_rows = grant_w->published_live_rows;
+                status->published_live_entries = grant_w->published_live_entries;
+                status->published_stage_count = grant_w->published_stage_count;
+                __threadfence_system();
+                status->state = moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Complete);
+            }
             __threadfence_system();
             moe_activation_packet_device::storeSystemRelaxed64(args.return_launch.publication);
 
