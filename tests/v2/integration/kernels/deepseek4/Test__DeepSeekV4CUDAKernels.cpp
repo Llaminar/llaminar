@@ -96,9 +96,12 @@ protected:
     /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
     struct RoutedMXFP4Shape { int hidden, intermediate; };
 
-    /** @brief Replay original operators versus retained prefill at the requested fixture geometry. */
+    enum class PackedPostReplay { Arithmetic, JoinedGrid };
+
+    /** @brief Replay arithmetic or observe the joined native graph's submitted work. */
     void replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts = 0,
-        std::optional<RoutedMXFP4Shape> mxShape = std::nullopt);
+        std::optional<RoutedMXFP4Shape> mxShape = std::nullopt,
+        PackedPostReplay mode = PackedPostReplay::Arithmetic);
 
     /** @brief Compare fixed-format ingress replays, optionally with the BF16 q_a seam/reset matrix. */
     template<bool ExactQueryA> void replayResidentPrefillIngress();

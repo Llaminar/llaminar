@@ -10,6 +10,7 @@
  */
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.h"
 #include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
 #include "kernels/cuda/moe/CUDAMoEKernelInternal.h"
@@ -17,10 +18,11 @@
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
 #include <bit>
 
 void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts,
-    std::optional<RoutedMXFP4Shape> mxShape)
+    std::optional<RoutedMXFP4Shape> mxShape, PackedPostReplay mode)
 {
     namespace backend = llaminar2::deepseek4::cuda;
     namespace moe = llaminar2::cuda::moe;
@@ -268,6 +270,12 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         cases.push_back({true, Format::NativeQuantised, &iq4, &iq4xs});
         cases.push_back({true, Format::NativeQuantised, &iq4xs, &iq4});
     }
+    if (mode == PackedPostReplay::JoinedGrid)
+    {
+        if (!hopper || !backend::prefillDecodedKVCompiled())
+            GTEST_SKIP() << "Joined grid replay requires the counted Hopper roster";
+        cases = {{true, Format::NativeQuantised, &nativeFormat}};
+    }
     for (const auto [useQ8, routeFormat, packed, upPeer] : cases)
     {
         SCOPED_TRACE(useQ8 ? "Q8 dense native entry" : "general dense native entry");
@@ -473,6 +481,10 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         EXPECT_EQ(suffixGraph.computeNodeCount(), 2u);
         ASSERT_TRUE(suffixGraph.instantiate());
         EXPECT_EQ(suffixGraph.loweredLiveLaunchSiteCount(), 1u);
+
+#include "DeepSeekV4JoinedPrefillGridReplay.inc"
+
+        if (mode == PackedPostReplay::JoinedGrid) return;
 
         const auto projectFloating = [&](const float *a, const Weight &b, float *c, int m, int n, int k) {
             const float *hostA[]{a}, *hostB[]{static_cast<const float *>(b.weights)};
@@ -908,6 +920,12 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
 TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedChunkReplay)
 {
     replayPackedPrefillPost(4096, true);
+}
+
+/** @test A single packed expert binding witnesses the four-role joined TP grid. */
+TEST_F(DeepSeekV4CUDAKernels, JoinedPrefillGridReplay)
+{
+    replayPackedPrefillPost(33, true, 0, std::nullopt, PackedPostReplay::JoinedGrid);
 }
 
 /** @test Full router tiles, row/expert/K tails and empty resets retain original router and post words. */
