@@ -978,41 +978,22 @@ void rocmQwenSparseFP16Attention(const QwenSparseAttention& p, hipStream_t strea
                     (kStride < rocm_sparse_detail::kFA2SparseMaxOff32Bytes) &&
                     (static_cast<std::uint64_t>(p.token_capacity) <
                      rocm_sparse_detail::kFA2SparseMaxOff32Bytes / static_cast<std::uint64_t>(kStride));
+                const dim3 sparseGrid(numKvGroups, p.row_capacity, 1);
                 if (maxGroupSize > 6)
                 {
-                    // Wide12=true sits at 64 VGPRs on gfx906 (4 CTAs/CU); keep flat grid for 0B spills.
-                    const dim3 sparseGrid(numKvGroups, p.row_capacity, 1);
+                    // Wide12=true: 256 threads (4 waves x 3 heads), 8,448 B LDS, 64 VGPRs (4 CTAs/CU on gfx906).
                     if (useOff32)
-                        rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<true, true, false><<<sparseGrid, 256, 0, stream>>>(p);
+                        rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<true, true><<<sparseGrid, 256, 0, stream>>>(p);
                     else
-                        rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<true, false, false><<<sparseGrid, 256, 0, stream>>>(p);
+                        rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<true, false><<<sparseGrid, 256, 0, stream>>>(p);
                 }
                 else
                 {
-                    // Wide12=false uses 12,408 B LDS & <=56 VGPRs (4 CTAs/CU); persistent row-striding
-                    // over 4*cuCount CTAs eliminates multi-wave launch/drain gaps on any GPU topology.
-                    int activeDevice = 0;
-                    int cuCount = 0;
-                    if (hipGetDevice(&activeDevice) != hipSuccess ||
-                        hipDeviceGetAttribute(&cuCount, hipDeviceAttributeMultiprocessorCount, activeDevice) != hipSuccess ||
-                        cuCount <= 0)
-                        throw std::runtime_error("ROCm FP16 sparse prefill attention: failed to query active device CU count");
-                    const int persRows = std::max(1, std::min(p.row_capacity, (cuCount * 4) / numKvGroups));
-                    const dim3 sparseGrid(numKvGroups, persRows, 1);
-                    if (persRows < p.row_capacity)
-                    {
-                        if (useOff32)
-                            rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, true, true><<<sparseGrid, 256, 0, stream>>>(p);
-                        else
-                            rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, false, true><<<sparseGrid, 256, 0, stream>>>(p);
-                    }
+                    // Wide12=false: 128 threads (2 waves x 3 heads), 8,448 B LDS, 73 VGPRs (6 CTAs/CU = 12 waves/CU on gfx906).
+                    if (useOff32)
+                        rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, true><<<sparseGrid, 128, 0, stream>>>(p);
                     else
-                    {
-                        if (useOff32)
-                            rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, true, false><<<sparseGrid, 256, 0, stream>>>(p);
-                        else
-                            rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, false, false><<<sparseGrid, 256, 0, stream>>>(p);
-                    }
+                        rocm_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1Row<false, false><<<sparseGrid, 128, 0, stream>>>(p);
                 }
             }
         }

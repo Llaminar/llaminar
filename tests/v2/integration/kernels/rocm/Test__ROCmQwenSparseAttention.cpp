@@ -1460,6 +1460,296 @@ TEST(ROCmQwenSparseAttention, FP16PrefillFA2Sparse1RowBitExactReplay)
 }
 
 /**
+ * @test Wave-resident `vQ`/`vP` `selectedAttentionFP16PrefillFA2Sparse1Row<Wide12, UseOff32>` replay:
+ *       verifies exact `0-ULP` bit-identity (`memcmp == 0`) against `selectedAttentionFP16PrefillFA2<1,4>`
+ *       across BOTH `UseOff32=true` and `UseOff32=false` (`vStride != kStride`), BOTH `Wide12={true,false}`
+ *       (including multi-KV-group `12Q/2KV` shifted `qStart=6` and `9Q/1KV`), partial tile lengths
+ *       `{1987, 2048, 2049, 2050, 2051}`, odd `live_rows=37`, large-to-small replay (`160 -> 37 -> 160`),
+ *       and adversarial `-41.0f` / `-1000.0f` / `tm == rM` cold/tie tiles inside the sparse 1-row path.
+ */
+TEST(ROCmQwenSparseAttention, FP16PrefillFA2Sparse1RowOff64ColdWitnessAndPartialTileReplay)
+{
+    using observation115::Inputs;
+    struct CapturedGraph final
+    {
+        hipStream_t stream = nullptr;
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        explicit CapturedGraph(hipStream_t s) : stream(s) {}
+        ~CapturedGraph()
+        {
+            if (stream) (void)hipStreamSynchronize(stream);
+            if (exec) (void)hipGraphExecDestroy(exec);
+            if (graph) (void)hipGraphDestroy(graph);
+        }
+        void launch()
+        {
+            check(hipGraphLaunch(exec, stream));
+            check(hipStreamSynchronize(stream));
+        }
+    };
+
+    constexpr int rowCap = 160;
+    constexpr int cap = 4096;
+    constexpr int sparsePrefix = 2500;
+
+    // 1) Sweep UseOff32={true,false} x Wide12={true,false} (12Q/1KV, 6Q/1KV, 9Q/1KV, shifted 12Q/2KV=2x6H)
+    //    with mixed partial tile counts {1987, 2048, 2049, 2050, 2051} and odd live_rows=37 replay!
+    struct CaseCfg
+    {
+        const char *name;
+        int qStart, qHeads, kvStart, kvHeads;
+        bool forceOff64;
+        bool useGate;
+        int ringOrigin;
+    };
+    const std::vector<CaseCfg> cases = {
+        {"Wide12_Off64_12Q_1KV_GateRing",  0, 12, 0, 1, true,  true,  911},
+        {"Wide6_Off64_6Q_1KV_GateRing",    6,  6, 0, 1, true,  true,  419},
+        {"Wide6_Off32_Shifted12Q_2KV",     6, 12, 0, 2, false, true,  257},
+        {"Wide12_Off32_Odd9Q_1KV",         0,  9, 0, 1, false, false, 0},
+        {"Wide6_Off64_Shifted12Q_2KV",     6, 12, 0, 2, true,  false, 123},
+    };
+    const int partialCounts[5] = {1987, 2048, 2049, 2050, 2051};
+
+    for (const auto &cs : cases)
+    {
+        Fixture f(rowCap, sparsePrefix, cap, QwenSparseScalar::FP16);
+        Inputs in(f, cs.qStart, cs.qHeads, cs.kvStart, cs.kvHeads);
+
+        std::uint32_t rng = 0x9e3779b9u ^ static_cast<std::uint32_t>(cs.qStart * 19 + cs.qHeads * 37 + (cs.forceOff64 ? 101 : 0));
+        auto nextF = [&]() -> float {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            return float(int(rng & 511u) - 256) / 140.0f;
+        };
+        for (float &v : in.host_query) v = nextF();
+        for (std::uint16_t &v : in.host_keys) v = detail::encodeHalf(nextF() * 0.6f);
+        for (std::uint16_t &v : in.host_values) v = detail::encodeHalf(nextF() * 0.4f);
+        in.query.upload(in.host_query.data(), f.stream);
+        in.keys.upload(in.host_keys.data(), f.stream);
+        in.values.upload(in.host_values.data(), f.stream);
+
+        // Optional 16B-padded value bank forcing vStride != kStride -> UseOff32 == false!
+        const std::size_t kTokenHalfs = std::size_t(cs.kvHeads) * 256u;
+        const std::size_t vTokenHalfs = cs.forceOff64 ? (kTokenHalfs + 8u) : kTokenHalfs;
+        std::vector<std::uint16_t> hValPadded(std::size_t(cap) * vTokenHalfs, 0u);
+        if (cs.forceOff64)
+        {
+            for (int tok = 0; tok < cap; ++tok)
+                std::copy_n(in.host_values.data() + std::size_t(tok) * kTokenHalfs,
+                            kTokenHalfs,
+                            hValPadded.data() + std::size_t(tok) * vTokenHalfs);
+        }
+        Buffer<std::uint16_t> dValPadded(hValPadded.size());
+        if (cs.forceOff64)
+            dValPadded.upload(hValPadded.data(), f.stream);
+
+        std::vector<float> hGate;
+        Buffer<float> dGate(std::size_t(rowCap) * cs.qHeads * 256u);
+        if (cs.useGate)
+        {
+            hGate.resize(std::size_t(rowCap) * cs.qHeads * 256u);
+            for (float &g : hGate) g = nextF();
+            dGate.upload(hGate.data(), f.stream);
+        }
+
+        auto a = in.base();
+        a.arithmetic = QwenSparseAttentionArithmetic::TileFP16WithFP32Totals;
+        a.kv.addressing = QwenSparseKVAddressing::FixedLogicalView;
+        a.kv.logical_view = {.logical_row_origin = cs.ringOrigin, .physical_row_capacity = cap};
+        a.kv.row_parameters = nullptr;
+        a.gate = cs.useGate ? dGate.data : nullptr;
+        if (cs.forceOff64)
+        {
+            a.kv.values.data = dValPadded.data;
+            a.kv.values.token_stride_bytes = vTokenHalfs * sizeof(std::uint16_t);
+            a.kv.values.head_stride_bytes = 256u * sizeof(std::uint16_t);
+        }
+        Buffer<float> dOut(std::size_t(rowCap) * cs.qHeads * 256u);
+        Buffer<QwenSparseAttentionObservation> dObs(std::size_t(rowCap) * cs.qHeads);
+        Buffer<QwenSparseAttentionPartial> dParts(std::size_t(rowCap) * cs.qHeads * 8u);
+        a.output = dOut.data;
+        a.observations = dObs.data;
+        a.gpu_partials = dParts.data;
+
+        std::vector<std::int32_t> sel(std::size_t(rowCap) * QwenSparseSelected, 0);
+        std::vector<std::int32_t> cnt(rowCap, 0);
+        auto uploadRows = [&](int live) {
+            std::fill(cnt.begin(), cnt.end(), 0);
+            for (int r = 0; r < live; ++r)
+            {
+                const int vis = sparsePrefix + r + 1;
+                const int tot = partialCounts[r % 5];
+                cnt[r] = tot;
+                auto *dst = sel.data() + std::size_t(r) * QwenSparseSelected;
+                const int baseShift = (r * 11) % (vis - tot + 1);
+                for (int t = 0; t < tot; ++t) dst[t] = baseShift + t;
+            }
+            f.selected.upload(sel.data(), f.stream);
+            f.count.upload(cnt.data(), f.stream);
+            f.replay = {sparsePrefix, live, 0};
+            f.state.upload(&f.replay, f.stream);
+            check(hipStreamSynchronize(f.stream));
+        };
+
+        CapturedGraph capG(f.stream);
+        check(hipStreamBeginCapture(f.stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseAttention(a, f.stream);
+        check(hipStreamEndCapture(f.stream, &capG.graph));
+        check(hipGraphInstantiate(&capG.exec, capG.graph, nullptr, nullptr, 0));
+
+        uploadRows(rowCap);
+        capG.launch();
+        const auto outFull = dOut.download(f.stream);
+        const auto obsFull = dObs.download(f.stream);
+
+        // Bit-exact memcmp == 0 vs FA2<1,4> oracle across all 5 partial-tile lengths + final row!
+        auto aTerm = a;
+        aTerm.terminal_row_only = true;
+        Buffer<float> dTermOut(std::size_t(rowCap) * cs.qHeads * 256u);
+        aTerm.output = dTermOut.data;
+        aTerm.observations = nullptr;
+        for (const int probeLive : {1, 2, 3, 4, 5, 37, rowCap})
+        {
+            f.replay = {sparsePrefix, probeLive, 0};
+            f.state.upload(&f.replay, f.stream);
+            check(hipStreamSynchronize(f.stream));
+            rocmQwenSparseAttention(aTerm, f.stream);
+            check(hipStreamSynchronize(f.stream));
+            const auto termOut = dTermOut.download(f.stream);
+            const int r = probeLive - 1;
+            const std::size_t rowOff = std::size_t(r) * cs.qHeads * 256u;
+            ASSERT_EQ(std::memcmp(outFull.data() + rowOff, termOut.data() + rowOff,
+                                  std::size_t(cs.qHeads) * 256u * sizeof(float)), 0)
+                << cs.name << " row=" << r << " tot=" << cnt[r];
+        }
+
+        // Exact observations + odd live_rows=37 large-to-small replay without recapture!
+        uploadRows(37);
+        capG.launch();
+        const auto out37 = dOut.download(f.stream);
+        const auto obs37 = dObs.download(f.stream);
+        ASSERT_EQ(std::memcmp(outFull.data(), out37.data(), std::size_t(37) * cs.qHeads * 256u * sizeof(float)), 0)
+            << cs.name;
+        for (int r = 0; r < rowCap; ++r)
+        {
+            for (int h = 0; h < cs.qHeads; ++h)
+            {
+                const auto &o = obs37[std::size_t(r) * cs.qHeads + h];
+                if (r < 37)
+                {
+                    const int globalH = cs.qStart + h;
+                    const int kvG = globalH / 12;
+                    const bool firstC = (globalH == std::max(kvG * 12, cs.qStart));
+                    ASSERT_EQ(o.selected_tokens, static_cast<std::uint32_t>(cnt[r])) << cs.name;
+                    ASSERT_EQ(o.key_elements, firstC ? static_cast<std::uint64_t>(cnt[r]) * 256u : 0u) << cs.name;
+                    ASSERT_EQ(o.value_elements, firstC ? static_cast<std::uint64_t>(cnt[r]) * 256u : 0u) << cs.name;
+                }
+                else
+                {
+                    ASSERT_EQ(o.selected_tokens, 0u) << cs.name;
+                    ASSERT_EQ(o.key_elements, 0u) << cs.name;
+                    ASSERT_EQ(o.value_elements, 0u) << cs.name;
+                }
+            }
+        }
+        // Replay back to 160 -> byte-identical to first full run!
+        uploadRows(rowCap);
+        capG.launch();
+        const auto outAgain = dOut.download(f.stream);
+        ASSERT_EQ(std::memcmp(outFull.data(), outAgain.data(), outFull.size() * sizeof(float)), 0) << cs.name;
+        (void)obsFull;
+    }
+
+    // 2) Adversarial cold-tile (-41.0f), extreme-cold (-1000.0f), and tie (tm == rM) witnesses
+    //    inside Sparse1Row (rowCap=160 > 128, prefix=2500 >= 2051) for BOTH Wide12=true and Wide12=false!
+    const std::uint32_t expectedMinus41Bits = detail::floatBits(std::exp(-41.0f) / 64.0f);
+    for (const int heads : {6, 12})
+    {
+        Fixture f(rowCap, sparsePrefix, cap, QwenSparseScalar::FP16);
+        Inputs in(f, 0, heads, 0, 1);
+        std::fill(in.host_query.begin(), in.host_query.end(), 0.0f);
+        std::fill(in.host_keys.begin(), in.host_keys.end(), detail::encodeHalf(0.0f));
+        std::fill(in.host_values.begin(), in.host_values.end(), detail::encodeHalf(0.0f));
+        for (int r = 0; r < 3; ++r)
+            for (int h = 0; h < heads; ++h)
+                in.host_query[(std::size_t(r) * heads + h) * 256u + 0] = 16.0f;
+        in.host_keys[std::size_t(100) * 256u + 0] = detail::encodeHalf(-41.0f);
+        for (int d = 0; d < 256; ++d) in.host_values[std::size_t(100) * 256u + d] = detail::encodeHalf(1.0f);
+        in.host_keys[std::size_t(101) * 256u + 0] = detail::encodeHalf(-1000.0f);
+        for (int d = 0; d < 256; ++d) in.host_values[std::size_t(101) * 256u + d] = detail::encodeHalf(2.0f);
+        in.host_keys[std::size_t(102) * 256u + 0] = detail::encodeHalf(0.0f);
+        for (int d = 0; d < 256; ++d) in.host_values[std::size_t(102) * 256u + d] = detail::encodeHalf(4.0f);
+        in.query.upload(in.host_query.data(), f.stream);
+        in.keys.upload(in.host_keys.data(), f.stream);
+        in.values.upload(in.host_values.data(), f.stream);
+
+        std::vector<std::int32_t> sel(std::size_t(rowCap) * QwenSparseSelected, 0);
+        std::vector<std::int32_t> cnt(rowCap, 0);
+        cnt[0] = 65; cnt[1] = 66; cnt[2] = 65;
+        for (int r = 0; r < 3; ++r)
+            for (int k = 0; k < 64; ++k) sel[std::size_t(r) * QwenSparseSelected + k] = k;
+        sel[0 * QwenSparseSelected + 64] = 100; // -41.0f cold witness
+        sel[1 * QwenSparseSelected + 64] = 100; // -41.0f + -1000.0f extreme cold
+        sel[1 * QwenSparseSelected + 65] = 101;
+        sel[2 * QwenSparseSelected + 64] = 102; // tm == rM == 0.0f tie tile
+        f.selected.upload(sel.data(), f.stream);
+        f.count.upload(cnt.data(), f.stream);
+        f.replay = {sparsePrefix, 3, 0};
+        f.state.upload(&f.replay, f.stream);
+        check(hipStreamSynchronize(f.stream));
+
+        auto a = in.base();
+        a.arithmetic = QwenSparseAttentionArithmetic::TileFP16WithFP32Totals;
+        a.kv.addressing = QwenSparseKVAddressing::FixedLogicalView;
+        a.kv.logical_view = {.logical_row_origin = 0, .physical_row_capacity = cap};
+        a.kv.row_parameters = nullptr;
+        a.observations = nullptr;
+        Buffer<float> dOut(std::size_t(rowCap) * heads * 256u);
+        Buffer<QwenSparseAttentionPartial> dParts(std::size_t(rowCap) * heads * 8u);
+        a.output = dOut.data;
+        a.gpu_partials = dParts.data;
+        rocmQwenSparseAttention(a, f.stream);
+        check(hipStreamSynchronize(f.stream));
+        const auto out = dOut.download(f.stream);
+
+        // Bit-exact vs FA2<1,4> oracle on all 3 adversarial rows!
+        auto aTerm = a;
+        aTerm.terminal_row_only = true;
+        Buffer<float> dTermOut(std::size_t(rowCap) * heads * 256u);
+        aTerm.output = dTermOut.data;
+        for (const int probeLive : {1, 2, 3})
+        {
+            f.replay = {sparsePrefix, probeLive, 0};
+            f.state.upload(&f.replay, f.stream);
+            check(hipStreamSynchronize(f.stream));
+            rocmQwenSparseAttention(aTerm, f.stream);
+            check(hipStreamSynchronize(f.stream));
+            const auto termOut = dTermOut.download(f.stream);
+            const int r = probeLive - 1;
+            const std::size_t rowOff = std::size_t(r) * heads * 256u;
+            ASSERT_EQ(std::memcmp(out.data() + rowOff, termOut.data() + rowOff,
+                                  std::size_t(heads) * 256u * sizeof(float)), 0)
+                << "Cold/tie witness mismatch on heads=" << heads << " row=" << r;
+        }
+        for (int r = 0; r < 2; ++r)
+            for (int h = 0; h < heads; ++h)
+                for (int d = 0; d < 256; ++d)
+                {
+                    const float val = out[(std::size_t(r) * heads + h) * 256u + d];
+                    ASSERT_TRUE(std::isfinite(val));
+                    const std::uint32_t bits = detail::floatBits(val);
+                    ASSERT_NE(bits, 0u);
+                    const std::uint32_t ulp = bits > expectedMinus41Bits ? bits - expectedMinus41Bits : expectedMinus41Bits - bits;
+                    ASSERT_LE(ulp, 2u);
+                }
+        for (int h = 0; h < heads; ++h)
+            for (int d = 0; d < 256; ++d)
+                ASSERT_NEAR(out[(std::size_t(2) * heads + h) * 256u + d], 4.0f / 65.0f, 1e-6f);
+    }
+}
+
+/**
  * @test Bit-exact replay of single-launch fused ProvenNoRanking (`preparePoolsAndNoRankingSelect`)
  *       and 2-barrier `prepareHead` across M={1,8,16,64}, N={595,2048,2051}, representations
  *       {FP32,FP16,BF16}, rotary_dim={32,64,128}, AnalyticTheta & TablePlanes, terminal_row_only,
