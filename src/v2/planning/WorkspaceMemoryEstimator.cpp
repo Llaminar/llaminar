@@ -315,13 +315,6 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
     return requirements;
 }
 
-size_t exactMoEWorkspaceBytes(
-    const ModelMemoryProfile& profile,
-    const WorkspaceMemoryGeometry& geometry)
-{
-    return exactMoEWorkspaceRequirements(profile, geometry).total_bytes_with_alignment();
-}
-
 /** @brief Add two byte counts while rejecting an unrepresentable plan. */
 size_t checkedAdd(size_t left, size_t right, std::string_view contribution)
 {
@@ -2489,7 +2482,9 @@ size_t WorkspaceMemoryEstimator::estimate(
         dense_baseline_bytes, exact_quantized_gemm_bytes);
     bytes = checkedAdd(bytes, metadataCUDAQFNResidualWorkspaceBytes(profile, geometry, schema),
         "metadata-only CUDA QFN residual activation requirements");
-    bool moe_already_quoted_region_aware = false;
+    auto moe_workspace = geometry.device.is_gpu()
+        ? exactMoEWorkspaceRequirements(profile, geometry)
+        : WorkspaceRequirements{};
 #ifdef HAVE_CUDA
     // One typed launch-scratch region collects every chunk-local prefill plane
     // below; the region-aware total overlays them on the existing MoE gate
@@ -2570,38 +2565,19 @@ size_t WorkspaceMemoryEstimator::estimate(
     }
     if (!dsv4_launch_scratch.buffers.empty())
     {
-        // Merge the region into the admitted MoE envelope so the gate anchor
-        // is priced once; the four planes cost only the incremental capacity
-        // above the already-quoted MoE blob.
-        WorkspaceRequirements combined = exactMoEWorkspaceRequirements(profile, geometry);
-        for (auto &descriptor : combined.buffers)
+        // The common addition below owns the entire merged envelope. Its
+        // alias accounting removes the duplicate planes, not the live MoE banks.
+        for (auto &descriptor : moe_workspace.buffers)
             if (descriptor.name == deepseek4::kPrefillGateAnchor)
                 descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
-        combined.merge(dsv4_launch_scratch);
-        const size_t combined_bytes = combined.total_bytes_with_alignment();
-        const size_t moe_bytes = geometry.device.is_gpu()
-            ? exactMoEWorkspaceBytes(profile, geometry)
-            : 0u;
-        if (combined_bytes < moe_bytes)
-            throw std::logic_error("DeepSeek-V4 launch-scratch overlay shrank below its MoE envelope");
-        bytes = checkedAdd(bytes, combined_bytes - moe_bytes,
-            "DeepSeek-V4 launch-scratch overlay (region-aware MoE gate anchor)");
-        moe_already_quoted_region_aware = true;
+        moe_workspace.merge(dsv4_launch_scratch);
     }
 #endif
     bytes = checkedAdd(bytes, exactCPUProjectionWorkspaceBytes(profile, geometry, schema),
         "CPU invocation-owned projection requirements");
 
-    const size_t moe_bytes = moe_already_quoted_region_aware
-        ? 0u
-        : (geometry.device.is_gpu()
-            ? exactMoEWorkspaceBytes(profile, geometry)
-            : 0u);
-    if (moe_bytes)
-        bytes = checkedAdd(
-            bytes,
-            moe_bytes,
-            "MoE graph-family requirements");
+    const size_t moe_bytes = moe_workspace.total_bytes_with_alignment();
+    bytes = checkedAdd(bytes, moe_bytes, "MoE graph-family and launch-scratch requirements");
 
     size_t gdn_handoff_bytes = 0u;
     if (geometry.gdn_live_state_handoff)

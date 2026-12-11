@@ -2966,6 +2966,52 @@ TEST(Test__WorkspaceMemoryEstimator, RoPEWorkspacePricesCPUAngleRowsAndGPUPublic
     EXPECT_EQ(WorkspaceMemoryEstimator::ropeWorkspaceBytes(profile, cpu), 0u);
 }
 
+/** @test The production estimate retains the entire MoE contribution on each DSV4 TP2 card. */
+TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProductionEstimate)
+{
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.max_seq_len = 1048576;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.expert_feed_forward_length = 2048;
+    profile.expert_shared_feed_forward_length = 2048;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+
+    // Use common release geometry with no weight inventory: only the full
+    // layer interval selects counted scratch. The empty interval still quotes
+    // the same MoE envelope, isolating whether the overlay discards that bill.
+    for (const int context : {33024, 1048576})
+        for (const int card : {0, 1})
+        {
+            SCOPED_TRACE(::testing::Message() << "context=" << context << " card=" << card);
+            auto geometry = graphGeometry(DeviceId::cuda(card), 1024, 2);
+            geometry.max_context_rows = context;
+            geometry.resident_graph_rows = 4096;
+            geometry.first_layer = 0;
+            geometry.last_layer = 42;
+            geometry.shard_index = card;
+            geometry.runtime_device_policy_available = false;
+            auto withoutCountedScratch = geometry;
+            withoutCountedScratch.first_layer = 43;
+            constexpr size_t kMetadataOnlyWorkspaceBytes = 2079252992;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, withoutCountedScratch),
+                      kMetadataOnlyWorkspaceBytes);
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry),
+                      kMetadataOnlyWorkspaceBytes);
+        }
+#endif
+}
+
 /** @test The DSV4 counted-prefill launch-scratch region overlays the MoE gate at C=1M. */
 TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4LaunchScratchOverlaysPlanesOnMoEGate)
 {
