@@ -218,6 +218,8 @@ namespace
         gv::PrefillHCFFNCodebookShard expected_shard;
         bool use_local_mask;
         uint32_t seed_base;
+        int routed_intermediate = 160;
+        int shared_intermediate = 256;
     };
 
     void runRooflineParityCase(const ShardMixCase &tc)
@@ -231,8 +233,8 @@ namespace
         constexpr int kR = 320;
         constexpr int kE = 512;
         constexpr int kTopK = 10;
-        constexpr int kFr = 160;
-        constexpr int kFs = 256;
+        const int kFr = tc.routed_intermediate;
+        const int kFs = tc.shared_intermediate;
 
         auto hc_down = prepareQuantMatrix("Q8_0", kR, 4 * kH, tc.seed_base + 1, device, std::string(tc.name) + ".hc_dn");
         auto hc_up   = prepareQuantMatrix("Q8_0", 4 * kH, kR, tc.seed_base + 2, device, std::string(tc.name) + ".hc_up");
@@ -586,8 +588,12 @@ TEST(Test__CUDAGroupedVerifierHCFFNRooflineReplay, AllLargeQuantAndQ40AndIQ2Shar
         {"ShardHomA1_Q40_Q40_Q80",  "Q4_0",    "Q4_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardHomA1,false, 71700u},
         {"ShardHomA1_Q4K_Q4K_Q80",  "Q4_K",    "Q4_K",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardHomA1,false, 71750u},
         {"ShardIQ2_IQ2XXS_Q20_Q80", "IQ2_XXS", "Q2_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQ2,  false, 71800u},
-        {"ShardQ45a_LocalMask50",   "Q4_K",    "Q5_1",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ45a, true,  71900u},
-        {"ShardQ45b_LocalMask50",   "Q8_0",    "Q8_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ45b, true,  72000u},
+        {"ShardQ45a_LocalMask50",     "Q4_K",    "Q5_1",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ45a, true,  71900u},
+        {"ShardQ45b_LocalMask50",     "Q8_0",    "Q8_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ45b, true,  72000u},
+        {"ShardQ45a_Q4K_Q51_Fr320",   "Q4_K",    "Q5_1",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ45a, false, 72100u, 320, 320},
+        {"ShardQ45a_Q4K_Q80_Fr320",   "Q4_K",    "Q8_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ45a, false, 72200u, 320, 320},
+        {"ShardQ45b_Q5K_Q80_Fr320",   "Q5_K",    "Q8_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ45b, false, 72300u, 320, 320},
+        {"ShardQ45b_Q80_Q80_Fr320",   "Q8_0",    "Q8_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ45b, false, 72400u, 320, 320},
     };
     for (const auto &tc : cases)
         runRooflineParityCase(tc);
