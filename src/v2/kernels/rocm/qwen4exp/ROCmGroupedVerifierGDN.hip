@@ -189,7 +189,7 @@ hipError_t prepareROCmGroupedVerifierGDN(
             const int z_cb = bound.w_z.quantised.codebook_id;
             const int out_cb = bound.w_out.quantised.codebook_id;
             const void *fast_fn = nullptr;
-            if (bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
+            if (bound.row_capacity == 8 && bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
                 bound.w_qkv.k_partitions == 16 &&
                 bound.w_z.k_partitions == 16 &&
                 bound.w_out.k_partitions == 16 &&
@@ -231,7 +231,7 @@ hipError_t prepareROCmGroupedVerifierGDN(
         }
     }
     else if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
-             bound.row_capacity >= 9 && bound.row_capacity <= 16 &&
+             bound.row_capacity == 16 &&
              bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
              bound.hc.hc_down.quantised.codebook_id == 19 &&
              bound.hc.hc_up.quantised.codebook_id == 19 &&

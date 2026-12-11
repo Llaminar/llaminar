@@ -3611,6 +3611,602 @@ TEST(ROCmRetainedPrefillCodebookReplay, ROCmDenseFAWithInputMixAndKVAppendReplay
     });
 }
 
+/**
+ * @test 0-ULP bit-exact replay certification for ROCm Scalar-K$ Grouped Verifier GDN (`Compact8Fast` / `Compact16Fast`)
+ *       and QSA Pre/Post (`Compact8` / `Compact16`) across `Q8_0`, `Q6_K`, `Q5_K`, `Q8_0/FP16/FP32` AB,
+ *       non-null deferred `FP32` HC injection, `has_previous_write`, `MigrationReusable` (`PerBlockPlanes`),
+ *       partial & full buckets (`live = 0, 1, 5, 8, 11, 16`), `ctx=595` & `ctx=64K` (`bf16QueryOnePassM8Exact` /
+ *       `floatingProjCols16RowsBF16`), and back-to-back reset replay determinism vs independent `ShardGen` and
+ *       `1024` / serial-M1 oracles.
+ */
+TEST(ROCmRetainedPrefillCodebookReplay, GroupedVerifierGDNQSAScalarKZeroULPReplay)
+{
+    if (!ensureROCmDevice0Ready()) GTEST_SKIP() << "No ROCm device 0 available";
+    namespace vgdn = llaminar2::rocm::grouped_verifier_gdn;
+    namespace vqsa = llaminar2::rocm::grouped_verifier_qsa;
+    const DeviceId device = DeviceId::rocm(kTestDeviceOrdinal);
+    auto worker = GPUDeviceContextPool::instance().retainAMDContext(kTestDeviceOrdinal);
+    worker->submitAndWait([&] {
+        ASSERT_EQ(hipSetDevice(kTestDeviceOrdinal), hipSuccess);
+        ScopedHipStream stream;
+
+        constexpr int H = 2560;
+        constexpr int R = 320;
+        const auto hc_dn = prepareMatrix("Q8_0", R, 4 * H, 91001u, device, "skgv.hcdn", GPUPreparedWeightPoolLayout::SourceNative);
+        const auto hc_up = prepareMatrix("Q8_0", 4 * H, R, 91002u, device, "skgv.hcup", GPUPreparedWeightPoolLayout::SourceNative);
+        const auto zero_inj = prepareZeroQ4_0Matrix(4, 4 * H, device, "skgv.zeroinj");
+        DeviceBuf<float> d_fp32_inj(4u * 4u * H);
+        d_fp32_inj.upload(makeDeterministicFloats(4u * 4u * H, 91003u, 0.12f), stream.stream);
+
+        auto makeQOp = [](const DeviceNativeQuantisedMatrixDesc &desc, int n, int k, int kp) {
+            vgdn::VerifierMatrixOperand op{};
+            op.encoding = vgdn::WeightEncoding::NativeQuantised;
+            op.quantised = desc;
+            op.n = n;
+            op.k = k;
+            op.k_partitions = kp;
+            return op;
+        };
+
+        // =====================================================================
+        // Part 1: GDN Scalar-K$ (Compact8Fast cap=8 & Compact16Fast cap=16)
+        // =====================================================================
+        {
+            enum class ABKind { FP32, FP16, Q8_0 };
+            struct GDNCase
+            {
+                const char *label;
+                const char *qkv;
+                const char *z;
+                const char *out;
+                int cap_M;
+                int live_m;
+                ABKind ab;
+                bool prev_write;
+                GPUPreparedWeightPoolLayout layout;
+            };
+            const std::vector<GDNCase> gdn_cases = {
+                {"SK_GDN_Q8_Q8AB_C8_L8_PW",  "Q8_0", "Q8_0", "Q8_0", 8,  8,  ABKind::Q8_0, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q8_Q8AB_C16_L16_PW","Q8_0", "Q8_0", "Q8_0", 16, 16, ABKind::Q8_0, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q8_Q8AB_C16_L1",    "Q8_0", "Q8_0", "Q8_0", 16, 1,  ABKind::Q8_0, false, GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q8_Q8AB_C16_L11",   "Q8_0", "Q8_0", "Q8_0", 16, 11, ABKind::Q8_0, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q5Q6Q5_C8_L8",      "Q5_K", "Q6_K", "Q5_K", 8,  8,  ABKind::FP16, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q5Q6Q5_C16_L16",    "Q5_K", "Q6_K", "Q5_K", 16, 16, ABKind::FP16, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q5Q6Q5_C16_L5",     "Q5_K", "Q6_K", "Q5_K", 16, 5,  ABKind::FP16, false, GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q5Q6Q8_C8_PBP",     "Q5_K", "Q6_K", "Q8_0", 8,  5,  ABKind::FP16, false, GPUPreparedWeightPoolLayout::MigrationReusable},
+                {"SK_GDN_Q5Q6Q8_C16_PBP",    "Q5_K", "Q6_K", "Q8_0", 16, 11, ABKind::FP16, true,  GPUPreparedWeightPoolLayout::MigrationReusable},
+                {"SK_GDN_Q6Q6Q6_C16_L16_PBP","Q6_K", "Q6_K", "Q6_K", 16, 16, ABKind::FP32, true,  GPUPreparedWeightPoolLayout::MigrationReusable},
+            };
+
+            constexpr int Nk = 4, Nv = 12, Nq = 2560, Nz = 1536;
+            const auto wa_q8 = prepareMatrix("Q8_0", Nv, H, 91020u, device, "skgv.waq8", GPUPreparedWeightPoolLayout::SourceNative);
+            const auto wb_q8 = prepareMatrix("Q8_0", Nv, H, 91021u, device, "skgv.wbq8", GPUPreparedWeightPoolLayout::SourceNative);
+
+            for (const auto &c : gdn_cases)
+            {
+                const uint32_t sb = static_cast<uint32_t>(std::hash<std::string>{}(c.label) & 0xFFFFFFu);
+                auto w_qkv = prepareMatrix(c.qkv, Nq, H, sb + 11u, device, std::string(c.label) + ".qkv", c.layout);
+                auto w_z   = prepareMatrix(c.z,   Nz, H, sb + 12u, device, std::string(c.label) + ".z",   c.layout);
+                auto w_out = prepareMatrix(c.out, H,  Nz, sb + 13u, device, std::string(c.label) + ".out", c.layout);
+
+                DeviceBuf<float> d_trunk(static_cast<std::size_t>(c.cap_M) * 4u * H);
+                DeviceBuf<float> d_prev_res(static_cast<std::size_t>(c.cap_M) * 4u * H);
+                DeviceBuf<float> d_prev_blk(static_cast<std::size_t>(c.cap_M) * H);
+                DeviceBuf<float> d_prev_gates(static_cast<std::size_t>(c.cap_M) * 4u);
+                DeviceBuf<float> d_norm_gain(4u * H);
+                DeviceBuf<float> d_norm_out(static_cast<std::size_t>(c.cap_M) * 4u * H);
+                DeviceBuf<float> d_inj_out(static_cast<std::size_t>(c.cap_M) * 4u);
+                DeviceBuf<float> d_raw_down(static_cast<std::size_t>(c.cap_M) * R);
+                DeviceBuf<float> d_act_down(static_cast<std::size_t>(c.cap_M) * R);
+                DeviceBuf<float> d_read_logits(static_cast<std::size_t>(c.cap_M) * 4u * H);
+                DeviceBuf<float> d_mixed(static_cast<std::size_t>(c.cap_M) * H);
+                DeviceBuf<float> d_qkv_out(static_cast<std::size_t>(c.cap_M) * Nq);
+                DeviceBuf<float> d_z_out(static_cast<std::size_t>(c.cap_M) * Nz);
+                DeviceBuf<float> d_a_out(static_cast<std::size_t>(c.cap_M) * Nv);
+                DeviceBuf<float> d_b_out(static_cast<std::size_t>(c.cap_M) * Nv);
+                DeviceBuf<float> d_conv_w(static_cast<std::size_t>(Nq) * 4u);
+                DeviceBuf<float> d_conv_state(static_cast<std::size_t>(Nq) * 3u);
+                DeviceBuf<float> d_conv_snap(static_cast<std::size_t>(c.cap_M) * Nq * 3u);
+                DeviceBuf<float> d_gdn_in(static_cast<std::size_t>(c.cap_M) * Nq);
+                DeviceBuf<float> d_a_log(Nv), d_dt_bias(Nv), d_ssm_gamma(128u);
+                DeviceBuf<float> d_init_state(static_cast<std::size_t>(Nv) * 128u * 128u);
+                const llaminar2::gdn::GDNDenseCompactGeometry cgeom(Nv, 128, 128, 1, c.cap_M);
+                DeviceBuf<float> d_compact_storage(cgeom.bankFloats());
+                DeviceBuf<float> d_attn_out(static_cast<std::size_t>(c.cap_M) * Nz);
+                DeviceBuf<float> d_attn_proj_out(static_cast<std::size_t>(c.cap_M) * H);
+                DeviceBuf<std::int32_t> d_live_rows(1u);
+                const std::size_t scratch_bytes = vgdn::groupedVerifierGDNScratchBytes(c.cap_M, H, R, Nv);
+                DeviceBuf<std::uint8_t> d_scratch(scratch_bytes);
+                DeviceBuf<std::uint16_t> d_wa_h(static_cast<std::size_t>(Nv) * H), d_wb_h(static_cast<std::size_t>(Nv) * H);
+                DeviceBuf<float> d_wa_f(static_cast<std::size_t>(Nv) * H), d_wb_f(static_cast<std::size_t>(Nv) * H);
+
+                const auto h_trunk_init = makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * 4u * H, sb + 100u, 0.5f);
+                d_prev_res.upload(makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * 4u * H, sb + 97u, 0.45f), stream.stream);
+                d_prev_blk.upload(makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * H, sb + 98u, 0.35f), stream.stream);
+                d_prev_gates.upload(makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * 4u, sb + 99u, 0.25f), stream.stream);
+                d_norm_gain.upload(makeDeterministicFloats(4u * H, sb + 101u, 0.4f), stream.stream);
+                d_conv_w.upload(makeDeterministicFloats(static_cast<std::size_t>(Nq) * 4u, sb + 102u, 0.15f), stream.stream);
+                d_conv_state.upload(makeDeterministicFloats(static_cast<std::size_t>(Nq) * 3u, sb + 103u, 0.25f), stream.stream);
+                d_init_state.upload(makeDeterministicFloats(static_cast<std::size_t>(Nv) * 128u * 128u, sb + 104u, 0.05f), stream.stream);
+                {
+                    std::vector<float> a_log(Nv), dt_b(Nv), gam(128u);
+                    for (int i = 0; i < Nv; ++i) { a_log[i] = -0.3f - 0.02f * float(i); dt_b[i] = 0.04f * float(i - Nv / 2); }
+                    for (int i = 0; i < 128; ++i) gam[i] = 0.85f + 0.002f * float(i);
+                    d_a_log.upload(a_log, stream.stream);
+                    d_dt_bias.upload(dt_b, stream.stream);
+                    d_ssm_gamma.upload(gam, stream.stream);
+                }
+                const auto wa_f = makeDeterministicFloats(static_cast<std::size_t>(Nv) * H, sb + 105u, 0.1f);
+                const auto wb_f = makeDeterministicFloats(static_cast<std::size_t>(Nv) * H, sb + 106u, 0.1f);
+                d_wa_h.upload(floatToFp16Bits(wa_f), stream.stream);
+                d_wb_h.upload(floatToFp16Bits(wb_f), stream.stream);
+                d_wa_f.upload(wa_f, stream.stream);
+                d_wb_f.upload(wb_f, stream.stream);
+                d_live_rows.upload(std::vector<std::int32_t>{c.live_m}, stream.stream);
+
+                vgdn::GroupedVerifierGDNInvocation inv{};
+                inv.row_capacity = c.cap_M;
+                inv.live_rows = d_live_rows.ptr;
+                inv.hc.has_previous_write = c.prev_write;
+                inv.hc.prev_write_residual = c.prev_write ? d_prev_res.ptr : nullptr;
+                inv.hc.prev_write_block = c.prev_write ? d_prev_blk.ptr : nullptr;
+                inv.hc.prev_write_gates = c.prev_write ? d_prev_gates.ptr : nullptr;
+                inv.hc.trunk_out = d_trunk.ptr;
+                inv.hc.norm_gain = d_norm_gain.ptr;
+                inv.hc.normalized_out = d_norm_out.ptr;
+                inv.hc.hc_down = makeQOp(hc_dn.desc, R, 4 * H, 16);
+                inv.hc.injection.encoding = vgdn::WeightEncoding::FP32;
+                inv.hc.injection.floating_weights = d_fp32_inj.ptr;
+                inv.hc.injection.n = 4;
+                inv.hc.injection.k = 4 * H;
+                inv.hc.injection.k_partitions = 1;
+                inv.hc.injection_out = d_inj_out.ptr;
+                inv.hc.raw_down_out = d_raw_down.ptr;
+                inv.hc.activated_down_out = d_act_down.ptr;
+                inv.hc.hc_up = makeQOp(hc_up.desc, 4 * H, R, 1);
+                inv.hc.read_logits_out = d_read_logits.ptr;
+                inv.hc.mixed_out = d_mixed.ptr;
+                inv.hc.hidden = H;
+                inv.hc.low_rank = R;
+                inv.hc.hc_eps = 1e-6f;
+                inv.hc.optional_read_logits_omittable = true;
+
+                inv.w_qkv = makeQOp(w_qkv.desc, Nq, H, 16);
+                inv.w_z   = makeQOp(w_z.desc,   Nz, H, 16);
+                if (c.ab == ABKind::Q8_0)
+                {
+                    inv.w_a = makeQOp(wa_q8.desc, Nv, H, 16);
+                    inv.w_b = makeQOp(wb_q8.desc, Nv, H, 16);
+                }
+                else
+                {
+                    const bool is16 = (c.ab == ABKind::FP16);
+                    inv.w_a.encoding = is16 ? vgdn::WeightEncoding::FP16 : vgdn::WeightEncoding::FP32;
+                    inv.w_a.floating_weights = is16 ? static_cast<const void *>(d_wa_h.ptr) : static_cast<const void *>(d_wa_f.ptr);
+                    inv.w_a.n = Nv; inv.w_a.k = H; inv.w_a.k_partitions = 1; inv.w_a.fp16_rne_activation = is16;
+                    inv.w_b.encoding = is16 ? vgdn::WeightEncoding::FP16 : vgdn::WeightEncoding::FP32;
+                    inv.w_b.floating_weights = is16 ? static_cast<const void *>(d_wb_h.ptr) : static_cast<const void *>(d_wb_f.ptr);
+                    inv.w_b.n = Nv; inv.w_b.k = H; inv.w_b.k_partitions = 1; inv.w_b.fp16_rne_activation = is16;
+                }
+                inv.qkv_out = d_qkv_out.ptr;
+                inv.z_out = d_z_out.ptr;
+                inv.a_out = d_a_out.ptr;
+                inv.b_out = d_b_out.ptr;
+                inv.conv_weight = d_conv_w.ptr;
+                inv.conv_state = d_conv_state.ptr;
+                inv.conv_snapshots = d_conv_snap.ptr;
+                inv.conv_snapshot_stride = Nq * 3;
+                inv.gdn_recurrence_in = d_gdn_in.ptr;
+                inv.A_log = d_a_log.ptr;
+                inv.dt_bias = d_dt_bias.ptr;
+                inv.compact_transaction.geometry = cgeom;
+                inv.compact_transaction.initial_state = d_init_state.ptr;
+                inv.compact_transaction.storage = d_compact_storage.ptr;
+                inv.compact_transaction.storage_floats = cgeom.bankFloats();
+                inv.compact_transaction.generation = 1u;
+                inv.attn_output = d_attn_out.ptr;
+                inv.ssm_norm_gamma = d_ssm_gamma.ptr;
+                inv.ssm_norm_eps = 1e-6f;
+                inv.ssm_norm_subtract_one = true;
+                inv.ssm_norm_activation = GatedNormActivation::Sigmoid;
+                inv.n_k_heads = Nk;
+                inv.n_v_heads = Nv;
+                inv.global_v_offset = 0;
+                inv.use_qk_l2norm = true;
+                inv.w_out = makeQOp(w_out.desc, H, Nz, 16);
+                inv.attn_proj_out = d_attn_proj_out.ptr;
+                inv.scratch = d_scratch.ptr;
+                inv.scratch_bytes = scratch_bytes;
+
+                vgdn::GroupedVerifierGDNAdmission fast_adm{};
+                ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(inv, kTestDeviceOrdinal, fast_adm), hipSuccess) << c.label;
+                EXPECT_EQ(fast_adm.block_threads, 1024u) << c.label;
+
+                auto resetAndRun = [&](const vgdn::GroupedVerifierGDNAdmission &adm) {
+                    d_trunk.upload(h_trunk_init, stream.stream);
+                    d_scratch.zero(stream.stream);
+                    d_compact_storage.zero(stream.stream);
+                    d_inj_out.zero(stream.stream);
+                    d_attn_proj_out.zero(stream.stream);
+                    ASSERT_EQ(vgdn::launchROCmGroupedVerifierGDN(adm, stream.stream), hipSuccess) << c.label;
+                };
+
+                resetAndRun(fast_adm);
+                const auto fast_proj_1 = d_attn_proj_out.download(stream.stream);
+                const auto fast_inj_1 = d_inj_out.download(stream.stream);
+                const auto fast_ab_a = d_a_out.download(stream.stream);
+
+                // Back-to-back reset replay determinism
+                resetAndRun(fast_adm);
+                const auto fast_proj_2 = d_attn_proj_out.download(stream.stream);
+                const auto fast_inj_2 = d_inj_out.download(stream.stream);
+                const std::size_t live_h = static_cast<std::size_t>(c.live_m) * H;
+                const std::size_t live_inj = static_cast<std::size_t>(c.live_m) * 4u;
+                EXPECT_EQ(std::memcmp(fast_proj_1.data(), fast_proj_2.data(), live_h * sizeof(float)), 0) << c.label << " proj det";
+                EXPECT_EQ(std::memcmp(fast_inj_1.data(), fast_inj_2.data(), live_inj * sizeof(float)), 0) << c.label << " inj det";
+
+                // Independent 1024 oracle (read_logits_out non-omittable -> forces non-ScalarK general 1024 kernel WITH FP32 inj!)
+                vgdn::GroupedVerifierGDNInvocation ref1024_inv = inv;
+                ref1024_inv.hc.optional_read_logits_omittable = false;
+                vgdn::GroupedVerifierGDNAdmission ref1024_adm{};
+                ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(ref1024_inv, kTestDeviceOrdinal, ref1024_adm), hipSuccess) << c.label;
+                EXPECT_NE(ref1024_adm.function, fast_adm.function) << c.label << " expected distinct non-ScalarK oracle";
+                resetAndRun(ref1024_adm);
+                const auto ref1024_proj = d_attn_proj_out.download(stream.stream);
+                const auto ref1024_inj = d_inj_out.download(stream.stream);
+                const auto ref1024_a = d_a_out.download(stream.stream);
+
+                EXPECT_EQ(std::memcmp(fast_inj_1.data(), ref1024_inj.data(), live_inj * sizeof(float)), 0)
+                    << c.label << " deferred FP32 injection_out mismatch vs 1024 oracle";
+                EXPECT_EQ(std::memcmp(fast_ab_a.data(), ref1024_a.data(), static_cast<std::size_t>(c.live_m) * Nv * sizeof(float)), 0)
+                    << c.label << " a_out mismatch vs 1024 oracle";
+                EXPECT_EQ(std::memcmp(fast_proj_1.data(), ref1024_proj.data(), live_h * sizeof(float)), 0)
+                    << c.label << " attn_proj_out mismatch vs 1024 oracle";
+
+                // Independent ShardGen 256t oracle (via zero Q4_0 injection)
+                vgdn::GroupedVerifierGDNInvocation sgen_inv = inv;
+                sgen_inv.hc.injection = makeQOp(zero_inj.desc, 4, 4 * H, 1);
+                vgdn::GroupedVerifierGDNAdmission sgen_adm{};
+                ASSERT_EQ(vgdn::prepareROCmGroupedVerifierGDN(sgen_inv, kTestDeviceOrdinal, sgen_adm), hipSuccess) << c.label;
+                EXPECT_EQ(sgen_adm.block_threads, 256u) << c.label;
+                resetAndRun(sgen_adm);
+                const auto sgen_proj = d_attn_proj_out.download(stream.stream);
+                const std::vector<float> fast_live(fast_proj_1.begin(), fast_proj_1.begin() + static_cast<std::ptrdiff_t>(live_h));
+                const std::vector<float> sgen_live(sgen_proj.begin(), sgen_proj.begin() + static_cast<std::ptrdiff_t>(live_h));
+                const ParityStats st = computeParity(fast_live, sgen_live);
+                EXPECT_TRUE(st.all_finite) << c.label;
+                EXPECT_GT(st.ref_l2, 1e-4) << c.label;
+                EXPECT_EQ(std::memcmp(fast_live.data(), sgen_live.data(), live_h * sizeof(float)), 0)
+                    << c.label << " attn_proj_out mismatch vs ShardGen (max_abs=" << st.max_abs << ")";
+            }
+        }
+
+        // =====================================================================
+        // Part 2: QSA Pre & Post Scalar-K$ (Compact8 cap=8 & Compact16 cap=16)
+        // =====================================================================
+        {
+            struct QSACase
+            {
+                const char *label;
+                const char *fmt;
+                int cap_M;
+                int live_m;
+                int cached_tokens;
+                bool run_query;
+                bool prev_write;
+                GPUPreparedWeightPoolLayout layout;
+            };
+            const std::vector<QSACase> qsa_cases = {
+                {"SK_QSA_Q8_C8_L8_595",     "Q8_0", 8,  8,  595,   false, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q8_C8_L5_64K",     "Q8_0", 8,  5,  65400, true,  false, GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q8_C8_L8_64K",     "Q8_0", 8,  8,  65400, true,  true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q6_C8_L8_64K_PBP", "Q6_K", 8,  8,  65400, true,  true,  GPUPreparedWeightPoolLayout::MigrationReusable},
+                {"SK_QSA_Q8_C16_L16_595",   "Q8_0", 16, 16, 595,   false, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q8_C16_L11_64K",   "Q8_0", 16, 11, 65400, true,  true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q8_C16_L16_64K",   "Q8_0", 16, 16, 65400, true,  true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q8_C16_L0",        "Q8_0", 16, 0,  595,   false, false, GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q6_C16_L16_64K",   "Q6_K", 16, 16, 65400, true,  true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q6_C16_L5_PBP",    "Q6_K", 16, 5,  65400, true,  false, GPUPreparedWeightPoolLayout::MigrationReusable},
+            };
+
+            constexpr int Lq = 6, Lkv = 2, Qs = Lq * 256, Kvs = Lkv * 256, WqN = Lq * 512;
+            constexpr int kKvCap = 65536;
+            auto floatToBf16Bits = [](const std::vector<float> &src) {
+                std::vector<std::uint16_t> out(src.size());
+                for (std::size_t i = 0; i < src.size(); ++i)
+                {
+                    std::uint32_t bits = 0u;
+                    std::memcpy(&bits, &src[i], sizeof(bits));
+                    out[i] = static_cast<std::uint16_t>(bits >> 16u);
+                }
+                return out;
+            };
+            DeviceBuf<std::uint16_t> d_key_bf16(128u * H), d_qry_bf16(512u * H);
+            d_key_bf16.upload(floatToBf16Bits(makeDeterministicFloats(128u * H, 92001u, 0.1f)), stream.stream);
+            d_qry_bf16.upload(floatToBf16Bits(makeDeterministicFloats(512u * H, 92002u, 0.1f)), stream.stream);
+
+            for (const auto &c : qsa_cases)
+            {
+                const uint32_t sb = static_cast<uint32_t>(std::hash<std::string>{}(c.label) & 0xFFFFFFu);
+                auto wq = prepareMatrix(c.fmt, WqN, H, sb + 21u, device, std::string(c.label) + ".wq", c.layout);
+                auto wk = prepareMatrix(c.fmt, Kvs, H, sb + 22u, device, std::string(c.label) + ".wk", c.layout);
+                auto wv = prepareMatrix(c.fmt, Kvs, H, sb + 23u, device, std::string(c.label) + ".wv", c.layout);
+                auto wo = prepareMatrix(c.fmt, H,  Qs, sb + 24u, device, std::string(c.label) + ".wo", c.layout);
+
+                DeviceBuf<float> d_trunk(static_cast<std::size_t>(c.cap_M) * 4u * H);
+                DeviceBuf<float> d_prev_res(static_cast<std::size_t>(c.cap_M) * 4u * H);
+                DeviceBuf<float> d_prev_blk(static_cast<std::size_t>(c.cap_M) * H);
+                DeviceBuf<float> d_prev_gates(static_cast<std::size_t>(c.cap_M) * 4u);
+                DeviceBuf<float> d_norm_gain(4u * H);
+                DeviceBuf<float> d_norm_out(static_cast<std::size_t>(c.cap_M) * 4u * H);
+                DeviceBuf<float> d_inj_out(static_cast<std::size_t>(c.cap_M) * 4u);
+                DeviceBuf<float> d_raw_down(static_cast<std::size_t>(c.cap_M) * R);
+                DeviceBuf<float> d_act_down(static_cast<std::size_t>(c.cap_M) * R);
+                DeviceBuf<float> d_read_logits(static_cast<std::size_t>(c.cap_M) * 4u * H);
+                DeviceBuf<float> d_mixed(static_cast<std::size_t>(c.cap_M) * H);
+                DeviceBuf<float> d_q(static_cast<std::size_t>(c.cap_M) * Qs);
+                DeviceBuf<float> d_gate(static_cast<std::size_t>(c.cap_M) * Qs);
+                DeviceBuf<float> d_k(static_cast<std::size_t>(c.cap_M) * Kvs);
+                DeviceBuf<float> d_v(static_cast<std::size_t>(c.cap_M) * Kvs);
+                DeviceBuf<float> d_raw_key(static_cast<std::size_t>(c.cap_M) * 128u);
+                DeviceBuf<float> d_ret_key(static_cast<std::size_t>(c.cap_M) * 128u);
+                DeviceBuf<float> d_query(static_cast<std::size_t>(c.cap_M) * 512u);
+                DeviceBuf<float> d_q_gamma(256u), d_k_gamma(256u);
+                DeviceBuf<float> d_acc_partial(4u * 128u);
+                DeviceBuf<std::uint16_t> d_kv_k(static_cast<std::size_t>(c.cap_M + 8) * Kvs);
+                DeviceBuf<std::uint16_t> d_kv_v(static_cast<std::size_t>(c.cap_M + 8) * Kvs);
+                DeviceBuf<std::int32_t> d_live(1u), d_cached(1u), d_ring(1u);
+                DeviceBuf<qwen4exp::QwenSparseReplay> d_replay(1u);
+                DeviceBuf<attention::AttentionDeviceParams> d_row_params(static_cast<std::size_t>(c.cap_M));
+                DeviceBuf<qwen4exp::QwenSparseTransactionPrior> d_tx_prior(1u);
+                DeviceBuf<qwen4exp::QwenSparsePriorTraffic> d_prior_traffic(1u);
+                DeviceBuf<std::uint64_t> d_ret_bytes(1u);
+                const std::size_t pre_sc_bytes = vqsa::groupedVerifierQSAPreScratchBytes(c.cap_M, H, R);
+                DeviceBuf<std::uint8_t> d_pre_sc(pre_sc_bytes);
+
+                const auto h_trunk_init = makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * 4u * H, sb + 200u, 0.45f);
+                d_prev_res.upload(makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * 4u * H, sb + 197u, 0.4f), stream.stream);
+                d_prev_blk.upload(makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * H, sb + 198u, 0.3f), stream.stream);
+                d_prev_gates.upload(makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * 4u, sb + 199u, 0.2f), stream.stream);
+                d_norm_gain.upload(makeDeterministicFloats(4u * H, sb + 201u, 0.4f), stream.stream);
+                d_q_gamma.upload(makeDeterministicFloats(256u, sb + 202u, 0.9f), stream.stream);
+                d_k_gamma.upload(makeDeterministicFloats(256u, sb + 203u, 0.9f), stream.stream);
+                d_acc_partial.upload(makeDeterministicFloats(4u * 128u, sb + 204u, 0.25f), stream.stream);
+                d_live.upload(std::vector<std::int32_t>{c.live_m}, stream.stream);
+                d_cached.upload(std::vector<std::int32_t>{c.cached_tokens}, stream.stream);
+                const int ring_head = 3;
+                d_ring.upload(std::vector<std::int32_t>{ring_head}, stream.stream);
+
+                vqsa::GroupedVerifierQSAPreInvocation pre_inv{};
+                pre_inv.row_capacity = c.cap_M;
+                pre_inv.live_rows = d_live.ptr;
+                pre_inv.hc.has_previous_write = c.prev_write;
+                pre_inv.hc.prev_write_residual = c.prev_write ? d_prev_res.ptr : nullptr;
+                pre_inv.hc.prev_write_block = c.prev_write ? d_prev_blk.ptr : nullptr;
+                pre_inv.hc.prev_write_gates = c.prev_write ? d_prev_gates.ptr : nullptr;
+                pre_inv.hc.trunk_out = d_trunk.ptr;
+                pre_inv.hc.norm_gain = d_norm_gain.ptr;
+                pre_inv.hc.normalized_out = d_norm_out.ptr;
+                pre_inv.hc.hc_down = makeQOp(hc_dn.desc, R, 4 * H, 16);
+                pre_inv.hc.injection.encoding = vqsa::WeightEncoding::FP32;
+                pre_inv.hc.injection.floating_weights = d_fp32_inj.ptr;
+                pre_inv.hc.injection.n = 4;
+                pre_inv.hc.injection.k = 4 * H;
+                pre_inv.hc.injection.k_partitions = 1;
+                pre_inv.hc.injection_out = d_inj_out.ptr;
+                pre_inv.hc.raw_down_out = d_raw_down.ptr;
+                pre_inv.hc.activated_down_out = d_act_down.ptr;
+                pre_inv.hc.hc_up = makeQOp(hc_up.desc, 4 * H, R, 1);
+                pre_inv.hc.read_logits_out = d_read_logits.ptr;
+                pre_inv.hc.mixed_out = d_mixed.ptr;
+                pre_inv.hc.hidden = H;
+                pre_inv.hc.low_rank = R;
+                pre_inv.hc.hc_eps = 1e-6f;
+                pre_inv.hc.optional_read_logits_omittable = true;
+
+                pre_inv.has_qsa_indexer = true;
+                pre_inv.d_cached_tokens = d_cached.ptr;
+                pre_inv.d_ring_head = d_ring.ptr;
+                pre_inv.first_position = c.cached_tokens;
+                pre_inv.kv_token_capacity = kKvCap;
+                pre_inv.replay_out = d_replay.ptr;
+                pre_inv.row_params_out = d_row_params.ptr;
+                pre_inv.has_snapshot_prior = true;
+                pre_inv.accepted_partial = d_acc_partial.ptr;
+                pre_inv.transaction_prior = d_tx_prior.ptr;
+                pre_inv.prior_traffic = d_prior_traffic.ptr;
+
+                pre_inv.wq = makeQOp(wq.desc, WqN, H, 16);
+                pre_inv.wk = makeQOp(wk.desc, Kvs, H, 16);
+                pre_inv.wv = makeQOp(wv.desc, Kvs, H, 16);
+                pre_inv.qsa_key.encoding = vqsa::WeightEncoding::BF16;
+                pre_inv.qsa_key.floating_weights = d_key_bf16.ptr;
+                pre_inv.qsa_key.n = 128; pre_inv.qsa_key.k = H;
+                pre_inv.qsa_query.encoding = vqsa::WeightEncoding::BF16;
+                pre_inv.qsa_query.floating_weights = d_qry_bf16.ptr;
+                pre_inv.qsa_query.n = 512; pre_inv.qsa_query.k = H;
+                pre_inv.has_query_proj = c.run_query;
+                pre_inv.query_ranking_only_guard = false;
+                pre_inv.Q_out = d_q.ptr;
+                pre_inv.fa_gate_out = d_gate.ptr;
+                pre_inv.K_out = d_k.ptr;
+                pre_inv.V_out = d_v.ptr;
+                pre_inv.raw_key_out = d_raw_key.ptr;
+                pre_inv.query_out = d_query.ptr;
+                pre_inv.q_norm_gamma = d_q_gamma.ptr;
+                pre_inv.k_norm_gamma = d_k_gamma.ptr;
+                pre_inv.qk_norm_eps = 1e-6f;
+                pre_inv.local_q_heads = Lq;
+                pre_inv.local_kv_heads = Lkv;
+                pre_inv.rotary_dim = 64;
+                pre_inv.rope_neg_log_theta = -std::log(1000000.0f);
+                pre_inv.kv_keys_data = d_kv_k.ptr;
+                pre_inv.kv_values_data = d_kv_v.ptr;
+                pre_inv.kv_token_stride_bytes = static_cast<std::size_t>(Kvs) * sizeof(std::uint16_t);
+                pre_inv.kv_head_stride_bytes = 256u * sizeof(std::uint16_t);
+                pre_inv.has_retain_candidates = true;
+                pre_inv.retained_raw_key_out = d_ret_key.ptr;
+                pre_inv.retained_copied_bytes = d_ret_bytes.ptr;
+                pre_inv.scratch = d_pre_sc.ptr;
+                pre_inv.scratch_bytes = pre_sc_bytes;
+
+                vqsa::GroupedVerifierQSAPreAdmission fast_pre{};
+                ASSERT_EQ(vqsa::prepareROCmGroupedVerifierQSAPre(pre_inv, kTestDeviceOrdinal, fast_pre), hipSuccess) << c.label;
+                EXPECT_EQ(fast_pre.block_threads, 1024u) << c.label;
+
+                auto runPre = [&](const vqsa::GroupedVerifierQSAPreAdmission &adm) {
+                    d_trunk.upload(h_trunk_init, stream.stream);
+                    d_pre_sc.zero(stream.stream);
+                    d_inj_out.zero(stream.stream);
+                    d_q.zero(stream.stream); d_gate.zero(stream.stream);
+                    d_k.zero(stream.stream); d_v.zero(stream.stream);
+                    d_raw_key.zero(stream.stream); d_ret_key.zero(stream.stream); d_query.zero(stream.stream);
+                    d_kv_k.zero(stream.stream); d_kv_v.zero(stream.stream);
+                    d_replay.zero(stream.stream); d_row_params.zero(stream.stream);
+                    d_tx_prior.zero(stream.stream); d_prior_traffic.zero(stream.stream); d_ret_bytes.zero(stream.stream);
+                    ASSERT_EQ(vqsa::launchROCmGroupedVerifierQSAPre(adm, stream.stream), hipSuccess) << c.label;
+                };
+
+                runPre(fast_pre);
+                const auto f_q = d_q.download(stream.stream), f_g = d_gate.download(stream.stream);
+                const auto f_k = d_k.download(stream.stream), f_v = d_v.download(stream.stream);
+                const auto f_rk = d_raw_key.download(stream.stream), f_rtk = d_ret_key.download(stream.stream);
+                const auto f_qry = d_query.download(stream.stream), f_inj = d_inj_out.download(stream.stream);
+                const auto f_kvk = d_kv_k.download(stream.stream), f_kvv = d_kv_v.download(stream.stream);
+                const auto f_rep = d_replay.download(stream.stream);
+                const auto f_rp = d_row_params.download(stream.stream);
+                const auto f_rb = d_ret_bytes.download(stream.stream);
+
+                // Back-to-back reset replay determinism
+                runPre(fast_pre);
+                const auto f_q2 = d_q.download(stream.stream);
+                EXPECT_EQ(std::memcmp(f_q.data(), f_q2.data(), f_q.size() * sizeof(float)), 0) << c.label << " pre det";
+
+                // Independent QSA1024 oracle (read_logits_out non-omittable -> bypasses Compact8/Compact16!)
+                vqsa::GroupedVerifierQSAPreInvocation ref_pre_inv = pre_inv;
+                ref_pre_inv.hc.optional_read_logits_omittable = false;
+                vqsa::GroupedVerifierQSAPreAdmission ref_pre{};
+                ASSERT_EQ(vqsa::prepareROCmGroupedVerifierQSAPre(ref_pre_inv, kTestDeviceOrdinal, ref_pre), hipSuccess) << c.label;
+                EXPECT_NE(ref_pre.function, fast_pre.function) << c.label << " expected distinct non-Compact oracle";
+                runPre(ref_pre);
+                const auto r_q = d_q.download(stream.stream), r_g = d_gate.download(stream.stream);
+                const auto r_k = d_k.download(stream.stream), r_v = d_v.download(stream.stream);
+                const auto r_rk = d_raw_key.download(stream.stream), r_rtk = d_ret_key.download(stream.stream);
+                const auto r_qry = d_query.download(stream.stream), r_inj = d_inj_out.download(stream.stream);
+                const auto r_kvk = d_kv_k.download(stream.stream), r_kvv = d_kv_v.download(stream.stream);
+                const auto r_rep = d_replay.download(stream.stream);
+                const auto r_rp = d_row_params.download(stream.stream);
+                const auto r_rb = d_ret_bytes.download(stream.stream);
+
+                EXPECT_EQ(std::memcmp(f_rep.data(), r_rep.data(), sizeof(qwen4exp::QwenSparseReplay)), 0) << c.label << " replay";
+                EXPECT_EQ(std::memcmp(f_rp.data(), r_rp.data(), f_rp.size() * sizeof(attention::AttentionDeviceParams)), 0) << c.label << " row_params";
+                EXPECT_EQ(f_rb[0], r_rb[0]) << c.label << " retained_copied_bytes";
+                if (c.live_m > 0)
+                {
+                    const std::size_t lq = static_cast<std::size_t>(c.live_m) * Qs;
+                    const std::size_t lkv = static_cast<std::size_t>(c.live_m) * Kvs;
+                    EXPECT_EQ(std::memcmp(f_q.data(), r_q.data(), lq * sizeof(float)), 0) << c.label << " Q_out";
+                    EXPECT_EQ(std::memcmp(f_g.data(), r_g.data(), lq * sizeof(float)), 0) << c.label << " fa_gate";
+                    EXPECT_EQ(std::memcmp(f_k.data(), r_k.data(), lkv * sizeof(float)), 0) << c.label << " K_out";
+                    EXPECT_EQ(std::memcmp(f_v.data(), r_v.data(), lkv * sizeof(float)), 0) << c.label << " V_out";
+                    EXPECT_EQ(std::memcmp(f_rk.data(), r_rk.data(), static_cast<std::size_t>(c.live_m) * 128u * sizeof(float)), 0) << c.label << " raw_key";
+                    EXPECT_EQ(std::memcmp(f_rtk.data(), r_rtk.data(), static_cast<std::size_t>(c.live_m) * 128u * sizeof(float)), 0) << c.label << " ret_key";
+                    EXPECT_EQ(std::memcmp(f_inj.data(), r_inj.data(), static_cast<std::size_t>(c.live_m) * 4u * sizeof(float)), 0) << c.label << " inj_out";
+                    EXPECT_EQ(std::memcmp(f_kvk.data(), r_kvk.data(), f_kvk.size() * sizeof(std::uint16_t)), 0) << c.label << " kv_k";
+                    EXPECT_EQ(std::memcmp(f_kvv.data(), r_kvv.data(), f_kvv.size() * sizeof(std::uint16_t)), 0) << c.label << " kv_v";
+                    if (c.run_query)
+                    {
+                        EXPECT_EQ(std::memcmp(f_qry.data(), r_qry.data(), static_cast<std::size_t>(c.live_m) * 512u * sizeof(float)), 0)
+                            << c.label << " query_out";
+                    }
+
+                    // QSA Post Scalar-K$ (cap_M in {8,16}, live_m) vs serial row-by-row M=1 QSAPost1024 oracle!
+                    const auto h_attn_in = makeDeterministicFloats(static_cast<std::size_t>(c.cap_M) * Qs, sb + 300u, 0.35f);
+                    DeviceBuf<float> d_post_attn(static_cast<std::size_t>(c.cap_M) * Qs);
+                    DeviceBuf<float> d_post_out(static_cast<std::size_t>(c.cap_M) * H);
+                    const std::size_t post_sc_bytes = vqsa::groupedVerifierQSAPostScratchBytes(c.cap_M, Qs);
+                    DeviceBuf<std::uint8_t> d_post_sc(post_sc_bytes);
+                    vqsa::GroupedVerifierQSAPostInvocation post_inv{};
+                    post_inv.row_capacity = c.cap_M;
+                    post_inv.live_rows = d_live.ptr;
+                    post_inv.hidden = H;
+                    post_inv.feature_dim = Qs;
+                    post_inv.attn_in_out = d_post_attn.ptr;
+                    post_inv.fa_gate = d_gate.ptr;
+                    post_inv.wo = makeQOp(wo.desc, H, Qs, 16);
+                    post_inv.attn_proj_out = d_post_out.ptr;
+                    post_inv.scratch = d_post_sc.ptr;
+                    post_inv.scratch_bytes = post_sc_bytes;
+
+                    vqsa::GroupedVerifierQSAPostAdmission post_fast{};
+                    ASSERT_EQ(vqsa::prepareROCmGroupedVerifierQSAPost(post_inv, kTestDeviceOrdinal, post_fast), hipSuccess) << c.label;
+                    EXPECT_EQ(post_fast.block_threads, 1024u) << c.label;
+
+                    d_post_attn.upload(h_attn_in, stream.stream);
+                    d_post_sc.zero(stream.stream);
+                    d_post_out.zero(stream.stream);
+                    ASSERT_EQ(vqsa::launchROCmGroupedVerifierQSAPost(post_fast, stream.stream), hipSuccess) << c.label;
+                    const auto fp_attn = d_post_attn.download(stream.stream);
+                    const auto fp_out_1 = d_post_out.download(stream.stream);
+
+                    // Back-to-back reset replay determinism
+                    d_post_attn.upload(h_attn_in, stream.stream);
+                    d_post_sc.zero(stream.stream);
+                    d_post_out.zero(stream.stream);
+                    ASSERT_EQ(vqsa::launchROCmGroupedVerifierQSAPost(post_fast, stream.stream), hipSuccess) << c.label;
+                    const auto fp_out_2 = d_post_out.download(stream.stream);
+                    EXPECT_EQ(std::memcmp(fp_out_1.data(), fp_out_2.data(), static_cast<std::size_t>(c.live_m) * H * sizeof(float)), 0)
+                        << c.label << " post det";
+
+                    // Independent non-ScalarK QSAPost1024 oracle (cap=15 when live<=15, or serial M=1 cap=15 live=1 per row!)
+                    DeviceBuf<float> d_s_attn(15u * Qs), d_s_gate(15u * Qs), d_s_out(15u * H);
+                    DeviceBuf<std::int32_t> d_one(1u);
+                    d_one.upload(std::vector<std::int32_t>{1}, stream.stream);
+                    const std::size_t s_sc_bytes = vqsa::groupedVerifierQSAPostScratchBytes(15, Qs);
+                    DeviceBuf<std::uint8_t> d_s_sc(s_sc_bytes);
+                    vqsa::GroupedVerifierQSAPostInvocation s_inv{};
+                    s_inv.row_capacity = 15; // bypasses both Compact8 (2..8) and Compact16 (16) -> general QSAPost1024Kernel!
+                    s_inv.live_rows = d_one.ptr;
+                    s_inv.hidden = H;
+                    s_inv.feature_dim = Qs;
+                    s_inv.attn_in_out = d_s_attn.ptr;
+                    s_inv.fa_gate = d_s_gate.ptr;
+                    s_inv.wo = makeQOp(wo.desc, H, Qs, 16);
+                    s_inv.attn_proj_out = d_s_out.ptr;
+                    s_inv.scratch = d_s_sc.ptr;
+                    s_inv.scratch_bytes = s_sc_bytes;
+                    vqsa::GroupedVerifierQSAPostAdmission s_adm{};
+                    ASSERT_EQ(vqsa::prepareROCmGroupedVerifierQSAPost(s_inv, kTestDeviceOrdinal, s_adm), hipSuccess) << c.label;
+                    EXPECT_NE(s_adm.function, post_fast.function) << c.label;
+
+                    std::vector<float> serial_attn(static_cast<std::size_t>(c.live_m) * Qs);
+                    std::vector<float> serial_out(static_cast<std::size_t>(c.live_m) * H);
+                    std::vector<float> row_attn_buf(15u * Qs, 0.0f), row_gate_buf(15u * Qs, 0.0f);
+                    for (int r = 0; r < c.live_m; ++r)
+                    {
+                        std::copy_n(h_attn_in.data() + static_cast<std::size_t>(r) * Qs, Qs, row_attn_buf.data());
+                        std::copy_n(r_g.data() + static_cast<std::size_t>(r) * Qs, Qs, row_gate_buf.data());
+                        d_s_attn.upload(row_attn_buf, stream.stream);
+                        d_s_gate.upload(row_gate_buf, stream.stream);
+                        d_s_sc.zero(stream.stream);
+                        d_s_out.zero(stream.stream);
+                        ASSERT_EQ(vqsa::launchROCmGroupedVerifierQSAPost(s_adm, stream.stream), hipSuccess) << c.label;
+                        const auto oa = d_s_attn.download(stream.stream);
+                        const auto oo = d_s_out.download(stream.stream);
+                        std::copy_n(oa.data(), Qs, serial_attn.data() + static_cast<std::size_t>(r) * Qs);
+                        std::copy_n(oo.data(), H, serial_out.data() + static_cast<std::size_t>(r) * H);
+                    }
+                    EXPECT_EQ(std::memcmp(fp_attn.data(), serial_attn.data(), lq * sizeof(float)), 0)
+                        << c.label << " post in-place gated attn_in_out mismatch vs serial M=1";
+                    EXPECT_EQ(std::memcmp(fp_out_1.data(), serial_out.data(), static_cast<std::size_t>(c.live_m) * H * sizeof(float)), 0)
+                        << c.label << " post attn_proj_out mismatch vs serial M=1";
+                }
+            }
+        }
+    });
+}
+
+
 
 
 
