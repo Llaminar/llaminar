@@ -1278,19 +1278,35 @@ TEST(Test__WorkspaceMemoryEstimator, CUDAFloatingExpertsIncludeNestedBLASPointer
                 profile.expert_feed_forward_length, profile.expert_count, profile.expert_used_count);
             base.merge(MoEWorkspaceBuffers::cudaMoE(rows * profile.expert_used_count, profile.d_model,
                 profile.expert_feed_forward_length, profile.expert_count, 1));
-            const size_t redirect = floating_gemm_abi::kMaxBatchedProjections *
-                size_t(rows * profile.expert_used_count) * 512 * sizeof(float);
-            const size_t expected = base.total_bytes_with_alignment() + redirect +
+            const size_t expected = base.total_bytes_with_alignment() +
                 floating_gemm_abi::kBlasMatmulWorkspaceBytes + 6 * 256;
             EXPECT_EQ(WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile, geometry), expected)
                 << format << " rows=" << rows;
             const auto contract = cuda::floating_gemm_workspace::projectionRequirements(rows, 512);
-            EXPECT_EQ(contract.buffers.size(), 8u); // Six pointer arrays, library scratch, redirect.
+            EXPECT_EQ(contract.buffers.size(), 7u); // Six pointer arrays plus library scratch; no blanket redirect.
+            EXPECT_EQ(contract.find(GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), nullptr);
             EXPECT_NE(contract.find(cuda::floating_gemm_workspace::kBatchedSameAAArray), nullptr);
             EXPECT_NE(contract.find(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS), nullptr);
         }
     }
-    EXPECT_THROW(cuda::floating_gemm_workspace::projectionRequirements(SIZE_MAX, 512), std::overflow_error);
+    EXPECT_THROW(cuda::floating_gemm_workspace::mappedOutputRedirectRequirements(SIZE_MAX, 512), std::overflow_error);
+    EXPECT_THROW(cuda::floating_gemm_workspace::mappedOutputRedirectRequirements(SIZE_MAX, SIZE_MAX), std::overflow_error);
+}
+
+/** @test A host-mapped FP32 projection output is priced at its exact extent, never at the old 8x envelope. */
+TEST(Test__WorkspaceMemoryEstimator, CUDAMappedOutputRedirectIsPricedAtExactExtent)
+{
+    const auto none = cuda::floating_gemm_workspace::mappedOutputRedirectRequirements(0, 16384);
+    EXPECT_TRUE(none.buffers.empty());
+    const auto mapped = cuda::floating_gemm_workspace::mappedOutputRedirectRequirements(4096, 16384);
+    ASSERT_EQ(mapped.buffers.size(), 1u);
+    EXPECT_EQ(mapped.buffers.front().name, GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT);
+    // 4096 x 16384 x 4 B, never 8 x that: one mapped projection, one exact extent.
+    EXPECT_EQ(mapped.buffers.front().size_bytes, static_cast<size_t>(4096) * 16384u * sizeof(float));
+    EXPECT_EQ(mapped.buffers.front().alignment, 256u);
+    // The device-owned production contract no longer reserves M x N x 8 x 4.
+    const auto direct = cuda::floating_gemm_workspace::projectionRequirements(4096, 16384);
+    EXPECT_EQ(direct.find(GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), nullptr);
 }
 
 /** @test Ordinary ROCm metadata and library/wrapper kernels compose one named scratch ABI. */

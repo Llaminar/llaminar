@@ -487,6 +487,27 @@ namespace llaminar2
                     true});
             }
         }
+        // A genuinely host-mapped CUDA logits tensor is priced at its exact
+        // extent here; the floating-GEMM kernel no longer reserves a blanket
+        // 8 x M x N redirect and fails loudly when a mapped output lacks this
+        // declaration.
+        if (params_.device_id.is_cuda() && logits && logits->isMapped())
+        {
+            const int effective_m = params_.compute_all_positions
+                                        ? params_.seq_len
+                                        : ((params_.seq_len > 1) ? 1 : params_.seq_len);
+            if (effective_m > 0 && params_.vocab_size > 0)
+            {
+                const size_t bytes = static_cast<size_t>(effective_m) *
+                                     static_cast<size_t>(params_.vocab_size) *
+                                     sizeof(float);
+                reqs.buffers.push_back({
+                    GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT,
+                    bytes,
+                    256,
+                    true});
+            }
+        }
 
         return reqs;
     }
