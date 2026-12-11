@@ -3337,6 +3337,33 @@ namespace llaminar2
         }
 
         /**
+         * @brief Initialize dispatch tickets with an optional device-resident
+         *        H-14 prompt-suffix active predicate (`next_suffix_active_device`).
+         */
+        virtual bool enqueueInitializeDeviceGenerationDispatchTicketWithSuffix(
+            uint64_t session_epoch,
+            uint64_t workspace_generation,
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)next_suffix_active_device;
+            return enqueueInitializeDeviceGenerationDispatchTicket(
+                session_epoch,
+                workspace_generation,
+                control_device,
+                control_stride,
+                request_count,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
+        /**
          * @brief Publish one immutable scheduling snapshot per request row.
          *
          * The graph-captured kernel reads only the authoritative generation
@@ -3379,6 +3406,44 @@ namespace llaminar2
                 stream);
         }
 
+        /**
+         * @brief Publish immutable scheduling snapshots with an optional
+         *        device-resident H-14 prompt-suffix active predicate.
+         */
+        virtual bool enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)next_suffix_active_device;
+            if (mapped_host_tickets_device && supportsMappedHostDispatchTicketPublication())
+            {
+                return enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+                    control_device,
+                    control_stride,
+                    request_count,
+                    maintenance_due_device,
+                    dispatch_tickets_device,
+                    mapped_host_tickets_device,
+                    device_id,
+                    stream);
+            }
+            return enqueuePublishDeviceGenerationDispatchTickets(
+                control_device,
+                control_stride,
+                request_count,
+                maintenance_due_device,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
         virtual bool enqueuePublishDeviceGenerationDispatchTickets(
             void *control_device,
             int control_stride,
@@ -3393,6 +3458,64 @@ namespace llaminar2
             (void)request_count;
             (void)maintenance_due_device;
             (void)dispatch_tickets_device;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Post-admission device initialization for the H-14 prompt-suffix
+         *        automaton (`Fresh` and `ContinueResponse`).
+         */
+        virtual bool enqueueInitializePromptSuffixAfterAdmission(
+            void *sam_base_device,
+            const void *first_condition_token_device,
+            const void *generation_control_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
+            bool append_first_condition_token,
+            bool is_continue_response,
+            bool allow_initial_probe,
+            int initial_draft_depth,
+            int device_id,
+            void *stream)
+        {
+            (void)sam_base_device;
+            (void)first_condition_token_device;
+            (void)generation_control_device;
+            (void)draft_tokens_device;
+            (void)draft_token_capacity;
+            (void)append_first_condition_token;
+            (void)is_continue_response;
+            (void)allow_initial_probe;
+            (void)initial_draft_depth;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Graph-captured per-transaction commit, Track 77C/D profitability
+         *        gate update, and next-transaction prompt-suffix probe on device.
+         */
+        virtual bool enqueueCommitAndProbePromptSuffix(
+            void *sam_base_device,
+            const void *response_tokens_device,
+            int response_token_capacity,
+            const void *generation_control_device,
+            const void *outcome_meta_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
+            int device_id,
+            void *stream)
+        {
+            (void)sam_base_device;
+            (void)response_tokens_device;
+            (void)response_token_capacity;
+            (void)generation_control_device;
+            (void)outcome_meta_device;
+            (void)draft_tokens_device;
+            (void)draft_token_capacity;
             (void)device_id;
             (void)stream;
             return false;

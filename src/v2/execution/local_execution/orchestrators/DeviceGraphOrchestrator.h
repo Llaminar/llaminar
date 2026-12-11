@@ -31,6 +31,7 @@
 #pragma once
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
+#include "kernels/common/DeviceMTPPromptSuffixMath.h"
 #include "../../../execution/moe/MoEOverlayFinitePlacementGraphs.h"
 #include "backends/ReadAheadNativeResourceFamily.h"
 #include "../graph/RetainedStorageTerminalCapture.h"
@@ -8616,11 +8617,19 @@ namespace llaminar2
                         kMaximumSupportedDraftDepth +
                     1>
                 hosted_unified_branches{};
+            /** Flattened zero-sidecar per-depth executables selected when H-14 prompt-suffix is active. */
+            std::array<
+                HostedUnifiedBranchTransaction,
+                sampling_math::DeviceGenerationPolicy::
+                        kMaximumSupportedDraftDepth +
+                    1>
+                hosted_suffix_unified_branches{};
             bool hosted_unified_enabled = false;
             /** True when ordinary `hosted_transaction` already embeds `ticketPublisher` as its terminal step. */
             bool ordinary_hosted_transaction_includes_ticket_publisher = false;
             /** Embedded ticket-publisher capture identity for reuse checks. */
             const uint32_t *hosted_ticket_maintenance_due = nullptr;
+            const uint32_t *hosted_ticket_next_suffix_active = nullptr;
             const sampling_math::DeviceGenerationDispatchTicket *hosted_ticket_device_ptr = nullptr;
             const sampling_math::DeviceGenerationDispatchTicket *hosted_mapped_ticket_device_ptr = nullptr;
             const IRetainedGraphStorageBoundary *hosted_ticket_storage_boundary = nullptr;
@@ -8727,9 +8736,12 @@ namespace llaminar2
                 hosted_advance.reset();
                 for (auto &branch : hosted_unified_branches)
                     branch.reset();
+                for (auto &branch : hosted_suffix_unified_branches)
+                    branch.reset();
                 hosted_unified_enabled = false;
                 ordinary_hosted_transaction_includes_ticket_publisher = false;
                 hosted_ticket_maintenance_due = nullptr;
+                hosted_ticket_next_suffix_active = nullptr;
                 hosted_ticket_device_ptr = nullptr;
                 hosted_mapped_ticket_device_ptr = nullptr;
                 hosted_ticket_storage_boundary = nullptr;
@@ -11636,6 +11648,11 @@ namespace llaminar2
         std::optional<uint64_t> mtp_draft_shortlist_published_session_epoch_;
         uint64_t mtp_draft_shortlist_published_workspace_id_ = 0;
 
+        // Device-resident H-14 prompt-suffix automaton (arena-owned GPU flat image + persistent host staging).
+        void *mtp_prompt_suffix_dev_ = nullptr;
+        prompt_suffix::DevicePromptSuffixLayout mtp_prompt_suffix_layout_{};
+        std::vector<uint8_t> mtp_prompt_suffix_host_staging_;
+
         /**
          * @brief Immutable host policy staged for one admission-time GPU write.
          *
@@ -12763,6 +12780,38 @@ namespace llaminar2
         /** @brief Publish request-owned Track 77 Lever B draft shortlist into workspace on @p producer_stream. */
         bool publishMTPDraftShortlistOnDevice(
             void *producer_stream,
+            const char *producer);
+
+        /** @brief Whether device-resident H-14 prompt-suffix drafting is enabled by runtime policy. */
+        [[nodiscard]] static bool isMTPPromptSuffixEnabled() noexcept;
+
+        /** @brief Stable device pointer to `DevicePromptSuffixHeader::next_suffix_active`, or nullptr when absent. */
+        [[nodiscard]] const uint32_t *mtpPromptSuffixNextActiveFlagDevice() const noexcept
+        {
+            if (!mtp_prompt_suffix_dev_)
+                return nullptr;
+            return reinterpret_cast<const uint32_t *>(
+                reinterpret_cast<const std::byte *>(mtp_prompt_suffix_dev_) +
+                offsetof(prompt_suffix::DevicePromptSuffixHeader, next_suffix_active));
+        }
+
+        /** @brief Stable device pointer to `DevicePromptSuffixHeader::next_neural_active`, or nullptr when absent. */
+        [[nodiscard]] const uint32_t *mtpPromptSuffixNextNeuralFlagDevice() const noexcept
+        {
+            if (!mtp_prompt_suffix_dev_)
+                return nullptr;
+            return reinterpret_cast<const uint32_t *>(
+                reinterpret_cast<const std::byte *>(mtp_prompt_suffix_dev_) +
+                offsetof(prompt_suffix::DevicePromptSuffixHeader, next_neural_active));
+        }
+
+        /**
+         * @brief Upload (on Fresh) and initialize the device-resident H-14 prompt-suffix
+         *        automaton on @p producer_stream before dispatch-ticket publication.
+         */
+        bool publishMTPPromptSuffixAutomatonOnDevice(
+            void *producer_stream,
+            const DeviceGenerationAdmissionRequest &request,
             const char *producer);
 
         /**

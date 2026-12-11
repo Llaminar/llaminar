@@ -447,6 +447,7 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K + Logit penalty kernels for GPU-side sampling
         kernels/cuda/ops/CUDASamplingSpeculativeKernels.cu # Speculative verify + processed-logit sampling kernels
         kernels/cuda/ops/CUDASamplingGenerationControlKernels.cu # Device generation control, commit boundary, MTP penalties
+        kernels/cuda/ops/CUDAPromptSuffixKernels.cu    # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/cuda/ops/CUDACastKernels.cu            # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/cuda/ops/CUDATPKVStateKernels.cu       # TP-local K/V state deinterleave for phase-split decode caches
         # Flash Attention 2 and Flash Decoding are physically sharded by family
@@ -841,6 +842,7 @@ if(HAVE_ROCM)
         kernels/rocm/ops/ROCmSamplingKernels.hip              # Top-K + Logit penalty kernels for GPU-side sampling
         kernels/rocm/ops/ROCmSamplingSpeculativeKernels.hip   # Speculative verify + processed-logit sampling kernels
         kernels/rocm/ops/ROCmSamplingGenerationControlKernels.hip # Device generation control, commit boundary, rebalance tickets
+        kernels/rocm/ops/ROCmPromptSuffixKernels.hip          # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/rocm/ops/ROCmFusedOpsKernels.hip              # Fused Residual+RMSNorm, Fused SwiGLU+Quant kernels
         kernels/rocm/ops/ROCmCastKernels.hip                  # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/rocm/ops/ROCmTPKVStateKernels.hip             # TP-local K/V state deinterleave for phase-split decode caches

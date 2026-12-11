@@ -3,6 +3,7 @@
  * @brief ROCm backend device-side sampling, speculative verification, generation control, and logit penalty wrappers.
  */
 #include "ROCmBackendInternal.h"
+#include "kernels/rocm/ops/ROCmPromptSuffixKernels.h"
 
 namespace llaminar2
 {
@@ -1473,11 +1474,68 @@ namespace llaminar2
             stream);
     }
 
+    bool ROCmBackend::enqueueInitializeDeviceGenerationDispatchTicketWithSuffix(
+        uint64_t session_epoch,
+        uint64_t workspace_generation,
+        void *control_device,
+        int control_stride,
+        int request_count,
+        const void *next_suffix_active_device,
+        void *dispatch_tickets_device,
+        int device_id,
+        void *stream)
+    {
+        if (device_id < 0 || device_id >= device_count_ ||
+            session_epoch == 0 || workspace_generation == 0 ||
+            !control_device ||
+            control_stride < sampling_math::kDeviceGenerationControlCount ||
+            request_count <= 0 || !dispatch_tickets_device || !stream)
+        {
+            return false;
+        }
+
+        HipDeviceGuard::setDevice(device_id);
+        return rocmOps_initialize_device_generation_dispatch_tickets_suffix(
+            session_epoch,
+            workspace_generation,
+            static_cast<int *>(control_device),
+            control_stride,
+            request_count,
+            static_cast<const uint32_t *>(next_suffix_active_device),
+            static_cast<sampling_math::DeviceGenerationDispatchTicket *>(
+                dispatch_tickets_device),
+            device_id,
+            stream);
+    }
+
     bool ROCmBackend::enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
         void *control_device,
         int control_stride,
         int request_count,
         const void *maintenance_due_device,
+        void *dispatch_tickets_device,
+        void *mapped_host_tickets_device,
+        int device_id,
+        void *stream)
+    {
+        return enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
+            control_device,
+            control_stride,
+            request_count,
+            maintenance_due_device,
+            nullptr,
+            dispatch_tickets_device,
+            mapped_host_tickets_device,
+            device_id,
+            stream);
+    }
+
+    bool ROCmBackend::enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
+        void *control_device,
+        int control_stride,
+        int request_count,
+        const void *maintenance_due_device,
+        const void *next_suffix_active_device,
         void *dispatch_tickets_device,
         void *mapped_host_tickets_device,
         int device_id,
@@ -1491,11 +1549,12 @@ namespace llaminar2
         }
 
         HipDeviceGuard::setDevice(device_id);
-        return rocmOps_publish_device_generation_dispatch_tickets_mapped(
+        return rocmOps_publish_device_generation_dispatch_tickets_mapped_suffix(
             static_cast<int *>(control_device),
             control_stride,
             request_count,
             static_cast<const uint32_t *>(maintenance_due_device),
+            static_cast<const uint32_t *>(next_suffix_active_device),
             static_cast<sampling_math::DeviceGenerationDispatchTicket *>(
                 dispatch_tickets_device),
             static_cast<sampling_math::DeviceGenerationDispatchTicket *>(
@@ -1528,6 +1587,68 @@ namespace llaminar2
             static_cast<const uint32_t *>(maintenance_due_device),
             static_cast<sampling_math::DeviceGenerationDispatchTicket *>(
                 dispatch_tickets_device),
+            device_id,
+            stream);
+    }
+
+    bool ROCmBackend::enqueueInitializePromptSuffixAfterAdmission(
+        void *sam_base_device,
+        const void *first_condition_token_device,
+        const void *generation_control_device,
+        void *draft_tokens_device,
+        int draft_token_capacity,
+        bool append_first_condition_token,
+        bool is_continue_response,
+        bool allow_initial_probe,
+        int initial_draft_depth,
+        int device_id,
+        void *stream)
+    {
+        if (device_id < 0 || device_id >= device_count_ || !sam_base_device ||
+            initial_draft_depth <= 0 || !stream)
+        {
+            return false;
+        }
+        HipDeviceGuard::setDevice(device_id);
+        return rocmOps_initialize_prompt_suffix_after_admission(
+            sam_base_device,
+            static_cast<const int32_t *>(first_condition_token_device),
+            static_cast<const int *>(generation_control_device),
+            static_cast<int32_t *>(draft_tokens_device),
+            draft_token_capacity,
+            append_first_condition_token ? 1 : 0,
+            is_continue_response ? 1 : 0,
+            allow_initial_probe ? 1 : 0,
+            initial_draft_depth,
+            device_id,
+            stream);
+    }
+
+    bool ROCmBackend::enqueueCommitAndProbePromptSuffix(
+        void *sam_base_device,
+        const void *response_tokens_device,
+        int response_token_capacity,
+        const void *generation_control_device,
+        const void *outcome_meta_device,
+        void *draft_tokens_device,
+        int draft_token_capacity,
+        int device_id,
+        void *stream)
+    {
+        if (device_id < 0 || device_id >= device_count_ || !sam_base_device ||
+            !generation_control_device || !outcome_meta_device || !stream)
+        {
+            return false;
+        }
+        HipDeviceGuard::setDevice(device_id);
+        return rocmOps_commit_and_probe_prompt_suffix(
+            sam_base_device,
+            static_cast<const int32_t *>(response_tokens_device),
+            response_token_capacity,
+            static_cast<const int *>(generation_control_device),
+            static_cast<const int *>(outcome_meta_device),
+            static_cast<int32_t *>(draft_tokens_device),
+            draft_token_capacity,
             device_id,
             stream);
     }

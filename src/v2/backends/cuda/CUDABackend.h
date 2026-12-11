@@ -787,6 +787,16 @@ namespace llaminar2
             void *dispatch_tickets_device,
             int device_id,
             void *stream) override;
+        bool enqueueInitializeDeviceGenerationDispatchTicketWithSuffix(
+            uint64_t session_epoch,
+            uint64_t workspace_generation,
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            int device_id,
+            void *stream) override;
         [[nodiscard]] bool supportsMappedHostDispatchTicketPublication() const noexcept override
         {
             return true;
@@ -800,12 +810,44 @@ namespace llaminar2
             void *mapped_host_tickets_device,
             int device_id,
             void *stream) override;
+        bool enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream) override;
         bool enqueuePublishDeviceGenerationDispatchTickets(
             void *control_device,
             int control_stride,
             int request_count,
             const void *maintenance_due_device,
             void *dispatch_tickets_device,
+            int device_id,
+            void *stream) override;
+        bool enqueueInitializePromptSuffixAfterAdmission(
+            void *sam_base_device,
+            const void *first_condition_token_device,
+            const void *generation_control_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
+            bool append_first_condition_token,
+            bool is_continue_response,
+            bool allow_initial_probe,
+            int initial_draft_depth,
+            int device_id,
+            void *stream) override;
+        bool enqueueCommitAndProbePromptSuffix(
+            void *sam_base_device,
+            const void *response_tokens_device,
+            int response_token_capacity,
+            const void *generation_control_device,
+            const void *outcome_meta_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
             int device_id,
             void *stream) override;
         bool enqueuePublishMoECurrentBatchLLEPEvidenceToGenerationControl(

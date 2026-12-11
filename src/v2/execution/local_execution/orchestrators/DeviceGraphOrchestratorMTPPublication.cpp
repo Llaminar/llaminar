@@ -248,6 +248,18 @@ MTPSpeculativeStatePublicationStage::DynamicMoECommitBoundaryBinding originalCom
         params.generated_token_counts_device =
             static_cast<int32_t *>(mtp_generated_token_counts_dev_);
         params.vocab_size = state_.vocab_size;
+        if (params.authority ==
+                MTPSpeculativeStatePublicationStage::Authority::BoundedGeneration &&
+            params.request_count == 1 &&
+            mtp_prompt_suffix_dev_ != nullptr &&
+            stochastic_draft_sample_tokens_dev_ != nullptr &&
+            mtp_max_draft_depth_ > 0)
+        {
+            params.prompt_suffix_storage_device = mtp_prompt_suffix_dev_;
+            params.prompt_suffix_draft_tokens_device =
+                static_cast<int32_t *>(stochastic_draft_sample_tokens_dev_);
+            params.prompt_suffix_draft_capacity = mtp_max_draft_depth_;
+        }
         params.require_captured_verifier_state =
             mtpSpecStatePublicationRequiresCapturedStage();
 

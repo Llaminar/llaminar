@@ -90,7 +90,7 @@ bool DeviceGenerationGraphProgram::native(IGPUGraphCapture &destination,
     {
         if (!fragment.valid() || fragment.capture == &destination ||
             fragment.capture->nodeCount() == 0 ||
-            fragment.execution == DeviceControlledLoopFragmentExecution::IfDeviceSelectorAtLeast)
+            isSelectorThresholdConditional(fragment.execution))
         {
             error = "Generation graph initialization requires complete non-selector fragments";
             return false;
@@ -100,7 +100,7 @@ bool DeviceGenerationGraphProgram::native(IGPUGraphCapture &destination,
     {
         if (!fragment.valid() || fragment.capture == &destination ||
             fragment.capture->nodeCount() == 0 ||
-            (!dynamic && fragment.execution == DeviceControlledLoopFragmentExecution::IfDeviceSelectorAtLeast))
+            (!dynamic && isSelectorThresholdConditional(fragment.execution)))
         {
             error = "Generation graph contains an incomplete, self-referencing or algorithm-incompatible fragment";
             return false;
@@ -147,7 +147,8 @@ bool DeviceGenerationGraphProgram::ticketPublisher(IGPUGraphCapture &destination
     const DeviceGenerationGraphControl &control, const uint32_t *maintenance_due,
     sampling_math::DeviceGenerationDispatchTicket *tickets, std::string &error,
     IRetainedGraphStorageBoundary *storage_boundary,
-    sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets)
+    sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
+    const uint32_t *next_suffix_active)
 {
     if (!validateDestination(destination, control, error))
         return false;
@@ -178,7 +179,8 @@ bool DeviceGenerationGraphProgram::ticketPublisher(IGPUGraphCapture &destination
                     if(!context.ownsCurrentThread())
                         throw std::logic_error("Generation ticket publisher dispatch did not enter its original worker");
                     compiled=ticketPublisher(destination,context,backend,device,
-                        control,maintenance_due,tickets,error,storage_boundary,mapped_host_tickets);
+                        control,maintenance_due,tickets,error,storage_boundary,mapped_host_tickets,
+                        next_suffix_active);
                 });
                 return compiled;
             }
@@ -190,13 +192,20 @@ bool DeviceGenerationGraphProgram::ticketPublisher(IGPUGraphCapture &destination
         error = "Generation ticket publisher could not begin isolated capture";
         return false;
     }
-    const bool enqueued = (mapped_host_tickets && backend.supportsMappedHostDispatchTicketPublication())
-        ? backend.enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+    const bool use_mapped =
+        mapped_host_tickets && backend.supportsMappedHostDispatchTicketPublication();
+    const bool enqueued = next_suffix_active
+        ? backend.enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
               control.rows, control.stride, control.requests, maintenance_due,
-              tickets, mapped_host_tickets, device.gpu_ordinal(), destination.executionStream())
-        : backend.enqueuePublishDeviceGenerationDispatchTickets(
-              control.rows, control.stride, control.requests, maintenance_due,
-              tickets, device.gpu_ordinal(), destination.executionStream());
+              next_suffix_active, tickets, use_mapped ? mapped_host_tickets : nullptr,
+              device.gpu_ordinal(), destination.executionStream())
+        : (use_mapped
+               ? backend.enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+                     control.rows, control.stride, control.requests, maintenance_due,
+                     tickets, mapped_host_tickets, device.gpu_ordinal(), destination.executionStream())
+               : backend.enqueuePublishDeviceGenerationDispatchTickets(
+                     control.rows, control.stride, control.requests, maintenance_due,
+                     tickets, device.gpu_ordinal(), destination.executionStream()));
     if(enqueued&&storage_boundary)
     {
         if(storage_boundary->device()!=device)

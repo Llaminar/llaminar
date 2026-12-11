@@ -291,6 +291,7 @@ __global__ void rocm_initialize_device_generation_dispatch_ticket_kernel(
     int *__restrict__ control,
     int control_stride,
     int request_count,
+    const uint32_t *__restrict__ next_suffix_active,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket
         *__restrict__ tickets)
 {
@@ -311,7 +312,8 @@ __global__ void rocm_initialize_device_generation_dispatch_ticket_kernel(
         llaminar2::sampling_math::publish_device_generation_dispatch_ticket(
             request_control,
             /*maintenance_due=*/nullptr,
-            ticket);
+            ticket,
+            next_suffix_active);
     }
 }
 
@@ -323,6 +325,7 @@ __global__ void rocm_publish_device_generation_dispatch_ticket_kernel(
     int control_stride,
     int request_count,
     const uint32_t *__restrict__ maintenance_due,
+    const uint32_t *__restrict__ next_suffix_active,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket
         *__restrict__ tickets,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket
@@ -339,7 +342,8 @@ __global__ void rocm_publish_device_generation_dispatch_ticket_kernel(
     if (llaminar2::sampling_math::publish_device_generation_dispatch_ticket(
             request_control,
             maintenance_due,
-            device_ticket) &&
+            device_ticket,
+            next_suffix_active) &&
         mapped_host_tickets)
     {
         // Write the authenticated 64B scheduling snapshot directly into
@@ -1133,12 +1137,13 @@ bool rocmOps_initialize_device_generation(
     return true;
 }
 
-bool rocmOps_initialize_device_generation_dispatch_tickets(
+bool rocmOps_initialize_device_generation_dispatch_tickets_suffix(
     uint64_t session_epoch,
     uint64_t workspace_generation,
     int *control,
     int control_stride,
     int request_count,
+    const uint32_t *next_suffix_active,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket *tickets,
     int device_idx,
     void *stream)
@@ -1166,6 +1171,7 @@ bool rocmOps_initialize_device_generation_dispatch_tickets(
         control,
         control_stride,
         request_count,
+        next_suffix_active,
         tickets);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess)
@@ -1178,11 +1184,34 @@ bool rocmOps_initialize_device_generation_dispatch_tickets(
     return true;
 }
 
-bool rocmOps_publish_device_generation_dispatch_tickets_mapped(
+bool rocmOps_initialize_device_generation_dispatch_tickets(
+    uint64_t session_epoch,
+    uint64_t workspace_generation,
+    int *control,
+    int control_stride,
+    int request_count,
+    llaminar2::sampling_math::DeviceGenerationDispatchTicket *tickets,
+    int device_idx,
+    void *stream)
+{
+    return rocmOps_initialize_device_generation_dispatch_tickets_suffix(
+        session_epoch,
+        workspace_generation,
+        control,
+        control_stride,
+        request_count,
+        nullptr,
+        tickets,
+        device_idx,
+        stream);
+}
+
+bool rocmOps_publish_device_generation_dispatch_tickets_mapped_suffix(
     int *control,
     int control_stride,
     int request_count,
     const uint32_t *maintenance_due,
+    const uint32_t *next_suffix_active,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket *tickets,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
     int device_idx,
@@ -1210,6 +1239,7 @@ bool rocmOps_publish_device_generation_dispatch_tickets_mapped(
         control_stride,
         request_count,
         maintenance_due,
+        next_suffix_active,
         tickets,
         mapped_host_tickets);
     const hipError_t err = hipGetLastError();
@@ -1221,6 +1251,28 @@ bool rocmOps_publish_device_generation_dispatch_tickets_mapped(
         return false;
     }
     return true;
+}
+
+bool rocmOps_publish_device_generation_dispatch_tickets_mapped(
+    int *control,
+    int control_stride,
+    int request_count,
+    const uint32_t *maintenance_due,
+    llaminar2::sampling_math::DeviceGenerationDispatchTicket *tickets,
+    llaminar2::sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
+    int device_idx,
+    void *stream)
+{
+    return rocmOps_publish_device_generation_dispatch_tickets_mapped_suffix(
+        control,
+        control_stride,
+        request_count,
+        maintenance_due,
+        nullptr,
+        tickets,
+        mapped_host_tickets,
+        device_idx,
+        stream);
 }
 
 bool rocmOps_publish_device_generation_dispatch_tickets(

@@ -838,8 +838,8 @@ namespace llaminar2::sampling_math
     struct DeviceGenerationDispatchTicket
     {
         static constexpr uint32_t kMagic = 0x4D545044u; // "MTPD"
-        static constexpr uint32_t kABIVersion = 2u;
-        static constexpr uint32_t kWordCount = 13u;
+        static constexpr uint32_t kABIVersion = 3u;
+        static constexpr uint32_t kWordCount = 14u;
         static constexpr size_t kWireBytes =
             static_cast<size_t>(kWordCount) * sizeof(uint32_t);
 
@@ -864,6 +864,12 @@ namespace llaminar2::sampling_math
          * value to reconstruct response contents or mutate generation state.
          */
         int32_t committed_output_tokens = 0;
+        /**
+         * Immutable 1-bit branch selector for device-resident H-14 prompt-suffix
+         * drafting (`0` = retained neural sidecar branch, `1` = retained zero-sidecar
+         * suffix verifier branch). Exposes no draft tokens or mutable model state.
+         */
+        int32_t next_suffix_active = 0;
 
         /** @brief Reconstruct the request epoch without relying on host layout. */
         LLAMINAR_SAMPLING_HD uint64_t sessionEpoch() const
@@ -904,7 +910,8 @@ namespace llaminar2::sampling_math
                    (complete == 0 || complete == 1) &&
                    transaction_count >= 0 && next_draft_depth >= 0 &&
                    maintenance_due >= 0 && maintenance_due <= 1 &&
-                   committed_output_tokens >= 0;
+                   committed_output_tokens >= 0 &&
+                   (next_suffix_active == 0 || next_suffix_active == 1);
         }
 
         /** @brief Compare only fields that must agree across mirrored ranks. */
@@ -917,7 +924,8 @@ namespace llaminar2::sampling_math
                    error_code == other.error_code &&
                    maintenance_due == other.maintenance_due &&
                    committed_output_tokens ==
-                       other.committed_output_tokens;
+                       other.committed_output_tokens &&
+                   next_suffix_active == other.next_suffix_active;
         }
     };
 
@@ -992,6 +1000,7 @@ namespace llaminar2::sampling_math
             static_cast<int32_t>(DeviceGenerationError::InvalidInitialization);
         ticket->maintenance_due = 0;
         ticket->committed_output_tokens = 0;
+        ticket->next_suffix_active = 0;
         return true;
     }
 
@@ -1123,7 +1132,8 @@ namespace llaminar2::sampling_math
     LLAMINAR_SAMPLING_HD bool publish_device_generation_dispatch_ticket(
         int *control,
         const uint32_t *maintenance_due,
-        DeviceGenerationDispatchTicket *ticket)
+        DeviceGenerationDispatchTicket *ticket,
+        const uint32_t *next_suffix_active = nullptr)
     {
         if (!control || !ticket || !ticket->hasValidABI())
             return false;
@@ -1146,6 +1156,8 @@ namespace llaminar2::sampling_math
         ticket->maintenance_due = due <= 1u ? static_cast<int32_t>(due) : 0;
         ticket->committed_output_tokens =
             control[kDeviceGenerationControlResponseTokenCount];
+        const uint32_t suffix_flag = next_suffix_active ? *next_suffix_active : 0u;
+        ticket->next_suffix_active = (suffix_flag != 0u) ? 1 : 0;
         return true;
     }
 

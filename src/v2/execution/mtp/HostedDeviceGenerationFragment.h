@@ -37,6 +37,8 @@ struct HostedDeviceGenerationFragment
         DeviceControlledLoopFragmentExecution::Always;
     const uint32_t *condition_word_device = nullptr;
     int minimum_selector = -1;
+    /** True for neural draft fragments (full/chained sidecars + draft-token publication) skipped on H-14 suffix bursts. */
+    bool skip_when_suffix_active = false;
 
     /** @return Whether two plans embed the same immutable executable identity. */
     [[nodiscard]] bool hasSameExecutionIdentity(
@@ -47,7 +49,8 @@ struct HostedDeviceGenerationFragment
                forward_signature == other.forward_signature &&
                execution == other.execution &&
                condition_word_device == other.condition_word_device &&
-               minimum_selector == other.minimum_selector;
+               minimum_selector == other.minimum_selector &&
+               skip_when_suffix_active == other.skip_when_suffix_active;
     }
     /**
      * @brief Match only the original semantic hosted verifier arm's complete key.

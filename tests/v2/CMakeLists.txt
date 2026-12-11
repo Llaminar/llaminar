@@ -17641,6 +17641,20 @@ add_v2_test(V2_Unit_MTPPromptSuffixAutomaton
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 
+# Test: Device-resident H-14 Prompt-Suffix Automaton math & Track 77C/D gate parity (device-free)
+add_executable(v2_test_device_mtp_prompt_suffix_math
+    unit/mtp/Test__DeviceMTPPromptSuffixMath.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/mtp/MTPPromptSuffixAutomaton.cpp)
+target_include_directories(v2_test_device_mtp_prompt_suffix_math PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_device_mtp_prompt_suffix_math PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_device_mtp_prompt_suffix_math PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_DeviceMTPPromptSuffixMath
+    COMMAND $<TARGET_FILE:v2_test_device_mtp_prompt_suffix_math>
+    LABELS "V2;Unit;DeviceFree;MTP;Utility"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+
 # Test: Wave-3 H-5 (Track 14A + 11/14B) Zero-AllGather Exact Distributed Stochastic Sampler (device-free)
 add_executable(v2_test_distributed_stochastic_sampler
     unit/sampling/Test__DistributedStochasticSampler.cpp
@@ -29553,6 +29567,7 @@ if(HAVE_CUDA OR HAVE_ROCM)
         integration/backends/Test__MaximumContextStateAllocation.cpp
         integration/backends/Test__LearnedMTPDepthPolicy.cpp
         integration/backends/Test__StreamingMTPDepth.cpp
+        integration/backends/Test__GPUPromptSuffixReplay.cpp
     )
     # Release deliberately omits integration executables. Reuse the exact
     # owning fixture against its own production core instead of mixing the
@@ -29646,6 +29661,12 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;GenerationController;GraphCapture;ByteExact;Replay;Regression"
                 MPI_PROCS 1 NO_MODELS TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MappedHostDispatchTicketReplay_${_repetition_backend})
+            add_v2_test(V2_Integration_PromptSuffixReplay_${_repetition_backend}
+                COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                    --gtest_filter=Backends/GPUPromptSuffixReplay.*/*${_repetition_backend}
+                LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;GenerationController;GraphCapture;ByteExact;Replay;Regression"
+                MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PromptSuffixReplay_${_repetition_backend})
         endif()
     endforeach()
     if(HAVE_CUDA)

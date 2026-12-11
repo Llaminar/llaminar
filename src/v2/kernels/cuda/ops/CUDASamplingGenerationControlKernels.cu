@@ -719,6 +719,7 @@ __global__ void cuda_initialize_device_generation_dispatch_ticket_kernel(
     int *__restrict__ control,
     int control_stride,
     int request_count,
+    const uint32_t *__restrict__ next_suffix_active,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket
         *__restrict__ tickets)
 {
@@ -739,7 +740,8 @@ __global__ void cuda_initialize_device_generation_dispatch_ticket_kernel(
         llaminar2::sampling_math::publish_device_generation_dispatch_ticket(
             request_control,
             /*maintenance_due=*/nullptr,
-            ticket);
+            ticket,
+            next_suffix_active);
     }
 }
 
@@ -751,6 +753,7 @@ __global__ void cuda_publish_device_generation_dispatch_ticket_kernel(
     int control_stride,
     int request_count,
     const uint32_t *__restrict__ maintenance_due,
+    const uint32_t *__restrict__ next_suffix_active,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket
         *__restrict__ tickets,
     llaminar2::sampling_math::DeviceGenerationDispatchTicket
@@ -767,7 +770,8 @@ __global__ void cuda_publish_device_generation_dispatch_ticket_kernel(
     if (llaminar2::sampling_math::publish_device_generation_dispatch_ticket(
             request_control,
             maintenance_due,
-            device_ticket) &&
+            device_ticket,
+            next_suffix_active) &&
         mapped_host_tickets)
     {
         // Write the authenticated 64B scheduling snapshot directly into
@@ -1793,12 +1797,13 @@ extern "C"
         return true;
     }
 
-    bool cudaOps_initialize_device_generation_dispatch_tickets(
+    bool cudaOps_initialize_device_generation_dispatch_tickets_suffix(
         uint64_t session_epoch,
         uint64_t workspace_generation,
         int *control,
         int control_stride,
         int request_count,
+        const uint32_t *next_suffix_active,
         llaminar2::sampling_math::DeviceGenerationDispatchTicket *tickets,
         int device_idx,
         void *stream)
@@ -1825,6 +1830,7 @@ extern "C"
             control,
             control_stride,
             request_count,
+            next_suffix_active,
             tickets);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -1837,11 +1843,34 @@ extern "C"
         return true;
     }
 
-    bool cudaOps_publish_device_generation_dispatch_tickets_mapped(
+    bool cudaOps_initialize_device_generation_dispatch_tickets(
+        uint64_t session_epoch,
+        uint64_t workspace_generation,
+        int *control,
+        int control_stride,
+        int request_count,
+        llaminar2::sampling_math::DeviceGenerationDispatchTicket *tickets,
+        int device_idx,
+        void *stream)
+    {
+        return cudaOps_initialize_device_generation_dispatch_tickets_suffix(
+            session_epoch,
+            workspace_generation,
+            control,
+            control_stride,
+            request_count,
+            nullptr,
+            tickets,
+            device_idx,
+            stream);
+    }
+
+    bool cudaOps_publish_device_generation_dispatch_tickets_mapped_suffix(
         int *control,
         int control_stride,
         int request_count,
         const uint32_t *maintenance_due,
+        const uint32_t *next_suffix_active,
         llaminar2::sampling_math::DeviceGenerationDispatchTicket *tickets,
         llaminar2::sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
         int device_idx,
@@ -1868,6 +1897,7 @@ extern "C"
             control_stride,
             request_count,
             maintenance_due,
+            next_suffix_active,
             tickets,
             mapped_host_tickets);
         const cudaError_t err = cudaGetLastError();
@@ -1879,6 +1909,28 @@ extern "C"
             return false;
         }
         return true;
+    }
+
+    bool cudaOps_publish_device_generation_dispatch_tickets_mapped(
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *maintenance_due,
+        llaminar2::sampling_math::DeviceGenerationDispatchTicket *tickets,
+        llaminar2::sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
+        int device_idx,
+        void *stream)
+    {
+        return cudaOps_publish_device_generation_dispatch_tickets_mapped_suffix(
+            control,
+            control_stride,
+            request_count,
+            maintenance_due,
+            nullptr,
+            tickets,
+            mapped_host_tickets,
+            device_idx,
+            stream);
     }
 
     bool cudaOps_publish_device_generation_dispatch_tickets(

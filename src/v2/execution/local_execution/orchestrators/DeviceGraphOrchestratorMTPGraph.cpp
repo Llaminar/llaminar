@@ -1639,7 +1639,8 @@ namespace llaminar2
                           HostedDeviceGenerationFragment::Kind hosted_kind =
                               HostedDeviceGenerationFragment::Kind::
                                   CapturedLocal,
-                          int minimum_selector = -1) -> bool
+                          int minimum_selector = -1,
+                          bool skip_when_suffix_active = false) -> bool
         {
             if (!view || !view->capture)
             {
@@ -1672,6 +1673,7 @@ namespace llaminar2
                         .execution = execution,
                         .condition_word_device = condition_word_device,
                         .minimum_selector = minimum_selector,
+                        .skip_when_suffix_active = skip_when_suffix_active,
                     });
             }
             else
@@ -1692,7 +1694,8 @@ namespace llaminar2
                 HostedDeviceGenerationFragment::Kind kind,
                 const ComputeGraph *semantic_graph,
                 const ForwardGraphSignature *forward_signature,
-                const std::string &fragment_error) -> bool
+                const std::string &fragment_error,
+                bool skip_when_suffix_active = false) -> bool
         {
             if (!hosted_execution ||
                 (kind != HostedDeviceGenerationFragment::Kind::
@@ -1714,6 +1717,7 @@ namespace llaminar2
             fragment.name = fragment_name;
             fragment.kind = kind;
             fragment.semantic_graph = semantic_graph;
+            fragment.skip_when_suffix_active = skip_when_suffix_active;
             if (forward_signature)
                 fragment.forward_signature = *forward_signature;
             mtp_device_generation_loop_hosted_fragment_scratch_.push_back(
@@ -1800,6 +1804,13 @@ namespace llaminar2
                 hosted_execution &&
                 (!moe_overlay_inference_transaction_coordinator_ ||
                  mtpDraftRequiresRemoteMoEOverlay());
+            const uint32_t *const prompt_suffix_neural_gate =
+                (!hosted_execution && request_count == 1)
+                    ? mtpPromptSuffixNextNeuralFlagDevice()
+                    : nullptr;
+            const auto full_sidecar_execution = prompt_suffix_neural_gate
+                ? DeviceControlledLoopFragmentExecution::IfDeviceWordNonZero
+                : DeviceControlledLoopFragmentExecution::Always;
             if (hosted_remote_sidecar)
             {
                 const ComputeGraph *sidecar_graph = nullptr;
@@ -1814,7 +1825,8 @@ namespace llaminar2
                             MTPFullSidecarReplay,
                         sidecar_graph,
                         nullptr,
-                        fragment_error))
+                        fragment_error,
+                        /*skip_when_suffix_active=*/true))
                 {
                     return false;
                 }
@@ -1825,7 +1837,15 @@ namespace llaminar2
                     MTPSidecarCaptureRole::Full,
                     request_count,
                     &fragment_error);
-                if (!append("full sidecar", full_sidecar, fragment_error))
+                if (!append(
+                        "full sidecar",
+                        full_sidecar,
+                        fragment_error,
+                        full_sidecar_execution,
+                        prompt_suffix_neural_gate,
+                        HostedDeviceGenerationFragment::Kind::CapturedLocal,
+                        -1,
+                        /*skip_when_suffix_active=*/true))
                     return false;
             }
 
@@ -1836,9 +1856,17 @@ namespace llaminar2
                     compact_native_dynamic &&
                     slot_depth > minimum_draft_depth;
                 const auto slot_execution = selector_gated
-                    ? DeviceControlledLoopFragmentExecution::
-                          IfDeviceSelectorAtLeast
-                    : DeviceControlledLoopFragmentExecution::Always;
+                    ? (prompt_suffix_neural_gate
+                           ? DeviceControlledLoopFragmentExecution::
+                                 IfDeviceWordNonZeroAndSelectorAtLeast
+                           : DeviceControlledLoopFragmentExecution::
+                                 IfDeviceSelectorAtLeast)
+                    : (prompt_suffix_neural_gate
+                           ? DeviceControlledLoopFragmentExecution::
+                                 IfDeviceWordNonZero
+                           : DeviceControlledLoopFragmentExecution::Always);
+                const uint32_t *const slot_condition_word =
+                    prompt_suffix_neural_gate;
                 const int slot_minimum_selector =
                     selector_gated ? slot_depth : -1;
                 if (slot > 0)
@@ -1858,7 +1886,8 @@ namespace llaminar2
                                     MTPChainedSidecarReplay,
                                 sidecar_graph,
                                 nullptr,
-                                fragment_error))
+                                fragment_error,
+                                /*skip_when_suffix_active=*/true))
                         {
                             return false;
                         }
@@ -1875,10 +1904,11 @@ namespace llaminar2
                                 chained_sidecar,
                                 fragment_error,
                                 slot_execution,
-                                nullptr,
+                                slot_condition_word,
                                 HostedDeviceGenerationFragment::Kind::
                                     CapturedLocal,
-                                slot_minimum_selector))
+                                slot_minimum_selector,
+                                /*skip_when_suffix_active=*/true))
                         {
                             return false;
                         }
@@ -1895,9 +1925,10 @@ namespace llaminar2
                         draft_publication,
                         fragment_error,
                         slot_execution,
-                        nullptr,
+                        slot_condition_word,
                         HostedDeviceGenerationFragment::Kind::CapturedLocal,
-                        slot_minimum_selector))
+                        slot_minimum_selector,
+                        /*skip_when_suffix_active=*/true))
                 {
                     return false;
                 }
@@ -2208,11 +2239,13 @@ namespace llaminar2
                   mtp_device_generation_loop_fragment_scratch_.end(),
                   [](const DeviceControlledLoopFragment &fragment)
                   {
-                      return fragment.execution ==
-                             DeviceControlledLoopFragmentExecution::
-                                 IfDeviceSelectorAtLeast;
+                      return isSelectorThresholdConditional(fragment.execution);
                   }));
 
+        const uint32_t *const hosted_next_suffix_active_device =
+            (hosted_execution && request_count == 1)
+                ? mtpPromptSuffixNextActiveFlagDevice()
+                : nullptr;
         struct UnifiedBranchPlan
         {
             std::vector<GPUOrderedTimelineStep> steps;
@@ -2223,10 +2256,16 @@ namespace llaminar2
             UnifiedBranchPlan,
             sampling_math::DeviceGenerationPolicy::kMaximumSupportedDraftDepth + 1>
             unified_branch_plans{};
+        std::array<
+            UnifiedBranchPlan,
+            sampling_math::DeviceGenerationPolicy::kMaximumSupportedDraftDepth + 1>
+            suffix_unified_branch_plans{};
         bool can_unify_hosted_branches =
             hosted_execution &&
             !moe_overlay_inference_transaction_coordinator_ &&
             state_.device_id.is_rocm();
+        const bool build_suffix_unified_branches =
+            can_unify_hosted_branches && hosted_next_suffix_active_device != nullptr;
         if (can_unify_hosted_branches)
         {
             for (int depth = minimum_draft_depth;
@@ -2237,8 +2276,14 @@ namespace llaminar2
                 const size_t branch_offset = branch_offsets[branch_index];
                 const size_t branch_count = branch_fragment_counts[branch_index];
                 auto &plan = unified_branch_plans[branch_index];
+                auto &suffix_plan = suffix_unified_branch_plans[branch_index];
                 plan.steps.reserve(branch_count + 1u);
                 plan.source_captures.reserve(branch_count);
+                if (build_suffix_unified_branches)
+                {
+                    suffix_plan.steps.reserve(branch_count + 1u);
+                    suffix_plan.source_captures.reserve(branch_count);
+                }
                 for (size_t i = 0; i < branch_count; ++i)
                 {
                     const auto &fragment =
@@ -2298,9 +2343,23 @@ namespace llaminar2
                     });
                     plan.source_captures.push_back(step_capture);
                     ++plan.unconditional_fragment_count;
+                    if (build_suffix_unified_branches &&
+                        !fragment.skip_when_suffix_active)
+                    {
+                        suffix_plan.steps.push_back(GPUOrderedTimelineStep{
+                            .name = fragment.name ? fragment.name : "hosted_fragment",
+                            .capture = step_capture,
+                        });
+                        suffix_plan.source_captures.push_back(step_capture);
+                        ++suffix_plan.unconditional_fragment_count;
+                    }
                 }
-                if (plan.unconditional_fragment_count == 0u)
+                if (plan.unconditional_fragment_count == 0u ||
+                    (build_suffix_unified_branches &&
+                     suffix_plan.unconditional_fragment_count == 0u))
+                {
                     can_unify_hosted_branches = false;
+                }
             }
         }
 
@@ -2343,6 +2402,8 @@ namespace llaminar2
             unified_identity_matches =
                 loop.hosted_unified_enabled == can_unify_hosted_branches &&
                 loop.hosted_ticket_maintenance_due == maintenance_due_device &&
+                loop.hosted_ticket_next_suffix_active ==
+                    hosted_next_suffix_active_device &&
                 loop.hosted_ticket_device_ptr ==
                     device_generation_storage_.dispatch_tickets_device &&
                 loop.hosted_mapped_ticket_device_ptr ==
@@ -2367,6 +2428,30 @@ namespace llaminar2
                         !existing.includes_ticket_publisher ||
                         existing.ticket_publisher_capture != loop.capture.get() ||
                         existing.source_captures != expected.source_captures)
+                    {
+                        unified_identity_matches = false;
+                        break;
+                    }
+                    const auto &existing_suffix =
+                        loop.hosted_suffix_unified_branches[branch_index];
+                    if (build_suffix_unified_branches)
+                    {
+                        const auto &expected_suffix =
+                            suffix_unified_branch_plans[branch_index];
+                        if (!existing_suffix.valid() ||
+                            existing_suffix.unconditional_fragment_count !=
+                                expected_suffix.unconditional_fragment_count ||
+                            existing_suffix.includes_overlay_epoch_boundaries !=
+                                include_overlay_epoch_boundaries ||
+                            !existing_suffix.includes_ticket_publisher ||
+                            existing_suffix.ticket_publisher_capture != loop.capture.get() ||
+                            existing_suffix.source_captures != expected_suffix.source_captures)
+                        {
+                            unified_identity_matches = false;
+                            break;
+                        }
+                    }
+                    else if (existing_suffix.valid())
                     {
                         unified_identity_matches = false;
                         break;
@@ -2529,7 +2614,7 @@ namespace llaminar2
                 *loop.capture, context, *backend, state_.device_id, graph_control,
                 maintenance_due_device, device_generation_storage_.dispatch_tickets_device,
                 construction_error, retained_storage_boundary_.get(),
-                mapped_ticket_device_ptr);
+                mapped_ticket_device_ptr, hosted_next_suffix_active_device);
         }
         if (!built)
         {
@@ -2541,25 +2626,23 @@ namespace llaminar2
             /*
              * Flatten each homogeneous ROCm hosted MTP branch into one ordered
              * HIP graph executable on `loop.stream` (including the final
-             * dispatch-ticket publication node). This eliminates inter-fragment
-             * launch gaps, cross-stream event bounces, and per-step sidecar /
-             * verifier host bookkeeping while preserving the exact producer DAG
-             * and complete capture identity.
+             * dispatch-ticket publication node). When H-14 prompt-suffix is bound,
+             * also compile the parallel zero-sidecar suffix branch per depth so
+             * suffix bursts skip 100% of neural draft hops in one flat graph launch.
              */
             auto &context =
                 GPUDeviceContextPool::instance().getContext(state_.device_id);
-            for (int depth = minimum_draft_depth;
-                 depth <= maximum_draft_depth;
-                 ++depth)
+            auto compile_unified_branch =
+                [&](UnifiedBranchPlan &plan,
+                    MTPDeviceGenerationLoopGraphCache::HostedUnifiedBranchTransaction &compiled,
+                    int depth,
+                    const char *label) -> bool
             {
-                const size_t branch_index = static_cast<size_t>(depth);
-                auto &plan = unified_branch_plans[branch_index];
                 plan.steps.push_back(GPUOrderedTimelineStep{
                     .name = "dispatch_ticket_publisher",
                     .capture = loop.capture.get(),
                 });
 
-                auto &compiled = loop.hosted_unified_branches[branch_index];
                 compiled.reset();
                 compiled.source_captures = std::move(plan.source_captures);
                 compiled.ticket_publisher_capture = loop.capture.get();
@@ -2602,11 +2685,36 @@ namespace llaminar2
                     {
                         loop.invalidateGraph();
                         return fail(
-                            "hosted unified MTP branch graph compilation failed for depth " +
+                            std::string("hosted unified ") + label +
+                            " MTP branch graph compilation failed for depth " +
                             std::to_string(depth));
                     }
                     compiled.chunks.push_back(std::move(chunk));
                     step_offset = chunk_end;
+                }
+                return true;
+            };
+            for (int depth = minimum_draft_depth;
+                 depth <= maximum_draft_depth;
+                 ++depth)
+            {
+                const size_t branch_index = static_cast<size_t>(depth);
+                if (!compile_unified_branch(
+                        unified_branch_plans[branch_index],
+                        loop.hosted_unified_branches[branch_index],
+                        depth,
+                        "neural"))
+                {
+                    return false;
+                }
+                if (build_suffix_unified_branches &&
+                    !compile_unified_branch(
+                        suffix_unified_branch_plans[branch_index],
+                        loop.hosted_suffix_unified_branches[branch_index],
+                        depth,
+                        "prompt-suffix"))
+                {
+                    return false;
                 }
             }
             loop.hosted_unified_enabled = true;
@@ -2614,6 +2722,8 @@ namespace llaminar2
         if (hosted_execution)
         {
             loop.hosted_ticket_maintenance_due = maintenance_due_device;
+            loop.hosted_ticket_next_suffix_active =
+                hosted_next_suffix_active_device;
             loop.hosted_ticket_device_ptr =
                 device_generation_storage_.dispatch_tickets_device;
             loop.hosted_mapped_ticket_device_ptr = mapped_ticket_device_ptr;

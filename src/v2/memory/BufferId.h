@@ -126,6 +126,7 @@ namespace llaminar2
         MTP_GENERATION_RESPONSE_TOKENS, ///< Persistent device-owned response ledger [request, max_seq_len]
         MTP_GENERATION_CONTROL,         ///< Persistent device-owned generation controller [request, control_words]
         MTP_GENERATION_DISPATCH_TICKETS, ///< Narrow immutable HIP scheduler snapshots [request, ticket_words]
+        MTP_PROMPT_SUFFIX_AUTOMATON,     ///< Device-resident H-14 prompt-suffix automaton flat image (header + states + edges + hash + history)
 
         // ── Prefix cache restore/harvest staging ───────────────────────────
         PREFIX_K_STAGING,
@@ -400,6 +401,8 @@ namespace llaminar2
             return "MTP_GENERATION_CONTROL";
         case BufferId::MTP_GENERATION_DISPATCH_TICKETS:
             return "MTP_GENERATION_DISPATCH_TICKETS";
+        case BufferId::MTP_PROMPT_SUFFIX_AUTOMATON:
+            return "MTP_PROMPT_SUFFIX_AUTOMATON";
         case BufferId::MTP_SHIFTED_PREFILL_TOKEN_IDS:
             return "MTP_SHIFTED_PREFILL_TOKEN_IDS";
         case BufferId::MTP_SHIFTED_PREFILL_POSITION_IDS:

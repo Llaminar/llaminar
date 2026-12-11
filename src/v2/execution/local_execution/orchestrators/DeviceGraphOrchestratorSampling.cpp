@@ -1641,6 +1641,10 @@ namespace llaminar2
         device_generation_storage_.active_request_count =
             request.request_count;
         active_device_generation_admission_ = request;
+        const bool bind_prompt_suffix =
+            speculative && request.request_count == 1 && mtp_prompt_suffix_dev_ != nullptr;
+        const uint32_t *const ticket_suffix_active_device =
+            bind_prompt_suffix ? mtpPromptSuffixNextActiveFlagDevice() : nullptr;
         if ((speculative && (!mtp_committed_verifier_identity_dev_ ||
              !backend->memset(
                 mtp_committed_verifier_identity_dev_,
@@ -1667,15 +1671,29 @@ namespace llaminar2
                  .workspace_generation = generation,
                  .prior_tickets = device_generation_storage_.dispatch_tickets_device,
                  .forward_failure_policy = forward_failure_policy}) ||
-            !backend->enqueueInitializeDeviceGenerationDispatchTicket(
-                session_epoch_,
-                generation,
-                device_generation_storage_.control_device,
-                device_generation_storage_.control_stride,
-                request.request_count,
-                device_generation_storage_.dispatch_tickets_device,
-                state_.device_id.gpu_ordinal(),
-                stream) ||
+            (bind_prompt_suffix &&
+             !publishMTPPromptSuffixAutomatonOnDevice(
+                 stream, request, "device_generation_admission")) ||
+            !(ticket_suffix_active_device
+                  ? backend->enqueueInitializeDeviceGenerationDispatchTicketWithSuffix(
+                        session_epoch_,
+                        generation,
+                        device_generation_storage_.control_device,
+                        device_generation_storage_.control_stride,
+                        request.request_count,
+                        ticket_suffix_active_device,
+                        device_generation_storage_.dispatch_tickets_device,
+                        state_.device_id.gpu_ordinal(),
+                        stream)
+                  : backend->enqueueInitializeDeviceGenerationDispatchTicket(
+                        session_epoch_,
+                        generation,
+                        device_generation_storage_.control_device,
+                        device_generation_storage_.control_stride,
+                        request.request_count,
+                        device_generation_storage_.dispatch_tickets_device,
+                        state_.device_id.gpu_ordinal(),
+                        stream)) ||
             !beginRetainedStorageAdmission(stream) ||
             !publishDeviceGenerationStateReady(
                 stream,
@@ -2456,19 +2474,27 @@ namespace llaminar2
             .next_iteration_admitted = ticket.complete == 0,
             .completed_iteration_word_nonzero = ticket.maintenance_due != 0,
             .selector = ticket.next_draft_depth,
+            .suffix_active = ticket.next_suffix_active != 0,
         };
         const std::span<const HostedDeviceGenerationFragment>
             ordered_branch(
                 loop.hosted_fragments.data() + branch_offset,
                 branch_count);
-        const bool use_unified_branch =
-            ticket.complete == 0 &&
-            loop.hosted_unified_enabled &&
-            branch_index < loop.hosted_unified_branches.size() &&
-            loop.hosted_unified_branches[branch_index].valid();
+        const auto *active_unified_branch =
+            (ticket.complete == 0 && loop.hosted_unified_enabled &&
+             branch_index < loop.hosted_unified_branches.size())
+                ? ((ticket.next_suffix_active != 0 &&
+                    branch_index < loop.hosted_suffix_unified_branches.size() &&
+                    loop.hosted_suffix_unified_branches[branch_index].valid())
+                       ? &loop.hosted_suffix_unified_branches[branch_index]
+                       : (loop.hosted_unified_branches[branch_index].valid()
+                              ? &loop.hosted_unified_branches[branch_index]
+                              : nullptr))
+                : nullptr;
+        const bool use_unified_branch = active_unified_branch != nullptr;
         const size_t selected_fragment_count = use_unified_branch
             ? ((ticket.maintenance_due != 0 ? 1u : 0u) +
-               loop.hosted_unified_branches[branch_index].chunks.size())
+               active_unified_branch->chunks.size())
             : selection.countSelected(ordered_branch);
         if (loop.ordinary_sampling_identity &&
             !waitForDeviceResidentLogicalSequenceStateRowReuse(
@@ -2522,19 +2548,27 @@ namespace llaminar2
             .next_iteration_admitted = ticket.complete == 0,
             .completed_iteration_word_nonzero = ticket.maintenance_due != 0,
             .selector = ticket.next_draft_depth,
+            .suffix_active = ticket.next_suffix_active != 0,
         };
         const std::span<const HostedDeviceGenerationFragment>
             ordered_branch(
                 loop.hosted_fragments.data() + branch_offset,
                 branch_count);
-        const bool use_unified_branch =
-            ticket.complete == 0 &&
-            loop.hosted_unified_enabled &&
-            branch_index < loop.hosted_unified_branches.size() &&
-            loop.hosted_unified_branches[branch_index].valid();
+        const auto *active_unified_branch =
+            (ticket.complete == 0 && loop.hosted_unified_enabled &&
+             branch_index < loop.hosted_unified_branches.size())
+                ? ((ticket.next_suffix_active != 0 &&
+                    branch_index < loop.hosted_suffix_unified_branches.size() &&
+                    loop.hosted_suffix_unified_branches[branch_index].valid())
+                       ? &loop.hosted_suffix_unified_branches[branch_index]
+                       : (loop.hosted_unified_branches[branch_index].valid()
+                              ? &loop.hosted_unified_branches[branch_index]
+                              : nullptr))
+                : nullptr;
+        const bool use_unified_branch = active_unified_branch != nullptr;
         if (use_unified_branch)
         {
-            const auto &unified = loop.hosted_unified_branches[branch_index];
+            const auto &unified = *active_unified_branch;
             const size_t maintenance_offset =
                 (ticket.maintenance_due != 0) ? 1u : 0u;
             bool submitted = false;
@@ -2690,7 +2724,9 @@ namespace llaminar2
                          {"flattened_fragments",
                           std::to_string(unified.unconditional_fragment_count)},
                          {"includes_ticket_publisher",
-                          unified.includes_ticket_publisher ? "true" : "false"}});
+                          unified.includes_ticket_publisher ? "true" : "false"},
+                         {"suffix_active",
+                          ticket.next_suffix_active != 0 ? "true" : "false"}});
                 }
             }
             if (!submitted)
@@ -2886,16 +2922,25 @@ namespace llaminar2
         }
         const size_t branch_index =
             static_cast<size_t>(ticket.next_draft_depth);
-        const bool used_unified_branch =
-            loop.hosted_unified_enabled &&
-            branch_index < loop.hosted_unified_branches.size() &&
-            loop.hosted_unified_branches[branch_index].valid();
-        const size_t reported_fragment_count = used_unified_branch
-            ? loop.hosted_advance.fragmentCount()
-            : loop.branch_fragment_counts[branch_index];
+        const auto *active_unified_branch =
+            (loop.hosted_unified_enabled &&
+             branch_index < loop.hosted_unified_branches.size())
+                ? ((ticket.next_suffix_active != 0 &&
+                    branch_index < loop.hosted_suffix_unified_branches.size() &&
+                    loop.hosted_suffix_unified_branches[branch_index].valid())
+                       ? &loop.hosted_suffix_unified_branches[branch_index]
+                       : (loop.hosted_unified_branches[branch_index].valid()
+                              ? &loop.hosted_unified_branches[branch_index]
+                              : nullptr))
+                : nullptr;
+        const bool used_unified_branch = active_unified_branch != nullptr;
+        const size_t reported_fragment_count =
+            (used_unified_branch || ticket.next_suffix_active != 0)
+                ? loop.hosted_advance.fragmentCount()
+                : loop.branch_fragment_counts[branch_index];
         const bool ticket_already_published =
             (used_unified_branch &&
-             loop.hosted_unified_branches[branch_index].includes_ticket_publisher) ||
+             active_unified_branch->includes_ticket_publisher) ||
             (loop.ordinary_sampling_identity &&
              loop.ordinary_hosted_transaction_includes_ticket_publisher);
         if (!loop.hosted_advance.finish() ||
@@ -5226,6 +5271,115 @@ namespace llaminar2
             {{"prefix_cols", std::to_string(plan.prefix_cols)},
              {"extra_cols", std::to_string(plan.extra_local_cols.size())},
              {"producer", producer ? producer : "unknown"}});
+        return true;
+    }
+
+    bool DeviceGraphOrchestrator::isMTPPromptSuffixEnabled() noexcept
+    {
+        const char *env = DebugEnv::envValue("LLAMINAR_MTP_PROMPT_SUFFIX");
+        if (!env || env[0] == '\0')
+            return true;
+        return !DebugEnv::isFalseyEnvValue(env);
+    }
+
+    bool DeviceGraphOrchestrator::publishMTPPromptSuffixAutomatonOnDevice(
+        void *producer_stream,
+        const DeviceGenerationAdmissionRequest &request,
+        const char *producer)
+    {
+        if (!state_.device_id.is_gpu() || !mtp_prompt_suffix_dev_ ||
+            !mtp_prompt_suffix_layout_.valid())
+        {
+            return true;
+        }
+        IBackend *const backend = getBackendFor(state_.device_id);
+        if (!backend || !producer_stream)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Device H-14 prompt-suffix admission requires valid backend and stream");
+            return false;
+        }
+
+        const bool is_continue =
+            request.kind == sampling_math::DeviceGenerationAdmissionKind::ContinueResponse;
+        const bool append_first =
+            !is_continue &&
+            request.initial_leading_row_disposition ==
+                sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted;
+        const bool enabled = isMTPPromptSuffixEnabled();
+        const int initial_depth =
+            std::max(1, request.depth_policy.initial_depth);
+
+        if (!is_continue)
+        {
+            const std::span<const int32_t> prompt_span(
+                mtp_draft_shortlist_prompt_tokens_.data(),
+                mtp_draft_shortlist_prompt_tokens_.size());
+            const size_t bytes = prompt_suffix::buildFlatPromptSuffixImage(
+                prompt_span,
+                mtp_prompt_suffix_layout_,
+                enabled,
+                initial_depth,
+                mtp_prompt_suffix_host_staging_);
+            if (!backend->hostToDeviceOnStream(
+                    mtp_prompt_suffix_dev_,
+                    mtp_prompt_suffix_host_staging_.data(),
+                    bytes,
+                    state_.device_id.gpu_ordinal(),
+                    producer_stream) ||
+                !publishPreparedArenaGraphInput(
+                    BufferId::MTP_PROMPT_SUFFIX_AUTOMATON,
+                    mtp_prompt_suffix_dev_,
+                    producer_stream,
+                    state_.device_id,
+                    producer ? producer : "prompt_suffix_admission"))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Failed to upload flat H-14 prompt-suffix image on "
+                          << state_.device_id.toString()
+                          << " bytes=" << bytes);
+                return false;
+            }
+        }
+
+        const int32_t *first_condition_token_device = nullptr;
+        if (append_first || is_continue)
+        {
+            if (device_resident_logical_sequence_state_storage_.validFor(1))
+            {
+                (void)waitForDeviceResidentLogicalSequenceStateMailboxForObservation(
+                    producer_stream, "prompt_suffix_admission");
+                first_condition_token_device =
+                    device_resident_logical_sequence_state_storage_.next_condition_tokens_device;
+            }
+            if (!first_condition_token_device)
+            {
+                first_condition_token_device =
+                    static_cast<const int32_t *>(stochastic_target_sample_tokens_dev_);
+            }
+        }
+
+        // Fresh admission runs Transaction 0 externally (materializing/warming child graphs)
+        // before entering the captured parent loop, so keep Tx 0 neural (`allow_initial_probe=false`).
+        // ContinueResponse enters the retained loop directly without an external Tx 0, so probe
+        // immediately from the preserved committed frontier!
+        const bool allow_initial_probe =
+            is_continue && enabled &&
+            mtp_diagnostic_record_mode_ != sampling_math::MTPDiagnosticRecordMode::FirstTransaction;
+        if (!backend->enqueueInitializePromptSuffixAfterAdmission(
+                mtp_prompt_suffix_dev_,
+                first_condition_token_device,
+                device_generation_storage_.control_device,
+                stochastic_draft_sample_tokens_dev_,
+                mtp_max_draft_depth_,
+                append_first,
+                is_continue,
+                allow_initial_probe,
+                initial_depth,
+                state_.device_id.gpu_ordinal(),
+                producer_stream))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Failed to initialize device H-14 prompt-suffix automaton after admission");
+            return false;
+        }
         return true;
     }
 

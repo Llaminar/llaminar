@@ -619,6 +619,16 @@ using sampling_math::kSpeculativeBatchMetaCount;
         int device_idx,
         void *stream,
         const sampling_math::DeviceGenerationInitialization &initialization);
+    extern "C" bool cudaOps_initialize_device_generation_dispatch_tickets_suffix(
+        uint64_t session_epoch,
+        uint64_t workspace_generation,
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *next_suffix_active,
+        sampling_math::DeviceGenerationDispatchTicket *tickets,
+        int device_idx,
+        void *stream);
     extern "C" bool cudaOps_initialize_device_generation_dispatch_tickets(
         uint64_t session_epoch,
         uint64_t workspace_generation,
@@ -626,6 +636,16 @@ using sampling_math::kSpeculativeBatchMetaCount;
         int control_stride,
         int request_count,
         sampling_math::DeviceGenerationDispatchTicket *tickets,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_publish_device_generation_dispatch_tickets_mapped_suffix(
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *maintenance_due,
+        const uint32_t *next_suffix_active,
+        sampling_math::DeviceGenerationDispatchTicket *tickets,
+        sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
         int device_idx,
         void *stream);
     extern "C" bool cudaOps_publish_device_generation_dispatch_tickets_mapped(

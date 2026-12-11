@@ -1734,7 +1734,8 @@ namespace llaminar2
         int minimum_selector,
         int maximum_selector,
         int invalid_selector_error,
-        int fragment_threshold);
+        int fragment_threshold,
+        const uint32_t *optional_gate_word);
 
     namespace
     {
@@ -1789,7 +1790,7 @@ namespace llaminar2
                 const auto &fragment = fragments[index];
                 const auto *source = dynamic_cast<const CUDAGraphCapture *>(fragment.capture);
                 if (!fragment.valid() ||
-                    fragment.execution == DeviceControlledLoopFragmentExecution::IfDeviceSelectorAtLeast ||
+                    isSelectorThresholdConditional(fragment.execution) ||
                     !source || source == &owner ||
                     source->deviceOrdinal() != owner.deviceOrdinal() ||
                     !source->graph() || source->nodeCount() == 0)
@@ -1874,6 +1875,16 @@ namespace llaminar2
          * @param cuda_fragment Validated CUDA capture supplying the child graph.
          * @return Complete tail identity or a precise fatal CUDA operation.
          */
+        /**
+         * @brief Forward declaration for multi-fragment device-word IF lowering.
+         */
+        DeviceControlledFragmentAppendResult appendDeviceControlledWordGroup(
+            CUDAGraphCapture &owner,
+            cudaGraph_t transaction_graph,
+            cudaGraphNode_t dependency,
+            const DeviceControlledLoopFragment &representative,
+            std::span<const CUDAGraphCapture *const> cuda_fragments);
+
         DeviceControlledFragmentAppendResult appendDeviceControlledFragment(
             CUDAGraphCapture &owner,
             cudaGraph_t transaction_graph,
@@ -1897,13 +1908,48 @@ namespace llaminar2
                 return result;
             }
 
-            if (fragment.execution ==
-                DeviceControlledLoopFragmentExecution::
-                    IfDeviceSelectorAtLeast)
+            if (isSelectorThresholdConditional(fragment.execution))
             {
                 result.error = cudaErrorInvalidValue;
                 result.operation =
                     "selector-gated fragment requires selector-aware composer";
+                return result;
+            }
+
+            const CUDAGraphCapture *single_fragment = &cuda_fragment;
+            return appendDeviceControlledWordGroup(
+                owner,
+                transaction_graph,
+                dependency,
+                fragment,
+                std::span<const CUDAGraphCapture *const>(&single_fragment, 1u));
+        }
+
+        /**
+         * @brief Append one or more consecutive fragments sharing the exact same
+         *        device-word predicate behind ONE native CUDA conditional IF node.
+         *
+         * Collapsing adjacent fragments that share `(execution, condition_word_device)`
+         * (for example all neural draft hops guarded by `&header->next_neural_active`)
+         * emits ONE predicate kernel and ONE IF node instead of N separate pairs,
+         * keeping non-matching overhead under ~2 us/tx while skipping the entire
+         * chain in one hardware branch when the device word clears.
+         */
+        DeviceControlledFragmentAppendResult appendDeviceControlledWordGroup(
+            CUDAGraphCapture &owner,
+            cudaGraph_t transaction_graph,
+            cudaGraphNode_t dependency,
+            const DeviceControlledLoopFragment &representative,
+            std::span<const CUDAGraphCapture *const> cuda_fragments)
+        {
+            DeviceControlledFragmentAppendResult result;
+            if (!isDeviceWordConditional(representative.execution) ||
+                !representative.condition_word_device ||
+                cuda_fragments.empty())
+            {
+                result.error = cudaErrorInvalidValue;
+                result.operation =
+                    "appendDeviceControlledWordGroup(invalid device-word group)";
                 return result;
             }
 
@@ -1922,12 +1968,12 @@ namespace llaminar2
 
             cudaGraphConditionalHandle condition_arg = condition;
             const uint32_t *condition_word_arg =
-                fragment.condition_word_device;
+                representative.condition_word_device;
             void *condition_args[] = {
                 &condition_arg,
                 &condition_word_arg};
             cudaKernelNodeParams condition_params{};
-            condition_params.func = fragment.execution ==
+            condition_params.func = representative.execution ==
                     DeviceControlledLoopFragmentExecution::IfDeviceWordZero
                 ? reinterpret_cast<void *>(updateDeviceControlledFragmentCondition<false>)
                 : reinterpret_cast<void *>(updateDeviceControlledFragmentCondition<true>);
@@ -1982,17 +2028,24 @@ namespace llaminar2
                 if_params.conditional.phGraph_out,
                 if_params.conditional.size);
 
-            cudaGraphNode_t child_node = nullptr;
-            result.error = owner.importKernelLaunchTemplate(
-                &child_node,
-                if_params.conditional.phGraph_out[0],
-                /*dependencies=*/nullptr,
-                /*numDependencies=*/0,
-                cuda_fragment);
-            if (result.error != cudaSuccess)
+            cudaGraph_t group_body = if_params.conditional.phGraph_out[0];
+            cudaGraphNode_t group_tail = nullptr;
+            for (const CUDAGraphCapture *cuda_fragment : cuda_fragments)
             {
-                result.operation =
-                    "cudaGraphAddChildGraphNode(fragment IF body)";
+                cudaGraphNode_t child_node = nullptr;
+                result.error = owner.importKernelLaunchTemplate(
+                    &child_node,
+                    group_body,
+                    group_tail ? &group_tail : nullptr,
+                    group_tail ? 1 : 0,
+                    *cuda_fragment);
+                if (result.error != cudaSuccess)
+                {
+                    result.operation =
+                        "cudaGraphAddChildGraphNode(fragment IF body)";
+                    return result;
+                }
+                group_tail = child_node;
             }
             return result;
         }
@@ -2252,7 +2305,8 @@ namespace llaminar2
         int minimum_selector,
         int maximum_selector,
         int invalid_selector_error,
-        int fragment_threshold)
+        int fragment_threshold,
+        const uint32_t *optional_gate_word)
     {
         if (blockIdx.x != 0 || threadIdx.x != 0)
             return;
@@ -2267,9 +2321,11 @@ namespace llaminar2
             minimum_selector,
             maximum_selector,
             invalid_selector_error);
+        const bool word_allows =
+            !optional_gate_word || (*optional_gate_word != 0u);
         cudaGraphSetConditional(
             handle,
-            selected >= fragment_threshold ? 1u : 0u);
+            (word_allows && selected >= fragment_threshold) ? 1u : 0u);
     }
 #endif
 
@@ -4010,12 +4066,39 @@ namespace llaminar2
         cudaGraph_t loop_body = conditional_params.conditional.phGraph_out[0];
         cudaGraphNode_t transaction_tail = nullptr;
         size_t conditional_fragment_count = 0;
-        for (size_t fragment_index = 0;
-             fragment_index < ordered_body_fragments.size();
-             ++fragment_index)
+        size_t fragment_index = 0;
+        while (fragment_index < ordered_body_fragments.size())
         {
             const DeviceControlledLoopFragment &fragment =
                 ordered_body_fragments[fragment_index];
+            if (isDeviceWordConditional(fragment.execution))
+            {
+                const size_t group_begin = fragment_index;
+                size_t group_end = group_begin;
+                while (group_end < ordered_body_fragments.size() &&
+                       ordered_body_fragments[group_end].execution ==
+                           fragment.execution &&
+                       ordered_body_fragments[group_end].condition_word_device ==
+                           fragment.condition_word_device)
+                {
+                    ++group_end;
+                }
+                const DeviceControlledFragmentAppendResult appended =
+                    appendDeviceControlledWordGroup(
+                        *this,
+                        loop_body,
+                        transaction_tail,
+                        fragment,
+                        std::span<const CUDAGraphCapture *const>(
+                            validated_fragments.data() + group_begin,
+                            group_end - group_begin));
+                if (!appended.succeeded())
+                    return fail(appended.operation, appended.error);
+                transaction_tail = appended.tail;
+                conditional_fragment_count += (group_end - group_begin);
+                fragment_index = group_end;
+                continue;
+            }
             const CUDAGraphCapture *cuda_fragment =
                 validated_fragments[fragment_index];
             const DeviceControlledFragmentAppendResult appended =
@@ -4027,7 +4110,7 @@ namespace llaminar2
             if (!appended.succeeded())
                 return fail(appended.operation, appended.error);
             transaction_tail = appended.tail;
-            conditional_fragment_count += isDeviceWordConditional(fragment.execution) ? 1u : 0u;
+            ++fragment_index;
         }
 
         cudaGraphNode_t predicate_node = nullptr;
@@ -4147,9 +4230,7 @@ namespace llaminar2
                 return false;
             }
 
-            if (fragment.execution ==
-                DeviceControlledLoopFragmentExecution::
-                    IfDeviceSelectorAtLeast)
+            if (isSelectorThresholdConditional(fragment.execution))
             {
                 if (selector_region_closed ||
                     fragment.minimum_selector <=
@@ -4393,10 +4474,35 @@ namespace llaminar2
         {
             const DeviceControlledLoopFragment &fragment =
                 ordered_body_fragments[fragment_index];
-            if (fragment.execution !=
-                DeviceControlledLoopFragmentExecution::
-                    IfDeviceSelectorAtLeast)
+            if (!isSelectorThresholdConditional(fragment.execution))
             {
+                if (isDeviceWordConditional(fragment.execution))
+                {
+                    const size_t group_begin = fragment_index;
+                    size_t group_end = group_begin;
+                    while (group_end < ordered_body_fragments.size() &&
+                           ordered_body_fragments[group_end].execution ==
+                               fragment.execution &&
+                           ordered_body_fragments[group_end].condition_word_device ==
+                               fragment.condition_word_device)
+                    {
+                        ++group_end;
+                    }
+                    const DeviceControlledFragmentAppendResult appended =
+                        appendDeviceControlledWordGroup(
+                            *this,
+                            transaction_graph,
+                            transaction_tail,
+                            fragment,
+                            std::span<const CUDAGraphCapture *const>(
+                                validated_fragments.data() + group_begin,
+                                group_end - group_begin));
+                    if (!appended.succeeded())
+                        return fail(appended.operation, appended.error);
+                    transaction_tail = appended.tail;
+                    fragment_index = group_end;
+                    continue;
+                }
                 const DeviceControlledFragmentAppendResult appended =
                     appendDeviceControlledFragment(
                         *this, transaction_graph,
@@ -4411,14 +4517,17 @@ namespace llaminar2
             }
 
             const int threshold = fragment.minimum_selector;
+            const auto group_execution = fragment.execution;
+            const uint32_t *group_gate_word_arg = fragment.condition_word_device;
             const size_t group_begin = fragment_index;
             size_t group_end = group_begin;
             while (group_end < ordered_body_fragments.size() &&
                    ordered_body_fragments[group_end].execution ==
-                       DeviceControlledLoopFragmentExecution::
-                           IfDeviceSelectorAtLeast &&
+                       group_execution &&
                    ordered_body_fragments[group_end].minimum_selector ==
-                       threshold)
+                       threshold &&
+                   ordered_body_fragments[group_end].condition_word_device ==
+                       group_gate_word_arg)
             {
                 ++group_end;
             }
@@ -4450,7 +4559,8 @@ namespace llaminar2
                 &selector_minimum_arg,
                 &selector_maximum_arg,
                 &selector_invalid_error_arg,
-                &group_threshold_arg};
+                &group_threshold_arg,
+                &group_gate_word_arg};
 
             cudaKernelNodeParams group_condition_params{};
             group_condition_params.func = reinterpret_cast<void *>(

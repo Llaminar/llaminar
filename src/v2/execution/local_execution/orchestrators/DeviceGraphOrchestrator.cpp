@@ -3516,6 +3516,26 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphOrchestrator] Failed to register stochastic MTP sampling buffers");
                 return false;
             }
+            if (mtp_graph_owner_plan_.retainsGraphCapacity() &&
+                (!pp_stage_config_ || pp_stage_config_->has_lm_head))
+            {
+                const auto sam_layout = prompt_suffix::DevicePromptSuffixLayout::compute(
+                    std::max<uint32_t>(
+                        static_cast<uint32_t>(std::max(state_.max_seq_len, 1)) + 512u,
+                        1024u));
+                const size_t sam_words =
+                    (sam_layout.total_bytes + sizeof(int32_t) - 1u) / sizeof(int32_t);
+                if (!arena_->registerBuffer(
+                        BufferId::MTP_PROMPT_SUFFIX_AUTOMATON,
+                        1,
+                        sam_words,
+                        "INT32",
+                        state_.device_id))
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Failed to register device H-14 prompt-suffix automaton buffer");
+                    return false;
+                }
+            }
         }
 
         // =====================================================================
@@ -4382,6 +4402,8 @@ namespace llaminar2
         }
         else
         {
+            mtp_prompt_suffix_dev_ = nullptr;
+            mtp_prompt_suffix_layout_ = {};
             stochastic_batch_output_host_scratch_.reset();
             device_generation_terminal_host_scratch_.reset();
             device_generation_dispatch_ticket_host_scratch_.reset();
@@ -4424,6 +4446,55 @@ namespace llaminar2
 
         // Wire arena to executor for contract-based coherence
         executor_.setArena(arena_.get());
+
+        // Allocate and seed the device-resident H-14 prompt-suffix automaton with a
+        // disabled empty image so cold graph captures observe next_neural_active == 1.
+        mtp_prompt_suffix_dev_ = nullptr;
+        mtp_prompt_suffix_layout_ = {};
+        if (state_.device_id.is_gpu() &&
+            arena_->isRegistered(BufferId::MTP_PROMPT_SUFFIX_AUTOMATON))
+        {
+            IBackend *const sam_backend = getBackendFor(state_.device_id);
+            void *const sam_setup_stream =
+                sparse_query_generation_parents_[0].stream.get();
+            arena_->allocateDeviceStorage(
+                BufferId::MTP_PROMPT_SUFFIX_AUTOMATON,
+                state_.device_id);
+            mtp_prompt_suffix_dev_ = arena_->getDevicePtr(
+                BufferId::MTP_PROMPT_SUFFIX_AUTOMATON,
+                state_.device_id);
+            mtp_prompt_suffix_layout_ = prompt_suffix::DevicePromptSuffixLayout::compute(
+                std::max<uint32_t>(
+                    static_cast<uint32_t>(std::max(state_.max_seq_len, 1)) + 512u,
+                    1024u));
+            if (!sam_backend || !sam_setup_stream || !mtp_prompt_suffix_dev_)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Failed to bind device H-14 prompt-suffix automaton storage");
+                return false;
+            }
+            const size_t init_bytes = prompt_suffix::buildFlatPromptSuffixImage(
+                {},
+                mtp_prompt_suffix_layout_,
+                /*enabled=*/false,
+                std::max(1, mtp_max_draft_depth_),
+                mtp_prompt_suffix_host_staging_);
+            if (!sam_backend->hostToDeviceOnStream(
+                    mtp_prompt_suffix_dev_,
+                    mtp_prompt_suffix_host_staging_.data(),
+                    init_bytes,
+                    state_.device_id.gpu_ordinal(),
+                    sam_setup_stream) ||
+                !publishPreparedArenaGraphInput(
+                    BufferId::MTP_PROMPT_SUFFIX_AUTOMATON,
+                    mtp_prompt_suffix_dev_,
+                    sam_setup_stream,
+                    state_.device_id,
+                    "prompt_suffix_setup"))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Failed to initialize device H-14 prompt-suffix automaton header");
+                return false;
+            }
+        }
 
         /*
          * Resolve ExpertOverlay epoch topology only after the backend arena and
