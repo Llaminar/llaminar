@@ -270,5 +270,79 @@ TEST(ROCmGroupedVerifierCodebookDispatch, CoversAllUnslothQSAQuantMixesAndIsolat
     }
 }
 
+TEST(ROCmGroupedVerifierCodebookDispatch, PredictorQ40DispatchesM1Q4Compact8And1024WithoutCompat)
+{
+    using namespace grouped_verifier_hc_ffn;
+    constexpr int kQ4_0 = 0;
+    constexpr int kQ8_0 = 19;
+
+    // 1. M=1 on gfx906 (60 CU) selects specialized M1Q4 across TP=4/2/1 widths
+    //    (Fr/Fs in {160, 320, 640}), distinct from M1Q8, Compact8, and 1024!
+    bool iq_m1_q8 = false, compat_m1_q8 = true;
+    const auto inv_m1_q8 = makeVerifierHCFFNInv(1, kQ8_0, kQ8_0, kQ8_0, bit64(kQ8_0), bit64(kQ8_0));
+    const void *fn_m1_q8 = resolveROCmGroupedVerifierHCFFNKernel(inv_m1_q8, 9, 64, 60, iq_m1_q8, compat_m1_q8);
+    ASSERT_NE(fn_m1_q8, nullptr);
+    EXPECT_FALSE(compat_m1_q8);
+    EXPECT_FALSE(iq_m1_q8);
+
+    const void *fn_m1_q4_ref = nullptr;
+    for (const int width : std::array<int, 3>{160, 320, 640})
+    {
+        auto inv = makeVerifierHCFFNInv(1, kQ8_0, kQ8_0, kQ8_0, bit64(kQ4_0), bit64(kQ4_0));
+        inv.routed_intermediate = width;
+        inv.shared_intermediate = width;
+        const int down_kp = (width == 640) ? 10 : (width / 32);
+        inv.routed_down_k_partitions = down_kp;
+        inv.shared_down.k_partitions = down_kp;
+        bool iq = false, compat = true;
+        const void *fn = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 60, iq, compat);
+        ASSERT_NE(fn, nullptr) << "M1Q4 width=" << width;
+        EXPECT_FALSE(compat) << "M1Q4 fell into ShardGen for width=" << width;
+        EXPECT_FALSE(iq) << "M1Q4 should not require IQ tables for width=" << width;
+        EXPECT_NE(fn, fn_m1_q8) << "M1Q4 must be distinct from M1Q8";
+        if (fn_m1_q4_ref == nullptr)
+            fn_m1_q4_ref = fn;
+        else
+            EXPECT_EQ(fn, fn_m1_q4_ref);
+    }
+
+    // 2. M=8 (Compact8) and M=16 (1024) on gfx906 select specialized ShardQ40 kernels (no compat!).
+    bool iq8 = false, compat8 = true;
+    const auto inv8 = makeVerifierHCFFNInv(8, kQ8_0, kQ8_0, kQ8_0, bit64(kQ4_0), bit64(kQ4_0));
+    const void *fn8 = resolveROCmGroupedVerifierHCFFNKernel(inv8, 9, 64, 60, iq8, compat8);
+    ASSERT_NE(fn8, nullptr);
+    EXPECT_FALSE(compat8);
+    EXPECT_FALSE(iq8);
+    EXPECT_NE(fn8, fn_m1_q4_ref);
+
+    bool iq16 = false, compat16 = true;
+    const auto inv16 = makeVerifierHCFFNInv(16, kQ8_0, kQ8_0, kQ8_0, bit64(kQ4_0), bit64(kQ4_0));
+    const void *fn16 = resolveROCmGroupedVerifierHCFFNKernel(inv16, 9, 64, 60, iq16, compat16);
+    ASSERT_NE(fn16, nullptr);
+    EXPECT_FALSE(compat16);
+    EXPECT_FALSE(iq16);
+    EXPECT_NE(fn16, fn8);
+    EXPECT_NE(fn16, fn_m1_q4_ref);
+
+    // 3. RDNA3 / gfx1100 (wave32, 48 CU) and arbitrary gfx9 CU counts select specialized ShardQ40 1024 without compat!
+    for (const int cap : std::array<int, 3>{1, 8, 16})
+    {
+        bool iq = false, compat = true;
+        const auto inv = makeVerifierHCFFNInv(cap, kQ8_0, kQ8_0, kQ8_0, bit64(kQ4_0), bit64(kQ4_0));
+        const void *fn_rdna3 = resolveROCmGroupedVerifierHCFFNKernel(inv, 11, 32, 48, iq, compat);
+        ASSERT_NE(fn_rdna3, nullptr) << "gfx1100 cap=" << cap;
+        EXPECT_FALSE(compat) << "gfx1100 fell into ShardGen for cap=" << cap;
+        EXPECT_FALSE(iq);
+        EXPECT_EQ(fn_rdna3, fn16);
+
+        bool iq_cu = false, compat_cu = true;
+        const void *fn_cu64 = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 64, iq_cu, compat_cu);
+        ASSERT_NE(fn_cu64, nullptr) << "gfx9 cu=64 cap=" << cap;
+        EXPECT_FALSE(compat_cu);
+        EXPECT_FALSE(iq_cu);
+        EXPECT_EQ(fn_cu64, fn16);
+    }
+}
+
 } // namespace
 } // namespace llaminar2::rocm

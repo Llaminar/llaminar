@@ -1138,3 +1138,57 @@ TEST(AutomaticOrchestrationPlanner, ParallelAdmissionRetiresAfterCapacityAndCall
         [](const auto&,const auto &work){return OrchestrationCostEstimate(work,1,.01,"fresh original worker scopes");});
     EXPECT_EQ(recovered.counts().evaluated,2u);
 }
+
+/** @test Long-context auto startup (> 2048 tokens) scales default prompt proportionally without mutating explicit workloads. */
+TEST(AutomaticOrchestrationPlanner, LongContextDefaultWorkloadScalesPromptProportionally)
+{
+    test::PlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto observed = inventory(DeviceType::CUDA);
+
+    // 1. max_seq_len=65536 with unset workload => prompt=32768, generation=256 (multi-chunk PP overlap active!).
+    {
+        auto cfg = request(source, DeviceType::CUDA);
+        cfg.max_seq_len = 65536;
+        cfg.prefill_max_bucket_size = 512;
+        cfg.kv_cache_precision = "fp16";
+        std::optional<OrchestrationPlanningWorkload> seen;
+        const auto startup = AutomaticPlanningStartup::run(cfg, observed, {},
+            [&](const AutomaticPlanningPreparation &ctx) -> std::optional<AutomaticOrchestrationPlanner::Evaluate> {
+                seen = ctx.workload();
+                return [](const auto &cand, const auto &work) {
+                    return OrchestrationCostEstimate(work, smaller(cand) ? 1.0 : 2.0, .01, "long-ctx oracle");
+                };
+            }, collectPlanningHostServiceBudgets,
+            [](const AutomaticPlanningPreparation &ctx) { return nativeBudgets(ctx.inventory()); });
+        ASSERT_TRUE(startup.root_selection);
+        ASSERT_TRUE(seen.has_value());
+        EXPECT_EQ(*seen, OrchestrationPlanningWorkload(32768, 256));
+    }
+
+    // 2. max_seq_len <= 8192 retains canonical {256, 256}; explicit workload overrides scaling.
+    for (const auto &[ctx_len, explicit_wl, expected] : std::vector<
+             std::tuple<int, std::optional<OrchestrationPlanningWorkload>, OrchestrationPlanningWorkload>>{
+             {2048, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
+             {4096, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
+             {8192, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
+             {65536, OrchestrationPlanningWorkload(512, 128), OrchestrationPlanningWorkload(512, 128)}})
+    {
+        auto cfg = request(source, DeviceType::CUDA);
+        cfg.max_seq_len = ctx_len;
+        cfg.prefill_max_bucket_size = 256;
+        cfg.automatic_planning.workload = explicit_wl;
+        std::optional<OrchestrationPlanningWorkload> seen;
+        const auto startup = AutomaticPlanningStartup::run(cfg, observed, {},
+            [&](const AutomaticPlanningPreparation &ctx) -> std::optional<AutomaticOrchestrationPlanner::Evaluate> {
+                seen = ctx.workload();
+                return [](const auto &cand, const auto &work) {
+                    return OrchestrationCostEstimate(work, smaller(cand) ? 1.0 : 2.0, .01, "ctx oracle");
+                };
+            }, collectPlanningHostServiceBudgets,
+            [](const AutomaticPlanningPreparation &ctx) { return nativeBudgets(ctx.inventory()); });
+        ASSERT_TRUE(startup.root_selection);
+        ASSERT_TRUE(seen.has_value());
+        EXPECT_EQ(*seen, expected);
+    }
+}

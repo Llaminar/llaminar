@@ -21,6 +21,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
 {
 namespace detail
 {
+    const void *getHCFFNVerifierKernelShardQ40(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardQ45a(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardQ45b(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardQ6(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
@@ -29,6 +30,7 @@ namespace detail
     const void *getHCFFNVerifierKernelShardIQ4NL(int hc_cb, int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierM1Q8KernelFast() noexcept;
+    const void *getHCFFNVerifierM1Q4KernelFast() noexcept;
     const void *getHCFFNVerifierKernelShardGen() noexcept;
 } // namespace detail
 
@@ -99,15 +101,17 @@ namespace
              inv.router_weights.encoding == WeightEncoding::FP32) &&
             inv.router_weights.n == 512 && inv.router_weights.k == 2560 &&
             inv.shared_gate_inp != nullptr &&
-            sh_g == 19 && sh_u == 19 && sh_d == 19 && r_gu == 19 && r_dn == 19 &&
-            (inv.routed_intermediate == 160 || inv.routed_intermediate == 640) &&
-            (inv.shared_intermediate == 640 || inv.shared_intermediate == 160) &&
+            sh_g == 19 && sh_u == 19 && sh_d == 19 &&
+            ((r_gu == 19 && r_dn == 19) || (r_gu == 0 && r_dn == 0)) &&
+            (inv.routed_intermediate == 160 || inv.routed_intermediate == 320 || inv.routed_intermediate == 640) &&
+            (inv.shared_intermediate == 160 || inv.shared_intermediate == 320 || inv.shared_intermediate == 640) &&
             inv.routed_gate_k_partitions == 16 && inv.routed_up_k_partitions == 16 &&
             inv.routed_down_k_partitions >= 1 && inv.routed_down_k_partitions <= 16 &&
             inv.shared_gate.k_partitions == 16 && inv.shared_up.k_partitions == 16 &&
             inv.shared_down.k_partitions >= 1 && inv.shared_down.k_partitions <= 16)
         {
-            return detail::getHCFFNVerifierM1Q8KernelFast();
+            return (r_gu == 0) ? detail::getHCFFNVerifierM1Q4KernelFast()
+                               : detail::getHCFFNVerifierM1Q8KernelFast();
         }
 
         const bool inj_compact8_ok =
@@ -142,6 +146,8 @@ namespace
             }
             else
             {
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ40(sh_g, sh_d, r_gu, r_dn, compact8))
+                    return fn;
                 if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn, compact8))
                     return fn;
                 if (const void *fn = detail::getHCFFNVerifierKernelShardQ45b(sh_g, sh_d, r_gu, r_dn, compact8))

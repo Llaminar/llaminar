@@ -3147,3 +3147,128 @@ TEST(PlanningWeightServiceModel, LaunchAmortizedProjectionAndShardedExpertScalin
     EXPECT_LT(sharded_s, 3.0 * 48e-6);  // Launch amortized once across 10 fused routes (~112.5 us)
     EXPECT_GT(owned_s, 5.0 * 48e-6);    // Unamortized per-group scaling preserved
 }
+
+/**
+ * @test Multi-stage PP chunked prefill prices synchronous O(K) stage-pipeline
+ *       overlap instead of serial chunk summation, preserves exact serial cost
+ *       for single-chunk prompts, and favors balanced stage splits over skewed
+ *       splits under multi-chunk prompts.
+ */
+TEST(PlanningRequestCostModel, MultiStageChunkedPrefillPricesPipelineOverlapAndFavorsBalancedSplit)
+{
+    auto cluster = requestInventory(true);
+    cluster.world_size = 1;
+    cluster.ranks.resize(1);
+    auto &rank0 = cluster.ranks.front();
+    rank0.cpu_memory_bytes = rank0.cpu.memory_bytes = rank0.cpu.free_memory_bytes = 1ULL << 40;
+    for (auto &socket : rank0.cpu_socket_info) socket.memory_bytes = socket.available_memory_bytes = 1ULL << 40;
+    const auto cuda_proto = *std::find_if(rank0.gpus.begin(), rank0.gpus.end(),
+        [](const auto &g) { return g.type == DeviceType::CUDA; });
+    const auto rocm_proto = *std::find_if(rank0.gpus.begin(), rank0.gpus.end(),
+        [](const auto &g) { return g.type == DeviceType::ROCm; });
+    rank0.gpus.clear();
+    for (int i = 0; i < 2; ++i)
+    {
+        auto g = cuda_proto;
+        g.local_device_id = i;
+        g.uuid = "cuda-pp-pipe-fixture-" + std::to_string(i);
+        g.native_isa = "sm_86";
+        g.memory_bytes = g.free_memory_bytes = 1ULL << 40;
+        rank0.gpus.push_back(std::move(g));
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        auto g = rocm_proto;
+        g.local_device_id = i;
+        g.uuid = "rocm-pp-pipe-fixture-" + std::to_string(i);
+        g.native_isa = "gfx906";
+        g.memory_bytes = g.free_memory_bytes = 1ULL << 40;
+        rank0.gpus.push_back(std::move(g));
+    }
+    rank0.p2p_cuda_count = 2; rank0.p2p_cuda.assign(4, true);
+    rank0.p2p_rocm_count = 2; rank0.p2p_rocm.assign(4, true);
+    cluster.buildNodeAggregations();
+
+    // 4-layer MoE fixture with symmetric CUDA/ROCm speed so balanced 2/2 beats skewed 3/1
+    // whenever multiple prefill chunks overlap across the two PP stages.
+    PlanningGGUFFixture file(true, false, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+        PlanningGGUFFixture::Geometry::FullAttentionGraph, 4, 8);
+    PlanningModelSource source(file.path());
+
+    std::map<DeviceId, double> factors;
+    for (int i = 0; i < 2; ++i) factors[DeviceId::cuda(i)] = 1.0;
+    for (int i = 0; i < 2; ++i) factors[DeviceId::rocm(i)] = 1.1; // Slight CUDA per-layer advantage
+
+    constexpr std::array precision{PlanningAllreducePrecision::FP32};
+    const auto comm_plan = PlanningCommunicationSamplePlan::resolve(cluster, AutomaticOrchestrationRequest{}, 256, 64, precision);
+    const auto comm_encoded = nativeReceipts(comm_plan, 1);
+    const auto observed = PlanningCommunicationService::acceptLocal(comm_plan, 1, borrow(comm_encoded));
+    const PlanningRequestCostModel costs(source.metadata(), cluster,
+        requestWeights(source, cluster, factors), requestArithmetic(cluster, factors),
+        PlanningCommunicationCost(cluster, observed.native, {}, observed.host_device));
+
+    const auto admitSplit = [&](int stage0_layers) {
+        std::vector<std::string> args{
+            "llaminar2",
+            "--define-domain", "cuda_dom=cuda:0,cuda:1;scope=rank_local;backend=nccl;owner=0",
+            "--define-domain", "rocm_dom=rocm:0,rocm:1;scope=rank_local;backend=rccl;owner=0",
+            "--pp-stage", "0=cuda_dom:0-" + std::to_string(stage0_layers - 1),
+            "--pp-stage", "1=rocm_dom:" + std::to_string(stage0_layers) + "-3"};
+        std::vector<char *> argv;
+        for (auto &a : args) argv.push_back(a.data());
+        auto cfg = OrchestrationConfigParser{}.parseArgs(argv.size(), argv.data());
+        cfg.model_path = source.path();
+        cfg.max_seq_len = 8192;
+        cfg.prefill_max_bucket_size = 64;
+        return AdmittedOrchestrationCandidate::admit(
+            {OrchestrationStrategy::PipelineParallel, ExecutionRankMembership(cluster, {0}), std::move(cfg)}, source,
+            {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
+             .maximum_cached_prefill_buckets = 8, .retained_host_services = planningHostServiceBudgets(1),
+             .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()});
+    };
+
+    const auto extractMetric = [](const std::string &evidence, const std::string &key) {
+        const auto pos = evidence.find(key);
+        if (pos == std::string::npos) throw std::logic_error("Missing metric: " + key);
+        return std::stod(evidence.substr(pos + key.size()));
+    };
+
+    const auto balanced = admitSplit(2); // C2/R2
+    const auto skewed = admitSplit(3);   // C3/R1 (cheaper serially because CUDA is 1.1x faster!)
+
+    // 1. Single-chunk prefill (prompt=64, cap=64): zero pipeline overlap; skewed C3/R1
+    //    is strictly cheaper than balanced C2/R2 because 3*1.0 + 1*1.1 < 2*1.0 + 2*1.1.
+    const auto bal_1 = costs.evaluate(balanced, {64, 16});
+    const auto skw_1 = costs.evaluate(skewed, {64, 16});
+    EXPECT_LT(skw_1.prefillSeconds(), bal_1.prefillSeconds());
+
+    // 2. Multi-chunk prefill (prompt=1024, cap=64 => 16 full chunks):
+    //    exact synchronous pipeline formula (15 * bottleneck + 1-chunk serial) must hold,
+    //    pipelined prefill is strictly faster than 16x serial, and balanced C2/R2 beats skewed C3/R1!
+    const auto bal_16 = costs.evaluate(balanced, {1024, 16});
+    const auto skw_16 = costs.evaluate(skewed, {1024, 16});
+    EXPECT_NE(bal_16.evidence().find("prefill_pipeline_stages=2"), std::string::npos);
+    const double bal_bn = extractMetric(bal_16.evidence(), "prefill_pipeline_bottleneck_s=");
+    const double skw_bn = extractMetric(skw_16.evidence(), "prefill_pipeline_bottleneck_s=");
+    const double bal_serial_chunk =
+        (extractMetric(bal_16.evidence(), "prefill_compute_s=") +
+         extractMetric(bal_16.evidence(), "prefill_interconnect_s=")) / 16.0;
+    const double skw_serial_chunk =
+        (extractMetric(skw_16.evidence(), "prefill_compute_s=") +
+         extractMetric(skw_16.evidence(), "prefill_interconnect_s=")) / 16.0;
+    EXPECT_GT(bal_bn, 0.0);
+    EXPECT_LT(bal_bn, bal_serial_chunk);
+    // Evidence string formats scalars at default 6 significant digits (~1e-4 rounding on ~100s).
+    EXPECT_NEAR(bal_16.prefillSeconds(), 15.0 * bal_bn + bal_serial_chunk, 1e-3);
+    EXPECT_NEAR(skw_16.prefillSeconds(), 15.0 * skw_bn + skw_serial_chunk, 1e-3);
+    EXPECT_LT(bal_16.prefillSeconds(), 16.0 * bal_serial_chunk);
+    EXPECT_LT(bal_bn, skw_bn);
+    EXPECT_LT(bal_16.prefillSeconds(), skw_16.prefillSeconds());
+    EXPECT_LT(bal_16.requestSeconds(), skw_16.requestSeconds());
+
+    // 3. Partial tail chunk (prompt=1056 = 16*64 + 32): strictly between 16 chunks and 17 chunks.
+    const auto bal_16_tail = costs.evaluate(balanced, {1056, 16});
+    const auto bal_17 = costs.evaluate(balanced, {1088, 16});
+    EXPECT_GT(bal_16_tail.prefillSeconds(), bal_16.prefillSeconds());
+    EXPECT_LT(bal_16_tail.prefillSeconds(), bal_17.prefillSeconds());
+}

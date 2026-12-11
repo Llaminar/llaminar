@@ -311,6 +311,7 @@ namespace
             }
         };
 
+        const auto cap1 = buildCapture(1);
         const auto cap8 = buildCapture(8);
         const auto cap16 = buildCapture(16);
 
@@ -322,6 +323,21 @@ namespace
         requireBitEqual(out8_first.routed, out16.routed, 8u * H, "Compact8 vs HCFFN16 routed_out");
         requireBitEqual(out8_first.shared, out16.shared, 8u * H, "Compact8 vs HCFFN16 shared_output");
         requireBitEqual(out8_first.combined, out16.combined, 8u * H, "Compact8 vs HCFFN16 combined_out");
+
+        // 1b. Dedicated M=1 (cap=1, exercising M1Q4 / M1Q8 fast path when eligible) vs Compact8 row 0 (0-ULP!),
+        //     plus live=0 zeroing and live=1 reset replay inside the SAME captured graph.
+        const auto out1_first = runAndDownload(cap1, 1, h_trunk_all.data(), 1);
+        requireBitEqual(out1_first.r_idx, out8_first.r_idx, 1u * kTopK, "cap=1 vs Compact8 routing_indices");
+        requireBitEqual(out1_first.r_wt, out8_first.r_wt, 1u * kTopK, "cap=1 vs Compact8 routing_weights");
+        requireBitEqual(out1_first.routed, out8_first.routed, 1u * H, "cap=1 vs Compact8 routed_out");
+        requireBitEqual(out1_first.shared, out8_first.shared, 1u * H, "cap=1 vs Compact8 shared_output");
+        requireBitEqual(out1_first.combined, out8_first.combined, 1u * H, "cap=1 vs Compact8 combined_out");
+        const auto out1_zero = runAndDownload(cap1, 0, h_trunk_all.data(), 1);
+        for (std::size_t i = 0; i < 1u * H; ++i)
+            require(out1_zero.combined[i] == 0.0f && out1_zero.routed[i] == 0.0f && out1_zero.shared[i] == 0.0f,
+                    "cap=1 live=0 must zero all output rows");
+        const auto out1_reset = runAndDownload(cap1, 1, h_trunk_all.data(), 1);
+        requireBitEqual(out1_reset.combined, out1_first.combined, 1u * H, "cap=1 reset combined_out");
 
         // 2. Serial live=1 per-row oracle (r=0..7) vs Compact8 live=8 (0-ULP serial-M1 equivalence).
         for (int r = 0; r < 8; ++r)
@@ -438,7 +454,8 @@ namespace
             FullNativeHCFFNFamilyCase recipe;
             int routed_width;
         };
-        const std::array<Compact8Case, 6> cases{{
+        const std::array<Compact8Case, 7> cases{{
+            {{0, "Compact8_PredictorQ40_ShQ80", "Q4_0", "Q4_0", "Q8_0", nullptr}, 160},
             {{0, "Compact8_UDQ3KXL_IQ2S_DownQ5_0_ShQ6K_Q80", "IQ2_S", "Q5_0", "Q6_K", "Q8_0"}, 160},
             {{0, "Compact8_Sym_IQ3XXS_DownQ2_0_ShQ6K_Q80", "IQ3_XXS", "Q2_0", "Q6_K", "Q8_0"}, 128},
             {{0, "Compact8_Sym_IQ2XXS_DownQ2_0_ShQ6K_Q80", "IQ2_XXS", "Q2_0", "Q6_K", "Q8_0"}, 128},

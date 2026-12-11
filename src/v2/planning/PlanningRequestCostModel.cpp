@@ -216,10 +216,66 @@ namespace llaminar2
     {
         double compute = 0;
         double communication = 0;
+        std::vector<double> stage_seconds;    ///< Per-pipeline-stage compute + intra-stage communication.
+        std::vector<double> boundary_seconds; ///< Inter-stage PP trunk exchanges (size = max(0, K - 1)).
         std::set<std::string> qualifications;
 
         /** @return Dependent compute and communication; no speculative overlap credit. */
         double seconds() const { return planningSerialSeconds(std::array{compute, communication}); }
+
+        /** @return Exact synchronous O(K) chunk-pipelined prefill makespan across K >= 1 stages. */
+        static double pipelinedPrefillSeconds(
+            const InvocationCost &full_chunk,
+            int complete,
+            const InvocationCost *tail_chunk,
+            double *out_bottleneck = nullptr)
+        {
+            const std::size_t k = full_chunk.stage_seconds.size();
+            if (k <= 1u || full_chunk.boundary_seconds.size() + 1u != k)
+            {
+                if (out_bottleneck)
+                    *out_bottleneck = full_chunk.seconds();
+                return full_chunk.seconds() * static_cast<double>(complete) +
+                       (tail_chunk ? tail_chunk->seconds() : 0.0);
+            }
+            if (complete <= 0)
+            {
+                if (out_bottleneck)
+                    *out_bottleneck = 0.0;
+                return tail_chunk ? tail_chunk->seconds() : 0.0;
+            }
+            double bottleneck = 0.0;
+            for (const double s : full_chunk.stage_seconds)
+                bottleneck = std::max(bottleneck, s);
+            for (const double h : full_chunk.boundary_seconds)
+                bottleneck = std::max(bottleneck, h);
+            if (out_bottleneck)
+                *out_bottleneck = bottleneck;
+
+            std::vector<double> finish(k, 0.0);
+            double prefix = 0.0;
+            for (std::size_t s = 0; s < k; ++s)
+            {
+                if (s > 0u)
+                    prefix += full_chunk.boundary_seconds[s - 1u];
+                prefix += full_chunk.stage_seconds[s];
+                finish[s] = static_cast<double>(complete - 1) * bottleneck + prefix;
+            }
+            if (!tail_chunk)
+                return finish.back();
+            if (tail_chunk->stage_seconds.size() != k ||
+                tail_chunk->boundary_seconds.size() + 1u != k)
+            {
+                return finish.back() + tail_chunk->seconds();
+            }
+            double t = finish[0] + tail_chunk->stage_seconds[0];
+            for (std::size_t s = 1; s < k; ++s)
+            {
+                t = std::max(finish[s], t + tail_chunk->boundary_seconds[s - 1u]) +
+                    tail_chunk->stage_seconds[s];
+            }
+            return t;
+        }
     };
 
     std::optional<AutomaticOrchestrationPlanner::Evaluate> PlanningRequestCostModel::prepare(
@@ -697,7 +753,11 @@ namespace llaminar2
 
         std::vector<double> entries, terminals;
         for (const auto &cost : local) { entries.push_back(cost.entry); terminals.push_back(cost.terminal); }
-        result.compute = planningIndependentSeconds(entries) + planningIndependentSeconds(terminals);
+        const double entry_seconds = planningIndependentSeconds(entries);
+        const double terminal_seconds = planningIndependentSeconds(terminals);
+        result.compute = entry_seconds + terminal_seconds;
+        result.stage_seconds.push_back(entry_seconds);
+        std::vector<int> stage_layers(1, 0);
         std::vector<size_t> previous;
         for (int layer = 0; layer < layers; ++layer)
         {
@@ -736,9 +796,15 @@ namespace llaminar2
                 // HC expands that trunk without expanding compute-H allreduces.
                 const auto width = profile.flash_next ? profile.flash_next->residual_width : profile.d_model;
                 if (!width) throw std::invalid_argument("Pipeline boundary has no residual-trunk width");
-                result.communication += exchange(previous.front(), continuation.front(),
+                const double hop = exchange(previous.front(), continuation.front(),
                     payload(double(rows) * width * sizeof(float)), 1, false);
+                result.communication += hop;
+                result.boundary_seconds.push_back(hop);
+                result.stage_seconds.push_back(0.0);
+                stage_layers.push_back(0);
             }
+            const double layer_compute_before = result.compute;
+            const double layer_comm_before = result.communication;
             if (layer == 0)
             {
                 const bool embedding_sharded = std::any_of(continuation.begin(), continuation.end(), [&](size_t i) {
@@ -897,8 +963,12 @@ namespace llaminar2
                     throw std::overflow_error("Planning overlay traffic does not fit the production packet ABI");
                 result.communication += exchange(*overlay_root, index, payload(dispatch), payload(reply), true);
             }
+            result.stage_seconds.back() +=
+                (result.compute - layer_compute_before) + (result.communication - layer_comm_before);
+            ++stage_layers.back();
             previous = std::move(continuation);
         }
+        result.stage_seconds.back() += terminal_seconds;
         // Ordinary operands deliberately exclude the immutable table's
         // capacity. This mandatory typed pass accounts for each live native
         // read, decoded output and admitted source/consumer channel before a
@@ -906,6 +976,12 @@ namespace llaminar2
         const auto lookup = pricePlanningImmutableLookupWork(model_, candidate, static_cast<size_t>(rows), weights_, communication_);
         result.compute += lookup.compute_seconds;
         result.communication += lookup.communication_seconds;
+        const double lookup_total = lookup.compute_seconds + lookup.communication_seconds;
+        if (lookup_total > 0.0 && layers > 0)
+        {
+            for (std::size_t s = 0; s < result.stage_seconds.size(); ++s)
+                result.stage_seconds[s] += lookup_total * (static_cast<double>(stage_layers[s]) / static_cast<double>(layers));
+        }
         result.qualifications.insert(lookup.qualifications.begin(), lookup.qualifications.end());
         return result;
     }
@@ -1297,19 +1373,30 @@ namespace llaminar2
         const int tail = workload.promptTokens() % capacity;
         // Full chunks have identical weights/geometry. Evaluate their mean
         // context once, plus the tail, rather than simulate thousands of
-        // synthetic tokens for every candidate. Roofline crossover is an
-        // explicit approximation; causal arithmetic retains the exact sum.
-        auto prefill = invocation(candidate, PlanningMainForwardPhase::Prefill, capacity,
+        // synthetic tokens for every candidate. For multi-stage PP (K >= 2),
+        // price exact synchronous chunk-pipelined overlap across stages rather
+        // than summing stages serially across all chunks.
+        const auto full_chunk = invocation(candidate, PlanningMainForwardPhase::Prefill, capacity,
             0.5 * (complete - 1.0) * capacity);
+        std::optional<InvocationCost> tail_chunk;
+        if (tail)
+            tail_chunk = invocation(candidate, PlanningMainForwardPhase::Prefill, tail, double(complete) * capacity);
+
+        InvocationCost prefill = full_chunk;
         prefill.compute *= complete;
         prefill.communication *= complete;
-        if (tail)
+        if (tail_chunk)
         {
-            const auto remainder = invocation(candidate, PlanningMainForwardPhase::Prefill, tail, double(complete) * capacity);
-            prefill.compute += remainder.compute;
-            prefill.communication += remainder.communication;
-            prefill.qualifications.insert(remainder.qualifications.begin(), remainder.qualifications.end());
+            prefill.compute += tail_chunk->compute;
+            prefill.communication += tail_chunk->communication;
+            prefill.qualifications.insert(tail_chunk->qualifications.begin(), tail_chunk->qualifications.end());
         }
+        double prefill_pipeline_bottleneck = 0.0;
+        const double prefill_seconds = InvocationCost::pipelinedPrefillSeconds(
+            full_chunk, complete, tail_chunk ? &*tail_chunk : nullptr, &prefill_pipeline_bottleneck);
+        const std::size_t pipeline_stages = full_chunk.stage_seconds.size();
+        if (pipeline_stages >= 2u && (complete > 1 || (complete == 1 && tail > 0)))
+            prefill.qualifications.insert("multi-stage chunked prefill prices synchronous pipeline overlap");
         const double mean_decode_context =
             workload.promptTokens() + 0.5 * (workload.generationTokens() - 1.0);
         auto decode = invocation(candidate, PlanningMainForwardPhase::Decode, 1, mean_decode_context);
@@ -1329,6 +1416,10 @@ namespace llaminar2
                  << "prefill_compute_s=" << prefill.compute << "; prefill_interconnect_s=" << prefill.communication
                  << "; mean_decode_compute_s=" << decode.compute << "; mean_decode_interconnect_s=" << decode.communication
                  << "; admitted_prefill_rows=" << capacity;
+        if (pipeline_stages >= 2u)
+            evidence << "; prefill_pipeline_stages=" << pipeline_stages
+                     << "; prefill_pipeline_bottleneck_s=" << prefill_pipeline_bottleneck
+                     << "; prefill_pipelined_s=" << prefill_seconds;
         if (draft_hops > 0.0)
             evidence << "; mtp_draft_hops_per_tok=" << draft_hops
                      << "; mtp_draft_hop_compute_s=" << mtp_hop.compute
@@ -1336,6 +1427,6 @@ namespace llaminar2
         evidence << "; mean-context roofline approximation";
         prefill.qualifications.insert(decode.qualifications.begin(), decode.qualifications.end());
         for (const auto &qualification : prefill.qualifications) evidence << "; " << qualification;
-        return {workload, prefill.seconds(), decode.seconds(), evidence.str()};
+        return {workload, prefill_seconds, decode.seconds(), evidence.str()};
     }
 }
