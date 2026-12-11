@@ -2602,9 +2602,13 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         auto *lds_meta_u2 = reinterpret_cast<uint2 *>(wave_lds + static_cast<std::size_t>(r_count * bpr) * 32u);
         const auto *lds_meta_f2 = reinterpret_cast<const float2 *>(lds_meta_u2);
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         const bool skip_c1_lds =
             (r_count == 1) && (bpr == 5) && AllowPipe2 &&
             (((FixedCB == 7) && (up.is_sb == 0u)) || (FixedCB == 19));
+#else
+        constexpr bool skip_c1_lds = false;
+#endif
         const std::int8_t *sr0_q8 = nullptr;
         const float2 *sr0_meta = nullptr;
         if (__builtin_expect(r_count == 1, 1))
@@ -4163,7 +4167,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             }
         }
-        gridBarrier1024<true>(sc.hc.bar, kGrid, barrier_phase, true);
+        // Invalidate scalar K$ (`s_dcache_inv`) at Bar5 ONLY when Phase 6 `runDirectDownLoopCompact8`
+        // actually issues `s_load` on `routed_q8`/`routed_meta` (`RoutedDnCB == 7 || RoutedDnCB == 19`).
+        gridBarrier1024<(RoutedDnCB == 7 || RoutedDnCB == 19)>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
         // Phase 6: 4-Wave Sub-CTA Zero-Atomic Heavy-Alone Static Pairing (`<= 1920`

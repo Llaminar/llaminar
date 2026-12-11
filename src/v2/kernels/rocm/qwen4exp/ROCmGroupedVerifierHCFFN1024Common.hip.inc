@@ -2509,7 +2509,6 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
      * @brief Shared GFX9 zero-LDS Scalar-K$ Direct-Down fast path (`N == 2560, bpr == 5`):
      *        - `Q5_1 (7)` PerBlock `c == 1` (`Pipe = 3`)
      *        - `Q8_0 (19)` `c == 1` (`Pipe = 3`) AND `c >= 2` (`Pipe = 2`)
-     *        - `Q5_0 (6)`, `IQ4_NL (4)`, `Q2_0 (26)` `c == 1` (`Pipe = 3`)
      */
     template <int FixedCB, bool NT, int RMax, typename StoreFn>
     __device__ __forceinline__ bool tryDirectDownScalarK2560(
@@ -2683,151 +2682,6 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #pragma unroll
                         for (int r = 0; r < RMax; ++r)
                             if (r < r_count) store_fn(r, col, acc[r]);
-                        return true;
-                    }
-                }
-            }
-            else if constexpr (false && (FixedCB == 6 || FixedCB == 4 || FixedCB == 26))
-            {
-                if (__builtin_expect(r_count == 1 && bpr == 5 && N == 2560, 1))
-                {
-                    using U8 = std::uint32_t __attribute__((ext_vector_type(8)));
-                    using U2 = std::uint32_t __attribute__((ext_vector_type(2)));
-                    using SmemU8 = const U8 __attribute__((address_space(4))) *;
-                    using SmemU2 = const U2 __attribute__((address_space(4))) *;
-                    const int sr0 = src_rows[0];
-                    const auto *s_q8 = toPrefixSmemPtr(x_q8 + static_cast<std::size_t>(sr0) * 160u);
-                    const auto *s_mt = toPrefixSmemPtr(x_meta + static_cast<std::size_t>(sr0) * 5u);
-                    const auto r_p = fast_cb::makeSlcBufferRsrc(up.payload);
-                    const auto r_s = fast_cb::makeSlcBufferRsrc(up.scales);
-                    const std::uint32_t cu = static_cast<std::uint32_t>(col);
-                    const std::uint32_t s_base = cu * 2u;
-                    if constexpr (FixedCB == 6)
-                    {
-                        const std::uint32_t p_base = cu * 20u;
-                        auto ldB = [&](int b, uint4 &pv, std::uint32_t &qv, std::uint16_t &sv) __attribute__((always_inline)) {
-                            const std::uint32_t bu = static_cast<std::uint32_t>(b);
-                            const std::uint32_t po = p_base + bu * 51200u;
-                            pv = NT ? fast_cb::loadBufSlc4(r_p, po) : fast_cb::loadBufL1D4(r_p, po);
-                            qv = NT ? fast_cb::loadBufSlc32(r_p, po + 16u) : fast_cb::loadBufL1D32(r_p, po + 16u);
-                            sv = fast_cb::loadBufL1D16(r_s, s_base + bu * 5120u);
-                        };
-                        float a = 0.0f;
-                        auto cs1 = [&](int b, const uint4 &pv, std::uint32_t qv, std::uint16_t sv) __attribute__((always_inline)) {
-                            const U8 xq = *reinterpret_cast<SmemU8>(s_q8 + static_cast<std::uint32_t>(b) * 32u);
-                            const U2 xm = *reinterpret_cast<SmemU2>(s_mt + static_cast<std::uint32_t>(b) * 8u);
-                            const float s_lo = __half2float(__ushort_as_half(sv));
-                            int dv = prefixSignedDot4SV(xq[0], (((pv.x & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 0) & 0xFu)) + 0x70707070u) ^ 0x80808080u, 0);
-                            dv = prefixSignedDot4SV(xq[1], (((pv.y & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 4) & 0xFu)) + 0x70707070u) ^ 0x80808080u, dv);
-                            dv = prefixSignedDot4SV(xq[2], (((pv.z & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 8) & 0xFu)) + 0x70707070u) ^ 0x80808080u, dv);
-                            dv = prefixSignedDot4SV(xq[3], (((pv.w & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 12) & 0xFu)) + 0x70707070u) ^ 0x80808080u, dv);
-                            dv = prefixSignedDot4SV(xq[4], ((((pv.x >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 16) & 0xFu)) + 0x70707070u) ^ 0x80808080u, dv);
-                            dv = prefixSignedDot4SV(xq[5], ((((pv.y >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 20) & 0xFu)) + 0x70707070u) ^ 0x80808080u, dv);
-                            dv = prefixSignedDot4SV(xq[6], ((((pv.z >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 24) & 0xFu)) + 0x70707070u) ^ 0x80808080u, dv);
-                            dv = prefixSignedDot4SV(xq[7], ((((pv.w >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 28) & 0xFu)) + 0x70707070u) ^ 0x80808080u, dv);
-                            a = device_fp32_contract::add(
-                                a, device_native_quantised_contract::singleScaleBlock(dv, s_lo, __uint_as_float(xm[0])));
-                        };
-                        uint4 p0{}, p1{}, p2{};
-                        std::uint32_t q0 = 0u, q1 = 0u, q2 = 0u;
-                        std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
-                        ldB(0, p0, q0, s0); ldB(1, p1, q1, s1); ldB(2, p2, q2, s2);
-                        cs1(0, p0, q0, s0); ldB(3, p0, q0, s0);
-                        cs1(1, p1, q1, s1); ldB(4, p1, q1, s1);
-                        cs1(2, p2, q2, s2); cs1(3, p0, q0, s0); cs1(4, p1, q1, s1);
-                        store_fn(0, col, a);
-                        return true;
-                    }
-                    else if constexpr (FixedCB == 4)
-                    {
-                        const std::uint32_t p_base = cu * 16u;
-                        auto ldB = [&](int b, uint4 &pv, std::uint16_t &sv) __attribute__((always_inline)) {
-                            const std::uint32_t bu = static_cast<std::uint32_t>(b);
-                            const std::uint32_t po = p_base + bu * 40960u;
-                            pv = NT ? fast_cb::loadBufSlc4(r_p, po) : fast_cb::loadBufL1D4(r_p, po);
-                            sv = fast_cb::loadBufL1D16(r_s, s_base + bu * 5120u);
-                        };
-                        float a = 0.0f;
-                        auto cs1 = [&](int b, const uint4 &pv, std::uint16_t sv) __attribute__((always_inline)) {
-                            const U8 xq = *reinterpret_cast<SmemU8>(s_q8 + static_cast<std::uint32_t>(b) * 32u);
-                            const U2 xm = *reinterpret_cast<SmemU2>(s_mt + static_cast<std::uint32_t>(b) * 8u);
-                            const float s_lo = __half2float(__ushort_as_half(sv));
-                            std::uint32_t c03020100 = 0x03020100u;
-                            asm("" : "+v"(c03020100));
-                            auto decIQ4 = [&](std::uint32_t w, std::uint32_t &olo, std::uint32_t &ohi) __attribute__((always_inline)) {
-                                constexpr std::uint32_t kL0 = 0xbfad9881u, kL1 = 0xf6eaddcfu;
-                                constexpr std::uint32_t kL2 = 0x26190d01u, kL3 = 0x71594535u;
-                                const std::uint32_t li = w & 0x07070707u;
-                                const std::uint32_t lp0 = __builtin_amdgcn_perm(kL1, kL0, li);
-                                const std::uint32_t lp1 = __builtin_amdgcn_perm(kL3, kL2, li);
-                                std::uint32_t lsel;
-                                __asm__("v_bfi_b32 %0, %1, %2, %3" : "=v"(lsel) : "s"(0x04040404u), "v"(w >> 1u), "v"(c03020100));
-                                olo = __builtin_amdgcn_perm(lp1, lp0, lsel);
-                                const std::uint32_t hw = w >> 4u;
-                                const std::uint32_t hi = hw & 0x07070707u;
-                                const std::uint32_t hp0 = __builtin_amdgcn_perm(kL1, kL0, hi);
-                                const std::uint32_t hp1 = __builtin_amdgcn_perm(kL3, kL2, hi);
-                                std::uint32_t hsel;
-                                __asm__("v_bfi_b32 %0, %1, %2, %3" : "=v"(hsel) : "s"(0x04040404u), "v"(hw >> 1u), "v"(c03020100));
-                                ohi = __builtin_amdgcn_perm(hp1, hp0, hsel);
-                            };
-                            std::uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, w4 = 0u, w5 = 0u, w6 = 0u, w7 = 0u;
-                            decIQ4(pv.x, w0, w4); decIQ4(pv.y, w1, w5); decIQ4(pv.z, w2, w6); decIQ4(pv.w, w3, w7);
-                            int dv = prefixSignedDot4SV(xq[0], w0, 0);
-                            dv = prefixSignedDot4SV(xq[1], w1, dv);
-                            dv = prefixSignedDot4SV(xq[2], w2, dv);
-                            dv = prefixSignedDot4SV(xq[3], w3, dv);
-                            dv = prefixSignedDot4SV(xq[4], w4, dv);
-                            dv = prefixSignedDot4SV(xq[5], w5, dv);
-                            dv = prefixSignedDot4SV(xq[6], w6, dv);
-                            dv = prefixSignedDot4SV(xq[7], w7, dv);
-                            a = device_fp32_contract::add(
-                                a, device_native_quantised_contract::singleScaleBlock(dv, s_lo, __uint_as_float(xm[0])));
-                        };
-                        uint4 p0{}, p1{}, p2{};
-                        std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
-                        ldB(0, p0, s0); ldB(1, p1, s1); ldB(2, p2, s2);
-                        cs1(0, p0, s0); ldB(3, p0, s0);
-                        cs1(1, p1, s1); ldB(4, p1, s1);
-                        cs1(2, p2, s2); cs1(3, p0, s0); cs1(4, p1, s1);
-                        store_fn(0, col, a);
-                        return true;
-                    }
-                    else
-                    {
-                        const std::uint32_t p_base = cu * 8u;
-                        auto ldB = [&](int b, uint2 &pv, std::uint16_t &sv) __attribute__((always_inline)) {
-                            const std::uint32_t bu = static_cast<std::uint32_t>(b);
-                            const std::uint32_t po = p_base + bu * 20480u;
-                            pv = NT ? fast_cb::loadBufSlc2(r_p, po) : fast_cb::loadBufL1D2(r_p, po);
-                            sv = fast_cb::loadBufL1D16(r_s, s_base + bu * 5120u);
-                        };
-                        float a = 0.0f;
-                        auto cs1 = [&](int b, const uint2 &pv, std::uint16_t sv) __attribute__((always_inline)) {
-                            const U8 xq = *reinterpret_cast<SmemU8>(s_q8 + static_cast<std::uint32_t>(b) * 32u);
-                            const U2 xm = *reinterpret_cast<SmemU2>(s_mt + static_cast<std::uint32_t>(b) * 8u);
-                            const float s_lo = __half2float(__ushort_as_half(sv));
-                            std::int32_t w0, w1, w2, w3, w4, w5, w6, w7;
-                            fast_cb::fastDecodeQ2_0Word(pv.x, w0, w1, w2, w3);
-                            fast_cb::fastDecodeQ2_0Word(pv.y, w4, w5, w6, w7);
-                            int dv = prefixSignedDot4SV(xq[0], static_cast<std::uint32_t>(w0), 0);
-                            dv = prefixSignedDot4SV(xq[1], static_cast<std::uint32_t>(w1), dv);
-                            dv = prefixSignedDot4SV(xq[2], static_cast<std::uint32_t>(w2), dv);
-                            dv = prefixSignedDot4SV(xq[3], static_cast<std::uint32_t>(w3), dv);
-                            dv = prefixSignedDot4SV(xq[4], static_cast<std::uint32_t>(w4), dv);
-                            dv = prefixSignedDot4SV(xq[5], static_cast<std::uint32_t>(w5), dv);
-                            dv = prefixSignedDot4SV(xq[6], static_cast<std::uint32_t>(w6), dv);
-                            dv = prefixSignedDot4SV(xq[7], static_cast<std::uint32_t>(w7), dv);
-                            a = device_fp32_contract::add(
-                                a, device_native_quantised_contract::singleScaleBlock(dv, s_lo, __uint_as_float(xm[0])));
-                        };
-                        uint2 p0{}, p1{}, p2{};
-                        std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
-                        ldB(0, p0, s0); ldB(1, p1, s1); ldB(2, p2, s2);
-                        cs1(0, p0, s0); ldB(3, p0, s0);
-                        cs1(1, p1, s1); ldB(4, p1, s1);
-                        cs1(2, p2, s2); cs1(3, p0, s0); cs1(4, p1, s1);
-                        store_fn(0, col, a);
                         return true;
                     }
                 }
@@ -6379,7 +6233,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             }
         }
-        gridBarrier1024<true>(sc.hc.bar, grid_size, barrier_phase, true);
+        // Invalidate scalar K$ (`s_dcache_inv`) at Bar5 ONLY when Phase 6 `tryDirectDownScalarK2560`
+        // actually issues `s_load` on `routed_q8`/`routed_meta` (`RoutedDnCB == 7 || RoutedDnCB == 19`).
+        gridBarrier1024<(RoutedDnCB == 7 || RoutedDnCB == 19)>(sc.hc.bar, grid_size, barrier_phase, true);
 
         // =====================================================================
         // Phase 6: Zero-Atomic 4-Wave Sub-CTA Serpentine Wave64 Direct Down!
