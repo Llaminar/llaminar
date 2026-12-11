@@ -733,8 +733,9 @@ __device__ inline std::uint32_t roundedSparsePair(float lo, float hi)
  * already-updated native extent exactly; only the standalone adapter accepts
  * an externally padded grid. Each row consumes only its visible key span.
  * Counted prefill publishes P once as three exact BF16 planes and loads V
- * pairs from the same key tile with a warp matrix transpose. Neither changes
- * MMA order, visibility, shared lifetimes, or the two joins in each step.
+ * pairs with a warp matrix transpose. The predecoded member retains one
+ * skewed CTA tile through both QK and PV while the two upcoming slots fill.
+ * These storage choices do not change MMA order, visibility or the online recurrence.
  */
 template<bool NativeLive = false, class AttentionArgs = SparseAttentionArgs>
 __global__ __launch_bounds__(kThreads, NativeLive ? kCountedSparseMinBlocksPerSM : 1)
@@ -808,7 +809,10 @@ void sparseAttentionKernel(AttentionArgs a)
     const bool sliceActive = slice0 < dim; // warp-uniform
     const int activeWarps = (dim + kAttentionSliceDims - 1) / kAttentionSliceDims;
 
-    __shared__ __align__(16) std::uint16_t keys[kWarps][kAttentionKeyTile][kAttentionKeyStride];
+    // Decoded QK and PV read the same gathered record; only packed members
+    // need the additional warp-local matrix that decode materializes.
+    __shared__ __align__(16) std::uint16_t keys[predecoded ? 1 : kWarps]
+        [predecoded ? 1 : kAttentionKeyTile][predecoded ? 1 : kAttentionKeyStride];
     __shared__ __align__(16) float partial[kWarps][kAttentionHeadTile][kAttentionScoreStride];
     struct SplitProbabilityTile { std::uint16_t term[kAttentionSplitTerms][kAttentionHeadTile][kAttentionScoreStride]; };
     struct FloatProbabilityTile { float value[kAttentionHeadTile][kAttentionScoreStride]; };
@@ -890,18 +894,17 @@ void sparseAttentionKernel(AttentionArgs a)
         for (int i = 0; i < 4; ++i) o[nt][i] = 0.0f;
 
     std::uint8_t *packed = nullptr;
-    const auto stagedRowBytes = [&] {
-        if constexpr (predecoded) return static_cast<int>(a.layout.rowBytes());
-        else return static_cast<int>(entryBytes);
-    }();
+    const int stagedRowBytes = predecoded ? static_cast<int>(decodedSparseTileStrideBytes(dim)) : static_cast<int>(entryBytes);
+    const auto operandBytes = predecoded ? decodedSparseTileOperandBytes(dim) : 0u;
     const int bankBytes = kAttentionKeyTile * stagedRowBytes;
+    unsigned slot = 0u; // Decoded only: tile t reads t mod 3 through the last PV reader.
     const std::uint8_t *rowRaw = nullptr;
     const std::int32_t *rowSelected = nullptr;
     int visibleCompressed = 0;
     if constexpr (predecoded)
     {
         if (rawFirst < publishedRawFirst || rawCount <= 0 || rawFirst + rawCount - 1 >= start + live) invalidDeviceState();
-        rowRaw = publishedRaw + std::size_t(rawFirst - publishedRawFirst) * stagedRowBytes;
+        rowRaw = publishedRaw + std::size_t(rawFirst - publishedRawFirst) * a.layout.rowBytes();
         if (a.access == CompressedAccess::Selected) rowSelected = a.selected + std::size_t(r) * a.topK;
         visibleCompressed = (pos + 1) / a.ratio;
     }
@@ -912,8 +915,10 @@ void sparseAttentionKernel(AttentionArgs a)
         if constexpr (predecoded)
         {
             const auto *const image = reinterpret_cast<const std::uint8_t *>(a.decoded);
-            stageDecodedSparseRecords(image, rowRaw, rowSelected, packed, stagedRowBytes, 0, rawCount, total, visibleCompressed);
-            stageDecodedSparseRecords(image, rowRaw, rowSelected, packed + bankBytes, stagedRowBytes, kAttentionKeyTile, rawCount, total, visibleCompressed);
+            stageDecodedSparseTile(image, rowRaw, rowSelected, packed, a.layout.rowBytes(), operandBytes,
+                stagedRowBytes, 0, rawCount, total, visibleCompressed);
+            stageDecodedSparseTile(image, rowRaw, rowSelected, packed + bankBytes, a.layout.rowBytes(), operandBytes,
+                stagedRowBytes, kAttentionKeyTile, rawCount, total, visibleCompressed);
         }
         else
         {
@@ -928,7 +933,8 @@ void sparseAttentionKernel(AttentionArgs a)
         {
             // Every copy owner waits for the older of two groups before the
             // CTA publishes the complete tile to its eight slice readers.
-            if (k0 & kAttentionKeyTile) current += bankBytes;
+            if constexpr (predecoded) current += slot * bankBytes;
+            else if (k0 & kAttentionKeyTile) current += bankBytes;
             asm volatile("cp.async.wait_group 1;" ::: "memory");
             __syncthreads();
         }
@@ -962,20 +968,14 @@ void sparseAttentionKernel(AttentionArgs a)
         }
         // (1) Decode this warp's slice of the 16 keys; absent keys are zero so
         // P V never multiplies a stale value by a zero probability.
-        if constexpr (!NativeLive) __syncwarp();
-        if (sliceActive)
+        if constexpr (!predecoded && !NativeLive) __syncwarp();
+        if constexpr (!predecoded) if (sliceActive)
         {
             for (int jj = 0; jj < kAttentionKeyTile; ++jj)
             {
                 const int d = slice0 + 2 * lane;
                 std::uint32_t pair = 0u;
-                if constexpr (predecoded)
-                {
-                    const int valid = __shfl_sync(0xffffffffu, kind, jj);
-                    if (valid && d < dim)
-                        pair = *reinterpret_cast<const std::uint32_t *>(current + jj * stagedRowBytes + 2 * d);
-                }
-                else if constexpr (draftBlock)
+                if constexpr (draftBlock)
                 {
                     // A fixed physical-order draft tile has no gather map. Each
                     // warp can address the same key directly, avoiding target's
@@ -1056,7 +1056,7 @@ void sparseAttentionKernel(AttentionArgs a)
                 reinterpret_cast<std::uint32_t *>(keys[warp][jj])[lane] = pair;
             }
         }
-        __syncwarp();
+        if constexpr (!predecoded) __syncwarp();
         // (2) Partial scores of this warp's slice: S_w[16 heads][16 keys].
         float s[kAttentionKeyTile / 8][4];
 #pragma unroll
@@ -1066,7 +1066,11 @@ void sparseAttentionKernel(AttentionArgs a)
             for (int i = 0; i < 4; ++i) s[nt][i] = 0.0f;
             if (sliceActive)
             {
-                const auto *row = reinterpret_cast<const std::uint32_t *>(keys[warp][nt * 8 + g]);
+                const auto *row = [&] {
+                    if constexpr (predecoded)
+                        return reinterpret_cast<const std::uint32_t *>(current + (nt * 8 + g) * stagedRowBytes + 2 * slice0);
+                    else return reinterpret_cast<const std::uint32_t *>(keys[warp][nt * 8 + g]);
+                }();
 #pragma unroll
                 for (int ks = 0; ks < kSteps; ++ks)
                 {
@@ -1113,14 +1117,18 @@ void sparseAttentionKernel(AttentionArgs a)
             m = mNew;
             if constexpr (NativeLive)
             {
-                // The score join has retired every read of this compact bank.
-                // Fill it for tile t+2 before PV uses the decoded t payload;
-                // the other bank supplies t+1. Retain the original K16 order.
                 const int ahead = total - k0 > 2 * kAttentionKeyTile ? k0 + 2 * kAttentionKeyTile : total;
                 if constexpr (predecoded)
-                    stageDecodedSparseRecords(reinterpret_cast<const std::uint8_t *>(a.decoded), rowRaw, rowSelected,
-                        current, stagedRowBytes, ahead, rawCount, total, visibleCompressed);
+                {
+                    // The loop's first CTA join retired the previous PV tile.
+                    // t+2 consumes that free slot, never the active QK/PV tile.
+                    const unsigned freeSlot = slot == 0u ? kDecodedSparseTileBanks - 1u : slot - 1u;
+                    stageDecodedSparseTile(reinterpret_cast<const std::uint8_t *>(a.decoded), rowRaw, rowSelected,
+                        packed + freeSlot * bankBytes, a.layout.rowBytes(), operandBytes, stagedRowBytes,
+                        ahead, rawCount, total, visibleCompressed);
+                }
                 else
+                    // The score join retired the compact bank; PV uses keys.
                     stageCountedSparseRecords(a, current, r, ahead, rawFirst, rawCount, start, total, entryBytes);
                 // The scalar half of the same Q encoder. Only the P operand
                 // seen by PV is rounded; rowSum keeps the original FP32 p.
@@ -1178,8 +1186,12 @@ void sparseAttentionKernel(AttentionArgs a)
                     // Two adjacent 8-key matrices supply V's low/high K8.
                     // The transpose gives column g and adjacent keys 2t and
                     // 2t+1 in precisely the original packed B registers.
-                    const auto address = static_cast<std::uint32_t>(
-                        __cvta_generic_to_shared(&keys[warp][lane & 15][nt * 8]));
+                    const auto address = [&] {
+                        if constexpr (predecoded)
+                            return static_cast<std::uint32_t>(__cvta_generic_to_shared(
+                                current + (lane & 15) * stagedRowBytes + 2 * (slice0 + nt * 8)));
+                        else return static_cast<std::uint32_t>(__cvta_generic_to_shared(&keys[warp][lane & 15][nt * 8]));
+                    }();
                     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];"
                         : "=r"(b0), "=r"(b1) : "r"(address));
                 }
@@ -1195,6 +1207,7 @@ void sparseAttentionKernel(AttentionArgs a)
                 for (int k = 0; k < kAttentionSplitTerms; ++k) mmaBF16(o[nt], pf[k], b0, b1);
             }
         }
+        if constexpr (predecoded) slot = slot + 1u == kDecodedSparseTileBanks ? 0u : slot + 1u;
     }
     __syncthreads();
     if (sj == 0) rowScale[si] = l;
@@ -1228,7 +1241,7 @@ void sparseAttentionKernel(AttentionArgs a)
     }
     if constexpr (predecoded)
     {
-        // Quiesce both async slots and every denominator reader before the
+        // Quiesce all async slots and every denominator reader before the
         // next logical owner reuses the CTA's shared operand image.
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();

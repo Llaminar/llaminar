@@ -30,11 +30,16 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPDecodedKVReplay)
     // per CTA, not a test kernel or altered graph launch geometry.
     const auto reservedSMs = sm - std::min(sm - 1u, 8u);
     const auto reserve = llaminar2::NativeCoResidencyReservation::reserveProcessors(reservedSMs);
-    for (const int ratio : {4, 128})
+    // 82 channels force a separate CTA padding lifetime: the operand image
+    // is 88 words/row, while the second active warp reads a complete slice
+    // through column 127. The unused columns must be zero on every dirty replay.
+    const std::array cases{std::pair{4,PackedKVEntryFormat{512,64}},
+        std::pair{128,PackedKVEntryFormat{126,62}}, std::pair{128,PackedKVEntryFormat{82,18}}};
+    for (const auto &[ratio,format] : cases)
     {
         SCOPED_TRACE(ratio);
+        SCOPED_TRACE(format.headDim);
         const int heads = ratio == 4 ? 33 : 17;
-        const PackedKVEntryFormat format = ratio == 4 ? PackedKVEntryFormat{512,64} : PackedKVEntryFormat{126,62};
         const int dim = format.headDim;
         const auto pack = [&](int n, unsigned seed) {
             const auto v = randomVector(std::size_t(n) * dim, seed, 0.125f);
@@ -151,7 +156,10 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPDecodedKVReplay)
         cudaKernelNodeParams params{};
         CUDA_OK(cudaGraphKernelNodeGetParams(candidate,&params));
         ASSERT_EQ(params.blockDim.x,256u);
-        ASSERT_EQ(params.sharedMemBytes,32u*layout.rowBytes());
+        // Three K16 slots; each row rounds to whole 64-channel slices
+        // plus one 16-byte skew. Arena rowBytes still pads to only eight.
+        const unsigned tileWords = ((static_cast<unsigned>(dim) + 63u) / 64u) * 64u;
+        ASSERT_EQ(params.sharedMemBytes,3u * 16u * (2u * tileWords + 16u));
         cudaKernelNodeAttrValue cooperative{};
         CUDA_OK(cudaGraphKernelNodeGetAttribute(candidate,cudaKernelNodeAttributeCooperative,&cooperative));
         ASSERT_EQ(cooperative.cooperative,1);

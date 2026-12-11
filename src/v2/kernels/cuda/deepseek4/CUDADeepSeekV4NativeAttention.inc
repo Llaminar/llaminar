@@ -340,7 +340,7 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
                 throw std::invalid_argument("DeepSeek-V4 decoded KV bank lost its compiled stride, pool, or capture capacity");
             const auto *const entry = reinterpret_cast<const void *>(backend::sparseAttentionKernel<true, backend::CountedPredecodedSparseArgs>);
             p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
-                2u * backend::kAttentionKeyTile * layout.rowBytes(), generation, NativeResidentLaunchPolicy::Cooperative, reserve));
+                backend::decodedSparseTilesSharedBytes(a.format.headDim), generation, NativeResidentLaunchPolicy::Cooperative, reserve));
             if (p.countedSparse->resources().blocks_per_processor < backend::kHopperCountedSparseMinBlocksPerSM)
                 throw std::invalid_argument("DeepSeek-V4 decoded KV sparse kernel fell below its required loaded residency");
             p.rows.decodedRatio = static_cast<unsigned>(a.ratio);

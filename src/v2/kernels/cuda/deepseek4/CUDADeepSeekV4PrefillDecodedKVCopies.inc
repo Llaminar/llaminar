@@ -66,29 +66,63 @@ __device__ __forceinline__ void decodeSparseOperands(const CountedPredecodedSpar
     }
 }
 
-/** @brief D3's two async banks with exact operand rows; masked slots issue no copy. */
-__device__ __forceinline__ void stageDecodedSparseRecords(const std::uint8_t *compressed, const std::uint8_t *raw,
-    const std::int32_t *selected, std::uint8_t *bank, unsigned rowBytes, int tile, int rawCount, int total, int visible)
+/// Two in-flight copies plus the tile retained across QK, softmax, and PV.
+inline constexpr unsigned kDecodedSparseTileBanks = 3;
+
+/** @brief Round only the CTA operand width to a full warp-owned slice. */
+__host__ __device__ constexpr unsigned decodedSparseTileOperandBytes(unsigned dim)
+{
+    return ((dim + kAttentionSliceDims - 1u) / kAttentionSliceDims) * kAttentionSliceDims * 2u;
+}
+
+/** @brief A 16-byte row skew rotates eight consecutive ldmatrix rows over all bank groups. */
+__host__ __device__ constexpr unsigned decodedSparseTileStrideBytes(unsigned dim)
+{
+    return decodedSparseTileOperandBytes(dim) + 16u;
+}
+
+/** @brief Cold launch quote for CTA tiles only; the physical operand image is unchanged. */
+constexpr unsigned decodedSparseTilesSharedBytes(unsigned dim)
+{
+    return kDecodedSparseTileBanks * kAttentionKeyTile * decodedSparseTileStrideBytes(dim);
+}
+
+/** @brief Gather one K16 tile in original raw/selected order, zero-filling inactive operands.
+ *
+ * QK and PV both consume this tile. The padding within the final active warp
+ * slice and masked key rows must be positive BF16 zero even on dirty reuse.
+ * Skip completely absent tiles, keeping only the empty group for wait-group
+ * ordering. The stride skew itself is unreachable by either consumer.
+ */
+__device__ __forceinline__ void stageDecodedSparseTile(const std::uint8_t *compressed, const std::uint8_t *raw,
+    const std::int32_t *selected, std::uint8_t *bank, unsigned sourceBytes, unsigned operandBytes,
+    unsigned tileStride, int tile, int rawCount, int total, int visible)
 {
     constexpr int kRecordLanes = kThreads / kAttentionKeyTile;
-    const int key = static_cast<int>(threadIdx.x) / kRecordLanes;
-    if (key < total - tile)
+    if (tile < total)
     {
-        const int index = tile + key;
-        const std::uint8_t *source;
-        if (index < rawCount) source = raw + std::size_t(index) * rowBytes;
-        else
+        const int key = static_cast<int>(threadIdx.x) / kRecordLanes;
+        const std::uint8_t *source = nullptr;
+        if (key < total - tile)
         {
-            const int position = index - rawCount;
-            const int id = selected ? selected[position] : position;
-            if (id >= visible) invalidDeviceState();
-            source = id >= 0 ? compressed + std::size_t(id) * rowBytes : nullptr;
+            const int index = tile + key;
+            if (index < rawCount) source = raw + std::size_t(index) * sourceBytes;
+            else
+            {
+                const int position = index - rawCount;
+                const int id = selected ? selected[position] : position;
+                if (id >= visible) invalidDeviceState();
+                if (id >= 0) source = compressed + std::size_t(id) * sourceBytes;
+            }
         }
-        if (source)
+        const auto dst = static_cast<unsigned>(__cvta_generic_to_shared(bank + key * tileStride));
+        for (unsigned offset = 16u * (threadIdx.x % kRecordLanes); offset < operandBytes; offset += 16u * kRecordLanes)
         {
-            const auto dst = static_cast<unsigned>(__cvta_generic_to_shared(bank + key * rowBytes));
-            for (unsigned offset = 16u * (threadIdx.x % kRecordLanes); offset < rowBytes; offset += 16u * kRecordLanes)
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(dst + offset), "l"(source + offset) : "memory");
+            const bool copy = source && offset < sourceBytes;
+            const auto *const from = copy ? source + offset : compressed;
+            const unsigned bytes = copy ? 16u : 0u;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+                :: "r"(dst + offset), "l"(from), "r"(bytes) : "memory");
         }
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
