@@ -7,6 +7,7 @@
 
 #include "DeviceSampler.h"
 #include "IInferenceRunner.h"
+#include "../../sampling/DistributedStochasticSampler.h"
 #include "../../../backends/BackendManager.h"
 #include "../../../kernels/common/SamplingMath.h"
 #include "../../../kernels/cpu/sampling/CPUSamplerPrimitives.h"
@@ -625,6 +626,149 @@ namespace llaminar2
         }
 
         return selected;
+    }
+
+    int DeviceSampler::sampleFullSupportFromLocalInfos(
+        const std::vector<LogitsLocalInfo> &infos,
+        const SamplingParams &params,
+        float threshold,
+        int row,
+        float min_p,
+        DistributedSampleResult *out_result)
+    {
+        if (infos.empty() || row < 0)
+            return -1;
+
+        std::vector<DistributedLogitShardView> shards;
+        shards.reserve(infos.size());
+        size_t col_offset = 0;
+        const bool use_explicit_vocab_offsets = hasExplicitVocabOffsets(infos);
+
+        for (const auto &info : infos)
+        {
+            if (!info || info.vocab_local == 0 || !info.tensor)
+                return -1;
+            if (info.device.has_value() && info.device->is_gpu())
+                return -1;
+            const auto &shape = info.tensor->shape();
+            if (shape.empty())
+                return -1;
+            const size_t rows = shape.size() >= 2 ? shape[0] : 1;
+            const size_t cols = info.vocab_local;
+            const size_t row_stride = logitsRowStride(info);
+            if (cols == 0 || row_stride < cols || static_cast<size_t>(row) >= rows ||
+                cols > static_cast<size_t>(std::numeric_limits<int>::max()))
+            {
+                return -1;
+            }
+            const float *data = info.tensor->fp32_data();
+            if (!data)
+                return -1;
+
+            const size_t global_offset =
+                resolveShardVocabOffset(info, col_offset, use_explicit_vocab_offsets);
+            DistributedLogitShardView view{};
+            view.logits = data + static_cast<size_t>(row) * row_stride;
+            view.count = static_cast<int>(cols);
+            view.vocab_offset = static_cast<int>(global_offset);
+            shards.push_back(view);
+            col_offset += cols;
+        }
+
+        DistributedSamplingConfig cfg{};
+        cfg.temperature = params.temperature;
+        cfg.top_k = params.top_k;
+        cfg.top_p = params.top_p;
+        cfg.min_p = min_p;
+        cfg.penalties.repetition_penalty = params.repetition_penalty;
+        cfg.penalties.frequency_penalty = params.frequency_penalty;
+        cfg.penalties.presence_penalty = params.presence_penalty;
+
+        const auto res = sampleDistributed(shards, cfg, threshold);
+        if (out_result)
+            *out_result = res;
+        return res.ok ? res.token_id : -1;
+    }
+
+    DistributedRejectionResult DeviceSampler::verifyStochasticMTPRowFromLocalInfos(
+        const std::vector<LogitsLocalInfo> &target_infos,
+        const std::vector<LogitsLocalInfo> &draft_infos,
+        int draft_token_id,
+        const SamplingParams &params,
+        float u_accept,
+        float u_residual,
+        int row,
+        float min_p,
+        const PartitionEnclosure *enclosure,
+        double optional_draft_unnorm_p,
+        double optional_draft_q)
+    {
+        DistributedRejectionResult invalid{};
+        if (target_infos.empty() || row < 0 || draft_token_id < 0)
+            return invalid;
+        if (!draft_infos.empty() && draft_infos.size() != target_infos.size())
+            return invalid;
+
+        auto build_views = [&](const std::vector<LogitsLocalInfo> &infos,
+                               std::vector<DistributedLogitShardView> &out) -> bool
+        {
+            out.clear();
+            out.reserve(infos.size());
+            size_t col_offset = 0;
+            const bool use_explicit_vocab_offsets = hasExplicitVocabOffsets(infos);
+            for (const auto &info : infos)
+            {
+                if (!info || info.vocab_local == 0 || !info.tensor)
+                    return false;
+                if (info.device.has_value() && info.device->is_gpu())
+                    return false;
+                const auto &shape = info.tensor->shape();
+                if (shape.empty())
+                    return false;
+                const size_t rows = shape.size() >= 2 ? shape[0] : 1;
+                const size_t cols = info.vocab_local;
+                const size_t row_stride = logitsRowStride(info);
+                if (cols == 0 || row_stride < cols || static_cast<size_t>(row) >= rows ||
+                    cols > static_cast<size_t>(std::numeric_limits<int>::max()))
+                {
+                    return false;
+                }
+                const float *data = info.tensor->fp32_data();
+                if (!data)
+                    return false;
+                const size_t global_offset =
+                    resolveShardVocabOffset(info, col_offset, use_explicit_vocab_offsets);
+                DistributedLogitShardView view{};
+                view.logits = data + static_cast<size_t>(row) * row_stride;
+                view.count = static_cast<int>(cols);
+                view.vocab_offset = static_cast<int>(global_offset);
+                out.push_back(view);
+                col_offset += cols;
+            }
+            return true;
+        };
+
+        std::vector<DistributedLogitShardView> target_shards;
+        if (!build_views(target_infos, target_shards))
+            return invalid;
+
+        std::vector<DistributedLogitShardView> draft_shards;
+        if (!draft_infos.empty() && !build_views(draft_infos, draft_shards))
+            return invalid;
+
+        DistributedSamplingConfig cfg{};
+        cfg.temperature = params.temperature;
+        cfg.top_k = params.top_k;
+        cfg.top_p = params.top_p;
+        cfg.min_p = min_p;
+        cfg.penalties.repetition_penalty = params.repetition_penalty;
+        cfg.penalties.frequency_penalty = params.frequency_penalty;
+        cfg.penalties.presence_penalty = params.presence_penalty;
+
+        return verifyDistributedStochasticMTPRow(
+            target_shards, draft_shards, cfg, draft_token_id,
+            u_accept, u_residual, enclosure,
+            optional_draft_unnorm_p, optional_draft_q);
     }
 
 } // namespace llaminar2

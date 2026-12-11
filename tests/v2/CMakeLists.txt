@@ -17619,6 +17619,20 @@ add_v2_test(V2_Unit_MTPPromptSuffixAutomaton
     LABELS "V2;Unit;DeviceFree;MTP;Utility"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+
+# Test: Wave-3 H-5 (Track 14A + 11/14B) Zero-AllGather Exact Distributed Stochastic Sampler (device-free)
+add_executable(v2_test_distributed_stochastic_sampler
+    unit/sampling/Test__DistributedStochasticSampler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/sampling/DistributedStochasticSampler.cpp)
+target_include_directories(v2_test_distributed_stochastic_sampler PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_distributed_stochastic_sampler PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_distributed_stochastic_sampler PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_DistributedStochasticSampler
+    COMMAND $<TARGET_FILE:v2_test_distributed_stochastic_sampler>
+    LABELS "V2;Unit;DeviceFree;Sampling;MTP;LocalTP;ByteExact;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 add_v2_test(V2_Integration_MTPPromptSuffixAutomaton
     COMMAND $<TARGET_FILE:v2_test_mtp_prompt_suffix_automaton>
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
@@ -26209,6 +26223,68 @@ if(HAVE_CUDA OR HAVE_ROCM)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeAllGather_${native_gather_backend})
         endif()
     endforeach()
+
+    # Wave-3 H-4 (Track 25B): Direct Row-Major PeerPush Vocabulary AllGather
+    add_executable(v2_integration_native_vocabulary_direct_allgather
+        integration/collective/Test__NativeVocabularyDirectAllGather.cpp
+        integration/mpi_gtest_main.cpp)
+    target_link_libraries(v2_integration_native_vocabulary_direct_allgather PRIVATE llaminar2_core GTest::gtest)
+    if(HAVE_CUDA)
+        add_v2_test(V2_Integration_NativeVocabularyDirectAllGather_CUDA2
+            COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
+                --gtest_filter=NativeVocabularyDirectAllGather.CUDA2
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_CUDA2)
+    endif()
+    if(HAVE_ROCM)
+        add_v2_test(V2_Integration_NativeVocabularyDirectAllGather_ROCm2
+            COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
+                --gtest_filter=NativeVocabularyDirectAllGather.ROCm2
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_ROCm2)
+        add_v2_test(V2_Integration_NativeVocabularyDirectAllGather_ROCm4
+            COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
+                --gtest_filter=NativeVocabularyDirectAllGather.ROCm4
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_ROCm4)
+    endif()
+
+    # Wave-3 H-5 (Track 14A + 11/14B): Zero-AllGather Distributed Stochastic Sampler & MTP Rejection
+    add_executable(v2_integration_distributed_stochastic_sampler_gpu
+        integration/sampling/Test__DistributedStochasticSamplerGPU.cpp
+        integration/mpi_gtest_main.cpp)
+    target_link_libraries(v2_integration_distributed_stochastic_sampler_gpu PRIVATE llaminar2_core GTest::gtest)
+    add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_CPUContract
+        COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
+            --gtest_filter=DistributedStochasticSamplerGPU.DeviceSamplerCPUContract
+        LABELS "V2;Integration;ProductionTestPreflight;Sampling;MTP;ByteExact;Regression"
+        MPI_PROCS 1 NO_MPI TIMEOUT 60 NO_MODELS)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_CPUContract)
+    if(HAVE_CUDA)
+        add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_CUDA2
+            COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
+                --gtest_filter=DistributedStochasticSamplerGPU.CUDA2
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;Sampling;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_CUDA2)
+    endif()
+    if(HAVE_ROCM)
+        add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_ROCm2
+            COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
+                --gtest_filter=DistributedStochasticSamplerGPU.ROCm2
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;Sampling;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_ROCm2)
+        add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_ROCm4
+            COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
+                --gtest_filter=DistributedStochasticSamplerGPU.ROCm4
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;Sampling;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_ROCm4)
+    endif()
     add_executable(v2_integration_native_reduce_scatter
         integration/collective/Test__NativeReduceScatter.cpp
         integration/collective/Test__TPAllreduceRequestRows.cpp

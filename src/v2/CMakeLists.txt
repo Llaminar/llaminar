@@ -442,6 +442,8 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDATPRankOrderedReductionKernels.cu # Batch-invariant rank-ordered TP sums
         kernels/cuda/ops/CUDAPeerPushReductionKernels.cu # Register-resident CUDA direct P2P reductions & streaming broadcasts
         kernels/cuda/ops/CUDAPeerPushRowShardedKernels.cu # Row-sharded CUDA PeerPush RS/AG/LastRow for Sequence-Parallel HC
+        kernels/cuda/ops/CUDAVocabDirectAllGatherKernels.cu # Track 25B direct row-major PeerPush vocabulary AllGather
+        kernels/cuda/ops/CUDADistributedStochasticSamplerKernels.cu # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
         kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K + Logit penalty kernels for GPU-side sampling
         kernels/cuda/ops/CUDASamplingSpeculativeKernels.cu # Speculative verify + processed-logit sampling kernels
         kernels/cuda/ops/CUDASamplingGenerationControlKernels.cu # Device generation control, commit boundary, MTP penalties
@@ -855,6 +857,8 @@ if(HAVE_ROCM)
         kernels/rocm/attention/ROCmQwen4ExpBranchConcat.hip
         kernels/rocm/ops/ROCmPeerPushReductionKernels.hip # Lossless small-payload direct peer reduction
         kernels/rocm/ops/ROCmPeerPushRowShardedKernels.hip # Row-sharded ROCm PeerPush RS/AG/LastRow for Sequence-Parallel HC
+        kernels/rocm/ops/ROCmVocabDirectAllGatherKernels.hip # Track 25B direct row-major PeerPush vocabulary AllGather
+        kernels/rocm/ops/ROCmDistributedStochasticSamplerKernels.hip # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
         kernels/rocm/ops/ROCmTPRankOrderedReductionKernels.hip # Batch-invariant rank-ordered TP sums
         # MoE (Mixture of Experts) kernels
         kernels/rocm/moe/ROCmRouterQ8Prefill.hip             # Native gfx1100 exact router tiles
@@ -1977,6 +1981,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/MultiDomainOrchestrator.cpp
     execution/local_execution/orchestrators/LogitsGatherer.cpp
     execution/local_execution/orchestrators/DeviceSampler.cpp
+    execution/sampling/DistributedStochasticSampler.cpp
     execution/local_execution/orchestrators/RankOrchestrator.cpp
     execution/local_execution/orchestrators/RankOrchestratorForward.cpp
     execution/local_execution/orchestrators/RankOrchestratorMTP.cpp

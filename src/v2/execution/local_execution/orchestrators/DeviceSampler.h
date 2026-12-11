@@ -21,7 +21,10 @@ namespace llaminar2
 {
 
     class IInferenceRunner;
+    struct DistributedRejectionResult;
+    struct DistributedSampleResult;
     struct LogitsLocalInfo;
+    struct PartitionEnclosure;
     struct SamplingParams;
 
     /**
@@ -137,6 +140,44 @@ namespace llaminar2
             float threshold,
             int row,
             const ShardTopKSelector &shard_topk_selector);
+
+        /**
+         * @brief Zero-AllGather exact full-support (`top_k <= 0` or arbitrary `top_k > 0`)
+         *        distributed sampling across CPU-accessible local logits shards (Track 14A).
+         *
+         * Supports arbitrary `top_k` (including `top_k <= 0` full-vocabulary support and
+         * `top_k > 256`), exact shifted-log `min_p`, and exact `top_p` nucleus sampling
+         * with commutative `2^-44` fixed-point lattice mass and exact global-ID tie
+         * resolution. Never performs silent GPU D2H transfers; returns -1 for GPU-resident
+         * views (which use the captured GPU PeerPush kernels in `DistributedStochasticSamplerGPU.h`).
+         */
+        static int sampleFullSupportFromLocalInfos(
+            const std::vector<LogitsLocalInfo> &infos,
+            const SamplingParams &params,
+            float threshold,
+            int row = 0,
+            float min_p = 0.0f,
+            DistributedSampleResult *out_result = nullptr);
+
+        /**
+         * @brief Zero-AllGather exact distributed stochastic MTP rejection & residual
+         *        resampling across sharded target (and optional aligned draft) logits
+         *        (Track 14A + optional Track 11/14B partition-enclosure early accept).
+         *
+         * Returns `ok == false` with `token_id == -1` on invalid or GPU-only views.
+         */
+        static DistributedRejectionResult verifyStochasticMTPRowFromLocalInfos(
+            const std::vector<LogitsLocalInfo> &target_infos,
+            const std::vector<LogitsLocalInfo> &draft_infos,
+            int draft_token_id,
+            const SamplingParams &params,
+            float u_accept,
+            float u_residual,
+            int row = 0,
+            float min_p = 0.0f,
+            const PartitionEnclosure *enclosure = nullptr,
+            double optional_draft_unnorm_p = 0.0,
+            double optional_draft_q = 0.0);
     };
 
 } // namespace llaminar2

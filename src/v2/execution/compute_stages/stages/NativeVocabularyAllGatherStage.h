@@ -33,6 +33,14 @@ namespace llaminar2
             ShardArgmaxPairs, ///< Transport only `[live_rows, 2]` `(val, global_id)` pairs into disjoint rank-major slice.
         };
 
+        /** @brief Row-major full-vocabulary placement strategy (Track 25B direct PeerPush vs rank-major transpose). */
+        enum class PlacementMode : std::uint8_t
+        {
+            Auto,               ///< Use DirectPeerPush when local PeerPush binding is admitted; else rank-major transpose.
+            DirectPeerPush,     ///< Require direct 2D-tiled row-major PeerPush placement with zero workspace (hard error if unavailable).
+            RankMajorTranspose, ///< Explicit rank-major allgather + column-shard transpose (benchmark/non-P2P baseline).
+        };
+
         /** @brief 64-byte-aligned FP32 element offset in `full_logits` where gathered rank-major pairs begin. */
         static constexpr std::size_t shardArgmaxGatherOffsetFloats(int row_capacity) noexcept
         {
@@ -54,6 +62,7 @@ namespace llaminar2
             BufferId input_id = BufferId::LOGITS_LOCAL;
             BufferId output_id = BufferId::LOGITS;
             PayloadMode payload_mode = PayloadMode::FullVocabulary;
+            PlacementMode placement_mode = PlacementMode::Auto;
             std::string stage_name;
             unsigned long long *payload_bytes = nullptr; ///< Optional device-owned transport evidence.
         };

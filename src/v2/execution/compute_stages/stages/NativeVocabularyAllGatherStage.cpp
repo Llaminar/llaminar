@@ -10,6 +10,7 @@
  */
 #include "NativeVocabularyAllGatherStage.h"
 #include "collective/ILocalTPContext.h"
+#include "collective/VocabDirectAllGather.h"
 #include "collective/VocabularyGatherWorkspaceContract.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "kernels/common/ColumnShardAssemblyKernels.h"
@@ -126,6 +127,77 @@ namespace llaminar2
                     {"live_rows", params_.rows.countOwner() ? "device" : "fixed"}});
             return true;
         }
+        PeerPushBinding direct_binding{};
+        const bool direct_requested =
+            params_.placement_mode != PlacementMode::RankMajorTranspose;
+        const bool direct_ready =
+            direct_requested &&
+            params_.tp_ctx->exportPeerPushBinding(params_.participant, direct_binding) &&
+            canUseVocabDirectAllGather(direct_binding,
+                static_cast<std::size_t>(params_.rows.capacity()),
+                static_cast<std::size_t>(params_.local_vocabulary),
+                params_.device_id.is_rocm());
+        if (params_.placement_mode == PlacementMode::DirectPeerPush && !direct_ready)
+        {
+            params_.tp_ctx->requestAbort();
+            return false;
+        }
+        if (direct_ready)
+        {
+            if (!params_.rows.countOwner() && params_.payload_bytes)
+            {
+                params_.tp_ctx->requestAbort();
+                return false;
+            }
+            KERNEL_PROFILE_SCOPE(KernelType::ALLGATHER);
+            bool direct_ok = false;
+#ifdef HAVE_CUDA
+            if (params_.device_id.is_cuda())
+            {
+                direct_ok = launchCUDAVocabDirectAllGatherFP32(
+                    direct_binding,
+                    static_cast<const float *>(params_.local_logits->gpu_data_ptr()),
+                    output,
+                    params_.rows.countOwner(),
+                    static_cast<std::size_t>(params_.rows.capacity()),
+                    static_cast<std::size_t>(params_.local_vocabulary),
+                    params_.payload_bytes,
+                    params_.device_id.gpu_ordinal(),
+                    execution.nativeStream());
+            }
+#endif
+#ifdef HAVE_ROCM
+            if (params_.device_id.is_rocm())
+            {
+                direct_ok = launchROCmVocabDirectAllGatherFP32(
+                    direct_binding,
+                    static_cast<const float *>(params_.local_logits->gpu_data_ptr()),
+                    output,
+                    params_.rows.countOwner(),
+                    static_cast<std::size_t>(params_.rows.capacity()),
+                    static_cast<std::size_t>(params_.local_vocabulary),
+                    params_.payload_bytes,
+                    params_.device_id.gpu_ordinal(),
+                    execution.nativeStream());
+            }
+#endif
+            if (!direct_ok)
+            {
+                params_.tp_ctx->requestAbort();
+                return false;
+            }
+            execution.publish(params_.full_logits);
+            PerfStatsCollector::addCounter("collective", "native_vocabulary_allgather_graph_nodes", 1.0, "capture",
+                params_.device_id.toString(), {{"rows_capacity", std::to_string(params_.rows.capacity())},
+                    {"vocabulary", std::to_string(params_.vocabulary)},
+                    {"live_rows", params_.rows.countOwner() ? "device" : "fixed"},
+                    {"placement", "direct_row_major"}});
+            PerfStatsCollector::addCounter("collective", "native_vocabulary_direct_allgather_graph_nodes", 1.0, "capture",
+                params_.device_id.toString(), {{"rows_capacity", std::to_string(params_.rows.capacity())},
+                    {"vocabulary", std::to_string(params_.vocabulary)},
+                    {"live_rows", params_.rows.countOwner() ? "device" : "fixed"}});
+            return true;
+        }
         const auto full_bytes = rows_.bankElements() * members_.size() * sizeof(float);
         auto *rank_major = output;
         if (params_.rows.physicalRows() > 1)
@@ -223,7 +295,8 @@ namespace llaminar2
     {
         if (m <= 0)
             throw std::invalid_argument("Native vocabulary workspace preview needs positive operation rows");
-        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs ||
+            params_.placement_mode == PlacementMode::DirectPeerPush)
             return {};
         // Serial decode may publish the shared bank before the larger retained
         // verifier exists. Price its declared M now; execution keeps frozen rows.
