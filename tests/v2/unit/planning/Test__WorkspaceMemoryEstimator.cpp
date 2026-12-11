@@ -1600,10 +1600,13 @@ TEST(Test__WorkspaceMemoryEstimator,
         graphGeometry(DeviceId::cuda(0), /*local_d_ff=*/512,
                       /*total_shards=*/2));
 
+    // The historical family receipt included a redirect for eight 4096 x 8192
+    // FP32 projections. This device-owned output family does not use it.
     constexpr size_t kObservedExactFamilyBytes = 4232756740ULL;
-    EXPECT_GE(bytes, kObservedExactFamilyBytes)
+    constexpr size_t kRetiredRedirectBytes = 8ULL * 4096 * 8192 * sizeof(float);
+    EXPECT_GE(bytes, kObservedExactFamilyBytes - kRetiredRedirectBytes)
         << "The 122B TP2 preflight must cover CUDA FA2 context summaries, "
-           "the eight-way floating projection redirect, and the existing MoE/GDN family.";
+           "floating projection pointer/BLAS scratch, and the existing MoE/GDN family.";
 }
 
 TEST(Test__WorkspaceMemoryEstimator,
@@ -2000,7 +2003,7 @@ TEST(Test__WorkspaceMemoryEstimator,
 }
 
 TEST(Test__WorkspaceMemoryEstimator,
-     CUDAFloatingProjectionRedirectUsesLocalOutputShard)
+     CUDADeviceOwnedFloatingProjectionAddsNoMappedRedirect)
 {
     auto floating = qwen35MoEProfile(false);
     floating.n_heads = 32;
@@ -2023,15 +2026,12 @@ TEST(Test__WorkspaceMemoryEstimator,
     const size_t quantized_bytes =
         WorkspaceMemoryEstimator::estimate(quantized, geometry);
 
-    constexpr size_t kLocalProjectionColumns = 8192;
-    constexpr size_t kRedirectBytes =
-        8ULL * 4096ULL * kLocalProjectionColumns * sizeof(float);
     // Wrapper and nested cuBLAS adapter retain separate captured triplets.
+    // Device-owned projection outputs need no host-mapped redirect.
     constexpr size_t kSixAlignedPointerArrays = 6ULL * 256ULL;
     EXPECT_EQ(
         floating_bytes - quantized_bytes,
-        kRedirectBytes + kSixAlignedPointerArrays +
-            floating_gemm_abi::kBlasMatmulWorkspaceBytes);
+        kSixAlignedPointerArrays + floating_gemm_abi::kBlasMatmulWorkspaceBytes);
 }
 
 TEST(Test__WorkspaceMemoryEstimator, PreparedEmbeddingPathDoesNotReserveEmbeddingTableTemp)

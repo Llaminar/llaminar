@@ -1860,26 +1860,19 @@ TEST_F(
 /**
  * @brief Simultaneous region members are summed, never aliased with each other.
  *
- * Mirrors ds-5's grouped BF16 activation+middle pair: both alias the dead
- * planes and the gate anchor, but activation and middle are live in the same
- * launch phase (WGMMA reads activation while the middle pack is written), so
- * they must occupy disjoint bytes inside the region. Their clique
- * (251,658,240 B) is still below the gate anchor (402,653,184 B), so the
- * region stays free at the anchor size.
+ * The grouped BF16 activation and middle coexist during WGMMA. The middle
+ * and gate coexist during Down. The maximum simultaneous set is gate plus
+ * middle, so the region must hold 452,984,832 B.
  */
 TEST_F(
     Test__DeviceWorkspaceManager,
     SimultaneousRegionMembersAreSummedNotAliased)
 {
     constexpr size_t kGate = 402653184u, kActivation = 201326592u, kMiddle = 50331648u;
-    /** @endcount
-     * dbg-s5 routed pair: activation+middle coexist inside the one
-     * groupedBF16Post launch (WGMMA reads activation while the middle pack is
-     * written; Down reads middle while the compact-Down/gate is written), so
-     * the region must hold gate (402,653,184) + middle (50,331,648) = 452,984,832 B.
-     */
     WorkspaceRequirements prefill;
-    prefill.buffers.push_back({"moe_prefill_gate", kGate, 256, true});
+    WorkspaceDescriptor gate{"moe_prefill_gate", kGate, 256, true};
+    gate.simultaneous_with = {"dsv4_prefill_routed_middle_bf16"};
+    prefill.buffers.push_back(gate);
     prefill.buffers.push_back(dsv4Plane("dsv4_prefill_ingress_split_bf16", 135266304u));
     prefill.buffers.push_back(dsv4Plane("dsv4.prefill.decoded_kv", 272760832u));
     prefill.buffers.push_back(dsv4Plane("dsv4_prefill_output_split_bf16", 134217728u));
