@@ -46,6 +46,159 @@ namespace llaminar2::rocm
         kMaxMappedFollowerGroupedRows * kMaxMappedFollowerGroupedTopK; // 8192
     inline constexpr int kMaxMappedFollowerPrefillExperts = 4096;
 
+    /**
+     * @brief Canonical sentinel value in `returned.row_wide_flags[row]` (defined in
+     *        `MoEOverlayActivationPacketABI.h`) indicating this active row was associatively
+     *        pre-folded in `int32` into a sibling P2P follower over the local switch fabric.
+     */
+    using llaminar2::kMoEOverlayRowWideFlagFoldedIntoPeer;
+
+    /** @brief Maximum mutual-P2P ROCm followers in one in-switch broadcast/fold clique. */
+    inline constexpr unsigned kMaxMappedFollowerP2PPeers = 8u;
+
+    /** @brief Enable-mask bits for @ref MappedFollowerInSwitchP2PBinding::enable_flags. */
+    inline constexpr std::uint32_t kMappedFollowerP2PEnableBroadcast = 1u << 0u;  ///< P0b striped host read + in-switch P2P broadcast.
+    inline constexpr std::uint32_t kMappedFollowerP2PEnableReturnFold = 1u << 1u; ///< P2b associative int32 in-switch return pre-fold (`rw == 2`).
+
+    /** @brief 128-byte aligned per-peer P0a mailbox slot written via posted P2P into each peer's uncached slab. */
+    struct alignas(64) MappedFollowerP2PMailboxSlot
+    {
+        std::uint64_t active_mask[8]; ///< 512-bit mask of physical row IDs active (`se > sb`) on sender peer.
+        std::uint32_t mode_flags;     ///< Bit 0: P0b eligible, Bit 1: P2b eligible, Bit 2: aborted.
+        std::uint32_t active_row_cnt; ///< Diagnostic active-row count published by sender peer.
+        std::uint64_t pad0[7];        ///< Isolates each peer's mailbox on 2 dedicated 64B cache lines.
+    };
+    static_assert(sizeof(MappedFollowerP2PMailboxSlot) == 128u && alignof(MappedFollowerP2PMailboxSlot) == 64u);
+
+    /** @brief 64-byte aligned per-peer P2b wide-row bitmask (`1` = int32 wide row pushed, `0` = int16 narrow row). */
+    struct alignas(64) MappedFollowerP2PWideMaskSlot
+    {
+        std::uint64_t wide_mask[8]; ///< Bit `rid` set iff peer pushed int32 for physical row `rid`.
+    };
+    static_assert(sizeof(MappedFollowerP2PWideMaskSlot) == 64u && alignof(MappedFollowerP2PWideMaskSlot) == 64u);
+
+    /**
+     * @brief Uncached (`peer_coherent`) sync, epoch, and mailbox control block at offset 0 of each peer's P2P slab.
+     *
+     * Every peer `q` writes strictly to its own permanent clique slot (`peer_flags[q_cid]`,
+     * `mailbox[slot][q_cid]`, `p2b_wide_mask[q_cid]`), avoiding false sharing and cross-PCIe atomics.
+     * Per-peer-pair monotonic epoch counters (`local_epochs`) remain lockstep even when different
+     * layers activate distinct subsets of the clique.
+     */
+    struct alignas(64) MappedFollowerP2PControl
+    {
+        struct alignas(64) LocalPairEpochs
+        {
+            std::uint64_t p0a_epoch[kMaxMappedFollowerP2PPeers];
+            std::uint64_t p0b_push_epoch[kMaxMappedFollowerP2PPeers];
+            std::uint64_t p2b_push_epoch[kMaxMappedFollowerP2PPeers];
+            std::uint64_t p2b_done_epoch[kMaxMappedFollowerP2PPeers];
+        };
+        struct alignas(64) PeerFlagLine
+        {
+            std::uint64_t p0a_epoch;      ///< Peer finished writing `mailbox[ep & 1][peer_cid]`.
+            std::uint64_t p0b_push_epoch; ///< Peer finished pushing its `1/K` ExactQ8 rows into our `hidden_inbox`.
+            std::uint64_t p2b_push_epoch; ///< Peer finished pushing non-owner `row_fixed32` + `p2b_wide_mask`.
+            std::uint64_t p2b_done_epoch; ///< Peer finished reading its inboxes (safe for next layer to overwrite).
+            std::uint64_t pad[4];
+        };
+        LocalPairEpochs local_epochs;                                              ///< Owning-GPU-private pair epoch counters (256 B).
+        PeerFlagLine peer_flags[kMaxMappedFollowerP2PPeers];                       ///< Remote-written arrival lines (512 B).
+        MappedFollowerP2PMailboxSlot mailbox[2][kMaxMappedFollowerP2PPeers];       ///< Double-buffered P0a mailboxes (2,048 B).
+        MappedFollowerP2PWideMaskSlot p2b_wide_mask[kMaxMappedFollowerP2PPeers];   ///< Per-peer P2b wide-row bitmasks (512 B).
+    };
+    static_assert(alignof(MappedFollowerP2PControl) == 64u);
+
+    /**
+     * @brief Byte layout of one participant's persistent `peer_coherent` (uncached) in-switch P2P exchange slab.
+     *
+     * Allocated once per ROCm follower GPU in a mutual-P2P clique via `TransferEngine::allocateDeviceTransferBuffer`
+     * with `peer_coherent = true` (`hipDeviceMallocUncached`) and reused serially across all shapes/layers.
+     * All cross-GPU data movement uses posted P2P writes into the recipient's uncached inbox followed by
+     * local HBM2 reads (`~28.5 GB/s` full-bisection on Gen4 switch fabrics).
+     */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define LLAMINAR_ROCM_FOLLOWER_HD __host__ __device__
+#else
+#define LLAMINAR_ROCM_FOLLOWER_HD
+#endif
+
+    struct MappedFollowerP2PSlabLayout
+    {
+        static LLAMINAR_ROCM_FOLLOWER_HD constexpr std::size_t align64(std::size_t v) noexcept
+        {
+            return (v + 63u) & ~std::size_t(63u);
+        }
+        static constexpr std::size_t kControlOffset = 0u;
+        static constexpr std::size_t kControlBytes =
+            (sizeof(MappedFollowerP2PControl) + 63u) & ~std::size_t(63u);
+
+        static LLAMINAR_ROCM_FOLLOWER_HD constexpr std::size_t hiddenRowBytes(int d_model) noexcept
+        {
+            const std::size_t blocks = static_cast<std::size_t>(d_model) / 32u;
+            return align64(static_cast<std::size_t>(d_model) + blocks * sizeof(float));
+        }
+
+        static LLAMINAR_ROCM_FOLLOWER_HD constexpr std::size_t hiddenInboxOffset() noexcept
+        {
+            return kControlOffset + kControlBytes;
+        }
+
+        static LLAMINAR_ROCM_FOLLOWER_HD constexpr std::size_t hiddenInboxBytes(int max_rows, int d_model) noexcept
+        {
+            return align64(static_cast<std::size_t>(max_rows) * hiddenRowBytes(d_model));
+        }
+
+        static LLAMINAR_ROCM_FOLLOWER_HD constexpr std::size_t returnRowBytes(int d_model) noexcept
+        {
+            return align64(static_cast<std::size_t>(d_model) * sizeof(std::int32_t));
+        }
+
+        static LLAMINAR_ROCM_FOLLOWER_HD constexpr std::size_t returnInboxOffset(int max_rows, int d_model) noexcept
+        {
+            return hiddenInboxOffset() + hiddenInboxBytes(max_rows, d_model);
+        }
+
+        static LLAMINAR_ROCM_FOLLOWER_HD constexpr std::size_t returnInboxBytes(
+            int max_rows, int d_model, unsigned clique_size) noexcept
+        {
+            const std::size_t slots = (clique_size > 1u) ? static_cast<std::size_t>(clique_size - 1u) : 0u;
+            return align64(slots * static_cast<std::size_t>(max_rows) * returnRowBytes(d_model));
+        }
+
+        static LLAMINAR_ROCM_FOLLOWER_HD constexpr std::size_t totalBytes(
+            int max_rows, int d_model, unsigned clique_size) noexcept
+        {
+            return returnInboxOffset(max_rows, d_model) + returnInboxBytes(max_rows, d_model, clique_size);
+        }
+    };
+
+    /**
+     * @brief Immutable device-visible binding describing a follower's active in-switch P2P peer group.
+     *
+     * When `peer_count < 2` (singleton GPU or no mutual P2P), kernels execute the exact direct
+     * host-mapped path with zero overhead. When `2 <= peer_count <= kMaxMappedFollowerP2PPeers`,
+     * all listed peers are guaranteed by graph construction to execute the matching `(shape, layer)`
+     * megakernel in lockstep.
+     */
+    struct alignas(16) MappedFollowerInSwitchP2PBinding
+    {
+        std::uint32_t peer_count = 0u;      ///< 0 = disabled; 2..8 = active mutual-P2P group size.
+        std::uint32_t my_peer_id = 0u;      ///< Dense peer index `0 .. peer_count - 1` within this active group.
+        std::uint32_t my_clique_id = 0u;    ///< Permanent clique slot `0 .. clique_size - 1` (addresses flags/inboxes).
+        std::uint32_t max_rows = 0u;        ///< Row capacity stride of `return_inbox` per peer slot (`>= physical_rows`).
+        std::uint32_t enable_flags = 0u;    ///< Bitmask of `kMappedFollowerP2PEnable*`.
+        std::uint32_t clique_size = 0u;     ///< Total permanent clique size (`>= peer_count`).
+        std::uint8_t peer_clique_ids[kMaxMappedFollowerP2PPeers]{}; ///< Permanent clique slot for each peer `0..peer_count-1`.
+        std::uint8_t *peer_slabs[kMaxMappedFollowerP2PPeers]{};     ///< Uncached P2P slab base for each peer `0..peer_count-1`.
+
+        [[nodiscard]] LLAMINAR_ROCM_FOLLOWER_HD constexpr bool active() const noexcept
+        {
+            return peer_count >= 2u && peer_count <= kMaxMappedFollowerP2PPeers && enable_flags != 0u;
+        }
+    };
+#undef LLAMINAR_ROCM_FOLLOWER_HD
+
     /** @brief L2-resident multi-row broadcast header written by Block 0 before Barrier 0 (M=2..16). */
     struct alignas(64) MappedFollowerGroupedHeader
     {
@@ -57,6 +210,8 @@ namespace llaminar2::rocm
         std::uint32_t num_groups;
         std::uint32_t next_gu_tile;
         std::uint32_t next_dn_tile;
+        std::uint32_t p2p_active_flags; ///< Bit 0: P0b active, Bit 1: P2b active, Bit 2: P2P participating, Bit 3: valid_empty.
+        std::uint32_t p2p_union_count;  ///< Distinct physical rows active across >= 1 P2P peer.
         const native_runtime_abi::DeviceMoEExpertDescriptorView *experts_table;
         const std::uint8_t *local_compute_mask;
         std::int32_t entry_offsets[kMaxMappedFollowerSmallGroupedRows + 1];
@@ -70,6 +225,14 @@ namespace llaminar2::rocm
         std::uint16_t group_begin[kMaxMappedFollowerSmallGroupedEntries];
         std::uint16_t grouped_entry_idx[kMaxMappedFollowerSmallGroupedEntries];
         std::uint8_t group_cnt[kMaxMappedFollowerSmallGroupedEntries];
+        // Compact in-switch P2P routing tables (M <= 16 -> ~224 B total in L2)
+        std::uint64_t p2p_my_mask[8];
+        std::uint64_t p2p_my_pushed_wide_mask[8];
+        std::uint16_t p2p_union_rows[kMaxMappedFollowerSmallGroupedRows];
+        std::int16_t p2p_rid_to_local_row[kMaxMappedFollowerSmallGroupedRows];
+        std::int8_t p2p_rid_reader[kMaxMappedFollowerSmallGroupedRows];
+        std::int8_t p2p_rid_owner[kMaxMappedFollowerSmallGroupedRows];
+        std::uint8_t p2p_rid_peer_mask[kMaxMappedFollowerSmallGroupedRows];
     };
     static_assert(alignof(MappedFollowerGroupedHeader) == 64u);
 
@@ -85,6 +248,8 @@ namespace llaminar2::rocm
         std::uint32_t num_tiles;
         std::uint32_t next_gu_tile;
         std::uint32_t next_dn_tile;
+        std::uint32_t p2p_active_flags; ///< Bit 0: P0b active, Bit 1: P2b active, Bit 2: P2P participating, Bit 3: valid_empty.
+        std::uint32_t p2p_union_count;  ///< Distinct physical rows active across >= 1 P2P peer.
         std::uint32_t pad0;
         const native_runtime_abi::DeviceMoEExpertDescriptorView *experts_table;
         const std::uint8_t *local_compute_mask;
@@ -97,6 +262,15 @@ namespace llaminar2::rocm
         std::int32_t row_to_active[kMaxMappedFollowerGroupedRows];
         std::int32_t active_to_row[kMaxMappedFollowerGroupedRows];
         std::int32_t active_orig0[kMaxMappedFollowerGroupedRows];
+
+        // Compact in-switch P2P routing tables (M <= 512 -> ~3.7 KB in L2)
+        std::uint64_t p2p_my_mask[8];
+        std::uint64_t p2p_my_pushed_wide_mask[8];
+        std::uint16_t p2p_union_rows[kMaxMappedFollowerGroupedRows];
+        std::int16_t p2p_rid_to_local_row[kMaxMappedFollowerGroupedRows];
+        std::int8_t p2p_rid_reader[kMaxMappedFollowerGroupedRows];
+        std::int8_t p2p_rid_owner[kMaxMappedFollowerGroupedRows];
+        std::uint8_t p2p_rid_peer_mask[kMaxMappedFollowerGroupedRows];
 
         // Per-expert CSR metadata (E <= 4096)
         std::uint32_t expert_counts[kMaxMappedFollowerPrefillExperts];
@@ -223,6 +397,27 @@ namespace llaminar2::rocm
             return kHiddenQ8Offset + hiddenQ8Bytes(max_rows, d_model);
         }
 
+        static constexpr std::size_t rowFixed32Offset(
+            int max_rows, int d_model, int top_k, int intermediate) noexcept
+        {
+            if (max_rows > kMaxMappedFollowerSmallGroupedRows)
+            {
+                return MappedFollowerPrefillScratchLayout::rowFixed32Offset(
+                    max_rows, d_model, top_k, intermediate);
+            }
+            const std::size_t gate_bytes =
+                static_cast<std::size_t>(max_rows) *
+                static_cast<std::size_t>(top_k) *
+                static_cast<std::size_t>(intermediate) * sizeof(float);
+            return ((gatePartialsOffset(max_rows, d_model) + gate_bytes) + 63u) & ~std::size_t(63u);
+        }
+
+        static constexpr std::size_t rowFixed32Bytes(int max_rows, int d_model) noexcept
+        {
+            return ((static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(d_model) * sizeof(std::int32_t)) + 63u) &
+                   ~std::size_t(63u);
+        }
+
         static constexpr std::size_t totalBytes(
             int max_rows, int d_model, int top_k, int intermediate) noexcept
         {
@@ -231,11 +426,8 @@ namespace llaminar2::rocm
                 return MappedFollowerPrefillScratchLayout::totalBytes(
                     max_rows, d_model, top_k, intermediate);
             }
-            const std::size_t gate_bytes =
-                static_cast<std::size_t>(max_rows) *
-                static_cast<std::size_t>(top_k) *
-                static_cast<std::size_t>(intermediate) * sizeof(float);
-            return ((gatePartialsOffset(max_rows, d_model) + gate_bytes) + 63u) & ~std::size_t(63u);
+            return ((rowFixed32Offset(max_rows, d_model, top_k, intermediate) +
+                     rowFixed32Bytes(max_rows, d_model)) + 63u) & ~std::size_t(63u);
         }
     };
 
@@ -246,6 +438,7 @@ namespace llaminar2::rocm
         MappedFollowerGroupedHeader *scratch_header = nullptr;
         void *scratch_hidden_q8 = nullptr;           ///< `physical_rows * hiddenRowQ8Bytes(H)` L2 Q8 scratch.
         float *scratch_gate_partials = nullptr;      ///< `physical_rows * top_k * F` FP32 SwiGLU scratch.
+        std::int32_t *scratch_row_fixed32 = nullptr; ///< `[physical_rows, H]` L2 associative fixed-point row accum.
         MoEOverlayActivationDispatchConsumeLaunch dispatch_packet{};
         MoEOverlayActivationTimelineWaitDeviceBinding dispatch_acquire{};
         MoEOverlayActivationReturnPackLaunch return_packet{};
@@ -268,6 +461,7 @@ namespace llaminar2::rocm
         std::uint32_t max_group_c = 4u;
         std::uint8_t has_admission_acquire = 0u;
         std::uint8_t observe_histogram = 1u;
+        MappedFollowerInSwitchP2PBinding p2p{};
     };
 
     /** @brief Frozen arguments for one layer of the prefill M=17..512 ROCm mapped follower megakernel. */
@@ -301,6 +495,7 @@ namespace llaminar2::rocm
         std::uint32_t down_execution_mask = 0u;
         std::uint8_t has_admission_acquire = 0u;
         std::uint8_t observe_histogram = 1u;
+        MappedFollowerInSwitchP2PBinding p2p{};
     };
 
     /** @brief Lookup Shard 0 grouped follower specializations (M=2..16 standard K-quants & legacy). */

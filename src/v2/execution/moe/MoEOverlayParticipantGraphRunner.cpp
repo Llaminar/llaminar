@@ -2512,6 +2512,36 @@ namespace llaminar2
              * after its first graph captured addresses, which is intentionally
              * forbidden.
              */
+#ifdef HAVE_ROCM
+            using ROCmP2PChannelMap =
+                std::unordered_map<const void *, MoEOverlayROCmFollowerP2PExchangeState>;
+            std::shared_ptr<ROCmP2PChannelMap> rocm_p2p_channels;
+            if ((d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK &&
+                config_.max_graph_activation_rows >= 2)
+            {
+                if (!rocm_follower_p2p_exchange_)
+                    rocm_follower_p2p_exchange_ = std::make_shared<ROCmP2PChannelMap>();
+                rocm_p2p_channels = std::static_pointer_cast<ROCmP2PChannelMap>(
+                    rocm_follower_p2p_exchange_);
+                std::unordered_map<const void *, std::vector<std::pair<int, DeviceId>>>
+                    rocm_by_channel;
+                for (const auto &b : bindings)
+                {
+                    if (b.participant && b.participant->device.is_rocm() && b.mapped)
+                    {
+                        rocm_by_channel[b.mapped].emplace_back(
+                            b.participant->participant_id, b.participant->device);
+                    }
+                }
+                for (const auto &[channel_key, members] : rocm_by_channel)
+                {
+                    (*rocm_p2p_channels)[channel_key].ensureInitialized(
+                        members, config_.max_graph_activation_rows, d_model);
+                }
+            }
+#endif
+
             for (auto shape_it = row_shapes.rbegin();
                  shape_it != row_shapes.rend();
                  ++shape_it)
@@ -2520,6 +2550,88 @@ namespace llaminar2
                 CachedParticipantGraph::MappedGPUFollowerShape shape;
                 shape.physical_rows = physical_rows;
                 shape.endpoints.reserve(bindings.size());
+
+#ifdef HAVE_ROCM
+                // Pre-collect exact per-(channel, layer) ROCm participants guaranteed to emit the
+                // matching fused megakernel on this shape, so in-switch P2P barriers are symmetric
+                // and deadlock-free even if a layer has empty expert ownership on some peer.
+                std::unordered_map<const void *, std::unordered_map<int, std::vector<int>>>
+                    fused_rocm_p2p_participants;
+                if (rocm_p2p_channels &&
+                    physical_rows >= 2 &&
+                    physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
+                    (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                    top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK)
+                {
+                    for (const auto &b : bindings)
+                    {
+                        if (!b.participant || !b.participant->device.is_rocm() || !b.mapped)
+                            continue;
+                        const auto ch_it = rocm_p2p_channels->find(b.mapped);
+                        if (ch_it == rocm_p2p_channels->end() || ch_it->second.cliques.empty())
+                            continue;
+                        const auto b_lane = b.mapped->activationDeviceLane(
+                            b.participant->participant_id,
+                            graph_family_ordinal,
+                            b.participant->device);
+                        if (!b_lane.valid())
+                            continue;
+                        const auto b_payload = b_lane.dispatchPayload(physical_rows);
+                        if (!b_payload.valid() ||
+                            b_payload.selection.physical_rows != physical_rows)
+                            continue;
+                        for (const int layer : spec.source_layers)
+                        {
+                            const auto b_mask = owner_map_->expertMaskForParticipant(
+                                layer, b.participant->participant_id, num_experts);
+                            if (!hasActiveMask(b_mask))
+                                continue;
+                            std::vector<ITensorGemm *> p_gate, p_up, p_down;
+                            (void)registry.populateExpertEnginesForParticipant(
+                                b.tier->domain,
+                                b.participant->device,
+                                b.participant->world_rank,
+                                b.participant->domain_participant_index,
+                                layer,
+                                num_experts,
+                                p_gate,
+                                p_up,
+                                p_down);
+                            bool all_native = true;
+                            std::uint32_t g_mask = 0u, d_mask = 0u;
+                            for (int e = 0; e < num_experts && all_native; ++e)
+                            {
+                                if (!b_mask[static_cast<std::size_t>(e)])
+                                    continue;
+                                DeviceMoEExpertDescriptor desc{};
+                                if (!exportDeviceMoEExpertWeightDescriptors(
+                                        p_gate[static_cast<std::size_t>(e)],
+                                        p_up[static_cast<std::size_t>(e)],
+                                        p_down[static_cast<std::size_t>(e)],
+                                        d_model, expert_intermediate, desc) ||
+                                    desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                                {
+                                    all_native = false;
+                                    break;
+                                }
+                                g_mask |= (std::uint32_t{1u} << desc.gate.codebook_id) |
+                                          (std::uint32_t{1u} << desc.up.codebook_id);
+                                d_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
+                            }
+                            const bool has_kernel =
+                                physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows
+                                    ? (rocm::fastMappedFollowerMoEGroupedKernelFunction(g_mask, d_mask) != nullptr)
+                                    : (num_experts <= rocm::kMaxMappedFollowerPrefillExperts &&
+                                       rocm::fastMappedFollowerMoEPrefillKernelFunction(g_mask, d_mask) != nullptr);
+                            if (all_native && has_kernel)
+                            {
+                                fused_rocm_p2p_participants[b.mapped][layer].push_back(
+                                    b.participant->participant_id);
+                            }
+                        }
+                    }
+                }
+#endif
 
                 for (const auto &binding : bindings)
                 {
@@ -3082,7 +3194,8 @@ namespace llaminar2
                             if (mapped_payload.valid() &&
                                 mapped_payload.selection.physical_rows == physical_rows &&
                                 (physical_rows == 1
-                                     ? mapped_payload.selection.usesCompactRows()
+                                     ? (mapped_payload.selection.usesCompactRows() ||
+                                        mapped_payload.selection.usesSharedPhysicalRows())
                                      : (physical_rows >= 2 &&
                                         physical_rows <= rocm::kMaxMappedFollowerGroupedRows)))
                             {
@@ -3110,7 +3223,10 @@ namespace llaminar2
                                 }
                                 const bool has_fused_kernel = physical_rows == 1
                                     ? (rocm::fastMappedFollowerMoEKernelFunction(gate_mask, down_mask) != nullptr)
-                                    : (rocm::fastMappedFollowerMoEGroupedKernelFunction(gate_mask, down_mask) != nullptr);
+                                    : (physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows
+                                           ? (rocm::fastMappedFollowerMoEGroupedKernelFunction(gate_mask, down_mask) != nullptr)
+                                           : (num_experts <= rocm::kMaxMappedFollowerPrefillExperts &&
+                                              rocm::fastMappedFollowerMoEPrefillKernelFunction(gate_mask, down_mask) != nullptr));
                                 if (all_native && has_fused_kernel)
                                 {
                                     const std::string fused_name =
@@ -3143,6 +3259,24 @@ namespace llaminar2
                                     fused_params.gate_execution_mask = gate_mask;
                                     fused_params.down_execution_mask = down_mask;
                                     fused_params.observe_histogram = true;
+                                    if (rocm_p2p_channels && physical_rows >= 2)
+                                    {
+                                        const auto ch_it = rocm_p2p_channels->find(binding.mapped);
+                                        const auto part_ch_it = fused_rocm_p2p_participants.find(binding.mapped);
+                                        if (ch_it != rocm_p2p_channels->end() &&
+                                            part_ch_it != fused_rocm_p2p_participants.end())
+                                        {
+                                            const auto layer_it = part_ch_it->second.find(layer);
+                                            if (layer_it != part_ch_it->second.end())
+                                            {
+                                                fused_params.p2p = ch_it->second.bindingFor(
+                                                    endpoint->participant_id,
+                                                    physical_rows,
+                                                    d_model,
+                                                    layer_it->second);
+                                            }
+                                        }
+                                    }
                                     fused_params.stage_name = fused_name;
                                     endpoint->graph->addNode(
                                         fused_name,

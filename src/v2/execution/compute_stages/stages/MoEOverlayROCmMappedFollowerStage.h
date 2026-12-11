@@ -66,6 +66,7 @@ namespace llaminar2
             std::uint32_t gate_execution_mask = 0u;
             std::uint32_t down_execution_mask = 0u;
             bool observe_histogram = true;
+            rocm::MappedFollowerInSwitchP2PBinding p2p{};
             std::string stage_name;
         };
 
@@ -150,7 +151,9 @@ namespace llaminar2
 
             const auto payload = params_.lane.dispatchPayload(params_.physical_rows);
             if (!payload.valid() || payload.selection.physical_rows != params_.physical_rows ||
-                (params_.physical_rows == 1 && !payload.selection.usesCompactRows()))
+                (params_.physical_rows == 1 &&
+                 !payload.selection.usesCompactRows() &&
+                 !payload.selection.usesSharedPhysicalRows()))
                 return false;
 
             auto *scratch_base = static_cast<std::uint8_t *>(params_.scratch_buffer->gpu_data_ptr());
@@ -302,6 +305,9 @@ namespace llaminar2
                         .scratch_gate_partials = reinterpret_cast<float *>(
                             scratch_base + rocm::MappedFollowerGroupedScratchLayout::gatePartialsOffset(
                                 params_.physical_rows, params_.d_model)),
+                        .scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(
+                            scratch_base + rocm::MappedFollowerGroupedScratchLayout::rowFixed32Offset(
+                                params_.physical_rows, params_.d_model, params_.top_k, params_.expert_intermediate)),
                         .dispatch_packet = dispatch_pkt,
                         .dispatch_acquire = dispatch_acquire,
                         .return_packet = return_pkt,
@@ -323,6 +329,7 @@ namespace llaminar2
                         .down_execution_mask = params_.down_execution_mask,
                         .has_admission_acquire = params_.stage_ordinal == 0u ? std::uint8_t{1u} : std::uint8_t{0u},
                         .observe_histogram = params_.observe_histogram ? std::uint8_t{1u} : std::uint8_t{0u},
+                        .p2p = params_.p2p,
                     };
                     program_ = rocm::prepareMappedFollowerMoEGrouped(params_.device_id, grouped_args_, generation);
                 }
@@ -368,6 +375,7 @@ namespace llaminar2
                         .down_execution_mask = params_.down_execution_mask,
                         .has_admission_acquire = params_.stage_ordinal == 0u ? std::uint8_t{1u} : std::uint8_t{0u},
                         .observe_histogram = params_.observe_histogram ? std::uint8_t{1u} : std::uint8_t{0u},
+                        .p2p = params_.p2p,
                     };
                     program_ = rocm::prepareMappedFollowerMoEPrefill(params_.device_id, prefill_args_, generation);
                 }
@@ -464,6 +472,17 @@ namespace llaminar2
                     ? params_.lane.shared_dispatch_hidden_rows_fp32
                     : payload.packet.hidden_rows_fp32));
             mix(reinterpret_cast<std::uintptr_t>(params_.scratch_buffer->gpu_data_ptr()));
+            mix(params_.p2p.peer_count);
+            mix(params_.p2p.my_peer_id);
+            mix(params_.p2p.my_clique_id);
+            mix(params_.p2p.max_rows);
+            mix(params_.p2p.enable_flags);
+            mix(params_.p2p.clique_size);
+            for (std::uint32_t i = 0u; i < params_.p2p.peer_count && i < rocm::kMaxMappedFollowerP2PPeers; ++i)
+            {
+                mix(static_cast<std::uint64_t>(params_.p2p.peer_clique_ids[i]));
+                mix(reinterpret_cast<std::uintptr_t>(params_.p2p.peer_slabs[i]));
+            }
             return sig ? sig : 1u;
         }
 

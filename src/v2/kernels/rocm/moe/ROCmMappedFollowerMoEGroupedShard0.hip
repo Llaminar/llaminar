@@ -106,6 +106,42 @@ namespace llaminar2::rocm
             const std::uint64_t word = 0x0101010101010101ULL * static_cast<std::uint64_t>(parts);
             return ResidentMoEPartitionPolicy{word, word, word, word, parts};
         }
+
+        void validateInSwitchP2PBinding(
+            const MappedFollowerInSwitchP2PBinding &p2p,
+            int physical_rows,
+            const char *who)
+        {
+            if (p2p.peer_count == 0u)
+                return;
+            if (p2p.peer_count < 2u || p2p.peer_count > kMaxMappedFollowerP2PPeers ||
+                p2p.my_peer_id >= p2p.peer_count ||
+                p2p.clique_size < p2p.peer_count || p2p.clique_size > kMaxMappedFollowerP2PPeers ||
+                p2p.my_clique_id >= p2p.clique_size ||
+                p2p.max_rows < static_cast<std::uint32_t>(physical_rows))
+            {
+                throw std::invalid_argument(std::string(who) + " received malformed in-switch P2P peer geometry");
+            }
+            if (static_cast<std::uint32_t>(p2p.peer_clique_ids[p2p.my_peer_id]) != p2p.my_clique_id)
+                throw std::invalid_argument(std::string(who) + " in-switch P2P self clique_id mismatch");
+            for (std::uint32_t i = 0u; i < p2p.peer_count; ++i)
+            {
+                if (!p2p.peer_slabs[i] ||
+                    (reinterpret_cast<std::uintptr_t>(p2p.peer_slabs[i]) & 63u) != 0u ||
+                    static_cast<std::uint32_t>(p2p.peer_clique_ids[i]) >= p2p.clique_size)
+                {
+                    throw std::invalid_argument(std::string(who) + " received unaligned or null in-switch P2P peer slab");
+                }
+                for (std::uint32_t j = 0u; j < i; ++j)
+                {
+                    if (p2p.peer_slabs[i] == p2p.peer_slabs[j] ||
+                        p2p.peer_clique_ids[i] == p2p.peer_clique_ids[j])
+                    {
+                        throw std::invalid_argument(std::string(who) + " received aliased in-switch P2P peer entries");
+                    }
+                }
+            }
+        }
     } // namespace
 
     PreparedMappedFollowerMoE prepareMappedFollowerMoEGrouped(
@@ -116,6 +152,7 @@ namespace llaminar2::rocm
         if (!device.is_rocm() || !generation || isGraphCaptureActive())
             throw std::invalid_argument("ROCm grouped mapped follower MoE requires cold preparation on its exact ROCm device");
         if (!args.barrier_state || !args.scratch_header || !args.scratch_hidden_q8 || !args.scratch_gate_partials ||
+            !args.scratch_row_fixed32 ||
             !args.runtime || !args.dispatch_packet.valid() || !args.dispatch_acquire.valid() ||
             !args.return_packet.valid() || !args.return_publication.valid() ||
             args.physical_rows < 2 || args.physical_rows > kMaxMappedFollowerSmallGroupedRows ||
@@ -125,6 +162,7 @@ namespace llaminar2::rocm
             (args.hidden_columns & 31) != 0 || (args.routed_columns & 31) != 0 ||
             args.experts <= 0 || args.top_k <= 0 || args.top_k > kMaxMappedFollowerGroupedTopK)
             throw std::invalid_argument("ROCm grouped mapped follower MoE requires valid aligned grouped operands");
+        validateInSwitchP2PBinding(args.p2p, args.physical_rows, "ROCm grouped mapped follower MoE");
 
         args.routed_gate_policy = makeGroupedFollowerUniformOrderedPolicy(args.hidden_columns);
         args.routed_down_policy = makeGroupedFollowerUniformOrderedPolicy(args.routed_columns);
@@ -281,6 +319,7 @@ namespace llaminar2::rocm
             args.experts <= 0 || args.experts > kMaxMappedFollowerPrefillExperts ||
             args.top_k <= 0 || args.top_k > kMaxMappedFollowerGroupedTopK)
             throw std::invalid_argument("ROCm prefill mapped follower MoE requires valid aligned prefill operands");
+        validateInSwitchP2PBinding(args.p2p, args.physical_rows, "ROCm prefill mapped follower MoE");
 
         const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
         const std::uint64_t clock_rate_khz = static_cast<std::uint64_t>(rocmServiceWallClockRateKHz(hardware));

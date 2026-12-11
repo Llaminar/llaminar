@@ -62,6 +62,7 @@
 #include "execution/moe/DeviceMoEOverlayEpochArena.h"
 #include "execution/moe/MoEOverlayNodeLocalDeviceControllerFabric.h"
 #include "execution/moe/MoEOverlayNodeLocalRankBatchTransport.h"
+#include "execution/moe/MoEOverlayROCmFollowerP2PExchange.h"
 #include "execution/moe/MoEOverlayInferenceInterferenceProbe.h"
 #include "execution/moe/MoEOverlayActivationRendezvousDeadline.h"
 #include "execution/moe/MoEOverlayRankBatchTransport.h"

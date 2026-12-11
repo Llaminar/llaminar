@@ -41,8 +41,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <iostream>
 #include <cstring>
 #include <memory>
 #include <numeric>
@@ -705,6 +707,7 @@ namespace
                 ag.scratch_header = reinterpret_cast<rocm::MappedFollowerGroupedHeader *>(d_scratch.ptr + rocm::MappedFollowerGroupedScratchLayout::kHeaderOffset);
                 ag.scratch_hidden_q8 = d_scratch.ptr + rocm::MappedFollowerGroupedScratchLayout::kHiddenQ8Offset;
                 ag.scratch_gate_partials = reinterpret_cast<float *>(d_scratch.ptr + rocm::MappedFollowerGroupedScratchLayout::gatePartialsOffset(M, H));
+                ag.scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(d_scratch.ptr + rocm::MappedFollowerGroupedScratchLayout::rowFixed32Offset(M, H, K, F));
                 ag.dispatch_packet.packet = {
                     .row_ids = d_rid.ptr, .entry_offsets = d_off.ptr, .expert_ids = d_eid.ptr,
                     .route_weights = d_wt.ptr, .original_route_slots = d_os.ptr,
@@ -1831,6 +1834,657 @@ namespace
             }
             EXPECT_EQ(max_lsb, 0) << "ExactQ8+FixedPoint32Adaptive16 must match FP32Canonical to 0 LSB";
         }
+    }
+
+    // =========================================================================
+    // 5. Multi-GPU In-Switch P2P Broadcast (P0b) + Associative int32 Return
+    //    Pre-Fold (P2b, rw == 2) + Direct Grouped row_fixed32 (P2) Replay Test
+    // =========================================================================
+    TEST_F(ROCmTieredOverlayMegakernelReplayTest, InSwitchP2PBroadcastAndReturnFoldAreBitExact)
+    {
+        int dev_count = 0;
+        if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count <= 0)
+            GTEST_SKIP() << "No ROCm devices available";
+
+        // Discover maximal mutual-P2P clique of visible ROCm GPUs (capped at 4 for fast replay).
+        std::vector<int> clique;
+        for (int i = 0; i < dev_count && clique.size() < 4u; ++i)
+        {
+            bool fits = true;
+            for (const int m : clique)
+            {
+                int can_im = 0, can_mi = 0;
+                if (hipDeviceCanAccessPeer(&can_im, i, m) != hipSuccess || !can_im ||
+                    hipDeviceCanAccessPeer(&can_mi, m, i) != hipSuccess || !can_mi)
+                {
+                    fits = false;
+                    break;
+                }
+            }
+            if (fits)
+                clique.push_back(i);
+        }
+
+        auto enablePairP2P = [](int a, int b) -> bool {
+            if (hipSetDevice(a) != hipSuccess) return false;
+            hipError_t e = hipDeviceEnablePeerAccess(b, 0);
+            if (e == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+            else if (e != hipSuccess) return false;
+            return true;
+        };
+        if (clique.size() >= 2u)
+        {
+            for (std::size_t i = 0u; i < clique.size(); ++i)
+                for (std::size_t j = 0u; j < clique.size(); ++j)
+                    if (i != j)
+                        ASSERT_TRUE(enablePairP2P(clique[i], clique[j]));
+        }
+
+        constexpr MoEOverlayActivationDigest kTestDigest{0x1122334455667788ull, 0x99aabbccddeeff01ull};
+        auto packExactQ8Host = [](const std::vector<float> &fp32, int rows, int width) {
+            std::vector<float> wire(static_cast<std::size_t>(rows) * width, 0.0f);
+            const int blocks = width / 32;
+            for (int r = 0; r < rows; ++r)
+            {
+                const float *src = fp32.data() + static_cast<std::size_t>(r) * width;
+                auto *dst = reinterpret_cast<std::uint8_t *>(wire.data() + static_cast<std::size_t>(r) * width);
+                auto *qs = reinterpret_cast<std::int8_t *>(dst);
+                auto *sc = reinterpret_cast<float *>(dst + width);
+                for (int b = 0; b < blocks; ++b)
+                {
+                    float am = 0.0f;
+                    for (int j = 0; j < 32; ++j)
+                        am = device_q8_activation_contract::maximumAbsoluteValue(am, src[b * 32 + j]);
+                    const float s = device_q8_activation_contract::scale(am);
+                    const float inv = device_fp32_contract::reciprocalPositive(s);
+                    sc[b] = s;
+                    for (int j = 0; j < 32; ++j)
+                        qs[b * 32 + j] = static_cast<std::int8_t>(
+                            device_q8_activation_contract::quantizePreparedInverse(src[b * 32 + j], inv));
+                }
+            }
+            return wire;
+        };
+        auto quantizeFixed32Host = [](float v) -> std::int32_t {
+            const float c = std::fmax(-16000.0f, std::fmin(16000.0f, v));
+            return static_cast<std::int32_t>(std::nearbyintf(c * 4096.0f));
+        };
+
+        // First prove single-GPU Grouped M=8,16 ExactQ8 + direct row_fixed32 (0 LSB vs FP32Canonical)!
+        {
+            ASSERT_EQ(hipSetDevice(kDev), hipSuccess);
+            ScopedHipStream st;
+            const DeviceId dev = DeviceId::rocm(kDev);
+            constexpr int H = 256, F = 128, E = 8, K = 4, M = 16;
+            auto fx = buildRuntimeExpertFixture(
+                dev, st.stream, E, K, H, F, M,
+                {"Q4_K", "Q5_K"}, {"Q5_K"},
+                std::vector<std::uint8_t>(static_cast<std::size_t>(E), 1u),
+                /*intermediate_shard=*/false, 401u);
+            std::vector<float> host_hidden(static_cast<std::size_t>(M) * H);
+            for (std::size_t i = 0u; i < host_hidden.size(); ++i)
+                host_hidden[i] = 0.08f * std::sin(0.031f * float(i + 3u));
+
+            std::vector<std::int32_t> h_rid(M), h_off(M + 1, 0), h_eid, h_os, h_cs;
+            std::vector<float> h_wt;
+            for (int r = 0; r < M; ++r)
+            {
+                h_rid[r] = r;
+                h_off[r] = static_cast<std::int32_t>(h_eid.size());
+                for (int s = 0; s < K; ++s)
+                {
+                    h_eid.push_back((r * 3 + s) % E);
+                    // Force row 5 wide (>32767 in fixed32) to verify adaptive wide promotion too!
+                    h_wt.push_back(r == 5 ? 35.0f : (0.15f + 0.07f * float(s)));
+                    h_os.push_back(r * K + s);
+                    h_cs.push_back(r * K + s);
+                }
+            }
+            h_off[M] = static_cast<std::int32_t>(h_eid.size());
+            const int cap_entries = M * K;
+
+            const std::size_t sc_bytes = rocm::MappedFollowerGroupedScratchLayout::totalBytes(M, H, K, F);
+            DeviceBuf<std::uint8_t> d_sc(sc_bytes);
+            DeviceBuf<std::int32_t> d_rid(M), d_off(M + 1), d_eid(cap_entries), d_os(cap_entries), d_cs(cap_entries), d_act(1u), d_wide(M);
+            DeviceBuf<float> d_wt(cap_entries), d_hid(static_cast<std::size_t>(M) * H);
+            DeviceBuf<float> d_ret(static_cast<std::size_t>(cap_entries) * H), d_loc(static_cast<std::size_t>(cap_entries) * H);
+            DeviceBuf<MoEOverlayActivationEpochControl> d_ctrl(1u);
+            DeviceBuf<MoEOverlayActivationDeviceEpochGrant> d_grant(1u);
+            d_sc.zero(st.stream);
+            d_rid.upload(h_rid, st.stream); d_off.upload(h_off, st.stream);
+            d_eid.upload(h_eid, st.stream); d_wt.upload(h_wt, st.stream);
+            d_os.upload(h_os, st.stream); d_cs.upload(h_cs, st.stream);
+
+            DeviceBuf<DeviceMoEOverlayEpochTicket> d_pl_ticket(1u);
+            DeviceBuf<DeviceMoEOverlayEpochStatus> d_pl_status(1u);
+            d_pl_ticket.zero(st.stream); d_pl_status.zero(st.stream);
+            MoEOverlayRoutePlacementDeviceBinding pl{};
+            pl.banks[0] = {fx.runtime_dev.ptr->banks[0].overlay_route_participant, &fx.runtime_dev.ptr->banks[0].epoch};
+            pl.banks[1] = {fx.runtime_dev.ptr->banks[1].overlay_route_participant, &fx.runtime_dev.ptr->banks[1].epoch};
+            pl.ticket = d_pl_ticket.ptr;
+            pl.status = d_pl_status.ptr;
+            pl.expert_count = static_cast<std::uint32_t>(E);
+
+            rocm::MappedFollowerMoEGroupedArgs ag{};
+            ag.barrier_state = reinterpret_cast<std::uint32_t *>(d_sc.ptr + rocm::MappedFollowerGroupedScratchLayout::kBarrierOffset);
+            ag.scratch_header = reinterpret_cast<rocm::MappedFollowerGroupedHeader *>(d_sc.ptr + rocm::MappedFollowerGroupedScratchLayout::kHeaderOffset);
+            ag.scratch_hidden_q8 = d_sc.ptr + rocm::MappedFollowerGroupedScratchLayout::kHiddenQ8Offset;
+            ag.scratch_gate_partials = reinterpret_cast<float *>(d_sc.ptr + rocm::MappedFollowerGroupedScratchLayout::gatePartialsOffset(M, H));
+            ag.scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(d_sc.ptr + rocm::MappedFollowerGroupedScratchLayout::rowFixed32Offset(M, H, K, F));
+            ag.dispatch_packet.packet = {d_rid.ptr, d_off.ptr, d_eid.ptr, d_wt.ptr, d_os.ptr, d_cs.ptr, d_hid.ptr, static_cast<std::size_t>(M), static_cast<std::size_t>(cap_entries), H, K};
+            ag.dispatch_packet.placement = pl;
+            ag.dispatch_packet.hidden_payload_layout = MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows;
+            ag.dispatch_packet.control = d_ctrl.ptr; ag.dispatch_packet.grant = d_grant.ptr;
+            ag.dispatch_packet.hidden_rows_fp32 = d_hid.ptr; ag.dispatch_packet.routing_indices_fp32 = d_wt.ptr;
+            ag.dispatch_packet.routing_weights_fp32 = d_wt.ptr; ag.dispatch_packet.active_row_count_device = d_act.ptr;
+            ag.dispatch_packet.physical_rows = M; ag.dispatch_packet.stage_ordinal = 0u; ag.dispatch_packet.model_layer_index = 0;
+            ag.dispatch_acquire = {&d_ctrl.ptr->buffers[0].dispatch_signal.value, 1u};
+            ag.return_packet.local_canonical_route_contributions_fp32 = d_loc.ptr;
+            ag.return_packet.dispatch = ag.dispatch_packet.packet;
+            ag.return_packet.returned = {d_ret.ptr, static_cast<std::size_t>(cap_entries), H, d_wide.ptr};
+            ag.return_packet.control = d_ctrl.ptr; ag.return_packet.grant = d_grant.ptr;
+            ag.return_packet.physical_rows = M; ag.return_packet.stage_ordinal = 0u; ag.return_packet.model_layer_index = 0;
+            ag.return_publication = {&d_ctrl.ptr->buffers[0].return_signal.value, 1u};
+            ag.runtime = fx.runtime_dev.ptr; ag.physical_rows = M; ag.hidden_columns = H; ag.routed_columns = F; ag.experts = E; ag.top_k = K;
+            ag.gate_execution_mask = fx.gate_mask; ag.down_execution_mask = fx.down_mask; ag.observe_histogram = 0u;
+
+            auto makeCtrlGrant = [&](MoEOverlayActivationPrefillWirePolicy pol) {
+                MoEOverlayActivationEpochControl hc{};
+                hc.channel.magic = kMoEOverlayActivationMagic; hc.channel.abi_version = kMoEOverlayActivationABIVersion; hc.channel.stage_count = 1u;
+                hc.channel.prefill_wire_policy = static_cast<std::uint32_t>(pol);
+                hc.admission.last_generation = 1u; hc.admission.digest = kTestDigest;
+                hc.admission.state = static_cast<std::uint32_t>(MoEOverlayActivationAdmissionState::Armed); hc.admission.ready_signal = 1u;
+                hc.identity.digest = kTestDigest; hc.identity.epoch_generation = 1u; hc.identity.placement_epoch_floor = 1u;
+                hc.identity.physical_rows_per_request = M; hc.identity.stage_count = 1u;
+                hc.buffers[0].dispatch_descriptor = {kTestDigest, 1u, 1u, static_cast<std::uint64_t>(M), static_cast<std::uint64_t>(cap_entries),
+                    moeOverlayDispatchPayloadBytes(M, cap_entries, H), 0u, 0};
+                hc.buffers[0].dispatch_signal.value = 1u;
+                MoEOverlayActivationDeviceEpochGrant hg{};
+                hg.digest = kTestDigest; hg.generation = 1u; hg.placement_epoch = 1u; hg.stage_count = 1u; hg.physical_rows = M;
+                hg.last_consumed_stage = -1; hg.last_published_stage = -1;
+                hg.endpoint = static_cast<std::uint32_t>(MoEOverlayActivationEndpoint::Follower);
+                hg.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active);
+                hg.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+                hg.graph_role = MoEOverlayInferenceGraphRole::MTPGroupedVerifier;
+                d_ctrl.uploadScalar(hc, st.stream); d_grant.uploadScalar(hg, st.stream);
+            };
+
+            // Reference: FP32Canonical
+            d_hid.upload(host_hidden, st.stream); d_ret.zero(st.stream);
+            ag.dispatch_packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+            ag.return_packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+            makeCtrlGrant(MoEOverlayActivationPrefillWirePolicy::FP32Canonical);
+            const auto prog_fp = rocm::prepareMappedFollowerMoEGrouped(dev, ag, 9001u);
+            EXPECT_EQ(prog_fp.resources.private_bytes, 0u);
+            captureVerifyAndLaunch(st.stream, 1u, [&] { rocm::launchMappedFollowerMoEGrouped(prog_fp, ag, st.stream, 9001u); });
+            const auto fp_ret = d_ret.download(st.stream);
+
+            // Candidate: ExactQ8 + Direct row_fixed32 (ExactQ8AndFixedPointAllRoles)
+            d_hid.upload(packExactQ8Host(host_hidden, M, H), st.stream); d_ret.zero(st.stream);
+            d_wide.upload(std::vector<std::int32_t>(M, -1), st.stream);
+            ag.dispatch_packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles;
+            ag.return_packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles;
+            makeCtrlGrant(MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles);
+            const auto prog_fx = rocm::prepareMappedFollowerMoEGrouped(dev, ag, 9002u);
+            EXPECT_EQ(prog_fx.resources.private_bytes, 0u);
+            captureVerifyAndLaunch(st.stream, 1u, [&] { rocm::launchMappedFollowerMoEGrouped(prog_fx, ag, st.stream, 9002u); });
+            const auto wire_ret = d_ret.download(st.stream);
+            const auto wire_wide = d_wide.download(st.stream);
+            int max_lsb = 0;
+            for (int r = 0; r < M; ++r)
+            {
+                const float *w_slot = wire_ret.data() + static_cast<std::size_t>(h_os[h_off[r]]) * H;
+                for (int c = 0; c < H; ++c)
+                {
+                    std::int32_t ref_f = 0;
+                    for (int i = h_off[r]; i < h_off[r + 1]; ++i)
+                        ref_f += quantizeFixed32Host(fp_ret[static_cast<std::size_t>(h_os[i]) * H + c]);
+                    const std::int32_t got = wire_wide[r]
+                        ? reinterpret_cast<const std::int32_t *>(w_slot)[c]
+                        : static_cast<std::int32_t>(reinterpret_cast<const std::int16_t *>(w_slot)[c]);
+                    max_lsb = std::max(max_lsb, std::abs(got - ref_f));
+                }
+            }
+            EXPECT_EQ(max_lsb, 0) << "Grouped direct row_fixed32 must match FP32Canonical to 0 LSB";
+        }
+
+        if (clique.size() < 2u)
+        {
+            GTEST_SKIP() << "Need >= 2 mutual-P2P ROCm GPUs for multi-GPU in-switch P2P replay";
+        }
+
+        // Multi-GPU topology sweep: test P = 2 AND P = clique.size() (e.g. P = 4 on Switch #1)!
+        std::vector<std::size_t> peer_counts{2u};
+        if (clique.size() > 2u)
+            peer_counts.push_back(clique.size());
+
+        struct CaseSpec
+        {
+            const char *name;
+            int M;
+            int H;
+            int F;
+            int E;
+            int K;
+            const char *g_fmt;
+            const char *d_fmt;
+            MoEOverlayInferenceGraphRole role;
+        };
+        const std::vector<CaseSpec> cases = {
+            {"Grouped_M16_H2560_Q4K_Q5K", 16, 2560, 640, 16, 8, "Q4_K", "Q5_K", MoEOverlayInferenceGraphRole::MTPGroupedVerifier},
+            {"Grouped_M8_H256_IQ1S_Q5K", 8, 256, 128, 16, 8, "IQ1_S", "Q5_K", MoEOverlayInferenceGraphRole::MTPGroupedVerifier},
+            {"Prefill_M64_H256_Q4K_Q5K", 64, 256, 128, 16, 8, "Q4_K", "Q5_K", MoEOverlayInferenceGraphRole::MainPrefill},
+            {"Prefill_M512_H2560_Q4K_Q5K", 512, 2560, 640, 16, 8, "Q4_K", "Q5_K", MoEOverlayInferenceGraphRole::MainPrefill},
+            {"Prefill_M512_H256_Q8_0", 512, 256, 128, 16, 8, "Q8_0", "Q8_0", MoEOverlayInferenceGraphRole::MainPrefill},
+        };
+
+        std::uint64_t gen = 50000u;
+        for (const std::size_t P : peer_counts)
+        {
+            for (const auto &tc : cases)
+            {
+                const int M = tc.M, H = tc.H, F = tc.F, E = tc.E, K = tc.K;
+                const int cap_entries = M * K;
+                const bool is_grouped = (M <= rocm::kMaxMappedFollowerSmallGroupedRows);
+
+                // Shared mapped host memory visible from all P GPUs (matches production SharedPhysicalRows!).
+                float *h_shared_hid = nullptr;
+                ASSERT_EQ(hipHostMalloc(&h_shared_hid, static_cast<std::size_t>(M) * H * sizeof(float), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                std::vector<float> host_fp32(static_cast<std::size_t>(M) * H);
+                for (std::size_t i = 0u; i < host_fp32.size(); ++i)
+                    host_fp32[i] = 0.06f * std::cos(0.019f * float(i + 11u));
+                const auto exact_q8 = packExactQ8Host(host_fp32, M, H);
+                std::memcpy(h_shared_hid, exact_q8.data(), exact_q8.size() * sizeof(float));
+
+                struct PeerEnv
+                {
+                    int ord = 0;
+                    hipStream_t stream = nullptr;
+                    RuntimeExpertFixture fx{};
+                    std::uint8_t *d_scratch = nullptr;
+                    std::uint8_t *d_p2p_slab = nullptr;
+                    float *d_local_dummy = nullptr;
+                    std::int32_t *d_act = nullptr;
+                    // Host-mapped lane buffers
+                    std::int32_t *m_rid = nullptr;
+                    std::int32_t *m_off = nullptr;
+                    std::int32_t *m_eid = nullptr;
+                    float *m_wt = nullptr;
+                    std::int32_t *m_os = nullptr;
+                    std::int32_t *m_cs = nullptr;
+                    float *m_ret = nullptr;
+                    std::int32_t *m_wide = nullptr;
+                    MoEOverlayActivationEpochControl *m_ctrl = nullptr;
+                    MoEOverlayActivationDeviceEpochGrant *d_grant = nullptr;
+                    DeviceMoEOverlayEpochTicket *d_pl_ticket = nullptr;
+                    DeviceMoEOverlayEpochStatus *d_pl_status = nullptr;
+                };
+
+                std::vector<PeerEnv> peers(P);
+                const std::size_t sc_bytes = is_grouped
+                    ? rocm::MappedFollowerGroupedScratchLayout::totalBytes(M, H, K, F)
+                    : rocm::MappedFollowerPrefillScratchLayout::totalBytes(M, H, K, F);
+                const std::size_t slab_bytes = rocm::MappedFollowerP2PSlabLayout::totalBytes(M, H, static_cast<unsigned>(P));
+
+                for (std::size_t p = 0u; p < P; ++p)
+                {
+                    auto &pe = peers[p];
+                    pe.ord = clique[p];
+                    ASSERT_EQ(hipSetDevice(pe.ord), hipSuccess);
+                    ASSERT_EQ(hipStreamCreateWithFlags(&pe.stream, hipStreamNonBlocking), hipSuccess);
+                    pe.fx = buildRuntimeExpertFixture(
+                        DeviceId::rocm(pe.ord), pe.stream, E, K, H, F, M,
+                        {tc.g_fmt}, {tc.d_fmt},
+                        std::vector<std::uint8_t>(static_cast<std::size_t>(E), 1u),
+                        /*intermediate_shard=*/false, 700u + static_cast<unsigned>(p * 37u + M));
+                    ASSERT_EQ(hipMalloc(&pe.d_scratch, sc_bytes), hipSuccess);
+                    ASSERT_EQ(hipMemsetAsync(pe.d_scratch, 0, sc_bytes, pe.stream), hipSuccess);
+                    ASSERT_EQ(hipExtMallocWithFlags(reinterpret_cast<void **>(&pe.d_p2p_slab), slab_bytes, hipDeviceMallocUncached), hipSuccess);
+                    ASSERT_EQ(hipMemsetAsync(pe.d_p2p_slab, 0, rocm::MappedFollowerP2PSlabLayout::kControlBytes, pe.stream), hipSuccess);
+                    ASSERT_EQ(hipMalloc(&pe.d_local_dummy, static_cast<std::size_t>(cap_entries) * H * sizeof(float)), hipSuccess);
+                    ASSERT_EQ(hipMalloc(&pe.d_act, sizeof(std::int32_t)), hipSuccess);
+                    ASSERT_EQ(hipMalloc(&pe.d_grant, sizeof(MoEOverlayActivationDeviceEpochGrant)), hipSuccess);
+                    ASSERT_EQ(hipMalloc(&pe.d_pl_ticket, sizeof(DeviceMoEOverlayEpochTicket)), hipSuccess);
+                    ASSERT_EQ(hipMalloc(&pe.d_pl_status, sizeof(DeviceMoEOverlayEpochStatus)), hipSuccess);
+                    ASSERT_EQ(hipMemsetAsync(pe.d_pl_ticket, 0, sizeof(DeviceMoEOverlayEpochTicket), pe.stream), hipSuccess);
+                    ASSERT_EQ(hipMemsetAsync(pe.d_pl_status, 0, sizeof(DeviceMoEOverlayEpochStatus), pe.stream), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_rid, static_cast<std::size_t>(M) * sizeof(std::int32_t), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_off, static_cast<std::size_t>(M + 1) * sizeof(std::int32_t), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_eid, static_cast<std::size_t>(cap_entries) * sizeof(std::int32_t), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_wt, static_cast<std::size_t>(cap_entries) * sizeof(float), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_os, static_cast<std::size_t>(cap_entries) * sizeof(std::int32_t), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_cs, static_cast<std::size_t>(cap_entries) * sizeof(std::int32_t), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_ret, static_cast<std::size_t>(cap_entries) * H * sizeof(float), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_wide, static_cast<std::size_t>(M) * sizeof(std::int32_t), hipHostMallocPortable | hipHostMallocMapped), hipSuccess);
+                    ASSERT_EQ(hipHostMalloc(&pe.m_ctrl, sizeof(MoEOverlayActivationEpochControl), hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent), hipSuccess);
+                    ASSERT_EQ(hipStreamSynchronize(pe.stream), hipSuccess);
+                }
+
+                // Run 3 scenarios: (0) dense + wide overflow + narrow->wide promotion, (1) skewed valid_empty on last peer, (2) all-empty!
+                struct ScenarioData
+                {
+                    std::vector<std::vector<std::int32_t>> rid, off, eid, os, cs;
+                    std::vector<std::vector<float>> wt;
+                };
+                auto buildScenario = [&](int scen) -> ScenarioData {
+                    ScenarioData sd;
+                    sd.rid.resize(P); sd.off.resize(P); sd.eid.resize(P); sd.os.resize(P); sd.cs.resize(P); sd.wt.resize(P);
+                    const int active_phys = (scen == 2) ? 0 : (scen == 1 ? std::max(2, M - 3) : M);
+                    for (std::size_t p = 0u; p < P; ++p)
+                    {
+                        if (scen == 2 || (scen == 1 && p + 1u == P))
+                        {
+                            sd.off[p].push_back(0);
+                            continue;
+                        }
+                        for (int r = 0; r < active_phys; ++r)
+                        {
+                            // Make some rows sparse (only subset of peers active!) and most rows dense!
+                            if (r % 5 == 4 && (static_cast<std::size_t>(r) + p) % 2u == 1u)
+                                continue;
+                            const int lr_idx = static_cast<int>(sd.rid[p].size());
+                            sd.rid[p].push_back(r);
+                            sd.off[p].push_back(static_cast<std::int32_t>(sd.eid[p].size()));
+                            const int slots_here = (r == 2) ? 2 : (1 + ((r + static_cast<int>(p)) % 2));
+                            for (int s = 0; s < slots_here; ++s)
+                            {
+                                const int e = static_cast<int>((p + static_cast<std::size_t>((r + s) * P)) % static_cast<std::size_t>(E));
+                                sd.eid[p].push_back(e);
+                                // Row 1: wide overflow on peer 0; Row 3: moderately large per-peer so sum crosses int16!
+                                float w = 0.14f + 0.05f * float(s + static_cast<int>(p));
+                                if (r == 1 && p == 0u && s == 0) w = 42.0f;
+                                if (r == 3 && s == 0) w = 16.0f;
+                                sd.wt[p].push_back(w);
+                                // Disjoint orig0 slots across peers on same row r!
+                                const int orig_slot = r * K + static_cast<int>(p) * 2 + s;
+                                sd.os[p].push_back(orig_slot);
+                                sd.cs[p].push_back(lr_idx * K + s);
+                            }
+                        }
+                        sd.off[p].push_back(static_cast<std::int32_t>(sd.eid[p].size()));
+                    }
+                    return sd;
+                };
+
+                // Helper to run all P GPUs concurrently with a chosen enable_flags (0=direct, 1=P0b, 2=P2b, 3=P0b+P2b)
+                auto runAllPeers = [&](const ScenarioData &sd, std::uint32_t enable_flags, int replays,
+                                       std::vector<std::int32_t> &out_reconstructed,
+                                       bool verify_folded_zero) {
+                    const std::uint64_t g = ++gen;
+                    std::vector<hipGraph_t> graphs(P, nullptr);
+                    std::vector<hipGraphExec_t> execs(P, nullptr);
+
+                    for (std::size_t p = 0u; p < P; ++p)
+                    {
+                        auto &pe = peers[p];
+                        ASSERT_EQ(hipSetDevice(pe.ord), hipSuccess);
+                        const std::size_t lr = sd.rid[p].size();
+                        const std::size_t le = sd.eid[p].size();
+                        if (lr > 0u) std::memcpy(pe.m_rid, sd.rid[p].data(), lr * sizeof(std::int32_t));
+                        std::memcpy(pe.m_off, sd.off[p].data(), (lr + 1u) * sizeof(std::int32_t));
+                        if (le > 0u)
+                        {
+                            std::memcpy(pe.m_eid, sd.eid[p].data(), le * sizeof(std::int32_t));
+                            std::memcpy(pe.m_wt, sd.wt[p].data(), le * sizeof(float));
+                            std::memcpy(pe.m_os, sd.os[p].data(), le * sizeof(std::int32_t));
+                            std::memcpy(pe.m_cs, sd.cs[p].data(), le * sizeof(std::int32_t));
+                        }
+
+                        rocm::MappedFollowerInSwitchP2PBinding p2p{};
+                        if (enable_flags != 0u)
+                        {
+                            p2p.peer_count = static_cast<std::uint32_t>(P);
+                            p2p.my_peer_id = static_cast<std::uint32_t>(p);
+                            p2p.my_clique_id = static_cast<std::uint32_t>(p);
+                            p2p.max_rows = static_cast<std::uint32_t>(M);
+                            p2p.enable_flags = enable_flags;
+                            p2p.clique_size = static_cast<std::uint32_t>(P);
+                            for (std::size_t q = 0u; q < P; ++q)
+                            {
+                                p2p.peer_clique_ids[q] = static_cast<std::uint8_t>(q);
+                                p2p.peer_slabs[q] = peers[q].d_p2p_slab;
+                            }
+                        }
+
+                        MoEOverlayRoutePlacementDeviceBinding pl{};
+                        pl.banks[0] = {pe.fx.runtime_dev.ptr->banks[0].overlay_route_participant, &pe.fx.runtime_dev.ptr->banks[0].epoch};
+                        pl.banks[1] = {pe.fx.runtime_dev.ptr->banks[1].overlay_route_participant, &pe.fx.runtime_dev.ptr->banks[1].epoch};
+                        pl.ticket = pe.d_pl_ticket;
+                        pl.status = pe.d_pl_status;
+                        pl.expert_count = static_cast<std::uint32_t>(E);
+
+                        const auto wire_pol = MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles;
+                        const DeviceId dev = DeviceId::rocm(pe.ord);
+
+                        if (is_grouped)
+                        {
+                            rocm::MappedFollowerMoEGroupedArgs ag{};
+                            ag.barrier_state = reinterpret_cast<std::uint32_t *>(pe.d_scratch + rocm::MappedFollowerGroupedScratchLayout::kBarrierOffset);
+                            ag.scratch_header = reinterpret_cast<rocm::MappedFollowerGroupedHeader *>(pe.d_scratch + rocm::MappedFollowerGroupedScratchLayout::kHeaderOffset);
+                            ag.scratch_hidden_q8 = pe.d_scratch + rocm::MappedFollowerGroupedScratchLayout::kHiddenQ8Offset;
+                            ag.scratch_gate_partials = reinterpret_cast<float *>(pe.d_scratch + rocm::MappedFollowerGroupedScratchLayout::gatePartialsOffset(M, H));
+                            ag.scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(pe.d_scratch + rocm::MappedFollowerGroupedScratchLayout::rowFixed32Offset(M, H, K, F));
+                            ag.dispatch_packet.packet = {pe.m_rid, pe.m_off, pe.m_eid, pe.m_wt, pe.m_os, pe.m_cs, h_shared_hid, static_cast<std::size_t>(M), static_cast<std::size_t>(cap_entries), H, K};
+                            ag.dispatch_packet.placement = pl;
+                            ag.dispatch_packet.hidden_payload_layout = MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows;
+                            ag.dispatch_packet.control = pe.m_ctrl; ag.dispatch_packet.grant = pe.d_grant;
+                            ag.dispatch_packet.hidden_rows_fp32 = h_shared_hid;
+                            ag.dispatch_packet.routing_indices_fp32 = pe.m_wt; ag.dispatch_packet.routing_weights_fp32 = pe.m_wt;
+                            ag.dispatch_packet.active_row_count_device = pe.d_act;
+                            ag.dispatch_packet.physical_rows = M; ag.dispatch_packet.stage_ordinal = 0u; ag.dispatch_packet.model_layer_index = 0;
+                            ag.dispatch_packet.prefill_wire_policy = wire_pol;
+                            ag.dispatch_acquire = {&pe.m_ctrl->buffers[0].dispatch_signal.value, 1u};
+                            ag.return_packet.local_canonical_route_contributions_fp32 = pe.d_local_dummy;
+                            ag.return_packet.dispatch = ag.dispatch_packet.packet;
+                            ag.return_packet.returned = {pe.m_ret, static_cast<std::size_t>(cap_entries), H, pe.m_wide};
+                            ag.return_packet.control = pe.m_ctrl; ag.return_packet.grant = pe.d_grant;
+                            ag.return_packet.physical_rows = M; ag.return_packet.stage_ordinal = 0u; ag.return_packet.model_layer_index = 0;
+                            ag.return_packet.prefill_wire_policy = wire_pol;
+                            ag.return_publication = {&pe.m_ctrl->buffers[0].return_signal.value, 1u};
+                            ag.runtime = pe.fx.runtime_dev.ptr; ag.physical_rows = M; ag.hidden_columns = H; ag.routed_columns = F; ag.experts = E; ag.top_k = K;
+                            ag.gate_execution_mask = pe.fx.gate_mask; ag.down_execution_mask = pe.fx.down_mask; ag.observe_histogram = 0u;
+                            ag.p2p = p2p;
+
+                            const auto prog = rocm::prepareMappedFollowerMoEGrouped(dev, ag, g);
+                            EXPECT_EQ(prog.resources.private_bytes, 0u);
+                            ASSERT_EQ(hipStreamBeginCapture(pe.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+                            rocm::launchMappedFollowerMoEGrouped(prog, ag, pe.stream, g);
+                            ASSERT_EQ(hipStreamEndCapture(pe.stream, &graphs[p]), hipSuccess);
+                        }
+                        else
+                        {
+                            using PL = rocm::MappedFollowerPrefillScratchLayout;
+                            rocm::MappedFollowerMoEPrefillArgs ap{};
+                            ap.barrier_state = reinterpret_cast<std::uint32_t *>(pe.d_scratch + PL::kBarrierOffset);
+                            ap.scratch_header = reinterpret_cast<rocm::MappedFollowerPrefillHeader *>(pe.d_scratch + PL::kHeaderOffset);
+                            ap.scratch_hidden_q8 = reinterpret_cast<std::int8_t *>(pe.d_scratch + PL::hiddenQ8Offset());
+                            ap.scratch_hidden_sc = reinterpret_cast<float *>(pe.d_scratch + PL::hiddenScOffset(M, H));
+                            ap.scratch_hidden_sm = reinterpret_cast<std::int32_t *>(pe.d_scratch + PL::hiddenSmOffset(M, H));
+                            ap.scratch_act_q8 = reinterpret_cast<std::int8_t *>(pe.d_scratch + PL::actQ8Offset(M, H));
+                            ap.scratch_act_sc = reinterpret_cast<float *>(pe.d_scratch + PL::actScOffset(M, H, K, F));
+                            ap.scratch_act_sm = reinterpret_cast<std::int32_t *>(pe.d_scratch + PL::actSmOffset(M, H, K, F));
+                            ap.scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(pe.d_scratch + PL::rowFixed32Offset(M, H, K, F));
+                            ap.dispatch_packet.packet = {pe.m_rid, pe.m_off, pe.m_eid, pe.m_wt, pe.m_os, pe.m_cs, h_shared_hid, static_cast<std::size_t>(M), static_cast<std::size_t>(cap_entries), H, K};
+                            ap.dispatch_packet.placement = pl;
+                            ap.dispatch_packet.hidden_payload_layout = MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows;
+                            ap.dispatch_packet.control = pe.m_ctrl; ap.dispatch_packet.grant = pe.d_grant;
+                            ap.dispatch_packet.hidden_rows_fp32 = h_shared_hid;
+                            ap.dispatch_packet.routing_indices_fp32 = pe.m_wt; ap.dispatch_packet.routing_weights_fp32 = pe.m_wt;
+                            ap.dispatch_packet.active_row_count_device = pe.d_act;
+                            ap.dispatch_packet.physical_rows = M; ap.dispatch_packet.stage_ordinal = 0u; ap.dispatch_packet.model_layer_index = 0;
+                            ap.dispatch_packet.prefill_wire_policy = wire_pol;
+                            ap.dispatch_acquire = {&pe.m_ctrl->buffers[0].dispatch_signal.value, 1u};
+                            ap.return_packet.local_canonical_route_contributions_fp32 = pe.d_local_dummy;
+                            ap.return_packet.dispatch = ap.dispatch_packet.packet;
+                            ap.return_packet.returned = {pe.m_ret, static_cast<std::size_t>(cap_entries), H, pe.m_wide};
+                            ap.return_packet.control = pe.m_ctrl; ap.return_packet.grant = pe.d_grant;
+                            ap.return_packet.physical_rows = M; ap.return_packet.stage_ordinal = 0u; ap.return_packet.model_layer_index = 0;
+                            ap.return_packet.prefill_wire_policy = wire_pol;
+                            ap.return_publication = {&pe.m_ctrl->buffers[0].return_signal.value, 1u};
+                            ap.runtime = pe.fx.runtime_dev.ptr; ap.physical_rows = M; ap.hidden_columns = H; ap.routed_columns = F; ap.experts = E; ap.top_k = K;
+                            ap.gate_execution_mask = pe.fx.gate_mask; ap.down_execution_mask = pe.fx.down_mask; ap.observe_histogram = 0u;
+                            ap.p2p = p2p;
+
+                            const auto prog = rocm::prepareMappedFollowerMoEPrefill(dev, ap, g);
+                            EXPECT_EQ(prog.resources.private_bytes, 0u);
+                            ASSERT_EQ(hipStreamBeginCapture(pe.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+                            rocm::launchMappedFollowerMoEPrefill(prog, ap, pe.stream, g);
+                            ASSERT_EQ(hipStreamEndCapture(pe.stream, &graphs[p]), hipSuccess);
+                        }
+                        std::size_t nnodes = 0u;
+                        ASSERT_EQ(hipGraphGetNodes(graphs[p], nullptr, &nnodes), hipSuccess);
+                        EXPECT_EQ(nnodes, 1u);
+                        ASSERT_EQ(hipGraphInstantiate(&execs[p], graphs[p], nullptr, nullptr, 0), hipSuccess);
+                    }
+
+                    for (int rep = 0; rep < replays; ++rep)
+                    {
+                        // Reset control/grant + sentinel-fill mapped_out (0xCD) so we PROVE non-owner writes 0 bytes!
+                        for (std::size_t p = 0u; p < P; ++p)
+                        {
+                            auto &pe = peers[p];
+                            ASSERT_EQ(hipSetDevice(pe.ord), hipSuccess);
+                            const std::size_t lr = sd.rid[p].size();
+                            const std::size_t le = sd.eid[p].size();
+                            std::memset(pe.m_ret, 0xCD, static_cast<std::size_t>(cap_entries) * H * sizeof(float));
+                            for (int r = 0; r < M; ++r) pe.m_wide[r] = -1;
+
+                            MoEOverlayActivationEpochControl hc{};
+                            hc.channel.magic = kMoEOverlayActivationMagic; hc.channel.abi_version = kMoEOverlayActivationABIVersion; hc.channel.stage_count = 1u;
+                            hc.channel.prefill_wire_policy = static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles);
+                            hc.admission.last_generation = 1u; hc.admission.digest = kTestDigest;
+                            hc.admission.state = static_cast<std::uint32_t>(MoEOverlayActivationAdmissionState::Armed); hc.admission.ready_signal = 1u;
+                            hc.identity.digest = kTestDigest; hc.identity.epoch_generation = 1u; hc.identity.placement_epoch_floor = 1u;
+                            hc.identity.physical_rows_per_request = M; hc.identity.stage_count = 1u;
+                            hc.buffers[0].dispatch_descriptor = {kTestDigest, 1u, 1u, lr, le, moeOverlayDispatchPayloadBytes(lr, le, H), 0u, 0};
+                            hc.buffers[0].dispatch_signal.value = 1u;
+                            *pe.m_ctrl = hc;
+
+                            MoEOverlayActivationDeviceEpochGrant hg{};
+                            hg.digest = kTestDigest; hg.generation = 1u; hg.placement_epoch = 1u; hg.stage_count = 1u; hg.physical_rows = M;
+                            hg.last_consumed_stage = -1; hg.last_published_stage = -1;
+                            hg.endpoint = static_cast<std::uint32_t>(MoEOverlayActivationEndpoint::Follower);
+                            hg.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active);
+                            hg.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+                            hg.graph_role = tc.role;
+                            ASSERT_EQ(hipMemcpyAsync(pe.d_grant, &hg, sizeof(hg), hipMemcpyHostToDevice, pe.stream), hipSuccess);
+                            ASSERT_EQ(hipStreamSynchronize(pe.stream), hipSuccess);
+                        }
+
+                        // Launch ALL P GPUs concurrently so P2P barriers proceed in lockstep!
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (std::size_t p = 0u; p < P; ++p)
+                        {
+                            ASSERT_EQ(hipSetDevice(peers[p].ord), hipSuccess);
+                            ASSERT_EQ(hipGraphLaunch(execs[p], peers[p].stream), hipSuccess);
+                        }
+                        for (std::size_t p = 0u; p < P; ++p)
+                        {
+                            ASSERT_EQ(hipSetDevice(peers[p].ord), hipSuccess);
+                            ASSERT_EQ(hipStreamSynchronize(peers[p].stream), hipSuccess);
+                            EXPECT_EQ(peers[p].m_ctrl->buffers[0].return_signal.value, 1u)
+                                << tc.name << " P=" << P << " peer=" << p << " rep=" << rep;
+                        }
+                        const double elapsed_us = std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        if (H >= 2560 && rep + 1 == replays)
+                        {
+                            std::cout << "[P1-TIMING] " << tc.name << " P=" << P
+                                      << " flags=" << enable_flags
+                                      << " last_replay_us=" << elapsed_us << std::endl;
+                        }
+                    }
+
+                    // Reconstruct exact ReturnFoldGate int32 sum per (rid, col), skipping rw == 2!
+                    out_reconstructed.assign(static_cast<std::size_t>(M) * H, 0);
+                    std::size_t folded_zero_rows = 0u;
+                    for (std::size_t p = 0u; p < P; ++p)
+                    {
+                        const auto &pe = peers[p];
+                        const std::size_t lr = sd.rid[p].size();
+                        for (std::size_t r = 0u; r < lr; ++r)
+                        {
+                            const int rid = sd.rid[p][r];
+                            const int beg = sd.off[p][r];
+                            const int end = sd.off[p][r + 1u];
+                            if (end <= beg) continue;
+                            const int orig0 = sd.os[p][beg];
+                            const std::int32_t rw = pe.m_wide[r];
+                            if (rw == rocm::kMoEOverlayRowWideFlagFoldedIntoPeer)
+                            {
+                                ++folded_zero_rows;
+                                // Prove non-owner wrote ZERO payload bytes (0xCD sentinel untouched)!
+                                const auto *raw = reinterpret_cast<const std::uint8_t *>(pe.m_ret + std::size_t(orig0) * H);
+                                EXPECT_EQ(raw[0], 0xCDu);
+                                EXPECT_EQ(raw[std::size_t(H) * 2u - 1u], 0xCDu);
+                                continue;
+                            }
+                            ASSERT_TRUE(rw == 0 || rw == 1) << "Unexpected wide_flag=" << rw;
+                            const float *slot = pe.m_ret + static_cast<std::size_t>(orig0) * H;
+                            for (int c = 0; c < H; ++c)
+                            {
+                                const std::int32_t val = (rw == 1)
+                                    ? reinterpret_cast<const std::int32_t *>(slot)[c]
+                                    : static_cast<std::int32_t>(reinterpret_cast<const std::int16_t *>(slot)[c]);
+                                out_reconstructed[static_cast<std::size_t>(rid) * H + c] += val;
+                            }
+                        }
+                    }
+                    if (verify_folded_zero)
+                        EXPECT_GT(folded_zero_rows, 0u) << tc.name << " P=" << P << " expected in-switch folded rows!";
+
+                    for (std::size_t p = 0u; p < P; ++p)
+                    {
+                        ASSERT_EQ(hipSetDevice(peers[p].ord), hipSuccess);
+                        EXPECT_EQ(hipGraphExecDestroy(execs[p]), hipSuccess);
+                        EXPECT_EQ(hipGraphDestroy(graphs[p]), hipSuccess);
+                    }
+                };
+
+                for (int scen = 0; scen < 3; ++scen)
+                {
+                    const auto sd = buildScenario(scen);
+                    const int warm_reps = (scen == 0 && H >= 2560) ? 3 : 1;
+                    std::vector<std::int32_t> ref_sum, p0b_sum, p2b_sum, full_sum;
+                    runAllPeers(sd, /*enable_flags=*/0u, warm_reps, ref_sum, false);
+                    runAllPeers(sd, rocm::kMappedFollowerP2PEnableBroadcast, warm_reps, p0b_sum, false);
+                    EXPECT_EQ(std::memcmp(ref_sum.data(), p0b_sum.data(), ref_sum.size() * sizeof(std::int32_t)), 0)
+                        << tc.name << " P=" << P << " scen=" << scen << " P0b mismatch";
+                    runAllPeers(sd, rocm::kMappedFollowerP2PEnableReturnFold, warm_reps, p2b_sum, scen == 0);
+                    EXPECT_EQ(std::memcmp(ref_sum.data(), p2b_sum.data(), ref_sum.size() * sizeof(std::int32_t)), 0)
+                        << tc.name << " P=" << P << " scen=" << scen << " P2b mismatch";
+                    runAllPeers(sd, rocm::kMappedFollowerP2PEnableBroadcast | rocm::kMappedFollowerP2PEnableReturnFold,
+                                /*replays=*/5, full_sum, scen == 0);
+                    EXPECT_EQ(std::memcmp(ref_sum.data(), full_sum.data(), ref_sum.size() * sizeof(std::int32_t)), 0)
+                        << tc.name << " P=" << P << " scen=" << scen << " Full Pillar-1 P0b+P2b mismatch";
+                }
+
+                for (std::size_t p = 0u; p < P; ++p)
+                {
+                    auto &pe = peers[p];
+                    ASSERT_EQ(hipSetDevice(pe.ord), hipSuccess);
+                    (void)hipFree(pe.d_scratch);
+                    (void)hipFree(pe.d_p2p_slab);
+                    (void)hipFree(pe.d_local_dummy);
+                    (void)hipFree(pe.d_act);
+                    (void)hipFree(pe.d_pl_ticket);
+                    (void)hipFree(pe.d_pl_status);
+                    (void)hipFree(pe.d_grant);
+                    (void)hipHostFree(pe.m_rid);
+                    (void)hipHostFree(pe.m_off);
+                    (void)hipHostFree(pe.m_eid);
+                    (void)hipHostFree(pe.m_wt);
+                    (void)hipHostFree(pe.m_os);
+                    (void)hipHostFree(pe.m_cs);
+                    (void)hipHostFree(pe.m_ret);
+                    (void)hipHostFree(pe.m_wide);
+                    (void)hipHostFree(pe.m_ctrl);
+                    (void)hipStreamDestroy(pe.stream);
+                }
+                (void)hipHostFree(h_shared_hid);
+            }
+        }
+        ASSERT_EQ(hipSetDevice(kDev), hipSuccess);
     }
 
 } // namespace

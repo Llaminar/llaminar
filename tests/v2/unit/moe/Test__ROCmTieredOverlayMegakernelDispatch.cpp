@@ -232,6 +232,8 @@ TEST(ROCmTieredOverlayMegakernelDispatch, ScratchAndLayoutContractsAreAlignedAnd
     const std::size_t gf_bytes = MappedFollowerGroupedScratchLayout::totalBytes(16, 2560, 10, 640);
     EXPECT_EQ(gf_bytes % 64u, 0u);
     EXPECT_GT(gf_bytes, MappedFollowerGroupedScratchLayout::gatePartialsOffset(16, 2560));
+    EXPECT_EQ(MappedFollowerGroupedScratchLayout::rowFixed32Offset(16, 2560, 10, 640) % 64u, 0u);
+    EXPECT_GT(gf_bytes, MappedFollowerGroupedScratchLayout::rowFixed32Offset(16, 2560, 10, 640));
     EXPECT_LT(gf_bytes, std::size_t{2} * 1024u * 1024u); // <= 2 MiB for full M=16 QFN
 
     const std::size_t pf_follower_bytes = MappedFollowerGroupedScratchLayout::totalBytes(512, 2560, 10, 640);
@@ -241,6 +243,21 @@ TEST(ROCmTieredOverlayMegakernelDispatch, ScratchAndLayoutContractsAreAlignedAnd
     EXPECT_EQ(MappedFollowerPrefillScratchLayout::actQ8Offset(512, 2560) % 64u, 0u);
     EXPECT_EQ(MappedFollowerPrefillScratchLayout::rowFixed32Offset(512, 2560, 10, 640) % 64u, 0u);
     EXPECT_LT(pf_follower_bytes, std::size_t{16} * 1024u * 1024u); // <= 16 MiB for full M=512 QFN
+
+    // In-Switch P2P exchange slab contracts (topology-flexible K = 1..8, 64B aligned, bounded).
+    EXPECT_EQ(kMoEOverlayRowWideFlagFoldedIntoPeer, 2);
+    EXPECT_EQ(kMaxMappedFollowerP2PPeers, 8u);
+    EXPECT_EQ(MappedFollowerP2PSlabLayout::kControlBytes % 64u, 0u);
+    EXPECT_EQ(MappedFollowerP2PSlabLayout::hiddenInboxOffset() % 64u, 0u);
+    EXPECT_EQ(MappedFollowerP2PSlabLayout::returnInboxOffset(512, 2560) % 64u, 0u);
+    EXPECT_EQ(MappedFollowerP2PSlabLayout::totalBytes(512, 2560, 4u) % 64u, 0u);
+    EXPECT_LT(MappedFollowerP2PSlabLayout::totalBytes(512, 2560, 4u), std::size_t{20} * 1024u * 1024u);
+    EXPECT_EQ(MappedFollowerP2PSlabLayout::returnInboxBytes(512, 2560, 1u), 0u);
+    MappedFollowerInSwitchP2PBinding p2p_default{};
+    EXPECT_FALSE(p2p_default.active());
+    p2p_default.peer_count = 4u;
+    p2p_default.enable_flags = kMappedFollowerP2PEnableBroadcast | kMappedFollowerP2PEnableReturnFold;
+    EXPECT_TRUE(p2p_default.active());
 
     const std::size_t gv_bytes = mappedGroupedVerifierHCFFNScratchBytes(16, 2560, 320, 512, 10, 640, 640);
     EXPECT_EQ(gv_bytes % 64u, 0u);
