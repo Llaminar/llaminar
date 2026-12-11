@@ -743,6 +743,37 @@ TEST(PlanningWeightServiceModel, LargeProjectionSamplesBoundRowsWithoutChangingK
     EXPECT_TRUE(bounded);
 }
 
+TEST(PlanningWeightServiceModel, EqualVolumeProjectionTiePrefersWiderSampledOutputRows)
+{
+    PlanningGGUFFixture file(false, false, GGUFTensorType::IQ2_S);
+    PlanningModelSource source(file.path());
+    auto profile = source.metadata().memoryProfile();
+    // Add an equal-volume transpose pair in Q8_0: narrow-N (320 x 10240) vs wide-N (10240 x 320).
+    // Calibration caps rows at 1024, so breaking equal-volume ties toward wider min(N, 1024)
+    // avoids skinny-N GPU wave starvation representing the entire format family.
+    profile.tensors.push_back({.name = "blk.0.hc_attn_down.weight", .native_bytes = 320ull * 10240 / 32 * 34,
+        .quant_type = "Q8_0", .elements = 320ull * 10240, .K = 10240, .layer_index = 0});
+    profile.tensors.push_back({.name = "blk.0.hc_attn_up.weight", .native_bytes = 10240ull * 320 / 32 * 34,
+        .quant_type = "Q8_0", .elements = 10240ull * 320, .K = 320, .layer_index = 0});
+    const auto selected = PlanningWeightServiceModel::samples(PlanningModelMetadata(profile, 2));
+    bool found_up = false;
+    for (const auto &sample : selected)
+        if (const auto *matrix = std::get_if<PlanningModelSampleRequest>(&sample))
+            if (matrix->tensor_name == "blk.0.hc_attn_up.weight")
+            {
+                const auto *rows = std::get_if<PlanningMatrixRows>(&matrix->selection);
+                ASSERT_NE(rows, nullptr);
+                EXPECT_EQ(rows->first, 0u);
+                EXPECT_EQ(rows->last, 1024u);
+                found_up = true;
+            }
+            else
+            {
+                EXPECT_NE(matrix->tensor_name, "blk.0.hc_attn_down.weight");
+            }
+    EXPECT_TRUE(found_up);
+}
+
 namespace
 {
     /** @return Codec topology augmented with the physical facts required by production admission. */

@@ -358,6 +358,7 @@ namespace llaminar2
             timing.prepare(memory);
             pool_growth.add(timing.residentMemoryBytes(),
                 GPUGraphMemoryContract::observationScope(memory->backing(device)));
+            timing.stabilizeDeviceClock();
             auto observed = timing.observe();
             LOG_INFO("[PlanningExpertWall] device=" << device.toString() << " layer=" << description.layer << " rows=" << rows
                 << " phase=warmup_and_isolated_measure seconds="

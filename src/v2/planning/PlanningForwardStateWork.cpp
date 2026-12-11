@@ -108,13 +108,52 @@ namespace llaminar2
                 const double position = two - one;
                 const double anchor = one - (two - one);
                 const double pairs = invocation.causalPairs();
-                // Two dot products cost 4*D per pair. Softmax's subtract,
-                // exponent, sum, reciprocal and scale form a scalar-op proxy,
-                // not an assertion that transcendental instructions cost one FMA.
-                const double operations = query_heads * pairs * (4.0 * profile.head_dim + 5.0);
+                const bool is_sparse = profile.flash_next &&
+                    profile.flash_next->selected_token_budget > 0 &&
+                    std::find(profile.flash_next->sparse_decoder_layers.begin(),
+                              profile.flash_next->sparse_decoder_layers.end(),
+                              static_cast<uint32_t>(layer)) != profile.flash_next->sparse_decoder_layers.end();
+                double effective_pairs = pairs;
+                double operations = 0.0;
+                double kv_read_bytes = (invocation.precedingContext() + rows) * position + anchor;
+                if (is_sparse)
+                {
+                    const auto &sparse = *profile.flash_next;
+                    const double k_budget = static_cast<double>(sparse.selected_token_budget);
+                    // Exact per-row bounded selected token count: sum_{r=0..M-1} min(C + r + 1, K).
+                    const double n_below = std::clamp(std::floor(k_budget - invocation.precedingContext()), 0.0, rows);
+                    effective_pairs =
+                        n_below * (invocation.precedingContext() + 1.0) +
+                        n_below * (n_below - 1.0) * 0.5 +
+                        (rows - n_below) * k_budget;
+                    operations = query_heads * effective_pairs * (4.0 * profile.head_dim + 5.0);
+                    // For M=1 decode, sparse attention reads at most min(C+1, K) KV positions;
+                    // for grouped prefill, the union of selected positions is bounded by min(C+M, selected_pairs).
+                    kv_read_bytes = std::min(invocation.precedingContext() + rows, effective_pairs) * position + anchor;
+                    if (invocation.precedingContext() + rows > k_budget &&
+                        sparse.indexer_query_heads > 0 && sparse.indexer_head_dimension > 0 &&
+                        sparse.compression_ratio > 0)
+                    {
+                        // Pooled-block indexer scoring and pooled-key scan active only above sparse budget.
+                        const double ratio = static_cast<double>(sparse.compression_ratio);
+                        const double pooled_pairs = pairs / ratio;
+                        operations += static_cast<double>(sparse.indexer_query_heads) * pooled_pairs *
+                            (2.0 * static_cast<double>(sparse.indexer_head_dimension) + 2.0);
+                        kv_read_bytes += ((invocation.precedingContext() + rows) / ratio) *
+                            static_cast<double>(std::max<uint32_t>(1u, sparse.indexer_key_heads)) *
+                            static_cast<double>(sparse.indexer_head_dimension) * sizeof(uint16_t);
+                    }
+                }
+                else
+                {
+                    // Two dot products cost 4*D per pair. Softmax's subtract,
+                    // exponent, sum, reciprocal and scale form a scalar-op proxy,
+                    // not an assertion that transcendental instructions cost one FMA.
+                    operations = query_heads * pairs * (4.0 * profile.head_dim + 5.0);
+                }
                 result.push_back({layer, invocation.rows(), PlanningAttentionStateWork{
-                    query_heads, kv_heads, profile.head_dim, pairs, operations,
-                    (invocation.precedingContext() + rows) * position + anchor,
+                    query_heads, kv_heads, profile.head_dim, effective_pairs, operations,
+                    kv_read_bytes,
                     rows * position,
                     sizeof(float) * rows * (2.0 * query_heads + 2.0 * kv_heads) * profile.head_dim}});
             }

@@ -99,6 +99,8 @@ namespace llaminar2
         /** @brief Launch a sealed parent's clock-bracketed work once, then read its compact clock bank. */
         std::vector<PlanningServiceObservation> samplesFromPreparedParent(
             std::span<const PlanningMeasurementWork> work, const IGPUGraphCapture &graph);
+        /** @brief Drain submitted stream work using the sampler's existing nonblocking Ordering event. */
+        void awaitStreamCompletion();
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };
@@ -111,11 +113,38 @@ namespace llaminar2
         PlanningPreparedGPUObservation(PlanningPreparedGPUObservation&&);
         PlanningPreparedGPUObservation& operator=(PlanningPreparedGPUObservation&&);
         PlanningPreparedGPUObservation(const PlanningPreparedGPUObservation&)=delete;
+        /**
+         * @brief Stabilize device clocks before timed observation using bounded body launches.
+         * @param min_warmup_seconds Minimum GPU-busy wall duration before checking steady-state convergence.
+         * @param max_warmup_launches Upper bound on warmup body submissions.
+         * @param max_warmup_seconds Hard upper bound on total warmup wall duration (`>= min_warmup_seconds`).
+         * @param warmup_body Optional already-instantiated same-stream body graph (e.g. a retained
+         *        full-grid prefill body used to lift GPU DPM clocks before a tiny single-row observation).
+         *        When null, warms using this observation's own body graph.
+         * @throws std::invalid_argument For non-positive, non-finite, inverted bounds, or mismatched/uninstantiated warmup_body.
+         * @throws std::logic_error For foreign-thread, un-prepared, consumed, moved or host-published owners.
+         * @throws std::runtime_error On submission or completion failure (transitions owner to Failed).
+         *
+         * Runs uninterrupted ~8 ms bursts on the exact stream until both `min_warmup_seconds` has
+         * elapsed and consecutive bursts converge within steady-state latency, draining via the
+         * existing nonblocking Ordering event without touching the clock buffer or parent graph.
+         */
+        void stabilizeDeviceClock(
+            double min_warmup_seconds = 0.030,
+            int max_warmup_launches = 4096,
+            double max_warmup_seconds = 0.120,
+            const IGPUGraphCapture *warmup_body = nullptr);
         /** @brief Consume the sealed owner using its explicit contiguous or freshly published protocol.
          * @return Three measured invocations; one warmup and every host publication are outside the clock interval.
          * @throws std::logic_error For foreign-thread, consumed, moved or invalid executable state.
          */
         PlanningServiceObservation observe();
+        /**
+         * @brief Retire clock/parent/marker graphs after contiguous observe() and transfer only the body graph.
+         * @return Already-instantiated production body executable for same-stream clock warmup of a subsequent phase.
+         * @throws std::logic_error For foreign-thread, unconsumed, moved, host-published, or already-released owners.
+         */
+        std::unique_ptr<IGPUGraphCapture> releaseBodyAfterObserve();
         /** @brief Instantiate and seal the original four-graph family without executing its body.
          * @param memory Canonical authority admitting every graph runtime context.
          * @throws std::logic_error For repeated, foreign or incomplete preparation.

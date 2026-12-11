@@ -286,7 +286,7 @@ namespace
     struct ProjectionClockState
     {
         void *stream = nullptr;
-        int graphs_live = 0, graphs_retired = 0, body_launches = 0, parent_launches = 0;
+        int graphs_live = 0, clock_graphs_live = 0, graphs_retired = 0, body_launches = 0, parent_launches = 0;
         int event_creates = 0, event_destroys = 0, ordering = 0, readbacks = 0, reads = 0, parent_bodies = 4;
         int fail_create = -1, fail_launch = -1;
         bool fail_instantiate = false, fail_readback = false, fail_query = false, completed = false;
@@ -304,9 +304,9 @@ namespace
         bool body;
         /** @brief Track each independently owned fragment and parent, without native allocation. */
         ProjectionClockGraph(ProjectionClockState &s, bool original) : state(s), body(original)
-        { ++state.graphs_live; stream=state.stream; executable=false; allow_capture=true; }
+        { ++state.graphs_live; if (!body) ++state.clock_graphs_live; stream=state.stream; executable=false; allow_capture=true; }
         /** @brief Preserve clock-backing retirement after all graph borrowers. */
-        ~ProjectionClockGraph() override { --state.graphs_live; ++state.graphs_retired; }
+        ~ProjectionClockGraph() override { --state.graphs_live; if (!body) --state.clock_graphs_live; ++state.graphs_retired; }
         /** @brief Graph context preparation does not allocate device storage in a Unit double. */
         bool prepareRuntimeContextStorage(const std::shared_ptr<PhysicalMemoryAuthority> &) override { return true; }
         /** @brief Inject instance failure without permitting an eager substitute. */
@@ -381,7 +381,7 @@ namespace
         /** @brief Retain the original worker through its compact timestamp lifetime. */
         explicit ProjectionClockBuffer(ProjectionClockWorker &w):worker(w){}
         /** @brief Embedded marker pointers cannot outlive their backing storage. */
-        ~ProjectionClockBuffer() override {if(!worker.state.slots.empty())EXPECT_EQ(worker.state.graphs_live,0);}
+        ~ProjectionClockBuffer() override {if(!worker.state.slots.empty())EXPECT_EQ(worker.state.clock_graphs_live,0);}
         /** @return One exact start/stop pair for the whole three-body batch. */
         size_t slotCount() const noexcept override {return 2;}
         /** @return Fixed synthetic clock; host gaps and event intervals cannot change it. */
@@ -802,6 +802,106 @@ TEST(PlanningExecutionMeasurement, PreparedGPUObservationRetiresOnPreparationAnd
             EXPECT_THROW(token.observe(),std::logic_error);
         });
         EXPECT_EQ(state.graphs_live,0);EXPECT_EQ(state.event_creates,state.event_destroys);
+    }
+}
+
+/** @test Bounded clock stabilization warms only the production body without touching clock bank or parent count. */
+TEST(PlanningExecutionMeasurement, PreparedGPUObservationStabilizesDeviceClockWithoutMutatingClockBank)
+{
+    ProjectionClockState state;
+    ProjectionClockWorker worker(state);
+    worker.submitAndWait([&] {
+        auto token = PlanningExecutionMeasurement::recordGPU(work(), worker,
+            std::make_unique<ProjectionClockBuffer>(worker), std::make_unique<ProjectionClockGraph>(state, true));
+        EXPECT_THROW(token.stabilizeDeviceClock(0.001, 4), std::logic_error);
+        token.prepare(projectionClockMemory());
+        EXPECT_THROW(token.stabilizeDeviceClock(0.0, 4), std::invalid_argument);
+        EXPECT_THROW(token.stabilizeDeviceClock(-0.001, 4), std::invalid_argument);
+        EXPECT_THROW(token.stabilizeDeviceClock(std::numeric_limits<double>::quiet_NaN(), 4), std::invalid_argument);
+        EXPECT_THROW(token.stabilizeDeviceClock(0.001, 0), std::invalid_argument);
+        EXPECT_EQ(state.body_launches, 0);
+        EXPECT_EQ(state.parent_launches, 0);
+        EXPECT_EQ(state.readbacks, 0);
+        EXPECT_EQ(state.reads, 0);
+        EXPECT_THROW(token.stabilizeDeviceClock(0.05, 6, 0.01), std::invalid_argument);
+        token.stabilizeDeviceClock(1.0, 6, 1.0);
+        EXPECT_EQ(state.body_launches, 6);
+        EXPECT_EQ(state.parent_launches, 0);
+        EXPECT_EQ(state.readbacks, 0);
+        EXPECT_EQ(state.reads, 0);
+        EXPECT_GE(state.ordering, 1);
+        const auto measured = token.observe();
+        EXPECT_DOUBLE_EQ(measured.elapsedSeconds(), .018);
+        EXPECT_DOUBLE_EQ(measured.completedWork(), 3 * work().perInvocation());
+        EXPECT_EQ(state.body_launches, 10);
+        EXPECT_EQ(state.parent_launches, 1);
+        EXPECT_EQ(state.readbacks, 1);
+        EXPECT_EQ(state.reads, 1);
+        EXPECT_THROW(token.stabilizeDeviceClock(0.001, 4, 0.01), std::logic_error);
+
+        // Detach only the standalone body after observe(): parent/markers retire immediately
+        // while the retained body can warm a second same-stream phase before its own observe().
+        auto retained_body = token.releaseBodyAfterObserve();
+        ASSERT_TRUE(retained_body != nullptr);
+        EXPECT_EQ(state.graphs_live, 1);
+        EXPECT_EQ(state.graphs_retired, 3);
+        EXPECT_THROW(token.releaseBodyAfterObserve(), std::logic_error);
+        EXPECT_THROW(token.observe(), std::logic_error);
+
+        auto phase2 = PlanningExecutionMeasurement::recordGPU(work(), worker,
+            std::make_unique<ProjectionClockBuffer>(worker), std::make_unique<ProjectionClockGraph>(state, true));
+        EXPECT_THROW(phase2.releaseBodyAfterObserve(), std::logic_error);
+        phase2.prepare(projectionClockMemory());
+        EXPECT_THROW(phase2.releaseBodyAfterObserve(), std::logic_error);
+        // Reject uninstantiated external warmup bodies.
+        ProjectionClockState aux_state;
+        ProjectionClockGraph uninstantiated(aux_state, true);
+        EXPECT_THROW(phase2.stabilizeDeviceClock(0.001, 4, 0.01, &uninstantiated), std::invalid_argument);
+        const int launches_before_ext = state.body_launches;
+        phase2.stabilizeDeviceClock(1.0, 5, 1.0, retained_body.get());
+        EXPECT_EQ(state.body_launches, launches_before_ext + 5);
+        EXPECT_EQ(state.parent_launches, 1);
+        const auto measured2 = phase2.observe();
+        EXPECT_DOUBLE_EQ(measured2.elapsedSeconds(), .018);
+        EXPECT_EQ(state.parent_launches, 2);
+        retained_body.reset();
+    });
+    EXPECT_EQ(state.graphs_live, 0);
+    EXPECT_EQ(state.graphs_retired, 8);
+    EXPECT_EQ(state.event_destroys, 2);
+
+    // Host-published observations must reject contiguous clock stabilization and body release.
+    {
+        ProjectionClockState pub_state;
+        ProjectionClockWorker pub_worker(pub_state);
+        pub_worker.submitAndWait([&] {
+            auto token = PlanningExecutionMeasurement::recordPublishedGPU(work(), pub_worker,
+                std::make_unique<ProjectionClockBuffer>(pub_worker),
+                std::make_unique<ProjectionClockGraph>(pub_state, true), [] {});
+            token.prepare(projectionClockMemory());
+            EXPECT_THROW(token.stabilizeDeviceClock(0.001, 4, 0.01), std::logic_error);
+            (void)token.observe();
+            EXPECT_THROW(token.releaseBodyAfterObserve(), std::logic_error);
+        });
+    }
+
+    // Launch or completion failure during clock stabilization fails closed so observe() cannot run.
+    for (int fault : {0, 1})
+    {
+        ProjectionClockState err_state;
+        ProjectionClockWorker err_worker(err_state);
+        err_worker.submitAndWait([&] {
+            auto token = PlanningExecutionMeasurement::recordGPU(work(), err_worker,
+                std::make_unique<ProjectionClockBuffer>(err_worker),
+                std::make_unique<ProjectionClockGraph>(err_state, true));
+            token.prepare(projectionClockMemory());
+            if (fault == 0) err_state.fail_launch = 2;
+            else err_state.fail_query = true;
+            EXPECT_THROW(token.stabilizeDeviceClock(1.0, 6, 1.0), std::runtime_error);
+            EXPECT_THROW(token.observe(), std::logic_error);
+        });
+        EXPECT_EQ(err_state.graphs_live, 0);
+        EXPECT_EQ(err_state.event_creates, err_state.event_destroys);
     }
 }
 

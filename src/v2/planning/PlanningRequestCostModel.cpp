@@ -758,6 +758,7 @@ namespace llaminar2
         result.compute = entry_seconds + terminal_seconds;
         result.stage_seconds.push_back(entry_seconds);
         std::vector<int> stage_layers(1, 0);
+        std::optional<std::size_t> ple_stage;
         std::vector<size_t> previous;
         for (int layer = 0; layer < layers; ++layer)
         {
@@ -966,6 +967,8 @@ namespace llaminar2
             result.stage_seconds.back() +=
                 (result.compute - layer_compute_before) + (result.communication - layer_comm_before);
             ++stage_layers.back();
+            if (profile.flash_next && layer == static_cast<int>(profile.flash_next->ple_decoder_layer))
+                ple_stage = result.stage_seconds.size() - 1u;
             previous = std::move(continuation);
         }
         result.stage_seconds.back() += terminal_seconds;
@@ -979,8 +982,11 @@ namespace llaminar2
         const double lookup_total = lookup.compute_seconds + lookup.communication_seconds;
         if (lookup_total > 0.0 && layers > 0)
         {
-            for (std::size_t s = 0; s < result.stage_seconds.size(); ++s)
-                result.stage_seconds[s] += lookup_total * (static_cast<double>(stage_layers[s]) / static_cast<double>(layers));
+            if (ple_stage && *ple_stage < result.stage_seconds.size())
+                result.stage_seconds[*ple_stage] += lookup_total;
+            else
+                for (std::size_t s = 0; s < result.stage_seconds.size(); ++s)
+                    result.stage_seconds[s] += lookup_total * (static_cast<double>(stage_layers[s]) / static_cast<double>(layers));
         }
         result.qualifications.insert(lookup.qualifications.begin(), lookup.qualifications.end());
         return result;

@@ -187,6 +187,7 @@ namespace llaminar2
         require(GPUGraphMemoryContract::acceptsFamilyObservation(device, GPUGraphMemoryGrowth{timing.residentMemoryBytes(),
             GPUGraphMemoryContract::observationScope(memory->backing(device))}, graph_bytes),
             "native graph exceeded physical admission");
+        timing.stabilizeDeviceClock();
         return {request, timing.graphNodeCount(), timing.observe()};
     }
 }
