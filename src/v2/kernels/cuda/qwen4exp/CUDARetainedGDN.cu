@@ -144,7 +144,7 @@ namespace
                 const unsigned st = task & 3u;
                 const unsigned blk_begin = p * bps;
                 const unsigned blk_end = min(blocks, blk_begin + bps);
-                const float sum = subtile_detail::accumulateQ8SubTile8Pipelined(
+                const float sum = subtile_detail::accumulateQ8SubTile8PipelinedCs(
                     w, w_scales, act_codes, act_scales, col_base + st * 8u, blk_begin, blk_end, lane);
                 if (q_part == 0u)
                     partials[p][st * 8u + col_in_sub] = sum;
@@ -704,8 +704,8 @@ namespace
         // Phase 1: Complete POST/HC prefix (Write or PublishedTrunk, Norm,
         //          single-sync HC Down + overlapped 4-CTA Injection, HC Up, Read).
         // -----------------------------------------------------------------
-        moe::publishRetainedHCPrefix<false, false, kHidden, true, kGeneral>(
-            args.hc, shared.hc, grid, nullptr, hc_down_done);
+        subtile_detail::publishRetainedHCPrefixFast320<false, false, kHidden, true, kGeneral>(
+            args.hc, shared.hc, grid, hc_down_done);
 
         // -----------------------------------------------------------------
         // Phase 2: Selectively stage Q8 (QKV/Z CTAs) and FP16RNE (Alpha/Beta CTAs),
@@ -881,12 +881,10 @@ namespace
             constexpr float kQueryScale = 0x1.6a09e6p-4f; // Exact 1/sqrt(128) FP32 constant.
             const int n_v = args.n_v_heads;
             const int n_k = args.n_k_heads;
-            constexpr unsigned kChunksPerHead =
-                (StateLayout == GDNRecurrenceStateLayout::ValueMajorKeyContiguous) ? 8u : 4u;
+            constexpr unsigned kChunksPerHead = 8u;
             const unsigned total_chunks = static_cast<unsigned>(n_v) * kChunksPerHead;
             const std::size_t key_span = static_cast<std::size_t>(n_k) * 128u;
             const int split_id = static_cast<int>(tid >> 5);
-            const int col_in_block = static_cast<int>(tid & 31u);
             const int row_begin = split_id * 16;
 
             for (unsigned chunk = blockIdx.x; chunk < total_chunks; chunk += gridDim.x)
@@ -898,14 +896,34 @@ namespace
                 if (source_head < 0)
                     source_head += n_k;
 
+                float *S_head = args.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+                const int v_sub = static_cast<int>(lane & 15u);
+                const int half_k = static_cast<int>(lane >> 4);
+                const int vi_km = c * 16 + v_sub;
+                float s_reg[8];
+                if constexpr (StateLayout != GDNRecurrenceStateLayout::ValueMajorKeyContiguous)
+                {
+                    // Issue all 8 cold KeyMajor S_head loads up front to overlap with Q/K/L2norm/expf.
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        const float *src = S_head + static_cast<std::size_t>(row_begin + half_k * 8 + r) * 128u + vi_km;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                        asm volatile("ld.global.cs.f32 %0, [%1];" : "=f"(s_reg[r]) : "l"(src));
+#else
+                        s_reg[r] = *src;
+#endif
+                    }
+                }
+
                 if (tid < 128u)
                 {
                     const float *q_head =
                         args.gdn_recurrence_in + static_cast<std::size_t>(source_head) * 128u;
                     const float *k_head =
                         args.gdn_recurrence_in + key_span + static_cast<std::size_t>(source_head) * 128u;
-                    shared.p3.q_local[tid] = q_head[tid];
-                    shared.p3.k_local[tid] = k_head[tid];
+                    shared.p3.q_local[tid] = __ldg(q_head + tid);
+                    shared.p3.k_local[tid] = __ldg(k_head + tid);
                 }
                 else if (tid == 128u)
                 {
@@ -959,7 +977,6 @@ namespace
 
                 const float decay = shared.p3.decay;
                 const float beta_h = shared.p3.beta_h;
-                float *S_head = args.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
 
                 if constexpr (StateLayout == GDNRecurrenceStateLayout::ValueMajorKeyContiguous)
                 {
@@ -1100,67 +1117,77 @@ namespace
                 }
                 else
                 {
-                    const int vi = c * 32 + col_in_block;
-                    float state_hi[8];
-                    loadGDNStateSplit<StateLayout>(S_head, shared.p3.state_lo, state_hi, row_begin, vi, tid);
-
+                    // Register-resident 192-CTA KeyMajor recurrence (0 SMEM for state, exact ascending r=0..15 FMA 0-ULP).
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        s_reg[r] *= decay;
                     float partial_kv = 0.0f;
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
-                    {
-                        const float s = shared.p3.state_lo[r][tid] * decay;
-                        shared.p3.state_lo[r][tid] = s;
-                        partial_kv += s * shared.p3.k_local[row_begin + r];
-                    }
+                        partial_kv += s_reg[r] * shared.p3.k_local[row_begin + r];
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
                     {
-                        state_hi[r] *= decay;
-                        partial_kv += state_hi[r] * shared.p3.k_local[row_begin + 8 + r];
+                        const float s_hi = __shfl_xor_sync(0xffffffffu, s_reg[r], 16);
+                        partial_kv += s_hi * shared.p3.k_local[row_begin + 8 + r];
                     }
-                    shared.p3.reduce_kv[tid] = partial_kv;
+                    if (half_k == 0)
+                        shared.p3.reduce_kv[warp * 16u + v_sub] = partial_kv;
                     __syncthreads();
 
-                    float kv = 0.0f;
+                    float delta = 0.0f;
+                    if (half_k == 0)
+                    {
+                        float kv = 0.0f;
 #pragma unroll
-                    for (int sp_idx = 0; sp_idx < 8; ++sp_idx)
-                        kv += shared.p3.reduce_kv[col_in_block + sp_idx * 32];
-                    const float v_val =
-                        args.gdn_recurrence_in[2u * key_span + static_cast<std::size_t>(h) * 128u + vi];
-                    const float delta = (v_val - kv) * beta_h;
+                        for (int sp_idx = 0; sp_idx < 8; ++sp_idx)
+                            kv += shared.p3.reduce_kv[sp_idx * 16 + v_sub];
+                        const float v_val =
+                            args.gdn_recurrence_in[2u * key_span + static_cast<std::size_t>(h) * 128u + vi_km];
+                        delta = (v_val - kv) * beta_h;
+                    }
+                    delta = __shfl_sync(0xffffffffu, delta, v_sub);
+
+                    // Both half_k=0 and half_k=1 update their 8 state elements in parallel.
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        s_reg[r] += shared.p3.k_local[row_begin + half_k * 8 + r] * delta;
 
                     float partial_out = 0.0f;
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
-                    {
-                        const int sr = row_begin + r;
-                        const float s_new = shared.p3.state_lo[r][tid] + shared.p3.k_local[sr] * delta;
-                        shared.p3.state_lo[r][tid] = s_new;
-                        partial_out += s_new * shared.p3.q_local[sr];
-                    }
+                        partial_out += s_reg[r] * shared.p3.q_local[row_begin + r];
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
                     {
-                        const int sr = row_begin + 8 + r;
-                        const float s_new = state_hi[r] + shared.p3.k_local[sr] * delta;
-                        state_hi[r] = s_new;
-                        partial_out += s_new * shared.p3.q_local[sr];
+                        const float s_hi = __shfl_xor_sync(0xffffffffu, s_reg[r], 16);
+                        partial_out += s_hi * shared.p3.q_local[row_begin + 8 + r];
                     }
-                    shared.p3.reduce_out[tid] = partial_out;
+                    if (half_k == 0)
+                        shared.p3.reduce_out[warp * 16u + v_sub] = partial_out;
                     __syncthreads();
 
                     // Publish attn_output + fence BEFORE streaming S_head writes so __threadfence()
-                    // never stalls on 1.57 MB state write-back!
-                    if (split_id == 0)
+                    // never stalls on 1.57 MB state write-back.
+                    if (warp == 0u && half_k == 0)
                     {
                         float out_vi = 0.0f;
 #pragma unroll
                         for (int sp_idx = 0; sp_idx < 8; ++sp_idx)
-                            out_vi += shared.p3.reduce_out[col_in_block + sp_idx * 32];
-                        args.attn_output[h * 128 + vi] = out_vi;
+                            out_vi += shared.p3.reduce_out[sp_idx * 16 + v_sub];
+                        args.attn_output[h * 128 + vi_km] = out_vi;
                         __threadfence();
                     }
-                    storeGDNStateSplit<StateLayout>(S_head, shared.p3.state_lo, state_hi, row_begin, vi, tid);
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        float *dst = S_head + static_cast<std::size_t>(row_begin + half_k * 8 + r) * 128u + vi_km;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                        asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(dst), "f"(s_reg[r]));
+#else
+                        *dst = s_reg[r];
+#endif
+                    }
                 }
 
                 // Publish attn_output to L2 before signaling head chunk completion (KeyMajor fenced above).

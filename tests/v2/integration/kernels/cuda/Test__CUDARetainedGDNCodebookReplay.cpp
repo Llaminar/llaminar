@@ -1063,4 +1063,90 @@ namespace
             }
         }
     }
+
+    TEST(Test__CUDARetainedGDNCodebookReplay, RooflineDecodeGDN_Q5Q5_Q6Q6_Q5Q6Q5_Q8Only_ZeroUlpReplay)
+    {
+        const DeviceId device = DeviceId::cuda(selectVisibleCUDA0());
+        ScopedCUDAStream stream;
+
+        struct CaseSpec
+        {
+            const char *label;
+            const char *qkv_fmt;
+            const char *z_fmt;
+            const char *out_fmt;
+            gv::VerifierGDNCodebookMode gv_mode;
+            m1::RetainedGDNCodebookMode m1_mode;
+            std::uint32_t seed;
+        };
+
+        const std::array<CaseSpec, 4> cases{{
+            {"Q5_Q5_UD_IQ1_S_30L", "Q5_K", "Q5_K", "Q5_K",
+             gv::VerifierGDNCodebookMode::Q5_Q5, m1::RetainedGDNCodebookMode::Q5_Q5, 9100u},
+            {"Q6_Q6_UD_IQ1_S_6L", "Q6_K", "Q6_K", "Q6_K",
+             gv::VerifierGDNCodebookMode::Q6_Q6, m1::RetainedGDNCodebookMode::Q6_Q6, 9200u},
+            {"Q5_Q6_Q5_MIXED", "Q5_K", "Q6_K", "Q5_K",
+             gv::VerifierGDNCodebookMode::Q5_Q6_Q5, m1::RetainedGDNCodebookMode::Q5_Q6_Q5, 9300u},
+            {"Q8Only_UD_Q8_K_XL", "Q8_0", "Q8_0", "Q8_0",
+             gv::VerifierGDNCodebookMode::Q8Only, m1::RetainedGDNCodebookMode::Q8Only, 9400u},
+        }};
+
+        for (const auto &cs : cases)
+        {
+            SCOPED_TRACE(cs.label);
+            const auto pack = GDNWeightPack::create(
+                cs.qkv_fmt, cs.z_fmt, cs.out_fmt, device, stream.stream, cs.seed,
+                GPUPreparedWeightPoolLayout::SourceNative);
+            const auto init_conv_h = makeDeterministicFloats(static_cast<std::size_t>(kNQkv) * 3u, cs.seed + 50u, 0.1f);
+            const auto init_rec_h = makeDeterministicFloats(static_cast<std::size_t>(kNVHeads) * 128u * 128u, cs.seed + 60u, 0.05f);
+
+            for (int rows : {1, 8, 16})
+            {
+                SCOPED_TRACE("GV M=" + std::to_string(rows));
+                const auto trunk_h = makeDeterministicFloats(
+                    static_cast<std::size_t>(rows) * 4u * kHidden, cs.seed + static_cast<std::uint32_t>(rows), 0.35f);
+                const auto fast = runGroupedVerifierCaptured(
+                    device, stream.stream, pack, rows, trunk_h, init_conv_h, init_rec_h,
+                    GDNRecurrenceStateLayout::KeyMajorValueContiguous, /*force_compat=*/false, cs.gv_mode);
+                const auto compat = runGroupedVerifierCaptured(
+                    device, stream.stream, pack, rows, trunk_h, init_conv_h, init_rec_h,
+                    GDNRecurrenceStateLayout::KeyMajorValueContiguous, /*force_compat=*/true,
+                    gv::VerifierGDNCodebookMode::GeneralCompat);
+
+                expectBitwiseEqual(fast.qkv, compat.qkv, "GV fast vs compat qkv");
+                expectBitwiseEqual(fast.z, compat.z, "GV fast vs compat z");
+                expectBitwiseEqual(fast.alpha, compat.alpha, "GV fast vs compat alpha");
+                expectBitwiseEqual(fast.beta, compat.beta, "GV fast vs compat beta");
+                expectBitwiseEqual(fast.rec_in, compat.rec_in, "GV fast vs compat rec_in");
+                expectBitwiseEqual(fast.attn_out, compat.attn_out, "GV fast vs compat attn_out");
+                expectBitwiseEqual(fast.ssm_out, compat.ssm_out, "GV fast vs compat ssm_out");
+                expectBitwiseEqual(fast.conv_state, compat.conv_state, "GV fast vs compat conv_state");
+                expectBitwiseEqual(fast.rec_state, compat.rec_state, "GV fast vs compat rec_state");
+
+                if (rows == 8)
+                {
+                    const auto serial = runRetainedM1SerialCaptured(
+                        device, stream.stream, pack, rows, trunk_h, init_conv_h, init_rec_h,
+                        GDNRecurrenceStateLayout::KeyMajorValueContiguous, cs.m1_mode);
+                    expectBitwiseEqual(fast.ssm_out, serial.ssm_out, "GV vs M1 serial ssm_out");
+                    expectBitwiseEqual(fast.conv_state, serial.conv_state, "GV vs M1 serial conv_state");
+                    expectBitwiseEqual(fast.rec_state, serial.rec_state, "GV vs M1 serial rec_state");
+                }
+            }
+
+            // Also verify ValueMajorKeyContiguous M=1 serial vs compat.
+            {
+                const auto trunk_h = makeDeterministicFloats(4u * kHidden, cs.seed + 77u, 0.35f);
+                const auto m1_out = runRetainedM1SerialCaptured(
+                    device, stream.stream, pack, 1, trunk_h, init_conv_h, init_rec_h,
+                    GDNRecurrenceStateLayout::ValueMajorKeyContiguous, cs.m1_mode);
+                const auto compat_out = runGroupedVerifierCaptured(
+                    device, stream.stream, pack, 1, trunk_h, init_conv_h, init_rec_h,
+                    GDNRecurrenceStateLayout::ValueMajorKeyContiguous, /*force_compat=*/true,
+                    gv::VerifierGDNCodebookMode::GeneralCompat);
+                expectBitwiseEqual(m1_out.ssm_out, compat_out.ssm_out, "M1 ValueMajor ssm_out");
+                expectBitwiseEqual(m1_out.rec_state, compat_out.rec_state, "M1 ValueMajor rec_state");
+            }
+        }
+    }
 } // namespace

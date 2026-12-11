@@ -12,7 +12,9 @@
 #pragma once
 
 #include "kernels/cuda/gemm/CUDANativeQuantisedDecodeCommon.cuh"
+#include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cstdint>
 
@@ -435,5 +437,696 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
         if (meta.coded())
             return run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::Coded>{});
         return run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::PerBlock>{});
+    }
+
+    /** @brief Streaming L2-evicting 16-byte global load (`ld.global.cs.v4.u32`). */
+    __device__ __forceinline__ uint4 ldCsU4(const uint4 *p)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        uint4 v;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(p));
+        return v;
+#else
+        return *p;
+#endif
+    }
+
+    /** @brief Streaming L2-evicting 16-byte signed integer load. */
+    __device__ __forceinline__ int4 ldCsI4(const int4 *p)
+    {
+        const uint4 v = ldCsU4(reinterpret_cast<const uint4 *>(p));
+        return make_int4(static_cast<int>(v.x), static_cast<int>(v.y),
+                         static_cast<int>(v.z), static_cast<int>(v.w));
+    }
+
+    /** @brief Streaming L2-evicting 8-byte global load (`ld.global.cs.v2.u32`). */
+    __device__ __forceinline__ int2 ldCsI2(const int2 *p)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        uint2 v;
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(v.x), "=r"(v.y)
+                     : "l"(p));
+        return make_int2(static_cast<int>(v.x), static_cast<int>(v.y));
+#else
+        return *p;
+#endif
+    }
+
+    /** @brief Streaming L2-evicting 2-byte global load (`ld.global.cs.u16`). */
+    __device__ __forceinline__ uint16_t ldCsU16(const uint16_t *p)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        uint16_t v;
+        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+        return v;
+#else
+        return *p;
+#endif
+    }
+
+    /** @brief Streaming L2-evicting 16-byte float4 global store (`st.global.cs.v4.f32`). */
+    __device__ __forceinline__ void stCsF4(float4 *p, float4 v)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#else
+        *p = v;
+#endif
+    }
+
+    /**
+     * @brief 1-ahead pipelined 8-column Q8_0 sub-tile with streaming `.cs` loads.
+     *
+     * Preserves exact ascending K32 `__fadd_rn` accumulation order while preventing
+     * single-use M=1 weight matrices from polluting L2 activation/state cache lines.
+     */
+    __device__ __forceinline__ float accumulateQ8SubTile8PipelinedCs(
+        const DeviceNativeQuantisedMatrixDesc &w,
+        const uint16_t *w_scales,
+        const int8_t *act_codes,
+        const float *act_scales,
+        unsigned col_sub,
+        unsigned blk_begin,
+        unsigned blk_end,
+        unsigned lane)
+    {
+        const unsigned n = static_cast<unsigned>(w.n);
+        const unsigned col_in_sub = lane >> 2;
+        const unsigned q_part = lane & 3u;
+        const unsigned col = col_sub + col_in_sub;
+        if (blk_begin >= blk_end || col >= n)
+            return 0.0f;
+        std::size_t elem = static_cast<std::size_t>(blk_begin) * n + col;
+        int2 w_cur = ldCsI2(reinterpret_cast<const int2 *>(w.payload + elem * 32u) + q_part);
+        uint32_t sc_cur = (q_part == 0u) ? static_cast<uint32_t>(ldCsU16(w_scales + elem)) : 0u;
+        float sum = 0.0f;
+#pragma unroll 1
+        for (unsigned b = blk_begin; b < blk_end; ++b)
+        {
+            int2 w_nxt{};
+            uint32_t sc_nxt = 0u;
+            if (b + 1u < blk_end)
+            {
+                const std::size_t e_nxt = elem + n;
+                w_nxt = ldCsI2(reinterpret_cast<const int2 *>(w.payload + e_nxt * 32u) + q_part);
+                if (q_part == 0u)
+                    sc_nxt = static_cast<uint32_t>(ldCsU16(w_scales + e_nxt));
+            }
+            const int2 a2 = reinterpret_cast<const int2 *>(act_codes + b * 32u)[q_part];
+            int d = __dp4a(w_cur.x, a2.x, 0);
+            d = __dp4a(w_cur.y, a2.y, d);
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            if (q_part == 0u)
+            {
+                const float ws = __half2float(__ushort_as_half(static_cast<uint16_t>(sc_cur)));
+                sum = __fadd_rn(sum,
+                    device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
+            }
+            elem += n;
+            w_cur = w_nxt;
+            sc_cur = sc_nxt;
+        }
+        return sum;
+    }
+
+    /**
+     * @brief Lean streaming `.cs` 16-column Q8_0 sub-tile (2 lanes/col, 1 shuffle/block, <= 64 regs).
+     */
+    __device__ __forceinline__ float accumulateQ8SubTile16LeanCs(
+        const DeviceNativeQuantisedMatrixDesc &w,
+        const uint16_t *w_scales,
+        const int8_t *act_codes,
+        const float *act_scales,
+        unsigned col_sub,
+        unsigned col_limit,
+        unsigned blk_begin,
+        unsigned blk_end,
+        unsigned lane)
+    {
+        const unsigned n = static_cast<unsigned>(w.n);
+        const unsigned col_in_sub = lane >> 1;
+        const unsigned half_part = lane & 1u;
+        const unsigned col = col_sub + col_in_sub;
+        const bool valid_col = (col_in_sub < col_limit) && (col < n);
+        if (blk_begin >= blk_end)
+            return 0.0f;
+        std::size_t elem = static_cast<std::size_t>(blk_begin) * n + col;
+        float sum = 0.0f;
+#pragma unroll 1
+        for (unsigned b = blk_begin; b < blk_end; ++b)
+        {
+            const int4 w4 = valid_col
+                ? ldCsI4(reinterpret_cast<const int4 *>(w.payload + elem * 32u) + half_part)
+                : make_int4(0, 0, 0, 0);
+            const int4 a4 = reinterpret_cast<const int4 *>(act_codes + b * 32u)[half_part];
+            int d = __dp4a(w4.x, a4.x, 0);
+            d = __dp4a(w4.y, a4.y, d);
+            d = __dp4a(w4.z, a4.z, d);
+            d = __dp4a(w4.w, a4.w, d);
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            if (half_part == 0u && valid_col)
+            {
+                const float ws = __half2float(__ushort_as_half(ldCsU16(w_scales + elem)));
+                sum = __fadd_rn(sum,
+                    device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
+            }
+            elem += n;
+        }
+        return sum;
+    }
+
+    /**
+     * @brief Roofline 320-CTA M=1 Retained HC Prefix for GDN & QSA megakernels (0-ULP, 0B spills).
+     *
+     * Combines:
+     *   - P1a: 4-SM spread vectorized `float4` Write+RMSNorm+Q8 without DRAM prefetch contention;
+     *   - P1b: Exact single-wave multi-partition HC Down + overlapped Injection + fused publication;
+     *   - P1c: 320-CTA 8-channel/CTA 1-ahead `.cs` `int2` HC Up + Read (complete fallback for
+     *          general codebooks or non-10-block widths).
+     */
+    template <bool PublishActivated, bool PublishUp, unsigned Hidden,
+              bool SupportOptionalWriteAndInject = false, bool GeneralCodebooks = false>
+    __device__ __forceinline__ void publishRetainedHCPrefixFast320(
+        const ::llaminar2::cuda::moe::RetainedHCPrefix &prefix,
+        ::llaminar2::cuda::moe::RetainedHCPrefixShared<Hidden> &shared,
+        cooperative_groups::grid_group grid,
+        uint32_t *hc_down_done = nullptr)
+    {
+        using namespace ::llaminar2::cuda::moe;
+        using namespace ::llaminar2::qwen4exp::branch_norm_native;
+        const unsigned tid = threadIdx.x;
+        const unsigned lane = tid & 31u;
+        const unsigned warp = tid >> 5;
+
+        // P1a: Spread 4 branch CTAs across 4 distinct SMs (0, 80, 160, 240) with float4 streaming I/O.
+        const unsigned spread_stride = (gridDim.x >= 241u) ? 80u : 1u;
+        const bool is_p1a_cta = (spread_stride == 80u)
+            ? ((blockIdx.x == 0u) || (blockIdx.x == 80u) || (blockIdx.x == 160u) || (blockIdx.x == 240u))
+            : (blockIdx.x < 4u);
+        if (is_p1a_cta)
+        {
+            const unsigned hidden = prefix.norm.hidden;
+            const unsigned branch = (spread_stride == 80u) ? (blockIdx.x / 80u) : blockIdx.x;
+            const unsigned offset = branch * hidden;
+            static_assert(Hidden % 128 == 0);
+            float partial = 0.0f;
+            const bool aligned16 =
+                ((reinterpret_cast<std::uintptr_t>(prefix.norm.input) & 15u) == 0u) &&
+                (!SupportOptionalWriteAndInject || !prefix.has_previous_write ||
+                 (((reinterpret_cast<std::uintptr_t>(prefix.write.residual) & 15u) == 0u) &&
+                  ((reinterpret_cast<std::uintptr_t>(prefix.write.block) & 15u) == 0u) &&
+                  ((reinterpret_cast<std::uintptr_t>(prefix.write.output) & 15u) == 0u)));
+            if (aligned16)
+            {
+                constexpr unsigned kQuads = Hidden / 4u;
+                auto *post4_w = reinterpret_cast<float4 *>(shared.post);
+                if constexpr (SupportOptionalWriteAndInject)
+                {
+                    if (prefix.has_previous_write)
+                    {
+                        const float gb = residualGate(prefix.write.gateLogits[branch]);
+                        const auto *pr4 = reinterpret_cast<const float4 *>(prefix.write.residual + offset);
+                        const auto *pb4 = reinterpret_cast<const float4 *>(prefix.write.block);
+                        auto *tr4 = reinterpret_cast<float4 *>(prefix.write.output + offset);
+#pragma unroll
+                        for (unsigned q = tid; q < kQuads; q += 256u)
+                        {
+                            const float4 rv = __ldg(pr4 + q);
+                            const float4 bv = __ldg(pb4 + q);
+                            const float4 ov = make_float4(
+                                residualValue(rv.x, gb, bv.x), residualValue(rv.y, gb, bv.y),
+                                residualValue(rv.z, gb, bv.z), residualValue(rv.w, gb, bv.w));
+                            stCsF4(tr4 + q, ov);
+                            post4_w[q] = ov;
+                        }
+                    }
+                    else
+                    {
+                        const auto *tr4 = reinterpret_cast<const float4 *>(prefix.norm.input + offset);
+#pragma unroll
+                        for (unsigned q = tid; q < kQuads; q += 256u)
+                            post4_w[q] = __ldg(tr4 + q);
+                    }
+                }
+                else
+                {
+                    const float gb = residualGate(prefix.write.gateLogits[branch]);
+                    const auto *pr4 = reinterpret_cast<const float4 *>(prefix.write.residual + offset);
+                    const auto *pb4 = reinterpret_cast<const float4 *>(prefix.write.block);
+                    auto *tr4 = reinterpret_cast<float4 *>(prefix.write.output + offset);
+#pragma unroll
+                    for (unsigned q = tid; q < kQuads; q += 256u)
+                    {
+                        const float4 rv = __ldg(pr4 + q);
+                        const float4 bv = __ldg(pb4 + q);
+                        const float4 ov = make_float4(
+                            residualValue(rv.x, gb, bv.x), residualValue(rv.y, gb, bv.y),
+                            residualValue(rv.z, gb, bv.z), residualValue(rv.w, gb, bv.w));
+                        stCsF4(tr4 + q, ov);
+                        post4_w[q] = ov;
+                    }
+                }
+                __syncthreads();
+#pragma unroll
+                for (unsigned channel = tid; channel < Hidden; channel += 256u)
+                {
+                    const float value = shared.post[channel];
+                    partial = fmaf(value, value, partial);
+                }
+            }
+            else
+            {
+                if constexpr (SupportOptionalWriteAndInject)
+                {
+                    if (prefix.has_previous_write)
+                    {
+                        const ResidualBranchInput input{prefix.write.residual + offset, prefix.write.block,
+                            prefix.write.output + offset, residualGate(prefix.write.gateLogits[branch])};
+                        for (unsigned channel = tid; channel < Hidden; channel += 256u)
+                        {
+                            const float value = input.publish(channel);
+                            shared.post[channel] = value;
+                            partial = fmaf(value, value, partial);
+                        }
+                    }
+                    else
+                    {
+                        const float *trunk = prefix.norm.input + offset;
+                        for (unsigned channel = tid; channel < Hidden; channel += 256u)
+                        {
+                            const float value = trunk[channel];
+                            shared.post[channel] = value;
+                            partial = fmaf(value, value, partial);
+                        }
+                    }
+                }
+                else
+                {
+                    const ResidualBranchInput input{prefix.write.residual + offset, prefix.write.block,
+                        prefix.write.output + offset, residualGate(prefix.write.gateLogits[branch])};
+                    for (unsigned channel = tid; channel < Hidden; channel += 256u)
+                    {
+                        const float value = input.publish(channel);
+                        shared.post[channel] = value;
+                        partial = fmaf(value, value, partial);
+                    }
+                }
+            }
+            const float sum = squareSum(partial, shared.norm, tid, true);
+            const float inverse = normalizationInverse(sum, prefix.norm.hidden, prefix.norm.epsilon);
+            const auto *gain = reinterpret_cast<const float4 *>(prefix.norm.gain + offset);
+            auto *normalized = reinterpret_cast<float4 *>(prefix.norm.output + offset);
+            auto *codes = prefix.norm_codes + offset;
+            auto *scales = prefix.norm_scales + offset / 32u;
+            const auto *post4 = reinterpret_cast<const float4 *>(shared.post);
+            for (unsigned quad = tid; quad < Hidden / 4u; quad += 256u)
+            {
+                const unsigned first = quad * 4u;
+                const float4 raw = post4[quad];
+                const float4 g = __ldg(gain + quad);
+                const float4 output = make_float4(
+                    normalizedElement(raw.x, inverse, g.x),
+                    normalizedElement(raw.y, inverse, g.y),
+                    normalizedElement(raw.z, inverse, g.z),
+                    normalizedElement(raw.w, inverse, g.w));
+                normalized[quad] = output;
+                retainedHCNormQ8Quad(output, codes + first, scales + first / 32u, tid & 7u);
+            }
+        }
+        grid.sync();
+
+        // P1b: Single-wave multi-partition HC Down + overlapped Injection + fused publication.
+        {
+            const unsigned partitions = prefix.down_partitions.count;
+            const unsigned columns = prefix.down.n;
+            const bool ordered = prefix.down_fold == HCDownFold::OrderedPartitions;
+            if (ordered)
+            {
+                if constexpr (!GeneralCodebooks)
+                {
+                    if (columns % 32u == 0u && prefix.down_partitions.blocks_per_partition <= 32u)
+                    {
+                        const unsigned col_tiles = columns >> 5;
+                        const unsigned bps = static_cast<unsigned>(prefix.down_partitions.blocks_per_partition);
+                        const unsigned total_blocks = static_cast<unsigned>(prefix.down.blocks_per_row);
+                        const bool has_inject = SupportOptionalWriteAndInject && (prefix.injection_weights != nullptr);
+                        const unsigned inject_ctas = has_inject ? 4u : 0u;
+                        const bool fuse_down_publish = (hc_down_done != nullptr && col_tiles <= 32u);
+                        const unsigned half_lane = lane >> 1;
+                        const unsigned half_part = lane & 1u;
+
+                        unsigned *s_meta = reinterpret_cast<unsigned *>(shared.norm);
+                        if (tid == 0u)
+                        {
+                            const unsigned avail_down_ctas = (gridDim.x > inject_ctas) ? (gridDim.x - inject_ctas) : 0u;
+                            const unsigned cand_slices = (avail_down_ctas >= col_tiles)
+                                ? min(partitions, avail_down_ctas / col_tiles) : 0u;
+                            const unsigned cand_max_parts = (cand_slices > 0u)
+                                ? ((partitions + cand_slices - 1u) / cand_slices) : 0u;
+                            const unsigned eff_slices =
+                                (fuse_down_publish && cand_slices > 0u && cand_max_parts * bps <= 32u)
+                                    ? cand_slices : partitions;
+                            const unsigned cta_tasks = eff_slices * col_tiles;
+                            s_meta[5] = eff_slices;
+                            s_meta[6] = cta_tasks;
+                            s_meta[7] = cta_tasks + inject_ctas;
+                        }
+                        __syncthreads();
+#pragma unroll 1
+                        for (unsigned cta_task = blockIdx.x; cta_task < s_meta[7]; cta_task += gridDim.x)
+                        {
+                            if constexpr (SupportOptionalWriteAndInject)
+                            {
+                                if (cta_task >= s_meta[6])
+                                {
+                                    retainedHCInjectionRow<Hidden>(prefix, cta_task - s_meta[6], shared.norm);
+                                    break;
+                                }
+                            }
+                            if (tid == 0u)
+                            {
+                                const unsigned eff_slices = s_meta[5];
+                                const unsigned slice = cta_task / col_tiles;
+                                const unsigned col_tile = cta_task - slice * col_tiles;
+                                const unsigned p_begin = (eff_slices == partitions) ? slice : ((slice * partitions) / eff_slices);
+                                const unsigned p_end = (eff_slices == partitions) ? (slice + 1u) : (((slice + 1u) * partitions) / eff_slices);
+                                const unsigned first = p_begin * bps;
+                                const unsigned last = min(total_blocks, p_end * bps);
+                                s_meta[0] = col_tile;
+                                s_meta[1] = p_begin;
+                                s_meta[2] = p_end;
+                                s_meta[3] = first;
+                                s_meta[4] = (last > first) ? (last - first) : 0u;
+                            }
+                            __syncthreads();
+                            const unsigned col_base = s_meta[0] << 5;
+                            const unsigned first = s_meta[3];
+                            const unsigned count = s_meta[4];
+#pragma unroll 1
+                            for (unsigned b = warp; b < count; b += 8u)
+                            {
+                                const unsigned group = first + b;
+                                const unsigned row_base = group * columns + col_base;
+                                const int4 a4 = reinterpret_cast<const int4 *>(
+                                    prefix.norm_codes + group * 32u)[half_part];
+                                const int4 w0 = reinterpret_cast<const int4 *>(
+                                    prefix.down.payload + row_base * 32u)[lane];
+                                const int4 w1 = reinterpret_cast<const int4 *>(
+                                    prefix.down.payload + (row_base + 16u) * 32u)[lane];
+                                float act_scale = 0.0f;
+                                uint16_t raw_ws0 = 0u, raw_ws1 = 0u;
+                                if (half_part == 0u)
+                                {
+                                    const auto *weight_scales = static_cast<const uint16_t *>(prefix.down.scales);
+                                    act_scale = prefix.norm_scales[group];
+                                    raw_ws0 = weight_scales[row_base + half_lane];
+                                    raw_ws1 = weight_scales[row_base + 16u + half_lane];
+                                }
+                                int d0 = __dp4a(w0.x, a4.x, 0);
+                                int d1 = __dp4a(w1.x, a4.x, 0);
+                                d0 = __dp4a(w0.y, a4.y, d0);
+                                d1 = __dp4a(w1.y, a4.y, d1);
+                                d0 = __dp4a(w0.z, a4.z, d0);
+                                d1 = __dp4a(w1.z, a4.z, d1);
+                                d0 = __dp4a(w0.w, a4.w, d0);
+                                d1 = __dp4a(w1.w, a4.w, d1);
+                                const int full0 = d0 + __shfl_xor_sync(0xffffffffu, d0, 1);
+                                const int full1 = d1 + __shfl_xor_sync(0xffffffffu, d1, 1);
+                                if (half_part == 0u)
+                                {
+                                    const float ws0 = __half2float(__ushort_as_half(raw_ws0));
+                                    const float ws1 = __half2float(__ushort_as_half(raw_ws1));
+                                    shared.down_blocks[b][half_lane] =
+                                        device_native_quantised_contract::singleScaleBlock(full0, ws0, act_scale);
+                                    shared.down_blocks[b][16u + half_lane] =
+                                        device_native_quantised_contract::singleScaleBlock(full1, ws1, act_scale);
+                                }
+                            }
+                            __syncthreads();
+                            if (warp == 0u)
+                            {
+                                const unsigned col_tile = s_meta[0];
+                                const unsigned p_begin = s_meta[1];
+                                const unsigned p_end = s_meta[2];
+                                const unsigned first_b = s_meta[3];
+#pragma unroll 1
+                                for (unsigned p = p_begin; p < p_end; ++p)
+                                {
+                                    const unsigned pf = p * bps;
+                                    const unsigned pl = min(total_blocks, pf + bps);
+                                    const unsigned b_off = pf - first_b;
+                                    const unsigned b_cnt = (pl > pf) ? (pl - pf) : 0u;
+                                    float sum = 0.0f;
+#pragma unroll 1
+                                    for (unsigned b = 0u; b < b_cnt; ++b)
+                                        sum = __fadd_rn(sum, shared.down_blocks[b_off + b][lane]);
+                                    prefix.down_partials[p * columns + col_base + lane] = sum;
+                                }
+                                if (fuse_down_publish)
+                                {
+                                    __threadfence();
+                                    unsigned finished = (lane == 0u) ? (atomicAdd(hc_down_done + col_tile, 1u) + 1u) : 0u;
+                                    finished = __shfl_sync(0xffffffffu, finished, 0);
+                                    if (finished == s_meta[5])
+                                    {
+                                        const unsigned column = col_base + lane;
+                                        const float *dp_col = prefix.down_partials + column;
+                                        float total = 0.0f;
+                                        unsigned part = 0u;
+#pragma unroll 1
+                                        for (; part + 4u <= partitions; part += 4u)
+                                        {
+                                            const float v0 = __ldcg(dp_col + (part + 0u) * columns);
+                                            const float v1 = __ldcg(dp_col + (part + 1u) * columns);
+                                            const float v2 = __ldcg(dp_col + (part + 2u) * columns);
+                                            const float v3 = __ldcg(dp_col + (part + 3u) * columns);
+                                            total = __fadd_rn(total, v0);
+                                            total = __fadd_rn(total, v1);
+                                            total = __fadd_rn(total, v2);
+                                            total = __fadd_rn(total, v3);
+                                        }
+#pragma unroll 1
+                                        for (; part < partitions; ++part)
+                                            total = __fadd_rn(total, __ldcg(dp_col + part * columns));
+                                        prefix.raw_down[column] = total;
+                                        hc_down_publication::publish<hc_down_publication::OriginalScalePublication, PublishActivated>(
+                                            total, prefix.down_publication, column);
+                                    }
+                                }
+                            }
+                            if (cta_task + gridDim.x < s_meta[7])
+                                __syncthreads();
+                        }
+                    }
+                    else
+                    {
+                        const unsigned global_thread = blockIdx.x * blockDim.x + tid;
+                        const unsigned grid_threads = gridDim.x * blockDim.x;
+                        for (unsigned task = global_thread; task < partitions * columns; task += grid_threads)
+                        {
+                            const unsigned column = task % columns;
+                            const unsigned partition = task / columns;
+                            prefix.down_partials[task] = retainedHCDownPartial(prefix, column, partition);
+                        }
+                        if constexpr (SupportOptionalWriteAndInject)
+                        {
+                            if (prefix.injection_weights != nullptr && blockIdx.x < 4u)
+                                retainedHCInjectionRow<Hidden>(prefix, blockIdx.x, shared.norm);
+                        }
+                    }
+                }
+                else
+                {
+                    const unsigned global_thread = blockIdx.x * blockDim.x + tid;
+                    const unsigned grid_threads = gridDim.x * blockDim.x;
+                    for (unsigned task = global_thread; task < partitions * columns; task += grid_threads)
+                    {
+                        const unsigned column = task % columns;
+                        const unsigned partition = task / columns;
+                        prefix.down_partials[task] = retainedHCDownPartialGeneral(prefix, column, partition);
+                    }
+                    if constexpr (SupportOptionalWriteAndInject)
+                    {
+                        if (prefix.injection_weights != nullptr && blockIdx.x < 4u)
+                            retainedHCInjectionRow<Hidden>(prefix, blockIdx.x, shared.norm);
+                    }
+                }
+                grid.sync();
+            }
+            else if constexpr (SupportOptionalWriteAndInject)
+            {
+                if (prefix.injection_weights != nullptr && blockIdx.x < 4u)
+                    retainedHCInjectionRow<Hidden>(prefix, blockIdx.x, shared.norm);
+            }
+
+            const bool down_already_published =
+                (!GeneralCodebooks) &&
+                (prefix.down_fold == HCDownFold::OrderedPartitions) &&
+                (prefix.down.n % 32 == 0) &&
+                (prefix.down_partitions.blocks_per_partition <= 32) &&
+                (hc_down_done != nullptr) &&
+                (static_cast<unsigned>(prefix.down.n) <= 1024u);
+            if (!down_already_published)
+            {
+                const unsigned global_thread = blockIdx.x * blockDim.x + tid;
+                const unsigned grid_threads = gridDim.x * blockDim.x;
+                for (unsigned first = (global_thread / 32u) * 32u; first < columns; first += grid_threads)
+                {
+                    const unsigned column = first + lane;
+                    float sum = 0.0f;
+                    if (ordered)
+                    {
+                        for (unsigned part = 0u; part < partitions; ++part)
+                            sum = __fadd_rn(sum, prefix.down_partials[part * columns + column]);
+                    }
+                    else
+                    {
+                        if constexpr (GeneralCodebooks)
+                            sum = retainedHCDownPartialGeneral(prefix, column, 0);
+                        else
+                            sum = retainedHCDownPartial(prefix, column, 0);
+                    }
+                    prefix.raw_down[column] = sum;
+                    hc_down_publication::publish<hc_down_publication::OriginalScalePublication, PublishActivated>(
+                        sum, prefix.down_publication, column);
+                }
+                grid.sync();
+            }
+        }
+
+        // P1c: 320-CTA 8-channel/CTA 1-ahead streaming `.cs` int2 HC Up + Read.
+        const unsigned hidden = prefix.norm.hidden;
+        if constexpr (!GeneralCodebooks)
+        {
+            if (prefix.up.weights.blocks_per_row == 10u && (hidden & 7u) == 0u)
+            {
+                const unsigned col_in_tile = lane >> 2;
+                const unsigned q_part = lane & 3u;
+                const unsigned channel_tiles = hidden >> 3;
+                const unsigned up_n = static_cast<unsigned>(prefix.up.weights.n);
+                const auto *up_scales = static_cast<const uint16_t *>(prefix.up.weights.scales);
+                auto *s_prim = reinterpret_cast<float (*)[10][8]>(shared.up.primary);
+                auto *s_res = reinterpret_cast<float (*)[10][8]>(shared.up.residual);
+                auto *s_log = reinterpret_cast<float (*)[8]>(shared.up.logit);
+#pragma unroll 1
+                for (unsigned tile = blockIdx.x; tile < channel_tiles; tile += gridDim.x)
+                {
+                    const unsigned first_channel = tile << 3;
+                    const unsigned task_cur = warp;
+                    const unsigned br_cur = (task_cur * 205u) >> 11;
+                    const unsigned grp_cur = task_cur - br_cur * 10u;
+                    const std::size_t elem_cur = static_cast<std::size_t>(grp_cur) * up_n +
+                                                 br_cur * hidden + first_channel + col_in_tile;
+                    int2 w_cur = ldCsI2(reinterpret_cast<const int2 *>(prefix.up.weights.payload + elem_cur * 32u) + q_part);
+                    uint32_t sc_cur = (q_part == 0u) ? static_cast<uint32_t>(ldCsU16(up_scales + elem_cur)) : 0u;
+#pragma unroll 1
+                    for (unsigned step = 0u; step < 5u; ++step)
+                    {
+                        int2 w_next{};
+                        uint32_t sc_next = 0u;
+                        if (step + 1u < 5u)
+                        {
+                            const unsigned tn = (step + 1u) * 8u + warp;
+                            const unsigned bn = (tn * 205u) >> 11;
+                            const unsigned gn = tn - bn * 10u;
+                            const std::size_t elem_next = static_cast<std::size_t>(gn) * up_n +
+                                                          bn * hidden + first_channel + col_in_tile;
+                            w_next = ldCsI2(reinterpret_cast<const int2 *>(prefix.up.weights.payload + elem_next * 32u) + q_part);
+                            if (q_part == 0u)
+                                sc_next = static_cast<uint32_t>(ldCsU16(up_scales + elem_next));
+                        }
+                        const unsigned tc = step * 8u + warp;
+                        const unsigned bc = (tc * 205u) >> 11;
+                        const unsigned gc = tc - bc * 10u;
+                        const int2 p2 = reinterpret_cast<const int2 *>(prefix.up.primary + gc * 32u)[q_part];
+                        const int2 r2 = reinterpret_cast<const int2 *>(prefix.up.residual + gc * 32u)[q_part];
+                        int pd = __dp4a(w_cur.x, p2.x, 0);
+                        int rd = __dp4a(w_cur.x, r2.x, 0);
+                        pd = __dp4a(w_cur.y, p2.y, pd);
+                        rd = __dp4a(w_cur.y, r2.y, rd);
+                        pd += __shfl_xor_sync(0xffffffffu, pd, 1);
+                        rd += __shfl_xor_sync(0xffffffffu, rd, 1);
+                        pd += __shfl_xor_sync(0xffffffffu, pd, 2);
+                        rd += __shfl_xor_sync(0xffffffffu, rd, 2);
+                        if (q_part == 0u)
+                        {
+                            const float ws = __half2float(__ushort_as_half(static_cast<uint16_t>(sc_cur)));
+                            s_prim[bc][gc][col_in_tile] =
+                                device_native_quantised_contract::singleScaleBlock(pd, ws, prefix.up.primaryScales[gc]);
+                            s_res[bc][gc][col_in_tile] =
+                                device_native_quantised_contract::singleScaleBlock(rd, ws, prefix.up.residualScales[gc]);
+                        }
+                        w_cur = w_next;
+                        sc_cur = sc_next;
+                    }
+                    __syncthreads();
+                    if (tid < 32u)
+                    {
+                        const unsigned branch = tid >> 3;
+                        const unsigned ch = tid & 7u;
+                        float primary = 0.0f, residual = 0.0f;
+#pragma unroll
+                        for (unsigned group = 0u; group < 10u; ++group)
+                        {
+                            primary = __fadd_rn(primary, s_prim[branch][group][ch]);
+                            residual = __fadd_rn(residual, s_res[branch][group][ch]);
+                        }
+                        const float logit = __fadd_rn(primary, residual);
+                        if constexpr (PublishUp)
+                            prefix.up.output[branch * hidden + first_channel + ch] = logit;
+                        s_log[branch][ch] = logit;
+                    }
+                    __syncthreads();
+                    if (tid < 8u)
+                    {
+                        float mixed = 0.0f;
+#pragma unroll
+                        for (unsigned branch = 0u; branch < 4u; ++branch)
+                            mixed = appendReadBranch(mixed, s_log[branch][tid],
+                                __ldg(prefix.norm.output + branch * hidden + first_channel + tid));
+                        prefix.mixed[first_channel + tid] = mixed * 0.25f;
+                    }
+                    if (tile + gridDim.x < channel_tiles)
+                        __syncthreads();
+                }
+                grid.sync();
+                return;
+            }
+        }
+
+        // Complete general path for non-10-block HC Up widths or arbitrary codebooks.
+        constexpr unsigned branch_width = retained_hc_read_warp_channels;
+        const unsigned branch = lane / branch_width;
+        const unsigned read_warp = (tid / 32u) * gridDim.x + blockIdx.x;
+        const unsigned grid_threads = gridDim.x * blockDim.x;
+        for (unsigned first = read_warp * branch_width; first < hidden;
+             first += (grid_threads / 32u) * branch_width)
+        {
+            const unsigned channel = first + (lane % branch_width);
+            const unsigned column = branch * hidden + channel;
+            float logit;
+            if constexpr (GeneralCodebooks)
+                logit = retainedHCUpColumnGeneral(prefix.up, column);
+            else
+                logit = retainedHCUpColumn(prefix.up, column);
+            if constexpr (PublishUp)
+                prefix.up.output[column] = logit;
+            float mixed = 0.0f;
+#pragma unroll
+            for (unsigned current = 0u; current < 4u; ++current)
+            {
+                const float term = __shfl_sync(0xffffffffu, logit, current * branch_width + (lane % branch_width));
+                if (branch == 0u)
+                    mixed = appendReadBranch(mixed, term, prefix.norm.output[current * hidden + channel]);
+            }
+            if (branch == 0u)
+                prefix.mixed[channel] = mixed * 0.25f;
+        }
+        grid.sync();
     }
 } // namespace llaminar2::cuda::qwen4exp::subtile_detail

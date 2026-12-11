@@ -56,7 +56,8 @@ namespace
             alignas(16) int8_t act_codes[kHidden];           // 2560 B
             alignas(16) float act_scales[kHidden / 32u];     // 320 B
             alignas(16) float partials[kMaxKPartitions][32]; // 4096 B
-        } proj;                                              // 6976 B
+            alignas(16) float bp_tail[16][32];               // 2048 B
+        } proj;                                              // 9024 B (<= sizeof(hc))
         struct
         {
             float warp_sums[32];                             // 128 B
@@ -117,6 +118,7 @@ namespace
         const int8_t *act_codes,
         const float *act_scales,
         float (*partials)[32],
+        float (*bp_tail)[32],
         bool split_q_gate,
         float *dst_q,
         float *dst_gate)
@@ -141,29 +143,56 @@ namespace
                 const auto *w_scales = static_cast<const uint16_t *>(w.scales);
                 if constexpr (CodebookId == 19u)
                 {
-                    if ((chunk & 3u) == 0u)
+                    const unsigned col_in_sub = lane >> 1;
+                    const unsigned half_part = lane & 1u;
+                    const bool use_bp_q8 = (bp_tail != nullptr) && (chunk == 9u || chunk == 10u) &&
+                        (bps <= 9u) && (blocks > (p_base + 8u) * bps) && (blocks - (p_base + 8u) * bps <= 16u);
+                    if (use_bp_q8 || ((chunk & 3u) == 0u))
                     {
-                        // 2 sub-tiles x 16 cols (2 lanes/col, 1 shuffle/block, <=64 regs).
-                        const unsigned col_in_sub = lane >> 1;
-                        const unsigned half_part = lane & 1u;
-                        const unsigned total_warp_tasks = 2u * chunk;
+                        const unsigned main_tasks = use_bp_q8 ? 16u : (2u * chunk);
 #pragma unroll 1
-                        for (unsigned task = warp; task < total_warp_tasks; task += 8u)
+                        for (unsigned task = warp; task < main_tasks; task += 8u)
                         {
                             const unsigned dp = task >> 1;
                             const unsigned p = p_base + dp;
                             const unsigned st = task & 1u;
                             const unsigned blk_begin = p * bps;
                             const unsigned blk_end = min(blocks, blk_begin + bps);
-                            const float sum = subtile_detail::accumulateQ8SubTile16Lean(
+                            const float sum = subtile_detail::accumulateQ8SubTile16LeanCs(
                                 w, w_scales, act_codes, act_scales, col_base + st * 16u, 16u, blk_begin, blk_end, lane);
                             if (half_part == 0u)
                                 partials[dp][st * 16u + col_in_sub] = sum;
                         }
+                        if (use_bp_q8)
+                        {
+                            const unsigned tail_b0 = (p_base + 8u) * bps;
+                            const unsigned tail_cnt = blocks - tail_b0;
+#pragma unroll 1
+                            for (unsigned tt = warp; tt < 2u * tail_cnt; tt += 8u)
+                            {
+                                const unsigned bi = tt >> 1;
+                                const unsigned st = tt & 1u;
+                                const unsigned b = tail_b0 + bi;
+                                const float sum = subtile_detail::accumulateQ8SubTile16LeanCs(
+                                    w, w_scales, act_codes, act_scales, col_base + st * 16u, 16u, b, b + 1u, lane);
+                                if (half_part == 0u)
+                                    bp_tail[bi][st * 16u + col_in_sub] = sum;
+                            }
+                            __syncthreads();
+                            if (warp < (chunk - 8u))
+                            {
+                                const unsigned off = warp * bps;
+                                const unsigned cnt = min(bps, tail_cnt - off);
+                                float ps = 0.0f;
+                                for (unsigned j = 0u; j < cnt; ++j)
+                                    ps = __fadd_rn(ps, bp_tail[off + j][lane]);
+                                partials[8u + warp][lane] = ps;
+                            }
+                        }
                     }
                     else
                     {
-                        const unsigned col_in_sub = lane >> 2;
+                        const unsigned col_in_8 = lane >> 2;
                         const unsigned q_part = lane & 3u;
                         const unsigned total_warp_tasks = 4u * chunk;
 #pragma unroll 1
@@ -174,10 +203,10 @@ namespace
                             const unsigned st = task & 3u;
                             const unsigned blk_begin = p * bps;
                             const unsigned blk_end = min(blocks, blk_begin + bps);
-                            const float sum = subtile_detail::accumulateQ8SubTile8Pipelined(
+                            const float sum = subtile_detail::accumulateQ8SubTile8Lean(
                                 w, w_scales, act_codes, act_scales, col_base + st * 8u, blk_begin, blk_end, lane);
                             if (q_part == 0u)
-                                partials[dp][st * 8u + col_in_sub] = sum;
+                                partials[dp][st * 8u + col_in_8] = sum;
                         }
                     }
                 }
@@ -514,8 +543,8 @@ namespace
             static_cast<unsigned char *>(inv.scratch) + kScratchHcDownDoneOffset);
         if (bid == 0u && tid < 32u)
             hc_down_done[tid] = 0u;
-        moe::publishRetainedHCPrefix<false, false, kHidden, true, kGeneral>(
-            inv.hc, shared.hc, grid, nullptr, hc_down_done);
+        subtile_detail::publishRetainedHCPrefixFast320<false, false, kHidden, true, kGeneral>(
+            inv.hc, shared.hc, grid, hc_down_done);
 
         // =====================================================================
         // Phase 1: Shared blockwise Q8 staging + Wq(split)/Wk/Wv + qsa_key/query
@@ -530,15 +559,14 @@ namespace
                 (!inv.qsa_query.ranking_only_guard ||
                  prefix_tokens >= llaminar2::qwen4exp::QwenSparseFirstRankingLogicalRow);
 
-            const unsigned wq_tiles = (static_cast<unsigned>(inv.wq.weights.n) + 31u) >> 5;
-            const unsigned wk_tiles = (static_cast<unsigned>(inv.wk.weights.n) + 31u) >> 5;
-            const unsigned wv_tiles = (static_cast<unsigned>(inv.wv.weights.n) + 31u) >> 5;
-            const unsigned key_q_tiles = (inv.qsa_key.format == CUDARetainedQSAIndexerFormat::NativeQuantised)
-                ? ((static_cast<unsigned>(inv.qsa_key.n) + 31u) >> 5) : 0u;
-            const unsigned qry_q_tiles = (run_qsa_query &&
-                inv.qsa_query.format == CUDARetainedQSAIndexerFormat::NativeQuantised)
-                ? ((static_cast<unsigned>(inv.qsa_query.n) + 31u) >> 5) : 0u;
-            const unsigned total_q_tiles = wq_tiles + wk_tiles + wv_tiles + key_q_tiles + qry_q_tiles;
+            const unsigned total_q_tiles =
+                ((static_cast<unsigned>(inv.wq.weights.n) + 31u) >> 5) +
+                ((static_cast<unsigned>(inv.wk.weights.n) + 31u) >> 5) +
+                ((static_cast<unsigned>(inv.wv.weights.n) + 31u) >> 5) +
+                ((inv.qsa_key.format == CUDARetainedQSAIndexerFormat::NativeQuantised)
+                    ? ((static_cast<unsigned>(inv.qsa_key.n) + 31u) >> 5) : 0u) +
+                ((run_qsa_query && inv.qsa_query.format == CUDARetainedQSAIndexerFormat::NativeQuantised)
+                    ? ((static_cast<unsigned>(inv.qsa_query.n) + 31u) >> 5) : 0u);
 
             if (bid < total_q_tiles)
             {
@@ -555,6 +583,11 @@ namespace
 #pragma unroll 1
             for (unsigned tile = bid; tile < total_q_tiles; tile += num_ctas)
             {
+                const unsigned wq_tiles = (static_cast<unsigned>(inv.wq.weights.n) + 31u) >> 5;
+                const unsigned wk_tiles = (static_cast<unsigned>(inv.wk.weights.n) + 31u) >> 5;
+                const unsigned wv_tiles = (static_cast<unsigned>(inv.wv.weights.n) + 31u) >> 5;
+                const unsigned key_q_tiles = (inv.qsa_key.format == CUDARetainedQSAIndexerFormat::NativeQuantised)
+                    ? ((static_cast<unsigned>(inv.qsa_key.n) + 31u) >> 5) : 0u;
                 const CUDARetainedQSAProjection *proj = nullptr;
                 unsigned col_base = 0u;
                 bool split_q = false;
@@ -586,7 +619,7 @@ namespace
                 }
                 qsaCompleteTile32<ProjCodebook>(
                     *proj, col_base, shared.proj.act_codes, shared.proj.act_scales,
-                    shared.proj.partials, split_q, inv.Q, inv.fa_gate);
+                    shared.proj.partials, shared.proj.bp_tail, split_q, inv.Q, inv.fa_gate);
             }
 
             // Schedule floating BF16/FP16/FP32 indexer rows onto IDLE tail CTAs first so all
@@ -603,7 +636,15 @@ namespace
             const unsigned total_f_rows = key_f_rows + qry_f_rows;
             if (total_f_rows > 0u)
             {
-                const unsigned tail_shift = total_q_tiles % num_ctas;
+                const unsigned total_q_tiles_f =
+                    ((static_cast<unsigned>(inv.wq.weights.n) + 31u) >> 5) +
+                    ((static_cast<unsigned>(inv.wk.weights.n) + 31u) >> 5) +
+                    ((static_cast<unsigned>(inv.wv.weights.n) + 31u) >> 5) +
+                    ((inv.qsa_key.format == CUDARetainedQSAIndexerFormat::NativeQuantised)
+                        ? ((static_cast<unsigned>(inv.qsa_key.n) + 31u) >> 5) : 0u) +
+                    ((run_qsa_query && inv.qsa_query.format == CUDARetainedQSAIndexerFormat::NativeQuantised)
+                        ? ((static_cast<unsigned>(inv.qsa_query.n) + 31u) >> 5) : 0u);
+                const unsigned tail_shift = total_q_tiles_f % num_ctas;
                 const unsigned shifted_bid = (bid + num_ctas - tail_shift) % num_ctas;
                 const unsigned tail_ctas = (tail_shift > 0u) ? (num_ctas - tail_shift) : num_ctas;
                 const bool tail_only = (tail_shift > 0u) && (tail_ctas * 8u >= total_f_rows);
@@ -887,11 +928,32 @@ namespace
         }
         __syncthreads();
         float result = 0.0f;
+        int part = 0;
 #pragma unroll 1
-        for (int part = 0; part < fold_parts; ++part)
+        for (; part + 3 < fold_parts; part += 4)
         {
-            const float pd = (StorageParts == 33) ? shared.fold.cached_denominator[part] : parts[part].denominator;
-            const float weighted = (pd == 0.0f) ? 0.0f : parts[part].weighted[tid];
+            const float pd0 = (StorageParts == 33) ? shared.fold.cached_denominator[part + 0] : __ldg(&parts[part + 0].denominator);
+            const float pd1 = (StorageParts == 33) ? shared.fold.cached_denominator[part + 1] : __ldg(&parts[part + 1].denominator);
+            const float pd2 = (StorageParts == 33) ? shared.fold.cached_denominator[part + 2] : __ldg(&parts[part + 2].denominator);
+            const float pd3 = (StorageParts == 33) ? shared.fold.cached_denominator[part + 3] : __ldg(&parts[part + 3].denominator);
+            const float w0 = (pd0 == 0.0f) ? 0.0f : __ldg(&parts[part + 0].weighted[tid]);
+            const float w1 = (pd1 == 0.0f) ? 0.0f : __ldg(&parts[part + 1].weighted[tid]);
+            const float w2 = (pd2 == 0.0f) ? 0.0f : __ldg(&parts[part + 2].weighted[tid]);
+            const float w3 = (pd3 == 0.0f) ? 0.0f : __ldg(&parts[part + 3].weighted[tid]);
+            const float s0 = shared.fold.scales[part + 0];
+            const float s1 = shared.fold.scales[part + 1];
+            const float s2 = shared.fold.scales[part + 2];
+            const float s3 = shared.fold.scales[part + 3];
+            result = fmaf(w0, s0, result);
+            result = fmaf(w1, s1, result);
+            result = fmaf(w2, s2, result);
+            result = fmaf(w3, s3, result);
+        }
+#pragma unroll 1
+        for (; part < fold_parts; ++part)
+        {
+            const float pd = (StorageParts == 33) ? shared.fold.cached_denominator[part] : __ldg(&parts[part].denominator);
+            const float weighted = (pd == 0.0f) ? 0.0f : __ldg(&parts[part].weighted[tid]);
             result = fmaf(weighted, shared.fold.scales[part], result);
         }
         if (fold_parts < StorageParts)
@@ -926,8 +988,11 @@ namespace
             inv.attention.replay, inv.attention.row_capacity, inv.attention.token_capacity);
         const int live_rows = r.live_rows;
 
+        const bool spread_heads = (num_ctas >= n_q * 13u);
+        const unsigned h_start = spread_heads ? (((bid % 13u) == 0u) ? (bid / 13u) : n_q) : bid;
+        const unsigned h_step = spread_heads ? n_q : num_ctas;
 #pragma unroll 1
-        for (unsigned head = bid; head < n_q; head += num_ctas)
+        for (unsigned head = h_start; head < n_q; head += h_step)
         {
             if (live_rows <= 0)
             {

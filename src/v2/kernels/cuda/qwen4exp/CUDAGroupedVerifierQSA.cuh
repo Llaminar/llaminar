@@ -1014,15 +1014,21 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             const uint32_t wA = __cvta_generic_to_shared(&sh.s32.s.w_u4[warp][lane & 15u][(lane >> 4) ^ (lane & 1u)]);
             const uint32_t aL = __cvta_generic_to_shared(&sh.s32.s.a_u4[warp][lane & 7u][((lane >> 3) & 1u) ^ (lane & 1u)]);
             float o0 = 0.0f, o1 = 0.0f;
+            unsigned pb = 0u;
 #pragma unroll 1
-            for (unsigned pb = 0u; pb < kb; pb += 8u)
+            while (pb < kb)
             {
-                const unsigned chunk = min(8u, kb - pb);
+                const unsigned rem_p = kb - pb;
+                const unsigned p_bb = pb * bps;
+                const unsigned p_be = min(blocks, p_bb + bps);
+                const unsigned p_cnt = (p_be > p_bb) ? (p_be - p_bb) : 0u;
+                const bool bp_one_part = (rem_p <= 4u) && (p_cnt > 1u) && (p_cnt <= 8u);
+                const unsigned chunk = bp_one_part ? p_cnt : min(8u, rem_p);
                 float alA[4] = {}, ahA[4] = {}, alB[4] = {}, ahB[4] = {};
                 if (warp < chunk)
                 {
-                    const unsigned bb = (pb + warp) * bps;
-                    const unsigned be = min(blocks, bb + bps);
+                    const unsigned bb = bp_one_part ? (p_bb + warp) : ((pb + warp) * bps);
+                    const unsigned be = bp_one_part ? (bb + 1u) : min(blocks, bb + bps);
                     if (bb < be)
                     {
                         auto ldw = [&](unsigned b, uint4 &p0, uint4 &p1, uint16_t &sc) __attribute__((always_inline)) {
@@ -1101,17 +1107,39 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                     stp(16u, alB, ahB);
                 }
                 __syncthreads();
-                if (static_cast<int>(or0) < live_rows)
+                if (bp_one_part)
                 {
+                    if (static_cast<int>(or0) < live_rows)
+                    {
+                        float ps = 0.0f;
 #pragma unroll
-                    for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) o0 = __fadd_rn(o0, sh.s32.part[po][or0][oc]);
+                        for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) ps = __fadd_rn(ps, sh.s32.part[po][or0][oc]);
+                        o0 = __fadd_rn(o0, ps);
+                    }
+                    if (static_cast<int>(or0 + 8u) < live_rows)
+                    {
+                        float ps = 0.0f;
+#pragma unroll
+                        for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) ps = __fadd_rn(ps, sh.s32.part[po][or0 + 8u][oc]);
+                        o1 = __fadd_rn(o1, ps);
+                    }
+                    pb += 1u;
                 }
-                if (static_cast<int>(or0 + 8u) < live_rows)
+                else
                 {
+                    if (static_cast<int>(or0) < live_rows)
+                    {
 #pragma unroll
-                    for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) o1 = __fadd_rn(o1, sh.s32.part[po][or0 + 8u][oc]);
+                        for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) o0 = __fadd_rn(o0, sh.s32.part[po][or0][oc]);
+                    }
+                    if (static_cast<int>(or0 + 8u) < live_rows)
+                    {
+#pragma unroll
+                        for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) o1 = __fadd_rn(o1, sh.s32.part[po][or0 + 8u][oc]);
+                    }
+                    pb += 8u;
                 }
-                if (pb + 8u < kb) __syncthreads();
+                if (pb < kb) __syncthreads();
             }
             const unsigned gcol = col0 + oc;
             const int q_dim = inv.local_q_heads << 8;
@@ -2209,12 +2237,12 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             const bool bm_p2 = compute_bm_p2(lr2);
 
             // Phase 2: Roofline Block-Major Wq(split) + Wk + Wv + Wave-2-hidden Indexer Key || Query
-            auto compute_wq_rem = [&](unsigned gd) __attribute__((always_inline)) -> unsigned {
+            auto compute_wq_rem = [&](unsigned gd, bool bm_flag) __attribute__((always_inline)) -> unsigned {
                 const unsigned wq_n = static_cast<unsigned>(inv.wq.weights.n);
                 const unsigned wq_tiles32 = (wq_n + 31u) >> 5;
                 const unsigned wq_full_waves = wq_tiles32 / gd;
                 const unsigned wq_rem32 = wq_tiles32 - wq_full_waves * gd;
-                const bool allow_tail16 = bm_p2
+                const bool allow_tail16 = bm_flag
                     ? ((kProjCb == 19u) || (static_cast<unsigned>(inv.wq.k_partitions) >= 9u))
                     : ((kProjCb == 5u) && (static_cast<unsigned>(inv.wq.k_partitions) >= 9u));
                 const bool split_tail = (wq_rem32 > 0u) && (wq_rem32 * 2u <= gd) && allow_tail16;
@@ -2330,7 +2358,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                                 unsigned c_b, g_b;
                                 asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(c_b));
                                 asm volatile("mov.u32 %0, %%nctaid.x;" : "=r"(g_b));
-                                const unsigned wq_rem_ctas = compute_wq_rem(g_b);
+                                const unsigned wq_rem_ctas = compute_wq_rem(g_b, bm_p2);
                                 const unsigned cta_b = (c_b + g_b - wq_rem_ctas) % g_b;
                                 const unsigned wk_tiles = (static_cast<unsigned>(inv.wk.weights.n) + 15u) >> 4;
                                 const unsigned wv_tiles = (static_cast<unsigned>(inv.wv.weights.n) + 15u) >> 4;
@@ -2446,7 +2474,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                                 __syncthreads();
                             }
                         }
-                        const unsigned wq_rem_ctas = compute_wq_rem(gd2);
+                        const unsigned wq_rem_ctas = compute_wq_rem(gd2, bm_p2);
                         const unsigned cta_b = (cta2 + gd2 - wq_rem_ctas) % gd2;
                         const unsigned wk_tiles = (static_cast<unsigned>(inv.wk.weights.n) + 15u) >> 4;
                         const unsigned wv_tiles = (static_cast<unsigned>(inv.wv.weights.n) + 15u) >> 4;
@@ -2482,9 +2510,10 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 }
             }
             // Roofline concurrent 4-col Indexer Key || Query on the remaining Wave-2 CTAs
+            const int lr_f = (inv.live_rows ? *inv.live_rows : inv.row_capacity);
             const bool has_key_float = (inv.qsa_key_out != nullptr && inv.qsa_key_float.encoding != WeightEncoding::Absent);
             const bool run_query_f = (inv.qsa_query_out != nullptr) &&
-                (!inv.qsa_query_ranking_only || (*inv.d_cached_tokens + lr2) > llaminar2::qwen4exp::QwenSparseFirstRankingLogicalRow);
+                (!inv.qsa_query_ranking_only || (*inv.d_cached_tokens + lr_f) > llaminar2::qwen4exp::QwenSparseFirstRankingLogicalRow);
             const bool has_qry_float = (run_query_f && inv.qsa_query_float.encoding != WeightEncoding::Absent);
             if (has_key_float || has_qry_float)
             {
@@ -2497,17 +2526,17 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                     ((static_cast<unsigned>(inv.wv.weights.n) + 15u) >> 4);
                 const unsigned wq_rem_f = kCompat
                     ? (((static_cast<unsigned>(inv.wq.weights.n) + 15u) >> 4) % nc_u)
-                    : compute_wq_rem(nc_u);
+                    : compute_wq_rem(nc_u, compute_bm_p2(lr_f));
                 const unsigned p2_rem = (wq_rem_f + kv_t16) % nc_u;
                 const int adj_cta = static_cast<int>((cta_u + nc_u - p2_rem) % nc_u);
                 const int free_wave_ctas = (p2_rem > 0u) ? (nc_f - static_cast<int>(p2_rem)) : nc_f;
                 const int key_need = has_key_float
-                    ? ((lr2 >= 4 && (inv.qsa_key_float.n & 3) == 0)
+                    ? ((lr_f >= 4 && (inv.qsa_key_float.n & 3) == 0)
                         ? (inv.qsa_key_float.n >> 2)
                         : max(1, (inv.qsa_key_float.n + 7) >> 3))
                     : 0;
                 const int qry_need = has_qry_float
-                    ? ((lr2 >= 4 && (inv.qsa_query_float.n & 3) == 0)
+                    ? ((lr_f >= 4 && (inv.qsa_query_float.n & 3) == 0)
                         ? (inv.qsa_query_float.n >> 2)
                         : max(1, (inv.qsa_query_float.n + 7) >> 3))
                     : 0;
@@ -2541,7 +2570,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                     grouped_verifier::verifierFloatRouterProjection4Col<false>(
                         inv.mixed_out, f_desc.floating_weights,
                         static_cast<std::uint8_t>(f_desc.encoding),
-                        f_out, lr2, f_desc.n, inv.hidden, eff_cta, eff_nc);
+                        f_out, lr_f, f_desc.n, inv.hidden, eff_cta, eff_nc);
                 }
             }
             // Hoist read-only KV ring scalars BEFORE Phase 2 grid.sync() to eliminate Phase 3's extra grid.sync()!
@@ -2671,9 +2700,6 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         auto grid = cooperative_groups::this_grid();
         const int cta_id = static_cast<int>(blockIdx.x);
         const int num_ctas = static_cast<int>(gridDim.x);
-        const unsigned tid = threadIdx.x;
-        const unsigned warp = tid >> 5;
-        const unsigned lane = tid & 31u;
 
         auto *sb = static_cast<unsigned char *>(inv.scratch);
         auto *q8_codes  = reinterpret_cast<int8_t *>(sb + inv.scratch_off[0]);
@@ -2691,121 +2717,244 @@ namespace llaminar2::cuda::grouped_verifier_qsa
 #endif
 
         // Phase 1: Exact fixed-order attention partial fold + sigmoid fa_gate + inline block-major SingleQ8
+        {
+        const unsigned tid = threadIdx.x;
+        const unsigned warp = tid >> 5;
+        const unsigned lane = tid & 31u;
         const int n_q = inv.local_q_heads;
         const int feature_dim = n_q * 256;
         const int blocks_per_row = feature_dim / 32;
         const int parts = inv.attention_parts;
         const int total_rh = live_rows * n_q;
 
-        for (int task = cta_id; task < total_rh; task += num_ctas)
+        // Single-wave 2-head/CTA fold when total_rh > num_ctas (e.g. M=16: 256 tasks -> 128 CTAs in 1 wave!)
+        // + 4x-unrolled __ldg cold-L2 hiding on BOTH 2-head and 1-head paths (no Wo prefetch stall before grid.sync!).
+        if (total_rh > num_ctas && inv.gpu_partials != nullptr)
         {
-            const int r = task / n_q;
-            const int h = task - r * n_q;
-            const std::size_t off = static_cast<std::size_t>(r) * feature_dim + h * 256u + tid;
-            float attn_val = 0.0f;
-            if (inv.gpu_partials != nullptr)
+            const int half_cta = static_cast<int>(tid >> 7); // 0 or 1
+            const unsigned h_tid = tid & 127u;               // 0..127 (handles dims h_tid and h_tid+128)
+            const unsigned h_warp = warp & 3u;               // 0..3
+            const int pairs = (total_rh + 1) >> 1;
+            for (int pair_idx = cta_id; pair_idx < pairs; pair_idx += num_ctas)
             {
-                const auto *pbase = inv.gpu_partials + (static_cast<std::size_t>(r) * n_q + h) * parts;
-
-                // Exact live prefix partition count matching cudaQwenSparseFP16TilesOnly / CUDARetainedQSA.cu!
-                int fold_parts = 8;
-                if (parts == 33)
+                const int task = pair_idx * 2 + half_cta;
+                const bool valid_t = (task < total_rh);
+                int r = 0, h = 0, fold_parts = 8;
+                const llaminar2::qwen4exp::QwenSparseAttentionPartial *pbase = nullptr;
+                if (valid_t)
                 {
-                    const int selected = inv.selected_count ? inv.selected_count[r] : 0;
-                    if (selected <= 8 * 64)
-                        fold_parts = 8;
-                    else if (selected <= 12 * 64)
-                        fold_parts = 12;
-                    else if (selected <= 16 * 64)
-                        fold_parts = 16;
-                    else if (selected <= 32 * 64)
-                        fold_parts = 32;
-                    else
-                        fold_parts = 33;
-                }
-
-                if (static_cast<int>(tid) < fold_parts)
-                {
-                    sh.post.vals[tid] = pbase[tid].maximum;
-                    sh.post.vals[33u + tid] = pbase[tid].denominator;
+                    r = task / n_q;
+                    h = task - r * n_q;
+                    pbase = inv.gpu_partials + (static_cast<std::size_t>(r) * n_q + h) * parts;
+                    if (parts == 33)
+                    {
+                        const int selected = inv.selected_count ? inv.selected_count[r] : 0;
+                        if (selected <= 8 * 64) fold_parts = 8;
+                        else if (selected <= 12 * 64) fold_parts = 12;
+                        else if (selected <= 16 * 64) fold_parts = 16;
+                        else if (selected <= 32 * 64) fold_parts = 32;
+                        else fold_parts = 33;
+                    }
+                    if (static_cast<int>(h_tid) < fold_parts)
+                    {
+                        sh.post.vals[half_cta * 72 + h_tid] = pbase[h_tid].maximum;
+                        sh.post.vals[half_cta * 72 + 36 + h_tid] = pbase[h_tid].denominator;
+                    }
                 }
                 __syncthreads();
-
-                float max_val = -INFINITY;
-#pragma unroll 1
-                for (int p = 0; p < fold_parts; ++p)
-                    max_val = fmaxf(max_val, sh.post.vals[p]);
-
-                float denom = 0.0f;
-                float num = 0.0f;
-#pragma unroll 1
-                for (int p = 0; p < fold_parts; ++p)
+                if (valid_t)
                 {
-                    const float pm = sh.post.vals[p];
-                    const float pd = sh.post.vals[33 + p];
-                    const float sc = (pd == 0.0f) ? 0.0f : expf(pm - max_val);
-                    const float weighted = (pd == 0.0f) ? 0.0f : pbase[p].weighted[tid];
-                    denom = fmaf(pd, sc, denom);
-                    num = fmaf(weighted, sc, num);
-                }
-                if (fold_parts < parts)
-                    num = fmaf(0.0f, 0.0f, num);
-                if (fold_parts + 1 < parts)
-                    num = fmaf(0.0f, 0.0f, num);
-                if (tid == 0u && inv.observations != nullptr)
-                {
-                    llaminar2::qwen4exp::QwenSparseAttentionObservation obs{};
+                    const float *m_s = &sh.post.vals[half_cta * 72];
+                    const float *d_s = &sh.post.vals[half_cta * 72 + 36];
+                    float max_val = -INFINITY;
 #pragma unroll 1
                     for (int p = 0; p < fold_parts; ++p)
+                        max_val = fmaxf(max_val, m_s[p]);
+                    float denom = 0.0f, num0 = 0.0f, num1 = 0.0f;
+                    int p = 0;
+#pragma unroll 1
+                    for (; p + 1 < fold_parts; p += 2)
                     {
-                        obs.key_elements += pbase[p].key_elements;
-                        obs.value_elements += pbase[p].value_elements;
+                        const float pd0 = d_s[p + 0], pd1 = d_s[p + 1];
+                        const float w00 = (pd0 == 0.0f) ? 0.0f : __ldg(&pbase[p + 0].weighted[h_tid]);
+                        const float w10 = (pd0 == 0.0f) ? 0.0f : __ldg(&pbase[p + 0].weighted[h_tid + 128u]);
+                        const float w01 = (pd1 == 0.0f) ? 0.0f : __ldg(&pbase[p + 1].weighted[h_tid]);
+                        const float w11 = (pd1 == 0.0f) ? 0.0f : __ldg(&pbase[p + 1].weighted[h_tid + 128u]);
+                        const float sc0 = (pd0 == 0.0f) ? 0.0f : expf(m_s[p + 0] - max_val);
+                        const float sc1 = (pd1 == 0.0f) ? 0.0f : expf(m_s[p + 1] - max_val);
+                        denom = fmaf(pd0, sc0, denom); num0 = fmaf(w00, sc0, num0); num1 = fmaf(w10, sc0, num1);
+                        denom = fmaf(pd1, sc1, denom); num0 = fmaf(w01, sc1, num0); num1 = fmaf(w11, sc1, num1);
                     }
-                    obs.selected_tokens = inv.selected_count ? inv.selected_count[r] : 0;
-                    inv.observations[static_cast<std::size_t>(r) * n_q + h] = obs;
+#pragma unroll 1
+                    for (; p < fold_parts; ++p)
+                    {
+                        const float pm = m_s[p];
+                        const float pd = d_s[p];
+                        const float sc = (pd == 0.0f) ? 0.0f : expf(pm - max_val);
+                        const float w0 = (pd == 0.0f) ? 0.0f : __ldg(&pbase[p].weighted[h_tid]);
+                        const float w1 = (pd == 0.0f) ? 0.0f : __ldg(&pbase[p].weighted[h_tid + 128u]);
+                        denom = fmaf(pd, sc, denom);
+                        num0 = fmaf(w0, sc, num0);
+                        num1 = fmaf(w1, sc, num1);
+                    }
+                    if (fold_parts < parts) { num0 = fmaf(0.0f, 0.0f, num0); num1 = fmaf(0.0f, 0.0f, num1); }
+                    if (fold_parts + 1 < parts) { num0 = fmaf(0.0f, 0.0f, num0); num1 = fmaf(0.0f, 0.0f, num1); }
+                    if (h_tid == 0u && inv.observations != nullptr)
+                    {
+                        llaminar2::qwen4exp::QwenSparseAttentionObservation obs{};
+#pragma unroll 1
+                        for (int p_obs = 0; p_obs < fold_parts; ++p_obs)
+                        {
+                            obs.key_elements += pbase[p_obs].key_elements;
+                            obs.value_elements += pbase[p_obs].value_elements;
+                        }
+                        obs.selected_tokens = inv.selected_count ? inv.selected_count[r] : 0;
+                        inv.observations[static_cast<std::size_t>(r) * n_q + h] = obs;
+                    }
+                    if (!(isfinite(denom) && denom > 0.0f))
+                        __trap();
+                    const std::size_t off0 = static_cast<std::size_t>(r) * feature_dim + h * 256u + h_tid;
+                    const float g0 = (1.0f / (1.0f + expf(-__ldg(inv.fa_gate + off0)))) * (num0 / denom);
+                    const float g1 = (1.0f / (1.0f + expf(-__ldg(inv.fa_gate + off0 + 128u)))) * (num1 / denom);
+                    detail::stGlobalCsF32(inv.attn_output + off0, g0);
+                    detail::stGlobalCsF32(inv.attn_output + off0 + 128u, g1);
+
+                    const std::size_t lb0 = static_cast<std::size_t>(h) * 8u + h_warp;
+                    const std::size_t qb0 = bm_post
+                        ? (lb0 * static_cast<unsigned>(inv.row_capacity) + static_cast<unsigned>(r))
+                        : (static_cast<std::size_t>(r) * blocks_per_row + lb0);
+                    grouped_verifier::verifierQuantizeBlock32(g0, q8_codes + qb0 * 32u, q8_scales + qb0, lane);
+
+                    const std::size_t lb1 = lb0 + 4u;
+                    const std::size_t qb1 = bm_post
+                        ? (lb1 * static_cast<unsigned>(inv.row_capacity) + static_cast<unsigned>(r))
+                        : (static_cast<std::size_t>(r) * blocks_per_row + lb1);
+                    grouped_verifier::verifierQuantizeBlock32(g1, q8_codes + qb1 * 32u, q8_scales + qb1, lane);
                 }
-                if (!(isfinite(denom) && denom > 0.0f))
-                    __trap();
-                attn_val = num / denom;
-                if (task + num_ctas < total_rh)
+                if (pair_idx + num_ctas < pairs)
                     __syncthreads();
             }
-            else
-            {
-                attn_val = inv.attn_output[off];
-            }
-            const float gate = 1.0f / (1.0f + expf(-__ldg(inv.fa_gate + off)));
-            const float gated = gate * attn_val;
-            detail::stGlobalCsF32(inv.attn_output + off, gated);
-
-            const std::size_t lb_idx = static_cast<std::size_t>(h) * 8u + warp;
-            const std::size_t q_blk = bm_post
-                ? (lb_idx * static_cast<unsigned>(inv.row_capacity) + static_cast<unsigned>(r))
-                : (static_cast<std::size_t>(r) * blocks_per_row + lb_idx);
-            grouped_verifier::verifierQuantizeBlock32(
-                gated, q8_codes + q_blk * 32u, q8_scales + q_blk, lane);
         }
-        if constexpr (!kCompat)
+        else
         {
-            // Idle Phase-1 CTAs warm up to 4.5 MiB of Wo payload in L2 (<= 3 lines/thread).
-            if (cta_id >= total_rh)
+            for (int task = cta_id; task < total_rh; task += num_ctas)
             {
-                constexpr std::size_t kWoPayloadBytes =
-                    static_cast<std::size_t>(::llaminar2::cuda_native_quantised::CodebookTraits<kWoCb>::payload_bytes);
-                const std::size_t wo_bytes =
-                    static_cast<std::size_t>(inv.wo.weights.blocks_per_row) *
-                    static_cast<std::size_t>(inv.wo.weights.n) * kWoPayloadBytes;
-                const std::size_t cap_lines = min(wo_bytes, std::size_t{9u << 19}) >> 7;
-                const std::size_t stride_lines = static_cast<std::size_t>(num_ctas - total_rh) * 256u;
-                std::size_t cl = static_cast<std::size_t>(cta_id - total_rh) * 256u + tid;
-#pragma unroll
-                for (int it = 0; it < 3; ++it)
+                const int r = task / n_q;
+                const int h = task - r * n_q;
+                const std::size_t off = static_cast<std::size_t>(r) * feature_dim + h * 256u + tid;
+                float attn_val = 0.0f;
+                if (inv.gpu_partials != nullptr)
                 {
-                    if (cl < cap_lines)
-                        detail::prefetchGlobalL2(inv.wo.weights.payload + (cl << 7));
-                    cl += stride_lines;
+                    const auto *pbase = inv.gpu_partials + (static_cast<std::size_t>(r) * n_q + h) * parts;
+
+                    // Exact live prefix partition count matching cudaQwenSparseFP16TilesOnly / CUDARetainedQSA.cu!
+                    int fold_parts = 8;
+                    if (parts == 33)
+                    {
+                        const int selected = inv.selected_count ? inv.selected_count[r] : 0;
+                        if (selected <= 8 * 64)
+                            fold_parts = 8;
+                        else if (selected <= 12 * 64)
+                            fold_parts = 12;
+                        else if (selected <= 16 * 64)
+                            fold_parts = 16;
+                        else if (selected <= 32 * 64)
+                            fold_parts = 32;
+                        else
+                            fold_parts = 33;
+                    }
+
+                    if (static_cast<int>(tid) < fold_parts)
+                    {
+                        sh.post.vals[tid] = pbase[tid].maximum;
+                        sh.post.vals[33u + tid] = pbase[tid].denominator;
+                    }
+                    __syncthreads();
+
+                    float max_val = -INFINITY;
+#pragma unroll 1
+                    for (int p = 0; p < fold_parts; ++p)
+                        max_val = fmaxf(max_val, sh.post.vals[p]);
+
+                    float denom = 0.0f;
+                    float num = 0.0f;
+                    int p = 0;
+#pragma unroll 1
+                    for (; p + 3 < fold_parts; p += 4)
+                    {
+                        const float pd0 = sh.post.vals[33 + p + 0];
+                        const float pd1 = sh.post.vals[33 + p + 1];
+                        const float pd2 = sh.post.vals[33 + p + 2];
+                        const float pd3 = sh.post.vals[33 + p + 3];
+                        const float w0 = (pd0 == 0.0f) ? 0.0f : __ldg(&pbase[p + 0].weighted[tid]);
+                        const float w1 = (pd1 == 0.0f) ? 0.0f : __ldg(&pbase[p + 1].weighted[tid]);
+                        const float w2 = (pd2 == 0.0f) ? 0.0f : __ldg(&pbase[p + 2].weighted[tid]);
+                        const float w3 = (pd3 == 0.0f) ? 0.0f : __ldg(&pbase[p + 3].weighted[tid]);
+                        {
+                            const float sc = (pd0 == 0.0f) ? 0.0f : expf(sh.post.vals[p + 0] - max_val);
+                            denom = fmaf(pd0, sc, denom); num = fmaf(w0, sc, num);
+                        }
+                        {
+                            const float sc = (pd1 == 0.0f) ? 0.0f : expf(sh.post.vals[p + 1] - max_val);
+                            denom = fmaf(pd1, sc, denom); num = fmaf(w1, sc, num);
+                        }
+                        {
+                            const float sc = (pd2 == 0.0f) ? 0.0f : expf(sh.post.vals[p + 2] - max_val);
+                            denom = fmaf(pd2, sc, denom); num = fmaf(w2, sc, num);
+                        }
+                        {
+                            const float sc = (pd3 == 0.0f) ? 0.0f : expf(sh.post.vals[p + 3] - max_val);
+                            denom = fmaf(pd3, sc, denom); num = fmaf(w3, sc, num);
+                        }
+                    }
+#pragma unroll 1
+                    for (; p < fold_parts; ++p)
+                    {
+                        const float pm = sh.post.vals[p];
+                        const float pd = sh.post.vals[33 + p];
+                        const float sc = (pd == 0.0f) ? 0.0f : expf(pm - max_val);
+                        const float weighted = (pd == 0.0f) ? 0.0f : __ldg(&pbase[p].weighted[tid]);
+                        denom = fmaf(pd, sc, denom);
+                        num = fmaf(weighted, sc, num);
+                    }
+                    if (fold_parts < parts)
+                        num = fmaf(0.0f, 0.0f, num);
+                    if (fold_parts + 1 < parts)
+                        num = fmaf(0.0f, 0.0f, num);
+                    if (tid == 0u && inv.observations != nullptr)
+                    {
+                        llaminar2::qwen4exp::QwenSparseAttentionObservation obs{};
+#pragma unroll 1
+                        for (int p_obs = 0; p_obs < fold_parts; ++p_obs)
+                        {
+                            obs.key_elements += pbase[p_obs].key_elements;
+                            obs.value_elements += pbase[p_obs].value_elements;
+                        }
+                        obs.selected_tokens = inv.selected_count ? inv.selected_count[r] : 0;
+                        inv.observations[static_cast<std::size_t>(r) * n_q + h] = obs;
+                    }
+                    if (!(isfinite(denom) && denom > 0.0f))
+                        __trap();
+                    attn_val = num / denom;
+                    if (task + num_ctas < total_rh)
+                        __syncthreads();
                 }
+                else
+                {
+                    attn_val = inv.attn_output[off];
+                }
+                const float gate = 1.0f / (1.0f + expf(-__ldg(inv.fa_gate + off)));
+                const float gated = gate * attn_val;
+                detail::stGlobalCsF32(inv.attn_output + off, gated);
+
+                const std::size_t lb_idx = static_cast<std::size_t>(h) * 8u + warp;
+                const std::size_t q_blk = bm_post
+                    ? (lb_idx * static_cast<unsigned>(inv.row_capacity) + static_cast<unsigned>(r))
+                    : (static_cast<std::size_t>(r) * blocks_per_row + lb_idx);
+                grouped_verifier::verifierQuantizeBlock32(
+                    gated, q8_codes + q_blk * 32u, q8_scales + q_blk, lane);
             }
+        }
         }
         grid.sync();
 
