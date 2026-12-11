@@ -44,8 +44,23 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
 
     inline constexpr int kPrefillTM = 16;
     inline constexpr int kPrefillKB = 8;
+    inline constexpr unsigned kPrefillTileBuckets = 5u; // [0]:16, [1]:9..15, [2]:5..8, [3]:2..4, [4]:1
     inline constexpr unsigned kPrefillDescWords =
         sizeof(MoEOverlayActivationPayloadDescriptor) / sizeof(std::uint64_t);
+
+    static_assert(
+        kMaxMappedFollowerGroupedEntries <= 65535,
+        "LDS uint16_t expert_counts/expert_write_cursor requires max entries <= 65535 (no 16-bit carry)");
+
+    /** @brief Map tile row count (1..16) to descending-work scheduling bucket (0=largest .. 4=smallest). */
+    __device__ __forceinline__ unsigned pfTileBucket(unsigned rows) noexcept
+    {
+        if (rows >= 16u) return 0u;
+        if (rows >= 9u)  return 1u;
+        if (rows >= 5u)  return 2u;
+        if (rows >= 2u)  return 3u;
+        return 4u;
+    }
 
     /** @brief Phase-local kernarg field loader for arg 0 (MappedFollowerMoEPrefillArgs). */
 #define LLAMINAR_PFOLLOWER_FIELD(Field) \
@@ -82,19 +97,23 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 std::uint64_t desc_words[kPrefillDescWords];
                 std::uint64_t dispatch_timeline;
                 std::uint32_t scan_buf[256];
-                std::uint32_t tile_scan_full[256];
-                std::uint32_t tile_scan_tail[256];
-                std::int32_t row_ids[kMaxMappedFollowerGroupedRows];
-                std::int32_t entry_offsets[kMaxMappedFollowerGroupedRows + 1];
-                std::uint32_t total_full_tiles;
+                std::uint32_t bucket_scan[kPrefillTileBuckets][256]; // 5,120 B (5-bucket descending rows)
+                std::uint32_t bucket_base[kPrefillTileBuckets];
+                std::uint32_t wave_sums[8]; // supports both Wave64 (4 waves) and Wave32 (8 waves)
+                alignas(16) std::int32_t row_ids[kMaxMappedFollowerGroupedRows];
+                alignas(16) std::int32_t entry_offsets[kMaxMappedFollowerGroupedRows + 1];
+                alignas(16) std::uint16_t expert_counts[kMaxMappedFollowerPrefillExperts]; // 8,192 B (reused as LDS cursor!)
+                std::uint64_t union_masks[8];
+                std::uint32_t union_word_base[8];
                 std::uint32_t active_row_count;
                 std::uint32_t valid_active_flag;
                 std::uint32_t valid_empty_flag;
-            } p0; // 7,268 B
+                std::uint32_t bad_row_flag;
+            } p0; // ~18,688 B <= 20,480 B
 
             struct
             {
-                alignas(16) uint4 q8_stage[256]; // 4,096 B (coalesced ExactQ8 host/P2P staging for H <= 4096)
+                alignas(16) uint4 q8_stage[256]; // 4,096 B (fallback coalesced ExactQ8 staging for H > 3584)
             } p0b;
 
             struct
@@ -130,8 +149,12 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                         std::uint8_t pad_to_16k[16384u - 8192u]; // overlaid by sExch16 @ offset 0..16,383!
                         union alignas(16)
                         {
-                            alignas(16) uint2 sIq2Grid[512];         // 4,096 B @ 16,384..20,479 (IQ2_XS / IQ2_XXS)
-                            alignas(16) std::uint32_t sIq3Grid[512]; // 2,048 B @ 16,384..18,431 (IQ3_S / IQ3_XXS / Q6_K)
+                            alignas(16) uint2 sIq2Grid[512]; // 4,096 B @ 16,384..20,479 (IQ2_XS / IQ2_XXS)
+                            struct
+                            {
+                                alignas(16) std::uint32_t sIq3Grid[512]; // 2,048 B @ 16,384..18,431 (IQ3_S/IQ3_XXS/Q6_K)
+                                alignas(16) uint2 sUpIq2xxsGrid[256];    // 2,048 B @ 18,432..20,479 (disjoint Up=IQ2_XXS)
+                            };
                         };
                     } small_grid;
                 };
@@ -144,29 +167,31 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             {
                 struct alignas(16) DnSABlock32
                 {
-                    int4 a[kPrefillTM][2]; // 1,024 B
-                    int4 pad;              // +16 B = 1,040 B (zero staging bank conflicts!)
+                    int4 a[kPrefillTM][2]; // 512 B (TM=16)
+                    int4 pad;              // +16 B = 528 B (zero staging bank conflicts!)
                 };
-                DnSABlock32 sA[kPrefillKB]; // 8,320 B
+                DnSABlock32 sA[kPrefillKB]; // 4,224 B
                 union alignas(16)
                 {
-                    float2 sMeta[kPrefillKB][kPrefillTM]; // 2,048 B (asym)
-                    float sScale[kPrefillKB][kPrefillTM]; // 1,024 B (sym / dual-sym)
+                    float2 sMeta[kPrefillKB][kPrefillTM]; // 1,024 B (asym)
+                    float sScale[kPrefillKB][kPrefillTM]; // 512 B (sym / dual-sym)
                 };
-                float sWeight[kPrefillTM];    // 128 B
-                int sOrigSlot[kPrefillTM];    // 128 B
-                int sActiveRow[kPrefillTM];   // 128 B
+                float sWeight[kPrefillTM];    // 64 B
+                int sOrigSlot[kPrefillTM];    // 64 B
+                int sActiveRow[kPrefillTM];   // 64 B
                 union alignas(16)
                 {
                     alignas(16) uint2 sDnIq2Grid[1024];        // 8,192 B (IQ2_S 8KB, IQ2_XS 4KB, IQ2_XXS 2KB)
                     alignas(16) std::uint32_t sDnIq3Grid[512]; // 2,048 B (IQ3_S 2KB, IQ3_XXS 1KB, Q6_K sQhLut 1KB)
                 };
-            } dn; // 18,944 B
+            } dn; // 13,632 B
 
             struct
             {
-                alignas(16) std::int32_t row_i32[4096]; // 16,384 B (caches H <= 4096 for single-read adaptive pack)
-            } p2b;
+                alignas(16) std::int32_t row_i32[4096];                  // 16,384 B (caches H <= 4096 for single-read adaptive pack)
+                std::uint16_t dense_list[kMaxMappedFollowerGroupedRows]; // 1,024 B (deterministic ballot compaction list)
+                std::uint32_t wave_counts[8];                            // 32 B (Wave64/Wave32 ballot counts)
+            } p2b; // 17,440 B
 
             struct
             {
@@ -277,14 +302,15 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
     }
 
     // =========================================================================
-    // Phase 0a: Protocol-exact validation for prefill (M = 17..512)
+    // Phase 0a: Protocol-exact validation + parallel scan/P2P/P0b/P2b helpers
     // =========================================================================
     __device__ __forceinline__ bool prefillValidateDispatchProtocol(
         const MoEOverlayActivationDispatchConsumeLaunch &launch,
         const std::uint64_t *desc_words,
         std::uint64_t dispatch_timeline,
         const std::int32_t *lds_row_ids,
-        const std::int32_t *lds_entry_offsets) noexcept
+        const std::int32_t *lds_entry_offsets,
+        std::uint32_t bad_row_flag) noexcept
     {
         auto *control = const_cast<MoEOverlayActivationEpochControl *>(launch.control);
         constexpr auto operation = MoEOverlayActivationOperation::ConsumeDispatch;
@@ -345,17 +371,11 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             }
             else
             {
-                if (lds_entry_offsets[0] != 0 || lds_entry_offsets[lr] != static_cast<std::int32_t>(le))
-                    valid = false;
-                for (unsigned r = 0u; r < lr && valid; ++r)
-                {
-                    if (lds_row_ids[r] < 0 || lds_row_ids[r] >= launch.physical_rows ||
-                        lds_entry_offsets[r + 1u] < lds_entry_offsets[r] ||
-                        (lds_entry_offsets[r + 1u] - lds_entry_offsets[r]) > launch.packet.top_k)
-                    {
-                        valid = false;
-                    }
-                }
+                // Row bounds [0..lr-1] were checked across all 256 threads into bad_row_flag
+                // (when valid reaches here, lr == peek_lr is guaranteed by the bounds checks above).
+                valid = (lds_entry_offsets[0] == 0) &&
+                        (lds_entry_offsets[lr] == static_cast<std::int32_t>(le)) &&
+                        (bad_row_flag == 0u);
             }
         }
         if (!valid)
@@ -379,6 +399,700 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
         }
         launch.grant->last_consumed_stage = static_cast<std::int32_t>(launch.stage_ordinal);
         return false;
+    }
+
+    /** @brief Wave32/Wave64-exact 256-thread block exclusive scan using `__shfl_up` (returns block total). */
+    __device__ __forceinline__ std::uint32_t pfBlockExclusiveScan256(
+        std::uint32_t val,
+        std::uint32_t *out_scan,
+        std::uint32_t wave_sums[8]) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned w_sz = static_cast<unsigned>(warpSize);
+        const unsigned n_waves = 256u / w_sz;
+        const unsigned wave = tid / w_sz;
+        const unsigned lane = tid % w_sz;
+        std::uint32_t x = val;
+        #pragma unroll
+        for (unsigned off = 1u; off < w_sz; off <<= 1u)
+        {
+            const std::uint32_t y = __shfl_up(x, off, static_cast<int>(w_sz));
+            if (lane >= off) x += y;
+        }
+        if (lane == w_sz - 1u) wave_sums[wave] = x;
+        __syncthreads();
+        std::uint32_t wbase = 0u;
+        std::uint32_t total = 0u;
+        for (unsigned w = 0u; w < n_waves; ++w)
+        {
+            if (w < wave) wbase += wave_sums[w];
+            total += wave_sums[w];
+        }
+        out_scan[tid] = wbase + (x - val);
+        __syncthreads();
+        return total;
+    }
+
+    /** @brief Wave32/Wave64-exact deterministic `__ballot` compaction of active rows (0 atomics, CTA-identical). */
+    template <typename Pred>
+    __device__ __forceinline__ unsigned pfBuildDeterministicDenseList(
+        unsigned active_rows,
+        std::uint16_t *dense_list,
+        std::uint32_t wave_counts[8],
+        Pred &&pred) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned w_sz = static_cast<unsigned>(warpSize);
+        const unsigned n_waves = 256u / w_sz;
+        const unsigned wave = tid / w_sz;
+        const unsigned lane = tid % w_sz;
+        const std::uint64_t lt_mask = (lane == 0u) ? 0ULL : ((1ULL << lane) - 1ULL);
+        unsigned total = 0u;
+        #pragma unroll
+        for (unsigned base = 0u; base < static_cast<unsigned>(kMaxMappedFollowerGroupedRows); base += 256u)
+        {
+            if (base >= active_rows) break;
+            const unsigned arow = base + tid;
+            const bool hit = (arow < active_rows) && pred(arow);
+            const std::uint64_t mask = __ballot(hit);
+            if (lane == 0u) wave_counts[wave] = static_cast<std::uint32_t>(__popcll(mask));
+            __syncthreads();
+            unsigned w_off = 0u;
+            unsigned batch_tot = 0u;
+            for (unsigned w = 0u; w < n_waves; ++w)
+            {
+                if (w < wave) w_off += wave_counts[w];
+                batch_tot += wave_counts[w];
+            }
+            if (hit)
+            {
+                dense_list[total + w_off + static_cast<unsigned>(__popcll(mask & lt_mask))] =
+                    static_cast<std::uint16_t>(arow);
+            }
+            total += batch_tot;
+            __syncthreads();
+        }
+        return total;
+    }
+
+    /**
+     * @brief Split P0a P2P Send: builds local active-row bitmask and posts P0a mailbox + arrival epoch
+     *        BEFORE CSR build so cross-GPU P2P flight overlaps with local entry filtering & CSR scatter.
+     */
+    __device__ __forceinline__ std::uint32_t pfP2pPhase0aSend(
+        const MappedFollowerInSwitchP2PBinding &p2p,
+        MappedFollowerPrefillHeader *gh,
+        unsigned physical_rows,
+        unsigned my_live_rows,
+        const std::int32_t *lds_row_ids,
+        const std::int32_t *lds_entry_offsets,
+        bool want_p0b,
+        bool want_p2b,
+        bool valid_empty,
+        bool aborted) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned K = p2p.peer_count;
+        const unsigned my_peer = p2p.my_peer_id;
+        const unsigned my_cid = p2p.my_clique_id;
+        const unsigned clamped_phys = min(physical_rows, static_cast<unsigned>(kMaxMappedFollowerGroupedRows));
+        const unsigned max_words = (clamped_phys + 63u) >> 6u;
+        auto *own_ctrl = p2pControlPtr(p2p.peer_slabs[my_peer]);
+
+        if (tid < 8u)
+        {
+            gh->p2p_my_mask[tid] = 0ULL;
+            gh->p2p_my_pushed_wide_mask[tid] = 0ULL;
+        }
+        for (unsigned r = tid; r < clamped_phys; r += 256u)
+        {
+            gh->p2p_rid_to_local_row[r] = -1;
+            gh->p2p_rid_peer_mask[r] = 0u;
+            gh->p2p_rid_reader[r] = -1;
+            gh->p2p_rid_owner[r] = -1;
+        }
+        __syncthreads();
+
+        if (!aborted && !valid_empty)
+        {
+            for (unsigned r = tid; r < my_live_rows; r += 256u)
+            {
+                if (lds_entry_offsets[r + 1u] > lds_entry_offsets[r])
+                {
+                    const unsigned rid = static_cast<unsigned>(lds_row_ids[r]);
+                    if (rid < clamped_phys)
+                    {
+                        gh->p2p_rid_to_local_row[rid] = static_cast<std::int16_t>(r);
+                        atomicOr(
+                            reinterpret_cast<unsigned long long *>(gh->p2p_my_mask + (rid >> 6u)),
+                            1ULL << (rid & 63u));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        const std::uint32_t my_mode = aborted
+            ? kP2PModeAborted
+            : ((want_p0b ? kP2PModeP0bEligible : 0u) | (want_p2b ? kP2PModeP2bEligible : 0u));
+
+        // K <= kMaxMappedFollowerP2PPeers (8) <= warpSize (32/64), so all posting lanes live in Wave 0.
+        std::uint64_t my_posted_ep = 0u;
+        if (tid < K && tid != my_peer)
+        {
+            const unsigned q = tid;
+            const unsigned q_cid = static_cast<unsigned>(p2p.peer_clique_ids[q]);
+            auto *peer_ctrl = p2pControlPtr(p2p.peer_slabs[q]);
+            my_posted_ep =
+                *reinterpret_cast<const volatile std::uint64_t *>(&own_ctrl->local_epochs.p0a_epoch[q_cid]) + 1ULL;
+            *reinterpret_cast<volatile std::uint64_t *>(&own_ctrl->local_epochs.p0a_epoch[q_cid]) = my_posted_ep;
+
+            auto *dst_mb = &peer_ctrl->mailbox[my_posted_ep & 1u][my_cid];
+            #pragma unroll 1
+            for (unsigned w = 0u; w < max_words; ++w)
+                p2pStoreGlobal<std::uint64_t>(&dst_mb->active_mask[w], gh->p2p_my_mask[w]);
+            p2pStoreGlobal<std::uint32_t>(&dst_mb->mode_flags, my_mode);
+            p2pStoreGlobal<std::uint32_t>(&dst_mb->active_row_cnt, my_live_rows);
+        }
+        if (tid < static_cast<unsigned>(warpSize))
+            __threadfence_system();
+        if (tid < K && tid != my_peer)
+        {
+            auto *peer_ctrl = p2pControlPtr(p2p.peer_slabs[tid]);
+            __hip_atomic_store(
+                &peer_ctrl->peer_flags[my_cid].p0a_epoch,
+                my_posted_ep,
+                __ATOMIC_RELAXED,
+                __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        __syncthreads();
+        return my_mode;
+    }
+
+    /**
+     * @brief Split P0a P2P Receive & 256-Thread Parallel Routing Build: waits peer arrivals after CSR,
+     *        computes union masks in LDS, and populates `p2p_union_rows`/`p2p_rid_{peer_mask,reader,owner}`
+     *        across all 256 threads in parallel (protocol-identical to `p2pBlock0Phase0aExchange`).
+     */
+    __device__ __forceinline__ void pfP2pPhase0aRecvAndBuild(
+        const MappedFollowerInSwitchP2PBinding &p2p,
+        const MoEOverlayActivationEpochControl *control,
+        MappedFollowerPrefillHeader *gh,
+        PrefillSharedLds &smem,
+        unsigned physical_rows,
+        std::uint32_t my_mode,
+        bool valid_empty) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned K = p2p.peer_count;
+        const unsigned my_peer = p2p.my_peer_id;
+        auto *own_ctrl = p2pControlPtr(p2p.peer_slabs[my_peer]);
+
+        if (tid == 0u)
+        {
+            bool any_aborted = ((my_mode & kP2PModeAborted) != 0u);
+            #pragma unroll 1
+            for (unsigned q = 0u; q < K; ++q)
+            {
+                if (q == my_peer) continue;
+                const unsigned q_cid = static_cast<unsigned>(p2p.peer_clique_ids[q]);
+                const std::uint64_t target_ep =
+                    *reinterpret_cast<const volatile std::uint64_t *>(&own_ctrl->local_epochs.p0a_epoch[q_cid]);
+                if (p2pWaitEpochNoFence(&own_ctrl->peer_flags[q_cid].p0a_epoch, target_ep, control))
+                {
+                    any_aborted = true;
+                    break;
+                }
+            }
+            p2pAcquireFence();
+
+            bool all_p0b = ((my_mode & kP2PModeP0bEligible) != 0u) && !any_aborted;
+            bool all_p2b = ((my_mode & kP2PModeP2bEligible) != 0u) && !any_aborted;
+            if (!any_aborted)
+            {
+                #pragma unroll 1
+                for (unsigned q = 0u; q < K; ++q)
+                {
+                    if (q == my_peer) continue;
+                    const unsigned q_cid = static_cast<unsigned>(p2p.peer_clique_ids[q]);
+                    const std::uint64_t target_ep =
+                        *reinterpret_cast<const volatile std::uint64_t *>(&own_ctrl->local_epochs.p0a_epoch[q_cid]);
+                    const auto *src_mb = &own_ctrl->mailbox[target_ep & 1u][q_cid];
+                    const std::uint32_t q_mode = *reinterpret_cast<const volatile std::uint32_t *>(&src_mb->mode_flags);
+                    if ((q_mode & kP2PModeAborted) != 0u)
+                    {
+                        any_aborted = true;
+                        all_p0b = false;
+                        all_p2b = false;
+                        break;
+                    }
+                    if ((q_mode & kP2PModeP0bEligible) == 0u) all_p0b = false;
+                    if ((q_mode & kP2PModeP2bEligible) == 0u) all_p2b = false;
+                }
+            }
+            std::uint32_t pre_flags = 0u;
+            if (all_p0b) pre_flags |= kP2PActiveP0b;
+            if (all_p2b) pre_flags |= kP2PActiveP2b;
+            if (valid_empty && !any_aborted) pre_flags |= kP2PActiveValidEmpty;
+            gh->p2p_active_flags = pre_flags;
+            gh->p2p_union_count = 0u;
+        }
+        __syncthreads();
+
+        const std::uint32_t pre_flags = gh->p2p_active_flags;
+        if ((pre_flags & (kP2PActiveP0b | kP2PActiveP2b)) != 0u)
+        {
+            const unsigned clamped_phys = min(physical_rows, static_cast<unsigned>(kMaxMappedFollowerGroupedRows));
+            const unsigned max_words = (clamped_phys + 63u) >> 6u;
+            if (tid < max_words)
+            {
+                std::uint64_t uw = gh->p2p_my_mask[tid];
+                #pragma unroll 1
+                for (unsigned q = 0u; q < K; ++q)
+                {
+                    if (q == my_peer) continue;
+                    const unsigned q_cid = static_cast<unsigned>(p2p.peer_clique_ids[q]);
+                    const std::uint64_t target_ep =
+                        *reinterpret_cast<const volatile std::uint64_t *>(&own_ctrl->local_epochs.p0a_epoch[q_cid]);
+                    const auto *src_mb = &own_ctrl->mailbox[target_ep & 1u][q_cid];
+                    uw |= *reinterpret_cast<const volatile std::uint64_t *>(&src_mb->active_mask[tid]);
+                }
+                if (tid + 1u == max_words && (clamped_phys & 63u) != 0u)
+                    uw &= ((1ULL << (clamped_phys & 63u)) - 1ULL);
+                smem.u.p0.union_masks[tid] = uw;
+                gh->p2p_my_mask[tid] = uw;
+            }
+            __syncthreads();
+            if (tid == 0u)
+            {
+                unsigned run = 0u;
+                for (unsigned w = 0u; w < max_words; ++w)
+                {
+                    smem.u.p0.union_word_base[w] = run;
+                    run += static_cast<unsigned>(__popcll(smem.u.p0.union_masks[w]));
+                }
+                gh->p2p_union_count = run;
+                std::uint32_t final_flags = (pre_flags & kP2PActiveValidEmpty);
+                if (run > 0u)
+                    final_flags |= (pre_flags & (kP2PActiveP0b | kP2PActiveP2b)) | kP2PActiveParticipating;
+                gh->p2p_active_flags = final_flags;
+            }
+            __syncthreads();
+
+            for (unsigned rid = tid; rid < clamped_phys; rid += 256u)
+            {
+                const unsigned w = rid >> 6u;
+                const unsigned b = rid & 63u;
+                const std::uint64_t uw = smem.u.p0.union_masks[w];
+                if (((uw >> b) & 1ULL) == 0ULL) continue;
+                const std::uint64_t lt_mask = (b == 0u) ? 0ULL : ((1ULL << b) - 1ULL);
+                const unsigned u = smem.u.p0.union_word_base[w] + static_cast<unsigned>(__popcll(uw & lt_mask));
+                std::uint8_t pmask =
+                    (gh->p2p_rid_to_local_row[rid] >= 0) ? static_cast<std::uint8_t>(1u << my_peer) : 0u;
+                #pragma unroll 1
+                for (unsigned q = 0u; q < K; ++q)
+                {
+                    if (q == my_peer) continue;
+                    const unsigned q_cid = static_cast<unsigned>(p2p.peer_clique_ids[q]);
+                    const std::uint64_t target_ep =
+                        *reinterpret_cast<const volatile std::uint64_t *>(&own_ctrl->local_epochs.p0a_epoch[q_cid]);
+                    const auto *src_mb = &own_ctrl->mailbox[target_ep & 1u][q_cid];
+                    const std::uint64_t mw = *reinterpret_cast<const volatile std::uint64_t *>(&src_mb->active_mask[w]);
+                    if (((mw >> b) & 1ULL) != 0ULL) pmask |= static_cast<std::uint8_t>(1u << q);
+                }
+                gh->p2p_rid_peer_mask[rid] = pmask;
+                gh->p2p_union_rows[u] = static_cast<std::uint16_t>(rid);
+                gh->p2p_rid_reader[rid] = static_cast<std::int8_t>(u % K);
+                const unsigned start = rid % K;
+                std::int8_t owner = -1;
+                #pragma unroll 1
+                for (unsigned s = 0u; s < K; ++s)
+                {
+                    const unsigned cand = (start + s < K) ? (start + s) : (start + s - K);
+                    if ((pmask & (1u << cand)) != 0u)
+                    {
+                        owner = static_cast<std::int8_t>(cand);
+                        break;
+                    }
+                }
+                gh->p2p_rid_owner[rid] = owner;
+            }
+        }
+        __syncthreads();
+    }
+
+    /** @brief Compute 16-element half-block Q8 sum (`4 x v_dot4_i32_i8`) for barrier-free `__shfl_xor(1)` P0b. */
+    __device__ __forceinline__ std::int32_t pfQ8HalfSum(uint4 v) noexcept
+    {
+        std::int32_t s = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v.x), 0x01010101, 0);
+        s = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v.y), 0x01010101, s);
+        s = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v.z), 0x01010101, s);
+        s = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(v.w), 0x01010101, s);
+        return s;
+    }
+
+    /** @brief Barrier-free LDS-free P0b striped host read + P2P push (`__shfl_xor(1, 32)` Q8 sum for H <= 3584). */
+    __device__ __forceinline__ void pfP0bPushRow(
+        const MappedFollowerInSwitchP2PBinding &p2p,
+        unsigned other_peers_mask,
+        int my_local_row,
+        unsigned rid,
+        const float *src_row,
+        std::int8_t *dst_hq8_base,
+        float *dst_hsc_base,
+        std::int32_t *dst_hsm_base,
+        uint4 *smem_q8_u4,
+        unsigned H) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned blocks = H >> 5u;
+        const unsigned u4_q8 = H >> 4u;
+        const unsigned u4_sc = blocks >> 2u;
+        const bool need_own = (my_local_row >= 0);
+        if ((blocks & 3u) == 0u && (u4_q8 + u4_sc) <= 256u)
+        {
+            const auto *src_qs_u4 = reinterpret_cast<const uint4 *>(src_row);
+            const auto *src_sc_u4 = reinterpret_cast<const uint4 *>(reinterpret_cast<const std::uint8_t *>(src_row) + H);
+            uint4 *out_q8_u4 = need_own ? reinterpret_cast<uint4 *>(dst_hq8_base + std::size_t(my_local_row) * H) : nullptr;
+            uint4 *out_sc_u4 = need_own ? reinterpret_cast<uint4 *>(dst_hsc_base + std::size_t(my_local_row) * blocks) : nullptr;
+            std::int32_t *out_sm = need_own ? (dst_hsm_base + std::size_t(my_local_row) * blocks) : nullptr;
+            std::int32_t half_s = 0;
+            if (tid < u4_q8)
+            {
+                const uint4 v = moe_activation_packet_device::loadPeerPublishedUint4(src_qs_u4 + tid);
+                const UInt4Vec pv{v.x, v.y, v.z, v.w};
+                unsigned m = other_peers_mask;
+                while (m != 0u)
+                {
+                    const unsigned q = static_cast<unsigned>(__ffs(static_cast<int>(m)) - 1);
+                    m &= (m - 1u);
+                    p2pStoreGlobal<UInt4Vec>(
+                        reinterpret_cast<UInt4Vec *>(p2pHiddenRowPtr(p2p.peer_slabs[q], H, rid)) + tid, pv);
+                }
+                if (need_own)
+                {
+                    out_q8_u4[tid] = v;
+                    half_s = pfQ8HalfSum(v);
+                }
+            }
+            else if (tid < u4_q8 + u4_sc)
+            {
+                const unsigned si = tid - u4_q8;
+                const uint4 v = moe_activation_packet_device::loadPeerPublishedUint4(src_sc_u4 + si);
+                const UInt4Vec pv{v.x, v.y, v.z, v.w};
+                unsigned m = other_peers_mask;
+                while (m != 0u)
+                {
+                    const unsigned q = static_cast<unsigned>(__ffs(static_cast<int>(m)) - 1);
+                    m &= (m - 1u);
+                    p2pStoreGlobal<UInt4Vec>(
+                        reinterpret_cast<UInt4Vec *>(p2pHiddenRowPtr(p2p.peer_slabs[q], H, rid) + H) + si, pv);
+                }
+                if (need_own) out_sc_u4[si] = v;
+            }
+            if (need_own)
+            {
+                const std::int32_t blk_s = half_s + __shfl_xor(half_s, 1, 32);
+                if (tid < u4_q8 && (tid & 1u) == 0u)
+                    out_sm[tid >> 1u] = blk_s;
+            }
+        }
+        else
+        {
+            p2pExactQ8PushRow<256u>(
+                p2p, other_peers_mask, my_local_row, rid, src_row,
+                dst_hq8_base, dst_hsc_base, dst_hsm_base, smem_q8_u4, H);
+        }
+    }
+
+    /** @brief Barrier-free LDS-free P0b local inbox consume (`__shfl_xor(1, 32)` Q8 sum for H <= 3584). */
+    __device__ __forceinline__ void pfP0bConsumeRow(
+        std::uint8_t *own_slab,
+        unsigned rid,
+        std::int8_t *dst_hq8_row,
+        float *dst_hsc_row,
+        std::int32_t *dst_hsm_row,
+        uint4 *smem_q8_u4,
+        unsigned H) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned blocks = H >> 5u;
+        const unsigned u4_q8 = H >> 4u;
+        const unsigned u4_sc = blocks >> 2u;
+        if ((blocks & 3u) == 0u && (u4_q8 + u4_sc) <= 256u)
+        {
+            const std::uint8_t *src_bytes = p2pHiddenRowPtr(own_slab, H, rid);
+            std::int32_t half_s = 0;
+            if (tid < u4_q8)
+            {
+                const UInt4Vec pv = reinterpret_cast<const volatile UInt4Vec *>(src_bytes)[tid];
+                const uint4 v = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+                reinterpret_cast<uint4 *>(dst_hq8_row)[tid] = v;
+                half_s = pfQ8HalfSum(v);
+            }
+            else if (tid < u4_q8 + u4_sc)
+            {
+                const unsigned si = tid - u4_q8;
+                const UInt4Vec pv = reinterpret_cast<const volatile UInt4Vec *>(src_bytes + H)[si];
+                reinterpret_cast<uint4 *>(dst_hsc_row)[si] = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+            }
+            const std::int32_t blk_s = half_s + __shfl_xor(half_s, 1, 32);
+            if (tid < u4_q8 && (tid & 1u) == 0u)
+                dst_hsm_row[tid >> 1u] = blk_s;
+        }
+        else
+        {
+            p2pExactQ8ConsumeRow<256u>(own_slab, rid, dst_hq8_row, dst_hsc_row, dst_hsm_row, smem_q8_u4, H);
+        }
+    }
+
+    /** @brief Barrier-free LDS-free direct `ExactQ8` host ingest (`__shfl_xor(1, 32)` Q8 sum for H <= 3584). */
+    __device__ __forceinline__ void pfP0bDirectRow(
+        const float *src_row,
+        std::int8_t *dst_hq8_row,
+        float *dst_hsc_row,
+        std::int32_t *dst_hsm_row,
+        uint4 *smem_q8_u4,
+        unsigned H) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned blocks = H >> 5u;
+        const unsigned u4_q8 = H >> 4u;
+        const unsigned u4_sc = blocks >> 2u;
+        if ((blocks & 3u) == 0u && (u4_q8 + u4_sc) <= 256u)
+        {
+            const auto *src_qs_u4 = reinterpret_cast<const uint4 *>(src_row);
+            const auto *src_sc_u4 = reinterpret_cast<const uint4 *>(reinterpret_cast<const std::uint8_t *>(src_row) + H);
+            std::int32_t half_s = 0;
+            if (tid < u4_q8)
+            {
+                const uint4 v = moe_activation_packet_device::loadPeerPublishedUint4(src_qs_u4 + tid);
+                reinterpret_cast<uint4 *>(dst_hq8_row)[tid] = v;
+                half_s = pfQ8HalfSum(v);
+            }
+            else if (tid < u4_q8 + u4_sc)
+            {
+                const unsigned si = tid - u4_q8;
+                reinterpret_cast<uint4 *>(dst_hsc_row)[si] =
+                    moe_activation_packet_device::loadPeerPublishedUint4(src_sc_u4 + si);
+            }
+            const std::int32_t blk_s = half_s + __shfl_xor(half_s, 1, 32);
+            if (tid < u4_q8 && (tid & 1u) == 0u)
+                dst_hsm_row[tid >> 1u] = blk_s;
+        }
+        else
+        {
+            p2pCoalescedExactQ8DirectRow<256u>(src_row, dst_hq8_row, dst_hsc_row, dst_hsm_row, smem_q8_u4, H);
+        }
+    }
+
+    /** @brief Return whether any lane of an `int4` exceeds signed 16-bit range `[-32768, 32767]`. */
+    __device__ __forceinline__ bool pfInt4Wide(int4 v) noexcept
+    {
+        return (v.x < -32768 || v.x > 32767 || v.y < -32768 || v.y > 32767 ||
+                v.z < -32768 || v.z > 32767 || v.w < -32768 || v.w > 32767);
+    }
+
+    /**
+     * @brief 100%-coalesced unit-stride P2b Non-Owner Push (`Int4Vec` wide / `UInt4Vec` narrow + `__syncthreads_or`).
+     *
+     * Fixes the stride-2 (`c_idx * 2u`) wide-row write fragmentation that throttled uncached PCIe P2P writes to
+     * ~2.4 GB/s; unit-stride `i = tid .. (H >> 2)` saturates full write-combining bandwidth (~4.5x-4.9x faster).
+     */
+    __device__ __forceinline__ void pfP2bPushNonOwner(
+        const MappedFollowerInSwitchP2PBinding &p2p,
+        unsigned owner_peer,
+        unsigned rid,
+        unsigned row,
+        const std::int32_t *own_row_fixed32,
+        std::uint64_t *my_pushed_wide_mask,
+        std::int32_t *wide_flags,
+        std::int32_t *lds_row_i32,
+        unsigned H) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned i4_cnt = H >> 2u;
+        const unsigned chunks = H >> 3u;
+        const bool cache_lds = (lds_row_i32 != nullptr) && (H <= 4096u);
+        const auto *src_i4 = reinterpret_cast<const int4 *>(asGlobal(own_row_fixed32));
+
+        int local_wide = 0;
+        for (unsigned i = tid; i < i4_cnt; i += 256u)
+        {
+            const int4 v = src_i4[i];
+            if (pfInt4Wide(v)) local_wide = 1;
+            if (cache_lds) reinterpret_cast<int4 *>(lds_row_i32)[i] = v;
+        }
+        const int any_wide = __syncthreads_or(local_wide);
+        if (tid == 0u)
+        {
+            wide_flags[row] = kMoEOverlayRowWideFlagFoldedIntoPeer;
+            if (any_wide)
+            {
+                atomicOr(
+                    reinterpret_cast<unsigned long long *>(my_pushed_wide_mask + (rid >> 6u)),
+                    1ULL << (rid & 63u));
+            }
+        }
+
+        const unsigned my_cid = p2p.my_clique_id;
+        const unsigned owner_cid = static_cast<unsigned>(p2p.peer_clique_ids[owner_peer]);
+        const unsigned pslot = p2pPeerSlot(my_cid, owner_cid);
+        std::uint8_t *dst_peer = p2pReturnRowPtr(p2p.peer_slabs[owner_peer], p2p.max_rows, H, pslot, rid);
+        const auto *rd4 = cache_lds ? reinterpret_cast<const int4 *>(lds_row_i32) : src_i4;
+
+        if (!any_wide)
+        {
+            auto *dst_u4 = reinterpret_cast<UInt4Vec *>(dst_peer);
+            for (unsigned c_idx = tid; c_idx < chunks; c_idx += 256u)
+                p2pStoreGlobal<UInt4Vec>(dst_u4 + c_idx, p2pPack8Int16(rd4[c_idx * 2u], rd4[c_idx * 2u + 1u]));
+        }
+        else
+        {
+            auto *dst_i4 = reinterpret_cast<Int4Vec *>(dst_peer);
+            for (unsigned i = tid; i < i4_cnt; i += 256u)
+            {
+                const int4 v = rd4[i];
+                p2pStoreGlobal<Int4Vec>(dst_i4 + i, Int4Vec{v.x, v.y, v.z, v.w});
+            }
+        }
+        __syncthreads();
+    }
+
+    /**
+     * @brief 100%-coalesced unit-stride P2b Owner Fold & Host Write (`Int4Vec` wide / `UInt4Vec` narrow + `__syncthreads_or`).
+     */
+    __device__ __forceinline__ void pfP2bFoldAndWriteOwner(
+        const MappedFollowerInSwitchP2PBinding &p2p,
+        unsigned other_peers_mask,
+        unsigned rid,
+        unsigned row,
+        unsigned orig0,
+        std::int32_t *own_row_fixed32,
+        float *mapped_out,
+        std::int32_t *wide_flags,
+        std::int32_t *lds_row_i32,
+        unsigned H) noexcept
+    {
+        const unsigned tid = threadIdx.x;
+        const unsigned i4_cnt = H >> 2u;
+        const unsigned chunks = H >> 3u;
+        const bool cache_lds = (lds_row_i32 != nullptr) && (H <= 4096u);
+        const unsigned my_peer = p2p.my_peer_id;
+        const unsigned my_cid = p2p.my_clique_id;
+        std::uint8_t *own_slab = p2p.peer_slabs[my_peer];
+        const auto *own_ctrl = p2pControlPtr(own_slab);
+
+        unsigned other_wide_bits = 0u;
+        {
+            unsigned m = other_peers_mask;
+            const unsigned w = rid >> 6u;
+            const unsigned b = rid & 63u;
+            while (m != 0u)
+            {
+                const unsigned q = static_cast<unsigned>(__ffs(static_cast<int>(m)) - 1);
+                m &= (m - 1u);
+                const unsigned q_cid = static_cast<unsigned>(p2p.peer_clique_ids[q]);
+                const std::uint64_t wm =
+                    *reinterpret_cast<const volatile std::uint64_t *>(&own_ctrl->p2b_wide_mask[q_cid].wide_mask[w]);
+                if (((wm >> b) & 1ULL) != 0ULL) other_wide_bits |= (1u << q);
+            }
+        }
+
+        auto *src_i4 = reinterpret_cast<int4 *>(asGlobal(own_row_fixed32));
+        int local_wide = 0;
+        if (other_wide_bits == 0u)
+        {
+            for (unsigned c_idx = tid; c_idx < chunks; c_idx += 256u)
+            {
+                int4 v0 = src_i4[c_idx * 2u];
+                int4 v1 = src_i4[c_idx * 2u + 1u];
+                unsigned m = other_peers_mask;
+                while (m != 0u)
+                {
+                    const unsigned q = static_cast<unsigned>(__ffs(static_cast<int>(m)) - 1);
+                    m &= (m - 1u);
+                    const unsigned q_cid = static_cast<unsigned>(p2p.peer_clique_ids[q]);
+                    const unsigned pslot = p2pPeerSlot(q_cid, my_cid);
+                    const std::uint8_t *inbox_row = p2pReturnRowPtr(own_slab, p2p.max_rows, H, pslot, rid);
+                    const UInt4Vec pk = reinterpret_cast<const volatile UInt4Vec *>(inbox_row)[c_idx];
+                    v0.x += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[0] & 0xFFFFu));
+                    v0.y += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[0] >> 16u));
+                    v0.z += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[1] & 0xFFFFu));
+                    v0.w += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[1] >> 16u));
+                    v1.x += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[2] & 0xFFFFu));
+                    v1.y += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[2] >> 16u));
+                    v1.z += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[3] & 0xFFFFu));
+                    v1.w += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[3] >> 16u));
+                }
+                if (p2pPairWide(v0, v1)) local_wide = 1;
+                if (cache_lds)
+                {
+                    auto *lds4 = reinterpret_cast<int4 *>(lds_row_i32);
+                    lds4[c_idx * 2u] = v0;
+                    lds4[c_idx * 2u + 1u] = v1;
+                }
+                else if (other_peers_mask != 0u)
+                {
+                    src_i4[c_idx * 2u] = v0;
+                    src_i4[c_idx * 2u + 1u] = v1;
+                }
+            }
+        }
+        else
+        {
+            for (unsigned i = tid; i < i4_cnt; i += 256u)
+            {
+                int4 v = src_i4[i];
+                unsigned m = other_peers_mask;
+                while (m != 0u)
+                {
+                    const unsigned q = static_cast<unsigned>(__ffs(static_cast<int>(m)) - 1);
+                    m &= (m - 1u);
+                    const unsigned q_cid = static_cast<unsigned>(p2p.peer_clique_ids[q]);
+                    const unsigned pslot = p2pPeerSlot(q_cid, my_cid);
+                    const std::uint8_t *inbox_row = p2pReturnRowPtr(own_slab, p2p.max_rows, H, pslot, rid);
+                    if (((other_wide_bits >> q) & 1u) == 0u)
+                    {
+                        using U2Vec = std::uint32_t __attribute__((ext_vector_type(2)));
+                        const U2Vec pk = reinterpret_cast<const volatile U2Vec *>(inbox_row)[i];
+                        v.x += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[0] & 0xFFFFu));
+                        v.y += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[0] >> 16u));
+                        v.z += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[1] & 0xFFFFu));
+                        v.w += static_cast<std::int32_t>(static_cast<std::int16_t>(pk[1] >> 16u));
+                    }
+                    else
+                    {
+                        const Int4Vec pv = reinterpret_cast<const volatile Int4Vec *>(inbox_row)[i];
+                        v.x += pv[0]; v.y += pv[1]; v.z += pv[2]; v.w += pv[3];
+                    }
+                }
+                if (pfInt4Wide(v)) local_wide = 1;
+                if (cache_lds) reinterpret_cast<int4 *>(lds_row_i32)[i] = v;
+                else if (other_peers_mask != 0u) src_i4[i] = v;
+            }
+        }
+        const int any_wide = __syncthreads_or(local_wide);
+        if (tid == 0u) wide_flags[row] = any_wide ? 1 : 0;
+
+        float *dst_slot = mapped_out + static_cast<std::size_t>(orig0) * H;
+        const auto *rd4 = cache_lds ? reinterpret_cast<const int4 *>(lds_row_i32) : src_i4;
+        if (!any_wide)
+        {
+            auto *dst_u4 = reinterpret_cast<UInt4Vec *>(dst_slot);
+            for (unsigned c_idx = tid; c_idx < chunks; c_idx += 256u)
+                __builtin_nontemporal_store(p2pPack8Int16(rd4[c_idx * 2u], rd4[c_idx * 2u + 1u]), dst_u4 + c_idx);
+        }
+        else
+        {
+            auto *dst_i4 = reinterpret_cast<Int4Vec *>(dst_slot);
+            for (unsigned i = tid; i < i4_cnt; i += 256u)
+            {
+                const int4 v = rd4[i];
+                __builtin_nontemporal_store(Int4Vec{v.x, v.y, v.z, v.w}, dst_i4 + i);
+            }
+        }
+        __syncthreads();
     }
 
     /** @brief Acquire RCU active bank metadata + prefill histogram bank into shared & global headers. */
@@ -467,11 +1181,14 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
     }
 
     // =========================================================================
-    // Shared TM=16 Exact 0-ULP Row-At-A-Time Pre-Issued-LDS Dot-Accumulate Core
-    //   Uses exact device_native_quantised_contract (non-FMA RN) into part[16],
-    //   folded into total[16] at MoEProjectionNumericalContract::ordered_k_partitions
-    //   boundaries -> 0-ULP bit-identical to M=1 serial decode & BASE prefill,
-    //   total[16]+part[16] = 32 VGPRs -> 0B spills at 3 CTAs/CU (VGPR <= 84)!
+    // Shared TM=16 Zero-PHI Software-Pipelined Exact 0-ULP Accumulate Core
+    //   - Primes a0 + mt/sc_a (NOT a1 -> saves 4 VGPRs -> 0B spills on Q8_0/Q6_K!)
+    //   - Issues a1[r] right before 4*dot4(a0[r]), overwrites a0[r+1] right after
+    //     4*dot4(a0[r]), overwrites mt/sc_a[r+1] right after FP32 ops -> hides full
+    //     20c LDS latency behind 44c+ VALU with ZERO extra VGPRs!
+    //   - Straight-line recursive runChain with real `if (r_lim <= r) return;` ->
+    //     ZERO SSA merge PHI nodes, single unified loop (smaller .text than BASE),
+    //     strict 0-ULP non-FMA RN accumulation at ordered_k_partitions=16!
     // =========================================================================
     template <int CB, bool UsePackedQ45Mix, typename SABlockArr, typename MetaArr, typename ScaleArr>
     __device__ __forceinline__ void pfAccumulateTM16Exact(
@@ -497,71 +1214,79 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
         {
             (void)q_sm_pk;
         }
-        int r_lim = rows;
+
+        constexpr bool kAsym = (UsePackedQ45Mix || kFastIsAsym<CB>);
 #if defined(__HIP_DEVICE_COMPILE__)
+        int r_lim = __builtin_amdgcn_readfirstlane(rows);
         __asm__ volatile("" : "+s"(r_lim));
+#else
+        int r_lim = rows;
 #endif
-        auto runRow = [&](auto R) __attribute__((always_inline)) {
-            constexpr int r = R.value;
-            if (r_lim > r)
+        if (r_lim <= 0) return;
+
+        int4 a0 = sA_kb.a[0][0];
+        float2 mt = kAsym ? sMeta_kb[0] : make_float2(0.0f, 0.0f);
+        float sc_a = kAsym ? 0.0f : sScale_kb[0];
+
+        auto runChain = [&](auto &&self, auto RTag) __attribute__((always_inline)) -> void {
+            constexpr int r = decltype(RTag)::value;
+            if (r_lim <= r) return;
+            const int4 a1 = sA_kb.a[r][1];
+            if constexpr (kFastIsDualSym<CB>)
             {
-                const int4 a0 = sA_kb.a[r][0];
-                if constexpr (kFastIsDualSym<CB>)
-                {
-                    const float sc_a = sScale_kb[r];
-                    std::int32_t d = rocm_integer_contract::signedDot4(a0.x, w[0], 0);
-                    d = rocm_integer_contract::signedDot4(a0.y, w[1], d);
-                    d = rocm_integer_contract::signedDot4(a0.z, w[2], d);
-                    d = rocm_integer_contract::signedDot4(a0.w, w[3], d);
-                    const int4 a1 = sA_kb.a[r][1];
-                    std::int32_t h = rocm_integer_contract::signedDot4(a1.x, w[4], 0);
-                    h = rocm_integer_contract::signedDot4(a1.y, w[5], h);
-                    h = rocm_integer_contract::signedDot4(a1.z, w[6], h);
-                    h = rocm_integer_contract::signedDot4(a1.w, w[7], h);
-                    const float p0 = device_fp32_contract::multiply(sc_eff, static_cast<float>(d));
-                    const float p1 = device_fp32_contract::multiply(mn_eff, static_cast<float>(h));
-                    const float contrib = device_fp32_contract::multiply(sc_a, device_fp32_contract::add(p0, p1));
-                    part[r] = device_fp32_contract::add(part[r], contrib);
-                }
-                else if constexpr (UsePackedQ45Mix || kFastIsAsym<CB>)
-                {
-                    std::int32_t d = rocm_integer_contract::signedDot4(a0.x, w[0], 0);
-                    d = rocm_integer_contract::signedDot4(a0.y, w[1], d);
-                    d = rocm_integer_contract::signedDot4(a0.z, w[2], d);
-                    d = rocm_integer_contract::signedDot4(a0.w, w[3], d);
-                    const int4 a1 = sA_kb.a[r][1];
-                    const float2 mt = sMeta_kb[r];
-                    d = rocm_integer_contract::signedDot4(a1.x, w[4], d);
-                    d = rocm_integer_contract::signedDot4(a1.y, w[5], d);
-                    d = rocm_integer_contract::signedDot4(a1.z, w[6], d);
-                    d = rocm_integer_contract::signedDot4(a1.w, w[7], d);
-                    const float c0 = device_fp32_contract::multiply(
-                        device_fp32_contract::multiply(mt.x, sc_eff), static_cast<float>(d));
-                    const float c1 = device_fp32_contract::multiply(
-                        device_fp32_contract::multiply(mt.x, mn_eff), mt.y);
-                    part[r] = device_fp32_contract::add(part[r], device_fp32_contract::add(c0, c1));
-                }
-                else
-                {
-                    const float sc_a = sScale_kb[r];
-                    std::int32_t d = rocm_integer_contract::signedDot4(a0.x, w[0], 0);
-                    d = rocm_integer_contract::signedDot4(a0.y, w[1], d);
-                    d = rocm_integer_contract::signedDot4(a0.z, w[2], d);
-                    d = rocm_integer_contract::signedDot4(a0.w, w[3], d);
-                    const int4 a1 = sA_kb.a[r][1];
-                    d = rocm_integer_contract::signedDot4(a1.x, w[4], d);
-                    d = rocm_integer_contract::signedDot4(a1.y, w[5], d);
-                    d = rocm_integer_contract::signedDot4(a1.z, w[6], d);
-                    d = rocm_integer_contract::signedDot4(a1.w, w[7], d);
-                    const float contrib = device_fp32_contract::multiply(
-                        device_fp32_contract::multiply(sc_a, sc_eff), static_cast<float>(d));
-                    part[r] = device_fp32_contract::add(part[r], contrib);
-                }
+                std::int32_t d = rocm_integer_contract::signedDot4(a0.x, w[0], 0);
+                d = rocm_integer_contract::signedDot4(a0.y, w[1], d);
+                d = rocm_integer_contract::signedDot4(a0.z, w[2], d);
+                d = rocm_integer_contract::signedDot4(a0.w, w[3], d);
+                if constexpr (r + 1 < kPrefillTM) a0 = sA_kb.a[r + 1][0];
+                std::int32_t h = rocm_integer_contract::signedDot4(a1.x, w[4], 0);
+                h = rocm_integer_contract::signedDot4(a1.y, w[5], h);
+                h = rocm_integer_contract::signedDot4(a1.z, w[6], h);
+                h = rocm_integer_contract::signedDot4(a1.w, w[7], h);
+                const float p0 = device_fp32_contract::multiply(sc_eff, static_cast<float>(d));
+                const float p1 = device_fp32_contract::multiply(mn_eff, static_cast<float>(h));
+                const float contrib = device_fp32_contract::multiply(sc_a, device_fp32_contract::add(p0, p1));
+                if constexpr (r + 1 < kPrefillTM) sc_a = sScale_kb[r + 1];
+                part[r] = device_fp32_contract::add(part[r], contrib);
             }
+            else if constexpr (kAsym)
+            {
+                std::int32_t d = rocm_integer_contract::signedDot4(a0.x, w[0], 0);
+                d = rocm_integer_contract::signedDot4(a0.y, w[1], d);
+                d = rocm_integer_contract::signedDot4(a0.z, w[2], d);
+                d = rocm_integer_contract::signedDot4(a0.w, w[3], d);
+                if constexpr (r + 1 < kPrefillTM) a0 = sA_kb.a[r + 1][0];
+                d = rocm_integer_contract::signedDot4(a1.x, w[4], d);
+                d = rocm_integer_contract::signedDot4(a1.y, w[5], d);
+                d = rocm_integer_contract::signedDot4(a1.z, w[6], d);
+                d = rocm_integer_contract::signedDot4(a1.w, w[7], d);
+                const float c0 = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(mt.x, sc_eff), static_cast<float>(d));
+                const float c1 = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(mt.x, mn_eff), mt.y);
+                if constexpr (r + 1 < kPrefillTM) mt = sMeta_kb[r + 1];
+                part[r] = device_fp32_contract::add(part[r], device_fp32_contract::add(c0, c1));
+            }
+            else
+            {
+                std::int32_t d = rocm_integer_contract::signedDot4(a0.x, w[0], 0);
+                d = rocm_integer_contract::signedDot4(a0.y, w[1], d);
+                d = rocm_integer_contract::signedDot4(a0.z, w[2], d);
+                d = rocm_integer_contract::signedDot4(a0.w, w[3], d);
+                if constexpr (r + 1 < kPrefillTM) a0 = sA_kb.a[r + 1][0];
+                d = rocm_integer_contract::signedDot4(a1.x, w[4], d);
+                d = rocm_integer_contract::signedDot4(a1.y, w[5], d);
+                d = rocm_integer_contract::signedDot4(a1.z, w[6], d);
+                d = rocm_integer_contract::signedDot4(a1.w, w[7], d);
+                const float contrib = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(sc_a, sc_eff), static_cast<float>(d));
+                if constexpr (r + 1 < kPrefillTM) sc_a = sScale_kb[r + 1];
+                part[r] = device_fp32_contract::add(part[r], contrib);
+            }
+            if constexpr (r + 1 < kPrefillTM)
+                self(self, std::integral_constant<int, r + 1>{});
         };
-        staticFor<4>(runRow);
-        if (r_lim > 4)
-            staticFor<12>([&](auto I) { runRow(std::integral_constant<int, 4 + I.value>{}); });
+        runChain(runChain, std::integral_constant<int, 0>{});
     }
 
     /** @brief Fold completed K-partition partial sums into ordered `total[kPrefillTM]`. */
@@ -672,7 +1397,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
         constexpr bool kHasIq2s = (GateCB == 13 || UpCB == 13);
         constexpr bool kGateIq2Lds = (GateCB == 13 || GateCB == 14 || GateCB == 15);
         constexpr bool kGateIq3OrQ6Lds = (GateCB == 11 || GateCB == 12 || GateCB == 8);
-        constexpr bool kUpIq2xxsLds = (GateCB != UpCB && UpCB == 15);
+        constexpr bool kUpIq2xxsLds = (GateCB != UpCB && UpCB == 15 && GateCB != 14);
         constexpr bool kNeedAnyAsym = (kFastIsAsym<GateCB> || kFastIsAsym<UpCB>);
 
         if constexpr (GateCB == 13)
@@ -720,7 +1445,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             if constexpr (kHasIq2s)
                 smem.u.gu.iq2s.sUpIq2xxsGrid[tid] = src[tid];
             else
-                smem.u.gu.small_grid.sIq2Grid[tid] = src[tid];
+                smem.u.gu.small_grid.sUpIq2xxsGrid[tid] = src[tid];
         }
         if constexpr (kGateIq2Lds || kGateIq3OrQ6Lds || kUpIq2xxsLds)
             __syncthreads();
@@ -975,7 +1700,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 else
                 {
                     const uint2 *up_iq2_lds = kUpIq2xxsLds
-                        ? (kHasIq2s ? smem.u.gu.iq2s.sUpIq2xxsGrid : smem.u.gu.small_grid.sIq2Grid)
+                        ? (kHasIq2s ? smem.u.gu.iq2s.sUpIq2xxsGrid : smem.u.gu.small_grid.sUpIq2xxsGrid)
                         : nullptr;
                     const std::uint64_t *up_iq2_glb =
                         (UpCB == 15) ? readfirstlanePtr(iq_tables.iq2xxs)
@@ -1172,9 +1897,8 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 ti = __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<std::uint32_t>(wi) / d_nc));
                 cc = __builtin_amdgcn_readfirstlane(wi - ti * static_cast<int>(d_nc));
             }
-            const int col = cc * 256 + freshTid();
-            const bool owns = (col < N);
-            const std::uint32_t ucol = static_cast<std::uint32_t>(owns ? col : 0);
+            const int col0 = cc * 256 + tid0;
+            const std::uint32_t ucol = static_cast<std::uint32_t>(col0 < N ? col0 : 0);
 
             const std::uint32_t pt = __builtin_amdgcn_readfirstlane(gh->packed_tiles[ti]);
             const int eid = __builtin_amdgcn_readfirstlane(static_cast<int>(pt & 0xFFFFu));
@@ -1338,8 +2062,10 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 runDn.template operator()<false>();
             }
 
-            if (owns)
+            const int col = cc * 256 + freshTid();
+            if (col < N)
             {
+                auto *rf_glb = asGlobal(row_fixed32);
                 int r_lim = rows;
 #if defined(__HIP_DEVICE_COMPILE__)
                 __asm__ volatile("" : "+s"(r_lim));
@@ -1355,7 +2081,12 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                             {
                                 const std::int32_t q = moe_activation_packet_device::quantizePrefillFixed32(
                                     rocm_native_quantised_weight_route_rn(smem.u.dn.sWeight[r], acc[r]));
-                                atomicAdd(row_fixed32 + static_cast<std::size_t>(arow) * static_cast<std::size_t>(N) + col, q);
+                                if (q != 0)
+                                {
+                                    __hip_atomic_fetch_add(
+                                        rf_glb + static_cast<std::size_t>(arow) * static_cast<std::size_t>(N) + col,
+                                        q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                                }
                             }
                         }
                     };
@@ -1656,7 +2387,8 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
         }
 
         // =====================================================================
-        // Phase 0a (Block 0, 256 thr): Acquire + Metadata Burst + Validate + Parallel CSR & TM=16 Directory
+        // Phase 0a (Block 0, 256 thr): Acquire + uint4 Metadata Burst + Parallel Validate +
+        //          Split P2P Overlap + 1-Cycle LDS CSR + 5-Bucket Descending TM=16 Directory
         // =====================================================================
         if (blockIdx.x == 0u)
         {
@@ -1675,11 +2407,13 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 }
                 __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
                 smem.u.p0.dispatch_timeline = observed;
+                smem.u.p0.bad_row_flag = 0u;
             }
             __syncthreads();
 
-            // Parallel PCIe burst for dispatch descriptor, row_ids, and entry_offsets
+            // Parallel uint4 PCIe burst for dispatch descriptor, row_ids, and entry_offsets + 256-thr row validation
             {
+                using U32x4Align4 = std::uint32_t __attribute__((ext_vector_type(4), aligned(4)));
                 const auto &pkt = args.dispatch_packet.packet;
                 if (tid < kPrefillDescWords)
                 {
@@ -1695,17 +2429,76 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 const unsigned peek_lr = static_cast<unsigned>(
                     min(static_cast<std::uint64_t>(kMaxMappedFollowerGroupedRows),
                         min(pkt.row_capacity, smem.u.p0.desc_words[kLiveRowsWord])));
+
+                const bool rid_al16 = ((reinterpret_cast<std::uintptr_t>(pkt.row_ids) & 15u) == 0u);
+                const unsigned lr_u4 = peek_lr >> 2u;
+                if (rid_al16)
+                {
+                    if (tid < lr_u4)
+                    {
+                        const uint4 v = moe_activation_packet_device::loadPeerPublishedUint4(
+                            reinterpret_cast<const uint4 *>(pkt.row_ids) + tid);
+                        reinterpret_cast<uint4 *>(smem.u.p0.row_ids)[tid] = v;
+                        reinterpret_cast<U32x4Align4 *>(gh->row_ids)[tid] = U32x4Align4{v.x, v.y, v.z, v.w};
+                    }
+                    if (tid < (peek_lr & 3u))
+                    {
+                        const unsigned r = (lr_u4 << 2u) + tid;
+                        const std::int32_t rid = moe_activation_packet_device::loadPeerPublished(pkt.row_ids + r);
+                        smem.u.p0.row_ids[r] = rid;
+                        gh->row_ids[r] = rid;
+                    }
+                }
+                else
+                {
+                    for (unsigned r = tid; r < peek_lr; r += 256u)
+                    {
+                        const std::int32_t rid = moe_activation_packet_device::loadPeerPublished(pkt.row_ids + r);
+                        smem.u.p0.row_ids[r] = rid;
+                        gh->row_ids[r] = rid;
+                    }
+                }
+
+                const bool off_al16 = ((reinterpret_cast<std::uintptr_t>(pkt.entry_offsets) & 15u) == 0u);
+                const unsigned off_n = peek_lr + 1u;
+                const unsigned off_u4 = off_n >> 2u;
+                if (off_al16)
+                {
+                    if (tid < off_u4)
+                    {
+                        const uint4 v = moe_activation_packet_device::loadPeerPublishedUint4(
+                            reinterpret_cast<const uint4 *>(pkt.entry_offsets) + tid);
+                        reinterpret_cast<uint4 *>(smem.u.p0.entry_offsets)[tid] = v;
+                        reinterpret_cast<U32x4Align4 *>(gh->entry_offsets)[tid] = U32x4Align4{v.x, v.y, v.z, v.w};
+                    }
+                    if (tid < (off_n & 3u))
+                    {
+                        const unsigned r = (off_u4 << 2u) + tid;
+                        const std::int32_t eoff = moe_activation_packet_device::loadPeerPublished(pkt.entry_offsets + r);
+                        smem.u.p0.entry_offsets[r] = eoff;
+                        gh->entry_offsets[r] = eoff;
+                    }
+                }
+                else
+                {
+                    for (unsigned r = tid; r < off_n; r += 256u)
+                    {
+                        const std::int32_t eoff = moe_activation_packet_device::loadPeerPublished(pkt.entry_offsets + r);
+                        smem.u.p0.entry_offsets[r] = eoff;
+                        gh->entry_offsets[r] = eoff;
+                    }
+                }
+                __syncthreads();
+
+                const int phys_r = args.dispatch_packet.physical_rows;
+                const int tk = pkt.top_k;
                 for (unsigned r = tid; r < peek_lr; r += 256u)
                 {
-                    const std::int32_t rid = moe_activation_packet_device::loadPeerPublished(pkt.row_ids + r);
-                    smem.u.p0.row_ids[r] = rid;
-                    gh->row_ids[r] = rid;
-                }
-                for (unsigned r = tid; r <= peek_lr; r += 256u)
-                {
-                    const std::int32_t eoff = moe_activation_packet_device::loadPeerPublished(pkt.entry_offsets + r);
-                    smem.u.p0.entry_offsets[r] = eoff;
-                    gh->entry_offsets[r] = eoff;
+                    const std::int32_t rid = smem.u.p0.row_ids[r];
+                    const std::int32_t b = smem.u.p0.entry_offsets[r];
+                    const std::int32_t e = smem.u.p0.entry_offsets[r + 1u];
+                    if (rid < 0 || rid >= phys_r || e < b || (e - b) > tk)
+                        smem.u.p0.bad_row_flag = 1u;
                 }
                 __syncthreads();
             }
@@ -1714,7 +2507,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             {
                 const bool valid_active = prefillValidateDispatchProtocol(
                     args.dispatch_packet, smem.u.p0.desc_words, smem.u.p0.dispatch_timeline,
-                    smem.u.p0.row_ids, smem.u.p0.entry_offsets);
+                    smem.u.p0.row_ids, smem.u.p0.entry_offsets, smem.u.p0.bad_row_flag);
                 const auto *grant = args.dispatch_packet.grant;
                 const bool grant_ok = grant &&
                     grant->state == static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active) &&
@@ -1786,7 +2579,8 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             }
             __syncthreads();
 
-            // In-Switch P2P Phase 0a 64-byte active-row mask & mode exchange (ALL peers participate, even valid-empty!).
+            // Split In-Switch P2P Phase 0a Send BEFORE CSR so mailbox flight overlaps with CSR build!
+            std::uint32_t my_p2p_mode = 0u;
             if (args.p2p.active())
             {
                 const unsigned H_p0 = static_cast<unsigned>(LLAMINAR_PFOLLOWER_FIELD(hidden_columns));
@@ -1807,20 +2601,11 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 const bool valid_empty_p0 = (smem.u.p0.valid_empty_flag != 0u);
                 const bool aborted_p0 = (!valid_active_p0) && (!valid_empty_p0);
 
-                p2pBlock0Phase0aExchange<static_cast<unsigned>(kMaxMappedFollowerGroupedRows), 256u>(
-                    args.p2p, args.dispatch_packet.control, gh, phys_p0,
+                my_p2p_mode = pfP2pPhase0aSend(
+                    args.p2p, gh, phys_p0,
                     valid_active_p0 ? smem.hdr.live_rows : 0u,
                     smem.u.p0.row_ids, smem.u.p0.entry_offsets,
                     p0b_want, p2b_want, valid_empty_p0, aborted_p0);
-
-                if (tid == 0u && !valid_active_p0 &&
-                    (gh->p2p_active_flags & kP2PActiveParticipating) == 0u)
-                {
-                    groupedFollowerPackReturnMetadataGranted(args.return_packet);
-                    __threadfence_system();
-                    moe_activation_packet_device::storeSystemRelaxed64(args.return_publication);
-                }
-                __syncthreads();
             }
 
             const unsigned le = smem.hdr.live_entries;
@@ -1834,18 +2619,20 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 std::uint64_t *h_loc = smem.hdr.hist_loc;
                 const auto &pkt = args.dispatch_packet.packet;
 
-                // 1) Zero expert_counts in L2 (coherent with subsequent atomicAdd)
+                // 1) Zero 1-cycle LDS uint16_t expert_counts (ZERO global atomics!)
                 for (unsigned e = tid; e < bank_experts; e += 256u)
-                    __hip_atomic_store(&gh->expert_counts[e], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                __threadfence_block();
+                    smem.u.p0.expert_counts[e] = 0u;
                 __syncthreads();
 
-                // 2) Parallel PCIe burst of entry metadata + local filter + histogram + L2 expert_counts!
-                for (unsigned idx = tid; idx < le; idx += 256u)
-                {
-                    const int eid = moe_activation_packet_device::loadPeerPublished(pkt.expert_ids + idx);
-                    const float wt = moe_activation_packet_device::loadPeerPublished(pkt.route_weights + idx);
-                    const int oslot = moe_activation_packet_device::loadPeerPublished(pkt.original_route_slots + idx);
+                // 2) Parallel uint4 PCIe burst of entry metadata + local filter + histogram + 1-cycle LDS expert_counts!
+                const bool al16 =
+                    ((reinterpret_cast<std::uintptr_t>(pkt.expert_ids) & 15u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(pkt.route_weights) & 15u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(pkt.original_route_slots) & 15u) == 0u);
+                const unsigned le_u4 = al16 ? (le >> 2u) : 0u;
+                auto *lds_cnt32 = reinterpret_cast<std::uint32_t *>(smem.u.p0.expert_counts);
+
+                auto handleEntry = [&](unsigned idx, int eid, float wt, int oslot) __attribute__((always_inline)) {
                     const bool is_local = (eid >= 0 && static_cast<unsigned>(eid) < bank_experts &&
                                            local_mask != nullptr && local_mask[eid] != 0u);
                     gh->entry_experts[idx] = is_local ? eid : -1;
@@ -1853,7 +2640,8 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                     gh->entry_orig_slots[idx] = oslot;
                     if (is_local)
                     {
-                        atomicAdd(&gh->expert_counts[eid], 1u);
+                        const std::uint32_t ue = static_cast<std::uint32_t>(eid);
+                        atomicAdd(lds_cnt32 + (ue >> 1u), (ue & 1u) ? 0x00010000u : 1u);
                         if (obs_hist)
                         {
                             if (h_sel)
@@ -1864,8 +2652,29 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                                                        1ULL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                         }
                     }
+                };
+                for (unsigned q = tid; q < le_u4; q += 256u)
+                {
+                    const uint4 e4 = moe_activation_packet_device::loadPeerPublishedUint4(
+                        reinterpret_cast<const uint4 *>(pkt.expert_ids) + q);
+                    const uint4 w4 = moe_activation_packet_device::loadPeerPublishedUint4(
+                        reinterpret_cast<const uint4 *>(pkt.route_weights) + q);
+                    const uint4 o4 = moe_activation_packet_device::loadPeerPublishedUint4(
+                        reinterpret_cast<const uint4 *>(pkt.original_route_slots) + q);
+                    const unsigned b = q << 2u;
+                    handleEntry(b + 0u, static_cast<int>(e4.x), __uint_as_float(w4.x), static_cast<int>(o4.x));
+                    handleEntry(b + 1u, static_cast<int>(e4.y), __uint_as_float(w4.y), static_cast<int>(o4.y));
+                    handleEntry(b + 2u, static_cast<int>(e4.z), __uint_as_float(w4.z), static_cast<int>(o4.z));
+                    handleEntry(b + 3u, static_cast<int>(e4.w), __uint_as_float(w4.w), static_cast<int>(o4.w));
                 }
-                __threadfence_block();
+                for (unsigned idx = (le_u4 << 2u) + tid; idx < le; idx += 256u)
+                {
+                    handleEntry(
+                        idx,
+                        moe_activation_packet_device::loadPeerPublished(pkt.expert_ids + idx),
+                        moe_activation_packet_device::loadPeerPublished(pkt.route_weights + idx),
+                        moe_activation_packet_device::loadPeerPublished(pkt.original_route_slots + idx));
+                }
                 __syncthreads();
 
                 // 3) Parallel per-row active compaction (1-cycle LDS atomic) + entry_row back-pointer fill
@@ -1889,76 +2698,93 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                 }
                 __syncthreads();
 
-                // 4) Parallel exclusive scan on L2-coherent expert_counts + full-first TM=16 tile directory build!
+                // 4) Parallel Wave-Scan exclusive prefix sums + 5-bucket descending-rows TM=16 tile directory!
                 const unsigned chunk = (bank_experts + 255u) >> 8u;
                 const unsigned e_beg = min(bank_experts, tid * chunk);
                 const unsigned e_end = min(bank_experts, e_beg + chunk);
-                std::uint32_t my_cnt = 0u, my_full = 0u, my_tail = 0u;
+                std::uint32_t my_cnt = 0u;
+                std::uint32_t my_bk[kPrefillTileBuckets]{};
                 for (unsigned e = e_beg; e < e_end; ++e)
                 {
-                    const std::uint32_t c = __hip_atomic_load(&gh->expert_counts[e], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    const std::uint32_t c = static_cast<std::uint32_t>(smem.u.p0.expert_counts[e]);
+                    gh->expert_counts[e] = c;
                     my_cnt += c;
-                    my_full += (c >> 4u);
-                    my_tail += ((c & 15u) != 0u) ? 1u : 0u;
+                    for (std::uint32_t f = 0u; f < c; f += 16u)
+                        ++my_bk[pfTileBucket(min(16u, c - f))];
                 }
-                smem.u.p0.scan_buf[tid] = my_cnt;
-                smem.u.p0.tile_scan_full[tid] = my_full;
-                smem.u.p0.tile_scan_tail[tid] = my_tail;
-                __syncthreads();
-
+                const std::uint32_t tot_cnt = pfBlockExclusiveScan256(my_cnt, smem.u.p0.scan_buf, smem.u.p0.wave_sums);
+                std::uint32_t tot_tiles = 0u;
+                #pragma unroll
+                for (unsigned bk = 0u; bk < kPrefillTileBuckets; ++bk)
+                {
+                    if (tid == 0u) smem.u.p0.bucket_base[bk] = tot_tiles;
+                    tot_tiles += pfBlockExclusiveScan256(my_bk[bk], smem.u.p0.bucket_scan[bk], smem.u.p0.wave_sums);
+                }
                 if (tid == 0u)
                 {
-                    std::uint32_t run_c = 0u, run_f = 0u, run_t = 0u;
-                    for (unsigned i = 0u; i < 256u; ++i)
-                    {
-                        const std::uint32_t vc = smem.u.p0.scan_buf[i];
-                        const std::uint32_t vf = smem.u.p0.tile_scan_full[i];
-                        const std::uint32_t vt = smem.u.p0.tile_scan_tail[i];
-                        smem.u.p0.scan_buf[i] = run_c;
-                        smem.u.p0.tile_scan_full[i] = run_f;
-                        smem.u.p0.tile_scan_tail[i] = run_t;
-                        run_c += vc; run_f += vf; run_t += vt;
-                    }
-                    smem.u.p0.total_full_tiles = run_f;
-                    gh->local_live_count = run_c;
-                    gh->num_tiles = run_f + run_t;
+                    gh->local_live_count = tot_cnt;
+                    gh->num_tiles = tot_tiles;
                     gh->active_row_count = smem.u.p0.active_row_count;
                 }
                 __syncthreads();
 
+                // Emit descending-rows packed_tiles AND initialize LDS expert_write_cursor IN-PLACE!
                 std::uint32_t off_c = smem.u.p0.scan_buf[tid];
-                std::uint32_t off_f = smem.u.p0.tile_scan_full[tid];
-                std::uint32_t off_t = smem.u.p0.total_full_tiles + smem.u.p0.tile_scan_tail[tid];
+                std::uint32_t off_bk[kPrefillTileBuckets];
+                #pragma unroll
+                for (unsigned bk = 0u; bk < kPrefillTileBuckets; ++bk)
+                    off_bk[bk] = smem.u.p0.bucket_base[bk] + smem.u.p0.bucket_scan[bk][tid];
                 for (unsigned e = e_beg; e < e_end; ++e)
                 {
-                    const std::uint32_t c = __hip_atomic_load(&gh->expert_counts[e], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    const std::uint32_t c = static_cast<std::uint32_t>(smem.u.p0.expert_counts[e]);
                     gh->expert_offsets[e] = off_c;
-                    __hip_atomic_store(&gh->expert_write_cursor[e], off_c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    smem.u.p0.expert_counts[e] = static_cast<std::uint16_t>(off_c);
                     off_c += c;
-                    for (std::uint32_t f = 0u; f + 16u <= c; f += 16u)
-                        gh->packed_tiles[off_f++] = (f << 16u) | e;
-                    if ((c & 15u) != 0u)
-                        gh->packed_tiles[off_t++] = ((c & ~15u) << 16u) | e;
+                    for (std::uint32_t f = 0u; f < c; f += 16u)
+                    {
+                        const unsigned bk = pfTileBucket(min(16u, c - f));
+                        gh->packed_tiles[off_bk[bk]++] = (f << 16u) | e;
+                    }
                 }
-                __threadfence_block();
                 __syncthreads();
 
-                // 5) Parallel CSR scatter of local entries into sorted_entry_idx
+                // 5) ZERO-global-atomic parallel CSR scatter via 1-cycle LDS uint16_t write cursor!
                 for (unsigned idx = tid; idx < le; idx += 256u)
                 {
                     const int eid = gh->entry_experts[idx];
                     if (eid >= 0)
                     {
-                        const std::uint32_t pos = atomicAdd(&gh->expert_write_cursor[eid], 1u);
+                        const std::uint32_t ue = static_cast<std::uint32_t>(eid);
+                        const std::uint32_t old = atomicAdd(lds_cnt32 + (ue >> 1u), (ue & 1u) ? 0x00010000u : 1u);
+                        const std::uint32_t pos = (ue & 1u) ? (old >> 16u) : (old & 0xFFFFu);
                         gh->sorted_entry_idx[pos] = static_cast<std::uint16_t>(idx);
                     }
                 }
                 __threadfence_block();
                 __syncthreads();
             }
+
+            // Split In-Switch P2P Phase 0a Receive & 256-Thread Parallel Routing Table Build!
+            if (args.p2p.active())
+            {
+                const unsigned phys_p0 = static_cast<unsigned>(LLAMINAR_PFOLLOWER_FIELD(physical_rows));
+                const bool valid_active_p0 = (smem.u.p0.valid_active_flag != 0u);
+                const bool valid_empty_p0 = (smem.u.p0.valid_empty_flag != 0u);
+                pfP2pPhase0aRecvAndBuild(
+                    args.p2p, args.dispatch_packet.control, gh, smem, phys_p0, my_p2p_mode, valid_empty_p0);
+
+                if (tid == 0u && !valid_active_p0 &&
+                    (gh->p2p_active_flags & kP2PActiveParticipating) == 0u)
+                {
+                    groupedFollowerPackReturnMetadataGranted(args.return_packet);
+                    __threadfence_system();
+                    moe_activation_packet_device::storeSystemRelaxed64(args.return_publication);
+                }
+                __syncthreads();
+            }
         }
 
-        // Barrier 0: Block 0 published prefill header + CSR + TM=16 tiles (or empty return!)
+        // Barrier 0: Block 0 published prefill header + CSR + descending TM=16 tiles (or empty return!)
         FastWeightedGridBarrier{LLAMINAR_PFOLLOWER_FIELD(barrier_state)}.sync<0>();
 
         // Broadcast compact header into every CTA's static LDS
@@ -1986,7 +2812,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             return;
 
         // =====================================================================
-        // Phase 0b (ALL CTAs in parallel): In-Switch P2P Broadcast OR Coalesced Direct ExactQ8 -> SoA Q8 + Zero row_fixed32
+        // Phase 0b (ALL CTAs in parallel): Barrier-Free LDS-Free ExactQ8 -> SoA Q8 + Stage-2 Zero row_fixed32
         // =====================================================================
         {
             const unsigned tid = threadIdx.x;
@@ -2021,7 +2847,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                         static_cast<unsigned>(gh->p2p_rid_peer_mask[rid]) & ~(1u << my_peer);
                     const int my_local_row = static_cast<int>(gh->p2p_rid_to_local_row[rid]);
                     const float *src_row = src_hidden_base + std::size_t(rid) * H;
-                    p2pExactQ8PushRow<256u>(
+                    pfP0bPushRow(
                         args.p2p, other_peers, my_local_row, rid, src_row,
                         dst_hq8, dst_hsc, dst_hsm, smem.u.p0b.q8_stage, H);
                 }
@@ -2048,7 +2874,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                     const unsigned rid = static_cast<unsigned>(gh->row_ids[row]);
                     if (gh->p2p_rid_reader[rid] == static_cast<std::int8_t>(my_peer))
                         continue; // Already populated into local SoA during Stage 1!
-                    p2pExactQ8ConsumeRow<256u>(
+                    pfP0bConsumeRow(
                         own_slab, rid,
                         dst_hq8 + std::size_t(row) * H,
                         dst_hsc + std::size_t(row) * blocks,
@@ -2072,7 +2898,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
 
                     if (exact_q8_ok)
                     {
-                        p2pCoalescedExactQ8DirectRow<256u>(
+                        pfP0bDirectRow(
                             src_row, dst_hq8 + std::size_t(row) * H, out_sc, out_sm, smem.u.p0b.q8_stage, H);
                     }
                     else
@@ -2179,7 +3005,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
         FastWeightedGridBarrier{LLAMINAR_PFOLLOWER_FIELD(barrier_state)}.sync<3>();
 
         // =====================================================================
-        // Phase 2b (MainPrefill FixedPoint32Adaptive16): In-Switch P2P int32 Pre-Fold OR Direct L2 -> PCIe Pack!
+        // Phase 2b (MainPrefill FixedPoint32Adaptive16): Coalesced Unit-Stride P2P Pre-Fold OR Direct Pack!
         // =====================================================================
         if ((smem.hdr.p2p_active_flags & kP2PActiveP2b) != 0u)
         {
@@ -2194,20 +3020,27 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             auto *mapped_out = args.return_packet.returned.canonical_route_contributions_fp32;
             auto *wide_flags = args.return_packet.returned.row_wide_flags;
 
-            // Stage 1: Non-owner active rows push adaptive int16/int32 to owner(rid) over switch P2P & mark rw = 2!
+            // Stage 1: Deterministic ballot compaction + coalesced unit-stride non-owner P2P push!
+            const unsigned non_cnt = pfBuildDeterministicDenseList(
+                active_rows, smem.u.p2b.dense_list, smem.u.p2b.wave_counts,
+                [&](unsigned arow) __attribute__((always_inline)) {
+                    const unsigned row = static_cast<unsigned>(gh->active_to_row[arow]);
+                    const unsigned rid = static_cast<unsigned>(gh->row_ids[row]);
+                    const int owner = static_cast<int>(gh->p2p_rid_owner[rid]);
+                    return owner >= 0 && static_cast<unsigned>(owner) != my_peer;
+                });
             #pragma unroll 1
-            for (unsigned arow = bid; arow < active_rows; arow += gdim)
+            for (unsigned idx = bid; idx < non_cnt; idx += gdim)
             {
+                const unsigned arow = static_cast<unsigned>(smem.u.p2b.dense_list[idx]);
                 const unsigned row = static_cast<unsigned>(gh->active_to_row[arow]);
                 const unsigned rid = static_cast<unsigned>(gh->row_ids[row]);
-                const int owner = static_cast<int>(gh->p2p_rid_owner[rid]);
-                if (owner < 0 || static_cast<unsigned>(owner) == my_peer)
-                    continue;
-                p2pPushNonOwnerReturnRow<256u>(
-                    args.p2p, static_cast<unsigned>(owner), rid, row,
+                const unsigned owner = static_cast<unsigned>(gh->p2p_rid_owner[rid]);
+                pfP2bPushNonOwner(
+                    args.p2p, owner, rid, row,
                     row_fixed32 + std::size_t(arow) * H,
                     gh->p2p_my_pushed_wide_mask, wide_flags,
-                    smem.u.p2b.row_i32, smem.hdr.wi, H);
+                    smem.u.p2b.row_i32, H);
             }
 
             // Drain all CTAs' P2b pushes -> publish 64B wide mask + peer barrier -> release CTAs for owner fold!
@@ -2215,22 +3048,28 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             p2pBlock0PublishWideMaskAndSync(args.p2p, args.dispatch_packet.control, gh->p2p_my_pushed_wide_mask);
             FastWeightedGridBarrier{LLAMINAR_PFOLLOWER_FIELD(barrier_state)}.sync<3>();
 
-            // Stage 2: Owner active rows associatively fold own L2 + peer uncached inboxes -> 1 adaptive host write!
+            // Stage 2: Deterministic ballot compaction + coalesced unit-stride owner fold & host NT write!
+            const unsigned own_cnt = pfBuildDeterministicDenseList(
+                active_rows, smem.u.p2b.dense_list, smem.u.p2b.wave_counts,
+                [&](unsigned arow) __attribute__((always_inline)) {
+                    const unsigned row = static_cast<unsigned>(gh->active_to_row[arow]);
+                    const unsigned rid = static_cast<unsigned>(gh->row_ids[row]);
+                    return gh->p2p_rid_owner[rid] == static_cast<std::int8_t>(my_peer);
+                });
             #pragma unroll 1
-            for (unsigned arow = bid; arow < active_rows; arow += gdim)
+            for (unsigned idx = bid; idx < own_cnt; idx += gdim)
             {
+                const unsigned arow = static_cast<unsigned>(smem.u.p2b.dense_list[idx]);
                 const unsigned row = static_cast<unsigned>(gh->active_to_row[arow]);
                 const unsigned rid = static_cast<unsigned>(gh->row_ids[row]);
-                if (gh->p2p_rid_owner[rid] != static_cast<std::int8_t>(my_peer))
-                    continue;
                 const unsigned orig0 = static_cast<unsigned>(gh->active_orig0[arow]);
                 const unsigned other_peers =
                     static_cast<unsigned>(gh->p2p_rid_peer_mask[rid]) & ~(1u << my_peer);
-                p2pFoldAndWriteOwnerReturnRow<256u>(
+                pfP2bFoldAndWriteOwner(
                     args.p2p, other_peers, rid, row, orig0,
                     row_fixed32 + std::size_t(arow) * H,
                     mapped_out, wide_flags,
-                    smem.u.p2b.row_i32, smem.hdr.wi, H);
+                    smem.u.p2b.row_i32, H);
             }
 
             if (wide_flags && active_rows < smem.hdr.live_rows)
@@ -2256,6 +3095,7 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             const auto *row_fixed32 = LLAMINAR_PFOLLOWER_FIELD(scratch_row_fixed32);
             auto *mapped_out = args.return_packet.returned.canonical_route_contributions_fp32;
             auto *wide_flags = args.return_packet.returned.row_wide_flags;
+            const unsigned i4_cnt = H >> 2u;
             const unsigned chunks = H >> 3u;
             const bool aligned_vec = ((H & 7u) == 0u) && (wide_flags != nullptr) &&
                 ((reinterpret_cast<std::uintptr_t>(mapped_out) & 15u) == 0u);
@@ -2266,62 +3106,39 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             {
                 const unsigned row = static_cast<unsigned>(gh->active_to_row[arow]);
                 const unsigned orig0 = static_cast<unsigned>(gh->active_orig0[arow]);
-                const auto *src_i4 = reinterpret_cast<const int4 *>(row_fixed32 + std::size_t(arow) * H);
+                const auto *src_i4 = reinterpret_cast<const int4 *>(asGlobal(row_fixed32 + std::size_t(arow) * H));
                 float *dst_slot = mapped_out + std::size_t(orig0) * H;
 
                 if (aligned_vec)
                 {
                     int local_wide = 0;
-                    for (unsigned c_idx = tid; c_idx < chunks; c_idx += 256u)
+                    for (unsigned i = tid; i < i4_cnt; i += 256u)
                     {
-                        const int4 v0 = src_i4[c_idx * 2u];
-                        const int4 v1 = src_i4[c_idx * 2u + 1u];
-                        if (v0.x < -32768 || v0.x > 32767 || v0.y < -32768 || v0.y > 32767 ||
-                            v0.z < -32768 || v0.z > 32767 || v0.w < -32768 || v0.w > 32767 ||
-                            v1.x < -32768 || v1.x > 32767 || v1.y < -32768 || v1.y > 32767 ||
-                            v1.z < -32768 || v1.z > 32767 || v1.w < -32768 || v1.w > 32767)
-                            local_wide = 1;
-                        if (cache_lds)
-                        {
-                            auto *lds4 = reinterpret_cast<int4 *>(smem.u.p2b.row_i32);
-                            lds4[c_idx * 2u] = v0;
-                            lds4[c_idx * 2u + 1u] = v1;
-                        }
+                        const int4 v = src_i4[i];
+                        if (pfInt4Wide(v)) local_wide = 1;
+                        if (cache_lds) reinterpret_cast<int4 *>(smem.u.p2b.row_i32)[i] = v;
                     }
-                    if (tid == 0u)
-                        smem.hdr.wi = 0;
-                    __syncthreads();
-                    if (local_wide)
-                        smem.hdr.wi = 1;
-                    __syncthreads();
-                    const int any_wide = smem.hdr.wi;
+                    const int any_wide = __syncthreads_or(local_wide);
                     if (tid == 0u)
                         wide_flags[row] = any_wide ? 1 : 0;
-                    for (unsigned c_idx = tid; c_idx < chunks; c_idx += 256u)
+
+                    const auto *rd4 = cache_lds ? reinterpret_cast<const int4 *>(smem.u.p2b.row_i32) : src_i4;
+                    if (!any_wide)
                     {
-                        const auto *rd4 = cache_lds ? reinterpret_cast<const int4 *>(smem.u.p2b.row_i32) : src_i4;
-                        const int4 v0 = rd4[c_idx * 2u];
-                        const int4 v1 = rd4[c_idx * 2u + 1u];
-                        if (!any_wide)
+                        auto *dst_u4 = reinterpret_cast<UInt4Vec *>(dst_slot);
+                        for (unsigned c_idx = tid; c_idx < chunks; c_idx += 256u)
                         {
-                            using ExtUint4 = std::uint32_t __attribute__((ext_vector_type(4)));
-                            const std::uint32_t p0 = static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0.x)) |
-                                                     (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0.y)) << 16u);
-                            const std::uint32_t p1 = static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0.z)) |
-                                                     (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0.w)) << 16u);
-                            const std::uint32_t p2 = static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1.x)) |
-                                                     (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1.y)) << 16u);
-                            const std::uint32_t p3 = static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1.z)) |
-                                                     (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1.w)) << 16u);
-                            auto *dst_u4 = reinterpret_cast<ExtUint4 *>(dst_slot);
-                            __builtin_nontemporal_store(ExtUint4{p0, p1, p2, p3}, dst_u4 + c_idx);
+                            __builtin_nontemporal_store(
+                                p2pPack8Int16(rd4[c_idx * 2u], rd4[c_idx * 2u + 1u]), dst_u4 + c_idx);
                         }
-                        else
+                    }
+                    else
+                    {
+                        auto *dst_i4 = reinterpret_cast<Int4Vec *>(dst_slot);
+                        for (unsigned i = tid; i < i4_cnt; i += 256u)
                         {
-                            using ExtInt4 = std::int32_t __attribute__((ext_vector_type(4)));
-                            auto *dst_i4 = reinterpret_cast<ExtInt4 *>(dst_slot);
-                            __builtin_nontemporal_store(ExtInt4{v0.x, v0.y, v0.z, v0.w}, dst_i4 + c_idx * 2u);
-                            __builtin_nontemporal_store(ExtInt4{v1.x, v1.y, v1.z, v1.w}, dst_i4 + c_idx * 2u + 1u);
+                            const int4 v = rd4[i];
+                            __builtin_nontemporal_store(Int4Vec{v.x, v.y, v.z, v.w}, dst_i4 + i);
                         }
                     }
                 }
