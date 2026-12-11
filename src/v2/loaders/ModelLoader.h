@@ -353,7 +353,9 @@ namespace llaminar2
          * @throws std::logic_error If already bound, unloaded, or payload loading has begun.
          * @throws std::invalid_argument If exact source metadata/roles are incompatible.
          */
-        void bindSharedPredictor(const SharedPredictorGGUFSource &source, SharedPredictorMaterialization materialization);
+        void bindSharedPredictor(const SharedPredictorGGUFSource &source,
+            SharedPredictorMaterialization materialization,
+            bool repack_q4_0 = false);
 
         /** @brief Permanently seal metadata-time source selection before weight admission/preparation. */
         void sealTensorSources() override;
@@ -366,16 +368,20 @@ namespace llaminar2
 
         /** @return Sealed active/inactive preparation policy for the admitted source. */
         SharedPredictorMaterialization predictorMaterialization() const noexcept { return predictor_materialization_; }
+        /** @return True iff external shared predictor Q8_0 matrices are repacked to Q4_0 at load (Track 77 Lever C). */
+        bool predictorRepackQ4_0() const noexcept { return predictor_repack_q4_0_; }
         /**
          * @brief Authenticate the retained original predictor before a runner borrows the model.
          * @param requested Exact authored source, or absence for a main-only model.
          * @param materialization Active/inactive preparation required by the original MTP capacity.
+         * @param repack_q4_0 Required Track 77 Lever C Q8_0->Q4_0 repack policy.
          * @throws std::invalid_argument For changed source presence/path or preparation policy.
          * @note Uses the child loader's original file path; split directories describe shards,
          *       and are legitimately empty for an unsplit predictor. No file is reopened.
          */
         void requireSharedPredictorSource(const std::optional<SharedPredictorGGUFSource>& requested,
-            SharedPredictorMaterialization materialization) const;
+            SharedPredictorMaterialization materialization,
+            bool repack_q4_0 = false) const;
 
 
         /** @return Authenticated predictor policies/native source manifest, or nullptr. */
@@ -683,8 +689,16 @@ namespace llaminar2
         mutable std::mutex source_mutex_;
         std::atomic<bool> tensor_sources_sealed_{false};
         SharedPredictorMaterialization predictor_materialization_ = SharedPredictorMaterialization::Inactive;
+        bool predictor_repack_q4_0_ = false;
+        std::unordered_map<std::string, GGUFTensorInfo> repacked_q4_0_tensor_infos_;
         std::unique_ptr<ModelLoader> predictor_loader_;
         std::unique_ptr<Qwen4ExpSidecarManifest> predictor_manifest_;
+
+        /** @brief Transcode a loaded Q8_0 tensor into a genuine Q4_0Tensor for Track 77 Lever C. */
+        std::shared_ptr<TensorBase> maybeRepackQ8ToQ4_0(
+            const std::string &tensor_name,
+            std::shared_ptr<TensorBase> loaded,
+            WeightPrecision requested_precision);
 
         // State
         bool loaded_ = false;

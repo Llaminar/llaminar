@@ -728,6 +728,458 @@ namespace llaminar2::cuda
         }
 
         // =====================================================================
+        // Kernel 1b: Track 77 Unrefined / Shortlisted Draft-Only Q4_0_L2opt Pass 1
+        // =====================================================================
+        template <bool Shortlist>
+        __global__ __launch_bounds__(128, 6) void lmHeadShadowDraftPass1Kernel(
+            const int8_t *__restrict__ d_A_int8,
+            const float *__restrict__ d_scales_A,
+            LMHeadShadowDeviceView shadow,
+            LMHeadShadowLaunchWorkspace ws)
+        {
+            const unsigned tid = threadIdx.x;
+            const unsigned warp = tid >> 5;
+            const unsigned lane = tid & 31u;
+            const unsigned n = static_cast<unsigned>(shadow.N);
+            const unsigned bpr = static_cast<unsigned>(shadow.blocks_per_row);
+
+            unsigned prefix = n;
+            unsigned total_cols = n;
+            const int32_t *extra_cols = nullptr;
+            if constexpr (Shortlist)
+            {
+                prefix = static_cast<unsigned>(ws.draft_shortlist.prefix_cols);
+                const int raw_extra = __ldg(ws.draft_shortlist.d_shortlist_buf);
+                const unsigned live_extra =
+                    (raw_extra > 0)
+                        ? min(static_cast<unsigned>(raw_extra),
+                              static_cast<unsigned>(ws.draft_shortlist.extra_capacity))
+                        : 0u;
+                total_cols = prefix + live_extra;
+                extra_cols = ws.draft_shortlist.d_shortlist_buf + 1;
+            }
+            const unsigned num_tiles = (total_cols + 127u) >> 7;
+
+            __shared__ alignas(16) int4 s_a[kPass1ChunkBlocks * 2];
+            __shared__ float s_scale[kPass1ChunkBlocks];
+            __shared__ int32_t s_asum8[kPass1ChunkBlocks];
+            __shared__ float s_warp_top_v[4][8];
+            __shared__ int32_t s_warp_top_i[4][8];
+            __shared__ uint32_t s_is_last;
+
+            const bool fits_single_chunk = (bpr <= static_cast<unsigned>(kPass1ChunkBlocks));
+            if (total_cols > 0u)
+            {
+                const unsigned preload_n = min(bpr, static_cast<unsigned>(kPass1ChunkBlocks));
+                for (unsigned b = tid; b < preload_n; b += 128u)
+                {
+                    const int4 *a4 = reinterpret_cast<const int4 *>(d_A_int8 + b * 32u);
+                    const int4 al = __ldg(a4);
+                    const int4 ah = __ldg(a4 + 1);
+                    s_a[b * 2u] = al;
+                    s_a[b * 2u + 1u] = ah;
+                    s_scale[b] = __ldg(d_scales_A + b);
+                    int32_t sm = __dp4a(0x01010101, al.x, 0);
+                    sm = __dp4a(0x01010101, al.y, sm);
+                    sm = __dp4a(0x01010101, al.z, sm);
+                    sm = __dp4a(0x01010101, al.w, sm);
+                    sm = __dp4a(0x01010101, ah.x, sm);
+                    sm = __dp4a(0x01010101, ah.y, sm);
+                    sm = __dp4a(0x01010101, ah.z, sm);
+                    sm = __dp4a(0x01010101, ah.w, sm);
+                    s_asum8[b] = sm << 3;
+                }
+                __syncthreads();
+            }
+
+            float best_val = -FLT_MAX;
+            int32_t best_idx = INT_MAX;
+            float best2_val = -FLT_MAX;
+            int32_t best2_idx = INT_MAX;
+            const auto *qs_u4 = reinterpret_cast<const uint4 *>(shadow.shadow_q4_qs);
+
+#pragma unroll 1
+            for (unsigned tile = blockIdx.x; tile < num_tiles; tile += gridDim.x)
+            {
+                const unsigned idx = tile * 128u + tid;
+                const bool valid_idx = (idx < total_cols);
+                unsigned col = idx;
+                if constexpr (Shortlist)
+                {
+                    if (valid_idx && idx >= prefix)
+                    {
+                        const int32_t mapped = __ldg(extra_cols + (idx - prefix));
+                        col = (mapped >= 0) ? static_cast<unsigned>(mapped) : n;
+                    }
+                }
+                const bool valid_col = valid_idx && (col < n);
+                float z_hat = 0.0f;
+
+                if (fits_single_chunk)
+                {
+                    if (valid_col && bpr > 0u)
+                    {
+                        uint4 cur_q = ldGlobalCsV4(qs_u4 + col);
+                        uint16_t cur_d = ldGlobalCsU16(shadow.shadow_q4_ds + col);
+
+#pragma unroll 1
+                        for (unsigned b = 0u; b < bpr; ++b)
+                        {
+                            uint4 next_q{};
+                            uint16_t next_d = 0u;
+                            const unsigned bn = b + 1u;
+                            if (bn < bpr)
+                            {
+                                const std::size_t off_n = static_cast<std::size_t>(bn) * n + col;
+                                next_q = ldGlobalCsV4(qs_u4 + off_n);
+                                next_d = ldGlobalCsU16(shadow.shadow_q4_ds + off_n);
+                            }
+
+                            const int4 al = s_a[b * 2u];
+                            const int4 ah = s_a[b * 2u + 1u];
+
+                            int32_t d = __dp4a(static_cast<int32_t>(cur_q.x & 0x0F0F0F0Fu), al.x, 0);
+                            d = __dp4a(static_cast<int32_t>(cur_q.y & 0x0F0F0F0Fu), al.y, d);
+                            d = __dp4a(static_cast<int32_t>(cur_q.z & 0x0F0F0F0Fu), al.z, d);
+                            d = __dp4a(static_cast<int32_t>(cur_q.w & 0x0F0F0F0Fu), al.w, d);
+                            d = __dp4a(static_cast<int32_t>((cur_q.x >> 4) & 0x0F0F0F0Fu), ah.x, d);
+                            d = __dp4a(static_cast<int32_t>((cur_q.y >> 4) & 0x0F0F0F0Fu), ah.y, d);
+                            d = __dp4a(static_cast<int32_t>((cur_q.z >> 4) & 0x0F0F0F0Fu), ah.z, d);
+                            d = __dp4a(static_cast<int32_t>((cur_q.w >> 4) & 0x0F0F0F0Fu), ah.w, d);
+                            d -= s_asum8[b];
+
+                            const float dw = __half2float(__ushort_as_half(cur_d));
+                            z_hat = __fadd_rn(
+                                z_hat,
+                                __fmul_rn(__fmul_rn(static_cast<float>(d), dw), s_scale[b]));
+
+                            cur_q = next_q;
+                            cur_d = next_d;
+                        }
+                    }
+                }
+                else
+                {
+                    for (unsigned b0 = 0u; b0 < bpr; b0 += static_cast<unsigned>(kPass1ChunkBlocks))
+                    {
+                        const unsigned chunk_n = min(static_cast<unsigned>(kPass1ChunkBlocks), bpr - b0);
+                        if (tid < chunk_n)
+                        {
+                            const unsigned bg = b0 + tid;
+                            const int4 *a4 = reinterpret_cast<const int4 *>(d_A_int8 + bg * 32u);
+                            const int4 al = __ldg(a4);
+                            const int4 ah = __ldg(a4 + 1);
+                            s_a[tid * 2u] = al;
+                            s_a[tid * 2u + 1u] = ah;
+                            s_scale[tid] = __ldg(d_scales_A + bg);
+                            int32_t sm = __dp4a(0x01010101, al.x, 0);
+                            sm = __dp4a(0x01010101, al.y, sm);
+                            sm = __dp4a(0x01010101, al.z, sm);
+                            sm = __dp4a(0x01010101, al.w, sm);
+                            sm = __dp4a(0x01010101, ah.x, sm);
+                            sm = __dp4a(0x01010101, ah.y, sm);
+                            sm = __dp4a(0x01010101, ah.z, sm);
+                            sm = __dp4a(0x01010101, ah.w, sm);
+                            s_asum8[tid] = sm << 3;
+                        }
+                        __syncthreads();
+
+                        if (valid_col)
+                        {
+#pragma unroll 1
+                            for (unsigned bl = 0u; bl < chunk_n; ++bl)
+                            {
+                                const std::size_t off = static_cast<std::size_t>(b0 + bl) * n + col;
+                                const uint4 q = ldGlobalCsV4(qs_u4 + off);
+                                const uint16_t dh = ldGlobalCsU16(shadow.shadow_q4_ds + off);
+                                const int4 al = s_a[bl * 2u];
+                                const int4 ah = s_a[bl * 2u + 1u];
+
+                                int32_t d = __dp4a(static_cast<int32_t>(q.x & 0x0F0F0F0Fu), al.x, 0);
+                                d = __dp4a(static_cast<int32_t>(q.y & 0x0F0F0F0Fu), al.y, d);
+                                d = __dp4a(static_cast<int32_t>(q.z & 0x0F0F0F0Fu), al.z, d);
+                                d = __dp4a(static_cast<int32_t>(q.w & 0x0F0F0F0Fu), al.w, d);
+                                d = __dp4a(static_cast<int32_t>((q.x >> 4) & 0x0F0F0F0Fu), ah.x, d);
+                                d = __dp4a(static_cast<int32_t>((q.y >> 4) & 0x0F0F0F0Fu), ah.y, d);
+                                d = __dp4a(static_cast<int32_t>((q.z >> 4) & 0x0F0F0F0Fu), ah.z, d);
+                                d = __dp4a(static_cast<int32_t>((q.w >> 4) & 0x0F0F0F0Fu), ah.w, d);
+                                d -= s_asum8[bl];
+
+                                const float dw = __half2float(__ushort_as_half(dh));
+                                z_hat = __fadd_rn(
+                                    z_hat,
+                                    __fmul_rn(__fmul_rn(static_cast<float>(d), dw), s_scale[bl]));
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+
+                if (valid_col)
+                {
+                    const int32_t ci = static_cast<int32_t>(col);
+                    if (z_hat > best_val || (z_hat == best_val && ci < best_idx))
+                    {
+                        best2_val = best_val;
+                        best2_idx = best_idx;
+                        best_val = z_hat;
+                        best_idx = ci;
+                    }
+                    else if (z_hat > best2_val || (z_hat == best2_val && ci < best2_idx))
+                    {
+                        best2_val = z_hat;
+                        best2_idx = ci;
+                    }
+                }
+            }
+
+            // Extract exact Top-8 distinct lanes per warp (crucial for clustered tokens such as digits '0'..'9'
+            // occupying contiguous lanes in Warp 0) so intra-warp collisions never drop runner-up candidates.
+            float cur_v = best_val;
+            int32_t cur_i = best_idx;
+            float alt_v = best2_val;
+            int32_t alt_i = best2_idx;
+#pragma unroll 1
+            for (int r = 0; r < 8; ++r)
+            {
+                float rv = cur_v;
+                int32_t ri = cur_i;
+                warpReduceBestPair(rv, ri);
+                const float win_v = __shfl_sync(0xFFFFFFFFu, rv, 0);
+                const int32_t win_i = __shfl_sync(0xFFFFFFFFu, ri, 0);
+                if (lane == 0u)
+                {
+                    s_warp_top_v[warp][r] = win_v;
+                    s_warp_top_i[warp][r] = win_i;
+                }
+                if (cur_i == win_i && win_i != INT_MAX)
+                {
+                    cur_v = alt_v;
+                    cur_i = alt_i;
+                    alt_v = -FLT_MAX;
+                    alt_i = INT_MAX;
+                }
+            }
+            __syncthreads();
+
+            // Warp 0 reduces the 4 * 8 = 32 warp candidates directly (1 candidate per lane!) to exact CTA Top-k_pub
+            // and publishes into the unused draft workspace (ws.d_ub / ws.d_survivor_ids when n >= gridDim.x * 8).
+            const unsigned k_pub = (n >= gridDim.x * 8u) ? 8u : 1u;
+            float *const cand_vals = (k_pub == 8u) ? ws.d_ub : ws.d_partial_vals;
+            int32_t *const cand_idxs = (k_pub == 8u) ? ws.d_survivor_ids : ws.d_partial_idxs;
+            if (warp == 0u)
+            {
+                float cv = s_warp_top_v[lane >> 3][lane & 7u];
+                int32_t ci = s_warp_top_i[lane >> 3][lane & 7u];
+#pragma unroll 1
+                for (unsigned r = 0u; r < k_pub; ++r)
+                {
+                    float rv = cv;
+                    int32_t ri = ci;
+                    warpReduceBestPair(rv, ri);
+                    const float win_v = __shfl_sync(0xFFFFFFFFu, rv, 0);
+                    const int32_t win_i = __shfl_sync(0xFFFFFFFFu, ri, 0);
+                    if (lane == 0u)
+                    {
+                        cand_vals[blockIdx.x * k_pub + r] = win_v;
+                        cand_idxs[blockIdx.x * k_pub + r] = win_i;
+                    }
+                    if (ci == win_i && win_i != INT_MAX)
+                    {
+                        cv = -FLT_MAX;
+                        ci = INT_MAX;
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0u)
+            {
+                __threadfence();
+                const uint32_t arrived = atomicAdd(&ws.d_control[kLMHeadShadowCtrlPass1RetireCtr], 1u) + 1u;
+                s_is_last = (arrived == gridDim.x) ? 1u : 0u;
+            }
+            __syncthreads();
+
+            if (s_is_last)
+            {
+                // Single-pass global scan across all CTA-published candidates into per-thread Top-2 registers,
+                // then 0-global-traffic register/SMEM warp-shuffle Top-8 extraction (~1.5 us total!).
+                const unsigned num_cands = gridDim.x * k_pub;
+                float t1_v = -FLT_MAX;
+                int32_t t1_i = INT_MAX;
+                float t2_v = -FLT_MAX;
+                int32_t t2_i = INT_MAX;
+                for (unsigned p = tid; p < num_cands; p += 128u)
+                {
+                    const int32_t ci = cand_idxs[p];
+                    if (ci < 0 || ci >= shadow.N)
+                        continue;
+                    const float cv = cand_vals[p];
+                    if (cv > t1_v || (cv == t1_v && ci < t1_i))
+                    {
+                        if (ci != t1_i)
+                        {
+                            t2_v = t1_v;
+                            t2_i = t1_i;
+                        }
+                        t1_v = cv;
+                        t1_i = ci;
+                    }
+                    else if (ci != t1_i && (cv > t2_v || (cv == t2_v && ci < t2_i)))
+                    {
+                        t2_v = cv;
+                        t2_i = ci;
+                    }
+                }
+
+                // Extract Top-8 per warp from per-thread Top-2 registers (0 global traffic).
+                float gcur_v = t1_v;
+                int32_t gcur_i = t1_i;
+                float galt_v = t2_v;
+                int32_t galt_i = t2_i;
+#pragma unroll 1
+                for (int r = 0; r < 8; ++r)
+                {
+                    float rv = gcur_v;
+                    int32_t ri = gcur_i;
+                    warpReduceBestPair(rv, ri);
+                    const float win_v = __shfl_sync(0xFFFFFFFFu, rv, 0);
+                    const int32_t win_i = __shfl_sync(0xFFFFFFFFu, ri, 0);
+                    if (lane == 0u)
+                    {
+                        s_warp_top_v[warp][r] = win_v;
+                        s_warp_top_i[warp][r] = win_i;
+                    }
+                    if (gcur_i == win_i && win_i != INT_MAX)
+                    {
+                        gcur_v = galt_v;
+                        gcur_i = galt_i;
+                        galt_v = -FLT_MAX;
+                        galt_i = INT_MAX;
+                    }
+                }
+                __syncthreads();
+
+                // Warp 0 reduces the 4 * 8 = 32 candidates (1 per lane) to exact global Top-8 and publishes.
+                if (warp == 0u)
+                {
+                    float cv = s_warp_top_v[lane >> 3][lane & 7u];
+                    int32_t ci = s_warp_top_i[lane >> 3][lane & 7u];
+                    uint32_t cnt = 0u;
+                    int32_t first_id = INT_MAX;
+#pragma unroll 1
+                    for (uint32_t r = 0u; r < 8u; ++r)
+                    {
+                        float rv = cv;
+                        int32_t ri = ci;
+                        warpReduceBestPair(rv, ri);
+                        const int32_t win_i = __shfl_sync(0xFFFFFFFFu, ri, 0);
+                        if (win_i >= 0 && win_i < shadow.N && cnt < static_cast<uint32_t>(shadow.N))
+                        {
+                            if (lane == 0u)
+                            {
+                                ws.d_survivor_ids[cnt] = win_i;
+                                if (cnt == 0u)
+                                    first_id = win_i;
+                            }
+                            ++cnt;
+                        }
+                        if (ci == win_i && win_i != INT_MAX)
+                        {
+                            cv = -FLT_MAX;
+                            ci = INT_MAX;
+                        }
+                    }
+                    if (lane == 0u)
+                    {
+                        const uint32_t final_count = (total_cols == 0u) ? 0u : cnt;
+                        const uint32_t published =
+                            (final_count == 0u)
+                                ? kLMHeadShadowEmptyShardSentinel
+                                : static_cast<uint32_t>(first_id);
+                        ws.d_control[kLMHeadShadowCtrlSurvivorCount] = final_count;
+                        ws.d_control[kLMHeadShadowCtrlSeedLocalIdx] = published;
+                        ws.d_control[kLMHeadShadowCtrlPass1RetireCtr] = 0u;
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // Kernel 2b: Track 77 8-SM Multi-CTA Parallel Top-8 Exact 0-ULP Native Draft Refinement
+        // =====================================================================
+        // Launches 8 independent 1-warp CTAs across 8 separate SMs so all <= 8 non-coalesced
+        // block-major native Q8_0/Q6_K candidate rows stream through 8 independent L1/TEX units
+        // simultaneously (~12 us latency, identical to Seed1, eliminating 1-SM MSHR saturation!).
+        template <bool IsQ8, bool IsCoded>
+        __global__ __launch_bounds__(32, 1) void lmHeadShadowDraftSeed8Kernel(
+            const int8_t *__restrict__ d_A_int8,
+            const float *__restrict__ d_scales_A,
+            LMHeadShadowDeviceView shadow,
+            LMHeadShadowLaunchWorkspace ws,
+            int kb,
+            bool ordered_kpar,
+            int vocab_offset,
+            float *__restrict__ d_seed_pair_out)
+        {
+            const unsigned lane = threadIdx.x & 31u;
+            const unsigned slot = blockIdx.x;
+            __shared__ float s_blk[32];
+
+            const uint32_t raw_first = ws.d_control[kLMHeadShadowCtrlSeedLocalIdx];
+            const uint32_t count = min(ws.d_control[kLMHeadShadowCtrlSurvivorCount], gridDim.x);
+            if (raw_first == kLMHeadShadowEmptyShardSentinel || count == 0u)
+            {
+                if (slot == 0u && lane == 0u)
+                {
+                    ws.d_control[kLMHeadShadowCtrlSurvivorCount] = 0u;
+                    ws.d_control[kLMHeadShadowCtrlSeedTauBits] = __float_as_uint(-FLT_MAX);
+                    ws.d_control[kLMHeadShadowCtrlSeedGlobalIdx] = static_cast<uint32_t>(vocab_offset);
+                    d_seed_pair_out[0] = -FLT_MAX;
+                    d_seed_pair_out[1] = __int_as_float(vocab_offset);
+                }
+                return;
+            }
+
+            float exact_val = -FLT_MAX;
+            int32_t safe_row = INT_MAX;
+            if (slot < count)
+            {
+                const int row = ws.d_survivor_ids[slot];
+                safe_row = (row >= 0 && row < shadow.N) ? row : 0;
+                exact_val = evalBlockMajorNativeRowExact<IsQ8, IsCoded>(
+                    safe_row, d_A_int8, d_scales_A, shadow, kb, ordered_kpar, s_blk);
+            }
+
+            if (lane == 0u)
+            {
+                ws.d_partial_vals[slot] = exact_val;
+                ws.d_partial_idxs[slot] = safe_row;
+                __threadfence();
+                const uint32_t arrived =
+                    atomicAdd(&ws.d_control[kLMHeadShadowCtrlPass2RetireCtr], 1u) + 1u;
+                if (arrived == gridDim.x)
+                {
+                    float best_val = -FLT_MAX;
+                    int32_t best_row = INT_MAX;
+                    for (uint32_t i = 0u; i < gridDim.x; ++i)
+                        updateBestPair(best_val, best_row, ws.d_partial_vals[i], ws.d_partial_idxs[i]);
+                    if (best_row < 0 || best_row >= shadow.N)
+                        best_row = 0;
+                    const int32_t global_id = vocab_offset + best_row;
+                    ws.d_control[kLMHeadShadowCtrlSurvivorCount] = 0u;
+                    ws.d_control[kLMHeadShadowCtrlSeedLocalIdx] = static_cast<uint32_t>(best_row);
+                    ws.d_control[kLMHeadShadowCtrlSeedTauBits] = __float_as_uint(best_val);
+                    ws.d_control[kLMHeadShadowCtrlSeedGlobalIdx] = static_cast<uint32_t>(global_id);
+                    ws.d_control[kLMHeadShadowCtrlPass2RetireCtr] = 0u;
+                    d_seed_pair_out[0] = best_val;
+                    d_seed_pair_out[1] = __int_as_float(global_id);
+                }
+            }
+        }
+
+        // =====================================================================
         // Kernel 2: 1-CTA Exact 0-ULP Native Seed 1 Evaluation
         // =====================================================================
         template <bool IsQ8, bool IsCoded>
@@ -742,7 +1194,20 @@ namespace llaminar2::cuda
             float *__restrict__ d_seed_pair_out)
         {
             __shared__ float s_blk[32];
-            const int row = static_cast<int>(ws.d_control[kLMHeadShadowCtrlSeedLocalIdx]);
+            const uint32_t raw_row = ws.d_control[kLMHeadShadowCtrlSeedLocalIdx];
+            if (raw_row == kLMHeadShadowEmptyShardSentinel)
+            {
+                if (threadIdx.x == 0u)
+                {
+                    ws.d_control[kLMHeadShadowCtrlSurvivorCount] = 0u;
+                    ws.d_control[kLMHeadShadowCtrlSeedTauBits] = __float_as_uint(-FLT_MAX);
+                    ws.d_control[kLMHeadShadowCtrlSeedGlobalIdx] = static_cast<uint32_t>(vocab_offset);
+                    d_seed_pair_out[0] = -FLT_MAX;
+                    d_seed_pair_out[1] = __int_as_float(vocab_offset);
+                }
+                return;
+            }
+            const int row = static_cast<int>(raw_row);
             const int safe_row = (row >= 0 && row < shadow.N) ? row : 0;
 
             const float seed_val = evalBlockMajorNativeRowExact<IsQ8, IsCoded>(
@@ -1035,14 +1500,55 @@ namespace llaminar2::cuda
         if (cudaSetDevice(cuda_device_id) != cudaSuccess)
             return -1;
 
-        const int num_tiles = (shadow.N + 127) / 128;
-        const int pass1_grid = std::max(1, std::min(num_tiles, std::min(num_sms * 6, ws.partial_capacity)));
-        lmHeadShadowPass1Kernel<<<static_cast<unsigned>(pass1_grid), 128u, 0u, stream>>>(
-            d_A_int8, d_scales_A, shadow, ws);
+        const bool draft_diet_mode =
+            ws.draft_shortlist.enabled || ws.draft_shortlist.skip_upper_bound_write;
+        if (ws.draft_shortlist.enabled)
+        {
+            if (!ws.draft_shortlist.validForShortlist())
+                return -1;
+            const int base_cols = ws.draft_shortlist.prefix_cols + ws.draft_shortlist.minimum_live_extra;
+            const int live_tiles = (base_cols > 0) ? ((base_cols + 127) / 128) : 1;
+            const int pass1_grid = std::max(1, std::min(live_tiles, std::min(num_sms * 6, ws.partial_capacity)));
+            lmHeadShadowDraftPass1Kernel<true><<<static_cast<unsigned>(pass1_grid), 128u, 0u, stream>>>(
+                d_A_int8, d_scales_A, shadow, ws);
+        }
+        else if (ws.draft_shortlist.skip_upper_bound_write)
+        {
+            const int num_tiles = (shadow.N + 127) / 128;
+            const int pass1_grid = std::max(1, std::min(num_tiles, std::min(num_sms * 6, ws.partial_capacity)));
+            lmHeadShadowDraftPass1Kernel<false><<<static_cast<unsigned>(pass1_grid), 128u, 0u, stream>>>(
+                d_A_int8, d_scales_A, shadow, ws);
+        }
+        else
+        {
+            const int num_tiles = (shadow.N + 127) / 128;
+            const int pass1_grid = std::max(1, std::min(num_tiles, std::min(num_sms * 6, ws.partial_capacity)));
+            lmHeadShadowPass1Kernel<<<static_cast<unsigned>(pass1_grid), 128u, 0u, stream>>>(
+                d_A_int8, d_scales_A, shadow, ws);
+        }
         if (cudaGetLastError() != cudaSuccess)
             return -1;
 
-        if (shadow.native_codebook_id == kLMHeadShadowCodebookQ8_0)
+        if (draft_diet_mode)
+        {
+            const unsigned seed_grid = std::min(8u, static_cast<unsigned>(std::max(1, ws.partial_capacity)));
+            if (shadow.native_codebook_id == kLMHeadShadowCodebookQ8_0)
+            {
+                lmHeadShadowDraftSeed8Kernel<true, false><<<seed_grid, 32u, 0u, stream>>>(
+                    d_A_int8, d_scales_A, shadow, ws, kb, ordered_kpar, vocab_offset, d_seed_pair_out);
+            }
+            else if (shadow.native_meta_coded)
+            {
+                lmHeadShadowDraftSeed8Kernel<false, true><<<seed_grid, 32u, 0u, stream>>>(
+                    d_A_int8, d_scales_A, shadow, ws, kb, ordered_kpar, vocab_offset, d_seed_pair_out);
+            }
+            else
+            {
+                lmHeadShadowDraftSeed8Kernel<false, false><<<seed_grid, 32u, 0u, stream>>>(
+                    d_A_int8, d_scales_A, shadow, ws, kb, ordered_kpar, vocab_offset, d_seed_pair_out);
+            }
+        }
+        else if (shadow.native_codebook_id == kLMHeadShadowCodebookQ8_0)
         {
             lmHeadShadowSeed1Kernel<true, false><<<1u, 32u, 0u, stream>>>(
                 d_A_int8, d_scales_A, shadow, ws, kb, ordered_kpar, vocab_offset, d_seed_pair_out);

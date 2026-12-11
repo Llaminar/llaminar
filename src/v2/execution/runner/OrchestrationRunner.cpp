@@ -276,15 +276,24 @@ namespace llaminar2
         // runtime owner to seal and must leave the model reusable by its owner.
         const auto& original_loader=model_ctx_->concreteLoader();
         original_loader.requireSharedPredictorSource(config_.shared_predictor,
-            original_loader.predictorMaterialization());
+            original_loader.predictorMaterialization(),
+            original_loader.predictorRepackQ4_0());
         if(config_.shared_predictor){
             // Automatic intent is resolved by the SAME metadata-only startup
             // authority used during planning, against this retained source inventory.
             auto predictor_request=config_;
             resolveMTPStartupPolicy(predictor_request,ModelMemoryProfile::fromLoader(original_loader));
+            const bool requested_predictor_active = retainsMTPGraphCapacity(predictor_request.mtp);
+            const bool requested_predictor_repack_q4_0 =
+                requested_predictor_active &&
+                resolveEffectiveMTPDraftDiet(
+                    predictor_request.mtp_draft_diet,
+                    mtpDraftDietPredictorExecutesOnCUDA(predictor_request))
+                    .repack_predictor_q4_0;
             original_loader.requireSharedPredictorSource(config_.shared_predictor,
-                retainsMTPGraphCapacity(predictor_request.mtp)?SharedPredictorMaterialization::Active:
-                    SharedPredictorMaterialization::Inactive);
+                requested_predictor_active ? SharedPredictorMaterialization::Active :
+                    SharedPredictorMaterialization::Inactive,
+                requested_predictor_repack_q4_0);
             // Carry the canonical startup result forward; later planning applies
             // the same idempotent resolver instead of reconstructing another policy.
             config_=std::move(predictor_request);
@@ -2000,6 +2009,12 @@ namespace llaminar2
         weight_config.shared_predictor = config_.shared_predictor;
         weight_config.predictor_materialization = retainsMTPGraphCapacity(config_.mtp)
             ? SharedPredictorMaterialization::Active : SharedPredictorMaterialization::Inactive;
+        weight_config.predictor_repack_q4_0 =
+            retainsMTPGraphCapacity(config_.mtp) &&
+            resolveEffectiveMTPDraftDiet(
+                config_.mtp_draft_diet,
+                mtpDraftDietPredictorExecutesOnCUDA(config_))
+                .repack_predictor_q4_0;
 
         /*
          * A process-resident parity campaign may retain the immutable model and
@@ -2019,7 +2034,8 @@ namespace llaminar2
 
             try {
                 model_ctx_->concreteLoader().requireSharedPredictorSource(config_.shared_predictor,
-                    weight_config.predictor_materialization);
+                    weight_config.predictor_materialization,
+                    weight_config.predictor_repack_q4_0);
             } catch(const std::invalid_argument& error) {
                 return setError(error.what());
             }
@@ -3680,6 +3696,7 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto mdo_config = RankOrchestrator::Config::fromPlan(plan_);
+        mdo_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =
@@ -3784,6 +3801,7 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto mdo_config = RankOrchestrator::Config::fromPlan(plan_);
+        mdo_config.mtp_draft_diet = config_.mtp_draft_diet;
         mdo_config.original_pipeline_mpi_ctx = mpi_ctx_;
         if (retained_prepared_weight_plan_validated_)
         {
@@ -3897,6 +3915,7 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto runner_config = InferenceRunnerConfig::fromPlan(plan_);
+        runner_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =

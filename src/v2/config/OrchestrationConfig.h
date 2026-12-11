@@ -36,6 +36,7 @@
 #include "execution/config/RuntimeConfig.h" // For FusedAttentionBackend
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "execution/moe/MoERoutedExpertStartupSeedingConfig.h"
+#include "execution/mtp/MTPDraftDietConfig.h"
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include <string>
 #include <vector>
@@ -528,6 +529,8 @@ namespace llaminar2
             .sidecar_dense_policy = MTPSidecarDensePolicy::Automatic,
             .terminal_head_policy = MTPTerminalHeadPolicy::Automatic,
             .depth_policy = {.mode = MTPDepthPolicyMode::Dynamic}};
+        /// Optional Track 77 Diet MTP Drafting policy (decoupled from RuntimeConfig.h).
+        std::optional<MTPDraftDietConfig> mtp_draft_diet;
 
         // =========================================================================
         // Weight Sharding
@@ -586,6 +589,17 @@ namespace llaminar2
          */
         static OrchestrationConfig defaults();
     };
+
+    /**
+     * @brief Determine whether the MTP predictor (`blk.48`) executes exclusively on CUDA devices.
+     *
+     * Used by Track 77 `MTPDraftDietMode::Auto` to enable routed-only `blk.48 Q4_0` repacking
+     * (`ShardHomA1`, `W = 0`, `-1.172 GiB/GPU`) automatically on CUDA-hosted predictors (`2x3090`,
+     * `TieredOverlay` with CUDA `continuation_domain`) while keeping ROCm-hosted predictors on
+     * native `Q8_0` in `Auto` until `ROCmGroupedVerifierHCFFN` installs a specialized `Q4_0` shard.
+     */
+    [[nodiscard]] bool mtpDraftDietPredictorExecutesOnCUDA(
+        const OrchestrationConfig &config) noexcept;
 
     /**
      * @brief Validate the routed-expert placement portion of a configuration.

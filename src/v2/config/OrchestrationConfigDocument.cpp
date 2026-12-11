@@ -72,6 +72,8 @@ namespace
     ENUM(PrefixCacheMoEPolicy, VALUE(Disabled), VALUE(PlacementFingerprint), VALUE(InvalidateOnRebalance))
     ENUM(MTPVerifyMode, VALUE(Greedy), VALUE(SpeculativeSampling))
     ENUM(MTPActivationPolicy, VALUE(Automatic), VALUE(Enabled), VALUE(Disabled))
+    ENUM(MTPDraftDietMode, VALUE(Full), VALUE(Auto), VALUE(Custom))
+    ENUM(MTPDraftHeadMode, VALUE(NativeFull), VALUE(UnrefinedQ4Shadow), VALUE(ShortlistQ4Shadow))
     ENUM(MTPDepthPolicyMode, VALUE(Fixed), VALUE(Observe), VALUE(Dynamic))
     ENUM(MTPDepthPolicyBackend, VALUE(Any), VALUE(CPU), VALUE(CUDA), VALUE(ROCm))
     ENUM(MTPDepthPolicyModelClass, VALUE(Any), VALUE(Dense), VALUE(MoE))
@@ -186,6 +188,10 @@ namespace
     X(require_terminal_hidden_for_full_hit) X(depth_policy)
     RECORD(MTPRuntimeConfig, enabled, MEMBERS)
 #undef MEMBERS
+#define MEMBERS(X) X(head_mode) X(repack_predictor_q4_0) X(predictor_top_k) \
+    X(shortlist_size) X(include_prompt_tokens)
+    RECORD(MTPDraftDietConfig, mode, MEMBERS)
+#undef MEMBERS
 #define MEMBERS(X) X(scope) X(backend) X(participants) X(world_ranks) X(owner_rank) \
     X(routed_compute_policy) X(routed_phase_policy) X(routed_decode_assignment_policy) \
     X(routed_prefill_assignment_policy) X(weights)
@@ -245,7 +251,7 @@ namespace
     X(max_cpu_memory_mb) X(moe_shared_experts_gpu) X(moe_sparse_experts_cpu) X(routed_expert_compute_policy) \
     X(routed_expert_owner_order) X(moe_hot_expert_cache) X(moe_routed_prefill) X(moe_rebalance) \
     X(moe_startup_seeding) X(moe_routed_expert_plan) X(activation_precision) X(kv_cache_precision) X(tp_allreduce_precision_override) \
-    X(prefix_cache) X(ngram_table_policy) X(mtp_activation_policy) X(mtp) X(shard_weights) X(disable_weight_sharding) X(heterogeneous_mode) \
+    X(prefix_cache) X(ngram_table_policy) X(mtp_activation_policy) X(mtp) X(mtp_draft_diet) X(shard_weights) X(disable_weight_sharding) X(heterogeneous_mode) \
     X(cpu_compute_fraction) X(disable_gpu_tp) X(disable_cpu_tp) X(min_layers_per_domain)
     RECORD(OrchestrationConfig, planning_mode, MEMBERS)
 #undef MEMBERS
@@ -301,6 +307,11 @@ namespace
             if constexpr (std::same_as<T, std::optional<MoERoutedExpertStartupSeedingConfig>>)
                 if (path == "$.configuration" && json.is_object() &&
                     !json.contains(name) && std::string_view(name) == "moe_startup_seeding")
+                { value.reset(); return; }
+            // Older v13 documents have no authored Track 77 draft-diet override.
+            if constexpr (std::same_as<T, std::optional<MTPDraftDietConfig>>)
+                if (path == "$.configuration" && json.is_object() &&
+                    !json.contains(name) && std::string_view(name) == "mtp_draft_diet")
                 { value.reset(); return; }
             if (!json.is_object() || !json.contains(name)) invalid(field_path, "missing field");
             value = decode<T>(json.at(name), field_path);

@@ -49,6 +49,12 @@ namespace llaminar2
     /** @brief Safety headroom retained above shadow BOM before admitting CertifiedQ4_0L2Opt (64 MiB). */
     inline constexpr std::size_t kLMHeadShadowSafetyMarginBytes = 64ull * 1024ull * 1024ull;
 
+    /** @brief Workspace buffer name and fixed capacity for Track 77 Lever B draft LMHead shortlist. */
+    inline constexpr const char *kLMHeadDraftShortlistBufferName = "lm_head_draft_shortlist";
+    inline constexpr int kLMHeadDraftShortlistMaxExtraCols = 4096;
+    /** @brief Sentinel written into kLMHeadShadowCtrlSeedLocalIdx when a shortlisted shard has 0 live columns. */
+    inline constexpr std::uint32_t kLMHeadShadowEmptyShardSentinel = 0xFFFFFFFFu;
+
     /** @brief Device-owned control block indices in `GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL` (`[16]` uint32). */
     enum LMHeadShadowControlSlot : int
     {
@@ -279,6 +285,23 @@ namespace llaminar2
         return v;
     }
 
+    /** @brief Optional Track 77 Lever A / Lever B draft-only LMHead screening parameters. */
+    struct LMHeadDraftShortlistView
+    {
+        bool enabled = false;                 ///< True for Lever B shortlisted draft screen.
+        bool skip_upper_bound_write = false;  ///< True for Lever A/B unrefined draft-only screen (skips anorm/radii/d_ub).
+        int prefix_cols = 0;                  ///< Contiguous [0, prefix_cols) local columns on this shard.
+        int minimum_live_extra = 0;           ///< Guaranteed offline special-token local columns >= prefix_cols.
+        int extra_capacity = 0;               ///< Max capacity of extra local columns in d_shortlist_buf[1..extra_capacity].
+        const std::int32_t *d_shortlist_buf = nullptr; ///< Device [1 + extra_capacity]: [0]=live_count, [1..]=local_cols.
+
+        [[nodiscard]] constexpr bool validForShortlist() const noexcept
+        {
+            return enabled && prefix_cols >= 0 && minimum_live_extra >= 0 &&
+                   extra_capacity > 0 && d_shortlist_buf != nullptr;
+        }
+    };
+
     /** @brief Pre-bound workspace pointers passed to both ROCm and CUDA shadow screen launches. */
     struct LMHeadShadowLaunchWorkspace
     {
@@ -290,6 +313,7 @@ namespace llaminar2
         float *d_partial_vals = nullptr;          ///< `[partial_capacity]` admitted argmax partial vals.
         std::int32_t *d_partial_idxs = nullptr;   ///< `[partial_capacity]` admitted argmax partial idxs.
         int partial_capacity = 0;
+        LMHeadDraftShortlistView draft_shortlist{}; ///< Optional Track 77 draft-only screening mode.
 
         [[nodiscard]] constexpr bool valid() const noexcept
         {
@@ -310,6 +334,7 @@ namespace llaminar2
         std::size_t ub_bytes = 0;
         std::size_t survivor_ids_bytes = 0;
         std::size_t control_bytes = 0;
+        std::size_t draft_shortlist_bytes = 0;
     };
 
     [[nodiscard]] constexpr LMHeadShadowWorkspaceBytes computeLMHeadShadowWorkspaceBytes(int N) noexcept
@@ -319,6 +344,8 @@ namespace llaminar2
             .ub_bytes = n_sz * sizeof(float),
             .survivor_ids_bytes = n_sz * sizeof(std::int32_t),
             .control_bytes = static_cast<std::size_t>(kLMHeadShadowControlUint32Count) * sizeof(std::uint32_t),
+            .draft_shortlist_bytes = alignUp256(
+                static_cast<std::size_t>(kLMHeadDraftShortlistMaxExtraCols + 1) * sizeof(std::int32_t)),
         };
     }
 

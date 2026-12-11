@@ -17569,6 +17569,19 @@ add_v2_test(V2_Unit_MTPRejectionSampler
     MPI_PROCS 1
 )
 
+# Test: Track 77 Diet MTP Drafting (config/CLI/YAML/v13, byte ledger, Q8->Q4 repack, shortlist, 0-ULP replay)
+add_executable(v2_test_mtp_draft_diet unit/mtp/Test__MTPDraftDiet.cpp)
+target_link_libraries(v2_test_mtp_draft_diet llaminar2_core GTest::gtest GTest::gmock GTest::gtest_main)
+target_include_directories(v2_test_mtp_draft_diet PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+add_v2_test(V2_Unit_MTPDraftDiet
+    COMMAND $<TARGET_FILE:v2_test_mtp_draft_diet>
+    LABELS "V2;Unit;MTP;SpecDecode;DietDraft;DeviceFree;ProductionTestPreflight"
+    MPI_PROCS 1
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_MTPDraftDiet)
+
 # Test: vLLM-style MTP spec-decode transaction metadata
 add_executable(v2_test_mtp_spec_decode_transaction unit/mtp/Test__MTPSpecDecodeTransaction.cpp)
 target_link_libraries(v2_test_mtp_spec_decode_transaction llaminar2_core GTest::gtest GTest::gmock GTest::gtest_main)

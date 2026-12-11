@@ -123,7 +123,21 @@ namespace llaminar2
         // avoiding any requirement for peers to mount the launcher's model path.
         std::optional<PlanningModelSource> source;
         const auto metadata = exchangePlanningModelMetadata(mpi, [&] {
-            source.emplace(shared.model_path, shared.shared_predictor);
+            bool observed_cuda = false;
+            for (const auto &rank_inv : inventory.ranks)
+            {
+                for (const auto &gpu : rank_inv.gpus)
+                {
+                    if (gpu.type == DeviceType::CUDA)
+                        observed_cuda = true;
+                }
+            }
+            const bool cuda_allowed =
+                AutomaticOrchestrationRequest(shared.automatic_planning).allows(DeviceType::CUDA);
+            const bool predictor_repack_q4_0 =
+                resolveEffectiveMTPDraftDiet(shared.mtp_draft_diet, observed_cuda && cuda_allowed)
+                    .repack_predictor_q4_0;
+            source.emplace(shared.model_path, shared.shared_predictor, predictor_repack_q4_0);
             // Root authenticates learned weights before any hardware samples,
             // BOM search or rank selection. This fallible work stays inside the
             // metadata publication transaction so every discovery rank rejects

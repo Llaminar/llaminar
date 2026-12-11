@@ -3232,6 +3232,7 @@ namespace llaminar2
             input.argmax_partial_values_device = static_cast<float *>(argmax_partial_vals_dev_);
             input.argmax_partial_indices_device = static_cast<int32_t *>(argmax_partial_idxs_dev_);
             input.argmax_partial_capacity = argmax_partial_capacity_;
+            input.draft_shortlist_min_extra = computeMTPDraftShortlistMinimumLiveExtra();
         }
 
         const uint64_t current_moe_placement_epoch = moePlacementEpoch();

@@ -1345,6 +1345,7 @@ namespace llaminar2
                                                  runner_config.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
                                                  runner_config.ngram_replicated_ple_cohort = replicated_ple_cohort_;
                                                  runner_config.mtp = config_.mtp;
+                                                 runner_config.mtp_draft_diet = config_.mtp_draft_diet;
                                                  runner_config.routed_expert_compute_policy = config_.routed_expert_compute_policy;
                                                  runner_config.routed_expert_owner_order = config_.routed_expert_owner_order;
                                                  runner_config.moe_hot_expert_cache = config_.moe_hot_expert_cache;
@@ -1767,6 +1768,7 @@ namespace llaminar2
             runner_config.retained_host_services = child_config.retained_host_services;
             runner_config.lm_head_shadow_screen_policy = child_config.lm_head_shadow_screen_policy;
             runner_config.mtp = child_config.mtp;
+            runner_config.mtp_draft_diet = child_config.mtp_draft_diet;
             runner_config.routed_expert_compute_policy = child_config.routed_expert_compute_policy;
             runner_config.routed_expert_owner_order = child_config.routed_expert_owner_order;
             runner_config.moe_hot_expert_cache = child_config.moe_hot_expert_cache;

@@ -60,6 +60,8 @@ namespace llaminar2
         std::shared_ptr<const WorkspaceBufferLease> lease;
         uint32_t *shadow_control_device = nullptr;
         std::shared_ptr<const WorkspaceBufferLease> shadow_control_lease;
+        int32_t *draft_shortlist_device = nullptr;
+        std::shared_ptr<const WorkspaceBufferLease> draft_shortlist_lease;
         LMHeadShadowDeviceView shadow_view{};
         bool shadow_ready = false;
     };
@@ -197,22 +199,28 @@ namespace llaminar2
                 !bound_workspace_->hasBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_SURVIVOR_IDS) ||
                 bound_workspace_->getBufferSize(GemmWorkspaceBuffers::LM_HEAD_SHADOW_SURVIVOR_IDS) < ws_bytes.survivor_ids_bytes ||
                 !bound_workspace_->hasBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL) ||
-                bound_workspace_->getBufferSize(GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL) < ws_bytes.control_bytes)
+                bound_workspace_->getBufferSize(GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL) < ws_bytes.control_bytes ||
+                !bound_workspace_->hasBuffer(kLMHeadDraftShortlistBufferName) ||
+                bound_workspace_->getBufferSize(kLMHeadDraftShortlistBufferName) < ws_bytes.draft_shortlist_bytes)
             {
-                LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Bound workspace missing admitted Track 70 shadow buffers (vocab="
+                LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Bound workspace missing admitted Track 70/77 shadow buffers (vocab="
                           << params_.vocab_size << ")");
                 return false;
             }
 
             auto *shadow_ctrl = static_cast<uint32_t *>(
                 bound_workspace_->getBuffer(GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL));
-            if (!shadow_ctrl)
+            auto *draft_shortlist_ptr = static_cast<int32_t *>(
+                bound_workspace_->getBuffer(kLMHeadDraftShortlistBufferName));
+            if (!shadow_ctrl || !draft_shortlist_ptr)
             {
-                LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Null Track 70 shadow control pointer");
+                LOG_ERROR("[LMHeadStage::prepareGraphLaunch] Null Track 70/77 shadow control or shortlist pointer");
                 return false;
             }
             auto shadow_lease = bound_workspace_->retainBuffer(
                 GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL, 0, ws_bytes.control_bytes);
+            auto draft_shortlist_lease = bound_workspace_->retainBuffer(
+                kLMHeadDraftShortlistBufferName, 0, ws_bytes.draft_shortlist_bytes);
             const std::vector<std::byte> ctrl_zeros(ws_bytes.control_bytes, std::byte{0});
             TransferEngine::instance().initializeWorkspaceMetadata(*shadow_lease, ctrl_zeros, effective_stream);
 
@@ -226,6 +234,8 @@ namespace llaminar2
 
             state->shadow_control_device = shadow_ctrl;
             state->shadow_control_lease = std::move(shadow_lease);
+            state->draft_shortlist_device = draft_shortlist_ptr;
+            state->draft_shortlist_lease = std::move(draft_shortlist_lease);
             state->shadow_view = *shadow_view;
             state->shadow_ready = true;
         }
@@ -267,10 +277,13 @@ namespace llaminar2
         mix(static_cast<uint64_t>(fused.shadow_phase));
         mix(static_cast<uint64_t>(fused.shadow_seed_participants));
         mix(static_cast<uint64_t>(fused.shadow_gather_offset_floats));
+        mix(static_cast<uint64_t>(fused.draft_shortlist_prefix_cols));
+        mix(static_cast<uint64_t>(fused.draft_shortlist_min_extra));
         if (fused_completion_state_ && fused_completion_state_->shadow_ready)
         {
             mix(reinterpret_cast<std::uintptr_t>(fused_completion_state_->shadow_view.shadow_q4_qs));
             mix(reinterpret_cast<std::uintptr_t>(fused_completion_state_->shadow_control_device));
+            mix(reinterpret_cast<std::uintptr_t>(fused_completion_state_->draft_shortlist_device));
         }
         return signature ? signature : 1ULL;
     }
@@ -534,6 +547,19 @@ namespace llaminar2
                 shadow_ws.d_partial_vals = fused.argmax_partial_values_device;
                 shadow_ws.d_partial_idxs = fused.argmax_partial_indices_device;
                 shadow_ws.partial_capacity = fused.argmax_partial_capacity;
+                if (fused.shadow_phase == ShadowScreenPhase::DraftScreenAndSeedUnrefined)
+                {
+                    shadow_ws.draft_shortlist.skip_upper_bound_write = true;
+                }
+                else if (fused.shadow_phase == ShadowScreenPhase::DraftShortlistScreenAndSeed)
+                {
+                    shadow_ws.draft_shortlist.enabled = true;
+                    shadow_ws.draft_shortlist.skip_upper_bound_write = true;
+                    shadow_ws.draft_shortlist.prefix_cols = fused.draft_shortlist_prefix_cols;
+                    shadow_ws.draft_shortlist.minimum_live_extra = fused.draft_shortlist_min_extra;
+                    shadow_ws.draft_shortlist.extra_capacity = kLMHeadDraftShortlistMaxExtraCols;
+                    shadow_ws.draft_shortlist.d_shortlist_buf = fused_completion_state_->draft_shortlist_device;
+                }
                 if (!shadow_ws.valid())
                 {
                     LOG_ERROR("[LMHeadStage] Incomplete Track 70 shadow workspace pointers");
@@ -542,7 +568,9 @@ namespace llaminar2
 
                 const auto &shadow_view = fused_completion_state_->shadow_view;
                 if (fused.shadow_phase == ShadowScreenPhase::ScreenAndSeed ||
-                    fused.shadow_phase == ShadowScreenPhase::SingleStageFull)
+                    fused.shadow_phase == ShadowScreenPhase::SingleStageFull ||
+                    fused.shadow_phase == ShadowScreenPhase::DraftScreenAndSeedUnrefined ||
+                    fused.shadow_phase == ShadowScreenPhase::DraftShortlistScreenAndSeed)
                 {
                     const auto st = provider->launchLMHeadShadowScreenAndSeed(
                         hidden_states,
@@ -557,7 +585,7 @@ namespace llaminar2
                         bound_workspace_);
                     if (st != LMHeadShadowLaunchStatus::Launched)
                     {
-                        LOG_ERROR("[LMHeadStage] Track 70 ScreenAndSeed launch failed (status="
+                        LOG_ERROR("[LMHeadStage] Track 70/77 ScreenAndSeed launch failed (status="
                                   << static_cast<int>(st) << ")");
                         return false;
                     }
@@ -600,7 +628,11 @@ namespace llaminar2
                         ? "screen_and_seed"
                         : ((fused.shadow_phase == ShadowScreenPhase::CompactAndRefine)
                                ? "compact_and_refine"
-                               : "single_stage_full");
+                               : ((fused.shadow_phase == ShadowScreenPhase::DraftScreenAndSeedUnrefined)
+                                      ? "draft_unrefined_q4"
+                                      : ((fused.shadow_phase == ShadowScreenPhase::DraftShortlistScreenAndSeed)
+                                             ? "draft_shortlist_q4"
+                                             : "single_stage_full")));
                 PerfStatsCollector::addCounter(
                     "lm_head",
                     "lm_head_shadow_screen_m1",
@@ -1102,6 +1134,13 @@ namespace llaminar2
                 reqs.buffers.emplace_back(
                     GemmWorkspaceBuffers::LM_HEAD_SHADOW_CONTROL,
                     ws_bytes.control_bytes,
+                    256,
+                    true,
+                    WorkspaceExecutionRegime::Any,
+                    WorkspaceContentLifetime::SerialGraphFamily);
+                reqs.buffers.emplace_back(
+                    kLMHeadDraftShortlistBufferName,
+                    ws_bytes.draft_shortlist_bytes,
                     256,
                     true,
                     WorkspaceExecutionRegime::Any,

@@ -1605,6 +1605,10 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] Invalid prefill chunk schedule input");
             return false;
         }
+        {
+            const bool fresh_request = state_.positions.empty() || state_.positions.front() == 0;
+            recordMTPDraftShortlistPromptTokens(tokens, seq_len, fresh_request);
+        }
         if (!supportsPrefillChunkSchedule(seq_len))
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Prefill chunk schedule is not supported for current runner state");

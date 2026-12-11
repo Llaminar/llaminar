@@ -337,7 +337,11 @@ namespace llaminar2
                     [&](const LMHeadShadowAdmissionRequest &req,
                         const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &budgets)
                         -> std::optional<std::vector<MoEOverlayBoundPhysicalMemoryBudget>> {
-                    if (!lmHeadShadowShouldPreReserveAheadOfOverlayExperts(req, fallback_allocators))
+                    const bool allow_q6k_for_draft_diet =
+                        retainsMTPGraphCapacity(config_.mtp) &&
+                        resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).usesQ4ShadowDraftHead();
+                    if (!lmHeadShadowShouldPreReserveAheadOfOverlayExperts(
+                            req, fallback_allocators, allow_q6k_for_draft_diet))
                         return std::nullopt;
                     PhysicalMemoryPlanBuilder base_builder;
                     for (const auto &b : budgets)

@@ -48,10 +48,12 @@ namespace llaminar2
         /** @brief Track 70 Certified Q4_0_L2opt shadow screen execution phase for M=1 greedy shard argmax. */
         enum class ShadowScreenPhase : std::uint8_t
         {
-            Disabled = 0,         ///< Standard 1-pass fused/general shard-local argmax.
-            SingleStageFull = 1,  ///< TP==1 single-stage: Phase A (Screen+Seed) immediately followed by Phase B (Compact+Refine).
-            ScreenAndSeed = 2,    ///< TP>1 Phase A: Q4_0_L2opt Pass 1 ub + Seed1 exact pair -> pairs_output[0..1].
-            CompactAndRefine = 3, ///< TP>1 Phase B: Compact(ub >= max_r tau_r) + Row-Major Native Pass 2 (0-ULP) -> pairs_output[0..1].
+            Disabled = 0,                    ///< Standard 1-pass fused/general shard-local argmax.
+            SingleStageFull = 1,             ///< TP==1 single-stage: Phase A (Screen+Seed) immediately followed by Phase B (Compact+Refine).
+            ScreenAndSeed = 2,               ///< TP>1 Phase A: Q4_0_L2opt Pass 1 ub + Seed1 exact pair -> pairs_output[0..1].
+            CompactAndRefine = 3,            ///< TP>1 Phase B: Compact(ub >= max_r tau_r) + Row-Major Native Pass 2 (0-ULP) -> pairs_output[0..1].
+            DraftScreenAndSeedUnrefined = 4, ///< Track 77 Lever A: unrefined Q4_0_L2opt draft screen + 1-row native Seed1 (skips Phase B & extra AllGather).
+            DraftShortlistScreenAndSeed = 5, ///< Track 77 Lever B: 32K+special+prompt-active shortlisted Q4_0_L2opt draft screen + 1-row native Seed1.
         };
 
         /**
@@ -72,9 +74,11 @@ namespace llaminar2
             int32_t *argmax_partial_indices_device = nullptr;///< Admitted device partial-index scratch.
             int argmax_partial_capacity = 0;                 ///< Capacity in entries of the partial scratch arrays.
             BufferId pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED;
-            ShadowScreenPhase shadow_phase = ShadowScreenPhase::Disabled; ///< Track 70 two-phase shadow screen selector.
+            ShadowScreenPhase shadow_phase = ShadowScreenPhase::Disabled; ///< Track 70/77 shadow screen selector.
             int shadow_seed_participants = 1;                ///< TP participant count gathered before CompactAndRefine.
             int shadow_gather_offset_floats = 0;             ///< FP32 offset in pairs_output where gathered seed pairs start.
+            int draft_shortlist_prefix_cols = 0;             ///< Track 77 Lever B contiguous [0, prefix_cols) local rows.
+            int draft_shortlist_min_extra = 0;               ///< Track 77 Lever B guaranteed offline special rows >= prefix_cols.
         };
 
         /**

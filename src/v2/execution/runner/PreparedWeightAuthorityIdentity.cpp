@@ -251,6 +251,10 @@ namespace llaminar2
                 out << ";startup_seeding=disabled";
             }
         }
+        out << ';'
+            << formatMTPDraftDietWeightIdentity(
+                   config.mtp_draft_diet,
+                   mtpDraftDietPredictorExecutesOnCUDA(config));
 
         const auto graph_candidates =
             segmentedPrefillGraphRowCandidates(

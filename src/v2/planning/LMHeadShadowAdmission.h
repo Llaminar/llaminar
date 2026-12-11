@@ -105,13 +105,17 @@ namespace llaminar2
      */
     [[nodiscard]] inline bool lmHeadShadowShouldPreReserveAheadOfOverlayExperts(
         const LMHeadShadowAdmissionRequest &request,
-        std::span<const PhysicalMemoryAllocatorIdentity> fallback_allocators) noexcept
+        std::span<const PhysicalMemoryAllocatorIdentity> fallback_allocators,
+        bool allow_q6k_for_draft_diet = false) noexcept
     {
         if (!lmHeadShadowParticipantsExcludeAllocators(request, fallback_allocators))
             return false;
         for (const auto &p : request.participants)
         {
-            if (p.native_codebook_id != kLMHeadShadowCodebookQ8_0)
+            const bool eligible_cb =
+                (p.native_codebook_id == kLMHeadShadowCodebookQ8_0) ||
+                (allow_q6k_for_draft_diet && p.native_codebook_id == kLMHeadShadowCodebookQ6_K);
+            if (!eligible_cb)
                 return false;
         }
         return true;
@@ -209,7 +213,8 @@ namespace llaminar2
             }
             const auto ws = computeLMHeadShadowWorkspaceBytes(vocab_local);
             const std::size_t ws_bytes =
-                alignUp256(ws.ub_bytes) + alignUp256(ws.survivor_ids_bytes) + alignUp256(ws.control_bytes);
+                alignUp256(ws.ub_bytes) + alignUp256(ws.survivor_ids_bytes) +
+                alignUp256(ws.control_bytes) + alignUp256(ws.draft_shortlist_bytes);
 
             req.participants.push_back(LMHeadShadowParticipantCharge{
                 .resource = cfg.deviceResource(),

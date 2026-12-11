@@ -1920,8 +1920,11 @@ namespace llaminar2
             else if (source_plan->placementLayerCapacity(config_.n_layers) < requested_layers)
                 throw std::invalid_argument("Qwen35 MoE child runtime exceeds its stage placement manifest");
         }
+        const int runtime_top_k = identity.role == MoERuntimeTableRole::MTPDepth
+            ? resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).effectivePredictorTopK(config_.moe.top_k)
+            : config_.moe.top_k;
         DeviceMoERuntimeTable::Config result{.device_id = device, .num_layers = table_layers,
-            .num_experts = config_.moe.num_experts, .top_k = config_.moe.top_k,
+            .num_experts = config_.moe.num_experts, .top_k = runtime_top_k,
             .mirror_to_device = true, .first_model_layer = config_.pp_layer_offset};
         if (intermediateShardArena())
         {
@@ -2642,12 +2645,15 @@ namespace llaminar2
                !owner->router_q8_publication->requireOriginalM1Consumer(buffers.normalized,config_.d_model))
                 throw std::invalid_argument("QFN hidden Q8 reuse requires original quantized fully-active ordinary M1 rows");
         }
+        const int effective_top_k = mtp
+            ? resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).effectivePredictorTopK(config_.moe.top_k)
+            : config_.moe.top_k;
         auto *indices = buffers.get(buffers.idFor(BufferId::MOE_EXPERT_INDICES));
         auto *weights = buffers.get(buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS));
         MoERoutingStage::Params route;
         route.device_id = device; route.input = buffers.normalized; route.gate_weights = layer.moe_gate;
         route.seq_len = rows; route.d_model = config_.d_model; route.layer_idx = layer_idx;
-        route.num_experts = config_.moe.num_experts; route.top_k = config_.moe.top_k;
+        route.num_experts = config_.moe.num_experts; route.top_k = effective_top_k;
         route.norm_topk_prob = config_.moe.norm_topk_prob;
         route.output_indices = indices; route.output_weights = weights;
         route.moe_runtime_table = runtime; route.routed_pipeline_kernel_owner = owner;
@@ -2673,7 +2679,7 @@ namespace llaminar2
         graph.addDependency(router, norm);
         MoEIntermediateShardPipelineParams local;
         local.family = declaration->family(); local.runtime = runtime; local.kernel_owner = owner;
-        local.rows = rows; local.top_k = config_.moe.top_k; local.phase = phase;
+        local.rows = rows; local.top_k = effective_top_k; local.phase = phase;
         local.row_mode = grouped ? MoEIntermediateShardRowMode::Grouped : MoEIntermediateShardRowMode::Decode;
         local.verifier_kernel_policy=route.verifier_kernel_policy;
         // These independent diagnostic policies select only the original ROCm
@@ -3003,6 +3009,9 @@ namespace llaminar2
         TensorBase *moe_output = buffers.get(buffers.idFor(BufferId::MOE_COMBINED_OUTPUT));
         TensorBase *shared_output = buffers.get(buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT));
 
+        const int effective_top_k = mtp
+            ? resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).effectivePredictorTopK(config_.moe.top_k)
+            : config_.moe.top_k;
         MoERoutingStage::Params route_params;
         route_params.device_id = device;
         route_params.input = buffers.normalized;
@@ -3011,7 +3020,7 @@ namespace llaminar2
         route_params.d_model = config_.d_model;
         route_params.layer_idx = layer_idx;
         route_params.num_experts = config_.moe.num_experts;
-        route_params.top_k = config_.moe.top_k;
+        route_params.top_k = effective_top_k;
         route_params.norm_topk_prob = config_.moe.norm_topk_prob;
         route_params.output_indices = indices;
         route_params.output_weights = weights;
@@ -3072,7 +3081,7 @@ namespace llaminar2
         expert_params.seq_len = rows;
         expert_params.d_model = config_.d_model;
         expert_params.num_experts = config_.moe.num_experts;
-        expert_params.top_k = config_.moe.top_k;
+        expert_params.top_k = effective_top_k;
         expert_params.routed_pipeline_kernel_owner = routed_kernel_owner;
         expert_params.cpu_router_q8_input_publication =
             CPURouterQ8InputPublicationPolicy::RequireRouterStage;

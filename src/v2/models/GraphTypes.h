@@ -22,6 +22,7 @@
  */
 
 #pragma once
+#include "../execution/mtp/MTPDraftDietConfig.h"
 #include "../execution/mtp/MTPShiftedCacheOrigin.h"
 #include "../execution/mtp/MTPSidecarCaptureLayout.h"
 #include "../execution/local_execution/graph/ForwardGraphSubmissionIntent.h"
@@ -305,6 +306,8 @@ namespace llaminar2
 
         /// Multi-token prediction feature gates and verification mode.
         MTPRuntimeConfig mtp;
+        /// Optional Track 77 Diet MTP Drafting policy (decoupled from RuntimeConfig.h).
+        std::optional<MTPDraftDietConfig> mtp_draft_diet;
 
         /**
          * @brief Resolve the participant-local MTP terminal-logits ownership.
@@ -1282,6 +1285,8 @@ namespace llaminar2
         float *argmax_partial_values_device = nullptr;
         int32_t *argmax_partial_indices_device = nullptr;
         int argmax_partial_capacity = 0;
+        /** Track 77 Lever B: guaranteed offline special-token rows on this shard outside prefix_cols. */
+        int draft_shortlist_min_extra = 0;
         /** Original construction purpose; declarations never acquire execution authority. */
         ForwardGraphSubmissionIntent graph_submission_intent =
             ForwardGraphSubmissionIntent::Execute;

@@ -54,6 +54,8 @@ namespace llaminar2
         std::optional<SharedPredictorGGUFSource> shared_predictor;
         /** Explicit usage resolved before the source set is sealed; absent source owns no predictor bytes. */
         SharedPredictorMaterialization predictor_materialization = SharedPredictorMaterialization::Inactive;
+        /** Track 77 Lever C: repack consumed external predictor Q8_0 matrices to Q4_0 once at load. */
+        bool predictor_repack_q4_0 = false;
 
         // Advanced Settings
         std::shared_ptr<WeightPlacementMap> placement_map;

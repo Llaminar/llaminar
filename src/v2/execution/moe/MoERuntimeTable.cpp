@@ -1096,7 +1096,7 @@ namespace llaminar2
             }
             if (serial_route_scratch_arena_->deviceId() != device_id_ ||
                 serial_route_scratch_arena_->expertCount() != num_experts_ ||
-                serial_route_scratch_arena_->topK() != top_k_)
+                serial_route_scratch_arena_->topK() < top_k_)
             {
                 throw std::invalid_argument(
                     "[MoERuntimeTable] serial route scratch arena shape/device "
@@ -1193,7 +1193,7 @@ namespace llaminar2
                 overlay_placement_source_->deviceId() != device_id_ ||
                 overlay_placement_source_->layerCount() < num_layers_ ||
                 overlay_placement_source_->expertCount() != num_experts_ ||
-                overlay_placement_source_->topK() != top_k_ ||
+                overlay_placement_source_->topK() < top_k_ ||
                 !overlay_placement_source_->usesOverlayEpochTicket() ||
                 overlay_placement_source_->overlayEpochTicket() !=
                     overlayEpochTicket() ||

@@ -950,6 +950,67 @@ namespace llaminar2
             {
                 config.mtp.depth_policy.demote_acceptance_rate = std::stod(value);
             }
+            else if (key == "draft_diet")
+            {
+                const auto parsed = parseMTPDraftDietMode(value);
+                if (!parsed)
+                    throw std::invalid_argument("Invalid mtp.draft_diet: '" + value + "' (valid: full, auto, custom)");
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                config.mtp_draft_diet->mode = *parsed;
+            }
+            else if (key == "draft_head")
+            {
+                int implied_shortlist = 0;
+                const auto parsed = parseMTPDraftHeadMode(value, &implied_shortlist);
+                if (!parsed)
+                    throw std::invalid_argument("Invalid mtp.draft_head: '" + value + "' (valid: native, unrefined-q4, shortlist32k, shortlist64k, shortlist16k)");
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->head_mode = *parsed;
+                if (implied_shortlist > 0)
+                    config.mtp_draft_diet->shortlist_size = implied_shortlist;
+            }
+            else if (key == "draft_q4_predictor")
+            {
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->repack_predictor_q4_0 = parseBoolValue(value);
+            }
+            else if (key == "draft_top_k")
+            {
+                const int k = std::stoi(value);
+                if (k < 0 || k > kMaxMTPDraftPredictorTopK)
+                    throw std::invalid_argument("mtp.draft_top_k must be in [0, 16]");
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->predictor_top_k = k;
+            }
+            else if (key == "draft_shortlist_size")
+            {
+                const int sz = std::stoi(value);
+                if (sz < kMinMTPDraftShortlistSize)
+                    throw std::invalid_argument("mtp.draft_shortlist_size must be >= 1024");
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->shortlist_size = sz;
+            }
+            else if (key == "draft_include_prompt_tokens")
+            {
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->include_prompt_tokens = parseBoolValue(value);
+            }
             else
             {
                 throw std::invalid_argument("Unknown mtp option: '" + key + "'");
@@ -3221,6 +3282,120 @@ namespace llaminar2
                         throw std::invalid_argument(
                             "--mtp-graph-capacity-draft-tokens must be >= 0");
                     }
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-diet",
+            .category = "MTP",
+            .value_label = "<mode>",
+            .description = "Track 77 zero-ULP-target draft diet preset (full|auto|custom)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const auto parsed = parseMTPDraftDietMode(v);
+                    if (!parsed)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid value for --mtp-draft-diet: '" + v + "' (valid: full, auto, custom)");
+                    }
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    c.mtp_draft_diet->mode = *parsed;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-head",
+            .category = "MTP",
+            .value_label = "<mode>",
+            .description = "Track 77 draft M=1 LMHead mode (native|unrefined-q4|shortlist32k|shortlist64k|shortlist16k)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    int implied_shortlist = 0;
+                    const auto parsed = parseMTPDraftHeadMode(v, &implied_shortlist);
+                    if (!parsed)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid value for --mtp-draft-head: '" + v +
+                            "' (valid: native, unrefined-q4, shortlist32k, shortlist64k, shortlist16k)");
+                    }
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->head_mode = *parsed;
+                    if (implied_shortlist > 0)
+                        c.mtp_draft_diet->shortlist_size = implied_shortlist;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-q4-predictor",
+            .category = "MTP",
+            .description = "Track 77 Lever C: repack external MTP predictor Q8_0 matrices to Q4_0 once at load",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &)
+                {
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->repack_predictor_q4_0 = true;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-top-k",
+            .category = "MTP",
+            .value_label = "<k>",
+            .description = "Track 77 Lever C: draft-only MoE routed expert count (0=model default, or 1..16)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const int k = std::stoi(v);
+                    if (k < 0 || k > kMaxMTPDraftPredictorTopK)
+                    {
+                        throw std::invalid_argument(
+                            "--mtp-draft-top-k must be 0 or in [1, 16]");
+                    }
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->predictor_top_k = k;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-shortlist-size",
+            .category = "MTP",
+            .value_label = "<n>",
+            .description = "Track 77 Lever B: offline frequent-token prefix width for shortlisted draft LMHead (>= 1024)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const int sz = std::stoi(v);
+                    if (sz < kMinMTPDraftShortlistSize)
+                    {
+                        throw std::invalid_argument(
+                            "--mtp-draft-shortlist-size must be >= 1024");
+                    }
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->shortlist_size = sz;
+                }),
+        });
+        spec.add({
+            .long_name = "--no-mtp-draft-prompt-tokens",
+            .category = "MTP",
+            .description = "Disable prompt-active token augmentation in shortlisted draft LMHead (diagnostic)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &)
+                {
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->include_prompt_tokens = false;
                 }),
         });
         spec.add({

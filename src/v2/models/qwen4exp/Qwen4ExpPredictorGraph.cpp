@@ -30,6 +30,8 @@
 #include "../../memory/BufferArena.h"
 #include <limits>
 #include "execution/mtp/MTPForwardConstruction.h"
+#include "execution/mtp/MTPDraftDietConfig.h"
+#include "execution/mtp/MTPDraftShortlistBuilder.h"
 
 namespace llaminar2
 {
@@ -277,8 +279,28 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             globals.head().prepared,
             serial_lm_width,
             nullptr);
+    const auto draft_diet = resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet);
     std::string logits_ready;
-    if (use_shadow_screen)
+    if (use_shadow_screen && draft_diet.head_mode == MTPDraftHeadMode::ShortlistQ4Shadow)
+    {
+        auto phase_a = *fused_shard_argmax;
+        phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::DraftShortlistScreenAndSeed;
+        phase_a.draft_shortlist_prefix_cols = computeMTPDraftShardPrefixCols(
+            phase_a.vocab_offset, globals.headRows(), draft_diet.shortlist_size);
+        phase_a.draft_shortlist_min_extra = std::max(0, input.draft_shortlist_min_extra);
+        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            head_ready, phase_a, config_.lm_head_shadow_screen_policy);
+    }
+    else if (use_shadow_screen && draft_diet.head_mode == MTPDraftHeadMode::UnrefinedQ4Shadow)
+    {
+        auto phase_a = *fused_shard_argmax;
+        phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::DraftScreenAndSeedUnrefined;
+        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            head_ready, phase_a, config_.lm_head_shadow_screen_policy);
+    }
+    else if (use_shadow_screen)
     {
         auto phase_a = *fused_shard_argmax;
         phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::ScreenAndSeed;

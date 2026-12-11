@@ -319,6 +319,8 @@ namespace llaminar2
 
             /// Multi-token prediction feature gates and verification mode.
             MTPRuntimeConfig mtp;
+            /// Optional Track 77 Diet MTP Drafting policy (decoupled from RuntimeConfig.h).
+            std::optional<MTPDraftDietConfig> mtp_draft_diet;
 
             /// Routed MoE expert execution mode for standard Qwen3.5 MoE.
             RoutedExpertComputePolicy routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;

@@ -22,6 +22,8 @@
 #include "../utils/OpenMPUtils.h"
 #include "ModelLoader.h"
 #include "BoundedGPUExpertSource.h"
+#include "PredictorQ4_0Repack.h"
+#include "PreparedWeightRepresentationContract.h"
 #include "WeightIdentity.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "../tensors/Tensors.h"
@@ -907,7 +909,10 @@ namespace llaminar2
         read_fds_.clear();
     }
 
-    void ModelLoader::bindSharedPredictor(const SharedPredictorGGUFSource &source, SharedPredictorMaterialization materialization)
+    void ModelLoader::bindSharedPredictor(
+        const SharedPredictorGGUFSource &source,
+        SharedPredictorMaterialization materialization,
+        bool repack_q4_0)
     {
         std::lock_guard lock(source_mutex_);
         if (!loaded_ || predictor_loader_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
@@ -922,9 +927,67 @@ namespace llaminar2
             ? ModelPayloadAccessPattern::SparseSelection : payload_access_pattern_);
         candidate->loadModel(source.path());
         auto manifest = std::make_unique<Qwen4ExpSidecarManifest>(model_, candidate->getModel());
+        repacked_q4_0_tensor_infos_.clear();
+        if (repack_q4_0)
+        {
+            for (const auto &entry : manifest->sources())
+            {
+                if (entry.source == Qwen4ExpTensorSource::Predictor &&
+                    PreparedWeightRepresentationContract::isPredictorQ4_0RepackCandidate(
+                        entry.tensor.name, ggufToTensorType(entry.tensor.type), entry.consumed, true))
+                {
+                    GGUFTensorInfo repacked = entry.tensor;
+                    repacked.type = GGUFTensorType::Q4_0;
+                    size_t total_elements = 1;
+                    for (const auto dim : repacked.dimensions)
+                        total_elements *= static_cast<size_t>(dim);
+                    repacked.size_bytes = predictorQ4_0ByteSize(total_elements);
+                    repacked_q4_0_tensor_infos_.emplace(repacked.name, std::move(repacked));
+                }
+            }
+        }
         predictor_materialization_ = materialization;
+        predictor_repack_q4_0_ = repack_q4_0;
         predictor_manifest_ = std::move(manifest);
         predictor_loader_ = std::move(candidate);
+    }
+
+    std::shared_ptr<TensorBase> ModelLoader::maybeRepackQ8ToQ4_0(
+        const std::string &tensor_name,
+        std::shared_ptr<TensorBase> loaded,
+        WeightPrecision requested_precision)
+    {
+        if (!loaded)
+            return loaded;
+        const auto info_it = repacked_q4_0_tensor_infos_.find(tensor_name);
+        if (info_it == repacked_q4_0_tensor_infos_.end())
+            return loaded;
+        if (loaded->native_type() != TensorType::Q8_0)
+            throw std::logic_error(
+                "[ModelLoader] Predictor Q4_0 repack expected native Q8_0 source for " + tensor_name);
+        const size_t src_bytes = loaded->size_bytes();
+        if (src_bytes % sizeof(Q8_0Block) != 0u)
+            throw std::logic_error(
+                "[ModelLoader] Predictor Q4_0 repack byte count is not block-aligned for " + tensor_name);
+        const size_t num_blocks = src_bytes / sizeof(Q8_0Block);
+        const size_t dst_bytes = num_blocks * sizeof(Q4_0Block);
+        std::vector<uint8_t> q4_raw(dst_bytes);
+        transcodeQ8_0BlocksToQ4_0(
+            reinterpret_cast<const Q8_0Block *>(loaded->raw_data()),
+            reinterpret_cast<Q4_0Block *>(q4_raw.data()),
+            num_blocks);
+        const auto shape = loaded->shape();
+        switch (requested_precision)
+        {
+        case WeightPrecision::CONVERT_TO_FP32:
+            return dequantizeToFP32(&info_it->second, shape, q4_raw);
+        case WeightPrecision::CONVERT_TO_INT8:
+            return dequantizeToINT8(&info_it->second, shape, q4_raw);
+        default:
+            if (factory_)
+                return factory_->createQuantized(TensorType::Q4_0, shape, q4_raw);
+            return std::make_shared<Q4_0Tensor>(shape, q4_raw);
+        }
     }
 
     void ModelLoader::sealTensorSources()
@@ -951,7 +1014,8 @@ namespace llaminar2
 
     void ModelLoader::requireSharedPredictorSource(
         const std::optional<SharedPredictorGGUFSource>& requested,
-        SharedPredictorMaterialization materialization) const
+        SharedPredictorMaterialization materialization,
+        bool repack_q4_0) const
     {
         std::lock_guard lock(source_mutex_);
         if(bool(predictor_loader_)!=requested.has_value() ||
@@ -959,6 +1023,8 @@ namespace llaminar2
             throw std::invalid_argument("Preloaded ModelContext shared predictor source does not match --mtp-model");
         if(predictor_loader_ && predictor_materialization_!=materialization)
             throw std::invalid_argument("Preloaded ModelContext shared predictor materialization policy does not match active MTP");
+        if(predictor_loader_ && predictor_repack_q4_0_!=repack_q4_0)
+            throw std::invalid_argument("Preloaded ModelContext shared predictor Q4_0 repack policy does not match --mtp-draft-q4-predictor");
     }
 
     const GGUFModel *ModelLoader::ggufPredictorDirectory() const noexcept
@@ -1216,6 +1282,9 @@ namespace llaminar2
     const GGUFTensorInfo *ModelLoader::tensorInfo(const std::string &name) const
     {
         if (const auto *info = model_.findTensor(name)) return info;
+        if (const auto it = repacked_q4_0_tensor_infos_.find(name);
+            it != repacked_q4_0_tensor_infos_.end())
+            return &it->second;
         return predictor_loader_ ? predictor_loader_->tensorInfo(name) : nullptr;
     }
 
@@ -1249,7 +1318,14 @@ namespace llaminar2
                                                         WeightPrecision weight_precision)
     {
         if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(tensor_name))
+                return maybeRepackQ8ToQ4_0(
+                    tensor_name,
+                    source->loadTensor(tensor_name, device, WeightPrecision::NATIVE),
+                    weight_precision);
             return source->loadTensor(tensor_name, device, weight_precision);
+        }
 
         if (!loaded_)
         {
@@ -1735,7 +1811,14 @@ namespace llaminar2
         WeightPrecision weight_precision)
     {
         if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(tensor_name))
+                return maybeRepackQ8ToQ4_0(
+                    tensor_name,
+                    source->loadTensorRowSlice(tensor_name, row_start, row_end, device, WeightPrecision::NATIVE),
+                    weight_precision);
             return source->loadTensorRowSlice(tensor_name, row_start, row_end, device, weight_precision);
+        }
 
         if (!loaded_)
         {
@@ -2213,7 +2296,14 @@ namespace llaminar2
         WeightPrecision weight_precision)
     {
         if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(tensor_name))
+                return maybeRepackQ8ToQ4_0(
+                    tensor_name,
+                    source->loadTensorExpertSlice(tensor_name, expert_start, expert_end, device, WeightPrecision::NATIVE),
+                    weight_precision);
             return source->loadTensorExpertSlice(tensor_name, expert_start, expert_end, device, weight_precision);
+        }
 
         const GGUFTensorInfo *info = loaded_ ? model_.findTensor(tensor_name) : nullptr;
         if (!info || info->dimensions.size() != 3u ||
@@ -2273,7 +2363,19 @@ namespace llaminar2
     NativeWeightSourceGeometry ModelLoader::nativeWeightSourceGeometry(const std::string &name)
     {
         if (auto *source = sealAndSelectTensorSource(name))
-            return source->nativeWeightSourceGeometry(name);
+        {
+            auto geometry = source->nativeWeightSourceGeometry(name);
+            if (repacked_q4_0_tensor_infos_.count(name))
+            {
+                if (geometry.original_type != TensorType::Q8_0)
+                    throw std::logic_error(
+                        "[ModelLoader] Predictor Q4_0 repack geometry expected Q8_0 source for " + name);
+                geometry.original_type = TensorType::Q4_0;
+                geometry.native_group_elements = Q4_0Block::BLOCK_SIZE;
+                geometry.native_group_bytes = sizeof(Q4_0Block);
+            }
+            return geometry;
+        }
         const auto *info = loaded_ ? model_.findTensor(name) : nullptr;
         if (!info || info->dimensions.empty() || !info->getTypeSize())
             throw std::invalid_argument("Native weight source geometry requires an original tensor: " + name);
@@ -2302,7 +2404,32 @@ namespace llaminar2
         std::span<std::byte> destination)
     {
         if (auto *source = sealAndSelectTensorSource(name))
-            return source->readNativeWeightSourceWindow(name, window, destination);
+        {
+            if (!repacked_q4_0_tensor_infos_.count(name))
+                return source->readNativeWeightSourceWindow(name, window, destination);
+            if (window.first_column % Q4_0Block::BLOCK_SIZE != 0u ||
+                window.columns % Q4_0Block::BLOCK_SIZE != 0u)
+                throw std::invalid_argument(
+                    "[ModelLoader] Predictor Q4_0 repack window splits a 32-element block for " + name);
+            const size_t blocks_per_row = window.columns / Q4_0Block::BLOCK_SIZE;
+            if (window.native_row_bytes != blocks_per_row * sizeof(Q4_0Block) ||
+                (!destination.data() && window.nativeBytes() > 0u) ||
+                destination.size() != window.nativeBytes())
+                throw std::invalid_argument(
+                    "[ModelLoader] Predictor Q4_0 repack window disagrees with Q4_0 destination geometry for " + name);
+            if (window.rows == 0u || blocks_per_row == 0u)
+                return;
+            NativeWeightSourceWindow q8_window = window;
+            q8_window.native_row_bytes = blocks_per_row * sizeof(Q8_0Block);
+            std::vector<std::byte> q8_tmp(q8_window.nativeBytes());
+            source->readNativeWeightSourceWindow(name, q8_window, q8_tmp);
+            const size_t total_blocks = window.rows * blocks_per_row;
+            transcodeQ8_0BlocksToQ4_0(
+                reinterpret_cast<const Q8_0Block *>(q8_tmp.data()),
+                reinterpret_cast<Q4_0Block *>(destination.data()),
+                total_blocks);
+            return;
+        }
         if (!loaded_)
             throw std::logic_error("Native source read requires a loaded original directory");
         const auto *info = model_.findTensor(name);
@@ -2426,8 +2553,13 @@ namespace llaminar2
     {
         if (auto *source = sealAndSelectTensorSource(tensor_name))
         {
-            return projection ? source->loadTensorExpertProjectionSlice(tensor_name,*projection,device,weight_precision)
-                              : source->loadTensorExpertSelection(tensor_name,selection,device,weight_precision);
+            const WeightPrecision source_precision =
+                repacked_q4_0_tensor_infos_.count(tensor_name)
+                    ? WeightPrecision::NATIVE : weight_precision;
+            auto loaded = projection
+                ? source->loadTensorExpertProjectionSlice(tensor_name, *projection, device, source_precision)
+                : source->loadTensorExpertSelection(tensor_name, selection, device, source_precision);
+            return maybeRepackQ8ToQ4_0(tensor_name, std::move(loaded), weight_precision);
         }
 
         if (!loaded_)
@@ -2842,7 +2974,14 @@ namespace llaminar2
         WeightPrecision weight_precision)
     {
         if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(tensor_name))
+                return maybeRepackQ8ToQ4_0(
+                    tensor_name,
+                    source->loadTensorColumnSlice(tensor_name, col_start, col_end, device, WeightPrecision::NATIVE),
+                    weight_precision);
             return source->loadTensorColumnSlice(tensor_name, col_start, col_end, device, weight_precision);
+        }
 
         if (!loaded_)
         {

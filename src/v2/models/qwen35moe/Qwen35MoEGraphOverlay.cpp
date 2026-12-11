@@ -30,6 +30,7 @@ namespace llaminar2
         ComputeGraph &graph = ctx.graph;
         const bool mtp_sidecar_context = ctx.mtp_sidecar_context;
         const int mtp_depth_idx = ctx.mtp_depth_idx;
+        const int effective_top_k = ctx.effective_top_k;
         const std::string &prefix = ctx.prefix;
         std::string &ffn_terminal = ctx.ffn_terminal;
         const int total_tokens = ctx.total_tokens;
@@ -304,7 +305,7 @@ namespace llaminar2
                         local.family = declaration->family();
                         local.runtime = runtime;
                         local.kernel_owner = routed_pipeline_kernel_owner;
-                        local.rows = total_tokens; local.top_k = config_.moe.top_k;
+                        local.rows = total_tokens; local.top_k = effective_top_k;
                         local.phase = mapped_shard_phase;
                         local.row_mode = mapped_shard_grouped
                             ? MoEIntermediateShardRowMode::Grouped : MoEIntermediateShardRowMode::Decode;
@@ -399,7 +400,7 @@ namespace llaminar2
                                     moe_runtime_table,
                                     layer_idx,
                                     config_.moe.num_experts,
-                                    config_.moe.top_k,
+                                    effective_top_k,
                                     config_.d_model,
                                     expert_intermediate,
                                     local_params.expert_mask,
@@ -547,7 +548,7 @@ namespace llaminar2
                                 : nullptr;
                         ticket_params.layer_idx = layer_idx;
                         ticket_params.bucket_rows = total_tokens;
-                        ticket_params.top_k = config_.moe.top_k;
+                        ticket_params.top_k = effective_top_k;
                         ticket_params.d_model = config_.d_model;
                         ticket_params.ticket_storage = dispatch_ticket_storage;
 
@@ -588,7 +589,7 @@ namespace llaminar2
                             buffers.idFor(BufferId::NORMALIZED);
                     }
                     dispatch_params.seq_len = total_tokens;
-                    dispatch_params.top_k = config_.moe.top_k;
+                    dispatch_params.top_k = effective_top_k;
                     dispatch_params.d_model = config_.d_model;
                     dispatch_params.continuation_domain = overlay_runtime_plan
                                                               ? overlay_runtime_plan->continuationDomain().name
@@ -913,7 +914,7 @@ namespace llaminar2
                             moe_runtime_table->hostLayerState(layer_idx);
                         const std::uint64_t required_route_slots =
                             static_cast<std::uint64_t>(total_tokens) *
-                            static_cast<std::uint64_t>(config_.moe.top_k);
+                            static_cast<std::uint64_t>(effective_top_k);
                         if (!runtime_layer.route_participant_ids ||
                             required_route_slots == 0u ||
                             required_route_slots >
@@ -938,7 +939,7 @@ namespace llaminar2
                         if (!pinned_runtime_route_weights.validFor(
                                 static_cast<std::uint32_t>(total_tokens),
                                 static_cast<std::uint32_t>(
-                                    config_.moe.top_k)))
+                                    effective_top_k)))
                         {
                             throw std::runtime_error(
                                 "Qwen35 MoE captured overlay continuation has no workload-correct final device route-weight publication");
@@ -1236,7 +1237,7 @@ namespace llaminar2
                     local_params.up_exps = layer.moe_up_exps;
                     local_params.down_exps = layer.moe_down_exps;
                     local_params.num_experts = config_.moe.num_experts;
-                    local_params.top_k = config_.moe.top_k;
+                    local_params.top_k = effective_top_k;
                     local_params.d_model = config_.d_model;
                     local_params.expert_intermediate = expert_intermediate;
                     local_params.layer_idx = layer_idx;
@@ -1555,7 +1556,7 @@ namespace llaminar2
                             follower_dispatch.inbound_rows =
                                 dispatch_inbound;
                             follower_dispatch.seq_len = total_tokens;
-                            follower_dispatch.top_k = config_.moe.top_k;
+                            follower_dispatch.top_k = effective_top_k;
                             follower_dispatch.d_model = config_.d_model;
                             follower_dispatch.tier_index =
                                 static_cast<int>(tier_index);
@@ -1898,7 +1899,7 @@ namespace llaminar2
                                         BufferId::MOE_EXPERT_WEIGHTS);
                             }
                             batch_dispatch.seq_len = total_tokens;
-                            batch_dispatch.top_k = config_.moe.top_k;
+                            batch_dispatch.top_k = effective_top_k;
                             batch_dispatch.d_model = config_.d_model;
                             batch_dispatch.tier_index =
                                 static_cast<int>(tier_index);
@@ -2183,7 +2184,7 @@ namespace llaminar2
                             sparse_dispatch_params.source_participant = source_participant;
                             sparse_dispatch_params.target_participant = target_participant;
                             sparse_dispatch_params.seq_len = total_tokens;
-                            sparse_dispatch_params.top_k = config_.moe.top_k;
+                            sparse_dispatch_params.top_k = effective_top_k;
                             sparse_dispatch_params.d_model = config_.d_model;
                             sparse_dispatch_params.tier_index = static_cast<int>(tier_index);
                             const bool publishes_dispatch_payload =
@@ -2315,7 +2316,7 @@ namespace llaminar2
                             local_params.up_exps = layer.moe_up_exps;
                             local_params.down_exps = layer.moe_down_exps;
                             local_params.num_experts = config_.moe.num_experts;
-                            local_params.top_k = config_.moe.top_k;
+                            local_params.top_k = effective_top_k;
                             local_params.d_model = config_.d_model;
                             local_params.expert_intermediate = expert_intermediate;
                             local_params.layer_idx = layer_idx;
@@ -2717,7 +2718,7 @@ namespace llaminar2
                                     .source_ranges = arena->cpuJointSourceRanges(),
                                     .participant_route_maps = arena->cpuJointRouteMaps(),
                                     .required_route_weights = arena->cpuJointRequiredRoutes(),
-                                    .rows = total_tokens, .top_k = config_.moe.top_k, .columns = config_.d_model,
+                                    .rows = total_tokens, .top_k = effective_top_k, .columns = config_.d_model,
                                     .root_participant = static_cast<int>(geometry.rootMember()),
                                     .stage_name = local_collective_name,
                                     .original_return_rows = local_output_lifetime.get(),
@@ -3058,7 +3059,7 @@ namespace llaminar2
                         }
                         consume_params.layer_idx = layer_idx;
                         consume_params.bucket_rows = total_tokens;
-                        consume_params.top_k = config_.moe.top_k;
+                        consume_params.top_k = effective_top_k;
                         consume_params.d_model = config_.d_model;
                         consume_params.canonical_route_ticket_storage =
                             pending.storage;
@@ -3483,7 +3484,7 @@ namespace llaminar2
                         buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS);
                     begin_params.layer_idx = layer_idx;
                     begin_params.seq_len = total_tokens;
-                    begin_params.top_k = config_.moe.top_k;
+                    begin_params.top_k = effective_top_k;
                     begin_params.num_experts = config_.moe.num_experts;
                     begin_params.participant_count = participant_count;
                     begin_params.participant_id =
@@ -3547,7 +3548,7 @@ namespace llaminar2
                     restore_params.state = cpu_llep_state;
                     restore_params.layer_idx = layer_idx;
                     restore_params.seq_len = total_tokens;
-                    restore_params.top_k = config_.moe.top_k;
+                    restore_params.top_k = effective_top_k;
                     restore_params.num_experts = config_.moe.num_experts;
                     restore_params.participant_count = participant_count;
                     restore_params.participant_id =
@@ -3646,7 +3647,7 @@ namespace llaminar2
                     reduce.routing_weights = routing_weights;
                     reduce.output = moe_output;
                     reduce.seq_len = total_tokens;
-                    reduce.top_k = config_.moe.top_k;
+                    reduce.top_k = effective_top_k;
                     reduce.d_model = config_.d_model;
                     reduce.canonical_route_arithmetic = MoECanonicalRouteArithmeticPolicy::UnweightedExpertRowThenOrderedFMA;
                     reduce.canonical_route_layout = MoECanonicalRoutePublicationLayout::PackedIndexedRouteRows;
@@ -3733,7 +3734,7 @@ namespace llaminar2
                             moe_runtime_table->hostLayerState(layer_idx);
                         const std::uint64_t required_route_slots =
                             static_cast<std::uint64_t>(total_tokens) *
-                            static_cast<std::uint64_t>(config_.moe.top_k);
+                            static_cast<std::uint64_t>(effective_top_k);
                         if (!runtime_layer.route_participant_ids ||
                             required_route_slots == 0u ||
                             required_route_slots >
@@ -3756,7 +3757,7 @@ namespace llaminar2
                         if (!runtime_route_weights.validFor(
                                 static_cast<std::uint32_t>(total_tokens),
                                 static_cast<std::uint32_t>(
-                                    config_.moe.top_k)))
+                                    effective_top_k)))
                         {
                             throw std::runtime_error(
                                 "Qwen35 MoE captured LocalTP continuation has no workload-correct final device route-weight publication");
@@ -3833,7 +3834,7 @@ namespace llaminar2
                         rooted_params.tensor = canonical_route_contributions;
                         rooted_params.count =
                             static_cast<std::size_t>(total_tokens) *
-                            static_cast<std::size_t>(config_.moe.top_k) *
+                            static_cast<std::size_t>(effective_top_k) *
                             static_cast<std::size_t>(config_.d_model);
                         rooted_params.dtype = CollectiveDataType::FLOAT32;
                         rooted_params.operation =
@@ -3934,7 +3935,7 @@ namespace llaminar2
                         canonical_route_contributions;
                     reduce_params.output = moe_output;
                     reduce_params.seq_len = total_tokens;
-                    reduce_params.top_k = config_.moe.top_k;
+                    reduce_params.top_k = effective_top_k;
                     reduce_params.d_model = config_.d_model;
                     reduce_params.canonical_route_arithmetic =
                         MoECanonicalRouteArithmeticPolicy::
@@ -4350,7 +4351,7 @@ namespace llaminar2
                         canonical_route_contributions;
                     reduce_params.output = moe_output;
                     reduce_params.seq_len = total_tokens;
-                    reduce_params.top_k = config_.moe.top_k;
+                    reduce_params.top_k = effective_top_k;
                     reduce_params.d_model = config_.d_model;
                     reduce_params.canonical_route_arithmetic =
                         MoECanonicalRouteArithmeticPolicy::
@@ -4589,6 +4590,7 @@ namespace llaminar2
         const int layer_idx = ctx.layer_idx;
         ComputeGraph &graph = ctx.graph;
         const bool mtp_sidecar_context = ctx.mtp_sidecar_context;
+        const int effective_top_k = ctx.effective_top_k;
         const std::string &prefix = ctx.prefix;
         std::string &ffn_terminal = ctx.ffn_terminal;
         const int total_tokens = ctx.total_tokens;
@@ -4912,7 +4914,7 @@ namespace llaminar2
                 publish_params.canonical_publication =
                     canonical_route_contributions;
                 publish_params.seq_len = total_tokens;
-                publish_params.top_k = config_.moe.top_k;
+                publish_params.top_k = effective_top_k;
                 publish_params.d_model = config_.d_model;
                 publish_params.participant_device_index =
                     config_.tp_device_idx;
@@ -4956,7 +4958,7 @@ namespace llaminar2
                 finalize_params.shared_output = shared_output;
                 finalize_params.combined_output = buffers.attn_proj;
                 finalize_params.seq_len = total_tokens;
-                finalize_params.top_k = config_.moe.top_k;
+                finalize_params.top_k = effective_top_k;
                 finalize_params.d_model = config_.d_model;
                 finalize_params.participant_device_index =
                     config_.tp_device_idx;

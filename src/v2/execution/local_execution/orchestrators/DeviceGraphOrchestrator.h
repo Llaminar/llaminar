@@ -4080,6 +4080,8 @@ namespace llaminar2
             // Note: host_resident_released_ is NOT reset here —
             // the host data is gone and cannot be re-uploaded.
             device_sampling_counter_ = 0;
+            mtp_draft_shortlist_prompt_tokens_.clear();
+            mtp_draft_shortlist_published_session_epoch_.reset();
             ++session_epoch_;
             recordLivePrefixSessionReset(reset_reason,
                                          preserve_replay_safe_graphs);
@@ -11625,6 +11627,15 @@ namespace llaminar2
         std::optional<uint64_t>
             mtp_request_stop_tokens_published_session_epoch_;
 
+        // Track 77 Lever B: offline special token IDs (loaded once from GGUF) and
+        // request-scoped prompt token IDs published once per request into workspace
+        // `kLMHeadDraftShortlistBufferName` before captured decode starts.
+        bool mtp_draft_shortlist_specials_loaded_ = false;
+        std::vector<int32_t> mtp_draft_shortlist_special_tokens_;
+        std::vector<int32_t> mtp_draft_shortlist_prompt_tokens_;
+        std::optional<uint64_t> mtp_draft_shortlist_published_session_epoch_;
+        uint64_t mtp_draft_shortlist_published_workspace_id_ = 0;
+
         /**
          * @brief Immutable host policy staged for one admission-time GPU write.
          *
@@ -12737,6 +12748,20 @@ namespace llaminar2
          * @return True when this session's device buffer is current.
          */
         bool publishMTPRequestStopTokensOnDevice(
+            void *producer_stream,
+            const char *producer);
+
+        /** @brief Load offline special token IDs once from the bound model context for Track 77 Lever B. */
+        void ensureMTPDraftShortlistSpecialTokensLoaded();
+
+        /** @brief Record prompt token IDs at prefill ingress for Track 77 Lever B shortlist augmentation. */
+        void recordMTPDraftShortlistPromptTokens(const int *tokens, int seq_len, bool replace);
+
+        /** @brief Compute guaranteed offline special-token rows on this shard outside prefix_cols. */
+        [[nodiscard]] int computeMTPDraftShortlistMinimumLiveExtra();
+
+        /** @brief Publish request-owned Track 77 Lever B draft shortlist into workspace on @p producer_stream. */
+        bool publishMTPDraftShortlistOnDevice(
             void *producer_stream,
             const char *producer);
 

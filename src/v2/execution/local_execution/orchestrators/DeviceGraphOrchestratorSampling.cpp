@@ -3,6 +3,9 @@
  * @brief DeviceGraphOrchestrator method shard (51042..55992).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/mtp/MTPDraftDietConfig.h"
+#include "execution/mtp/MTPDraftShortlistBuilder.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 
 namespace llaminar2
 {
@@ -5079,6 +5082,153 @@ namespace llaminar2
         return true;
     }
 
+    void DeviceGraphOrchestrator::ensureMTPDraftShortlistSpecialTokensLoaded()
+    {
+        if (mtp_draft_shortlist_specials_loaded_)
+            return;
+        mtp_draft_shortlist_specials_loaded_ = true;
+        mtp_draft_shortlist_special_tokens_.clear();
+        auto model = std::dynamic_pointer_cast<ModelContext>(injected_model_ctx_);
+        if (!model)
+            return;
+        const auto &gguf = model->concreteLoader().getModel();
+        if (const auto it = gguf.metadata.find("tokenizer.ggml.token_type"); it != gguf.metadata.end())
+        {
+            try
+            {
+                const auto types = it->second.asInt64Array();
+                for (size_t id = 0; id < types.size(); ++id)
+                {
+                    if (types[id] != 1)
+                        mtp_draft_shortlist_special_tokens_.push_back(static_cast<int32_t>(id));
+                }
+            }
+            catch (const std::exception &)
+            {
+            }
+        }
+        for (const char *key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.bos_token_id",
+                                "tokenizer.ggml.padding_token_id"})
+        {
+            if (const auto it = gguf.metadata.find(key); it != gguf.metadata.end())
+            {
+                try
+                {
+                    const uint64_t v = it->second.asUInt64Checked();
+                    if (v < static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+                        mtp_draft_shortlist_special_tokens_.push_back(static_cast<int32_t>(v));
+                }
+                catch (const std::exception &)
+                {
+                }
+            }
+        }
+        std::sort(mtp_draft_shortlist_special_tokens_.begin(), mtp_draft_shortlist_special_tokens_.end());
+        mtp_draft_shortlist_special_tokens_.erase(
+            std::unique(mtp_draft_shortlist_special_tokens_.begin(), mtp_draft_shortlist_special_tokens_.end()),
+            mtp_draft_shortlist_special_tokens_.end());
+    }
+
+    void DeviceGraphOrchestrator::recordMTPDraftShortlistPromptTokens(
+        const int *tokens, int seq_len, bool replace)
+    {
+        if (replace)
+            mtp_draft_shortlist_prompt_tokens_.clear();
+        if (tokens && seq_len > 0)
+        {
+            mtp_draft_shortlist_prompt_tokens_.reserve(
+                mtp_draft_shortlist_prompt_tokens_.size() + static_cast<size_t>(seq_len));
+            for (int i = 0; i < seq_len; ++i)
+            {
+                if (tokens[i] >= 0)
+                    mtp_draft_shortlist_prompt_tokens_.push_back(static_cast<int32_t>(tokens[i]));
+            }
+        }
+        mtp_draft_shortlist_published_session_epoch_.reset();
+    }
+
+    int DeviceGraphOrchestrator::computeMTPDraftShortlistMinimumLiveExtra()
+    {
+        if (!graph_builder_)
+            return 0;
+        const auto &cfg = graph_builder_->config();
+        const auto diet = resolveEffectiveMTPDraftDiet(cfg.mtp_draft_diet);
+        if (!diet.usesShortlistDraftHead())
+            return 0;
+        ensureMTPDraftShortlistSpecialTokensLoaded();
+        const int vocab_offset = cfg.tp_device_idx * cfg.vocab_local;
+        const int vocab_local = cfg.vocab_local > 0 ? cfg.vocab_local : cfg.vocab_size;
+        const auto plan = buildMTPDraftShardShortlist(
+            vocab_offset, vocab_local, diet.shortlist_size,
+            mtp_draft_shortlist_special_tokens_, {}, kLMHeadDraftShortlistMaxExtraCols);
+        return plan.minimum_live_extra;
+    }
+
+    bool DeviceGraphOrchestrator::publishMTPDraftShortlistOnDevice(
+        void *producer_stream,
+        const char *producer)
+    {
+        if (!state_.device_id.is_gpu() || !graph_builder_)
+            return true;
+        const auto &cfg = graph_builder_->config();
+        const auto diet = resolveEffectiveMTPDraftDiet(cfg.mtp_draft_diet);
+        if (!diet.usesShortlistDraftHead())
+            return true;
+
+        DeviceWorkspaceManager *workspace =
+            workspace_allocator_ ? workspace_allocator_->getDeviceWorkspace(state_.device_id) : nullptr;
+        if (!workspace || !workspace->hasBuffer(kLMHeadDraftShortlistBufferName))
+            return true;
+
+        const uint64_t ws_id = workspace->id();
+        if (mtp_draft_shortlist_published_session_epoch_ &&
+            *mtp_draft_shortlist_published_session_epoch_ == session_epoch_ &&
+            mtp_draft_shortlist_published_workspace_id_ == ws_id)
+        {
+            return true;
+        }
+
+        IBackend *const backend = getBackendFor(state_.device_id);
+        void *dst_buf = workspace->getBuffer(kLMHeadDraftShortlistBufferName);
+        if (!producer_stream || !backend || !dst_buf)
+            return false;
+
+        ensureMTPDraftShortlistSpecialTokensLoaded();
+        const int vocab_offset = cfg.tp_device_idx * cfg.vocab_local;
+        const int vocab_local = cfg.vocab_local > 0 ? cfg.vocab_local : cfg.vocab_size;
+        const std::span<const int32_t> prompt_span =
+            diet.include_prompt_tokens
+                ? std::span<const int32_t>(mtp_draft_shortlist_prompt_tokens_)
+                : std::span<const int32_t>{};
+        const auto plan = buildMTPDraftShardShortlist(
+            vocab_offset, vocab_local, diet.shortlist_size,
+            mtp_draft_shortlist_special_tokens_, prompt_span, kLMHeadDraftShortlistMaxExtraCols);
+        const auto payload = plan.packDevicePayload();
+        const size_t bytes = payload.size() * sizeof(int32_t);
+        if (!backend->hostToDeviceOnStream(
+                dst_buf, payload.data(), bytes,
+                state_.device_id.gpu_ordinal(), producer_stream))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Could not publish Track 77 draft LMHead shortlist"
+                      << " producer=" << (producer ? producer : "unknown")
+                      << " bytes=" << bytes);
+            return false;
+        }
+
+        mtp_draft_shortlist_published_session_epoch_ = session_epoch_;
+        mtp_draft_shortlist_published_workspace_id_ = ws_id;
+        PerfStatsCollector::addCounter(
+            "mtp",
+            "draft_shortlist_publications",
+            1.0,
+            "request_admission",
+            state_.device_id.toString(),
+            {{"prefix_cols", std::to_string(plan.prefix_cols)},
+             {"extra_cols", std::to_string(plan.extra_local_cols.size())},
+             {"producer", producer ? producer : "unknown"}});
+        return true;
+    }
+
     bool DeviceGraphOrchestrator::publishMTPRequestStopTokensOnDevice(
         void *producer_stream,
         const char *producer)
@@ -5088,6 +5238,10 @@ namespace llaminar2
         if (!state_.device_id.is_gpu())
         {
             return true;
+        }
+        if (!publishMTPDraftShortlistOnDevice(producer_stream, producer))
+        {
+            return false;
         }
         if (mtp_request_stop_tokens_published_session_epoch_ &&
             *mtp_request_stop_tokens_published_session_epoch_ ==

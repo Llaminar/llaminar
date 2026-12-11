@@ -19,6 +19,8 @@
 
 #include "loaders/ModelLoader.h"
 #include "loaders/ModelContext.h"
+#include "loaders/PredictorQ4_0Repack.h"
+#include "loaders/PreparedWeightRepresentationContract.h"
 #include "execution/mtp/MTPLearnedBlockCount.h"
 #include <regex>
 #include <numeric>
@@ -525,7 +527,7 @@ namespace llaminar2
     }
 
     ModelMemoryProfile ModelMemoryProfile::fromGGUF(const GGUFModel &main, const GGUFModel &predictor,
-        SharedPredictorMaterialization materialization)
+        SharedPredictorMaterialization materialization, bool predictor_repack_q4_0)
     {
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
@@ -538,7 +540,22 @@ namespace llaminar2
         if (materialization == SharedPredictorMaterialization::Active)
             for (const auto &source : manifest.sources())
                 if (source.source == Qwen4ExpTensorSource::Predictor && source.consumed)
-                    appendNativeTensor(profile, source.tensor);
+                {
+                    if (PreparedWeightRepresentationContract::isPredictorQ4_0RepackCandidate(
+                            source.tensor.name, ggufToTensorType(source.tensor.type), source.consumed, predictor_repack_q4_0))
+                    {
+                        GGUFTensorInfo repacked = source.tensor;
+                        uint64_t elements = 1;
+                        for (const auto dim : repacked.dimensions) elements *= dim;
+                        repacked.type = GGUFTensorType::Q4_0;
+                        repacked.size_bytes = predictorQ4_0ByteSize(static_cast<std::size_t>(elements));
+                        appendNativeTensor(profile, repacked);
+                    }
+                    else
+                    {
+                        appendNativeTensor(profile, source.tensor);
+                    }
+                }
         validateFlashNextGeometry(profile);
         return profile;
     }
@@ -558,7 +575,8 @@ namespace llaminar2
         {
             if (!loader.predictorManifest())
                 throw std::invalid_argument("External predictor requires its authenticated source manifest");
-            return fromGGUF(loader.getModel(), *predictor, loader.predictorMaterialization());
+            return fromGGUF(loader.getModel(), *predictor, loader.predictorMaterialization(),
+                            loader.predictorRepackQ4_0());
         }
         if (loader.predictorManifest())
             throw std::invalid_argument("Predictor manifest has no original directory");

@@ -2884,6 +2884,11 @@ namespace llaminar2
 
     bool DeviceGraphOrchestrator::forwardPrefill(const int *tokens, int seq_len)
     {
+        if (tokens && seq_len > 0)
+        {
+            const bool fresh_request = state_.positions.empty() || state_.positions.front() == 0;
+            recordMTPDraftShortlistPromptTokens(tokens, seq_len, fresh_request);
+        }
         return forwardImpl(
                    tokens,
                    /*token_ids_device=*/nullptr,

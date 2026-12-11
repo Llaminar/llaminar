@@ -3301,6 +3301,7 @@ namespace llaminar2
         graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
         graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
+        graph_config.mtp_draft_diet = config.mtp_draft_diet;
         graph_config.cpu_serial_expert_storage = config.cpu_serial_expert_storage;
 
         LOG_DEBUG("[InferenceRunner] KV cache scale: K=" << graph_config.kv_cache_scale_k
@@ -4319,6 +4320,7 @@ namespace llaminar2
         graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
         graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
+        graph_config.mtp_draft_diet = config.mtp_draft_diet;
         graph_config.cpu_serial_expert_storage = config.cpu_serial_expert_storage;
 
         // TurboQuant context for TQ4/TQ KV cache
