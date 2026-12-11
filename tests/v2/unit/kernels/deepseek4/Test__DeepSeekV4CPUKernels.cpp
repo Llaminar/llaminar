@@ -20,6 +20,7 @@
 #include "kernels/IMoEKernel.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/common/CountedIndexerPass.h"
+#include "kernels/common/CountedIndexerKeyRanges.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "tensors/TensorClasses.h"
@@ -965,6 +966,61 @@ TEST(DeepSeekV4BufferLayout, CountedIndexerPitchFollowsLiveChunkNotCapacity)
             check(2047, 1, 0);
         }
     }
+}
+
+TEST(DeepSeekV4BufferLayout, CountedIndexerKeyRangesCoverRaggedRowsExactlyOnce)
+{
+    constexpr unsigned ratio = 4, resident = 132;
+    bool crossedInteriorSaturation = false;
+    for (const auto context : {33024u, 262144u, 1048576u})
+    // Competitive production shortlists guarantee pool > topK, hence pool >= 1.
+    // Also cover the positive lower bound that the prefix helper can represent.
+    for (const auto pool : {1u, 17u, context / ratio})
+    for (const auto keyTile : {8u, 32u, 64u, 128u})
+    for (const auto groupRows : {1u, 4u, 8u, 16u})
+    for (const auto rows : {0u, 1u, 7u, 64u, 137u, 263u})
+    {
+        const auto finalTile = 1u + (pool - 1u) / keyTile;
+        const auto firstKeyOfFinalTile = (finalTile - 1u) * keyTile + 1u;
+        const auto centeredAt = [=](unsigned boundary) { return std::max(boundary, rows / 2u) - rows / 2u; };
+        const auto clampedPool = centeredAt(pool * ratio);
+        const auto clampedTiles = centeredAt(firstKeyOfFinalTile * ratio);
+        for (const auto start : {context - rows, clampedPool, clampedPool + 1u,
+                                 clampedTiles, clampedTiles + 1u, clampedTiles + 3u})
+        {
+            SCOPED_TRACE(::testing::Message() << context << '/' << pool << '/' << keyTile << '/'
+                << groupRows << '/' << rows << '/' << start);
+            const CountedIndexerKeyRanges split{start, rows, groupRows, ratio, keyTile, pool};
+            if (split.groups() >= 3 && split.tiles(0) < finalTile && split.tiles(split.groups() - 2u) == finalTile)
+                crossedInteriorSaturation = true;
+            std::vector<std::uint64_t> prefix{0};
+            for (unsigned base = 0; base < rows; base += groupRows)
+            {
+                const auto v = std::min(pool, (start + std::min(rows, base + groupRows)) / ratio);
+                prefix.push_back(prefix.back() + (v + keyTile - 1u) / keyTile);
+                ASSERT_EQ(split.prefix(static_cast<unsigned>(prefix.size() - 1u)), prefix.back());
+            }
+            const auto total = prefix.back();
+            std::uint64_t prev = 0;
+            for (unsigned cta = 0; cta < resident; ++cta)
+            {
+                const auto first = CountedIndexerKeyRanges::boundary(total, cta, resident);
+                const auto last = CountedIndexerKeyRanges::boundary(total, cta + 1u, resident);
+                ASSERT_EQ(first, prev);
+                ASSERT_LE(last - first, (total + resident - 1u) / resident);
+                if (first < last)
+                {
+                    const auto group = split.locate(first);
+                    ASSERT_LT(group + 1u, prefix.size());
+                    EXPECT_LE(prefix[group], first);
+                    EXPECT_LT(first, prefix[group + 1u]);
+                }
+                prev = last;
+            }
+            EXPECT_EQ(prev, total);
+        }
+    }
+    EXPECT_TRUE(crossedInteriorSaturation);
 }
 
 TEST(DeepSeekV4BufferLayout, ExtensionBytesEqualResolvedDeclarations)

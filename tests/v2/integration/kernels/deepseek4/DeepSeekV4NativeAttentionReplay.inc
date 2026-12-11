@@ -235,10 +235,19 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                     EXPECT_EQ(download(submitted), (std::vector<unsigned>(6, 0)));
                 else
                 {
-                    // These deliberately short prefill frames fit in a
-                    // single live-pitch pass; the old cap was four rows.
+                    // These short prefill frames fit in one live-pitch pass.
+                    // A competitive key partition can use more CTAs than its
+                    // radix row count; all-fit and fixed decode cannot.
+                    const auto got = download(submitted);
                     const auto workRows = decode ? stockBlocks : static_cast<unsigned>(rows);
-                    EXPECT_EQ(download(submitted), (std::vector<unsigned>{std::min(resident, workRows), 1, 1, 256, 1, 1}));
+                    if (decode || (start + rows) / ratio <= topK)
+                        EXPECT_EQ(got, (std::vector<unsigned>{std::min(resident, workRows), 1, 1, 256, 1, 1}));
+                    else
+                    {
+                        EXPECT_GE(got[0], std::min(resident, workRows));
+                        EXPECT_LE(got[0], resident);
+                        EXPECT_TRUE(std::equal(got.begin()+1, got.end(), std::array<unsigned,5>{1,1,256,1,1}.begin()));
+                    }
                 }
             }
             const auto reset = [&] {

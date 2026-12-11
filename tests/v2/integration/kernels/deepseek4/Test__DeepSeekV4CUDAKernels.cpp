@@ -96,6 +96,8 @@ protected:
     /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
     struct RoutedMXFP4Shape { int hidden, intermediate; };
 
+    void replayPartitionedIndexer(int context, int capacity, int deepRows);
+
     enum class PackedPostReplay { Arithmetic, JoinedGrid };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */
@@ -809,6 +811,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PrefillProjectionWaveReplay.inc"
 #include "DeepSeekV4PrefillIngressReplay.inc"
 #include "DeepSeekV4NativeAttentionReplay.inc"
+#include "DeepSeekV4PartitionedIndexerReplay.inc"
 #include "DeepSeekV4CountedSparseTileReplay.inc"
 #include "DeepSeekV4PrefillDecodedKVReplay.inc"
 #include "DeepSeekV4CountedImageAttentionReplay.inc"
