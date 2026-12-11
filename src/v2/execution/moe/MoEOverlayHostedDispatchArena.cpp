@@ -46,7 +46,19 @@ namespace llaminar2
         {
             // A relay to another rank/device domain may need these same hidden
             // rows. It is not described by a local CPU consumer union.
-            if (!member.world_rank_known || member.world_rank != rank) return std::nullopt;
+            if (!member.world_rank_known || member.world_rank != rank)
+            {
+                // A CPU expert member on a foreign world rank can never be
+                // served by a rank-local ticket: the multi-rank hosted
+                // composite is not implemented and must fail fast instead of
+                // silently dropping the CPU tier.
+                if (member.device.is_cpu() || member.address.isCPU())
+                    throw std::invalid_argument(
+                        "DeepSeek-V4 hosted CPU expert members must be rank-local to the CUDA ticket "
+                        "publisher; a CPU tier on a foreign world rank is the not-implemented "
+                        "multi-rank hosted composite and is not admitted.");
+                return std::nullopt;
+            }
             if (member.device.is_cpu())
                 topology.cpu_members.push_back(member.participant_id);
             else if (!member.device.is_cuda() || member.domain_name != root->domain_name)

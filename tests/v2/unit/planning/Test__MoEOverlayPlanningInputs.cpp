@@ -195,7 +195,11 @@ namespace llaminar2
         }
         plan.authority_execution = resolveMoEOverlayAuthorityExecutionKind(plan);
         EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::DenseFullSequence));
-        EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 2, MoEExpertTransferMode::SparseTokenRows));
+        // A multi-rank world with a hosted CPU tier is the unsupported
+        // TP-GPU-cohort + hosted-CPU composite: it must fail fast, not
+        // silently run the CPU tier nowhere.
+        EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 2, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
         const auto admitted = admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows);
         ASSERT_TRUE(admitted.has_value());
         EXPECT_EQ(admitted->source, DeviceId::cuda(0));
@@ -203,7 +207,8 @@ namespace llaminar2
         EXPECT_EQ(admitted->cpu_members, (std::vector<std::int32_t>{1}));
         EXPECT_FALSE(admitted_family->hostedTopology(plan, 1, 1, MoEExpertTransferMode::SparseTokenRows));
         plan.domains.front().routed_prefill_assignment_policy = RoutedExpertAssignmentPolicy::LeastLoadedResident;
-        EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows));
+        EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
         plan.domains.front().routed_prefill_assignment_policy = RoutedExpertAssignmentPolicy::StaticOwner;
         plan.first_model_layer = 0;
         plan.placements = {{.layer = 0, .routed_expert_tier = {0}}};
@@ -211,6 +216,72 @@ namespace llaminar2
         EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows));
         plan.placements.front().routed_expert_tier = {1};
         EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows), std::logic_error);
+    }
+
+    /**
+     * @test A tensor-parallel GPU cohort with hosted CPU experts fails fast.
+     * @details The requested 2xCUDA+2xCPU composite is not admitted: the
+     * hosted dispatch topology is the singleton-CUDA form, and any plan that
+     * names CPU expert members but cannot resolve that form previously fell
+     * through to pure LocalIntermediateShard with the CPU tier silently
+     * ignored. That silent collapse is a fail-fast defect: every CPU-member
+     * rejection below is now a hard invalid_argument naming the composite,
+     * while GPU-only plans keep their original "hosted simply not applicable"
+     * answer.
+     */
+    TEST(MoEOverlayMemoryPlanInputs, HostedTensorParallelCompositeFailsFast)
+    {
+        const MTPRuntimeConfig no_predictor{};
+        const auto admitted_family = deepseek4::OrdinaryResidentRequest::from(1, no_predictor);
+        ASSERT_TRUE(admitted_family);
+        auto plan = topology(DeviceType::CUDA);
+        plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        auto &continuation = plan.domains.front();
+        continuation.scope = ExecutionDomainScope::SINGLE;
+        continuation.participants.resize(1);
+        auto host = continuation;
+        host.name = "local-cpu";
+        host.backend = CollectiveBackendType::MPI;
+        host.participants = {GlobalDeviceAddress::cpu()};
+        plan.domains.push_back(host);
+        plan.routed_tiers.front().fallback = false;
+        plan.routed_tiers.push_back({.name = "capacity", .domain = host.name, .priority = 38, .fallback = true});
+        plan.authority_execution = resolveMoEOverlayAuthorityExecutionKind(plan);
+
+        // Control: the admitted singleton-CUDA continuation + CPU member form
+        // still resolves (unchanged behavior for admitted topologies).
+        ASSERT_TRUE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows).has_value());
+
+        // Instance (a): both cards on one node, one rank owns a 2-GPU
+        // continuation (TP cohort) plus its socket's CPU experts.
+        auto tp = plan;
+        tp.domains.front().participants.push_back(
+            GlobalDeviceAddress::fromLocalDeviceId(DeviceId(DeviceType::CUDA, 1), "local", 1));
+        EXPECT_THROW((void)admitted_family->hostedTopology(tp, 0, 1, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
+
+        // Instance (b): one card per node, two ranks, a CPU member per rank.
+        EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 2, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
+
+        // Tensor-sharded expert ownership with a hosted CPU tier is the same
+        // unimplemented composite and must not degrade to a sharded GPU graph.
+        auto sharded = plan;
+        sharded.domains.front().routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        EXPECT_THROW((void)admitted_family->hostedTopology(sharded, 0, 1, MoEExpertTransferMode::SparseTokenRows),
+            std::invalid_argument);
+
+        // Controls: GPU-only tiered/resident plans (no CPU expert members) keep
+        // the original "hosted is not applicable" answer for both singleton
+        // and two-participant continuations.
+        auto gpu_only = topology(DeviceType::CUDA);
+        gpu_only.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        gpu_only.domains.front().scope = ExecutionDomainScope::SINGLE;
+        gpu_only.domains.front().routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        EXPECT_FALSE(admitted_family->hostedTopology(gpu_only, 0, 1, MoEExpertTransferMode::SparseTokenRows).has_value());
+        auto gpu_tp = gpu_only;
+        gpu_tp.domains.front().participants.resize(2);
+        EXPECT_FALSE(admitted_family->hostedTopology(gpu_tp, 0, 1, MoEExpertTransferMode::SparseTokenRows).has_value());
     }
 
     /**

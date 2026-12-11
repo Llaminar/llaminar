@@ -11,11 +11,14 @@
 
 #include "execution/config/RuntimeConfig.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
+#include "execution/moe/MoEExpertOwnerMap.h"
 #include "execution/moe/MoEExpertTokenRowTransfer.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 
 #include <algorithm>
+#include <string>
+#include <string_view>
 #include <optional>
 
 namespace llaminar2::deepseek4
@@ -23,6 +26,26 @@ namespace llaminar2::deepseek4
     /** @brief The only retained request family that can borrow the serial resident programs. */
     class OrdinaryResidentRequest final
     {
+        /** @return Whether any declared expert participant is a CPU endpoint (hosted tier intent). */
+        static bool planHostsCPUExpertMembers(const MoERoutedExpertPlacementPlan &plan)
+        {
+            const auto members = MoEExpertOwnerMap::declaredParticipants(
+                plan, {.reject_tensor_sharded_domains = false});
+            return std::any_of(members.begin(), members.end(), [](const MoEExpertOwnerParticipant &member)
+            {
+                return member.device.is_cpu() || member.address.isCPU();
+            });
+        }
+
+        /** @return Precise diagnostic for the not-implemented TP-cohort + hosted-CPU composite. */
+        static std::string compositeDiagnostic(std::string_view reason)
+        {
+            return std::string("DeepSeek-V4 does not admit the requested tensor-parallel GPU cohort with "
+                "hosted CPU expert members (") + std::string(reason) +
+                "). The supported hosted form is ONE CUDA continuation participant with rank-local CPU "
+                "expert members on a single world rank (world_size=1), sparse-token transfer and static "
+                "whole-expert assignment. The typed TensorParallelHosted composite is not implemented.";
+        }
     public:
         /**
          * @brief Recognize the original single-request native graph capacity.
@@ -62,23 +85,62 @@ namespace llaminar2::deepseek4
          * @param world_size Population of the selected execution communicator, not GPU visibility.
          * @param transfer Authored sparse or dense row transfer mode; dense is a separate path.
          * @return Original topology for admission, recording, and directory materialization.
-         * @throws std::invalid_argument If the placement authority is inconsistent.
+         * @throws std::invalid_argument If the requested hosted-CPU composite is not implemented, or
+         *         the placement authority is inconsistent. A plan naming CPU expert members is never
+         *         silently reduced to a GPU-only graph: every membership shape that cannot resolve the
+         *         hosted topology is a hard error under the fail-fast rule.
          */
         [[nodiscard]] std::optional<MoEOverlayHostedDispatchTopology> hostedTopology(
             const MoERoutedExpertPlacementPlan &plan, int rank, int world_size, MoEExpertTransferMode transfer) const
         {
             // The serial ticket has no MPI relay and the post program consumes
             // one complete-expert static-assignment ledger, never a TP shard.
+            // The CPU-intent scan mirrors forRank's own authority ordering: an
+            // unresolved/device-resident authority is never a hosted composite.
+            const bool hosted_authority =
+                plan.authority_execution == MoEOverlayAuthorityExecutionKind::HostResident;
             if (world_size != 1 || rank != 0 || transfer != MoEExpertTransferMode::SparseTokenRows)
+            {
+                if (hosted_authority && world_size != 1 && planHostsCPUExpertMembers(plan))
+                    throw std::invalid_argument(compositeDiagnostic(
+                        "CPU expert members exist on a multi-rank world (world_size=" +
+                        std::to_string(world_size) + ")"));
                 return std::nullopt;
+            }
+            const bool hosted_cpu_intent = hosted_authority && planHostsCPUExpertMembers(plan);
             const auto continuation = std::find_if(plan.domains.begin(), plan.domains.end(),
                 [&](const auto &domain) { return domain.name == plan.continuation_domain; });
-            if (continuation == plan.domains.end() || continuation->participants.size() != 1 ||
-                continuation->routed_compute_policy == RoutedExpertComputePolicy::TensorSharded ||
-                continuation->routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns ||
-                continuation->routed_decode_assignment_policy != RoutedExpertAssignmentPolicy::StaticOwner ||
-                continuation->routed_prefill_assignment_policy != RoutedExpertAssignmentPolicy::StaticOwner)
+            if (continuation == plan.domains.end())
+            {
+                if (hosted_cpu_intent)
+                    throw std::invalid_argument(compositeDiagnostic("missing continuation domain"));
                 return std::nullopt;
+            }
+            if (continuation->participants.size() != 1)
+            {
+                if (hosted_cpu_intent)
+                    throw std::invalid_argument(compositeDiagnostic(
+                        "continuation domain has " + std::to_string(continuation->participants.size()) +
+                        " GPU participants"));
+                return std::nullopt;
+            }
+            if (continuation->routed_compute_policy == RoutedExpertComputePolicy::TensorSharded ||
+                continuation->routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
+            {
+                if (hosted_cpu_intent)
+                    throw std::invalid_argument(compositeDiagnostic(
+                        std::string("continuation uses tensor-sharded expert ownership (") +
+                        routedExpertComputePolicyToString(continuation->routed_compute_policy) + ")"));
+                return std::nullopt;
+            }
+            if (continuation->routed_decode_assignment_policy != RoutedExpertAssignmentPolicy::StaticOwner ||
+                continuation->routed_prefill_assignment_policy != RoutedExpertAssignmentPolicy::StaticOwner)
+            {
+                if (hosted_cpu_intent)
+                    throw std::invalid_argument(compositeDiagnostic(
+                        "continuation does not use static owner assignment in both phases"));
+                return std::nullopt;
+            }
             return MoEOverlayHostedDispatchTopology::forRank(plan, rank);
         }
 
