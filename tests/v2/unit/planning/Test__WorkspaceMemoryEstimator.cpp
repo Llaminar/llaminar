@@ -43,6 +43,8 @@
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
+#include "execution/compute_stages/stages/LMHeadStage.h"
+#include "tensors/TensorClasses.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
@@ -1294,13 +1296,24 @@ TEST(Test__WorkspaceMemoryEstimator, CUDAFloatingExpertsIncludeNestedBLASPointer
 
 }
 
-/** @test An external mapped CUDA output without an admission declaration is rejected. */
+/** @test The actual CUDA LM head refuses an unpriced mapped output at declaration. */
 TEST(Test__WorkspaceMemoryEstimator, CUDAUnpricedMappedOutputIsRejectedDuringDeclaration)
 {
-    EXPECT_NO_THROW(cuda::floating_gemm_workspace::requireAdmittedProjectionOutput(false));
-    EXPECT_THROW(cuda::floating_gemm_workspace::requireAdmittedProjectionOutput(true), std::invalid_argument);
-    const auto direct = cuda::floating_gemm_workspace::projectionRequirements(4096, 16384);
-    EXPECT_EQ(direct.find(GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), nullptr);
+    // Host-only metadata witness; the production stage reads isMapped(), not
+    // a driver address or a runtime stream, when declaring its workspace.
+    class MappedLogitsWitness final : public FP32Tensor
+    {
+    public:
+        MappedLogitsWitness() : FP32Tensor({1, 16}) {}
+        void publishMappedKind(bool mapped) { is_mapped_ = mapped; }
+    } logits;
+    LMHeadStage stage(LMHeadStage::Params{
+        .device_id = DeviceId::cuda(0), .logits = &logits,
+        .seq_len = 1, .d_model = 32, .vocab_size = 16});
+    EXPECT_NO_THROW((void)stage.getWorkspaceRequirements(1, 16, 32));
+    logits.publishMappedKind(true);
+    EXPECT_THROW((void)stage.getWorkspaceRequirements(1, 16, 32), std::invalid_argument);
+    logits.publishMappedKind(false);
 }
 
 /** @test Ordinary ROCm metadata and library/wrapper kernels compose one named scratch ABI. */
