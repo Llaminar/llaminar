@@ -2137,155 +2137,6 @@ __global__ __launch_bounds__(256, 3) void refineSliceMultiCTAKernel(
         sel_row[1984 + part] = bank_sz;
 }
 
-/** @brief Stage M3: 1 CTA/row merges `P` disjoint ascending refined key slices -> final `p.selected`. */
-__global__ __launch_bounds__(256, 3) void mergeSlicesMultiCTAKernel(
-    QwenSparseIndexer p, int P, int slice_cap)
-{
-    const auto r = indexerReplay(p);
-    require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
-    require(P >= 1 && P <= 16);
-    const int tid = int(threadIdx.x);
-    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
-    if (row < 0 || row >= p.row_capacity)
-        return;
-    if (row >= r.live_rows)
-    {
-        if (tid == 0)
-        {
-            p.selected_count[row] = 0;
-            if (p.selection_observations)
-                p.selection_observations[row] = {0, 0, 0, 0};
-        }
-        return;
-    }
-    const int visible = r.prefix_tokens + row + 1;
-    const int blocks = visible / 4;
-    std::int32_t *output = p.selected + std::size_t(row) * QwenSparseSelected;
-    if (blocks <= QwenSparseBlocks)
-    {
-        for (int token = tid; token < visible; token += 256)
-            output[token] = token;
-        if (tid == 0)
-        {
-            p.selected_count[row] = visible;
-            if (p.selection_observations)
-                p.selection_observations[row] = {0, 0, 0, 0};
-        }
-        return;
-    }
-
-    __shared__ Q8RefineBankStorage s;
-    __shared__ int sOff[17];
-    if (tid == 0)
-    {
-        int acc = 0;
-        for (int part = 0; part < P; ++part)
-        {
-            sOff[part] = acc;
-            acc += output[1984 + part];
-        }
-        for (int part = P; part <= 16; ++part)
-            sOff[part] = acc;
-        s.obs_compactions = 0ULL;
-        s.obs_compacted_keys = 0ULL;
-        s.obs_radix_passes = 0ULL;
-    }
-    __syncthreads();
-
-    const int N = sOff[P];
-    const int wave_id = tid / kQsaWaveSize;
-    const int wave_lane = tid % kQsaWaveSize;
-    const QsaWaveMask prior_wave = (QsaWaveMask{1} << wave_lane) - QsaWaveMask{1};
-    const auto *pk = reinterpret_cast<const std::uint32_t *>(p.scores + std::size_t(row) * p.block_capacity);
-
-    int bank_sz = 0, bank_act = 0;
-    std::uint64_t min_key = 0ULL;
-    for (int base = 0; base < N; base += 256)
-    {
-        const int g = base + tid;
-        const bool v = g < N;
-        std::uint64_t val = 0ULL;
-        if (v)
-        {
-            int part = 0;
-            if (g >= sOff[part + 8]) part += 8;
-            if (g >= sOff[part + 4]) part += 4;
-            if (g >= sOff[part + 2]) part += 2;
-            if (g >= sOff[part + 1]) part += 1;
-            const int loc = g - sOff[part];
-            const std::uint32_t *src32 = pk + part * slice_cap;
-            val = static_cast<std::uint64_t>(src32[2 * loc + 0])
-                | (static_cast<std::uint64_t>(src32[2 * loc + 1]) << 32);
-        }
-        if (min_key == 0ULL)
-        {
-            if (v)
-                s.bank[bank_act][bank_sz + tid] = val;
-            bank_sz += (N - base < 256) ? (N - base) : 256;
-            if (bank_sz > 768)
-            {
-                __syncthreads();
-                q8CompactBank512(s, bank_sz, bank_act, min_key);
-            }
-        }
-        else
-        {
-            const bool keep = v && (val > min_key);
-            const QsaWaveMask km = qsaWaveBallot(keep);
-            if (wave_lane == 0)
-                s.wave_cnt[wave_id] = static_cast<std::uint32_t>(qsaWavePopc(km));
-            __syncthreads();
-            int kb = qsaWavePopc(km & prior_wave), kt = 0;
-            #pragma unroll
-            for (int w = 0; w < kQsaWaves256; ++w)
-            {
-                const int wc = static_cast<int>(s.wave_cnt[w]);
-                if (w < wave_id) kb += wc;
-                kt += wc;
-            }
-            if (keep)
-            {
-                const int dst_idx = bank_sz + kb;
-                require(dst_idx < 1024);
-                s.bank[bank_act][dst_idx] = val;
-            }
-            bank_sz += kt;
-            __syncthreads();
-            if (bank_sz > 768)
-                q8CompactBank512(s, bank_sz, bank_act, min_key);
-        }
-    }
-    __syncthreads();
-    require(bank_sz >= QwenSparseBlocks);
-    if (bank_sz > QwenSparseBlocks)
-        q8CompactBank512(s, bank_sz, bank_act, min_key);
-
-    const auto *fb = s.bank[bank_act];
-    for (int i = tid; i < QwenSparseBlocks; i += 256)
-    {
-        const int blk = bounded_selection::originalId(fb[i]);
-        #pragma unroll
-        for (int member = 0; member < 4; ++member)
-            output[i * 4 + member] = blk * 4 + member;
-    }
-    if (tid < visible % 4)
-        output[2048 + tid] = blocks * 4 + tid;
-    if (tid == 0)
-    {
-        p.selected_count[row] = 2048 + visible % 4;
-        if (p.selection_observations)
-            p.selection_observations[row] = {
-                static_cast<std::uint64_t>(blocks),
-                s.obs_compactions,
-                s.obs_compacted_keys,
-                s.obs_radix_passes};
-    }
-}
-
-// ============================================================================
-// Single-CTA per row path for prefill M > 16 (already saturates all 60 CUs)
-// ============================================================================
-
 inline constexpr int kQsaBf16HistBase = 0x3b80; ///< BF16 lower bin anchor (`~0.0039`); spans `[0x3b80..0x437e]` (`~254.0`) at 1.56%/bin.
 
 /** @brief Monotonic 1024-bin mapping of non-negative 16-bit BF16 keys (`[0x0000..0x7f80] -> [0..1023]`). */
@@ -2391,6 +2242,173 @@ __device__ __forceinline__ std::uint32_t q8FindHistBF16_1024(
     __syncthreads();
     return static_cast<std::uint32_t>(shared_out);
 }
+
+/** @brief Stage M3: 1 CTA/row merges `P` disjoint ascending refined key slices -> final `p.selected`. */
+__global__ __launch_bounds__(256, 3) void mergeSlicesMultiCTAKernel(
+    QwenSparseIndexer p, int P, int slice_cap)
+{
+    const auto r = indexerReplay(p);
+    require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    require(P >= 1 && P <= 16);
+    const int tid = int(threadIdx.x);
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    if (row < 0 || row >= p.row_capacity)
+        return;
+    if (row >= r.live_rows)
+    {
+        if (tid == 0)
+        {
+            p.selected_count[row] = 0;
+            if (p.selection_observations)
+                p.selection_observations[row] = {0, 0, 0, 0};
+        }
+        return;
+    }
+    const int visible = r.prefix_tokens + row + 1;
+    const int blocks = visible / 4;
+    std::int32_t *output = p.selected + std::size_t(row) * QwenSparseSelected;
+    if (blocks <= QwenSparseBlocks)
+    {
+        for (int token = tid; token < visible; token += 256)
+            output[token] = token;
+        if (tid == 0)
+        {
+            p.selected_count[row] = visible;
+            if (p.selection_observations)
+                p.selection_observations[row] = {0, 0, 0, 0};
+        }
+        return;
+    }
+
+    __shared__ Q8RefineBankStorage s;
+    __shared__ int sOff[17];
+    if (tid == 0)
+    {
+        int acc = 0;
+        for (int part = 0; part < P; ++part)
+        {
+            sOff[part] = acc;
+            acc += output[1984 + part];
+        }
+        for (int part = P; part <= 16; ++part)
+            sOff[part] = acc;
+        s.obs_compactions = 0ULL;
+        s.obs_compacted_keys = 0ULL;
+        s.obs_radix_passes = 0ULL;
+    }
+    __syncthreads();
+
+    const int N = sOff[P];
+    const int wave_id = tid / kQsaWaveSize;
+    const int wave_lane = tid % kQsaWaveSize;
+    const QsaWaveMask prior_wave = (QsaWaveMask{1} << wave_lane) - QsaWaveMask{1};
+    const auto *pk = reinterpret_cast<const std::uint32_t *>(p.scores + std::size_t(row) * p.block_capacity);
+
+    auto loadSliceKey = [&](int g) __attribute__((always_inline)) -> std::uint64_t {
+        int part = 0;
+        if (g >= sOff[part + 8]) part += 8;
+        if (g >= sOff[part + 4]) part += 4;
+        if (g >= sOff[part + 2]) part += 2;
+        if (g >= sOff[part + 1]) part += 1;
+        const int loc = g - sOff[part];
+        const std::uint32_t *src32 = pk + part * slice_cap;
+        return static_cast<std::uint64_t>(src32[2 * loc + 0])
+             | (static_cast<std::uint64_t>(src32[2 * loc + 1]) << 32);
+    };
+
+    // Sound 1-pass 1024-bin BF16 lower-bound pre-filter (overlaid on s.bank[1], 0B extra LDS):
+    // prunes strictly below the 512th key's 2-BF16-ULP bin before bank ingestion, reducing
+    // repeated q8CompactBank512 radix compactions to <= 1 while preserving exact ascending block order.
+    std::uint32_t bf16_cut = 0u;
+    if (N > 768)
+    {
+        auto *h1024 = reinterpret_cast<std::uint32_t *>(s.bank[1]);
+        for (int i = tid; i < 1024; i += 256)
+            h1024[i] = 0u;
+        __syncthreads();
+        std::uint32_t z0 = 0u;
+        for (int g = tid; g < N; g += 256)
+        {
+            const std::uint64_t val = loadSliceKey(g);
+            const std::uint32_t bin = q8Bf16ToBin1024(static_cast<std::uint32_t>(val >> 48));
+            if (bin == 0u) ++z0; else atomicAdd(&h1024[bin], 1u);
+        }
+        #pragma unroll
+        for (int off = kQsaWaveSize >> 1; off > 0; off >>= 1)
+            z0 += __shfl_xor(z0, off, kQsaWaveSize);
+        if (wave_lane == 0 && z0 != 0u)
+            atomicAdd(&h1024[0], z0);
+        __syncthreads();
+        bf16_cut = q8FindHistBF16_1024(h1024, s.shift, false);
+        if (tid == 0)
+        {
+            ++s.obs_compactions;
+            s.obs_compacted_keys += static_cast<std::uint64_t>(N);
+        }
+    }
+    const std::uint64_t cut64 = static_cast<std::uint64_t>(bf16_cut) << 48;
+
+    int bank_sz = 0, bank_act = 0;
+    std::uint64_t min_key = 0ULL;
+    for (int base = 0; base < N; base += 256)
+    {
+        const int g = base + tid;
+        const bool v = g < N;
+        const std::uint64_t val = v ? loadSliceKey(g) : 0ULL;
+        const bool keep = v && (min_key != 0ULL ? (val > min_key) : (val >= cut64));
+        const QsaWaveMask km = qsaWaveBallot(keep);
+        if (wave_lane == 0)
+            s.wave_cnt[wave_id] = static_cast<std::uint32_t>(qsaWavePopc(km));
+        __syncthreads();
+        int kb = qsaWavePopc(km & prior_wave), kt = 0;
+        #pragma unroll
+        for (int w = 0; w < kQsaWaves256; ++w)
+        {
+            const int wc = static_cast<int>(s.wave_cnt[w]);
+            if (w < wave_id) kb += wc;
+            kt += wc;
+        }
+        if (keep)
+        {
+            const int dst_idx = bank_sz + kb;
+            require(dst_idx < 1024);
+            s.bank[bank_act][dst_idx] = val;
+        }
+        bank_sz += kt;
+        __syncthreads();
+        if (bank_sz > 768)
+            q8CompactBank512(s, bank_sz, bank_act, min_key);
+    }
+    __syncthreads();
+    require(bank_sz >= QwenSparseBlocks);
+    if (bank_sz > QwenSparseBlocks)
+        q8CompactBank512(s, bank_sz, bank_act, min_key);
+
+    const auto *fb = s.bank[bank_act];
+    for (int i = tid; i < QwenSparseBlocks; i += 256)
+    {
+        const int blk = bounded_selection::originalId(fb[i]);
+        #pragma unroll
+        for (int member = 0; member < 4; ++member)
+            output[i * 4 + member] = blk * 4 + member;
+    }
+    if (tid < visible % 4)
+        output[2048 + tid] = blocks * 4 + tid;
+    if (tid == 0)
+    {
+        p.selected_count[row] = 2048 + visible % 4;
+        if (p.selection_observations)
+            p.selection_observations[row] = {
+                static_cast<std::uint64_t>(blocks),
+                s.obs_compactions,
+                s.obs_compacted_keys,
+                s.obs_radix_passes};
+    }
+}
+
+// ============================================================================
+// Single-CTA per row path for prefill M > 16 (already saturates all 60 CUs)
+// ============================================================================
 
 /**
  * @brief Fused 1-CTA/row 10-bit dual BF16 histogram + `DefIn` skip + 16-lane zero-`ds_bpermute` DPP
