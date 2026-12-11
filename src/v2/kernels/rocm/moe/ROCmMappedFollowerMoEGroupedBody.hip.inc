@@ -638,14 +638,16 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 __syncthreads();
             };
 
-            auto runHalfWave = [&]<int CB, bool CodedZeroPhase, bool UseSlc>(
+            auto runHalfWave = [&]<int CB, int LayMode, bool UseSlc>(
                 const std::uint32_t *iq3_lds, const std::uint64_t *iq2_glb, const uint2 *iq2_lds) __attribute__((always_inline))
             {
-                constexpr std::uint8_t kFixedLay = CodedZeroPhase ? 0x80u : 0u;
-                const std::uint8_t eff_lay = CodedZeroPhase ? kFixedLay : w_lay;
+                constexpr bool CodedZeroPhase = (LayMode == 1);
+                constexpr bool kFixedFlat = (LayMode == 0);
+                const std::uint8_t eff_lay = CodedZeroPhase ? static_cast<std::uint8_t>(0x80u)
+                                           : (kFixedFlat ? static_cast<std::uint8_t>(0u) : w_lay);
                 constexpr bool kUseIq3 = (CB == 11 || CB == 12);
                 constexpr bool kUseIq2 = (CB == 13 || CB == 14 || CB == 15);
-                constexpr bool kSplitMeta = (!CodedZeroPhase && UseSlc);
+                constexpr bool kSplitMeta = !CodedZeroPhase;
 
                 const int my_b_beg = (khalf == 0u) ? 0 : mid_b;
                 const int my_b_end = (khalf == 0u) ? mid_b : bpr;
@@ -655,7 +657,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 FastWeightBlock<CB> wcur{};
                 std::uint32_t lin = static_cast<std::uint32_t>(my_b_beg) * uN + ucol;
                 if (my_b_beg < my_b_end)
-                    fetchFastWeightBlockPtrsU32<CB, true, false, UseSlc, UseSlc>(
+                    fetchFastWeightBlockPtrsU32<CB, true, false, true, UseSlc>(
                         wp, ws, wm, eff_lay, lin, static_cast<std::uint32_t>(my_b_beg), uN, wcur);
 
                 std::uint32_t cached_sb = 0xFFFFFFFFu;
@@ -691,7 +693,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                         const bool has_nb = (b + 1 < my_b_end);
                         lin += has_nb ? uN : 0u;
                         if (has_nb)
-                            fetchFastWeightBlockPtrsU32<CB, true, false, UseSlc, UseSlc>(
+                            fetchFastWeightBlockPtrsU32<CB, true, false, true, UseSlc>(
                                 wp, ws, wm, eff_lay, lin, static_cast<std::uint32_t>(b + 1), uN, wcur);
 
                         grpAccum4<CB>(
@@ -730,24 +732,40 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                     if (__builtin_expect(w_lay == 0x80u, 1))
                     {
 #if defined(__GFX9__)
-                        if (!is_split) runHalfWave.template operator()<CB, true, true>(iq3_l, iq2_g, iq2_l);
-                        else           runHalfWave.template operator()<CB, true, false>(iq3_l, iq2_g, iq2_l);
+                        if (!is_split) runHalfWave.template operator()<CB, 1, true>(iq3_l, iq2_g, iq2_l);
+                        else           runHalfWave.template operator()<CB, 1, false>(iq3_l, iq2_g, iq2_l);
 #else
-                        runHalfWave.template operator()<CB, true, false>(iq3_l, iq2_g, iq2_l);
+                        runHalfWave.template operator()<CB, 1, false>(iq3_l, iq2_g, iq2_l);
 #endif
+                    }
+                    else if constexpr (CB == 5 || CB == 7)
+                    {
+                        if (__builtin_expect(w_lay == 0u, 1))
+                        {
+#if defined(__GFX9__)
+                            if (!is_split) runHalfWave.template operator()<CB, 0, true>(iq3_l, iq2_g, iq2_l);
+                            else           runHalfWave.template operator()<CB, 0, false>(iq3_l, iq2_g, iq2_l);
+#else
+                            runHalfWave.template operator()<CB, 0, false>(iq3_l, iq2_g, iq2_l);
+#endif
+                        }
+                        else
+                        {
+                            runHalfWave.template operator()<CB, 2, false>(iq3_l, iq2_g, iq2_l);
+                        }
                     }
                     else
                     {
-                        runHalfWave.template operator()<CB, false, false>(iq3_l, iq2_g, iq2_l);
+                        runHalfWave.template operator()<CB, 2, false>(iq3_l, iq2_g, iq2_l);
                     }
                 }
                 else
                 {
 #if defined(__GFX9__)
-                    if (!is_split) runHalfWave.template operator()<CB, false, true>(iq3_l, iq2_g, iq2_l);
-                    else           runHalfWave.template operator()<CB, false, false>(iq3_l, iq2_g, iq2_l);
+                    if (!is_split) runHalfWave.template operator()<CB, 0, true>(iq3_l, iq2_g, iq2_l);
+                    else           runHalfWave.template operator()<CB, 0, false>(iq3_l, iq2_g, iq2_l);
 #else
-                    runHalfWave.template operator()<CB, false, false>(iq3_l, iq2_g, iq2_l);
+                    runHalfWave.template operator()<CB, 0, false>(iq3_l, iq2_g, iq2_l);
 #endif
                 }
             };
@@ -966,10 +984,12 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 __syncthreads();
             };
 
-            auto runDn128 = [&]<bool CodedZeroPhase, bool UseSlc>() __attribute__((always_inline)) {
-                constexpr std::uint8_t kFixedLay = CodedZeroPhase ? 0x80u : 0u;
-                const std::uint8_t eff_lay = CodedZeroPhase ? kFixedLay : w_lay;
-                constexpr bool kSplitMeta = (!CodedZeroPhase && UseSlc);
+            auto runDn128 = [&]<int LayMode, bool UseSlc>() __attribute__((always_inline)) {
+                constexpr bool CodedZeroPhase = (LayMode == 1);
+                constexpr bool kFixedFlat = (LayMode == 0);
+                const std::uint8_t eff_lay = CodedZeroPhase ? static_cast<std::uint8_t>(0x80u)
+                                           : (kFixedFlat ? static_cast<std::uint8_t>(0u) : w_lay);
+                constexpr bool kSplitMeta = !CodedZeroPhase;
 
                 int my_p = 0;
                 int part_end = min(bpr, bpp);
@@ -977,7 +997,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 FastWeightBlock<DownCB> wcur{};
                 std::uint32_t lin = ucol;
                 if (bpr > 0)
-                    fetchFastWeightBlockPtrsU32<DownCB, true, false, UseSlc, UseSlc>(wp, ws, wm, eff_lay, lin, 0u, uH, wcur);
+                    fetchFastWeightBlockPtrsU32<DownCB, true, false, true, UseSlc>(wp, ws, wm, eff_lay, lin, 0u, uH, wcur);
 
                 std::uint32_t cached_sb = 0xFFFFFFFFu;
                 float pre_d = 0.0f, pre_dmin = 0.0f;
@@ -1012,7 +1032,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                         const bool has_nb = (b + 1 < bpr);
                         lin += has_nb ? uH : 0u;
                         if (has_nb)
-                            fetchFastWeightBlockPtrsU32<DownCB, true, false, UseSlc, UseSlc>(
+                            fetchFastWeightBlockPtrsU32<DownCB, true, false, true, UseSlc>(
                                 wp, ws, wm, eff_lay, lin, static_cast<std::uint32_t>(b + 1), uH, wcur);
 
                         grpAccum4<DownCB>(smem.u.dn.sA[kb], smem.u.dn.sMeta[kb], w, wf_sc, wf_mn, rows, p0, p1, p2, p3);
@@ -1036,24 +1056,40 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 if (__builtin_expect(w_lay == 0x80u, 1))
                 {
 #if defined(__GFX9__)
-                    if (!is_split) runDn128.template operator()<true, true>();
-                    else           runDn128.template operator()<true, false>();
+                    if (!is_split) runDn128.template operator()<1, true>();
+                    else           runDn128.template operator()<1, false>();
 #else
-                    runDn128.template operator()<true, false>();
+                    runDn128.template operator()<1, false>();
 #endif
+                }
+                else if constexpr (DownCB == 5 || DownCB == 7)
+                {
+                    if (__builtin_expect(w_lay == 0u, 1))
+                    {
+#if defined(__GFX9__)
+                        if (!is_split) runDn128.template operator()<0, true>();
+                        else           runDn128.template operator()<0, false>();
+#else
+                        runDn128.template operator()<0, false>();
+#endif
+                    }
+                    else
+                    {
+                        runDn128.template operator()<2, false>();
+                    }
                 }
                 else
                 {
-                    runDn128.template operator()<false, false>();
+                    runDn128.template operator()<2, false>();
                 }
             }
             else
             {
 #if defined(__GFX9__)
-                if (!is_split) runDn128.template operator()<false, true>();
-                else           runDn128.template operator()<false, false>();
+                if (!is_split) runDn128.template operator()<0, true>();
+                else           runDn128.template operator()<0, false>();
 #else
-                runDn128.template operator()<false, false>();
+                runDn128.template operator()<0, false>();
 #endif
             }
 

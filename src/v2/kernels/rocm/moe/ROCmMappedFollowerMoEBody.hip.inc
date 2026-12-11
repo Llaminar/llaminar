@@ -716,7 +716,7 @@ namespace llaminar2::rocm::mapped_follower_moe
     }
 
     /** @brief Stream K-partitions `[p_beg, p_end)` for 1 column (`M=1`) with 2-in-flight SLC + hoisted superblock. */
-    template <int CB, bool CodedZeroPhase, unsigned MaxCachedBlocks, unsigned ColStride>
+    template <int CB, int LayMode, unsigned MaxCachedBlocks, unsigned ColStride>
     __device__ __forceinline__ void m1StreamPartitionsFast(
         const uint8_t *wp,
         const uint16_t *ws,
@@ -745,8 +745,10 @@ namespace llaminar2::rocm::mapped_follower_moe
         const unsigned b_end = min(bpr, p_end * bpp);
         if (b_start >= b_end) return;
 
-        constexpr std::uint8_t kFixedLay = CodedZeroPhase ? 0x80u : 0u;
-        const std::uint8_t eff_lay = CodedZeroPhase ? kFixedLay : w_lay;
+        constexpr bool CodedZeroPhase = (LayMode == 1);
+        constexpr bool kFixedFlat = (LayMode == 0);
+        const std::uint8_t eff_lay = CodedZeroPhase ? static_cast<std::uint8_t>(0x80u)
+                                   : (kFixedFlat ? static_cast<std::uint8_t>(0u) : w_lay);
         constexpr bool kUseIq3 = (CB == 11 || CB == 12 || CB == 8);
         constexpr bool kUseIq2 = (CB == 13 || CB == 14 || CB == 15);
 #if defined(__GFX9__)
@@ -1226,19 +1228,32 @@ namespace llaminar2::rocm::mapped_follower_moe
                             if constexpr (kFastIsSBCodedCapable<CB>)
                             {
                                 if (__builtin_expect(w_lay == 0x80u, 1))
-                                    m1StreamPartitionsFast<CB, true, kM1CachedHBlocks, 32u>(
+                                    m1StreamPartitionsFast<CB, 1, kM1CachedHBlocks, 32u>(
                                         wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
                                         smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
                                         iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
+                                else if constexpr (CB == 5 || CB == 7)
+                                {
+                                    if (__builtin_expect(w_lay == 0u, 1))
+                                        m1StreamPartitionsFast<CB, 0, kM1CachedHBlocks, 32u>(
+                                            wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
+                                            smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
+                                            iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
+                                    else
+                                        m1StreamPartitionsFast<CB, 2, kM1CachedHBlocks, 32u>(
+                                            wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
+                                            smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
+                                            iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
+                                }
                                 else
-                                    m1StreamPartitionsFast<CB, false, kM1CachedHBlocks, 32u>(
+                                    m1StreamPartitionsFast<CB, 2, kM1CachedHBlocks, 32u>(
                                         wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
                                         smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
                                         iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
                             }
                             else
                             {
-                                m1StreamPartitionsFast<CB, false, kM1CachedHBlocks, 32u>(
+                                m1StreamPartitionsFast<CB, 0, kM1CachedHBlocks, 32u>(
                                     wp, ws, wm, w_lay, col, F, p_beg, p_end, bpp, h_blocks,
                                     smem.u.p1.h_q8, smem.u.p1.h_meta, hq8, hsc, hsm, nullptr,
                                     iq3_l, iq2_g, iq2_l, smem.u.p1.part[is_up], col32);
@@ -1523,19 +1538,32 @@ namespace llaminar2::rocm::mapped_follower_moe
                         if constexpr (kFastIsSBCodedCapable<DownCB>)
                         {
                             if (__builtin_expect(w_lay == 0x80u, 1))
-                                m1StreamPartitionsFast<DownCB, true, kM1CachedFBlocks, kDnTileCols>(
+                                m1StreamPartitionsFast<DownCB, 1, kM1CachedFBlocks, kDnTileCols>(
                                     wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
                                     smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
                                     dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
+                            else if constexpr (DownCB == 5 || DownCB == 7)
+                            {
+                                if (__builtin_expect(w_lay == 0u, 1))
+                                    m1StreamPartitionsFast<DownCB, 0, kM1CachedFBlocks, kDnTileCols>(
+                                        wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
+                                        smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
+                                        dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
+                                else
+                                    m1StreamPartitionsFast<DownCB, 2, kM1CachedFBlocks, kDnTileCols>(
+                                        wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
+                                        smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
+                                        dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
+                            }
                             else
-                                m1StreamPartitionsFast<DownCB, false, kM1CachedFBlocks, kDnTileCols>(
+                                m1StreamPartitionsFast<DownCB, 2, kM1CachedFBlocks, kDnTileCols>(
                                     wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
                                     smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
                                     dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
                         }
                         else
                         {
-                            m1StreamPartitionsFast<DownCB, false, kM1CachedFBlocks, kDnTileCols>(
+                            m1StreamPartitionsFast<DownCB, 0, kM1CachedFBlocks, kDnTileCols>(
                                 wp, ws, wm, w_lay, col, H, p_beg, p_end, bpp, f_blocks,
                                 smem.u.p2.f_q8, smem.u.p2.f_meta, aq8_k, asc_k, asm_k, nullptr,
                                 dn_iq3_lds, dn_iq2_glb, dn_iq2_lds, smem.u.p2.part, col_in);
