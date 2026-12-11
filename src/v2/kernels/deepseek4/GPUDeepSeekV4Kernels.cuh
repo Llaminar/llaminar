@@ -459,7 +459,7 @@ struct IndexerShortlistScratch
 };
 
 /** @brief Publish the original ascending shortlist for one row, with no score reads when all keys fit. */
-template <class IndexerArgs>
+template <class IndexerArgs, bool CompactPrefill = false>
 __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerArgs &a, int r, int passRow,
     int visible, bool skipAllFitScores, IndexerShortlistScratch &bank, int poolStride = 0)
 {
@@ -470,7 +470,9 @@ __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerArgs &a,
         for (auto k = static_cast<int>(threadIdx.x); k < a.topK; k += kThreads) out[k] = k < keep ? k : -1;
         return;
     }
-    if constexpr (std::is_same_v<IndexerArgs, IndexerTopKArgs>) poolStride = a.poolRows;
+    // Only counted-prefill uses a device-live score pitch. The key pool and
+    // fixed/decode score views retain their compiled physical row contracts.
+    if constexpr (std::is_same_v<IndexerArgs, IndexerTopKArgs> && !CompactPrefill) poolStride = a.poolRows;
     const float *scores = a.scores + static_cast<std::size_t>(passRow) * poolStride;
     auto &histogram = bank.histogram;
     auto &prefix = bank.prefix;

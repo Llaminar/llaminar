@@ -81,6 +81,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
     constexpr int outGuard = 2;
     DeviceBuffer<float> dQ(capacity * heads * width), dKV(kv.size()), dSinks(heads),
         dOut(dQ.count + 2 * outGuard), dIdxQ(indexQuery.size()), dWeights(capacity * idxHeads), dScores(scoreRows * poolRows + 2),
+        dReferenceScores(capacity * poolRows + 2),
         dPartial(deepSeekV4SparseAttentionPartialElements(heads, width) + 2);
     DeviceBuffer<std::uint8_t> dPool(poolSeed.size()), dRaw(ringSeed.size()), dIdx(idxSeed.size());
     DeviceBuffer<std::int32_t> dSelected(capacity * topK + 2), dPositions(capacity), dLive(3), dTokens(capacity);
@@ -159,7 +160,8 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
             auto pos = std::vector<std::int32_t>(capacity, -1);
             for (int r = 0; r < rows; ++r) pos[r] = start + r;
             upload(dPositions, pos);
-            if (start == scoreDominantStart)
+            if (start == scoreDominantStart || (!decode && ratio == 4 &&
+                    ((start == 0 && rows == capacity) || rows == 7 || rows == 0)))
             {
                 // Preserve the production selector and native graph lowering.
                 // Substitute only the private test graph's leaf so the exact
@@ -180,18 +182,35 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                 count = 1u;
                 CUDA_OK(cudaGraphGetRootNodes(chain, &selector, &count));
                 ASSERT_EQ(count, 1u);
-                count = 1u;
-                CUDA_OK(cudaGraphNodeGetDependentNodes(selector, &leaf, nullptr, &count));
-                ASSERT_EQ(count, 1u);
+                count = 0u;
+                CUDA_OK(cudaGraphGetNodes(chain, nullptr, &count));
+                std::vector<cudaGraphNode_t> leaves(count);
+                CUDA_OK(cudaGraphGetNodes(chain, leaves.data(), &count));
                 cudaKernelNodeParams work{};
-                CUDA_OK(cudaGraphKernelNodeGetParams(leaf, &work));
+                for (auto node : leaves)
+                {
+                    cudaGraphNodeType type{};
+                    CUDA_OK(cudaGraphNodeGetType(node, &type));
+                    if (node == selector || type != cudaGraphNodeTypeKernel) continue;
+                    cudaKernelNodeParams params{};
+                    CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
+                    const char *name = nullptr;
+                    CUDA_OK(cudaFuncGetName(&name, params.func));
+                    if (decode || std::string_view{name}.find("competitiveShortlistKernel") != std::string_view::npos)
+                    {
+                        ASSERT_EQ(leaf, nullptr);
+                        leaf = node;
+                        work = params;
+                    }
+                }
+                ASSERT_NE(leaf, nullptr);
                 int residentBlocks = 0;
                 CUDA_OK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&residentBlocks, work.func,
                     static_cast<int>(work.blockDim.x), work.sharedMemBytes));
                 ASSERT_GT(residentBlocks, 0);
                 const auto sms = llaminar2::cudaHardwareMetadata().at(ordinal).sm_count;
                 ASSERT_GT(sms, 1); // The original program reserves one SM in this fixture.
-                const auto resident = static_cast<unsigned>(residentBlocks * (sms - 1));
+                const auto resident = static_cast<unsigned>((decode ? residentBlocks : 1) * (sms - 1));
                 void *arguments[]{&submitted.data};
                 work.func = backend::test_detail::submittedGridProbeEntry();
                 work.sharedMemBytes = 0;
@@ -201,10 +220,26 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                 CUDA_OK(cudaGraphKernelNodeGetAttribute(leaf, cudaKernelNodeAttributeCooperative, &cooperative));
                 ASSERT_EQ(cooperative.cooperative, 1);
                 ASSERT_TRUE(probe.instantiate());
-                ASSERT_EQ(probe.loweredLiveLaunchSiteCount(), 1u);
+                ASSERT_EQ(probe.loweredLiveLaunchSiteCount(), decode ? 1u : countedSites);
+                if (!decode)
+                {
+                    // The other ordinary leaves still run. Feed their sparse
+                    // reads real in-range IDs for this grid-only probe.
+                    upload(dSelected, std::vector<std::int32_t>(dSelected.count, 0));
+                    upload(dRaw, ringSeed);
+                    upload(dLive, std::vector<std::int32_t>{guard, rows, guard});
+                }
                 ASSERT_TRUE(probe.launch());
                 CUDA_OK(cudaStreamSynchronize(stream_));
-                EXPECT_EQ(download(submitted), (std::vector<unsigned>{std::min(resident, stockBlocks), 1, 1, 256, 1, 1}));
+                if (!rows)
+                    EXPECT_EQ(download(submitted), (std::vector<unsigned>(6, 0)));
+                else
+                {
+                    // These deliberately short prefill frames fit in a
+                    // single live-pitch pass; the old cap was four rows.
+                    const auto workRows = decode ? stockBlocks : static_cast<unsigned>(rows);
+                    EXPECT_EQ(download(submitted), (std::vector<unsigned>{std::min(resident, workRows), 1, 1, 256, 1, 1}));
+                }
             }
             const auto reset = [&] {
                 upload(dOut, std::vector<float>(dOut.count, poison));
@@ -218,7 +253,12 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
             {
                 if (auto i = binding.indexer)
                 {
+                    // Independent fixed-pitch oracle: retain every logical row
+                    // so neither implementation's slab overwrite order is the answer.
+                    upload(dReferenceScores, std::vector<float>(dReferenceScores.count, poison));
                     i->extent = {rows, nullptr};
+                    i->scores = dReferenceScores.data + 1;
+                    i->scoreRows = rows;
                     gpu_->indexerTopK(*i, stream_);
                 }
                 auto a = binding.attention; auto raw = binding.raw;
@@ -230,7 +270,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
             const auto out = download(dOut);
             const auto raw = download(dRaw);
             const auto selected = download(dSelected);
-            const auto referenceScores = download(dScores);
+            const auto referenceScores = rows && ratio == 4 ? download(dReferenceScores) : std::vector<float>{};
             const auto fullPartials = download(dPartial);
             reset();
             upload(dLive, std::vector<std::int32_t>{guard, rows, guard});
@@ -250,26 +290,29 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
             EXPECT_EQ(download(dLive), (std::vector<std::int32_t>{guard, rows, guard}));
             const auto scores = download(dScores);
             EXPECT_EQ(scores.front(), poison); EXPECT_EQ(scores.back(), poison);
-            if (ratio == 4)
-                for (int slot = 0; slot < scoreRows; ++slot)
+            if (ratio == 4 && rows)
+            {
+                const int lastVisible = std::min((start + rows) / ratio, poolRows);
+                const int pitch = decode ? poolRows : std::max(1, lastVisible);
+                const int pass = decode ? scoreRows : std::min(rows, scoreRows * poolRows / pitch);
+                // Reconstruct physical ownership from the definition, without
+                // using the production layout helper. Earlier passes can leave
+                // words beyond a later pass's written range untouched.
+                auto expected = std::vector<float>(scores.size(), poison);
+                for (int r = 0; r < rows; ++r)
                 {
-                    const int last = slot < rows ? slot + ((rows - 1 - slot) / scoreRows) * scoreRows : -1;
-                    const int visible = last >= 0 ? std::min((start + last + 1) / ratio, poolRows) : 0;
-                    const int writes = visible > topK ? visible : 0;
-                    const auto *actualScore = scores.data() + 1 + slot * poolRows;
-                    const auto *referenceScore = referenceScores.data() + 1 + slot * poolRows;
-                    // The standalone scorer writes all-fit scores, whereas
-                    // the native path must bypass them. Only the latest
-                    // competitive writer owns readable scores in each slot.
-                    EXPECT_EQ(std::memcmp(actualScore, referenceScore, writes * sizeof(float)), 0);
-                    if (last == subnormalRow && writes)
-                        EXPECT_TRUE(std::any_of(referenceScore, referenceScore + writes, [](float x) {
+                    const int visible = std::min((start + r + 1) / ratio, poolRows);
+                    if (visible <= topK) continue;
+                    const auto *ref = referenceScores.data() + 1 + r * poolRows;
+                    std::copy_n(ref, visible, expected.data() + 1 + (r % pass) * pitch);
+                    if (r == subnormalRow)
+                        EXPECT_TRUE(std::any_of(ref, ref + visible, [](float x) {
                             const auto magnitude = qat::bitsOf(x) & 0x7fffffffu;
                             return magnitude && magnitude < 0x00800000u;
                         }));
-                    EXPECT_TRUE(std::all_of(actualScore + writes, actualScore + poolRows,
-                        [&](float x) { return x == poison; }));
                 }
+                EXPECT_EQ(std::memcmp(scores.data(), expected.data(), scores.size()*sizeof(float)),0);
+            }
             if (decode)
             {
                 const int rawKeys = std::min(start + 1, window);

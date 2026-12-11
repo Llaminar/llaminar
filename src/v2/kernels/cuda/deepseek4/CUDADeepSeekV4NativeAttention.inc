@@ -10,6 +10,7 @@
 #include "CUDADeepSeekV4CountedIndexer.cuh"
 #include "CUDADeepSeekV4FixedDecodeGrid.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
+#include "kernels/common/CountedIndexerPass.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 
 #include <cooperative_groups.h>
@@ -50,12 +51,12 @@ namespace
         return static_cast<unsigned>(start);
     }
 
-    /** @brief Selection has one task per live row; the score producer has
-     * at most one group per row. The former bounds both live waves. */
-    __device__ __forceinline__ unsigned countedShortlistBlocks(const CompetitiveShortlist &s,
-        unsigned rows, unsigned resident)
+    /** @brief Derive the same compact slab view in the launch selector and resident body. */
+    __device__ __forceinline__ CountedIndexerPass countedScorePass(const CompetitiveShortlist &s,
+        unsigned start, unsigned rows)
     {
-        return min(resident, min(rows, static_cast<unsigned>(s.indexer.scoreRows)));
+        return CountedIndexerPass::forChunk(start, rows, s.work.interval, s.indexer.topK,
+            s.indexer.poolRows, s.indexer.scoreRows);
     }
 
     /** @brief Resident row-group IMMA scoring and original ordered radix selection. */
@@ -65,20 +66,21 @@ namespace
         const auto rows = static_cast<unsigned>(backend::liveRows(s.indexer.extent));
         if (!rows) backend::invalidDeviceState();
         const auto start = checkedStart(s.indexer.positions, rows);
-        if (gridDim.x != countedShortlistBlocks(s, rows, resident)) backend::invalidDeviceState();
+        const auto pass = countedScorePass(s, start, rows);
+        if (gridDim.x != pass.blocks(resident)) backend::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
-        const auto cap = static_cast<unsigned>(s.indexer.scoreRows);
+        __shared__ backend::IndexerShortlistScratch selection;
         extern __shared__ __align__(16) std::uint8_t scoreShared[];
         for (unsigned base = 0u; base < rows;)
         {
-            const auto count = min(cap, rows - base);
+            const auto count = min(pass.rows, rows - base);
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
             const auto tiles = (span.rows + s.tile.rows - 1u) / s.tile.rows;
             for (unsigned task = blockIdx.x; task < tiles; task += gridDim.x)
             {
                 const auto row = task * s.tile.rows;
                 counted_indexer::scoreRows(s.indexer, s.tile, start, base, span.skipped + row,
-                    min(s.tile.rows, span.rows - row), scoreShared);
+                    min(s.tile.rows, span.rows - row), pass.pitch, scoreShared);
             }
             // No score has a reader before the whole pass is complete. An
             // all-fit pass needs neither score writes nor this dependency.
@@ -87,8 +89,9 @@ namespace
             {
                 const auto visible = min((start + base + k + 1u) / s.work.interval,
                     static_cast<unsigned>(s.indexer.poolRows));
-                backend::publishIndexerShortlistRow(s.indexer, static_cast<int>(base + k), static_cast<int>(k),
-                    static_cast<int>(visible), true);
+                backend::publishIndexerShortlistRow<IndexerTopKArgs, true>(s.indexer,
+                    static_cast<int>(base + k), static_cast<int>(k), static_cast<int>(visible),
+                    true, selection, static_cast<int>(pass.pitch));
                 __syncthreads();
             }
             base += count;
@@ -211,8 +214,8 @@ namespace
         cudaGraphDeviceNode_t raw, AttentionRows a, CompetitiveShortlist s, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        if (rows) (void)checkedStart(a.positions, rows);
-        setAttentionWork(shortlist, countedShortlistBlocks(s, rows, resident));
+        const auto first = rows ? checkedStart(a.positions, rows) : 0u;
+        setAttentionWork(shortlist, countedScorePass(s, first, rows).blocks(resident));
         setAttentionWork(attention, rows * a.groups);
         setAttentionWork(raw, min(rows, a.window));
     }
@@ -229,7 +232,7 @@ namespace
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         const auto first = rows ? checkedStart(a.positions, rows) : 0u;
-        setAttentionWork(shortlist, countedShortlistBlocks(s, rows, resident));
+        setAttentionWork(shortlist, countedScorePass(s, first, rows).blocks(resident));
         setAttentionWork(attention, sparsePrefillBlocks(a, first, rows));
     }
 

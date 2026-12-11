@@ -34,7 +34,7 @@ namespace
         const auto first = rows ? checkedStart(a.attention.positions, rows) : 0u;
         setAttentionWork(ingress, prefillIngressGrid(a.ingress, rows, a.ingressResident));
         if constexpr (Selected)
-            setAttentionWork(shortlist, countedShortlistBlocks(a.shortlist, rows, a.shortlistResident));
+            setAttentionWork(shortlist, countedScorePass(a.shortlist, first, rows).blocks(a.shortlistResident));
         setAttentionWork(sparse, sparsePrefillBlocks(a.attention, first, rows));
         setAttentionWork(projection, post::nativePrefillProjectionBlocks(a.projection, a.projectionResident));
         setAttentionWork(postNode, post::countedPostBlocks(a.postArgs, rows, a.postResident));

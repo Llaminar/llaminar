@@ -19,6 +19,7 @@
 #include "execution/local_execution/graph/GraphResolver.h"
 #include "kernels/IMoEKernel.h"
 #include "kernels/KernelFactory.h"
+#include "kernels/common/CountedIndexerPass.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "tensors/TensorClasses.h"
@@ -929,6 +930,43 @@ TEST(DeepSeekV4QAT, IntegerIndexerBlockDotIsBitIdentical)
 // ============================================================================
 // Admission: one inventory prices exactly what the arena allocates
 // ============================================================================
+TEST(DeepSeekV4BufferLayout, CountedIndexerPitchFollowsLiveChunkNotCapacity)
+{
+    constexpr unsigned topK = 512, ratio = 4, resident = 132;
+    for (const int context : {33024, 131072, 1048576})
+    {
+        SCOPED_TRACE(context);
+        const unsigned pool = (context + ratio - 1) / ratio;
+        for (const int width : {4096, 3072, 17, 1})
+        {
+            SCOPED_TRACE(width);
+            const auto admitted = llaminar2::deepSeekV4IndexerScoreRows(width, context);
+            const auto check = [&](unsigned start, unsigned live, unsigned wantPitch)
+            {
+                const auto pass = CountedIndexerPass::forChunk(start, live, ratio, topK, pool, admitted);
+                EXPECT_EQ(pass.pitch, wantPitch);
+                if (!wantPitch)
+                    EXPECT_EQ(pass.rows, live);
+                else
+                {
+                    const std::size_t capacity = std::size_t(admitted) * pool;
+                    EXPECT_LE(std::size_t(pass.rows) * pass.pitch, capacity);
+                    EXPECT_EQ(pass.rows, std::min<std::size_t>(live, capacity / wantPitch));
+                }
+                EXPECT_EQ(pass.blocks(resident), std::min(resident, pass.rows));
+            };
+            check(0, 0, 0);
+            check(2047, 1, 0);   // 512 keys: no score view.
+            check(2051, 1, 513); // First competitive key.
+            check(16384 - width, width, 4096);
+            check(32768 - width, width, 8192);
+            check(context - width, width, pool);
+            check(2051, 1, 513); // Short replay after a deep capture reused the slab.
+            check(2047, 1, 0);
+        }
+    }
+}
+
 TEST(DeepSeekV4BufferLayout, ExtensionBytesEqualResolvedDeclarations)
 {
     using namespace llaminar2;

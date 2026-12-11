@@ -88,7 +88,7 @@ __device__ __forceinline__ void stageKeys(const IndexerTopKArgs &a, int first, i
  * Warp cohorts transpose products before the original ordered FP32 head fold. */
 __device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout layout,
     unsigned chunkStart, unsigned passBase, unsigned passRow, unsigned count,
-    std::uint8_t *shared)
+    unsigned scorePitch, std::uint8_t *shared)
 {
     const unsigned heads = a.heads, dim = a.format.headDim, blocks = a.format.scaleCount();
     const unsigned qStride = dim + original::kIndexerQueryPad;
@@ -197,7 +197,7 @@ __device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout l
 #pragma unroll
             for (unsigned c = 0; c < kCohorts; ++c)
                 if (publish[c])
-                    a.scores[std::size_t(passRow + c*kRowsPerCohort + rowSlot)*a.poolRows + scoreKey] = score[c];
+                    a.scores[std::size_t(passRow + c*kRowsPerCohort + rowSlot)*scorePitch + scoreKey] = score[c];
         }
         __syncthreads(); // All readers are done before any warp can recycle the key tile.
         first += live;
