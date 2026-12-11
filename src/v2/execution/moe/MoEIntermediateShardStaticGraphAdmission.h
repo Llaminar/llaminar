@@ -52,6 +52,35 @@ inline bool hasMappedGPUCPUIntermediateShardTopology(const MoERoutedExpertPlacem
         std::all_of(cpu->participants.begin(), cpu->participants.end(), [](const auto &member) { return member.isCPU(); });
 }
 
+enum class GPUIntermediateShardGraphPath
+{
+    GenericEndpoint,
+    MappedEndpoint,
+    NativeShard,
+    NativeShardWithoutCompactEndpoint,
+};
+
+/** @brief Select the graph path and identify the original topology proven to own no compact endpoint. */
+[[nodiscard]] inline GPUIntermediateShardGraphPath selectGPUIntermediateShardGraphPath(
+    const MoERoutedExpertPlacementPlan *plan, DeviceId device, bool owns_native_shard,
+    bool deepseek_v4, bool retains_mtp)
+{
+    using Path = GPUIntermediateShardGraphPath;
+    if (!owns_native_shard) return Path::GenericEndpoint;
+    if (plan && hasMappedGPUCPUIntermediateShardTopology(*plan)) return Path::MappedEndpoint;
+    if (!plan || !deepseek_v4 || retains_mtp || !device.is_cuda() ||
+        plan->domains.size() != 1 || plan->routed_tiers.size() != 1)
+        return Path::NativeShard;
+    const auto &domain = plan->domains.front();
+    if (domain.name != plan->continuation_domain || plan->routed_tiers.front().domain != domain.name ||
+        plan->shared_expert_domain != domain.name || domain.scope != ExecutionDomainScope::RANK_LOCAL ||
+        domain.routed_compute_policy != RoutedExpertComputePolicy::TensorSharded ||
+        domain.participants.size() < 2 || !std::all_of(domain.participants.begin(), domain.participants.end(),
+            [](const auto &member) { return member.device_type == DeviceType::CUDA; }))
+        return Path::NativeShard;
+    return Path::NativeShardWithoutCompactEndpoint;
+}
+
 /**
  * @brief Recognize any CUDA TieredOverlay topology eligible for retained M1 HC/FFN.
  *

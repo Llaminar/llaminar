@@ -151,8 +151,9 @@ namespace llaminar2
                 "; refusing to lower the request through the non-overlay routed path");
         }
 
-        const bool mapped_intermediate_shards = intermediateShardArena() && overlay_plan &&
-            hasMappedGPUCPUIntermediateShardTopology(*overlay_plan);
+        const auto shard_path = selectGPUIntermediateShardGraphPath(overlay_plan.get(), device,
+            intermediateShardArena() != nullptr, bool(config_.deepseek_v4), retainsMTPGraphCapacity(config_.mtp));
+        const bool mapped_intermediate_shards = shard_path == GPUIntermediateShardGraphPath::MappedEndpoint;
         const auto mapped_shard_phase = mapped_intermediate_shards &&
                 !mtp_sidecar_context && !config_.grouped_mtp_verifier && !config_.live_mtp_request_batch_condition &&
                 forward_execution_phase_ == ForwardExecutionPhase::Prefill
@@ -199,7 +200,8 @@ namespace llaminar2
 #endif
             return false;
         }();
-        if (intermediateShardArena() && !mapped_intermediate_shards)
+        if (shard_path == GPUIntermediateShardGraphPath::NativeShard ||
+            shard_path == GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint)
         {
             if (!use_expert_overlay || batch_size != 1)
                 throw std::invalid_argument("GPU F-shard model lowering requires its original overlay and one device-owned row prefix; request-major rows are not wired");

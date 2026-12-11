@@ -3519,6 +3519,23 @@ TEST(Test__MemoryPlanner,
             expected_compact_bytes);
 }
 
+TEST(Test__MemoryPlanner, NativeShardWithoutCompactEndpointKeepsAllOtherOwners)
+{
+    const auto profile = createMoEOverlayProfile();
+    auto cfg = overlayDeviceConfig(DeviceId::cuda(0));
+    cfg.weight_residency = DeviceWeightResidency::continuationWithSelectedRoutedExperts(profile.expert_count, {2, 2});
+    cfg.serial_routed_expert_participant_count = 1;
+    cfg.serial_routed_expert_compact_rows = 5;
+    cfg.routed_expert_compact_buffer_lifetime = RoutedExpertCompactBufferLifetime::SerialFamilyPerParticipant;
+    const auto paid = MemoryPlanner::plan(profile, {cfg}).devices.front();
+    cfg.routed_expert_compact_buffer_lifetime = RoutedExpertCompactBufferLifetime::NoCompactEndpoint;
+    const auto native = MemoryPlanner::plan(profile, {cfg}).devices.front();
+    const size_t ladder = (1 + 2 + 4 + 8 + 10) * (2 * size_t(profile.d_model) + 2) * sizeof(float);
+    EXPECT_EQ(paid.activation_bytes(), native.activation_bytes() + ladder);
+    EXPECT_EQ(paid.workspace_bytes(), native.workspace_bytes());
+    EXPECT_EQ(paid.total_bytes(), native.total_bytes() + ladder);
+}
+
 TEST(Test__MemoryPlanner,
      OverlaySerialParticipantFamilyRejectsMissingParticipantCount)
 {

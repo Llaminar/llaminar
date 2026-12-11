@@ -16,6 +16,7 @@
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "execution/moe/MoEOverlayActivationChannelPlan.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
 #include "config/OrchestrationConfig.h"
@@ -409,6 +410,26 @@ namespace llaminar2
         }
         plan.authority_execution = MoEOverlayAuthorityExecutionKind::Unresolved;
         EXPECT_THROW((void)resolveMoEOverlayCapacityAdmissionPolicy(plan, config, 1, 41, 256), std::invalid_argument);
+    }
+
+    TEST(MoEOverlayMemoryPlanInputs, NativeDeepSeekV4ShardOwnsNoCompactEndpoint)
+    {
+        using Path = GPUIntermediateShardGraphPath;
+        auto plan = topology(DeviceType::CUDA);
+        plan.domains.front().routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        EXPECT_EQ(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false),
+                  Path::NativeShardWithoutCompactEndpoint);
+        EXPECT_EQ(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, true), Path::NativeShard);
+        EXPECT_EQ(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), false, true, false), Path::GenericEndpoint);
+        EXPECT_EQ(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, false, false), Path::NativeShard);
+        auto cpu = topology(DeviceType::CPU).domains.front();
+        cpu.name = "host-endpoint";
+        cpu.scope = ExecutionDomainScope::NODE_LOCAL;
+        cpu.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        plan.domains.push_back(cpu);
+        plan.routed_tiers.push_back({.name = "host", .domain = cpu.name});
+        EXPECT_NE(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false),
+                  Path::NativeShardWithoutCompactEndpoint);
     }
 
     TEST(MoEOverlayMemoryPlanInputs, BackendSymmetryPreservesExactOwnersAndLimits)

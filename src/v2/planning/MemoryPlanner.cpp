@@ -395,6 +395,8 @@ size_t routedParticipantActivationBytes(
         profile, config, first_layer, last_layer);
     switch (config.routed_expert_compact_buffer_lifetime)
     {
+    case RoutedExpertCompactBufferLifetime::NoCompactEndpoint:
+        return 0;
     case RoutedExpertCompactBufferLifetime::PerLayerGraphOwned:
         if (participating_layers == 0)
             return 0;

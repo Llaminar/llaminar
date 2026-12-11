@@ -155,6 +155,8 @@ enum class RoutedExpertCompactBufferLifetime
     PerLayerGraphOwned,
     /** One graph-stable packet is shared by each serial local participant. */
     SerialFamilyPerParticipant,
+    /** Native intermediate-shard graph has no separate compact endpoint packet. */
+    NoCompactEndpoint,
 };
 
 /**

@@ -27,6 +27,7 @@
 
 #include "planning/PlanningObservedResource.h"
 #include "MoEOverlayLocalCapacityPlanner.h"
+#include "MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
 #include "MoEOverlayActivationBatchResources.h"
 #include "transfer/TransferEngine.h"
@@ -930,6 +931,13 @@ namespace llaminar2
                         if (domain.name == overlay_plan.continuation_domain)
                         {
                             config.routed_compute_policy = domain.routed_compute_policy;
+                            const bool native_shard = device.is_gpu() && rank_plan.usesLocalTP() &&
+                                continuation_uses_dense_tp && total_shards > 1 &&
+                                domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded;
+                            if (selectGPUIntermediateShardGraphPath(&overlay_plan, device, native_shard,
+                                    profile.deepseek_v4.has_value(), config.mtp_enabled) ==
+                                GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint)
+                                config.routed_expert_compact_buffer_lifetime = RoutedExpertCompactBufferLifetime::NoCompactEndpoint;
                             config.local_gpu_expert_kernel_policy = overlay_plan.local_gpu_expert_kernel_policy;
                             config.gpu_expert_intermediate_tiling = overlay_plan.gpu_expert_intermediate_tiling;
                             if (domain.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
