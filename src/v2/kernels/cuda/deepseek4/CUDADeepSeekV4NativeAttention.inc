@@ -11,6 +11,7 @@
 #include "CUDADeepSeekV4FixedDecodeGrid.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/CountedIndexerPass.h"
+#include "kernels/common/CountedIndexerKeyRanges.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 
 #include <cooperative_groups.h>
@@ -59,7 +60,32 @@ namespace
             s.indexer.poolRows, s.indexer.scoreRows);
     }
 
-    /** @brief Resident row-group IMMA scoring and original ordered radix selection. */
+    __device__ __forceinline__ CountedIndexerKeyRanges countedScoreRanges(const CompetitiveShortlist &s,
+        OrderedVisibleTileSpan span)
+    {
+        return {span.first, span.rows, s.tile.rows, s.work.interval, s.tile.keys(),
+            static_cast<unsigned>(s.indexer.poolRows)};
+    }
+
+    /** @brief Peak live work occurs in the deepest full pass or the ragged tail. */
+    __device__ __forceinline__ unsigned countedScoreBlocks(const CompetitiveShortlist &s, unsigned start,
+        unsigned rows, CountedIndexerPass pass, unsigned resident)
+    {
+        if (!rows || !pass.pitch || pass.rows >= resident) return pass.blocks(resident);
+        const auto bound = [&](unsigned base, unsigned count) {
+            const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
+            const auto work = countedScoreRanges(s, span);
+            return work.prefix(work.groups());
+        };
+        const unsigned full = rows / pass.rows, tail = rows % pass.rows;
+        const auto fullWork = bound((full - 1u) * pass.rows, pass.rows);
+        const auto tailWork = tail ? bound(full * pass.rows, tail) : 0u;
+        const auto scorePeak = fullWork > tailWork ? fullWork : tailWork;
+        const auto peak = scorePeak > pass.rows ? scorePeak : pass.rows;
+        return peak < resident ? static_cast<unsigned>(peak) : resident;
+    }
+
+    /** @brief Resident row-group × key-range scoring and original ordered radix selection. */
     __global__ __launch_bounds__(backend::kThreads, 1) void competitiveShortlistKernel(
         const __grid_constant__ CompetitiveShortlist s, unsigned resident)
     {
@@ -67,7 +93,7 @@ namespace
         if (!rows) backend::invalidDeviceState();
         const auto start = checkedStart(s.indexer.positions, rows);
         const auto pass = countedScorePass(s, start, rows);
-        if (gridDim.x != pass.blocks(resident)) backend::invalidDeviceState();
+        if (gridDim.x != countedScoreBlocks(s, start, rows, pass, resident)) backend::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
         __shared__ backend::IndexerShortlistScratch selection;
         extern __shared__ __align__(16) std::uint8_t scoreShared[];
@@ -75,12 +101,26 @@ namespace
         {
             const auto count = min(pass.rows, rows - base);
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
-            const auto tiles = (span.rows + s.tile.rows - 1u) / s.tile.rows;
-            for (unsigned task = blockIdx.x; task < tiles; task += gridDim.x)
+            const auto work = countedScoreRanges(s, span);
+            const auto tiles = work.prefix(work.groups());
+            auto begin = work.boundary(tiles, blockIdx.x, gridDim.x);
+            const auto end = work.boundary(tiles, blockIdx.x + 1u, gridDim.x);
+            if (begin < end)
             {
-                const auto row = task * s.tile.rows;
-                counted_indexer::scoreRows(s.indexer, s.tile, start, base, span.skipped + row,
-                    min(s.tile.rows, span.rows - row), pass.pitch, scoreShared);
+                auto group = work.locate(begin);
+                auto groupStart = work.prefix(group);
+                while (begin < end)
+                {
+                    const auto groupEnd = groupStart + work.tiles(group);
+                    const auto stop = end < groupEnd ? end : groupEnd;
+                    const auto row = group * s.tile.rows;
+                    counted_indexer::scoreRows(s.indexer, s.tile, start, base, span.skipped + row,
+                        min(s.tile.rows, span.rows - row), pass.pitch, static_cast<unsigned>(begin - groupStart),
+                        static_cast<unsigned>(stop - groupStart), scoreShared);
+                    begin = stop;
+                    ++group;
+                    groupStart = groupEnd;
+                }
             }
             // No score has a reader before the whole pass is complete. An
             // all-fit pass needs neither score writes nor this dependency.
@@ -215,7 +255,8 @@ namespace
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         const auto first = rows ? checkedStart(a.positions, rows) : 0u;
-        setAttentionWork(shortlist, countedScorePass(s, first, rows).blocks(resident));
+        const auto pass = countedScorePass(s, first, rows);
+        setAttentionWork(shortlist, countedScoreBlocks(s, first, rows, pass, resident));
         setAttentionWork(attention, rows * a.groups);
         setAttentionWork(raw, min(rows, a.window));
     }
@@ -232,7 +273,8 @@ namespace
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         const auto first = rows ? checkedStart(a.positions, rows) : 0u;
-        setAttentionWork(shortlist, countedScorePass(s, first, rows).blocks(resident));
+        const auto pass = countedScorePass(s, first, rows);
+        setAttentionWork(shortlist, countedScoreBlocks(s, first, rows, pass, resident));
         setAttentionWork(attention, sparsePrefillBlocks(a, first, rows));
     }
 

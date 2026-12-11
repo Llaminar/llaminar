@@ -88,7 +88,7 @@ __device__ __forceinline__ void stageKeys(const IndexerTopKArgs &a, int first, i
  * Warp cohorts transpose products before the original ordered FP32 head fold. */
 __device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout layout,
     unsigned chunkStart, unsigned passBase, unsigned passRow, unsigned count,
-    unsigned scorePitch, std::uint8_t *shared)
+    unsigned scorePitch, unsigned keyTileBegin, unsigned keyTileEnd, std::uint8_t *shared)
 {
     const unsigned heads = a.heads, dim = a.format.headDim, blocks = a.format.scaleCount();
     const unsigned qStride = dim + original::kIndexerQueryPad;
@@ -107,8 +107,9 @@ __device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout l
     auto *keys = reinterpret_cast<std::uint32_t *>(shared + std::size_t(layout.rows) * layout.queryBytes);
     auto *scales = reinterpret_cast<float *>(keys + layout.keys() * words);
     const unsigned rowSlot = lane / kKeysPerWarp, keySlot = lane % kKeysPerWarp;
-    const int lastVisible = visibleKeys(a, chunkStart + firstRow + count - 1u);
-    for (int first = 0; first < lastVisible;)
+    const int lastVisible = min(visibleKeys(a, chunkStart + firstRow + count - 1u),
+        static_cast<int>(keyTileEnd * layout.keys()));
+    for (int first = static_cast<int>(keyTileBegin * layout.keys()); first < lastVisible;)
     {
         const int live = min(int(layout.keys()), lastVisible - first);
         stageKeys(a, first, live, keys, scales);
