@@ -2078,6 +2078,19 @@ namespace llaminar2
                     local_lanes.begin(),
                     local_lanes.end(),
                     [](const auto &lane) { return lane.device.is_gpu(); });
+            const bool all_overlay_participants_gpu =
+                owner_map_ && !owner_map_->participants().empty() &&
+                std::all_of(
+                    owner_map_->participants().begin(),
+                    owner_map_->participants().end(),
+                    [](const auto &p) { return p.device.is_gpu(); });
+            const bool gpu_decode_fixed_point_return =
+                gpu_to_gpu_prefill_fp16 &&
+                all_overlay_participants_gpu &&
+                config_.placement_plan &&
+                config_.placement_plan->observed_route_transport.has_value() &&
+                config_.placement_plan->observed_route_transport->decode ==
+                    MoEOverlayNodeLocalRouteTransport::MappedSparse;
             auto transport = createMoEOverlayRankBatchTransport(
                     MoEOverlayRankBatchTransportConfig{
                         .mpi_ctx = config_.mpi_context,
@@ -2106,6 +2119,7 @@ namespace llaminar2
                             activation_graph_families,
                         .local_lanes = std::move(local_lanes),
                         .enable_gpu_prefill_fp16_wire = gpu_to_gpu_prefill_fp16,
+                        .enable_gpu_decode_fixed_point_return = gpu_decode_fixed_point_return,
                     });
             rank_batch_transports_.emplace(key, transport);
             return transport;

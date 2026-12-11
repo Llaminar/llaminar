@@ -907,15 +907,13 @@ namespace
                 ds.physical_rows == 1 && lanes.size() > 1u && lanes.size() <= 32u &&
                 lanes.front().shared_dispatch_hidden_rows_fp32 != nullptr &&
                 lanes.front().shared_dispatch_controls_device != nullptr &&
-                lanePrefillWirePolicy(lanes.front()) ==
-                    MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16 &&
+                moeOverlayWirePolicyUsesSharedSingleRowHidden(lanePrefillWirePolicy(lanes.front())) &&
                 std::all_of(lanes.begin(), lanes.end(), [&](const auto &lane) {
                     return lane.shared_dispatch_hidden_rows_fp32 ==
                                lanes.front().shared_dispatch_hidden_rows_fp32 &&
                            lane.shared_dispatch_controls_device != nullptr &&
                            lane.shared_dispatch_consumer_count == lanes.size() &&
-                           lanePrefillWirePolicy(lane) ==
-                               MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+                           lanePrefillWirePolicy(lane) == lanePrefillWirePolicy(lanes.front());
                 });
 
             for (std::size_t li = 0u; li < lanes.size(); ++li)

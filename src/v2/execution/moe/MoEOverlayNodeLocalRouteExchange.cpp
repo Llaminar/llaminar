@@ -324,7 +324,14 @@ namespace llaminar2
             cursor, dense_payload_bytes, "dense publication payload layout");
         const std::size_t mapping_bytes = checkedAlignUp(cursor, hostPageBytes());
 
-        const auto root_bytes = checkedMultiply(payload_bytes, layouts.size(), "root staging bytes");
+        std::size_t root_cursor = checkedMultiply(payload_bytes, layouts.size(), "root staging bytes");
+        for (auto &layout : layouts)
+        {
+            root_cursor = checkedAlignUp(root_cursor, kCacheLineBytes);
+            layout.root_shared_staging_offset = root_cursor;
+            root_cursor = checkedAdd(root_cursor, shared_payload_bytes, "root shared staging bytes");
+        }
+        const auto root_bytes = root_cursor;
         return {std::move(layouts), route_capacity, mapping_bytes, root_bytes, dense_control_offset,
             dense_peers_offset, dense_payload_offset, dense_element_capacity, dense_payload_bytes};
     }
@@ -732,6 +739,7 @@ namespace llaminar2
             mapped_region_->deviceAlias(
                 alias_device, lane.shared_payload_offset));
         float *root_vram_payload = nullptr;
+        float *root_vram_shared_payload = nullptr;
         if (alias_device == config_.root_device || lane.direct_p2p_to_root)
         {
             if (!root_lease_ && (!root_staging_ || !root_staging_->isBound()))
@@ -742,19 +750,26 @@ namespace llaminar2
             root_vram_payload = static_cast<float *>(
                 root_lease_ ? root_lease_->data(lane.root_staging_offset) :
                     root_staging_->mutableDeviceData(lane.root_staging_offset));
+            root_vram_shared_payload = static_cast<float *>(
+                root_lease_ ? root_lease_->data(lane.root_shared_staging_offset) :
+                    root_staging_->mutableDeviceData(lane.root_shared_staging_offset));
         }
         float *route_payload = nullptr;
         const float *effective_mapped_payload = mapped_route_payload;
+        float *shared_payload = mapped_shared_payload;
+        const float *effective_mapped_shared_payload = mapped_shared_payload;
         if (lane.direct_p2p_to_root)
         {
-            // Peer writes sparse live rows directly into Root's admitted VRAM
-            // slice over direct GPU P2P, avoiding any Host RAM bounce. On Root,
-            // mapped_route_payload aliases route_payload so staging skips the
-            // lane and fold/decode read local VRAM with L1-bypassing loads.
+            // Peer writes sparse live rows and shared-expert partials directly into
+            // Root's admitted peer-coherent VRAM slices over direct GPU P2P, avoiding
+            // any Host RAM bounce. On Root, mapped_* aliases the local VRAM slices so
+            // staging skips the lane and fold/shared-reduce read local VRAM via L1-bypassing loads.
             route_payload = root_vram_payload;
+            shared_payload = root_vram_shared_payload;
             if (alias_device == config_.root_device)
             {
                 effective_mapped_payload = root_vram_payload;
+                effective_mapped_shared_payload = root_vram_shared_payload;
             }
         }
         else if (alias_device == config_.root_device)
@@ -777,8 +792,8 @@ namespace llaminar2
             .producer_participant = lane.producer_participant,
             .route_capacity = route_capacity_,
             .d_model = d_model_,
-            .shared_payload = mapped_shared_payload,
-            .mapped_shared_payload = mapped_shared_payload,
+            .shared_payload = shared_payload,
+            .mapped_shared_payload = effective_mapped_shared_payload,
         };
     }
 

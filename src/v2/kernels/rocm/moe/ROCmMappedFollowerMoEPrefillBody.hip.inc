@@ -1741,8 +1741,8 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
                     const auto *grant = args.dispatch_packet.grant;
                     const unsigned lr = static_cast<unsigned>(grant->live_rows);
                     const unsigned le = static_cast<unsigned>(grant->live_entries);
-                    const unsigned use_wire = moe_activation_packet_device::usePrefillFixedPointWire(
-                        args.dispatch_packet.prefill_wire_policy, grant->graph_role) ? 1u : 0u;
+                    const unsigned use_wire = moeOverlayUsesFixedPointReturnWire(
+                        args.dispatch_packet.prefill_wire_policy, grant->graph_role, args.dispatch_packet.physical_rows) ? 1u : 0u;
                     smem.hdr.live_rows = lr;
                     smem.hdr.live_entries = le;
                     smem.hdr.use_prefill_wire = use_wire;

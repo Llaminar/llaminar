@@ -370,7 +370,12 @@ TEST(Test__MoEOverlayNodeLocalRouteTransport, AdmittedStorageHasExactRootAndShar
         const auto inventory=routeOriginalInventory(participants);const auto config=routeConfig(*inventory);
         for(const std::uint32_t rows:{1u,3u,65u}) {
             const auto declaration=MoEOverlayNodeLocalRouteExchange::declareStorage(config,rows,3,17);
-            EXPECT_EQ(declaration.rootBytes(),(participants-1)*rows*3*17*sizeof(float));
+            std::size_t expected_root = (participants-1)*rows*3*17*sizeof(float);
+            const std::size_t shared_bytes = std::size_t(rows)*17*sizeof(float);
+            for (std::size_t p = 0; p + 1 < participants; ++p) {
+                expected_root = ((expected_root + 63u) & ~std::size_t(63u)) + shared_bytes;
+            }
+            EXPECT_EQ(declaration.rootBytes(), expected_root);
             const auto bom=declaration.bom({1,DeviceId::cpu(),1ull<<40,1ull<<40},{1,config.root_device,1ull<<40,1ull<<40});
             ASSERT_EQ(bom.resources().size(),2u);
             const std::array requests{MappedHostTransferArena::AllocationRequest{declaration.mappingBytes(),4096}};

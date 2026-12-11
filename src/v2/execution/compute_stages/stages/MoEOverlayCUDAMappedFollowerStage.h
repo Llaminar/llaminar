@@ -399,8 +399,7 @@ namespace llaminar2
                    params_.lane.shared_dispatch_hidden_rows_fp32 != nullptr &&
                    params_.lane.shared_dispatch_consumer_count > 1u &&
                    params_.lane.shared_dispatch_consumer_count <= 32u &&
-                   lanePrefillWirePolicy() ==
-                       MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+                   moeOverlayWirePolicyUsesSharedSingleRowHidden(lanePrefillWirePolicy());
         }
 
         bool isOriginalFinalStage() const noexcept

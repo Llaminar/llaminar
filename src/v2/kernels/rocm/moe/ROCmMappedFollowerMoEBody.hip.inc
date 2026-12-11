@@ -79,6 +79,42 @@ namespace llaminar2::rocm::mapped_follower_moe
     phaseKernargField<MappedFollowerMoEArgs, decltype(MappedFollowerMoEArgs::Field), \
         offsetof(MappedFollowerMoEArgs, Field)>()
 
+    /** @brief Phase-local kernarg loader for nested return-view fields (prevents cross-phase s_load_dwordx4 live ranges). */
+#define LLAMINAR_FOLLOWER_RET_VIEW_FIELD(SubField) \
+    phaseKernargField<MappedFollowerMoEArgs, decltype(MoEOverlayMappedReturnDeviceView::SubField), \
+        offsetof(MappedFollowerMoEArgs, return_launch) + \
+        offsetof(MoEOverlayActivationSingleRowReturnPackLaunch, packet) + \
+        offsetof(MoEOverlayActivationReturnPackLaunch, returned) + \
+        offsetof(MoEOverlayMappedReturnDeviceView, SubField)>()
+
+#define LLAMINAR_FOLLOWER_RET_PKT_FIELD(SubField) \
+    phaseKernargField<MappedFollowerMoEArgs, decltype(MoEOverlayActivationReturnPackLaunch::SubField), \
+        offsetof(MappedFollowerMoEArgs, return_launch) + \
+        offsetof(MoEOverlayActivationSingleRowReturnPackLaunch, packet) + \
+        offsetof(MoEOverlayActivationReturnPackLaunch, SubField)>()
+
+#define LLAMINAR_FOLLOWER_DISP_VIEW_FIELD(SubField) \
+    phaseKernargField<MappedFollowerMoEArgs, decltype(MoEOverlayMappedDispatchDeviceView::SubField), \
+        offsetof(MappedFollowerMoEArgs, dispatch_launch) + \
+        offsetof(MoEOverlayActivationSingleRowDispatchConsumeLaunch, packet) + \
+        offsetof(MoEOverlayActivationDispatchConsumeLaunch, packet) + \
+        offsetof(MoEOverlayMappedDispatchDeviceView, SubField)>()
+
+    __device__ __forceinline__ MoEOverlayActivationTimelinePublishDeviceBinding
+    followerLoadReturnPublication() noexcept
+    {
+        MoEOverlayActivationTimelinePublishDeviceBinding b{};
+        b.signal = phaseKernargField<MappedFollowerMoEArgs, std::uint64_t *,
+            offsetof(MappedFollowerMoEArgs, return_launch) +
+            offsetof(MoEOverlayActivationSingleRowReturnPackLaunch, publication) +
+            offsetof(MoEOverlayActivationTimelinePublishDeviceBinding, signal)>();
+        b.value = phaseKernargField<MappedFollowerMoEArgs, std::uint64_t,
+            offsetof(MappedFollowerMoEArgs, return_launch) +
+            offsetof(MoEOverlayActivationSingleRowReturnPackLaunch, publication) +
+            offsetof(MoEOverlayActivationTimelinePublishDeviceBinding, value)>();
+        return b;
+    }
+
     /** @brief Convert HIP wall_clock64() delta ticks to nanoseconds via 1-insn Q32 mulhi (zero __udivdi3). */
     __device__ __forceinline__ std::uint64_t followerTicksToNs(
         std::uint64_t ticks,
@@ -244,8 +280,12 @@ namespace llaminar2::rocm::mapped_follower_moe
             .placement_epoch = launch.grant->placement_epoch,
             .live_rows = launch.grant->live_rows,
             .live_entries = launch.grant->live_entries,
-            .payload_bytes = moeOverlayReturnPayloadBytes(
-                launch.grant->live_entries, static_cast<std::uint32_t>(launch.returned.d_model)),
+            .payload_bytes = moeOverlayReturnPayloadBytesWithPolicy(
+                launch.grant->live_rows,
+                launch.grant->live_entries,
+                static_cast<std::uint32_t>(launch.returned.d_model),
+                moeOverlayUsesFixedPointReturnWire(
+                    launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows)),
             .stage_ordinal = launch.stage_ordinal,
             .model_layer_index = launch.model_layer_index,
         };
@@ -378,16 +418,20 @@ namespace llaminar2::rocm::mapped_follower_moe
         if (join_workgroup)
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 #else
-        (void)invalidate_l1;
         if (threadIdx.x == 0u)
         {
             while ((__hip_atomic_load(counter, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) &
                     ~FastWeightedGridBarrier::kMask) == before_epoch)
                 __builtin_amdgcn_s_sleep(1);
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            if (!join_workgroup)
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         }
         if (join_workgroup)
+        {
             __syncthreads();
+            if (invalidate_l1)
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        }
 #endif
     }
 
@@ -884,7 +928,7 @@ namespace llaminar2::rocm::mapped_follower_moe
                 m1LoadBarrierEpochs3(bar_words, w6, w7, w8);
                 if (threadIdx.x == 0u)
                 {
-                    smem.sync_epochs[0] = (w8 == 0x7FFFFFFFu) ? 1u : (w8 + 1u);
+                    smem.sync_epochs[0] = (w8 == 0x3FFFFFFFu) ? 1u : (w8 + 1u);
                     smem.sync_epochs[1] = w6 & ~FastWeightedGridBarrier::kMask;
                     smem.sync_epochs[2] = w7 & ~FastWeightedGridBarrier::kMask;
                     smem.sync_epochs[3] = 0u;
@@ -1058,9 +1102,21 @@ namespace llaminar2::rocm::mapped_follower_moe
                         burst->desc_words[wlane] = dw;
                         if (wlane == kLiveRowsWord && p0b_ctas > 0u)
                         {
+                            constexpr unsigned kGraphRoleWord =
+                                offsetof(MoEOverlayActivationDeviceEpochGrant, graph_role) /
+                                sizeof(std::uint32_t);
+                            const auto g_role = args.dispatch_launch.packet.grant
+                                ? static_cast<MoEOverlayInferenceGraphRole>(
+                                      reinterpret_cast<const std::uint32_t *>(p0->grant_raw)[kGraphRoleWord])
+                                : MoEOverlayInferenceGraphRole::OrdinaryForwardOnly;
+                            const bool use_q8 = moeOverlayUsesExactQ8DispatchWire(
+                                args.dispatch_launch.packet.prefill_wire_policy,
+                                g_role,
+                                args.dispatch_launch.packet.physical_rows);
                             const bool wake_now = (dw > 0u) && (pkt.hidden_rows_fp32 != nullptr);
-                            m1StoreBarrierWord(LLAMINAR_FOLLOWER_FIELD(barrier_state) + 9u,
-                                               (smem.sync_epochs[0] << 1u) | (wake_now ? 1u : 0u));
+                            m1StoreBarrierWord(
+                                LLAMINAR_FOLLOWER_FIELD(barrier_state) + 9u,
+                                (smem.sync_epochs[0] << 2u) | (use_q8 ? 2u : 0u) | (wake_now ? 1u : 0u));
                         }
                     }
                     else if (wlane >= 16u && wlane < 18u)
@@ -1273,9 +1329,16 @@ namespace llaminar2::rocm::mapped_follower_moe
                         {
                             MoEOverlayActivationDeviceEpochGrant g{};
                             __builtin_memcpy(&g, p0->grant_raw, sizeof(g));
-                            const std::uint64_t ret_pay_bytes = moeOverlayReturnPayloadBytes(
-                                le, static_cast<std::uint32_t>(rlaunch.returned.d_model));
+                            const bool use_fixed_ret =
+                                moeOverlayUsesFixedPointReturnWire(
+                                    rlaunch.prefill_wire_policy, g.graph_role, rlaunch.physical_rows) &&
+                                (LLAMINAR_FOLLOWER_FIELD(scratch_row_fixed32) != nullptr);
+                            const bool use_q8_hdr = moeOverlayUsesExactQ8DispatchWire(
+                                dlaunch.prefill_wire_policy, g.graph_role, dlaunch.physical_rows);
                             const std::uint64_t live_rows = (le > 0u) ? 1u : 0u;
+                            const std::uint64_t ret_pay_bytes = moeOverlayReturnPayloadBytesWithPolicy(
+                                live_rows, le, static_cast<std::uint32_t>(rlaunch.returned.d_model),
+                                use_fixed_ret);
                             const bool is_terminal = (stage_ord + 1u == g.stage_count);
 
                             *dlaunch.active_row_count_device = static_cast<std::int32_t>(live_rows);
@@ -1327,7 +1390,10 @@ namespace llaminar2::rocm::mapped_follower_moe
                                 smem.header.live_entries = le;
                                 smem.header.local_live_count = local_live;
                                 smem.header.expert_count = p0->bank_experts;
-                                smem.header.pad0 = is_terminal ? 1u : 0u;
+                                smem.header.pad0 =
+                                    (is_terminal ? 1u : 0u) |
+                                    (use_fixed_ret ? 4u : 0u) |
+                                    (use_q8_hdr ? 8u : 0u);
                                 smem.header.experts_table = p0->experts_table;
                                 smem.header.local_compute_mask = p0->local_compute_mask;
                             }
@@ -1356,7 +1422,7 @@ namespace llaminar2::rocm::mapped_follower_moe
                         }
                         if (l32 == 0u)
                         {
-                            if (smem.header.pad0 != 0u)
+                            if ((smem.header.pad0 & 1u) != 0u)
                             {
                                 MoEOverlayActivationDeviceEpochGrant g{};
                                 __builtin_memcpy(&g, p0->grant_raw, sizeof(g));
@@ -1385,10 +1451,23 @@ namespace llaminar2::rocm::mapped_follower_moe
                     }
                 }
 
+                // Cooperatively zero L2-resident row_fixed32 before Sync 0 ONLY when
+                // FixedPoint32Adaptive16 has > 1 local experts (live_entries == 1 overwrites directly!).
+                __syncthreads();
+                if (smem.header.live_entries > 1u && (smem.header.pad0 & 4u) != 0u)
+                {
+                    std::int32_t *const rf = LLAMINAR_FOLLOWER_FIELD(scratch_row_fixed32);
+                    if (rf != nullptr)
+                    {
+                        #pragma unroll 1
+                        for (unsigned c = tid; c < H; c += kBlockThreads)
+                            asGlobal(rf)[c] = 0;
+                    }
+                }
+
                 // Single-CTA grid edge case (gdim == 1): Block 0 performs P0b itself before Sync 0.
                 if (__builtin_expect(gdim == 1u, 0))
                 {
-                    __syncthreads();
                     if (smem.header.live_entries > 0u)
                     {
                         auto *hq8_base = reinterpret_cast<std::uint8_t *>(LLAMINAR_FOLLOWER_FIELD(scratch_hidden_q8));
@@ -1396,29 +1475,59 @@ namespace llaminar2::rocm::mapped_follower_moe
                         auto *hsc = reinterpret_cast<float *>(hq8_base + H);
                         auto *hsm = reinterpret_cast<std::int32_t *>(hq8_base + H + h_blocks * sizeof(float));
                         const float *src_hidden = pkt.hidden_rows_fp32;
-                        const bool f4_ok = ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u) && ((H & 3u) == 0u);
-                        for (unsigned cb = 0u; cb < ctas_needed_p0b; ++cb)
+                        const bool exact_q8_ok = ((smem.header.pad0 & 8u) != 0u) && ((H & 31u) == 0u) &&
+                                                 ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u);
+                        if (exact_q8_ok)
                         {
-                            const unsigned b0 = cb * kSubwarps;
-                            const unsigned nb = min(kSubwarps, h_blocks - b0);
-                            if (f4_ok)
+                            const auto *src_qs_u4 = reinterpret_cast<const uint4 *>(src_hidden);
+                            const auto *src_scales = reinterpret_cast<const float *>(
+                                reinterpret_cast<const std::uint8_t *>(src_hidden) + H);
+                            auto *out_q8_u4 = reinterpret_cast<uint4 *>(hq8);
+                            #pragma unroll 1
+                            for (unsigned gb = tid; gb < h_blocks; gb += kBlockThreads)
                             {
-                                const auto *s4 = reinterpret_cast<const float4 *>(src_hidden);
-                                auto *l4 = reinterpret_cast<float4 *>(smem.u.fbuf[0]);
-                                if (tid < nb * 8u)
-                                    l4[tid] = moe_activation_packet_device::loadPeerPublishedFloat4(s4 + b0 * 8u + tid);
-                                __syncthreads();
-                                if (sub < nb)
-                                    m1Quantize32ToSoA(smem.u.fbuf[sub][l32], l32, hq8 + (b0 + sub) * 32u, hsc + (b0 + sub), hsm + (b0 + sub));
-                                if (cb + 1u < ctas_needed_p0b)
-                                    __syncthreads();
+                                const uint4 q0 = moe_activation_packet_device::loadPeerPublishedUint4(src_qs_u4 + gb * 2u);
+                                out_q8_u4[gb * 2u] = q0;
+                                std::int32_t sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q0.x), 0x01010101, 0);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q0.y), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q0.z), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q0.w), 0x01010101, sm);
+                                const uint4 q1 = moe_activation_packet_device::loadPeerPublishedUint4(src_qs_u4 + gb * 2u + 1u);
+                                out_q8_u4[gb * 2u + 1u] = q1;
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q1.x), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q1.y), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q1.z), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q1.w), 0x01010101, sm);
+                                hsc[gb] = moe_activation_packet_device::loadPeerPublished(src_scales + gb);
+                                hsm[gb] = sm;
                             }
-                            else if (sub < nb)
+                        }
+                        else
+                        {
+                            const bool f4_ok = ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u) && ((H & 3u) == 0u);
+                            for (unsigned cb = 0u; cb < ctas_needed_p0b; ++cb)
                             {
-                                const unsigned gb = b0 + sub;
-                                m1Quantize32ToSoA(
-                                    moe_activation_packet_device::loadPeerPublished(src_hidden + gb * 32u + l32),
-                                    l32, hq8 + gb * 32u, hsc + gb, hsm + gb);
+                                const unsigned b0 = cb * kSubwarps;
+                                const unsigned nb = min(kSubwarps, h_blocks - b0);
+                                if (f4_ok)
+                                {
+                                    const auto *s4 = reinterpret_cast<const float4 *>(src_hidden);
+                                    auto *l4 = reinterpret_cast<float4 *>(smem.u.fbuf[0]);
+                                    if (tid < nb * 8u)
+                                        l4[tid] = moe_activation_packet_device::loadPeerPublishedFloat4(s4 + b0 * 8u + tid);
+                                    __syncthreads();
+                                    if (sub < nb)
+                                        m1Quantize32ToSoA(smem.u.fbuf[sub][l32], l32, hq8 + (b0 + sub) * 32u, hsc + (b0 + sub), hsm + (b0 + sub));
+                                    if (cb + 1u < ctas_needed_p0b)
+                                        __syncthreads();
+                                }
+                                else if (sub < nb)
+                                {
+                                    const unsigned gb = b0 + sub;
+                                    m1Quantize32ToSoA(
+                                        moe_activation_packet_device::loadPeerPublished(src_hidden + gb * 32u + l32),
+                                        l32, hq8 + gb * 32u, hsc + gb, hsm + gb);
+                                }
                             }
                         }
                     }
@@ -1441,44 +1550,93 @@ namespace llaminar2::rocm::mapped_follower_moe
                     while (true)
                     {
                         go_word = m1LoadBarrierWord(w9);
-                        if ((go_word >> 1u) == want_gen)
+                        if ((go_word >> 2u) == want_gen)
                             break;
                         __builtin_amdgcn_s_sleep(1u);
                     }
                     if (tid == 0u)
-                        smem.sync_epochs[3] = go_word & 1u;
+                        smem.sync_epochs[3] = go_word & 3u;
                 }
                 __syncthreads();
-                if (smem.sync_epochs[3] != 0u)
+                if ((smem.sync_epochs[3] & 1u) != 0u)
                 {
                     auto *hq8_base = reinterpret_cast<std::uint8_t *>(LLAMINAR_FOLLOWER_FIELD(scratch_hidden_q8));
                     auto *hq8 = reinterpret_cast<std::int8_t *>(hq8_base);
                     auto *hsc = reinterpret_cast<float *>(hq8_base + H);
                     auto *hsm = reinterpret_cast<std::int32_t *>(hq8_base + H + h_blocks * sizeof(float));
-                    const float *src_hidden = args.dispatch_launch.packet.packet.hidden_rows_fp32;
-                    const bool f4_ok = ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u) && ((H & 3u) == 0u);
-                    for (unsigned cb = bid - 1u; cb < ctas_needed_p0b; cb += p0b_ctas)
+                    const float *src_hidden = LLAMINAR_FOLLOWER_DISP_VIEW_FIELD(hidden_rows_fp32);
+                    const bool exact_q8_ok = ((smem.sync_epochs[3] & 2u) != 0u) && ((H & 31u) == 0u) &&
+                                             ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u);
+                    if (exact_q8_ok)
                     {
-                        const unsigned b0 = cb * kSubwarps;
-                        const unsigned nb = min(kSubwarps, h_blocks - b0);
-                        if (f4_ok)
+                        const auto *src_qs_u4 = reinterpret_cast<const uint4 *>(src_hidden);
+                        const auto *src_scales = reinterpret_cast<const float *>(
+                            reinterpret_cast<const std::uint8_t *>(src_hidden) + H);
+                        auto *out_q8_u4 = reinterpret_cast<uint4 *>(hq8);
+                        auto *lds_q8_u4 = reinterpret_cast<uint4 *>(smem.u.fbuf[0]);
+                        constexpr unsigned kScaleTidBase = kSubwarps * 2u;
+                        #pragma unroll 1
+                        for (unsigned cb = bid - 1u; cb < ctas_needed_p0b; cb += p0b_ctas)
                         {
-                            const auto *s4 = reinterpret_cast<const float4 *>(src_hidden);
-                            auto *l4 = reinterpret_cast<float4 *>(smem.u.fbuf[0]);
-                            if (tid < nb * 8u)
-                                l4[tid] = moe_activation_packet_device::loadPeerPublishedFloat4(s4 + b0 * 8u + tid);
+                            const unsigned b0 = cb * kSubwarps;
+                            const unsigned nb = min(kSubwarps, h_blocks - b0);
+                            if (tid < nb * 2u)
+                            {
+                                const uint4 qv = moe_activation_packet_device::loadPeerPublishedUint4(
+                                    src_qs_u4 + b0 * 2u + tid);
+                                out_q8_u4[b0 * 2u + tid] = qv;
+                                lds_q8_u4[tid] = qv;
+                            }
+                            else if (tid >= kScaleTidBase && (tid - kScaleTidBase) < nb)
+                            {
+                                const unsigned sb = tid - kScaleTidBase;
+                                hsc[b0 + sb] = moe_activation_packet_device::loadPeerPublished(src_scales + b0 + sb);
+                            }
                             __syncthreads();
-                            if (sub < nb)
-                                m1Quantize32ToSoA(smem.u.fbuf[sub][l32], l32, hq8 + (b0 + sub) * 32u, hsc + (b0 + sub), hsm + (b0 + sub));
+                            if (tid < nb)
+                            {
+                                const uint4 q0 = lds_q8_u4[tid * 2u];
+                                const uint4 q1 = lds_q8_u4[tid * 2u + 1u];
+                                std::int32_t sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q0.x), 0x01010101, 0);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q0.y), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q0.z), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q0.w), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q1.x), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q1.y), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q1.z), 0x01010101, sm);
+                                sm = rocm_integer_contract::signedDot4(static_cast<std::int32_t>(q1.w), 0x01010101, sm);
+                                hsm[b0 + tid] = sm;
+                            }
                             if (cb + p0b_ctas < ctas_needed_p0b)
                                 __syncthreads();
                         }
-                        else if (sub < nb)
+                    }
+                    else
+                    {
+                        const bool f4_ok = ((reinterpret_cast<std::uintptr_t>(src_hidden) & 15u) == 0u) && ((H & 3u) == 0u);
+                        for (unsigned cb = bid - 1u; cb < ctas_needed_p0b; cb += p0b_ctas)
                         {
-                            const unsigned gb = b0 + sub;
-                            m1Quantize32ToSoA(
-                                moe_activation_packet_device::loadPeerPublished(src_hidden + gb * 32u + l32),
-                                l32, hq8 + gb * 32u, hsc + gb, hsm + gb);
+                            const unsigned b0 = cb * kSubwarps;
+                            const unsigned nb = min(kSubwarps, h_blocks - b0);
+                            if (f4_ok)
+                            {
+                                const auto *s4 = reinterpret_cast<const float4 *>(src_hidden);
+                                auto *l4 = reinterpret_cast<float4 *>(smem.u.fbuf[0]);
+                                if (tid < nb * 8u)
+                                    l4[tid] = moe_activation_packet_device::loadPeerPublishedFloat4(s4 + b0 * 8u + tid);
+                                __syncthreads();
+                                if (sub < nb)
+                                    m1Quantize32ToSoA(smem.u.fbuf[sub][l32], l32, hq8 + (b0 + sub) * 32u, hsc + (b0 + sub), hsm + (b0 + sub));
+                                if (cb + p0b_ctas < ctas_needed_p0b)
+                                    __syncthreads();
+                            }
+                            else if (sub < nb)
+                            {
+                                const unsigned gb = b0 + sub;
+                                m1Quantize32ToSoA(
+                                    moe_activation_packet_device::loadPeerPublished(src_hidden + gb * 32u + l32),
+                                    l32, hq8 + gb * 32u, hsc + gb, hsm + gb);
+                            }
                         }
                     }
                 }
@@ -1495,7 +1653,7 @@ namespace llaminar2::rocm::mapped_follower_moe
             if (__builtin_expect((smem.header.pad0 & 2u) != 0u, 0))
             {
                 __threadfence_system();
-                moe_activation_packet_device::storeSystemRelaxed64(args.return_launch.publication);
+                moe_activation_packet_device::storeSystemRelaxed64(followerLoadReturnPublication());
             }
         }
 
@@ -1757,15 +1915,6 @@ namespace llaminar2::rocm::mapped_follower_moe
                     }
                     __syncthreads();
 
-                    const unsigned top_k_u = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(top_k));
-                    const unsigned f_blocks = F >> 5u;
-                    auto *ab = reinterpret_cast<std::uint8_t *>(gate_sw_fp32);
-                    const std::size_t a_code_bytes = static_cast<std::size_t>(top_k_u) * F;
-                    const std::size_t a_sc_bytes = static_cast<std::size_t>(top_k_u) * f_blocks * sizeof(float);
-                    auto *aq8 = reinterpret_cast<std::int8_t *>(ab);
-                    auto *asc = reinterpret_cast<float *>(ab + a_code_bytes);
-                    auto *asm_ = reinterpret_cast<std::int32_t *>(ab + a_code_bytes + a_sc_bytes);
-
                     const unsigned is_up = static_cast<unsigned>(tid >> 7);
                     const unsigned q = static_cast<unsigned>((tid >> 5) & 3);
                     const unsigned col32 = static_cast<unsigned>(tid & 31);
@@ -1832,6 +1981,14 @@ namespace llaminar2::rocm::mapped_follower_moe
                                 uv = device_fp32_contract::add(uv, 0.0f);
                             }
                             const float sw = m1BranchlessSwiGLU(gv, uv);
+                            const unsigned top_k_u = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(top_k));
+                            const unsigned f_blocks = F >> 5u;
+                            auto *ab = reinterpret_cast<std::uint8_t *>(gate_sw_fp32);
+                            const std::uint32_t a_code_bytes = top_k_u * F;
+                            const std::uint32_t a_sc_bytes = top_k_u * f_blocks * static_cast<std::uint32_t>(sizeof(float));
+                            auto *aq8 = reinterpret_cast<std::int8_t *>(ab);
+                            auto *asc = reinterpret_cast<float *>(ab + a_code_bytes);
+                            auto *asm_ = reinterpret_cast<std::int32_t *>(ab + a_code_bytes + a_sc_bytes);
                             const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + tile32;
                             m1Quantize32ToSoA(sw, col32, aq8 + std::size_t(k) * F + tile32 * 32u, asc + blk, asm_ + blk);
                         }
@@ -1885,24 +2042,21 @@ namespace llaminar2::rocm::mapped_follower_moe
             // weight streaming and drains for FREE at Sync 2!
             if (bid == 0u && static_cast<unsigned>(tid) < Phase0BurstLds::kDescWords)
             {
-                const std::uint32_t bank = moeOverlayActivationBufferIndex(args.return_launch.packet.stage_ordinal);
+                const std::uint32_t bank = moeOverlayActivationBufferIndex(LLAMINAR_FOLLOWER_RET_PKT_FIELD(stage_ordinal));
                 auto *dst_ret = reinterpret_cast<std::uint64_t *>(
-                    &args.return_launch.packet.control->buffers[bank].return_descriptor);
+                    &LLAMINAR_FOLLOWER_RET_PKT_FIELD(control)->buffers[bank].return_descriptor);
                 __builtin_nontemporal_store(smem.ret_desc_words[tid], dst_ret + tid);
             }
 
             const unsigned utid = static_cast<unsigned>(tid);
             const unsigned q = utid >> dn_col_shift;
             const unsigned col_in = utid & (dn_cols - 1u);
-            const unsigned sub32 = col_in >> 5u;
-            const unsigned l32 = col_in & 31u;
-            const unsigned sub_all = utid >> 5u;
-            const unsigned l32_all = utid & 31u;
             const DeviceMoEExpertDescriptorView *experts_table = readfirstlanePtr(smem.header.experts_table);
             const unsigned expert_count = __builtin_amdgcn_readfirstlane(smem.header.expert_count);
-            float *mapped_out = args.return_launch.packet.returned.canonical_route_contributions_fp32;
-            const unsigned slot_cap = static_cast<unsigned>(args.return_launch.packet.returned.route_slot_capacity);
-            const bool mapped_aligned = ((reinterpret_cast<std::uintptr_t>(mapped_out) & 15u) == 0u) && ((H & 3u) == 0u);
+            float *mapped_out =
+                ((smem.header.pad0 & 4u) != 0u)
+                    ? reinterpret_cast<float *>(LLAMINAR_FOLLOWER_FIELD(scratch_row_fixed32))
+                    : LLAMINAR_FOLLOWER_RET_VIEW_FIELD(canonical_route_contributions_fp32);
             const unsigned k_parts = min(f_blocks, static_cast<unsigned>(MoEProjectionNumericalContract::ordered_k_partitions));
             const unsigned bpp = k_parts > 0u ? ((f_blocks + k_parts - 1u) / k_parts) : 1u;
             const unsigned active_parts = (bpp > 0u) ? min(k_parts, (f_blocks + bpp - 1u) / bpp) : 0u;
@@ -1960,8 +2114,8 @@ namespace llaminar2::rocm::mapped_follower_moe
                 const bool p1_wrote_fp32 = m1UseP1Tile16<kFastPath>(live_entries, F, gdim);
                 const unsigned top_k_u = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(top_k));
                 const auto *ab = reinterpret_cast<const std::uint8_t *>(gate_sw_fp32);
-                const std::size_t a_code_bytes = static_cast<std::size_t>(top_k_u) * F;
-                const std::size_t a_sc_bytes = static_cast<std::size_t>(top_k_u) * f_blocks * sizeof(float);
+                const std::uint32_t a_code_bytes = top_k_u * F;
+                const std::uint32_t a_sc_bytes = top_k_u * f_blocks * static_cast<std::uint32_t>(sizeof(float));
 
                 int cached_k = -1;
                 #pragma unroll 1
@@ -1975,7 +2129,9 @@ namespace llaminar2::rocm::mapped_follower_moe
                     const unsigned col = first_c + col_in;
                     const bool col_ok = (col < H);
                     const int orig_slot = smem.header.original_slots[k];
-                    if (orig_slot < 0 || static_cast<unsigned>(orig_slot) >= slot_cap)
+                    if (orig_slot < 0 ||
+                        static_cast<unsigned>(orig_slot) >=
+                            static_cast<unsigned>(LLAMINAR_FOLLOWER_RET_VIEW_FIELD(route_slot_capacity)))
                         continue;
 
                     const int expert = smem.header.experts[k];
@@ -1987,24 +2143,27 @@ namespace llaminar2::rocm::mapped_follower_moe
                     if (valid_exp && static_cast<int>(k) != cached_k)
                     {
                         const unsigned q_blks = min(f_blocks, kM1CachedFBlocks);
+                        const unsigned ctid = static_cast<unsigned>(freshTid());
                         if (p1_wrote_fp32)
                         {
+                            const unsigned csub = ctid >> 5u;
+                            const unsigned cl32 = ctid & 31u;
                             const float *src_sw = gate_sw_fp32 + std::size_t(k) * F;
                             #pragma unroll 1
-                            for (unsigned b = sub_all; b < q_blks; b += kSubwarps)
-                                m1Quantize32ToLds(src_sw[b * 32u + l32_all], l32_all,
+                            for (unsigned b = csub; b < q_blks; b += kSubwarps)
+                                m1Quantize32ToLds(src_sw[b * 32u + cl32], cl32,
                                                   smem.u.p2.f_q8[b], &smem.u.p2.f_meta[b]);
                         }
                         else
                         {
-                            if (utid < (q_blks << 1u))
+                            if (ctid < (q_blks << 1u))
                             {
-                                const uint4 u = reinterpret_cast<const uint4 *>(aq8_k)[utid];
-                                reinterpret_cast<int4 *>(smem.u.p2.f_q8)[utid] = make_int4(u.x, u.y, u.z, u.w);
+                                const uint4 u = reinterpret_cast<const uint4 *>(aq8_k)[ctid];
+                                reinterpret_cast<int4 *>(smem.u.p2.f_q8)[ctid] = make_int4(u.x, u.y, u.z, u.w);
                             }
-                            else if (utid >= 128u && (utid - 128u) < q_blks)
+                            else if (ctid >= 128u && (ctid - 128u) < q_blks)
                             {
-                                const unsigned b = utid - 128u;
+                                const unsigned b = ctid - 128u;
                                 smem.u.p2.f_meta[b] = make_float2(asc_k[b], static_cast<float>(asm_k[b]));
                             }
                         }
@@ -2044,41 +2203,77 @@ namespace llaminar2::rocm::mapped_follower_moe
 
                     if (q == 0u)
                     {
+                        const std::uint32_t pad0_now = __builtin_amdgcn_readfirstlane(
+                            *static_cast<const volatile std::uint32_t *>(&smem.header.pad0));
+                        const unsigned zv = pad0_now >> 31u;
+                        const unsigned kp_q = k_parts + zv;
+                        const unsigned ap_q = active_parts + zv;
                         float out_val = 0.0f;
                         if (valid_exp && col_ok)
                         {
                             float raw = 0.0f;
                             #pragma unroll 1
-                            for (unsigned p = 0u; p < active_parts; ++p)
+                            for (unsigned p = 0u; p < ap_q; ++p)
                             {
                                 const float pv = smem.u.p2.part[p][col_in];
-                                raw = (k_parts == 1u) ? pv : device_fp32_contract::add(raw, pv);
+                                raw = (kp_q == 1u) ? pv : device_fp32_contract::add(raw, pv);
                             }
-                            if (k_parts > 1u && active_parts < k_parts)
+                            if (kp_q > 1u && ap_q < kp_q)
                                 raw = device_fp32_contract::add(raw, 0.0f);
                             out_val = rocm_native_quantised_weight_route_rn(smem.header.weights[k], raw);
                         }
-                        const unsigned first_sub = first_c + sub32 * 32u;
-                        if (mapped_aligned && first_sub + 32u <= H)
+                        if ((pad0_now & 4u) != 0u)
                         {
-                            smem.u.p2.part[0][col_in] = out_val;
-#if defined(__HIP_DEVICE_COMPILE__)
-                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
-                            if (l32 < 8u)
+                            if (col_ok)
                             {
-                                const auto *src4 = reinterpret_cast<const RawInt4 *>(smem.u.p2.part[0] + sub32 * 32u);
-                                auto *dst4 = reinterpret_cast<RawInt4 *>(
-                                    mapped_out + std::size_t(orig_slot) * H + first_sub);
-                                __builtin_nontemporal_store(src4[l32], dst4 + l32);
+                                const std::int32_t qval =
+                                    moe_activation_packet_device::quantizePrefillFixed32(out_val);
+                                const std::uint32_t le_now = __builtin_amdgcn_readfirstlane(
+                                    *static_cast<const volatile std::uint32_t *>(&smem.header.live_entries));
+                                if (le_now == 1u)
+                                {
+                                    asGlobal(reinterpret_cast<std::int32_t *>(mapped_out))[col] = qval;
+                                }
+                                else if (qval != 0)
+                                {
+                                    __hip_atomic_fetch_add(
+                                        asGlobal(reinterpret_cast<std::int32_t *>(mapped_out)) + col,
+                                        qval,
+                                        __ATOMIC_RELAXED,
+                                        __HIP_MEMORY_SCOPE_AGENT);
+                                }
                             }
-#if defined(__HIP_DEVICE_COMPILE__)
-                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
                         }
-                        else if (col_ok)
+                        else
                         {
-                            __builtin_nontemporal_store(out_val, mapped_out + std::size_t(orig_slot) * H + col);
+                            const unsigned col_st = static_cast<unsigned>(freshTid()) & (dn_cols - 1u);
+                            const unsigned sub32 = col_st >> 5u;
+                            const unsigned l32 = col_st & 31u;
+                            const bool mapped_aligned =
+                                __builtin_amdgcn_readfirstlane(
+                                    (((reinterpret_cast<std::uintptr_t>(mapped_out) & 15u) == 0u) && ((H & 3u) == 0u) && (zv == 0u)) ? 1u : 0u) != 0u;
+                            const unsigned first_sub = first_c + sub32 * 32u;
+                            if (mapped_aligned && first_sub + 32u <= H)
+                            {
+                                smem.u.p2.part[0][col_in] = out_val;
+#if defined(__HIP_DEVICE_COMPILE__)
+                                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+                                if (l32 < 8u)
+                                {
+                                    const auto *src4 = reinterpret_cast<const RawInt4 *>(smem.u.p2.part[0] + sub32 * 32u);
+                                    auto *dst4 = reinterpret_cast<RawInt4 *>(
+                                        mapped_out + std::size_t(orig_slot) * H + first_sub);
+                                    __builtin_nontemporal_store(src4[l32], dst4 + l32);
+                                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+                            }
+                            else if (col_ok)
+                            {
+                                __builtin_nontemporal_store(out_val, mapped_out + std::size_t(orig_slot) * H + col);
+                            }
                         }
                     }
                     if (wi + gdim < total_claims_p2)
@@ -2106,23 +2301,26 @@ namespace llaminar2::rocm::mapped_follower_moe
                     const unsigned col = first_c + col_in;
                     const bool col_ok = (col < H);
                     const int orig_slot = smem.header.original_slots[k];
-                    if (orig_slot < 0 || static_cast<unsigned>(orig_slot) >= slot_cap)
+                    if (orig_slot < 0 ||
+                        static_cast<unsigned>(orig_slot) >=
+                            static_cast<unsigned>(LLAMINAR_FOLLOWER_RET_VIEW_FIELD(route_slot_capacity)))
                         continue;
                     const int expert = smem.header.experts[k];
                     const bool valid_exp = (expert >= 0 && static_cast<unsigned>(expert) < expert_count);
                     if (valid_exp && static_cast<int>(k) != cached_k)
                     {
                         const unsigned q_blks = min(f_blocks, kM1CachedHBlocks);
-                        if (utid < q_blks)
+                        const unsigned ctid = static_cast<unsigned>(freshTid());
+                        if (ctid < q_blks)
                         {
-                            const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + utid;
+                            const std::size_t blk = static_cast<std::size_t>(k) * f_blocks + ctid;
                             const uint4 u0 = loadSAddrU4(aq8, static_cast<std::uint32_t>(blk * 32u));
                             const uint4 u1 = loadSAddrU4(aq8, static_cast<std::uint32_t>(blk * 32u + 16u));
-                            auto *dst4 = reinterpret_cast<uint4 *>(smem.u.slow.slow_q8[utid].codes);
+                            auto *dst4 = reinterpret_cast<uint4 *>(smem.u.slow.slow_q8[ctid].codes);
                             dst4[0] = u0;
                             dst4[1] = u1;
-                            smem.u.slow.slow_q8[utid].scale = asc[blk];
-                            smem.u.slow.slow_q8[utid].sum = asm_[blk];
+                            smem.u.slow.slow_q8[ctid].scale = asc[blk];
+                            smem.u.slow.slow_q8[ctid].sum = asm_[blk];
                         }
                         __syncthreads();
                         cached_k = static_cast<int>(k);
@@ -2158,36 +2356,72 @@ namespace llaminar2::rocm::mapped_follower_moe
                     __syncthreads();
                     if (q == 0u)
                     {
+                        const std::uint32_t pad0_now = __builtin_amdgcn_readfirstlane(
+                            *static_cast<const volatile std::uint32_t *>(&smem.header.pad0));
+                        const unsigned zv = pad0_now >> 31u;
+                        const unsigned kp_q = k_parts + zv;
+                        const unsigned ap_q = active_parts + zv;
                         float out_val = 0.0f;
                         if (valid_exp && col_ok)
                         {
                             float raw = 0.0f;
-                            for (unsigned p = 0u; p < active_parts; ++p)
-                                raw = (k_parts == 1u) ? smem.u.slow.part.dn[p][col_in] : device_fp32_contract::add(raw, smem.u.slow.part.dn[p][col_in]);
-                            if (k_parts > 1u && active_parts < k_parts)
+                            for (unsigned p = 0u; p < ap_q; ++p)
+                                raw = (kp_q == 1u) ? smem.u.slow.part.dn[p][col_in] : device_fp32_contract::add(raw, smem.u.slow.part.dn[p][col_in]);
+                            if (kp_q > 1u && ap_q < kp_q)
                                 raw = device_fp32_contract::add(raw, 0.0f);
                             out_val = rocm_native_quantised_weight_route_rn(smem.header.weights[k], raw);
                         }
-                        const unsigned first_sub = first_c + sub32 * 32u;
-                        if (mapped_aligned && first_sub + 32u <= H)
+                        if ((pad0_now & 4u) != 0u)
                         {
-                            smem.u.slow.part.dn[0][col_in] = out_val;
-#if defined(__HIP_DEVICE_COMPILE__)
-                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
-                            if (l32 < 8u)
+                            if (col_ok)
                             {
-                                const auto *src4 = reinterpret_cast<const RawInt4 *>(smem.u.slow.part.dn[0] + sub32 * 32u);
-                                auto *dst4 = reinterpret_cast<RawInt4 *>(mapped_out + std::size_t(orig_slot) * H + first_sub);
-                                __builtin_nontemporal_store(src4[l32], dst4 + l32);
+                                const std::int32_t qval =
+                                    moe_activation_packet_device::quantizePrefillFixed32(out_val);
+                                const std::uint32_t le_now = __builtin_amdgcn_readfirstlane(
+                                    *static_cast<const volatile std::uint32_t *>(&smem.header.live_entries));
+                                if (le_now == 1u)
+                                {
+                                    asGlobal(reinterpret_cast<std::int32_t *>(mapped_out))[col] = qval;
+                                }
+                                else if (qval != 0)
+                                {
+                                    __hip_atomic_fetch_add(
+                                        asGlobal(reinterpret_cast<std::int32_t *>(mapped_out)) + col,
+                                        qval,
+                                        __ATOMIC_RELAXED,
+                                        __HIP_MEMORY_SCOPE_AGENT);
+                                }
                             }
-#if defined(__HIP_DEVICE_COMPILE__)
-                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
                         }
-                        else if (col_ok)
+                        else
                         {
-                            __builtin_nontemporal_store(out_val, mapped_out + std::size_t(orig_slot) * H + col);
+                            const unsigned col_st = static_cast<unsigned>(freshTid()) & (dn_cols - 1u);
+                            const unsigned sub32 = col_st >> 5u;
+                            const unsigned l32 = col_st & 31u;
+                            const bool mapped_aligned =
+                                __builtin_amdgcn_readfirstlane(
+                                    (((reinterpret_cast<std::uintptr_t>(mapped_out) & 15u) == 0u) && ((H & 3u) == 0u) && (zv == 0u)) ? 1u : 0u) != 0u;
+                            const unsigned first_sub = first_c + sub32 * 32u;
+                            if (mapped_aligned && first_sub + 32u <= H)
+                            {
+                                smem.u.slow.part.dn[0][col_in] = out_val;
+#if defined(__HIP_DEVICE_COMPILE__)
+                                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+                                if (l32 < 8u)
+                                {
+                                    const auto *src4 = reinterpret_cast<const RawInt4 *>(smem.u.slow.part.dn[0] + sub32 * 32u);
+                                    auto *dst4 = reinterpret_cast<RawInt4 *>(mapped_out + std::size_t(orig_slot) * H + first_sub);
+                                    __builtin_nontemporal_store(src4[l32], dst4 + l32);
+                                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+                            }
+                            else if (col_ok)
+                            {
+                                __builtin_nontemporal_store(out_val, mapped_out + std::size_t(orig_slot) * H + col);
+                            }
                         }
                     }
                     if (wi + gdim < total_claims_p2)
@@ -2202,9 +2436,167 @@ namespace llaminar2::rocm::mapped_follower_moe
         if (blockIdx.x != 0u)
             return;
 
-        // Only Block 0 waits for n_p2 arrivals (no workgroupJoin needed; only tid 0 runs P3!).
+        const bool use_fixed_ret =
+            ((smem.header.pad0 & 4u) != 0u) &&
+            (LLAMINAR_FOLLOWER_FIELD(scratch_row_fixed32) != nullptr);
+
+        // Only Block 0 waits for n_p2 arrivals (no workgroupJoin needed on FP32 path;
+        // on FixedPoint32Adaptive16 path all Block 0 threads join to pack 5 KB int16!).
         m1BarrierWaitEpoch(LLAMINAR_FOLLOWER_FIELD(barrier_state) + 7u, smem.sync_epochs[2],
-                           /*invalidate_l1=*/false, /*join_workgroup=*/false);
+                           /*invalidate_l1=*/use_fixed_ret, /*join_workgroup=*/use_fixed_ret);
+
+        if (use_fixed_ret)
+        {
+            const unsigned tid = threadIdx.x;
+            const unsigned H = static_cast<unsigned>(LLAMINAR_FOLLOWER_FIELD(hidden_columns));
+            const int orig0 = smem.header.original_slots[0];
+            const unsigned slot_cap =
+                static_cast<unsigned>(LLAMINAR_FOLLOWER_RET_VIEW_FIELD(route_slot_capacity));
+            if (orig0 >= 0 && static_cast<unsigned>(orig0) < slot_cap)
+            {
+                const auto *rf = LLAMINAR_FOLLOWER_FIELD(scratch_row_fixed32);
+                float *dst_slot =
+                    LLAMINAR_FOLLOWER_RET_VIEW_FIELD(canonical_route_contributions_fp32) +
+                    std::size_t(orig0) * H;
+                std::int32_t *wide_flags = LLAMINAR_FOLLOWER_RET_VIEW_FIELD(row_wide_flags);
+                const bool aligned_vec16 = ((H & 7u) == 0u) && (wide_flags != nullptr) &&
+                    (((reinterpret_cast<std::uintptr_t>(rf) |
+                       reinterpret_cast<std::uintptr_t>(dst_slot)) & 15u) == 0u);
+                const unsigned chunks = H >> 3u;
+                if (aligned_vec16 && chunks <= kBlockThreads)
+                {
+                    // Single-pass 16B vectorized L2 load -> register wide check -> 16B NT PCIe burst.
+                    using ExtInt4 = std::int32_t __attribute__((ext_vector_type(4)));
+                    using ExtUint4 = std::uint32_t __attribute__((ext_vector_type(4)));
+                    const auto *rf4 = reinterpret_cast<const ExtInt4 *>(rf);
+                    ExtInt4 v0{0, 0, 0, 0};
+                    ExtInt4 v1{0, 0, 0, 0};
+                    int local_wide = 0;
+                    if (tid < chunks)
+                    {
+                        v0 = globalWeight<ExtInt4>(rf4 + tid * 2u);
+                        v1 = globalWeight<ExtInt4>(rf4 + tid * 2u + 1u);
+                        if (v0[0] < -32768 || v0[0] > 32767 || v0[1] < -32768 || v0[1] > 32767 ||
+                            v0[2] < -32768 || v0[2] > 32767 || v0[3] < -32768 || v0[3] > 32767 ||
+                            v1[0] < -32768 || v1[0] > 32767 || v1[1] < -32768 || v1[1] > 32767 ||
+                            v1[2] < -32768 || v1[2] > 32767 || v1[3] < -32768 || v1[3] > 32767)
+                            local_wide = 1;
+                    }
+                    const int any_wide = __syncthreads_or(local_wide);
+                    if (tid == 0u)
+                        __builtin_nontemporal_store(any_wide ? 1 : 0, wide_flags);
+                    if (tid < chunks)
+                    {
+                        if (!any_wide)
+                        {
+                            const std::uint32_t p0 =
+                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[0])) |
+                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[1])) << 16u);
+                            const std::uint32_t p1 =
+                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[2])) |
+                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[3])) << 16u);
+                            const std::uint32_t p2 =
+                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[0])) |
+                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[1])) << 16u);
+                            const std::uint32_t p3 =
+                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[2])) |
+                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[3])) << 16u);
+                            __builtin_nontemporal_store(
+                                ExtUint4{p0, p1, p2, p3},
+                                reinterpret_cast<ExtUint4 *>(dst_slot) + tid);
+                        }
+                        else
+                        {
+                            auto *dst_i4 = reinterpret_cast<ExtInt4 *>(dst_slot);
+                            __builtin_nontemporal_store(v0, dst_i4 + tid * 2u);
+                            __builtin_nontemporal_store(v1, dst_i4 + tid * 2u + 1u);
+                        }
+                    }
+                }
+                else if (((H & 1u) == 0u) && (wide_flags != nullptr) &&
+                         (((reinterpret_cast<std::uintptr_t>(rf) |
+                            reinterpret_cast<std::uintptr_t>(dst_slot)) & 3u) == 0u))
+                {
+                    int local_wide = 0;
+                    #pragma unroll 1
+                    for (unsigned col = tid; col < H; col += kBlockThreads)
+                    {
+                        const std::int32_t v = globalWeight<std::int32_t>(rf + col);
+                        if (v < -32768 || v > 32767)
+                            local_wide = 1;
+                    }
+                    const int any_wide = __syncthreads_or(local_wide);
+                    if (tid == 0u)
+                        __builtin_nontemporal_store(any_wide ? 1 : 0, wide_flags);
+                    if (!any_wide)
+                    {
+                        if (aligned_vec16)
+                        {
+                            using ExtInt4 = std::int32_t __attribute__((ext_vector_type(4)));
+                            using ExtUint4 = std::uint32_t __attribute__((ext_vector_type(4)));
+                            const auto *rf4 = reinterpret_cast<const ExtInt4 *>(rf);
+                            auto *dst_u4 = reinterpret_cast<ExtUint4 *>(dst_slot);
+                            #pragma unroll 1
+                            for (unsigned c = tid; c < chunks; c += kBlockThreads)
+                            {
+                                const ExtInt4 v0 = globalWeight<ExtInt4>(rf4 + c * 2u);
+                                const ExtInt4 v1 = globalWeight<ExtInt4>(rf4 + c * 2u + 1u);
+                                const std::uint32_t p0 =
+                                    static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[0])) |
+                                    (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[1])) << 16u);
+                                const std::uint32_t p1 =
+                                    static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[2])) |
+                                    (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[3])) << 16u);
+                                const std::uint32_t p2 =
+                                    static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[0])) |
+                                    (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[1])) << 16u);
+                                const std::uint32_t p3 =
+                                    static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[2])) |
+                                    (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[3])) << 16u);
+                                __builtin_nontemporal_store(ExtUint4{p0, p1, p2, p3}, dst_u4 + c);
+                            }
+                        }
+                        else
+                        {
+                            const unsigned pairs = H >> 1u;
+                            auto *dst_u32 = reinterpret_cast<std::uint32_t *>(dst_slot);
+                            #pragma unroll 1
+                            for (unsigned p = tid; p < pairs; p += kBlockThreads)
+                            {
+                                const std::int32_t v0 = globalWeight<std::int32_t>(rf + p * 2u);
+                                const std::int32_t v1 = globalWeight<std::int32_t>(rf + p * 2u + 1u);
+                                const std::uint32_t pk =
+                                    static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0)) |
+                                    (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1)) << 16u);
+                                __builtin_nontemporal_store(pk, dst_u32 + p);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst_slot);
+                        #pragma unroll 1
+                        for (unsigned col = tid; col < H; col += kBlockThreads)
+                            __builtin_nontemporal_store(globalWeight<std::int32_t>(rf + col), dst_i32 + col);
+                    }
+                }
+                else
+                {
+                    if (tid == 0u && wide_flags != nullptr)
+                        __builtin_nontemporal_store(1, wide_flags);
+                    auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst_slot);
+                    #pragma unroll 1
+                    for (unsigned col = tid; col < H; col += kBlockThreads)
+                        __builtin_nontemporal_store(globalWeight<std::int32_t>(rf + col), dst_i32 + col);
+                }
+            }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+            __threadfence_system();
+#endif
+            __syncthreads();
+        }
 
         // =====================================================================
         // Phase 3 (Block 0, Thread 0): Stripped System Fence + Signal Release + Post-Release Telemetry
@@ -2213,18 +2605,18 @@ namespace llaminar2::rocm::mapped_follower_moe
         {
             if (__builtin_expect((smem.header.pad0 & 1u) != 0u, 0))
             {
-                const auto &rlaunch = args.return_launch.packet;
-                auto *grant_w = rlaunch.grant;
+                auto *grant_w = LLAMINAR_FOLLOWER_RET_PKT_FIELD(grant);
+                const std::uint32_t stage_ord = LLAMINAR_FOLLOWER_RET_PKT_FIELD(stage_ordinal);
                 const std::uint64_t timeline = moeOverlayActivationLeasedTimelineValue(
-                    moeOverlayActivationBufferVisit(rlaunch.stage_ordinal));
+                    moeOverlayActivationBufferVisit(stage_ord));
                 grant_w->state = moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Complete);
-                auto *status = &rlaunch.control->follower_status;
+                auto *status = &LLAMINAR_FOLLOWER_RET_PKT_FIELD(control)->follower_status;
                 status->digest = grant_w->digest;
                 status->generation = grant_w->generation;
                 status->observed_timeline = timeline;
                 status->operation = moe_activation_packet_device::raw(MoEOverlayActivationOperation::PublishReturn);
                 status->code = moe_activation_packet_device::raw(MoEOverlayActivationStatusCode::Success);
-                status->last_model_layer = rlaunch.model_layer_index;
+                status->last_model_layer = LLAMINAR_FOLLOWER_RET_PKT_FIELD(model_layer_index);
                 status->last_consumed_stage = grant_w->last_consumed_stage;
                 status->last_published_stage = grant_w->last_published_stage;
                 status->published_payload_bytes = grant_w->published_payload_bytes;
@@ -2236,7 +2628,7 @@ namespace llaminar2::rocm::mapped_follower_moe
                 status->state = moe_activation_packet_device::raw(MoEOverlayActivationEndpointState::Complete);
             }
             __threadfence_system();
-            moe_activation_packet_device::storeSystemRelaxed64(args.return_launch.publication);
+            moe_activation_packet_device::storeSystemRelaxed64(followerLoadReturnPublication());
 
             auto *layer_tel = LLAMINAR_FOLLOWER_FIELD(service_telemetry_layer);
             auto *sample = LLAMINAR_FOLLOWER_FIELD(service_telemetry_sample);

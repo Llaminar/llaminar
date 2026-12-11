@@ -391,15 +391,6 @@ namespace llaminar2::moe_activation_packet_device
             destination[column] = loadPeerPublished(source + column);
     }
 
-    /** @return Whether this GPU-to-GPU MainPrefill packet uses placement-invariant fixed-point wire compaction. */
-    __device__ __forceinline__ bool usePrefillFixedPointWire(
-        MoEOverlayActivationPrefillWirePolicy policy,
-        MoEOverlayInferenceGraphRole role) noexcept
-    {
-        return policy == MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16 &&
-               role == MoEOverlayInferenceGraphRole::MainPrefill;
-    }
-
     /**
      * @brief Exact fixed-point parameters for commutative/associative GPU prefill return folding.
      *
@@ -2202,7 +2193,8 @@ namespace llaminar2::moe_activation_packet_device
                         ? launch.grant->single_row_id
                         : loadPeerPublished(launch.packet.row_ids + compact_row);
                 use_q8_wire =
-                    usePrefillFixedPointWire(launch.prefill_wire_policy, launch.grant->graph_role)
+                    moeOverlayUsesExactQ8DispatchWire(
+                        launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows)
                         ? 1u
                         : 0u;
                 block_active = 1u;
@@ -2278,7 +2270,8 @@ namespace llaminar2::moe_activation_packet_device
                     MoEOverlaySharedRowDecision::Needed;
                 if (needed)
                     use_q8_wire =
-                        usePrefillFixedPointWire(launch.prefill_wire_policy, launch.grant->graph_role)
+                        moeOverlayUsesExactQ8DispatchWire(
+                            launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows)
                             ? 1u
                             : 0u;
             }
@@ -2774,7 +2767,8 @@ namespace llaminar2::moe_activation_packet_device
                     : 0;
             use_q8_wire =
                 (endpoint_state == raw(MoEOverlayActivationEndpointState::Active) &&
-                 usePrefillFixedPointWire(launch.prefill_wire_policy, launch.grant->graph_role))
+                 moeOverlayUsesExactQ8DispatchWire(
+                     launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows))
                     ? 1u
                     : 0u;
             block_hidden_payload_row = 0u;
@@ -2945,9 +2939,10 @@ namespace llaminar2::moe_activation_packet_device
                 launch.grant->live_rows,
                 launch.grant->live_entries,
                 static_cast<std::uint32_t>(launch.returned.d_model),
-                usePrefillFixedPointWire(
+                moeOverlayUsesFixedPointReturnWire(
                     launch.prefill_wire_policy,
-                    launch.grant->graph_role)),
+                    launch.grant->graph_role,
+                    launch.physical_rows)),
             .stage_ordinal = launch.stage_ordinal,
             .model_layer_index = launch.model_layer_index,
         };
@@ -3077,9 +3072,10 @@ namespace llaminar2::moe_activation_packet_device
                 launch.grant->live_entries,
                 static_cast<std::uint32_t>(
                     launch.returned.d_model),
-                usePrefillFixedPointWire(
+                moeOverlayUsesFixedPointReturnWire(
                     launch.prefill_wire_policy,
-                    launch.grant->graph_role)),
+                    launch.grant->graph_role,
+                    launch.physical_rows)),
             .stage_ordinal = launch.stage_ordinal,
             .model_layer_index = launch.model_layer_index,
         };
@@ -3130,8 +3126,8 @@ namespace llaminar2::moe_activation_packet_device
             block_last_published_stage = launch.grant->last_published_stage;
             block_live_rows = launch.grant->live_rows;
             block_live_entries = launch.grant->live_entries;
-            block_use_fp16_folded = usePrefillFixedPointWire(
-                launch.prefill_wire_policy, launch.grant->graph_role) ? 1u : 0u;
+            block_use_fp16_folded = moeOverlayUsesFixedPointReturnWire(
+                launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows) ? 1u : 0u;
         }
         __syncthreads();
 
@@ -3475,9 +3471,10 @@ namespace llaminar2::moe_activation_packet_device
                             descriptor.live_rows,
                             descriptor.live_entries,
                             static_cast<std::uint32_t>(packet.returned.d_model),
-                            usePrefillFixedPointWire(
+                            moeOverlayUsesFixedPointReturnWire(
                                 packet.prefill_wire_policy,
-                                packet.grant->graph_role))
+                                packet.grant->graph_role,
+                                packet.physical_rows))
                     ? 1u : 0u;
         }
         __syncthreads();
@@ -3672,8 +3669,8 @@ namespace llaminar2::moe_activation_packet_device
             block_last_consumed_stage = launch.grant->last_consumed_stage;
             block_live_rows = launch.grant->live_rows;
             block_live_entries = launch.grant->live_entries;
-            block_use_fp16_folded = usePrefillFixedPointWire(
-                launch.prefill_wire_policy, launch.grant->graph_role) ? 1u : 0u;
+            block_use_fp16_folded = moeOverlayUsesFixedPointReturnWire(
+                launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows) ? 1u : 0u;
         }
         __syncthreads();
 
@@ -4346,7 +4343,8 @@ namespace llaminar2::moe_activation_packet_device
         __shared__ std::int32_t s_end;
         __shared__ std::int32_t s_row_wide;
         __shared__ std::int32_t s_orig_slots[32];
-        if (usePrefillFixedPointWire(packet.prefill_wire_policy, packet.grant->graph_role))
+        if (moeOverlayUsesFixedPointReturnWire(
+                packet.prefill_wire_policy, packet.grant->graph_role, packet.physical_rows))
         {
             const std::size_t width = static_cast<std::size_t>(launch.d_model);
             const std::uint64_t live_rows = packet.grant->live_rows;
@@ -4498,10 +4496,12 @@ namespace llaminar2::moe_activation_packet_device
         std::int32_t source_row;
         std::uint32_t packet_active;
         std::uint32_t staged_meta;
+        std::uint32_t use_q8_wire;
         std::int32_t s_expert_ids[32];
         float s_route_weights[32];
         std::int32_t s_orig_slots[32];
         std::int32_t s_compact_slots[32];
+        Q8DispatchWireScratch q8_scratch;
     };
 
     static __device__ __forceinline__ void packSingleRowDispatchBody(
@@ -4613,6 +4613,12 @@ namespace llaminar2::moe_activation_packet_device
                     raw(MoEOverlayActivationStatusCode::Success)
                     ? 1u
                     : 0u;
+            shared.use_q8_wire =
+                (packet_active != 0u &&
+                 moeOverlayUsesExactQ8DispatchWire(
+                     packet.prefill_wire_policy, packet.grant->graph_role, packet.physical_rows))
+                    ? 1u
+                    : 0u;
         }
         __syncthreads();
 
@@ -4643,23 +4649,32 @@ namespace llaminar2::moe_activation_packet_device
             const float *src = packet.hidden_rows_fp32 +
                 static_cast<std::size_t>(source_row) * width;
             float *dst = packet.packet.hidden_rows_fp32;
-            std::size_t copied = 0u;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-            if (((reinterpret_cast<std::uintptr_t>(src) |
-                  reinterpret_cast<std::uintptr_t>(dst)) & (sizeof(float4) - 1u)) == 0u)
+            if (shared.use_q8_wire != 0u && (width & 31u) == 0u && blockDim.x >= 96u &&
+                (((reinterpret_cast<std::uintptr_t>(src) |
+                   reinterpret_cast<std::uintptr_t>(dst)) & 15u) == 0u))
             {
-                const std::size_t vecs = width / 4u;
-                for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
-                    reinterpret_cast<float4 *>(dst)[v] =
-                        reinterpret_cast<const float4 *>(src)[v];
-                copied = vecs * 4u;
+                packRowFP32ToExactQ8Wire(src, dst, width, shared.q8_scratch);
             }
-#endif
-            for (std::size_t column = copied + threadIdx.x;
-                 column < width;
-                 column += blockDim.x)
+            else
             {
-                dst[column] = src[column];
+                std::size_t copied = 0u;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+                if (((reinterpret_cast<std::uintptr_t>(src) |
+                      reinterpret_cast<std::uintptr_t>(dst)) & (sizeof(float4) - 1u)) == 0u)
+                {
+                    const std::size_t vecs = width / 4u;
+                    for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
+                        reinterpret_cast<float4 *>(dst)[v] =
+                            reinterpret_cast<const float4 *>(src)[v];
+                    copied = vecs * 4u;
+                }
+#endif
+                for (std::size_t column = copied + threadIdx.x;
+                     column < width;
+                     column += blockDim.x)
+                {
+                    dst[column] = src[column];
+                }
             }
         }
         __syncthreads();
@@ -4698,6 +4713,7 @@ namespace llaminar2::moe_activation_packet_device
     static __global__ LLAMINAR_SINGLE_ROW_DISPATCH_LAUNCH_BOUNDS void packSingleRowDispatchBatchKernel(
         MoEOverlayActivationSingleRowDispatchBatchLaunch launch)
     {
+        __shared__ SingleRowDispatchShared shared;
         if (launch.shared_hidden_rows_fp32 != nullptr &&
             launch.lane_count > 1u && launch.lane_count <= 32u)
         {
@@ -4890,33 +4906,50 @@ namespace llaminar2::moe_activation_packet_device
                 const std::size_t width = static_cast<std::size_t>(pkt0.packet.d_model);
                 const float *__restrict__ src = pkt0.hidden_rows_fp32;
                 float *__restrict__ dst = launch.shared_hidden_rows_fp32;
-                std::size_t copied = 0u;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-                if ((width & 3u) == 0u &&
-                    (((reinterpret_cast<std::uintptr_t>(src) |
-                       reinterpret_cast<std::uintptr_t>(dst)) &
-                      (sizeof(float4) - 1u)) == 0u))
+                if (threadIdx.x == 0u)
                 {
-                    const std::size_t vecs = width >> 2u;
-                    const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(src);
-                    auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst);
-                    const std::size_t stride = blockDim.x;
-                    for (std::size_t v0 = threadIdx.x; v0 < vecs; v0 += 2u * stride)
-                    {
-                        const std::size_t v1 = v0 + stride;
-                        const float4 r0 = src4[v0];
-                        float4 r1{};
-                        if (v1 < vecs)
-                            r1 = src4[v1];
-                        dst4[v0] = r0;
-                        if (v1 < vecs)
-                            dst4[v1] = r1;
-                    }
-                    copied = vecs << 2u;
+                    shared.use_q8_wire = moeOverlayUsesExactQ8DispatchWire(
+                        pkt0.prefill_wire_policy, pkt0.grant->graph_role, pkt0.physical_rows)
+                            ? 1u
+                            : 0u;
                 }
+                __syncthreads();
+                if (shared.use_q8_wire != 0u && (width & 31u) == 0u && blockDim.x >= 96u &&
+                    (((reinterpret_cast<std::uintptr_t>(src) |
+                       reinterpret_cast<std::uintptr_t>(dst)) & 15u) == 0u))
+                {
+                    packRowFP32ToExactQ8Wire(src, dst, width, shared.q8_scratch);
+                }
+                else
+                {
+                    std::size_t copied = 0u;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+                    if ((width & 3u) == 0u &&
+                        (((reinterpret_cast<std::uintptr_t>(src) |
+                           reinterpret_cast<std::uintptr_t>(dst)) &
+                          (sizeof(float4) - 1u)) == 0u))
+                    {
+                        const std::size_t vecs = width >> 2u;
+                        const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(src);
+                        auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst);
+                        const std::size_t stride = blockDim.x;
+                        for (std::size_t v0 = threadIdx.x; v0 < vecs; v0 += 2u * stride)
+                        {
+                            const std::size_t v1 = v0 + stride;
+                            const float4 r0 = src4[v0];
+                            float4 r1{};
+                            if (v1 < vecs)
+                                r1 = src4[v1];
+                            dst4[v0] = r0;
+                            if (v1 < vecs)
+                                dst4[v1] = r1;
+                        }
+                        copied = vecs << 2u;
+                    }
 #endif
-                for (std::size_t col = copied + threadIdx.x; col < width; col += blockDim.x)
-                    dst[col] = src[col];
+                    for (std::size_t col = copied + threadIdx.x; col < width; col += blockDim.x)
+                        dst[col] = src[col];
+                }
             }
             __syncthreads();
             // Issue ONE system fence for all metadata + shared-hidden writes,
@@ -4929,7 +4962,6 @@ namespace llaminar2::moe_activation_packet_device
                 storeSystemRelaxed64(launch.lanes[threadIdx.x].publication);
             return;
         }
-        __shared__ SingleRowDispatchShared shared;
         const std::uint32_t lane = blockIdx.x;
         if (lane < launch.lane_count)
             packSingleRowDispatchBody(launch.lanes[lane], shared);
@@ -4950,6 +4982,8 @@ namespace llaminar2::moe_activation_packet_device
     {
         auto &packet = launch.packet;
         __shared__ std::int32_t live_rows;
+        __shared__ std::uint32_t use_q8_wire;
+        __shared__ Q8DispatchWireScratch q8_scratch;
         if (threadIdx.x == 0u)
         {
             waitSystemAcquire64(launch.acquire);
@@ -4961,6 +4995,12 @@ namespace llaminar2::moe_activation_packet_device
                         raw(MoEOverlayActivationStatusCode::Success)
                     ? static_cast<std::int32_t>(packet.grant->live_rows)
                     : 0;
+            use_q8_wire =
+                (live_rows == 1 &&
+                 moeOverlayUsesExactQ8DispatchWire(
+                     packet.prefill_wire_policy, packet.grant->graph_role, packet.physical_rows))
+                    ? 1u
+                    : 0u;
         }
         __syncthreads();
 
@@ -4970,7 +5010,13 @@ namespace llaminar2::moe_activation_packet_device
             launch.shared_hidden_rows_fp32 != nullptr
                 ? launch.shared_hidden_rows_fp32
                 : packet.packet.hidden_rows_fp32;
-        if ((d_model_cols & 3u) == 0u &&
+        if (live_rows == 1 && use_q8_wire != 0u && (d_model_cols & 31u) == 0u && blockDim.x >= 96u &&
+            (((reinterpret_cast<std::uintptr_t>(packet.hidden_rows_fp32) |
+               reinterpret_cast<std::uintptr_t>(src_hidden)) & 15u) == 0u))
+        {
+            unpackRowExactQ8WireToFP32(src_hidden, packet.hidden_rows_fp32, d_model_cols, q8_scratch);
+        }
+        else if ((d_model_cols & 3u) == 0u &&
             (((reinterpret_cast<std::uintptr_t>(packet.hidden_rows_fp32) |
                reinterpret_cast<std::uintptr_t>(src_hidden)) &
               (sizeof(float4) - 1u)) == 0u))
@@ -5038,7 +5084,10 @@ namespace llaminar2::moe_activation_packet_device
         auto &packet = launch.packet;
         __shared__ std::uint64_t live_entries;
         __shared__ std::uint32_t packet_valid;
+        __shared__ std::uint32_t use_fixed_ret;
         __shared__ std::int32_t route_slots[2];
+        __shared__ std::int32_t s_orig0;
+        __shared__ std::int32_t s_compact_slots[32];
         if (threadIdx.x == 0u)
         {
             packReturnMetadata(packet);
@@ -5056,48 +5105,167 @@ namespace llaminar2::moe_activation_packet_device
             live_entries = packet_valid != 0u
                                ? packet.grant->live_entries
                                : 0u;
+            use_fixed_ret =
+                (packet_valid != 0u &&
+                 moeOverlayUsesFixedPointReturnWire(
+                     packet.prefill_wire_policy, packet.grant->graph_role, packet.physical_rows))
+                    ? 1u
+                    : 0u;
         }
         __syncthreads();
 
         const auto width = static_cast<std::size_t>(packet.returned.d_model);
-        for (std::size_t entry = 0u; entry < live_entries; ++entry)
+        if (use_fixed_ret != 0u && live_entries > 0u)
         {
-            // The fused publication has one block, so finish each route before
-            // reusing its two shared identities. Neither identity belongs to an
-            // activation element: issuing these PCIe reads per scalar is waste.
-            if (threadIdx.x < 2u)
-                route_slots[threadIdx.x] = loadPeerPublished(
-                    (threadIdx.x == 0u ? packet.dispatch.original_route_slots
-                                      : packet.dispatch.compact_route_slots) + entry);
+            const std::size_t route_slot_limit =
+                static_cast<std::size_t>(packet.physical_rows) *
+                static_cast<std::size_t>(packet.dispatch.top_k);
+            if (threadIdx.x == 0u)
+                s_orig0 = loadPeerPublished(packet.dispatch.original_route_slots);
+            if (live_entries <= 32u && threadIdx.x < live_entries)
+                s_compact_slots[threadIdx.x] = loadPeerPublished(packet.dispatch.compact_route_slots + threadIdx.x);
             __syncthreads();
-            const auto original_slot = route_slots[0];
-            const auto compact_slot = route_slots[1];
-            if (original_slot >= 0 && compact_slot >= 0 &&
-                static_cast<std::size_t>(original_slot) <
-                    packet.returned.route_slot_capacity)
+            if (s_orig0 >= 0 && static_cast<std::size_t>(s_orig0) < packet.returned.route_slot_capacity)
             {
-                auto *destination = packet.returned.canonical_route_contributions_fp32 +
-                    static_cast<std::size_t>(original_slot) * width;
-                const auto *source = packet.local_canonical_route_contributions_fp32 +
-                    static_cast<std::size_t>(compact_slot) * width;
-                if ((width & 3u) == 0u &&
-                    (((reinterpret_cast<std::uintptr_t>(destination) |
-                       reinterpret_cast<std::uintptr_t>(source)) &
-                      (sizeof(float4) - 1u)) == 0u))
+                const auto *src_base = packet.local_canonical_route_contributions_fp32;
+                float *dst_slot = packet.returned.canonical_route_contributions_fp32 +
+                                  static_cast<std::size_t>(s_orig0) * width;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+                if ((width & 7u) == 0u && live_entries <= 32u && packet.returned.row_wide_flags != nullptr &&
+                    (((reinterpret_cast<std::uintptr_t>(src_base) |
+                       reinterpret_cast<std::uintptr_t>(dst_slot)) & 15u) == 0u))
                 {
-                    const std::size_t vecs = width >> 2u;
-                    auto *__restrict__ dst4 = reinterpret_cast<float4 *>(destination);
-                    const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(source);
-                    for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
-                        dst4[v] = src4[v];
+                    const std::size_t chunks = width >> 3u;
+                    const std::size_t f4_stride = width >> 2u;
+                    const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(src_base);
+                    int local_wide = 0;
+                    for (std::size_t c = threadIdx.x; c < chunks; c += blockDim.x)
+                    {
+                        std::int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        for (std::uint64_t k = 0u; k < live_entries; ++k)
+                        {
+                            const std::int32_t comp = s_compact_slots[k];
+                            if (comp >= 0 && static_cast<std::size_t>(comp) < route_slot_limit)
+                            {
+                                const std::size_t base4 = static_cast<std::size_t>(comp) * f4_stride + c * 2u;
+                                const float4 v0 = src4[base4];
+                                const float4 v1 = src4[base4 + 1u];
+                                acc[0] += quantizePrefillFixed32(v0.x);
+                                acc[1] += quantizePrefillFixed32(v0.y);
+                                acc[2] += quantizePrefillFixed32(v0.z);
+                                acc[3] += quantizePrefillFixed32(v0.w);
+                                acc[4] += quantizePrefillFixed32(v1.x);
+                                acc[5] += quantizePrefillFixed32(v1.y);
+                                acc[6] += quantizePrefillFixed32(v1.z);
+                                acc[7] += quantizePrefillFixed32(v1.w);
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            if (acc[j] < -32768 || acc[j] > 32767)
+                                local_wide = 1;
+                    }
+                    const int any_wide = __syncthreads_or(local_wide);
+                    if (threadIdx.x == 0u)
+                        packet.returned.row_wide_flags[0] = any_wide ? 1 : 0;
+                    for (std::size_t c = threadIdx.x; c < chunks; c += blockDim.x)
+                    {
+                        std::int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        for (std::uint64_t k = 0u; k < live_entries; ++k)
+                        {
+                            const std::int32_t comp = s_compact_slots[k];
+                            if (comp >= 0 && static_cast<std::size_t>(comp) < route_slot_limit)
+                            {
+                                const std::size_t base4 = static_cast<std::size_t>(comp) * f4_stride + c * 2u;
+                                const float4 v0 = src4[base4];
+                                const float4 v1 = src4[base4 + 1u];
+                                acc[0] += quantizePrefillFixed32(v0.x);
+                                acc[1] += quantizePrefillFixed32(v0.y);
+                                acc[2] += quantizePrefillFixed32(v0.z);
+                                acc[3] += quantizePrefillFixed32(v0.w);
+                                acc[4] += quantizePrefillFixed32(v1.x);
+                                acc[5] += quantizePrefillFixed32(v1.y);
+                                acc[6] += quantizePrefillFixed32(v1.z);
+                                acc[7] += quantizePrefillFixed32(v1.w);
+                            }
+                        }
+                        if (!any_wide)
+                        {
+                            reinterpret_cast<uint4 *>(dst_slot)[c] = pack8Int32ToInt16Uint4(acc);
+                        }
+                        else
+                        {
+                            auto *dst_i4 = reinterpret_cast<int4 *>(dst_slot);
+                            dst_i4[c * 2u] = make_int4(acc[0], acc[1], acc[2], acc[3]);
+                            dst_i4[c * 2u + 1u] = make_int4(acc[4], acc[5], acc[6], acc[7]);
+                        }
+                    }
                 }
                 else
+#endif
                 {
-                    for (std::size_t column = threadIdx.x; column < width; column += blockDim.x)
-                        destination[column] = source[column];
+                    if (threadIdx.x == 0u && packet.returned.row_wide_flags != nullptr)
+                        packet.returned.row_wide_flags[0] = 1;
+                    auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst_slot);
+                    for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
+                    {
+                        std::int32_t sum = 0;
+                        for (std::uint64_t k = 0u; k < live_entries; ++k)
+                        {
+                            const std::int32_t comp =
+                                (live_entries <= 32u)
+                                    ? s_compact_slots[k]
+                                    : loadPeerPublished(packet.dispatch.compact_route_slots + k);
+                            if (comp >= 0 && static_cast<std::size_t>(comp) < route_slot_limit)
+                                sum += quantizePrefillFixed32(
+                                    src_base[static_cast<std::size_t>(comp) * width + col]);
+                        }
+                        dst_i32[col] = sum;
+                    }
                 }
             }
-            __syncthreads();
+        }
+        else
+        {
+            for (std::size_t entry = 0u; entry < live_entries; ++entry)
+            {
+                // The fused publication has one block, so finish each route before
+                // reusing its two shared identities. Neither identity belongs to an
+                // activation element: issuing these PCIe reads per scalar is waste.
+                if (threadIdx.x < 2u)
+                    route_slots[threadIdx.x] = loadPeerPublished(
+                        (threadIdx.x == 0u ? packet.dispatch.original_route_slots
+                                          : packet.dispatch.compact_route_slots) + entry);
+                __syncthreads();
+                const auto original_slot = route_slots[0];
+                const auto compact_slot = route_slots[1];
+                if (original_slot >= 0 && compact_slot >= 0 &&
+                    static_cast<std::size_t>(original_slot) <
+                        packet.returned.route_slot_capacity)
+                {
+                    auto *destination = packet.returned.canonical_route_contributions_fp32 +
+                        static_cast<std::size_t>(original_slot) * width;
+                    const auto *source = packet.local_canonical_route_contributions_fp32 +
+                        static_cast<std::size_t>(compact_slot) * width;
+                    if ((width & 3u) == 0u &&
+                        (((reinterpret_cast<std::uintptr_t>(destination) |
+                           reinterpret_cast<std::uintptr_t>(source)) &
+                          (sizeof(float4) - 1u)) == 0u))
+                    {
+                        const std::size_t vecs = width >> 2u;
+                        auto *__restrict__ dst4 = reinterpret_cast<float4 *>(destination);
+                        const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(source);
+                        for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
+                            dst4[v] = src4[v];
+                    }
+                    else
+                    {
+                        for (std::size_t column = threadIdx.x; column < width; column += blockDim.x)
+                            destination[column] = source[column];
+                    }
+                }
+                __syncthreads();
+            }
         }
         __syncthreads();
         if (threadIdx.x == 0u)
@@ -5116,6 +5284,8 @@ namespace llaminar2::moe_activation_packet_device
         auto &packet = launch.packet;
         __shared__ ValidateReturnBlockShared validate_shared;
         __shared__ std::uint64_t live_entries;
+        __shared__ std::uint32_t use_fixed_ret;
+        __shared__ std::int32_t s_row_wide;
         __shared__ std::int32_t original_slot;
         if (threadIdx.x == 0u)
             waitSystemAcquire64(launch.acquire);
@@ -5134,10 +5304,58 @@ namespace llaminar2::moe_activation_packet_device
                 packet.grant->last_consumed_stage ==
                     static_cast<std::int32_t>(packet.stage_ordinal);
             live_entries = valid ? packet.grant->live_entries : 0u;
+            use_fixed_ret =
+                (valid &&
+                 moeOverlayUsesFixedPointReturnWire(
+                     packet.prefill_wire_policy, packet.grant->graph_role, packet.physical_rows))
+                    ? 1u
+                    : 0u;
+            s_row_wide = (use_fixed_ret != 0u && live_entries > 0u)
+                ? (packet.returned.row_wide_flags ? loadPeerPublished(packet.returned.row_wide_flags) : 1)
+                : 0;
         }
         __syncthreads();
 
         const auto width = static_cast<std::size_t>(packet.returned.d_model);
+        if (use_fixed_ret != 0u && live_entries > 0u)
+        {
+            for (std::size_t entry = 0u; entry < live_entries; ++entry)
+            {
+                if (threadIdx.x == 0u)
+                    original_slot = loadPeerPublished(packet.dispatch.original_route_slots + entry);
+                __syncthreads();
+                if (original_slot >= 0 &&
+                    static_cast<std::size_t>(original_slot) < packet.returned.route_slot_capacity)
+                {
+                    const std::size_t dest = static_cast<std::size_t>(original_slot) * width;
+                    if (entry == 0u)
+                    {
+                        const float *slot_base =
+                            packet.returned.canonical_route_contributions_fp32 + dest;
+                        if (s_row_wide == 0)
+                        {
+                            copyPeerPublishedFixed16ToInt32Bits(
+                                reinterpret_cast<const std::int16_t *>(slot_base),
+                                packet.canonical_route_contributions_fp32 + dest,
+                                width);
+                        }
+                        else
+                        {
+                            copyPeerPublishedRow(
+                                slot_base,
+                                packet.canonical_route_contributions_fp32 + dest,
+                                width);
+                        }
+                    }
+                    else
+                    {
+                        zeroLocalFP32Row(packet.canonical_route_contributions_fp32 + dest, width);
+                    }
+                }
+                __syncthreads();
+            }
+            return;
+        }
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         if (live_entries > 0u && live_entries <= 32u && (width % 4u == 0u) &&
             (((reinterpret_cast<std::uintptr_t>(packet.returned.canonical_route_contributions_fp32) |
@@ -5221,6 +5439,8 @@ namespace llaminar2::moe_activation_packet_device
     {
         __shared__ ValidateReturnBlockShared validate_shared;
         __shared__ std::uint64_t live_entries;
+        __shared__ std::uint32_t use_fixed_ret;
+        __shared__ std::int32_t s_row_wide;
         __shared__ std::int32_t orig_slots[32];
         const std::uint32_t lane = blockIdx.x;
         if (lane >= launch.lane_count)
@@ -5240,6 +5460,15 @@ namespace llaminar2::moe_activation_packet_device
                  packet.grant->single_row_id == 0);
             launch.lane_valid[lane] = valid ? 1 : 0;
             live_entries = valid ? packet.grant->live_entries : 0u;
+            use_fixed_ret =
+                (valid &&
+                 moeOverlayUsesFixedPointReturnWire(
+                     packet.prefill_wire_policy, packet.grant->graph_role, packet.physical_rows))
+                    ? 1u
+                    : 0u;
+            s_row_wide = (use_fixed_ret != 0u && live_entries > 0u)
+                ? (packet.returned.row_wide_flags ? loadPeerPublished(packet.returned.row_wide_flags) : 1)
+                : 0;
         }
         __syncthreads();
 
@@ -5248,6 +5477,86 @@ namespace llaminar2::moe_activation_packet_device
             return;
 
         const std::size_t width = static_cast<std::size_t>(launch.d_model);
+        if (use_fixed_ret != 0u)
+        {
+            if (entries <= 32u)
+            {
+                if (threadIdx.x < entries)
+                    orig_slots[threadIdx.x] = validate_shared.orig_chunk[1u + threadIdx.x];
+                __syncthreads();
+                const std::int32_t orig0 = orig_slots[0];
+                if (orig0 >= 0 && orig0 < launch.top_k)
+                {
+                    const std::size_t dest = static_cast<std::size_t>(orig0) * width;
+                    const float *slot_base =
+                        packet.returned.canonical_route_contributions_fp32 + dest;
+                    if (s_row_wide == 0)
+                    {
+                        copyPeerPublishedFixed16ToInt32Bits(
+                            reinterpret_cast<const std::int16_t *>(slot_base),
+                            launch.canonical_route_contributions_fp32 + dest,
+                            width);
+                    }
+                    else
+                    {
+                        copyPeerPublishedRow(
+                            slot_base,
+                            launch.canonical_route_contributions_fp32 + dest,
+                            width);
+                    }
+                }
+                for (std::uint64_t e = 1u; e < entries; ++e)
+                {
+                    const std::int32_t orig_k = orig_slots[e];
+                    if (orig_k >= 0 && orig_k < launch.top_k)
+                    {
+                        zeroLocalFP32Row(
+                            launch.canonical_route_contributions_fp32 +
+                                static_cast<std::size_t>(orig_k) * width,
+                            width);
+                    }
+                }
+            }
+            else
+            {
+                for (std::size_t entry = 0u; entry < entries; ++entry)
+                {
+                    if (threadIdx.x == 0u)
+                        orig_slots[0] = packet.dispatch.original_route_slots[entry];
+                    __syncthreads();
+                    const std::int32_t orig = orig_slots[0];
+                    if (orig >= 0 && orig < launch.top_k)
+                    {
+                        const std::size_t dest = static_cast<std::size_t>(orig) * width;
+                        if (entry == 0u)
+                        {
+                            const float *slot_base =
+                                packet.returned.canonical_route_contributions_fp32 + dest;
+                            if (s_row_wide == 0)
+                            {
+                                copyPeerPublishedFixed16ToInt32Bits(
+                                    reinterpret_cast<const std::int16_t *>(slot_base),
+                                    launch.canonical_route_contributions_fp32 + dest,
+                                    width);
+                            }
+                            else
+                            {
+                                copyPeerPublishedRow(
+                                    slot_base,
+                                    launch.canonical_route_contributions_fp32 + dest,
+                                    width);
+                            }
+                        }
+                        else
+                        {
+                            zeroLocalFP32Row(launch.canonical_route_contributions_fp32 + dest, width);
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            return;
+        }
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         if (entries <= 32u && (width % 4u == 0u) &&
             (((reinterpret_cast<std::uintptr_t>(packet.returned.canonical_route_contributions_fp32) |
@@ -5328,6 +5637,19 @@ namespace llaminar2::moe_activation_packet_device
             return;
         const auto packet = launch.lanes[lane].packet;
         __shared__ std::int32_t original_slot;
+        __shared__ std::uint32_t use_fixed_ret;
+        __shared__ std::int32_t s_row_wide;
+        if (threadIdx.x == 0u)
+        {
+            use_fixed_ret = moeOverlayUsesFixedPointReturnWire(
+                packet.prefill_wire_policy, packet.grant->graph_role, packet.physical_rows)
+                    ? 1u
+                    : 0u;
+            s_row_wide = (use_fixed_ret != 0u && packet.grant->live_entries > 0u)
+                ? (packet.returned.row_wide_flags ? loadPeerPublished(packet.returned.row_wide_flags) : 1)
+                : 0;
+        }
+        __syncthreads();
         for (std::size_t entry = blockIdx.x; entry < packet.grant->live_entries;
              entry += gridDim.x)
         {
@@ -5341,10 +5663,41 @@ namespace llaminar2::moe_activation_packet_device
                 const std::size_t destination =
                     static_cast<std::size_t>(original_slot) *
                         static_cast<std::size_t>(launch.d_model);
-                copyPeerPublishedRow(
-                    packet.returned.canonical_route_contributions_fp32 + destination,
-                    launch.canonical_route_contributions_fp32 + destination,
-                    launch.d_model);
+                if (use_fixed_ret != 0u)
+                {
+                    if (entry == 0u)
+                    {
+                        const float *slot_base =
+                            packet.returned.canonical_route_contributions_fp32 + destination;
+                        if (s_row_wide == 0)
+                        {
+                            copyPeerPublishedFixed16ToInt32Bits(
+                                reinterpret_cast<const std::int16_t *>(slot_base),
+                                launch.canonical_route_contributions_fp32 + destination,
+                                launch.d_model);
+                        }
+                        else
+                        {
+                            copyPeerPublishedRow(
+                                slot_base,
+                                launch.canonical_route_contributions_fp32 + destination,
+                                launch.d_model);
+                        }
+                    }
+                    else
+                    {
+                        zeroLocalFP32Row(
+                            launch.canonical_route_contributions_fp32 + destination,
+                            launch.d_model);
+                    }
+                }
+                else
+                {
+                    copyPeerPublishedRow(
+                        packet.returned.canonical_route_contributions_fp32 + destination,
+                        launch.canonical_route_contributions_fp32 + destination,
+                        launch.d_model);
+                }
             }
             __syncthreads();
         }

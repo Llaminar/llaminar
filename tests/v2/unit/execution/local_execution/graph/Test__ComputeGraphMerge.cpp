@@ -856,3 +856,36 @@ TEST_F(Test__ComputeGraphMerge, SimulateLayerGraphMerging)
     // lm_head must be last
     EXPECT_EQ(order[32], "lm_head");
 }
+
+/** @test Removing and bypassing a node invalidates cached execution order and stage schedules. */
+TEST_F(Test__ComputeGraphMerge, RemoveNodeAndBypassInvalidatesCachedOrderAndStages)
+{
+    ComputeGraph graph;
+    graph.addNode("A", createTestStage("A"), DeviceId::cpu());
+    graph.addNode("B", createTestStage("B"), DeviceId::cpu());
+    graph.addNode("C", createTestStage("C"), DeviceId::cpu());
+    graph.addDependency("B", "A");
+    graph.addDependency("C", "B");
+
+    // Populate cached execution order and execution stages before mutation.
+    const auto initial_order = graph.getExecutionOrder();
+    ASSERT_EQ(initial_order.size(), 3u);
+    const auto &initial_stages = graph.getExecutionStages();
+    ASSERT_EQ(initial_stages.size(), 3u);
+
+    graph.removeNodeAndBypass("B");
+    EXPECT_EQ(graph.size(), 2u);
+    EXPECT_EQ(graph.getNode("B"), nullptr);
+
+    const auto updated_order = graph.getExecutionOrder();
+    ASSERT_EQ(updated_order.size(), 2u);
+    EXPECT_EQ(updated_order[0], "A");
+    EXPECT_EQ(updated_order[1], "C");
+
+    const auto &updated_stages = graph.getExecutionStages();
+    ASSERT_EQ(updated_stages.size(), 2u);
+    ASSERT_NE(updated_stages[0], nullptr);
+    ASSERT_NE(updated_stages[1], nullptr);
+    EXPECT_EQ(updated_stages[0]->name(), "A");
+    EXPECT_EQ(updated_stages[1]->name(), "C");
+}

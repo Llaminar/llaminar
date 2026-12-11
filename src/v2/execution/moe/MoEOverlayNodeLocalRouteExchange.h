@@ -283,6 +283,7 @@ namespace llaminar2
             std::size_t payload_offset = 0u;
             std::size_t shared_payload_offset = 0u;
             std::size_t root_staging_offset = 0u;
+            std::size_t root_shared_staging_offset = 0u;
             bool direct_p2p_to_root = false;
         };
 

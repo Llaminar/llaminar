@@ -3028,13 +3028,21 @@ namespace llaminar2
                     }
                     return true;
                 }();
+                const bool all_participants_are_gpu =
+                    owner_map_lifetime && !owner_map_lifetime->participants().empty() &&
+                    std::all_of(
+                        owner_map_lifetime->participants().begin(),
+                        owner_map_lifetime->participants().end(),
+                        [](const auto &p) { return p.device.is_gpu(); });
                 const bool fold_uses_fixed_point_canonical_routes =
                     captured_local_tp_continuation &&
                     node_local_route_transport ==
                         MoEOverlayNodeLocalRouteTransport::MappedSparse &&
-                    ordinary_prefill_graph && !mtp_sidecar_context &&
+                    !mtp_sidecar_context &&
                     !mapped_intermediate_shards &&
-                    all_external_participants_fixed_point_ready;
+                    (ordinary_prefill_graph
+                         ? all_external_participants_fixed_point_ready
+                         : all_participants_are_gpu);
 
                 if (!pending_canonical_ticket_consumes.empty())
                 {

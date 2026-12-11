@@ -267,6 +267,9 @@ namespace llaminar2
                         .scratch_hidden_q8 = scratch_base + rocm::MappedFollowerScratchLayout::kHiddenQ8Offset,
                         .scratch_gate_partials = reinterpret_cast<float *>(
                             scratch_base + rocm::MappedFollowerScratchLayout::gatePartialsOffset(params_.d_model)),
+                        .scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(
+                            scratch_base + rocm::MappedFollowerScratchLayout::rowFixed32Offset(
+                                params_.d_model, params_.top_k, params_.expert_intermediate)),
                         .dispatch_launch = {.packet = dispatch_pkt, .acquire = dispatch_acquire},
                         .return_launch = {.packet = return_pkt, .publication = return_pub},
                         .admission_acquire = admission_acquire,
@@ -479,13 +482,15 @@ namespace llaminar2
         /** @return Whether the paired GPU continuation packs one shared 10 KB single-row hidden vector. */
         bool usesSharedSingleRowDispatchHidden() const noexcept
         {
-            return params_.lane.shared_dispatch_hidden_rows_fp32 != nullptr &&
-                   params_.lane.shared_dispatch_consumer_count > 1u &&
-                   params_.lane.shared_dispatch_consumer_count <= 32u &&
-                   params_.lane.control_host != nullptr &&
-                   params_.lane.control_host->channel.prefill_wire_policy ==
-                       static_cast<std::uint32_t>(
-                           MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16);
+            if (params_.lane.shared_dispatch_hidden_rows_fp32 == nullptr ||
+                params_.lane.shared_dispatch_consumer_count <= 1u ||
+                params_.lane.shared_dispatch_consumer_count > 32u ||
+                params_.lane.control_host == nullptr)
+                return false;
+            const auto raw_policy = params_.lane.control_host->channel.prefill_wire_policy;
+            return moeOverlayActivationPrefillWirePolicyValid(raw_policy) &&
+                   moeOverlayWirePolicyUsesSharedSingleRowHidden(
+                       static_cast<MoEOverlayActivationPrefillWirePolicy>(raw_policy));
         }
 
         bool isOriginalFinalStage() const noexcept

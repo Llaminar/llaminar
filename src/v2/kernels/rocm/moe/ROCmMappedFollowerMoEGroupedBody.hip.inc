@@ -265,8 +265,8 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 launch.stage_ordinal, launch.model_layer_index, 0u);
             return;
         }
-        const bool fixed_point_wire = moe_activation_packet_device::usePrefillFixedPointWire(
-            launch.prefill_wire_policy, launch.grant->graph_role);
+        const bool fixed_point_wire = moeOverlayUsesFixedPointReturnWire(
+            launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows);
         const MoEOverlayActivationPayloadDescriptor descriptor{
             .digest = launch.grant->digest,
             .timeline = timeline,
@@ -1766,8 +1766,11 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                     }
                     const unsigned lr = static_cast<unsigned>(grant->live_rows);
                     const unsigned le = static_cast<unsigned>(grant->live_entries);
-                    const unsigned use_wire = moe_activation_packet_device::usePrefillFixedPointWire(
-                        launch.prefill_wire_policy, grant->graph_role) ? 1u : 0u;
+                    const unsigned use_q8 = moeOverlayUsesExactQ8DispatchWire(
+                        launch.prefill_wire_policy, grant->graph_role, launch.physical_rows) ? 1u : 0u;
+                    const unsigned use_fp_ret = moeOverlayUsesFixedPointReturnWire(
+                        args.return_packet.prefill_wire_policy, grant->graph_role, args.return_packet.physical_rows) ? 2u : 0u;
+                    const unsigned use_wire = use_q8 | use_fp_ret;
                     smem.hdr.live_rows = lr;
                     smem.hdr.live_entries = le;
                     smem.hdr.use_prefill_wire = use_wire;
@@ -2035,7 +2038,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 (args.dispatch_packet.hidden_payload_layout ==
                  MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows);
             const float *pkt_hidden = args.dispatch_packet.packet.hidden_rows_fp32;
-            const bool exact_q8_ok = (use_wire != 0u) && ((H & 31u) == 0u) &&
+            const bool exact_q8_ok = ((use_wire & 1u) != 0u) && ((H & 31u) == 0u) &&
                 ((reinterpret_cast<std::uintptr_t>(pkt_hidden) & 15u) == 0u);
 
             if (exact_q8_ok)
@@ -2133,7 +2136,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         // Phase 2: 128-col Down (20 claims/group, kDnKB=20) + Non-local Zeroing
         // =====================================================================
         {
-            const unsigned use_wire_now = smem.hdr.use_prefill_wire;
+            const unsigned use_wire_now = (smem.hdr.use_prefill_wire & 2u) != 0u ? 1u : 0u;
             float *mapped_out = args.return_packet.returned.canonical_route_contributions_fp32;
             float *local_out = const_cast<float *>(args.return_packet.local_canonical_route_contributions_fp32);
             const unsigned slot_cap = static_cast<unsigned>(args.return_packet.returned.route_slot_capacity);
@@ -2177,9 +2180,9 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<3>();
 
         // =====================================================================
-        // Phase 2b (Optional MainPrefill FixedPoint32Adaptive16 fold, skipped on MTP!)
+        // Phase 2b (FixedPoint32Adaptive16 pre-folded return pack into orig0)
         // =====================================================================
-        if (__builtin_expect(smem.hdr.use_prefill_wire != 0u, 0))
+        if (__builtin_expect((smem.hdr.use_prefill_wire & 2u) != 0u, 0))
         {
             const unsigned tid = threadIdx.x;
             const unsigned lr = smem.hdr.live_rows;

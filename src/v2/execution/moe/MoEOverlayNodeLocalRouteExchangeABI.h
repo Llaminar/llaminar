@@ -46,6 +46,22 @@ namespace llaminar2
     inline constexpr std::uint64_t kMoENodeLocalRouteExchangeAbortEpoch =
         std::numeric_limits<std::uint64_t>::max();
 
+    /**
+     * @brief High-bit flags encoded in per-slot `slot_epochs[slot]` words under FixedPoint32Adaptive16.
+     *
+     * Low 62 bits hold the monotonic publication epoch (`1 .. (1<<62)-1`).
+     * - `kMoENodeLocalSlotEpochWideBit` (bit 63): payload holds `d_model` `int32_t` values (`10 KB`)
+     *   rather than compact `int16_t` (`5 KB`).
+     * - `kMoENodeLocalSlotEpochFoldedZeroBit` (bit 62): this peer-owned slot's contribution was
+     *   already pre-folded into an earlier owned slot for the same row (`owned[0]`) in exact
+     *   commutative/associative `int32_t` arithmetic; no payload bytes were written and consumers
+     *   skip reading `route_payload` for this slot (exact zero contribution, `0-ULP` identical).
+     */
+    inline constexpr std::uint64_t kMoENodeLocalSlotEpochWideBit = (std::uint64_t{1} << 63u);
+    inline constexpr std::uint64_t kMoENodeLocalSlotEpochFoldedZeroBit = (std::uint64_t{1} << 62u);
+    inline constexpr std::uint64_t kMoENodeLocalSlotEpochFlagsMask =
+        kMoENodeLocalSlotEpochWideBit | kMoENodeLocalSlotEpochFoldedZeroBit;
+
     /** Device-visible semantic state of one producer-to-root lane. */
     enum class MoENodeLocalRouteExchangeState : std::uint32_t
     {

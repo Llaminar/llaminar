@@ -490,14 +490,13 @@ public:
                     const bool single_row_shared_fp32 =
                         tx.physicalRows() == 1 && lanes.size() > 1u &&
                         lanes.front().shared_dispatch_hidden_rows_fp32 != nullptr &&
-                        cudaOverlayLanePrefillWirePolicy(lanes.front()) ==
-                            MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16 &&
+                        moeOverlayWirePolicyUsesSharedSingleRowHidden(cudaOverlayLanePrefillWirePolicy(lanes.front())) &&
                         std::all_of(lanes.begin(), lanes.end(), [&](const auto &lane) {
                             return lane.shared_dispatch_hidden_rows_fp32 ==
                                        lanes.front().shared_dispatch_hidden_rows_fp32 &&
                                    lane.shared_dispatch_consumer_count == lanes.size() &&
                                    cudaOverlayLanePrefillWirePolicy(lane) ==
-                                       MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+                                       cudaOverlayLanePrefillWirePolicy(lanes.front());
                         });
 
                     std::vector<cuda_mapped_overlay::MappedDispatchLane> host_lanes;

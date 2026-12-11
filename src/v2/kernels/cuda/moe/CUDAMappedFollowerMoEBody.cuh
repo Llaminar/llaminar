@@ -177,15 +177,6 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
         }
     }
 
-    /** @return Whether GPU-to-GPU MainPrefill fixed-point wire compaction is active. */
-    __device__ __forceinline__ bool usePrefillFixedPointWire(
-        MoEOverlayActivationPrefillWirePolicy policy,
-        MoEOverlayInferenceGraphRole role) noexcept
-    {
-        return policy == MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16 &&
-               role == MoEOverlayInferenceGraphRole::MainPrefill;
-    }
-
     /** @brief Quantize one FP32 contribution to exact IEEE RNE fixed-point int32 (scale 2^12). */
     __device__ __forceinline__ std::int32_t quantizePrefillFixed32(float v) noexcept
     {
@@ -377,8 +368,8 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                 launch.stage_ordinal, launch.model_layer_index, 0u);
             return;
         }
-        const bool fp_wire = usePrefillFixedPointWire(
-            launch.prefill_wire_policy, launch.grant->graph_role);
+        const bool fp_wire = moeOverlayUsesFixedPointReturnWire(
+            launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows);
         const std::uint64_t payload_bytes = moeOverlayReturnPayloadBytesWithPolicy(
             launch.grant->live_rows,
             launch.grant->live_entries,
@@ -784,15 +775,17 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                         sh.u.phase0.h_loc = runtime_local_histogram(*rt, hist_source);
                     }
 
-                    const bool fp_wire = usePrefillFixedPointWire(
-                        args.dispatch.prefill_wire_policy, grant->graph_role);
+                    const bool q8_wire = moeOverlayUsesExactQ8DispatchWire(
+                        args.dispatch.prefill_wire_policy, grant->graph_role, args.dispatch.physical_rows);
+                    const bool fp_ret = moeOverlayUsesFixedPointReturnWire(
+                        args.returned.prefill_wire_policy, grant->graph_role, args.returned.physical_rows);
                     sh.header.live_rows = lr;
                     sh.header.live_entries = le;
                     sh.header.local_live_count = 0u;
                     sh.header.expert_count = bank.expert_count;
                     sh.header.valid_active = 1u;
-                    sh.header.use_q8_wire = fp_wire ? 1u : 0u;
-                    sh.header.use_fp_return = fp_wire ? 1u : 0u;
+                    sh.header.use_q8_wire = q8_wire ? 1u : 0u;
+                    sh.header.use_fp_return = fp_ret ? 1u : 0u;
                     sh.header.hist_source = hist_source;
                     sh.header.experts_table = bank.experts;
                     sh.header.local_compute_mask = bank.local_compute_mask;

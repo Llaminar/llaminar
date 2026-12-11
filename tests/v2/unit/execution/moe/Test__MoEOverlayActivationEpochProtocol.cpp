@@ -1235,7 +1235,43 @@ TEST(Test__MoEOverlayActivationEpochProtocol, PrefillFixedPointAndExactQ8WireRep
         static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::FP32Canonical)));
     EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
         static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16)));
-    EXPECT_FALSE(moeOverlayActivationPrefillWirePolicyValid(2u));
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
+        static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch)));
+    EXPECT_TRUE(moeOverlayActivationPrefillWirePolicyValid(
+        static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles)));
+    EXPECT_FALSE(moeOverlayActivationPrefillWirePolicyValid(4u));
+
+    // Verify wire policy matrix across roles & physical_rows (MTPDraft always stays FP32).
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16,
+        MoEOverlayInferenceGraphRole::MainPrefill, 64));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MainDecode, 1));
+    EXPECT_TRUE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MTPGroupedVerifier, 16));
+    EXPECT_TRUE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MainPrefill, 1));
+    EXPECT_FALSE(moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MTPDraft, 1));
+    EXPECT_FALSE(moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles,
+        MoEOverlayInferenceGraphRole::MTPDraft, 1));
 
     constexpr std::size_t kWidth = 2560u;
     constexpr std::size_t kBlocks = kWidth / 32u;

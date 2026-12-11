@@ -129,6 +129,9 @@ namespace llaminar2::rocm
             throw std::invalid_argument("ROCm mapped follower MoE requires cold preparation on its exact ROCm device");
         if (!args.barrier_state || !args.scratch_header || !args.scratch_hidden_q8 || !args.scratch_gate_partials ||
             !args.runtime || !args.dispatch_launch.valid() || !args.return_launch.valid() ||
+            (args.return_launch.packet.prefill_wire_policy ==
+                 MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles &&
+             !args.scratch_row_fixed32) ||
             args.hidden_columns <= 0 || args.routed_columns <= 0 ||
             (args.hidden_columns & 31) != 0 || (args.routed_columns & 31) != 0 ||
             args.experts <= 0 || args.top_k <= 0 || args.top_k > 16)

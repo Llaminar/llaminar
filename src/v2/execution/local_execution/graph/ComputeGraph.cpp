@@ -719,6 +719,10 @@ namespace llaminar2
         node_index_.clear();
         for (std::size_t i = 0; i < nodes_.size(); ++i)
             node_index_[nodes_[i]->name] = i;
+        order_dirty_ = true;
+        execution_stages_dirty_ = true;
+        cached_execution_stages_.clear();
+        fast_schedule_.clear();
         noteTopologyMutation();
         return *this;
     }

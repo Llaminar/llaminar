@@ -88,11 +88,17 @@ namespace llaminar2::rocm
             return kHiddenQ8Offset + hiddenQ8Bytes(d_model);
         }
 
-        static constexpr std::size_t totalBytes(int d_model, int top_k, int intermediate) noexcept
+        static constexpr std::size_t rowFixed32Offset(int d_model, int top_k, int intermediate) noexcept
         {
             const std::size_t gate_bytes =
                 static_cast<std::size_t>(top_k) * static_cast<std::size_t>(intermediate) * sizeof(float);
             return ((gatePartialsOffset(d_model) + gate_bytes) + 63u) & ~std::size_t(63u);
+        }
+
+        static constexpr std::size_t totalBytes(int d_model, int top_k, int intermediate) noexcept
+        {
+            const std::size_t fixed_bytes = static_cast<std::size_t>(d_model) * sizeof(std::int32_t);
+            return ((rowFixed32Offset(d_model, top_k, intermediate) + fixed_bytes) + 63u) & ~std::size_t(63u);
         }
     };
 
@@ -103,6 +109,7 @@ namespace llaminar2::rocm
         MappedFollowerScratchHeader *scratch_header = nullptr;
         void *scratch_hidden_q8 = nullptr;                 ///< `(H / 32) * 48` B L2 Q8 hidden scratch.
         float *scratch_gate_partials = nullptr;            ///< `top_k * F` FP32 SwiGLU scratch.
+        std::int32_t *scratch_row_fixed32 = nullptr;       ///< `H` int32 L2 accumulator for FixedPoint32Adaptive16 single-row return.
         MoEOverlayActivationSingleRowDispatchConsumeLaunch dispatch_launch{};
         MoEOverlayActivationSingleRowReturnPackLaunch return_launch{};
         MoEOverlayActivationTimelineWaitDeviceBinding admission_acquire{};

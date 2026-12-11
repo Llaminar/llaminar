@@ -713,9 +713,10 @@ namespace llaminar2::cuda::mapped_overlay
                         sm.width = width;
                         sm.src_row = launch.hidden_rows_fp32 + static_cast<std::size_t>(src_row_idx) * width;
                         sm.dst_row = launch.packet.hidden_rows_fp32 + static_cast<std::size_t>(r) * width;
-                        sm.use_q8 = (launch.physical_rows > 1 &&
-                                     usePrefillFixedPointWire(
-                                         launch.prefill_wire_policy, launch.grant->graph_role)) ? 1u : 0u;
+                        sm.use_q8 = moeOverlayUsesExactQ8DispatchWire(
+                                        launch.prefill_wire_policy, launch.grant->graph_role, launch.physical_rows)
+                                        ? 1u
+                                        : 0u;
                         sm.shared_bytes_ptr = launch.shared_row_writer
                             ? reinterpret_cast<unsigned long long *>(&launch.grant->published_shared_hidden_bytes)
                             : nullptr;
@@ -891,8 +892,7 @@ namespace llaminar2::cuda::mapped_overlay
         const auto &launch = *overlay->peer_route_publish;
         const std::size_t width = static_cast<std::size_t>(launch.lane.d_model);
         const bool fixed_pt =
-            (overlay->row_capacity > 1 &&
-             launch.payload_precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
+            (launch.payload_precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
              launch.ownership != MoENodeLocalRouteOwnership::ContinuationCohort);
         const bool can_use_scratch_i32 =
             fixed_pt && overlay->cta_scratch != nullptr &&
@@ -903,6 +903,192 @@ namespace llaminar2::cuda::mapped_overlay
             : nullptr;
 
         bool wrote_peer = false;
+        const std::uint32_t top_k_u = (overlay->top_k > 0) ? static_cast<std::uint32_t>(overlay->top_k) : 0u;
+        const bool can_prefold_rows =
+            fixed_pt && top_k_u > 1u && top_k_u <= 32u &&
+            (launch.live_route_slots % top_k_u) == 0u;
+        if (can_prefold_rows)
+        {
+            // Per-row FixedPoint32Adaptive16 peer pre-fold: accumulate all peer-owned
+            // route contributions for each token in exact associative int32_t, emit ONE
+            // adaptive int16/int32 row into owned[0], and stamp FoldedZeroBit on owned[1..cnt-1]
+            // (0 payload bytes sent for folded slots, strictly 0-ULP vs per-slot FixedPoint32Adaptive16).
+            const std::uint32_t live_rows_u = launch.live_route_slots / top_k_u;
+            const bool base_aligned16 =
+                (width & 7u) == 0u && width <= static_cast<std::size_t>(blockDim.x) * 16u &&
+                (((reinterpret_cast<std::uintptr_t>(launch.canonical_route_contributions) |
+                   reinterpret_cast<std::uintptr_t>(launch.lane.route_payload)) & 15u) == 0u);
+#pragma unroll 1
+            for (std::uint32_t row = blockIdx.x; row < live_rows_u; row += gridDim.x)
+            {
+                std::uint32_t owned_mask = 0u;
+                const std::uint32_t row_slot_base = row * top_k_u;
+#pragma unroll 1
+                for (std::uint32_t r = 0u; r < top_k_u; ++r)
+                {
+                    const std::int32_t part = moe_node_local_route_device::routeParticipantForSlot(
+                        launch.domain_assignment, row_slot_base + r);
+                    if (moe_node_local_route_device::ownsRouteSlot(
+                            launch.ownership, part, launch.lane.producer_participant))
+                    {
+                        owned_mask |= (std::uint32_t{1} << r);
+                    }
+                }
+                if (owned_mask == 0u)
+                    continue;
+                wrote_peer = true;
+                const std::uint32_t first_r =
+                    static_cast<std::uint32_t>(__ffs(static_cast<int>(owned_mask)) - 1);
+                const std::uint32_t orig0 = row_slot_base + first_r;
+                float *dst = launch.lane.route_payload + static_cast<std::size_t>(orig0) * width;
+                bool is_wide = true;
+
+                if (base_aligned16)
+                {
+                    const std::size_t chunks = width >> 3u;
+                    std::int32_t qb[2][8] = {};
+                    std::uint32_t rem = owned_mask;
+#pragma unroll 1
+                    while (rem != 0u)
+                    {
+                        const std::uint32_t r = static_cast<std::uint32_t>(__ffs(static_cast<int>(rem)) - 1);
+                        rem &= (rem - 1u);
+                        const auto *src4 = reinterpret_cast<const float4 *>(
+                            launch.canonical_route_contributions +
+                            static_cast<std::size_t>(row_slot_base + r) * width);
+                        for (std::size_t pass = 0u; pass < 2u; ++pass)
+                        {
+                            const std::size_t c = threadIdx.x + pass * blockDim.x;
+                            if (c < chunks)
+                            {
+                                const float4 lo = src4[c * 2u];
+                                const float4 hi = src4[c * 2u + 1u];
+                                qb[pass][0] += quantizePrefillFixed32(lo.x);
+                                qb[pass][1] += quantizePrefillFixed32(lo.y);
+                                qb[pass][2] += quantizePrefillFixed32(lo.z);
+                                qb[pass][3] += quantizePrefillFixed32(lo.w);
+                                qb[pass][4] += quantizePrefillFixed32(hi.x);
+                                qb[pass][5] += quantizePrefillFixed32(hi.y);
+                                qb[pass][6] += quantizePrefillFixed32(hi.z);
+                                qb[pass][7] += quantizePrefillFixed32(hi.w);
+                            }
+                        }
+                    }
+                    int local_wide = 0;
+                    for (std::size_t pass = 0u; pass < 2u; ++pass)
+                    {
+                        const std::size_t c = threadIdx.x + pass * blockDim.x;
+                        if (c < chunks)
+                        {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j)
+                                if (qb[pass][j] < -32768 || qb[pass][j] > 32767)
+                                    local_wide = 1;
+                        }
+                    }
+                    is_wide = (__syncthreads_or(local_wide) != 0);
+                    if (!is_wide)
+                    {
+                        auto *dst_u4 = reinterpret_cast<uint4 *>(dst);
+                        auto pk2 = [](std::int32_t a, std::int32_t b) -> std::uint32_t {
+                            return static_cast<std::uint32_t>(static_cast<std::uint16_t>(static_cast<std::int16_t>(a))) |
+                                   (static_cast<std::uint32_t>(static_cast<std::uint16_t>(static_cast<std::int16_t>(b))) << 16u);
+                        };
+                        for (std::size_t pass = 0u; pass < 2u; ++pass)
+                        {
+                            const std::size_t c = threadIdx.x + pass * blockDim.x;
+                            if (c < chunks)
+                            {
+                                dst_u4[c] = make_uint4(
+                                    pk2(qb[pass][0], qb[pass][1]),
+                                    pk2(qb[pass][2], qb[pass][3]),
+                                    pk2(qb[pass][4], qb[pass][5]),
+                                    pk2(qb[pass][6], qb[pass][7]));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        auto *dst_i4 = reinterpret_cast<int4 *>(dst);
+                        for (std::size_t pass = 0u; pass < 2u; ++pass)
+                        {
+                            const std::size_t c = threadIdx.x + pass * blockDim.x;
+                            if (c < chunks)
+                            {
+                                dst_i4[c * 2u] = make_int4(qb[pass][0], qb[pass][1], qb[pass][2], qb[pass][3]);
+                                dst_i4[c * 2u + 1u] = make_int4(qb[pass][4], qb[pass][5], qb[pass][6], qb[pass][7]);
+                            }
+                        }
+                    }
+                }
+                else if (q_scratch != nullptr)
+                {
+                    int local_wide = 0;
+                    for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
+                    {
+                        std::int32_t acc = 0;
+                        std::uint32_t rem = owned_mask;
+                        while (rem != 0u)
+                        {
+                            const std::uint32_t r = static_cast<std::uint32_t>(__ffs(static_cast<int>(rem)) - 1);
+                            rem &= (rem - 1u);
+                            const float *src = launch.canonical_route_contributions +
+                                static_cast<std::size_t>(row_slot_base + r) * width;
+                            acc += quantizePrefillFixed32(src[col]);
+                        }
+                        q_scratch[col] = acc;
+                        if (acc < -32768 || acc > 32767)
+                            local_wide = 1;
+                    }
+                    is_wide = (__syncthreads_or(local_wide) != 0);
+                    if (!is_wide)
+                    {
+                        auto *dst_u32 = reinterpret_cast<std::uint32_t *>(dst);
+                        const std::size_t pairs = width >> 1u;
+                        for (std::size_t p = threadIdx.x; p < pairs; p += blockDim.x)
+                        {
+                            const auto a = static_cast<std::uint16_t>(static_cast<std::int16_t>(q_scratch[p * 2u]));
+                            const auto b = static_cast<std::uint16_t>(static_cast<std::int16_t>(q_scratch[p * 2u + 1u]));
+                            dst_u32[p] = static_cast<std::uint32_t>(a) | (static_cast<std::uint32_t>(b) << 16u);
+                        }
+                    }
+                    else
+                    {
+                        auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst);
+                        for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
+                            dst_i32[col] = q_scratch[col];
+                    }
+                }
+                else
+                {
+                    auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst);
+                    for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
+                    {
+                        std::int32_t acc = 0;
+                        std::uint32_t rem = owned_mask;
+                        while (rem != 0u)
+                        {
+                            const std::uint32_t r = static_cast<std::uint32_t>(__ffs(static_cast<int>(rem)) - 1);
+                            rem &= (rem - 1u);
+                            const float *src = launch.canonical_route_contributions +
+                                static_cast<std::size_t>(row_slot_base + r) * width;
+                            acc += quantizePrefillFixed32(src[col]);
+                        }
+                        dst_i32[col] = acc;
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x < top_k_u && ((owned_mask & (std::uint32_t{1} << threadIdx.x)) != 0u))
+                {
+                    const std::uint64_t ew = (threadIdx.x == first_r)
+                        ? (next_epoch | (is_wide ? kMoENodeLocalSlotEpochWideBit : 0u))
+                        : (next_epoch | kMoENodeLocalSlotEpochFoldedZeroBit);
+                    launch.lane.slot_epochs[row_slot_base + threadIdx.x] = ew;
+                }
+            }
+        }
+        else
+        {
 #pragma unroll 1
         for (std::uint32_t slot = blockIdx.x; slot < launch.live_route_slots; slot += gridDim.x)
         {
@@ -1022,7 +1208,7 @@ namespace llaminar2::cuda::mapped_overlay
                         dst_i32[col] = quantizePrefillFixed32(src[col]);
                 }
                 if (is_wide)
-                    epoch_word |= (std::uint64_t{1} << 63u);
+                    epoch_word |= kMoENodeLocalSlotEpochWideBit;
             }
             else
             {
@@ -1031,6 +1217,7 @@ namespace llaminar2::cuda::mapped_overlay
             __syncthreads();
             if (threadIdx.x == 0u)
                 launch.lane.slot_epochs[slot] = epoch_word;
+        }
         }
         if (overlay->peer_shared_output != nullptr &&
             launch.lane.shared_payload != nullptr)
@@ -1734,10 +1921,9 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     {
                         sh.work.live_rows_lane = pkt.grant->live_rows;
                         sh.work.live_entries_lane = pkt.grant->live_entries;
-                        // Single-row packets (e.g. Layer 47 trimmed_terminal_m1) always use FP32 wire.
                         sh.work.use_fixed_wire =
-                            (pkt.physical_rows > 1 &&
-                             usePrefillFixedPointWire(pkt.prefill_wire_policy, pkt.grant->graph_role))
+                            moeOverlayUsesFixedPointReturnWire(
+                                pkt.prefill_wire_policy, pkt.grant->graph_role, pkt.physical_rows)
                                 ? 1u
                                 : 0u;
                     }
@@ -1976,10 +2162,16 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 if (tid == 0u)
                                 {
                                     const std::uint64_t tag = loadPeerPublished(lane.slot_epochs + slot);
-                                    sh.work.s_wide = ((tag >> 63u) != 0u) ? 1u : 0u;
+                                    sh.work.s_wide = ((tag & kMoENodeLocalSlotEpochFoldedZeroBit) != 0u)
+                                        ? 2u
+                                        : (((tag & kMoENodeLocalSlotEpochWideBit) != 0u) ? 1u : 0u);
                                 }
                                 __syncthreads();
-                                if (sh.work.s_wide == 0u)
+                                if (sh.work.s_wide == 2u)
+                                {
+                                    zeroLocalFP32Row(lane.route_payload + base, rc.d_model);
+                                }
+                                else if (sh.work.s_wide == 0u)
                                 {
                                     copyPeerPublishedFixed16ToInt32Bits(
                                         reinterpret_cast<const std::int16_t *>(lane.mapped_route_payload + base),
@@ -2043,7 +2235,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 : (moe_node_local_route_device::loadSystemAcquire64(
                                        &peer.control->consumed_epoch) + 1u);
                             const std::uint64_t observed =
-                                loadPeerPublished(peer.slot_epochs + slot) & ~(std::uint64_t{1} << 63u);
+                                loadPeerPublished(peer.slot_epochs + slot) & ~kMoENodeLocalSlotEpochFlagsMask;
                             const bool published = (observed == expected);
                             if (published != (participant >= 0))
                             {
@@ -2091,7 +2283,6 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                      static_cast<std::int32_t>(raw(MoENodeLocalRouteExchangeCode::Success)));
             const bool fixed_point_fold =
                 inv.has_route_fold &&
-                inv.row_capacity > 1 &&
                 inv.route_consume.peer_count > 0u &&
                 inv.route_consume.payload_precision ==
                     MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
@@ -2218,7 +2409,10 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 if (peer->mapped_route_payload == peer->route_payload)
                                 {
                                     const std::uint64_t tag = loadPeerPublished(peer->slot_epochs + slot);
-                                    kind = ((tag >> 63u) != 0u) ? 4u : 3u;
+                                    if ((tag & kMoENodeLocalSlotEpochFoldedZeroBit) != 0u)
+                                        kind = 0u;
+                                    else
+                                        kind = ((tag & kMoENodeLocalSlotEpochWideBit) != 0u) ? 4u : 3u;
                                 }
                                 else
                                 {
@@ -2635,8 +2829,10 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                     {
                                         if (peer->mapped_route_payload == peer->route_payload)
                                         {
-                                            const bool is_wide =
-                                                ((loadPeerPublished(peer->slot_epochs + slot) >> 63u) != 0u);
+                                            const std::uint64_t tag = loadPeerPublished(peer->slot_epochs + slot);
+                                            if ((tag & kMoENodeLocalSlotEpochFoldedZeroBit) != 0u)
+                                                continue;
+                                            const bool is_wide = ((tag & kMoENodeLocalSlotEpochWideBit) != 0u);
                                             if (!is_wide)
                                             {
                                                 const auto *src16 = reinterpret_cast<const std::int16_t *>(

@@ -295,8 +295,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 s_src_row = pack.grant->live_rows == 1u
                                                 ? pack.grant->single_row_id
                                                 : pkt::loadPeerPublished(pack.packet.row_ids + cr);
-                                s_use_q8 = pkt::usePrefillFixedPointWire(
-                                               pack.prefill_wire_policy, pack.grant->graph_role)
+                                s_use_q8 = moeOverlayUsesExactQ8DispatchWire(
+                                               pack.prefill_wire_policy, pack.grant->graph_role, pack.physical_rows)
                                                ? 1u
                                                : 0u;
                                 s_flag = 1u;
@@ -331,8 +331,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     MoEOverlaySharedRowDecision::Needed)
                                 {
                                     s_flag = 1u;
-                                    s_use_q8 = pkt::usePrefillFixedPointWire(
-                                                   pack.prefill_wire_policy, pack.grant->graph_role)
+                                    s_use_q8 = moeOverlayUsesExactQ8DispatchWire(
+                                                   pack.prefill_wire_policy, pack.grant->graph_role, pack.physical_rows)
                                                    ? 1u
                                                    : 0u;
                                 }
@@ -604,8 +604,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                     if (inv.remote_lane_valid[lane] == 0)
                         continue;
                     const auto packet = inv.remote_lanes[lane].packet;
-                    const bool fp_wire = pkt::usePrefillFixedPointWire(
-                        packet.prefill_wire_policy, packet.grant->graph_role);
+                    const bool fp_wire = moeOverlayUsesFixedPointReturnWire(
+                        packet.prefill_wire_policy, packet.grant->graph_role, packet.physical_rows);
                     const std::uint64_t live_rows = packet.grant->live_rows;
                     const std::uint64_t live_entries = packet.grant->live_entries;
 
@@ -970,10 +970,16 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 if (threadIdx.x == 0u)
                                 {
                                     const std::uint64_t tag = pkt::loadPeerPublished(lane.slot_epochs + slot);
-                                    smem.peer.snap_words[0] = ((tag >> 63u) != 0u) ? 1u : 0u;
+                                    smem.peer.snap_words[0] = ((tag & kMoENodeLocalSlotEpochFoldedZeroBit) != 0u)
+                                        ? 2u
+                                        : (((tag & kMoENodeLocalSlotEpochWideBit) != 0u) ? 1u : 0u);
                                 }
                                 __syncthreads();
-                                if (smem.peer.snap_words[0] == 0u)
+                                if (smem.peer.snap_words[0] == 2u)
+                                {
+                                    pkt::zeroLocalFP32Row(lane.route_payload + base, width);
+                                }
+                                else if (smem.peer.snap_words[0] == 0u)
                                 {
                                     pkt::copyPeerPublishedFixed16ToInt32Bits(
                                         reinterpret_cast<const std::int16_t *>(lane.mapped_route_payload + base),
@@ -1031,7 +1037,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     ? smem.peer.cached_expected[p]
                                     : (pkt::loadSystemAcquire64(&peer.control->consumed_epoch) + 1u);
                             const std::uint64_t observed =
-                                pkt::loadPeerPublished(peer.slot_epochs + slot) & ~(std::uint64_t{1} << 63u);
+                                pkt::loadPeerPublished(peer.slot_epochs + slot) & ~kMoENodeLocalSlotEpochFlagsMask;
                             if ((observed == expected) == (participant >= 0))
                                 continue;
                             atomicCAS(
@@ -1131,7 +1137,10 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 if (peer->mapped_route_payload == peer->route_payload)
                                 {
                                     const std::uint64_t tag = pkt::loadPeerPublished(peer->slot_epochs + slot);
-                                    kind = ((tag >> 63u) != 0u) ? 4u : 3u;
+                                    if ((tag & kMoENodeLocalSlotEpochFoldedZeroBit) != 0u)
+                                        kind = 0u;
+                                    else
+                                        kind = ((tag & kMoENodeLocalSlotEpochWideBit) != 0u) ? 4u : 3u;
                                 }
                                 else
                                 {
