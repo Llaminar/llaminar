@@ -15,6 +15,7 @@
 #pragma once
 #include "kernels/FloatingActivationOperandPrecision.h"
 #include "kernels/common/Q8ResidualCorrection.h"
+#include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "kernels/common/OriginalOutputSlice.h"
 #include "kernels/common/GatedRMSNormProjection.h"
 #include "kernels/CPUSharedGDNSnapshots.h"
