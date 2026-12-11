@@ -12219,6 +12219,25 @@ add_v2_test(V2_Integration_CPUNativeExtremeByteProjection
     MPI_PROCS 1 NO_MODELS NO_MPI ENVIRONMENT "OMP_NUM_THREADS=4")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUNativeExtremeByteProjection)
 
+# DeepSeek-V4 exact-Q8 routed expert byte witness: fixed fixture, production CPU GEMV vs
+# the canonical scalar ordered-K-partition oracle; the shared witness for the later CUDA arm.
+add_executable(v2_test_deepseek4_q8_expert_witness
+    unit/kernels/cpu/Test__DeepSeekV4Q8RoutedExpertWitness.cpp)
+target_link_libraries(v2_test_deepseek4_q8_expert_witness
+    llaminar2_core
+    GTest::gtest
+    GTest::gtest_main
+)
+add_v2_test(V2_Unit_DeepSeekV4Q8RoutedExpertWitness
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_q8_expert_witness>
+    LABELS "V2;Unit;CPU;DeviceFree;NativeQuantised;ByteExact;Regression;DeepSeekV4"
+    MPI_PROCS 1 NO_MODELS NO_MPI)
+add_v2_test(V2_Integration_DeepSeekV4Q8RoutedExpertWitness
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_q8_expert_witness>
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;NativeQuantised;ByteExact;Regression;DeepSeekV4"
+    MPI_PROCS 1 NO_MODELS NO_MPI ENVIRONMENT "OMP_NUM_THREADS=4")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4Q8RoutedExpertWitness)
+
 # Exhaustive file-density accounting; all CUDA plane calculations are device-free.
 add_executable(v2_unit_native_quantised_file_density_all_formats
     unit/kernels/cpu/Test__NativeQuantisedFileDensityAllFormats.cpp)
