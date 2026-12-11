@@ -56,20 +56,32 @@ namespace llaminar2::cuda::mapped_overlay
         std::uint8_t preweight_route_slots = 1u;
         std::uint8_t record_prefill_demand = 0u;
         std::uint8_t skip_nonlocal_zero = 0u;
+        std::uint8_t direct_peer_shared_down = 0u; ///< When 1, Phase 5b SharedDown writes directly to peer `lane.shared_payload`.
+        std::uint8_t reserved_pad[3] = {0u, 0u, 0u};
     };
 
     static_assert(sizeof(Region1OverlayBinding) % sizeof(std::int32_t) == 0u);
 
 #if defined(__CUDACC__)
-    /** @brief Phase 4c-1 (leaf): Publish runtime route ledger + compact remote dispatch metadata. */
-    extern __device__ void phasePostRouterLedgerAndMeta(
+    /** @brief Phase 4b-tail (leaf): Overlap peer sparse epoch acquire (`produced == consumed`) with Router. */
+    extern __device__ void phasePeerRouteBeginEarly(
+        const Region1OverlayBinding *overlay) noexcept;
+
+    /**
+     * @brief Phase 4c-1 (leaf): Publish runtime route ledger + compact remote dispatch metadata.
+     * @return `1u` on Meta CTAs when 1-wave overlap is active (skip middle sync),
+     *         `2u` on Hidden CTAs when 1-wave overlap is active (call `phaseMappedDispatchHidden` immediately),
+     *         `0u` for 2-wave execution (caller syncs then calls `phaseMappedDispatchHidden(..., 0u)`).
+     */
+    extern __device__ std::uint32_t phasePostRouterLedgerAndMeta(
         const Region1OverlayBinding *overlay,
         int live_rows) noexcept;
 
     /** @brief Phase 4c-2 (leaf): Pack remote dispatch hidden rows (`Q8` wire or `FP32`). */
     extern __device__ void phaseMappedDispatchHidden(
         const Region1OverlayBinding *overlay,
-        int live_rows) noexcept;
+        int live_rows,
+        std::uint32_t cta_offset = 0u) noexcept;
 
     /** @brief Phase 4c-3 (leaf): Single system-fence + mapped 64-bit timeline release. */
     extern __device__ void phaseMappedDispatchRelease(

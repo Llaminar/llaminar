@@ -360,10 +360,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             const std::int32_t *__restrict__ packed_row_slot;
             int top_k;
             int hidden;
+            const float *__restrict__ routing_weights = nullptr;
             __device__ __forceinline__ void fillArgs(retained_prefill::PrefillImmaArgs &a) const
             {
                 a.ep_ptr0 = route_partials;
-                a.ep_ptr1 = nullptr;
+                a.ep_ptr1 = const_cast<float *>(routing_weights);
                 a.ep_idx = packed_row_slot;
                 a.ep_i0 = top_k;
                 a.ep_i1 = hidden;
@@ -944,16 +945,32 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 __syncthreads();
             }
         }
+        // Overlap peer sparse epoch acquire (`produced == consumed`) with Phase 4b Router so
+        // Phase 5b SharedDown can write directly into `lane.shared_payload` over P2P!
+        if (inv.overlay != nullptr && inv.overlay->peer_route_publish != nullptr)
+            mapped_overlay::phasePeerRouteBeginEarly(inv.overlay);
         grid_sync();
 
         // Phase 4c: Optional runtime route ledger + fused TieredOverlay mapped remote dispatch
         if (inv.overlay != nullptr)
         {
-            mapped_overlay::phasePostRouterLedgerAndMeta(inv.overlay, live_rows);
-            grid_sync();
-            mapped_overlay::phaseMappedDispatchHidden(inv.overlay, live_rows);
-            grid_sync();
-            mapped_overlay::phaseMappedDispatchRelease(inv.overlay);
+            const std::uint32_t dispatch_st =
+                mapped_overlay::phasePostRouterLedgerAndMeta(inv.overlay, live_rows);
+            if (inv.overlay->mapped_dispatch_lane_count > 0u)
+            {
+                if (dispatch_st == 2u)
+                {
+                    mapped_overlay::phaseMappedDispatchHidden(
+                        inv.overlay, live_rows, inv.overlay->mapped_dispatch_lane_count);
+                }
+                else if (dispatch_st == 0u)
+                {
+                    grid_sync();
+                    mapped_overlay::phaseMappedDispatchHidden(inv.overlay, live_rows, 0u);
+                }
+                grid_sync();
+                mapped_overlay::phaseMappedDispatchRelease(inv.overlay);
+            }
         }
 
         // Wave C + LargeQuant shard dispatch geometry (shared identically by Phase 5a-prefix, Phase 6, and Phase 8!)
@@ -1253,6 +1270,15 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         // Phase 5b: Shared Expert FFN (Fused Gate+Up+SwiGLU-Q8 -> Down -> shared_output)
         if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
         {
+            float *const shared_dst =
+                (inv.overlay != nullptr &&
+                 inv.overlay->direct_peer_shared_down != 0u &&
+                 inv.overlay->peer_route_publish != nullptr &&
+                 inv.overlay->epoch_slot != nullptr &&
+                 *inv.overlay->epoch_slot != 0u &&
+                 inv.overlay->peer_route_publish->lane.shared_payload != nullptr)
+                    ? inv.overlay->peer_route_publish->lane.shared_payload
+                    : inv.shared_output;
             if constexpr (kCompat)
             {
                 const std::size_t max_sw_blocks = max(
@@ -1279,7 +1305,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 grid_sync();
                 retained_prefill::dispatchImmaGemmAll19(
                     sh.imma, swiglu_codes, swiglu_scales, swiglu_sums, inv.shared_down.quantised, live_rows,
-                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.shared_output, inv.hidden});
+                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{shared_dst, inv.hidden});
             }
             else
             {
@@ -1309,7 +1335,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
                         reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks),
                         inv.shared_down.quantised, live_rows,
-                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.shared_output, inv.hidden});
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{shared_dst, inv.hidden});
                 }
             }
         }
@@ -1663,7 +1689,10 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     const detail::RoutedDownScatterEpilogue ep{
                         inv.route_partials,
                         reinterpret_cast<std::int32_t *>(sptr(16)) + start_row,
-                        inv.top_k, inv.hidden};
+                        inv.top_k, inv.hidden,
+                        (inv.overlay != nullptr && inv.overlay->preweight_route_slots != 0u)
+                            ? inv.routing_weights_out
+                            : nullptr};
                     retained_prefill::dispatchImmaGemmAll19(
                         sh.imma,
                         reinterpret_cast<int8_t *>(sptr(22)) + static_cast<std::size_t>(start_row) * Fr,
@@ -1726,6 +1755,10 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 dst_args.tile_stride = 1;
                                 dst_args.tile_end    = local_tile_start + dn_grp;
                                 dst_args.ep_ptr0 = inv.route_partials;
+                                dst_args.ep_ptr1 =
+                                    (inv.overlay != nullptr && inv.overlay->preweight_route_slots != 0u)
+                                        ? const_cast<float *>(inv.routing_weights_out)
+                                        : nullptr;
                                 dst_args.ep_idx  = reinterpret_cast<std::int32_t *>(sptr(16)) + start_row;
                                 dst_args.ep_i0   = inv.top_k;
                                 dst_args.ep_i1   = inv.hidden;
@@ -1749,13 +1782,19 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         grid_sync();
 
         // Phase 9: Deterministic RouteFold + SharedGateAdd (FoldAndCombine) OR TieredOverlay RouteSlots publication
+        // (Phase 8 RoutedDownScatter already fused `preweight_route_slots`, and Phase 4b already ran `phasePeerRouteBeginEarly`!)
         if (inv.overlay != nullptr)
         {
-            mapped_overlay::phasePublishRouteSlotsAndPeerBegin(inv.overlay, live_rows);
-            grid_sync();
-            mapped_overlay::phasePeerRoutePublishPayload(inv.overlay);
-            grid_sync();
-            mapped_overlay::phasePeerRoutePublishFinish(inv.overlay);
+            if (inv.overlay->skip_nonlocal_zero == 0u)
+                mapped_overlay::phasePublishRouteSlotsAndPeerBegin(inv.overlay, live_rows);
+            if (inv.overlay->peer_route_publish != nullptr)
+            {
+                if (inv.overlay->skip_nonlocal_zero == 0u)
+                    grid_sync();
+                mapped_overlay::phasePeerRoutePublishPayload(inv.overlay);
+                grid_sync();
+                mapped_overlay::phasePeerRoutePublishFinish(inv.overlay);
+            }
         }
         else
         {

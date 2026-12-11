@@ -1665,18 +1665,27 @@ namespace llaminar2::cuda::retained_prefill
                     {
                         const int lr = idx >> 5;
                         const int lc = (idx & 31) << 2;
+                        float4 out4 = *reinterpret_cast<const float4 *>(&y16[lr][lc]);
                         float *dst;
                         if constexpr (EpKind == PrefillEpilogueKind::RoutedDownScatter)
                         {
                             const int32_t pk = tm_preload ? get_spk()[mc * 16 + lr] : sh.args.ep_idx[rb + lr];
-                            dst = sh.args.ep_ptr0 +
-                                (static_cast<std::size_t>(pk >> 8) * sh.args.ep_i0 + (pk & 0xFF)) * sh.args.ep_i1 + col_base + lc;
+                            const std::size_t flat_slot =
+                                static_cast<std::size_t>(pk >> 8) * sh.args.ep_i0 + (pk & 0xFF);
+                            if (sh.args.ep_ptr1 != nullptr)
+                            {
+                                const float w = sh.args.ep_ptr1[flat_slot];
+                                out4 = make_float4(
+                                    __fmul_rn(w, out4.x), __fmul_rn(w, out4.y),
+                                    __fmul_rn(w, out4.z), __fmul_rn(w, out4.w));
+                            }
+                            dst = sh.args.ep_ptr0 + flat_slot * sh.args.ep_i1 + col_base + lc;
                         }
                         else
                         {
                             dst = sh.args.ep_ptr0 + static_cast<std::size_t>(rb + lr) * sh.args.ep_i0 + col_base + lc;
                         }
-                        stcs_f4(dst, *reinterpret_cast<const float4 *>(&y16[lr][lc]));
+                        stcs_f4(dst, out4);
                     }
                 }
                 else

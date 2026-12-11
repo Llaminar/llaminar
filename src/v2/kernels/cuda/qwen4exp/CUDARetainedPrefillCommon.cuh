@@ -906,7 +906,11 @@ namespace llaminar2::cuda::retained_prefill
             const int32_t packed = a.ep_idx[row];
             const int g_row = packed >> 8;
             const int slot = packed & 0xFF;
-            a.ep_ptr0[(static_cast<std::size_t>(g_row) * a.ep_i0 + slot) * a.ep_i1 + col] = val;
+            const std::size_t flat_slot = static_cast<std::size_t>(g_row) * a.ep_i0 + slot;
+            // Regular coherent load (NEVER __ldg: routing_weights_out is written earlier in Phase 4b).
+            if (a.ep_ptr1 != nullptr)
+                val = __fmul_rn(a.ep_ptr1[flat_slot], val);
+            a.ep_ptr0[flat_slot * a.ep_i1 + col] = val;
         }
     }
 

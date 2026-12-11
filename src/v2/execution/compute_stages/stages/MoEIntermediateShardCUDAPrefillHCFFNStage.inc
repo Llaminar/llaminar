@@ -603,6 +603,7 @@ public:
             }
 
             const MoENodeLocalRoutePublishLaunch *d_peer_publish = nullptr;
+            bool peer_has_shared_payload = false;
             if (decl_.peer_route_publish)
             {
                 const auto &pp = *decl_.peer_route_publish;
@@ -611,6 +612,7 @@ public:
                 const auto prod_binding = pp.node_local_route_exchange->producerBinding(device());
                 if (!prod_binding.valid() || prod_binding.producer_participant != pp.route_participant_id)
                     throw std::runtime_error("CUDARetainedPrefillHCFFN invalid peer producer binding");
+                peer_has_shared_payload = (prod_binding.shared_payload != nullptr);
                 const MoENodeLocalRoutePublishLaunch pub_launch{
                     .lane = prod_binding,
                     .canonical_route_contributions = inv.route_partials,
@@ -664,6 +666,11 @@ public:
                         : std::uint8_t{0u},
                 .record_prefill_demand = record_prefill_demand ? std::uint8_t{1u} : std::uint8_t{0u},
                 .skip_nonlocal_zero = (d_peer_publish != nullptr) ? std::uint8_t{1u} : std::uint8_t{0u},
+                .direct_peer_shared_down =
+                    (inv.shared_intermediate > 0 && decl_.shared.output &&
+                     peer_shared_ptr != nullptr && d_peer_publish != nullptr && peer_has_shared_payload)
+                        ? std::uint8_t{1u}
+                        : std::uint8_t{0u},
             };
             const std::vector<cuda_mapped_overlay::Region1OverlayBinding> ov_vec{ov};
             if (!uploadCUDAMappedOverlayArray(

@@ -3726,6 +3726,12 @@ namespace llaminar2::moe_activation_packet_device
                                     launch.canonical_route_contributions_fp32 + offset,
                                     width);
                             }
+                            else if (s_row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                            {
+                                zeroLocalFP32Row(
+                                    launch.canonical_route_contributions_fp32 + offset,
+                                    width);
+                            }
                             else
                             {
                                 copyPeerPublishedRow(
@@ -3763,6 +3769,12 @@ namespace llaminar2::moe_activation_packet_device
                             {
                                 copyPeerPublishedFixed16ToInt32Bits(
                                     reinterpret_cast<const std::int16_t *>(slot_base),
+                                    launch.canonical_route_contributions_fp32 + offset,
+                                    width);
+                            }
+                            else if (s_row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                            {
+                                zeroLocalFP32Row(
                                     launch.canonical_route_contributions_fp32 + offset,
                                     width);
                             }
@@ -4383,6 +4395,12 @@ namespace llaminar2::moe_activation_packet_device
                                     launch.canonical_route_contributions_fp32 + dest,
                                     width);
                             }
+                            else if (s_row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                            {
+                                zeroLocalFP32Row(
+                                    launch.canonical_route_contributions_fp32 + dest,
+                                    width);
+                            }
                             else
                             {
                                 copyPeerPublishedRow(
@@ -4420,6 +4438,12 @@ namespace llaminar2::moe_activation_packet_device
                             {
                                 copyPeerPublishedFixed16ToInt32Bits(
                                     reinterpret_cast<const std::int16_t *>(slot_base),
+                                    launch.canonical_route_contributions_fp32 + dest,
+                                    width);
+                            }
+                            else if (s_row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                            {
+                                zeroLocalFP32Row(
                                     launch.canonical_route_contributions_fp32 + dest,
                                     width);
                             }
@@ -5339,6 +5363,12 @@ namespace llaminar2::moe_activation_packet_device
                                 packet.canonical_route_contributions_fp32 + dest,
                                 width);
                         }
+                        else if (s_row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                        {
+                            zeroLocalFP32Row(
+                                packet.canonical_route_contributions_fp32 + dest,
+                                width);
+                        }
                         else
                         {
                             copyPeerPublishedRow(
@@ -5497,6 +5527,12 @@ namespace llaminar2::moe_activation_packet_device
                             launch.canonical_route_contributions_fp32 + dest,
                             width);
                     }
+                    else if (s_row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                    {
+                        zeroLocalFP32Row(
+                            launch.canonical_route_contributions_fp32 + dest,
+                            width);
+                    }
                     else
                     {
                         copyPeerPublishedRow(
@@ -5536,6 +5572,12 @@ namespace llaminar2::moe_activation_packet_device
                             {
                                 copyPeerPublishedFixed16ToInt32Bits(
                                     reinterpret_cast<const std::int16_t *>(slot_base),
+                                    launch.canonical_route_contributions_fp32 + dest,
+                                    width);
+                            }
+                            else if (s_row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                            {
+                                zeroLocalFP32Row(
                                     launch.canonical_route_contributions_fp32 + dest,
                                     width);
                             }
@@ -5673,6 +5715,12 @@ namespace llaminar2::moe_activation_packet_device
                         {
                             copyPeerPublishedFixed16ToInt32Bits(
                                 reinterpret_cast<const std::int16_t *>(slot_base),
+                                launch.canonical_route_contributions_fp32 + destination,
+                                launch.d_model);
+                        }
+                        else if (s_row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                        {
+                            zeroLocalFP32Row(
                                 launch.canonical_route_contributions_fp32 + destination,
                                 launch.d_model);
                         }

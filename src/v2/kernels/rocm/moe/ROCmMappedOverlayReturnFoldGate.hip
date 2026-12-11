@@ -640,6 +640,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                         inv.canonical_route_contributions + dest,
                                         width);
                                 }
+                                else if (smem.rem.row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                                {
+                                    pkt::zeroLocalFP32Row(
+                                        inv.canonical_route_contributions + dest,
+                                        width);
+                                }
                                 else
                                 {
                                     pkt::copyPeerPublishedRow(

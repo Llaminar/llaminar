@@ -2463,55 +2463,68 @@ namespace llaminar2::rocm::mapped_follower_moe
                     (((reinterpret_cast<std::uintptr_t>(rf) |
                        reinterpret_cast<std::uintptr_t>(dst_slot)) & 15u) == 0u);
                 const unsigned chunks = H >> 3u;
-                if (aligned_vec16 && chunks <= kBlockThreads)
+                if (aligned_vec16 && chunks <= (kBlockThreads * 2u))
                 {
-                    // Single-pass 16B vectorized L2 load -> register wide check -> 16B NT PCIe burst.
+                    // Single-pass 16B vectorized L2 load -> register wide check -> 16B NT PCIe burst
+                    // (covers up to H <= 4096, including H=2560 chunks=320, without 2-pass scalar L2 reload).
                     using ExtInt4 = std::int32_t __attribute__((ext_vector_type(4)));
                     using ExtUint4 = std::uint32_t __attribute__((ext_vector_type(4)));
                     const auto *rf4 = reinterpret_cast<const ExtInt4 *>(rf);
-                    ExtInt4 v0{0, 0, 0, 0};
-                    ExtInt4 v1{0, 0, 0, 0};
+                    auto is_wide4 = [](const ExtInt4 &v) -> int {
+                        return ((static_cast<std::uint32_t>(v[0]) + 32768u) > 65535u ||
+                                (static_cast<std::uint32_t>(v[1]) + 32768u) > 65535u ||
+                                (static_cast<std::uint32_t>(v[2]) + 32768u) > 65535u ||
+                                (static_cast<std::uint32_t>(v[3]) + 32768u) > 65535u) ? 1 : 0;
+                    };
+                    auto store_chunk = [&](unsigned c, const ExtInt4 &a, const ExtInt4 &b, int wide) {
+                        if (!wide)
+                        {
+                            const std::uint32_t p0 =
+                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(a[0])) |
+                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(a[1])) << 16u);
+                            const std::uint32_t p1 =
+                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(a[2])) |
+                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(a[3])) << 16u);
+                            const std::uint32_t p2 =
+                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(b[0])) |
+                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(b[1])) << 16u);
+                            const std::uint32_t p3 =
+                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(b[2])) |
+                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(b[3])) << 16u);
+                            __builtin_nontemporal_store(
+                                ExtUint4{p0, p1, p2, p3},
+                                reinterpret_cast<ExtUint4 *>(dst_slot) + c);
+                        }
+                        else
+                        {
+                            auto *dst_i4 = reinterpret_cast<ExtInt4 *>(dst_slot);
+                            __builtin_nontemporal_store(a, dst_i4 + c * 2u);
+                            __builtin_nontemporal_store(b, dst_i4 + c * 2u + 1u);
+                        }
+                    };
+                    ExtInt4 v0a{0, 0, 0, 0}, v1a{0, 0, 0, 0};
+                    ExtInt4 v0b{0, 0, 0, 0}, v1b{0, 0, 0, 0};
                     int local_wide = 0;
+                    const unsigned c1 = tid + kBlockThreads;
                     if (tid < chunks)
                     {
-                        v0 = globalWeight<ExtInt4>(rf4 + tid * 2u);
-                        v1 = globalWeight<ExtInt4>(rf4 + tid * 2u + 1u);
-                        if (v0[0] < -32768 || v0[0] > 32767 || v0[1] < -32768 || v0[1] > 32767 ||
-                            v0[2] < -32768 || v0[2] > 32767 || v0[3] < -32768 || v0[3] > 32767 ||
-                            v1[0] < -32768 || v1[0] > 32767 || v1[1] < -32768 || v1[1] > 32767 ||
-                            v1[2] < -32768 || v1[2] > 32767 || v1[3] < -32768 || v1[3] > 32767)
-                            local_wide = 1;
+                        v0a = globalWeight<ExtInt4>(rf4 + tid * 2u);
+                        v1a = globalWeight<ExtInt4>(rf4 + tid * 2u + 1u);
+                        local_wide |= is_wide4(v0a) | is_wide4(v1a);
+                    }
+                    if (c1 < chunks)
+                    {
+                        v0b = globalWeight<ExtInt4>(rf4 + c1 * 2u);
+                        v1b = globalWeight<ExtInt4>(rf4 + c1 * 2u + 1u);
+                        local_wide |= is_wide4(v0b) | is_wide4(v1b);
                     }
                     const int any_wide = __syncthreads_or(local_wide);
                     if (tid == 0u)
                         __builtin_nontemporal_store(any_wide ? 1 : 0, wide_flags);
                     if (tid < chunks)
-                    {
-                        if (!any_wide)
-                        {
-                            const std::uint32_t p0 =
-                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[0])) |
-                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[1])) << 16u);
-                            const std::uint32_t p1 =
-                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[2])) |
-                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v0[3])) << 16u);
-                            const std::uint32_t p2 =
-                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[0])) |
-                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[1])) << 16u);
-                            const std::uint32_t p3 =
-                                static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[2])) |
-                                (static_cast<std::uint32_t>(static_cast<std::uint16_t>(v1[3])) << 16u);
-                            __builtin_nontemporal_store(
-                                ExtUint4{p0, p1, p2, p3},
-                                reinterpret_cast<ExtUint4 *>(dst_slot) + tid);
-                        }
-                        else
-                        {
-                            auto *dst_i4 = reinterpret_cast<ExtInt4 *>(dst_slot);
-                            __builtin_nontemporal_store(v0, dst_i4 + tid * 2u);
-                            __builtin_nontemporal_store(v1, dst_i4 + tid * 2u + 1u);
-                        }
-                    }
+                        store_chunk(tid, v0a, v1a, any_wide);
+                    if (c1 < chunks)
+                        store_chunk(c1, v0b, v1b, any_wide);
                 }
                 else if (((H & 1u) == 0u) && (wide_flags != nullptr) &&
                          (((reinterpret_cast<std::uintptr_t>(rf) |
