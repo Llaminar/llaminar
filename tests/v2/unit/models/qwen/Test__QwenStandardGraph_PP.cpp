@@ -1257,4 +1257,153 @@ namespace
         EXPECT_EQ(output.logits, buffers_.logits);
     }
 
+    /**
+     * @brief Test that buildUnifiedPipelineGraph embeds terminal MTP hidden publication
+     *        on the terminal (has_lm_head) stage and seals the transaction terminal node.
+     */
+    TEST_F(Test__QwenStandardGraph_PP, UnifiedPipelineEmbedsMTPMainTerminalHiddenPublication)
+    {
+        auto pipeline_config = createTwoStagePPConfig();
+        config_.pipeline_config = pipeline_config;
+        createMockPPContexts(pipeline_config.get());
+
+        QwenStandardGraph graph(config_, mpi_ctx_);
+        graph.setWeights(weights_);
+        graph.setBuffers(buffers_);
+
+        auto terminal_archive = tensor_factory_->createFP32({1, static_cast<size_t>(config_.d_model)});
+        auto input = createForwardInput(/*batch_size=*/1, /*seq_len=*/1);
+        input.execution_role = ForwardExecutionRole::MainInference;
+        input.execution_phase = ForwardExecutionPhase::Decode;
+        input.mtp_main_terminal_hidden = MTPMainTerminalHiddenGraphBinding{
+            .terminal_hidden_archive = terminal_archive.get(),
+            .request_count = 1,
+            .source_row_start = 0,
+            .capture_identity = 0x9abcULL,
+        };
+
+        ForwardOutput output;
+        ComputeGraph compute_graph = graph.buildUnifiedPipelineGraph(input, output);
+
+        const ComputeNode *pub = compute_graph.getNode("mtp_main_terminal_hidden_publish");
+        ASSERT_NE(pub, nullptr);
+        EXPECT_NE(std::find(pub->dependencies.begin(), pub->dependencies.end(), "lm_head"),
+                  pub->dependencies.end());
+        EXPECT_EQ(compute_graph.terminalNode(), "mtp_main_terminal_hidden_publish");
+    }
+
+    class NoOpUnifiedProbeStage final : public IComputeStage
+    {
+    public:
+        NoOpUnifiedProbeStage(DeviceId dev, std::string stage_name)
+            : IComputeStage(dev), name_(std::move(stage_name)) {}
+        std::string name() const override { return name_; }
+        ComputeStageType type() const override { return ComputeStageType::RMS_NORM; }
+        bool execute(IDeviceContext *) override { return true; }
+        bool supportsBackend(ComputeBackendType) const override { return true; }
+    protected:
+        StageDumpInfo buildDumpInfoImpl() const override { return StageDumpInfo{}; }
+    private:
+        std::string name_;
+    };
+
+    class ShiftedMTPUnifiedProbeGraph final : public QwenStandardGraph
+    {
+    public:
+        using QwenStandardGraph::QwenStandardGraph;
+        int mtp_build_calls = 0;
+        bool observed_kv_cache_only = false;
+        DeviceId observed_device{};
+
+        ComputeGraph buildMTPGraph(
+            int depth_idx,
+            const MTPDepthWeightBindings &,
+            const MTPForwardInput &input,
+            MTPForwardOutput &) override
+        {
+            EXPECT_EQ(depth_idx, 0);
+            ++mtp_build_calls;
+            observed_kv_cache_only = input.kv_cache_only;
+            observed_device = input.device;
+            ComputeGraph mtp_graph;
+            mtp_graph.addNode("mtp0_shifted_kv_append",
+                              std::make_unique<NoOpUnifiedProbeStage>(input.device, "mtp0_shifted_kv_append"),
+                              input.device);
+            mtp_graph.setTerminalNode("mtp0_shifted_kv_append");
+            return mtp_graph;
+        }
+    };
+
+    /**
+     * @brief Test that buildUnifiedPipelineGraph embeds the shifted MTP prefill transaction
+     *        solely on the terminal (has_lm_head) stage and seals the terminal node.
+     */
+    TEST_F(Test__QwenStandardGraph_PP, UnifiedPipelineEmbedsShiftedMTPPrefillTransaction)
+    {
+        auto pipeline_config = createTwoStagePPConfig();
+        pipeline_config->tp_domains[0].devices = {DeviceId::cuda(0)};
+        pipeline_config->tp_domains[1].devices = {DeviceId::rocm(0)};
+        config_.default_device = DeviceId::cuda(0);
+        config_.pipeline_config = pipeline_config;
+        config_.mtp_shifted_prefill_hidden_publication =
+            MTPShiftedPrefillHiddenPublicationPolicy::GraphIntegratedKVTransaction;
+        createMockPPContexts(pipeline_config.get());
+
+        ModelWeightBindings bindings;
+        bindings.mtp.depth = 1;
+        bindings.mtp.depths.resize(1);
+        ShiftedMTPUnifiedProbeGraph graph(config_, mpi_ctx_);
+        graph.setWeights(weights_);
+        graph.setWeightBindings(bindings);
+        graph.setBuffers(buffers_);
+
+        auto terminal_archive = tensor_factory_->createFP32({1, static_cast<size_t>(config_.d_model)});
+        std::array<int32_t, 4> dummy_i32{4, 0, 1, 2};
+        auto *fake_kv = reinterpret_cast<IKVCache *>(static_cast<uintptr_t>(0x3000));
+
+        auto input = createForwardInput(/*batch_size=*/1, /*seq_len=*/4);
+        input.device = DeviceId::cuda(0);
+        input.execution_role = ForwardExecutionRole::MainInference;
+        input.execution_phase = ForwardExecutionPhase::Prefill;
+        input.state_transaction = ForwardStateTransaction::Ordinary;
+        input.device_state_publication_stream = reinterpret_cast<void *>(static_cast<uintptr_t>(0x4000));
+        input.position_ids_device = dummy_i32.data();
+        input.sequence_lengths_device = dummy_i32.data();
+
+        ShiftedMTPPrefillGraphBinding shifted;
+        shifted.kv_cache = fake_kv;
+        shifted.terminal_hidden_archive = terminal_archive.get();
+        shifted.request_token_ids_device = dummy_i32.data();
+        shifted.request_position_ids_device = dummy_i32.data();
+        shifted.request_segment_lengths_device = dummy_i32.data();
+        shifted.shifted_token_ids_device = dummy_i32.data();
+        shifted.shifted_position_ids_device = dummy_i32.data();
+        shifted.append_lengths_device = dummy_i32.data();
+        shifted.request_row_stride_device = dummy_i32.data();
+        shifted.main_cached_tokens_device = {dummy_i32.data()};
+        shifted.shifted_cached_tokens_device = {dummy_i32.data()};
+        shifted.capture_identity = 0x9abeULL;
+        input.shifted_mtp_prefill = std::move(shifted);
+
+        ForwardOutput output;
+        ComputeGraph compute_graph = graph.buildUnifiedPipelineGraph(input, output);
+
+        EXPECT_EQ(graph.mtp_build_calls, 1);
+        EXPECT_TRUE(graph.observed_kv_cache_only);
+        EXPECT_EQ(graph.observed_device, DeviceId::rocm(0));
+
+        const ComputeNode *prepare = compute_graph.getNode("mtp_shifted_prefill_prepare_and_archive");
+        const ComputeNode *kv_append = compute_graph.getNode("mtp0_shifted_kv_append");
+        ASSERT_NE(prepare, nullptr);
+        ASSERT_NE(kv_append, nullptr);
+        EXPECT_EQ(prepare->device, DeviceId::rocm(0));
+        EXPECT_EQ(kv_append->device, DeviceId::rocm(0));
+        EXPECT_NE(std::find(prepare->dependencies.begin(), prepare->dependencies.end(), "lm_head"),
+                  prepare->dependencies.end());
+        EXPECT_NE(std::find(kv_append->dependencies.begin(), kv_append->dependencies.end(),
+                            "mtp_shifted_prefill_prepare_and_archive"),
+                  kv_append->dependencies.end());
+        EXPECT_EQ(compute_graph.terminalNode(), "mtp0_shifted_kv_append");
+    }
+
 } // anonymous namespace

@@ -3408,12 +3408,29 @@ namespace llaminar2
                 lm_layout.seq_len,
                 device);
 
+            prev_node = maybeAddShiftedMTPPrefillTransaction(
+                graph,
+                input,
+                prev_node,
+                device);
+            prev_node = maybeAddMTPMainTerminalHiddenPublication(
+                graph,
+                input,
+                prev_node,
+                device);
             prev_node = maybeAddMTPMainTerminalLogitsPublication(graph, input, prev_node,
                 device, use_column_parallel, lm_layout.compute_all_positions);
             output.logits = graphLMHeadOutput(use_column_parallel);
         }
         else
         {
+            if (input.shifted_mtp_prefill.has_value() ||
+                input.mtp_main_terminal_hidden.has_value() ||
+                input.mtp_main_terminal_logits.has_value())
+            {
+                throw std::invalid_argument(
+                    "Non-terminal PP stage cannot bind shifted MTP prefill or terminal MTP publication");
+            }
             // Non-final PP stage: output hidden states directly
             // The residual buffer contains the hidden states after the last layer
             output.hidden = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
@@ -3426,6 +3443,10 @@ namespace llaminar2
                   << graph.size() << " nodes for layers [" << first_layer << ", " << last_layer << ")");
 
         postForwardGraphComposition(graph, input, device, first_layer, last_layer);
+        if (has_lm_head)
+        {
+            sealInferenceTransactionGraph(graph, prev_node);
+        }
         invocation_prefix->requireConsumed();
         return graph;
     }
@@ -3814,12 +3835,39 @@ namespace llaminar2
                     .stage_name = "lm_head_allgather",
                 });
 
+                prev_node = addMTPVerifierOutcomeToGraph(
+                    graph,
+                    prev_node,
+                    graphLMHeadOutput(use_column_parallel),
+                    lm_layout.seq_len,
+                    stage_device);
+
+                prev_node = maybeAddShiftedMTPPrefillTransaction(
+                    graph,
+                    input,
+                    prev_node,
+                    stage_device);
+                prev_node = maybeAddMTPMainTerminalHiddenPublication(
+                    graph,
+                    input,
+                    prev_node,
+                    stage_device);
                 prev_node = maybeAddMTPMainTerminalLogitsPublication(graph, input, prev_node,
                     stage_device, use_column_parallel, lm_layout.compute_all_positions);
                 output.logits = graphLMHeadOutput(use_column_parallel);
+                sealInferenceTransactionGraph(graph, prev_node);
 
                 LOG_DEBUG("[QwenGraphBase] Added LM head stage on device " << stage_device.to_string());
             }
+        }
+
+        if (!output.logits &&
+            (input.shifted_mtp_prefill.has_value() ||
+             input.mtp_main_terminal_hidden.has_value() ||
+             input.mtp_main_terminal_logits.has_value()))
+        {
+            throw std::invalid_argument(
+                "Unified pipeline graph without a terminal LM-head stage cannot bind shifted MTP prefill or terminal MTP publication");
         }
 
         LOG_DEBUG("[QwenGraphBase] Built unified pipeline graph with " << graph.size()
