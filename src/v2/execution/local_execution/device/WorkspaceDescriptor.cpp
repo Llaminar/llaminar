@@ -6,155 +6,65 @@
  * workspace headers. This composes declarations only; PMA owns live claims.
  */
 #include "WorkspaceDescriptor.h"
+#include "DeviceWorkspaceManager.h"
 #include "memory/CPUGroupedMoEStorageLayout.h"
 #include "memory/CPURouterQ8StorageLayout.h"
 #include <algorithm>
-#include <numeric>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace llaminar2
 {
 namespace
 {
-    constexpr size_t kMaximumAliasComponentMembers = 12; ///< Exact clique solver bound.
-
-    /** @return Exact maximum weight of a clique in the member simultaneous graph. */
-    size_t maximumSimultaneousCliqueWeight(
-        const std::vector<const WorkspaceDescriptor *> &members,
-        bool align)
-    {
-        const size_t count = members.size();
-        if (count > kMaximumAliasComponentMembers)
-            throw std::invalid_argument(
-                "Workspace alias component exceeds the exact clique solver limit");
-        // Edge: A and B are simultaneous when either side declares the other.
-        const auto adjacent = [&](size_t lhs, size_t rhs) {
-            return members[lhs]->simultaneousWith(members[rhs]->name) ||
-                   members[rhs]->simultaneousWith(members[lhs]->name);
-        };
-        size_t best = 0;
-        for (size_t mask = 1; mask < (size_t{1} << count); ++mask)
-        {
-            // Reject subsets that contain a non-simultaneous pair.
-            bool clique = true;
-            for (size_t lhs = 0; lhs < count && clique; ++lhs)
-            {
-                if (!(mask & (size_t{1} << lhs))) continue;
-                for (size_t rhs = lhs + 1; rhs < count; ++rhs)
-                {
-                    if (!(mask & (size_t{1} << rhs))) continue;
-                    if (!adjacent(lhs, rhs)) { clique = false; break; }
-                }
-            }
-            if (!clique) continue;
-            size_t weight = 0;
-            for (size_t member = 0; member < count; ++member)
-            {
-                if (!(mask & (size_t{1} << member))) continue;
-                const size_t size = members[member]->size_bytes;
-                if (!align)
-                {
-                    if (size > std::numeric_limits<size_t>::max() - weight)
-                        throw std::overflow_error("Workspace alias component weight overflows");
-                    weight += size;
-                    continue;
-                }
-                const size_t padding = members[member]->alignment - 1;
-                if (size > std::numeric_limits<size_t>::max() - padding)
-                    throw std::overflow_error("Aligned workspace extent overflows");
-                const size_t aligned = (size + padding) & ~padding;
-                if (aligned > std::numeric_limits<size_t>::max() - weight)
-                    throw std::overflow_error("Aligned workspace extent overflows");
-                weight += aligned;
-            }
-            best = std::max(best, weight);
-        }
-        return best;
-    }
-
-    /**
-     * @return Total byte contribution honoring alias components.
-     * @param align Whether to apply per-buffer alignment before summing clique
-     *              weights (the physical layout must satisfy every alignment).
-     */
+    /** @return Same legal interval placement used by runtime, with optional tail padding. */
     size_t namedBytesWithAliasing(const WorkspaceRequirements &requirements, bool align)
     {
-        const auto &buffers = requirements.buffers;
-        std::unordered_map<std::string, size_t> index_by_name;
-        index_by_name.reserve(buffers.size());
-        for (size_t index = 0; index < buffers.size(); ++index)
-            index_by_name.emplace(buffers[index].name, index);
-
-        // Union-find over declared alias edges; missing targets contribute no edge.
-        std::vector<size_t> parent(buffers.size());
-        std::iota(parent.begin(), parent.end(), size_t{0});
-        const auto find = [&](size_t x) {
-            while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
-            return x;
-        };
-        for (const auto &buffer : buffers)
-        {
-            const auto self = index_by_name.at(buffer.name);
-            const auto unite = [&](const std::string &other) {
-                const auto found = index_by_name.find(other);
-                if (found == index_by_name.end()) return;
-                const size_t lhs = find(self), rhs = find(found->second);
-                if (lhs != rhs) parent[std::max(lhs, rhs)] = std::min(lhs, rhs);
-            };
-            for (const auto &other : buffer.alias_with) unite(other);
-            for (const auto &other : buffer.simultaneous_with) unite(other);
-        }
-        for (auto &entry : parent) entry = find(entry);
-
-        std::unordered_map<size_t, std::vector<const WorkspaceDescriptor *>> components;
-        size_t total = 0;
-        for (size_t index = 0; index < buffers.size(); ++index)
-        {
-            components[parent[index]].push_back(&buffers[index]);
-        }
-        for (const auto &[root, members] : components)
-        {
-            if (members.size() == 1)
-            {
-                const auto &buffer = *members.front();
-                const size_t size = buffer.size_bytes;
-                if (!align)
-                {
-                    if (size > std::numeric_limits<size_t>::max() - total)
-                        throw std::overflow_error("Named workspace byte sum overflows");
-                    total += size;
-                    continue;
-                }
-                if (buffer.alignment == 0 || (buffer.alignment & (buffer.alignment - 1)) != 0)
-                    throw std::invalid_argument("Named workspace alignment must be a positive power of two");
-                const size_t padding = buffer.alignment - 1;
-                if (size > std::numeric_limits<size_t>::max() - padding)
-                    throw std::overflow_error("Aligned workspace extent overflows");
-                const size_t aligned = (size + padding) & ~padding;
-                if (aligned > std::numeric_limits<size_t>::max() - total)
-                    throw std::overflow_error("Aligned workspace byte sum overflows");
-                total += aligned;
-                continue;
-            }
-            size_t alignment = 1;
-            for (const auto *member : members)
-            {
-                if (member->alignment == 0 || (member->alignment & (member->alignment - 1)) != 0)
-                    throw std::invalid_argument("Named workspace alignment must be a positive power of two");
-                alignment = std::max(alignment, member->alignment);
-            }
-            const size_t capacity = maximumSimultaneousCliqueWeight(members, align);
-            const size_t padding = alignment - 1;
-            if (capacity > std::numeric_limits<size_t>::max() - padding)
+        const auto extent = [align](const WorkspaceDescriptor &buffer) {
+            if (!align) return buffer.size_bytes;
+            if (!buffer.alignment || (buffer.alignment & (buffer.alignment - 1)))
+                throw std::invalid_argument("Named workspace alignment must be a positive power of two");
+            const size_t padding = buffer.alignment - 1;
+            if (buffer.size_bytes > std::numeric_limits<size_t>::max() - padding)
                 throw std::overflow_error("Aligned workspace extent overflows");
-            const size_t aligned_capacity = (capacity + padding) & ~padding;
-            if (aligned_capacity > std::numeric_limits<size_t>::max() - total)
-                throw std::overflow_error("Aligned workspace byte sum overflows");
-            total += aligned_capacity;
+            return (buffer.size_bytes + padding) & ~padding;
+        };
+        const bool has_region = std::any_of(requirements.buffers.begin(), requirements.buffers.end(),
+            [](const WorkspaceDescriptor &buffer) {
+                return !buffer.alias_with.empty() || !buffer.simultaneous_with.empty();
+            });
+        if (!has_region)
+        {
+            size_t total = 0;
+            for (const auto &buffer : requirements.buffers)
+            {
+                const size_t bytes = extent(buffer);
+                if (bytes > std::numeric_limits<size_t>::max() - total)
+                    throw std::overflow_error("Named workspace byte sum overflows");
+                total += bytes;
+            }
+            return total;
         }
-        return total;
+
+        WorkspaceRequirements layout{.buffers = requirements.buffers};
+        if (!align)
+            for (auto &buffer : layout.buffers)
+                buffer.alignment = 1;
+        const auto plan = DeviceWorkspaceManager::planSerialFamily({layout});
+        if (!plan.valid())
+            throw std::invalid_argument("Workspace region cannot be placed: " + plan.error);
+        if (!align)
+            return plan.total_bytes;
+
+        // The runtime's raw interval layout establishes the lower bound. Keep
+        // the established per-buffer tail allowance for the aligned estimate:
+        // repack with padded extents, and retain the larger valid bound.
+        for (auto &buffer : layout.buffers)
+            buffer.size_bytes = extent(buffer);
+        const auto padded = DeviceWorkspaceManager::planSerialFamily({layout});
+        if (!padded.valid())
+            throw std::invalid_argument("Aligned workspace region cannot be placed: " + padded.error);
+        return std::max(plan.total_bytes, padded.total_bytes);
     }
+
 }
 
 size_t WorkspaceRequirements::named_bytes() const

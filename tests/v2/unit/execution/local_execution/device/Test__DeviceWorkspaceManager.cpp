@@ -22,6 +22,7 @@
 #include "backends/BackendManager.h"
 #include "backends/NativeAllocationCaptureLease.h"
 #include "kernels/common/DeviceResidentRouterGateCache.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #include "utils/DebugEnv.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -1904,6 +1905,64 @@ TEST_F(
     EXPECT_TRUE(mid->offset + kMiddle <= gate_plan->offset ||
                 gate_plan->offset + kGate <= mid->offset)
         << "Middle and the gate (compact-Down) are live together during Down";
+}
+
+/** @test An alias chain is not permission for its endpoints to share bytes. */
+TEST_F(Test__DeviceWorkspaceManager, AliasChainQuoteKeepsUnrelatedEndpointsSeparate)
+{
+    WorkspaceRequirements requirement;
+    requirement.buffers = {{"a", 256, 256, true}, {"b", 256, 256, true}, {"c", 256, 256, true}};
+    requirement.buffers[0].alias_with = {"b"};
+    requirement.buffers[1].alias_with = {"c"};
+    const auto plan = DeviceWorkspaceManager::planSerialFamily({requirement});
+    ASSERT_TRUE(plan.valid()) << plan.error;
+    EXPECT_EQ(plan.total_bytes, 512u);
+    EXPECT_EQ(requirement.named_bytes_with_alignment(), plan.total_bytes);
+    EXPECT_NE(plan.find("a")->offset, plan.find("c")->offset);
+}
+
+/** @test An odd coexistence cycle needs more contiguous storage than its largest clique. */
+TEST_F(Test__DeviceWorkspaceManager, OddCoexistenceCycleQuoteMatchesLayout)
+{
+    const std::vector<std::string> names{"a", "b", "c", "d", "e"};
+    WorkspaceRequirements requirement;
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        WorkspaceDescriptor member{names[i], 256, 256, true};
+        member.alias_with = names;
+        member.simultaneous_with = {names[(i + 1) % names.size()], names[(i + 4) % names.size()]};
+        requirement.buffers.push_back(std::move(member));
+    }
+    const auto plan = DeviceWorkspaceManager::planSerialFamily({requirement});
+    ASSERT_TRUE(plan.valid()) << plan.error;
+    EXPECT_EQ(plan.total_bytes, 768u);
+    EXPECT_EQ(requirement.named_bytes_with_alignment(), plan.total_bytes);
+}
+
+/** @test Same nominal scratch shape, relocated by coexistence, changes the stage identity. */
+TEST_F(Test__DeviceWorkspaceManager, DeepSeekV4ScratchPlacementChangesCaptureIdentity)
+{
+    WorkspaceRequirements serial;
+    serial.buffers.push_back({"moe_prefill_gate", 512, 256, true});
+    serial.buffers.push_back(dsv4Plane("dsv4_prefill_output_split_bf16", 256));
+    auto concurrent = serial;
+    concurrent.buffers[0].simultaneous_with = {concurrent.buffers[1].name};
+    concurrent.buffers[1].simultaneous_with = {concurrent.buffers[0].name};
+    const auto original = DeviceWorkspaceManager::planSerialFamily({serial});
+    const auto relocated = DeviceWorkspaceManager::planSerialFamily({concurrent});
+    ASSERT_TRUE(original.valid()) << original.error;
+    ASSERT_TRUE(relocated.valid()) << relocated.error;
+    const auto &name = serial.buffers[1].name;
+    const auto *old_slot = original.find(name);
+    const auto *new_slot = relocated.find(name);
+    ASSERT_NE(old_slot, nullptr);
+    ASSERT_NE(new_slot, nullptr);
+    ASSERT_EQ(old_slot->descriptor.size_bytes, new_slot->descriptor.size_bytes);
+    ASSERT_NE(old_slot->offset, new_slot->offset);
+    alignas(256) std::byte slab[768]{};
+    using llaminar2::deepseek4::mixPrefillScratchAddress;
+    EXPECT_NE(mixPrefillScratchAddress(42, slab + old_slot->offset),
+              mixPrefillScratchAddress(42, slab + new_slot->offset));
 }
 
 /**

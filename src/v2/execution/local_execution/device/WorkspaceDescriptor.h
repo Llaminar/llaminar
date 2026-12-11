@@ -127,10 +127,8 @@ namespace llaminar2
          * always summed (single physical authority, rule 15: only proven
          * non-concurrent regions may overlay).
          *
-         * Accounting: within one participant the alias graph splits into
-         * connected components and each component is priced once, at the
-         * maximum weight of a clique in its @ref simultaneous_with subgraph
-         * (exact up to the planner's component limit, hard error beyond).
+         * Quotation uses the same deterministic interval placement as runtime;
+         * an alias chain never implies that its endpoints can overlap.
          */
         std::vector<std::string> alias_with = {};
         /**
@@ -138,7 +136,7 @@ namespace llaminar2
          *
          * Must be symmetric in the final declaration audit of a participant:
          * if A lists B, B must list A, otherwise the plan fails. Simultaneous
-         * members never share bytes; their clique weight sizes the component.
+         * members never share bytes; quotation accounts for their disjoint intervals.
          */
         std::vector<std::string> simultaneous_with = {};
 
@@ -216,36 +214,16 @@ namespace llaminar2
         /**
          * @brief Calculate total bytes needed for all buffers, honoring alias components.
          *
-         * Names connected by a declared @ref WorkspaceDescriptor::alias_with edge
-         * are priced once per connected component at the maximum weight of a
-         * clique in that component's simultaneous subgraph; unaligned sizes.
-         *
-         * @return Sum of standalone buffers plus one capacity per alias component.
+         * @return Raw byte extent of the legal interval layout (alignment ignored).
          */
         size_t named_bytes() const;
 
         /**
-         * @brief Calculate total bytes including worst-case alignment padding
+         * @brief Quote named buffers using the runtime placement rules and alignment.
          *
-         * Assumes each buffer needs up to (alignment-1) padding bytes.
-         *
-         * @return Upper bound on memory needed including alignment
-         */
-        /**
-         * @brief Total bytes for all buffers, honoring alias components.
-         *
-         * Names connected by a declared @ref WorkspaceDescriptor::alias_with
-         * edge are priced once per connected component at the maximum
-         * weight of a clique in that component's simultaneous subgraph.
-         * Alias targets absent from this set contribute no edge (a caller's
-         * partial set may name an anchor declared by another consumer; the
-         * participant-level merge restores the complete component).
-         *
-         * @return Sum of standalone aligned buffers plus one aligned capacity
-         *         per alias component.
-         * @throws std::invalid_argument An alias component exceeds the exact
-         *         clique solver limit, names a foreign simultaneous member, or
-         *         alignment is not a positive power of two.
+         * An absent alias target contributes no edge. A pair with no explicit
+         * alias edge, or with a reciprocal simultaneous edge, stays disjoint.
+         * @throws std::invalid_argument if the named layout cannot be placed.
          */
         size_t named_bytes_with_alignment() const;
         /** @return Complete CPU root contribution, coalescing a compatible grouped router once. */

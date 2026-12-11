@@ -460,7 +460,7 @@ namespace
                     mix(bytes);
                     // Workspace layout identity: an aliased split bank changes its
                     // physical offset with the family plan (rule 13).
-                    if (split_) mix(reinterpret_cast<std::uintptr_t>(split_->data()));
+                    if (split_) h = mixPrefillScratchAddress(h, split_->data());
                 }
                 if (p->denseGrid) mix(p->denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Ingress));
             }

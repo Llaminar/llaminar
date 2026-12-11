@@ -462,7 +462,7 @@ namespace
                 // physical offset with the family plan (rule 13).
                 for (const auto &lease : workLeases_)
                     if (lease.name && std::string(lease.name) == kPrefillOutputSplitBank)
-                        h = (h ^ reinterpret_cast<std::uintptr_t>(lease.lease ? lease.lease->data() : nullptr)) * 1099511628211ull;
+                        h = mixPrefillScratchAddress(h, lease.lease ? lease.lease->data() : nullptr);
             }
             if (const auto *p = prefill(); p && p->denseGrid)
                 h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Projection)) * 1099511628211ull;

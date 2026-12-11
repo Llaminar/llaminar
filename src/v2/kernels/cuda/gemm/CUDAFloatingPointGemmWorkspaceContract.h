@@ -38,59 +38,28 @@ namespace llaminar2::cuda::floating_gemm_workspace
         return result;
     }
 
-    /**
-     * @return Complete wrapper plus BLAS scratch for FP32, FP16 or BF16 weights.
-     * @param rows Active/family row envelope; zero omits only mapped output scratch.
-     * @param columns Output width of one projection; zero omits mapped scratch.
-     * @throws std::overflow_error if the mapped-output extent cannot be represented.
-     *
-     * Mapped-output redirect is declared only by the owner of a real host-mapped
-     * FP32 GEMM output (@ref mappedOutputRedirectRequirements). Production
-     * device-owned projection outputs are arena roots and must not pay for a
-     * redirect; a mapped output without its own priced declaration fails loudly
-     * in the kernel's buffer check instead of writing PCIe-speed scattered
-     * columns.
-     */
+    /** @return Complete pointer-bank and BLAS scratch for device-owned projection outputs. */
     inline WorkspaceRequirements projectionRequirements(size_t rows, size_t columns)
     {
         auto result = blasRequirements();
         for (auto name : {GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS,
                          GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS, GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS})
             result.buffers.push_back({name, floating_gemm_abi::kMaxBatchedProjections * sizeof(void *), 256, true});
-        (void)rows; (void)columns; // Mapped outputs are priced by their owner, not by projection geometry.
+        (void)rows; (void)columns;
         return result;
     }
 
-    /**
-     * @brief Exact declaration for one genuine host-mapped FP32 GEMM output.
-     *
-     * The kernel's mapped-output redirect writes the GEMM result to HBM and
-     * bulk-DMAs it to the mapped destination in one stream-ordered copy. This
-     * extent is [rows x columns x float] for exactly one projection output;
-     * a batched mapped group must declare the complete simultaneous extent via
-     * its own caller-owned name because the kernel checks the admitted buffer.
-     *
-     * @param rows Live rows of the mapped output.
-     * @param columns Output width of the mapped projection.
-     * @return A single named redirect buffer, or an empty set when no mapping
-     *         exists at that geometry.
-     */
-    inline WorkspaceRequirements mappedOutputRedirectRequirements(size_t rows, size_t columns)
+    /** @brief Reject external host-mapped CUDA graph outputs during workspace declaration. */
+    inline void requireAdmittedProjectionOutput(bool host_mapped)
     {
-        WorkspaceRequirements result;
-        if (!rows || !columns)
-            return result;
-        if (rows > std::numeric_limits<size_t>::max() / columns / sizeof(float))
-            throw std::overflow_error("CUDA floating projection mapped-output extent overflow");
-        result.buffers.push_back({GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT,
-            rows * columns * sizeof(float), 256, true});
-        return result;
+        if (host_mapped)
+            throw std::invalid_argument("CUDA floating projection cannot admit a host-mapped output without a physical memory redirect declaration");
     }
 
     /**
      * @brief Add explicit-operand scratch: the fixed-K chain bank and, for half, the half-A bank.
      * @param rows Complete retained row envelope, not the allocation capacity.
-     * @param columns Output width used by the pointer triplets above.
+     * @param columns Output geometry retained by the common backend interface.
      * @param k Prepared activation reduction width.
      * @param operand Immutable arithmetic; Native adds nothing, FP32 the chain bank,
      *        FP16RNE the chain bank and the half-A bank.
@@ -98,10 +67,6 @@ namespace llaminar2::cuda::floating_gemm_workspace
      *         exactly rows*k*sizeof(uint16_t).
      * @throws std::invalid_argument Half operand geometry is not positive.
      * @throws std::overflow_error Named half bank bytes cannot be represented.
-     *
-     * No mapped-output redirect is added by this contract: the owner of a
-     * host-mapped FP32 output declares @ref mappedOutputRedirectRequirements
-     * for its exact extent.
      */
     inline WorkspaceRequirements projectionRequirements(size_t rows, size_t columns,
         size_t k, FloatingActivationOperandPrecision operand)

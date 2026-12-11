@@ -1291,22 +1291,14 @@ TEST(Test__WorkspaceMemoryEstimator, CUDAFloatingExpertsIncludeNestedBLASPointer
             EXPECT_NE(contract.find(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS), nullptr);
         }
     }
-    EXPECT_THROW(cuda::floating_gemm_workspace::mappedOutputRedirectRequirements(SIZE_MAX, 512), std::overflow_error);
-    EXPECT_THROW(cuda::floating_gemm_workspace::mappedOutputRedirectRequirements(SIZE_MAX, SIZE_MAX), std::overflow_error);
+
 }
 
-/** @test A host-mapped FP32 projection output is priced at its exact extent, never at the old 8x envelope. */
-TEST(Test__WorkspaceMemoryEstimator, CUDAMappedOutputRedirectIsPricedAtExactExtent)
+/** @test An external mapped CUDA output without an admission declaration is rejected. */
+TEST(Test__WorkspaceMemoryEstimator, CUDAUnpricedMappedOutputIsRejectedDuringDeclaration)
 {
-    const auto none = cuda::floating_gemm_workspace::mappedOutputRedirectRequirements(0, 16384);
-    EXPECT_TRUE(none.buffers.empty());
-    const auto mapped = cuda::floating_gemm_workspace::mappedOutputRedirectRequirements(4096, 16384);
-    ASSERT_EQ(mapped.buffers.size(), 1u);
-    EXPECT_EQ(mapped.buffers.front().name, GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT);
-    // 4096 x 16384 x 4 B, never 8 x that: one mapped projection, one exact extent.
-    EXPECT_EQ(mapped.buffers.front().size_bytes, static_cast<size_t>(4096) * 16384u * sizeof(float));
-    EXPECT_EQ(mapped.buffers.front().alignment, 256u);
-    // The device-owned production contract no longer reserves M x N x 8 x 4.
+    EXPECT_NO_THROW(cuda::floating_gemm_workspace::requireAdmittedProjectionOutput(false));
+    EXPECT_THROW(cuda::floating_gemm_workspace::requireAdmittedProjectionOutput(true), std::invalid_argument);
     const auto direct = cuda::floating_gemm_workspace::projectionRequirements(4096, 16384);
     EXPECT_EQ(direct.find(GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), nullptr);
 }
@@ -3008,6 +3000,17 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProdu
                       kMetadataOnlyWorkspaceBytes);
             EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry),
                       kMetadataOnlyWorkspaceBytes);
+
+            // Force a smaller gate in a geometry-only witness. The production
+            // estimator must now price the largest live plane, not zero and
+            // not the sum of the four plane sizes. PUB's width is unchanged.
+            auto smallerGate = profile;
+            smallerGate.expert_used_count = 1;
+            smallerGate.deepseek_v4->experts_used = 1;
+            constexpr size_t kSmallGateBytes = 4096u * 4096u * sizeof(float);
+            const size_t largestPlane = context == 33024 ? 135266304u : 272760832u;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(smallerGate, geometry),
+                WorkspaceMemoryEstimator::estimate(smallerGate, withoutCountedScratch) + largestPlane - kSmallGateBytes);
         }
 #endif
 }

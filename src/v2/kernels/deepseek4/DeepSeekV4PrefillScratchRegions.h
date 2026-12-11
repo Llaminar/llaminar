@@ -33,12 +33,19 @@
 #include "DeepSeekV4PrefillDecodedKV.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace llaminar2::deepseek4
 {
     inline constexpr const char *kPrefillGateAnchor = MoEWorkspaceBuffers::PREFILL_GATE;
+
+    /** @return Capture identity extended by the actual address bound for a scratch role. */
+    [[nodiscard]] inline std::uint64_t mixPrefillScratchAddress(std::uint64_t signature, const void *address) noexcept
+    {
+        return (signature ^ reinterpret_cast<std::uintptr_t>(address)) * 1099511628211ull;
+    }
 
     /** @return The complete alias set of the chunk-local prefill scratch region. */
     [[nodiscard]] inline std::vector<std::string> prefillLaunchScratchAliases()

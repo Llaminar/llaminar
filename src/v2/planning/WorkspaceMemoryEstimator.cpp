@@ -1847,34 +1847,6 @@ size_t gpuFloatingPointWorkspaceBytes(
     return requirements.total_bytes_with_alignment();
 }
 
-/**
- * @brief Typed CUDA mapped-FP32-output redirect inventory for admission.
- *
- * Every production CUDA floating projection writes an arena-owned device
- * root: BufferArena rejects mapped storage for graph activations
- * (BufferArena.cpp) and the only floating mapped-output consumer contract is
- * @ref cuda::floating_gemm_workspace::mappedOutputRedirectRequirements, which
- * a stage must declare for the exact extent of a genuinely host-mapped FP32
- * GEMM output (DeepSeek-V4's LM head is TurboQuant, its verifier logits are
- * arena OUTPUT roots; LMHeadStage's mapped branch is ROCm-only). Returning
- * zero is therefore not a heuristic: a consumer that binds an unpriced mapped
- * output fails the kernel's declared-buffer check at capture time with the
- * exact required-bytes diagnostic (hard failure, never silent PCIe writes).
- *
- * The historical 8x M x maxN reservation measured 2,147,483,648 B per card at
- * M=4096 (N=16384) for DeepSeek-V4 and is retired here together with the
- * kernel contract.
- */
-size_t cudaMappedFloatingOutputRedirectBytes(
-    const ModelMemoryProfile& profile,
-    const WorkspaceMemoryGeometry& geometry)
-{
-    if (!geometry.device.is_cuda())
-        return 0;
-    (void)profile;
-    return 0;
-}
-
 /** @brief Whether this participant materializes at least one full-attention layer. */
 bool hasFullAttentionLayer(
     const ModelMemoryProfile& profile,
@@ -2638,12 +2610,7 @@ size_t WorkspaceMemoryEstimator::estimate(
         bytes,
         floating_projection_bytes,
         "GPU floating projection requirements");
-    const size_t mapped_floating_output_redirect_bytes =
-        cudaMappedFloatingOutputRedirectBytes(profile, geometry);
-    bytes = checkedAdd(
-        bytes,
-        mapped_floating_output_redirect_bytes,
-        "CUDA mapped FP32 floating-output redirect requirements");
+
 
     size_t hybrid_row_scratch_bytes = 0u;
     if (geometry.device.is_gpu() &&

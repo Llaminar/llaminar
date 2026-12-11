@@ -31,7 +31,6 @@
 #include <exception>
 #include <limits>
 #include <map>
-#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -132,49 +131,6 @@ namespace llaminar2
             const size_t value = std::hash<std::uint64_t>{}(word);
             return seed ^ (value + size_t{0x9e3779b9U} +
                            (seed << 6U) + (seed >> 2U));
-        }
-
-        constexpr size_t kMaximumAliasComponentMembers = 12; ///< Exact clique solver bound.
-
-        /** @return Exact maximum weight of a simultaneous clique over the given members. */
-        size_t maximumSimultaneousCliqueWeight(
-            const std::vector<WorkspaceDescriptor> &descriptors,
-            const std::vector<size_t> &members)
-        {
-            if (members.size() > kMaximumAliasComponentMembers)
-                throw std::invalid_argument(
-                    "Workspace alias component exceeds the exact clique solver limit");
-            const size_t count = members.size();
-            const auto simultaneous = [&](size_t lhs, size_t rhs) {
-                return descriptors[members[lhs]].simultaneousWith(descriptors[members[rhs]].name) ||
-                       descriptors[members[rhs]].simultaneousWith(descriptors[members[lhs]].name);
-            };
-            size_t best = 0;
-            for (size_t mask = 1; mask < (size_t{1} << count); ++mask)
-            {
-                bool clique = true;
-                for (size_t lhs = 0; lhs < count && clique; ++lhs)
-                {
-                    if (!(mask & (size_t{1} << lhs))) continue;
-                    for (size_t rhs = lhs + 1; rhs < count; ++rhs)
-                    {
-                        if (!(mask & (size_t{1} << rhs))) continue;
-                        if (!simultaneous(lhs, rhs)) { clique = false; break; }
-                    }
-                }
-                if (!clique) continue;
-                size_t weight = 0;
-                for (size_t member = 0; member < count; ++member)
-                {
-                    if (!(mask & (size_t{1} << member))) continue;
-                    const auto &descriptor = descriptors[members[member]];
-                    if (descriptor.size_bytes > std::numeric_limits<size_t>::max() - weight)
-                        throw std::overflow_error("Workspace alias component weight overflows");
-                    weight += descriptor.size_bytes;
-                }
-                best = std::max(best, weight);
-            }
-            return best;
         }
     }
 
@@ -604,33 +560,36 @@ namespace llaminar2
             std::vector<size_t>(count, size_t{0}));
         for (const WorkspaceRequirements &participant : participants)
         {
-            std::unordered_map<size_t, size_t> live_extent_by_index;
-            live_extent_by_index.reserve(participant.buffers.size());
+            std::unordered_map<size_t, WorkspaceDescriptor> live_by_index;
+            live_by_index.reserve(participant.buffers.size());
             for (const WorkspaceDescriptor &descriptor : participant.buffers)
             {
                 const size_t index = index_by_name.at(descriptor.name);
-                live_extent_by_index[index] =
-                    std::max(
-                        live_extent_by_index[index],
-                        descriptor.size_bytes);
+                auto [it, inserted] = live_by_index.emplace(index, descriptor);
+                if (!inserted)
+                {
+                    // A duplicate declaration cannot add alias permission to an
+                    // existing live interval. It may add a conflict or extend it.
+                    auto &live = it->second;
+                    live.size_bytes = std::max(live.size_bytes, descriptor.size_bytes);
+                    std::erase_if(live.alias_with, [&](const std::string &name) { return !descriptor.mayAlias(name); });
+                    live.simultaneous_with.insert(live.simultaneous_with.end(),
+                        descriptor.simultaneous_with.begin(), descriptor.simultaneous_with.end());
+                }
             }
 
-            std::vector<std::pair<size_t, size_t>> participant_buffers(
-                live_extent_by_index.begin(),
-                live_extent_by_index.end());
+            std::vector<std::pair<size_t, WorkspaceDescriptor>> participant_buffers(live_by_index.begin(), live_by_index.end());
             for (size_t left = 0; left < participant_buffers.size(); ++left)
             {
                 for (size_t right = left + 1;
                      right < participant_buffers.size();
                      ++right)
                 {
-                    const auto [lhs, lhs_extent] =
-                        participant_buffers[left];
-                    const auto [rhs, rhs_extent] =
-                        participant_buffers[right];
-                    const bool simultaneous =
-                        descriptors[lhs].simultaneousWith(descriptors[rhs].name) ||
-                        descriptors[rhs].simultaneousWith(descriptors[lhs].name);
+                    const auto &[lhs, lhs_live] = participant_buffers[left];
+                    const auto &[rhs, rhs_live] = participant_buffers[right];
+                    const size_t lhs_extent = lhs_live.size_bytes, rhs_extent = rhs_live.size_bytes;
+                    const bool simultaneous = lhs_live.simultaneousWith(rhs_live.name) ||
+                        rhs_live.simultaneousWith(lhs_live.name);
                     if (simultaneous)
                     {
                         coexistent_live_extents[lhs][rhs] =
@@ -644,8 +603,7 @@ namespace llaminar2
                         continue;
                     }
                     const bool aliased =
-                        descriptors[lhs].mayAlias(descriptors[rhs].name) ||
-                        descriptors[rhs].mayAlias(descriptors[lhs].name);
+                        lhs_live.mayAlias(rhs_live.name) || rhs_live.mayAlias(lhs_live.name);
                     if (aliased)
                         continue; // Proven disjoint intervals: bytes may overlap.
                     coexistent_live_extents[lhs][rhs] =
@@ -826,54 +784,6 @@ namespace llaminar2
                         "Serial workspace planner overlapped co-resident names '" +
                         descriptors[lhs].name + "' and '" +
                         descriptors[rhs].name + "'";
-                    plan.placements.clear();
-                    plan.total_bytes = 0;
-                    return plan;
-                }
-            }
-        }
-
-        /*
-         * Alias components are admitted at their exact maximum-clique capacity.
-         * Verify the greedy placement never spilled a component past that
-         * bound; a violation is a declaration or heuristic defect.
-         */
-        {
-            std::vector<size_t> alias_parent(count);
-            std::iota(alias_parent.begin(), alias_parent.end(), size_t{0});
-            const auto alias_find = [&](size_t x) {
-                while (alias_parent[x] != x)
-                {
-                    alias_parent[x] = alias_parent[alias_parent[x]];
-                    x = alias_parent[x];
-                }
-                return x;
-            };
-            for (size_t lhs = 0; lhs < count; ++lhs)
-                for (size_t rhs = lhs + 1; rhs < count; ++rhs)
-                    if (descriptors[lhs].mayAlias(descriptors[rhs].name) ||
-                        descriptors[rhs].mayAlias(descriptors[lhs].name))
-                    {
-                        const size_t a = alias_find(lhs), b = alias_find(rhs);
-                        if (a != b) alias_parent[std::max(a, b)] = std::min(a, b);
-                    }
-            std::unordered_map<size_t, std::vector<size_t>> alias_components;
-            for (size_t member = 0; member < count; ++member)
-                alias_components[alias_find(member)].push_back(member);
-            for (const auto &[root, members] : alias_components)
-            {
-                const size_t capacity = maximumSimultaneousCliqueWeight(descriptors, members);
-                size_t begin = std::numeric_limits<size_t>::max(), end = 0;
-                for (const size_t member : members)
-                {
-                    begin = std::min(begin, offsets[member]);
-                    end = std::max(end, offsets[member] + descriptors[member].size_bytes);
-                }
-                if (begin != std::numeric_limits<size_t>::max() && end - begin > capacity)
-                {
-                    plan.error =
-                        "Serial workspace alias component for '" +
-                        descriptors[root].name + "' exceeds its admitted capacity";
                     plan.placements.clear();
                     plan.total_bytes = 0;
                     return plan;
@@ -1358,17 +1268,16 @@ namespace llaminar2
             return lhs.name < rhs.name;
         };
         std::sort(occupied.begin(), occupied.end(), intervalOrder);
-        for (size_t i = 1; i < occupied.size(); ++i)
-        {
-            if (occupied[i].begin >= occupied[i - 1].end)
-                continue;
-            if (mayOverlap(occupied[i - 1].name, occupied[i].name))
-                continue; // Declared launch-scratch alias region (rule 15).
-            LOG_ERROR("[DeviceWorkspaceManager] Serial graph participant requests previously published aliases '"
-                      << occupied[i - 1].name << "' and '" << occupied[i].name
-                      << "' whose primary-block lifetimes overlap; the graph-family declaration is invalid");
-            return false;
-        }
+        for (size_t i = 0; i < occupied.size(); ++i)
+            for (size_t j = i + 1; j < occupied.size() && occupied[j].begin < occupied[i].end; ++j)
+            {
+                if (mayOverlap(occupied[i].name, occupied[j].name))
+                    continue; // Declared launch-scratch alias region (rule 15).
+                LOG_ERROR("[DeviceWorkspaceManager] Serial graph participant requests previously published aliases '"
+                          << occupied[i].name << "' and '" << occupied[j].name
+                          << "' whose primary-block lifetimes overlap; the graph-family declaration is invalid");
+                return false;
+            }
 
         /*
          * Largest-first placement reduces fragmentation for model-sized state
