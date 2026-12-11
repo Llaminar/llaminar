@@ -23,6 +23,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrefillDecodedKVWorkspace.h"
@@ -239,12 +240,18 @@ MoEWorkspaceBuffers::CUDARouterGateCache plannedCUDARouterGateCache(
  * @param geometry Direct graph rows and any retained compact expert endpoint.
  * @return Aligned stable-name workspace requirement, without duplicate shared buffers.
  */
-size_t exactMoEWorkspaceBytes(
+/**
+ * @return Complete MoE graph-family workspace requirements for one device.
+ *
+ * Shared by the byte quote and the region-aware DeepSeek-V4 launch-scratch
+ * overlay so the MoE gate anchor and the chunk-local planes are priced once.
+ */
+WorkspaceRequirements exactMoEWorkspaceRequirements(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
     if (profile.expert_count == 0)
-        return 0;
+        return {};
 
     if (profile.expert_count < 0 ||
         profile.expert_used_count <= 0 ||
@@ -305,7 +312,14 @@ size_t exactMoEWorkspaceBytes(
             : MoEWorkspaceBuffers::rocmMoE(compact_rows, profile.d_model,
                 profile.expert_feed_forward_length, profile.expert_count, 1, geometry.gate_up_publication, geometry.down_publication));
     }
-    return requirements.total_bytes_with_alignment();
+    return requirements;
+}
+
+size_t exactMoEWorkspaceBytes(
+    const ModelMemoryProfile& profile,
+    const WorkspaceMemoryGeometry& geometry)
+{
+    return exactMoEWorkspaceRequirements(profile, geometry).total_bytes_with_alignment();
 }
 
 /** @brief Add two byte counts while rejecting an unrepresentable plan. */
@@ -2475,7 +2489,16 @@ size_t WorkspaceMemoryEstimator::estimate(
         dense_baseline_bytes, exact_quantized_gemm_bytes);
     bytes = checkedAdd(bytes, metadataCUDAQFNResidualWorkspaceBytes(profile, geometry, schema),
         "metadata-only CUDA QFN residual activation requirements");
+    bool moe_already_quoted_region_aware = false;
 #ifdef HAVE_CUDA
+    // One typed launch-scratch region collects every chunk-local prefill plane
+    // below; the region-aware total overlays them on the existing MoE gate
+    // anchor (rule 15, proven disjoint [write,last-read] intervals, one stream).
+    WorkspaceRequirements dsv4_launch_scratch;
+    const auto dsv4AliasedPlane = [](WorkspaceDescriptor descriptor) {
+        descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
+        return descriptor;
+    };
     if (deepseek4::kDeepSeekV4HopperSplitCompiled && profile.deepseek_v4 && geometry.device.is_cuda() &&
         geometry.total_shards > 1 && geometry.resident_graph_rows > 0 && geometry.first_layer <= geometry.last_layer)
     {
@@ -2500,14 +2523,14 @@ size_t WorkspaceMemoryEstimator::estimate(
                 checkedWorkspaceDimension(rows, "DeepSeek-V4 Wo rows"), local.group_count,
                 checkedWorkspaceDimension(groupWidth, "DeepSeek-V4 wo_a K"),
                 checkedWorkspaceDimension(fullWidth, "DeepSeek-V4 wo_b K"));
-            WorkspaceRequirements peak;
-            peak.buffers.push_back({deepseek4::kPrefillOutputSplitBank, split, deepseek4::kSplitOutputAlignment, true});
+            dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillOutputSplitBank, split,
+                deepseek4::kSplitOutputAlignment, true}));
             // Only the router's normalized-hidden plane is new; shared Down
             // continues with the original workspace and arithmetic.
             const auto post = deepseek4::countedPrefillPostRoundedBytes(
                 checkedWorkspaceDimension(rows, "DeepSeek-V4 post rows"), m.hidden);
-            peak.buffers.push_back({deepseek4::kPrefillPostRoundedBank, post,
-                deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly});
+            dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillPostRoundedBank, post,
+                deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));
             const auto denseIngress = [&] {
                 if (!geometry.runtime_device_policy_available) return true;
                 const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
@@ -2523,10 +2546,9 @@ size_t WorkspaceMemoryEstimator::estimate(
                     checkedWorkspaceDimension(rows, "DeepSeek-V4 ingress rows"),
                     checkedWorkspaceDimension(trunk, "DeepSeek-V4 ingress trunk K"), m.hidden, m.q_rank,
                     checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"));
-                peak.buffers.push_back({deepseek4::kPrefillIngressSplitBank, ingress.bytes(),
-                    deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly});
+                dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillIngressSplitBank, ingress.bytes(),
+                    deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));
             }
-            bytes = checkedAdd(bytes, peak.total_bytes_with_alignment(), "DeepSeek-V4 split activation workspace");
         }
         const auto &m = *profile.deepseek_v4;
         // Dense CUDA TP owns a full-depth layer roster. One required bank
@@ -2542,23 +2564,44 @@ size_t WorkspaceMemoryEstimator::estimate(
                 const auto rows = checkedMultiply(geometry.batch_size, geometry.resident_graph_rows, "DeepSeek-V4 decoded KV chunk rows");
                 const deepseek4::PrefillDecodedKVLayout layout(m.head_dim, pool, m.window,
                     checkedWorkspaceDimension(rows, "DeepSeek-V4 decoded KV chunk rows"));
-                WorkspaceRequirements peak;
-                peak.buffers.push_back(deepseek4::prefillDecodedKVDescriptor(layout));
-                bytes = checkedAdd(bytes, peak.total_bytes_with_alignment(), "DeepSeek-V4 decoded KV workspace");
+                dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane(deepseek4::prefillDecodedKVDescriptor(layout)));
             }
         }
+    }
+    if (!dsv4_launch_scratch.buffers.empty())
+    {
+        // Merge the region into the admitted MoE envelope so the gate anchor
+        // is priced once; the four planes cost only the incremental capacity
+        // above the already-quoted MoE blob.
+        WorkspaceRequirements combined = exactMoEWorkspaceRequirements(profile, geometry);
+        for (auto &descriptor : combined.buffers)
+            if (descriptor.name == deepseek4::kPrefillGateAnchor)
+                descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
+        combined.merge(dsv4_launch_scratch);
+        const size_t combined_bytes = combined.total_bytes_with_alignment();
+        const size_t moe_bytes = geometry.device.is_gpu()
+            ? exactMoEWorkspaceBytes(profile, geometry)
+            : 0u;
+        if (combined_bytes < moe_bytes)
+            throw std::logic_error("DeepSeek-V4 launch-scratch overlay shrank below its MoE envelope");
+        bytes = checkedAdd(bytes, combined_bytes - moe_bytes,
+            "DeepSeek-V4 launch-scratch overlay (region-aware MoE gate anchor)");
+        moe_already_quoted_region_aware = true;
     }
 #endif
     bytes = checkedAdd(bytes, exactCPUProjectionWorkspaceBytes(profile, geometry, schema),
         "CPU invocation-owned projection requirements");
 
-    const size_t moe_bytes = geometry.device.is_gpu()
-        ? exactMoEWorkspaceBytes(profile, geometry)
-        : 0u;
-    bytes = checkedAdd(
-        bytes,
-        moe_bytes,
-        "MoE graph-family requirements");
+    const size_t moe_bytes = moe_already_quoted_region_aware
+        ? 0u
+        : (geometry.device.is_gpu()
+            ? exactMoEWorkspaceBytes(profile, geometry)
+            : 0u);
+    if (moe_bytes)
+        bytes = checkedAdd(
+            bytes,
+            moe_bytes,
+            "MoE graph-family requirements");
 
     size_t gdn_handoff_bytes = 0u;
     if (geometry.gdn_live_state_handoff)

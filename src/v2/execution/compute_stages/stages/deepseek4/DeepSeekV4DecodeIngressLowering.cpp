@@ -21,6 +21,7 @@
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #include "utils/PerfStatsCollector.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
@@ -100,7 +101,10 @@ namespace
     /** @brief The named PMA quote is prefill-only; every layer overlays the same physical capacity. */
     WorkspaceDescriptor ingressSplitBank(std::size_t bytes)
     {
-        return {kPrefillIngressSplitBank, bytes, kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
+        WorkspaceDescriptor descriptor{kPrefillIngressSplitBank, bytes, kIngressSplitAlignment, true,
+            WorkspaceExecutionRegime::PrefillOnly};
+        descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
+        return descriptor;
     }
 
     /** @brief Declaration graphs cannot manufacture a live row pointer or record a work node. */
@@ -454,6 +458,9 @@ namespace
                 {
                     mix(0x44535634494e0003ull); // Immutable Hopper ingress work/descriptor family.
                     mix(bytes);
+                    // Workspace layout identity: an aliased split bank changes its
+                    // physical offset with the family plan (rule 13).
+                    if (split_) mix(reinterpret_cast<std::uintptr_t>(split_->data()));
                 }
                 if (p->denseGrid) mix(p->denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Ingress));
             }

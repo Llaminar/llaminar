@@ -3,12 +3,16 @@
 #pragma once
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 
 namespace llaminar2::deepseek4
 {
     /** @brief The capture bank is scratch overlaid over serial layers, never persisted across chunks. */
     inline WorkspaceDescriptor prefillDecodedKVDescriptor(const PrefillDecodedKVLayout &layout)
     {
-        return {kPrefillDecodedKVBank, layout.bytes(), kDecodedKVAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
+        WorkspaceDescriptor descriptor{kPrefillDecodedKVBank, layout.bytes(), kDecodedKVAlignment, true,
+            WorkspaceExecutionRegime::PrefillOnly};
+        descriptor.alias_with = prefillLaunchScratchAliases();
+        return descriptor;
     }
 }

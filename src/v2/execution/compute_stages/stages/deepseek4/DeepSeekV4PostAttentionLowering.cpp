@@ -16,6 +16,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PostAttentionCut.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
@@ -182,7 +183,10 @@ namespace
     /** @return The two ordered projections' participant-local prefill bank. */
     WorkspaceDescriptor countedOutputSplitBank(std::size_t bytes)
     {
-        return {kPrefillOutputSplitBank, bytes, kSplitOutputAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
+        WorkspaceDescriptor descriptor{kPrefillOutputSplitBank, bytes, kSplitOutputAlignment, true,
+            WorkspaceExecutionRegime::PrefillOnly};
+        descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
+        return descriptor;
     }
 
     /** @return The ordinary local-TP arithmetic selected for both declaration and capture. */
@@ -197,8 +201,10 @@ namespace
     WorkspaceDescriptor countedRoundedPostBank(int rows, int hidden)
     {
         requirePost(rows > 0 && hidden > 0, "DeepSeek-V4 rounded router requires positive geometry");
-        return {kPrefillPostRoundedBank, countedPrefillPostRoundedBytes(rows, hidden),
+        WorkspaceDescriptor descriptor{kPrefillPostRoundedBank, countedPrefillPostRoundedBytes(rows, hidden),
             kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
+        descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
+        return descriptor;
     }
 
     /** @brief Byte quote only: declaration graphs cannot manufacture a live row owner. */
@@ -450,7 +456,14 @@ namespace
             if (program_) verify(recordingStream_);
             auto h = (signature_ ^ reinterpret_cast<std::uintptr_t>(extent().liveRows)) * 1099511628211ull;
             if (const auto bytes = splitBankBytes())
+            {
                 h = ((h ^ 0x44535634574f0003ull) * 1099511628211ull ^ bytes) * 1099511628211ull;
+                // Workspace layout identity: an aliased split bank changes its
+                // physical offset with the family plan (rule 13).
+                for (const auto &lease : workLeases_)
+                    if (lease.name && std::string(lease.name) == kPrefillOutputSplitBank)
+                        h = (h ^ reinterpret_cast<std::uintptr_t>(lease.lease ? lease.lease->data() : nullptr)) * 1099511628211ull;
+            }
             if (const auto *p = prefill(); p && p->denseGrid)
                 h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Projection)) * 1099511628211ull;
             return h;

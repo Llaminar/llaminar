@@ -42,6 +42,8 @@
 #include "../../utils/CPUExecutionTestGeometry.h"
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
@@ -2962,4 +2964,59 @@ TEST(Test__WorkspaceMemoryEstimator, RoPEWorkspacePricesCPUAngleRowsAndGPUPublic
 
     profile.tensors.front().name = "blk.0.ssm_out.weight";
     EXPECT_EQ(WorkspaceMemoryEstimator::ropeWorkspaceBytes(profile, cpu), 0u);
+}
+
+/** @test The DSV4 counted-prefill launch-scratch region overlays the MoE gate at C=1M. */
+TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4LaunchScratchOverlaysPlanesOnMoEGate)
+{
+    using namespace llaminar2::deepseek4;
+    // M=4096, TP2, one ordinary sequence. Same stable MoE names as production.
+    const auto moe = MoEWorkspaceBuffers::cudaMoE(4096, 4096, 2048, 256, 6);
+    const auto *gate = moe.find(MoEWorkspaceBuffers::PREFILL_GATE);
+    ASSERT_NE(gate, nullptr);
+    EXPECT_EQ(gate->size_bytes, 402653184u)
+        << "FP32 gate anchor must be rows x topK x hidden x 4 = 4096 x 6 x 4096 x 4";
+
+    const auto plane = [](const char *name, size_t bytes,
+                          WorkspaceExecutionRegime regime = WorkspaceExecutionRegime::PrefillOnly) {
+        WorkspaceDescriptor descriptor{name, bytes, 256, true, regime};
+        descriptor.alias_with = prefillLaunchScratchAliases();
+        return descriptor;
+    };
+    const size_t ingress = prefillIngressSplitLayout(4096, 4 * 4096u, 4096, 512, (2u + 4u) * 4u).bytes();
+    const size_t wo = prefillOutputSplitBytes(4096, 4, 8 * 512u, 4 * 1024u);
+    const size_t rounded = countedPrefillPostRoundedBytes(4096, 4096);
+    const size_t decoded = PrefillDecodedKVLayout(512, (1048576u + 3u) / 4u, 128, 4096).bytes();
+
+    WorkspaceRequirements combined = moe;
+    for (auto &buffer : combined.buffers)
+        if (buffer.name == std::string(kPrefillGateAnchor))
+            buffer.alias_with = prefillLaunchScratchAliases();
+    combined.merge(WorkspaceRequirements{
+        .buffers = {plane(kPrefillIngressSplitBank, ingress), plane(kPrefillDecodedKVBank, decoded),
+                    plane(kPrefillOutputSplitBank, wo), plane(kPrefillPostRoundedBank, rounded)}});
+
+    // The current pre-overlay bill charges the MoE envelope plus the sum of the
+    // four planes; the region-aware bill prices the gate interval once.
+    const size_t four_planes = ingress + wo + rounded + decoded;
+    ASSERT_EQ(four_planes, 575799296u)
+        << "135,266,304 + 134,217,728 + 33,554,432 + 272,760,832";
+    const size_t before = moe.total_bytes_with_alignment() + four_planes;
+    const size_t after = combined.total_bytes_with_alignment();
+    EXPECT_EQ(after, moe.total_bytes_with_alignment())
+        << "All four chunk-local planes must fit inside the already-paid gate anchor";
+    EXPECT_EQ(before - after, 575799296u)
+        << "ds-10/d55 serial phase overlay saving at C=1,048,576, M=4096";
+
+    // Smaller context: decoded shrinks but the overlay still costs zero marginal bytes.
+    const size_t decoded_small = PrefillDecodedKVLayout(512, (33024u + 3u) / 4u, 128, 4096).bytes();
+    WorkspaceRequirements small = moe;
+    for (auto &buffer : small.buffers)
+        if (buffer.name == std::string(kPrefillGateAnchor))
+            buffer.alias_with = prefillLaunchScratchAliases();
+    small.merge(WorkspaceRequirements{.buffers = {plane(kPrefillIngressSplitBank, ingress),
+        plane(kPrefillDecodedKVBank, decoded_small), plane(kPrefillOutputSplitBank, wo),
+        plane(kPrefillPostRoundedBank, rounded)}});
+    EXPECT_EQ(small.total_bytes_with_alignment(), moe.total_bytes_with_alignment())
+        << "At C=33,024 the decoded bank (12,779,520 B) also overlays the gate anchor";
 }

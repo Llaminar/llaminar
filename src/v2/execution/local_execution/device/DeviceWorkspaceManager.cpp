@@ -31,6 +31,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -131,6 +132,49 @@ namespace llaminar2
             const size_t value = std::hash<std::uint64_t>{}(word);
             return seed ^ (value + size_t{0x9e3779b9U} +
                            (seed << 6U) + (seed >> 2U));
+        }
+
+        constexpr size_t kMaximumAliasComponentMembers = 12; ///< Exact clique solver bound.
+
+        /** @return Exact maximum weight of a simultaneous clique over the given members. */
+        size_t maximumSimultaneousCliqueWeight(
+            const std::vector<WorkspaceDescriptor> &descriptors,
+            const std::vector<size_t> &members)
+        {
+            if (members.size() > kMaximumAliasComponentMembers)
+                throw std::invalid_argument(
+                    "Workspace alias component exceeds the exact clique solver limit");
+            const size_t count = members.size();
+            const auto simultaneous = [&](size_t lhs, size_t rhs) {
+                return descriptors[members[lhs]].simultaneousWith(descriptors[members[rhs]].name) ||
+                       descriptors[members[rhs]].simultaneousWith(descriptors[members[lhs]].name);
+            };
+            size_t best = 0;
+            for (size_t mask = 1; mask < (size_t{1} << count); ++mask)
+            {
+                bool clique = true;
+                for (size_t lhs = 0; lhs < count && clique; ++lhs)
+                {
+                    if (!(mask & (size_t{1} << lhs))) continue;
+                    for (size_t rhs = lhs + 1; rhs < count; ++rhs)
+                    {
+                        if (!(mask & (size_t{1} << rhs))) continue;
+                        if (!simultaneous(lhs, rhs)) { clique = false; break; }
+                    }
+                }
+                if (!clique) continue;
+                size_t weight = 0;
+                for (size_t member = 0; member < count; ++member)
+                {
+                    if (!(mask & (size_t{1} << member))) continue;
+                    const auto &descriptor = descriptors[members[member]];
+                    if (descriptor.size_bytes > std::numeric_limits<size_t>::max() - weight)
+                        throw std::overflow_error("Workspace alias component weight overflows");
+                    weight += descriptor.size_bytes;
+                }
+                best = std::max(best, weight);
+            }
+            return best;
         }
     }
 
@@ -296,6 +340,15 @@ namespace llaminar2
             LOG_WARN("[DeviceWorkspaceManager] Already allocated, call release() first");
             return false;
         }
+
+        // Typed alias regions are placed by the serial-family planner only; the
+        // exclusive single-participant path has no interval-conflict view and
+        // must not silently under-price an alias component.
+        for (const WorkspaceDescriptor &descriptor : requirements.buffers)
+            if (!descriptor.alias_with.empty() || !descriptor.simultaneous_with.empty())
+                throw std::logic_error(
+                    "Workspace alias regions require serial-family planning: '" +
+                    descriptor.name + "'");
 
         if (minimum_primary_block_bytes > budget_bytes_)
         {
@@ -500,12 +553,46 @@ namespace llaminar2
         }
 
         /*
+         * A typed simultaneity declaration is part of the workspace ABI:
+         * both sides must name one another. Alias targets may be absent when
+         * the family genuinely lacks the referenced plane (a different
+         * architecture/policy selected only part of the region); the accounting
+         * treats a missing target as a no-op edge.
+         */
+        for (const WorkspaceDescriptor &descriptor : descriptors)
+        {
+            for (const std::string &other : descriptor.simultaneous_with)
+            {
+                const auto found = index_by_name.find(other);
+                if (found == index_by_name.end())
+                {
+                    plan.error =
+                        "Serial workspace simultaneous target '" + other +
+                        "' of '" + descriptor.name + "' is not a family member";
+                    return plan;
+                }
+                if (!descriptors[found->second].simultaneousWith(descriptor.name))
+                {
+                    plan.error =
+                        "Serial workspace simultaneity must be symmetric for '" +
+                        descriptor.name + "'/'" + other + "'";
+                    return plan;
+                }
+            }
+        }
+
+        /*
          * Each participant is a clique in the interval-conflict graph, but a
          * shared name may expose a larger family capacity than one participant
          * actually touches. Record directional live extents for each co-resident
          * pair: [A][B] is the largest prefix of A used by any participant that
          * also contains B. This lets a compact-only arena reuse the unused tail
          * of a large prefill buffer without lying about A's published capacity.
+         *
+         * A typed alias pair that is not simultaneous is treated like two
+         * event-separated participants: the pair's extents are NOT recorded, so
+         * the planner may share bytes between the two names (rule 15, proven
+         * non-concurrency).
          *
          * A dense size matrix is intentional: production families have
          * hundreds, not millions, of names, and the representation remains
@@ -541,6 +628,26 @@ namespace llaminar2
                         participant_buffers[left];
                     const auto [rhs, rhs_extent] =
                         participant_buffers[right];
+                    const bool simultaneous =
+                        descriptors[lhs].simultaneousWith(descriptors[rhs].name) ||
+                        descriptors[rhs].simultaneousWith(descriptors[lhs].name);
+                    if (simultaneous)
+                    {
+                        coexistent_live_extents[lhs][rhs] =
+                            std::max(
+                                coexistent_live_extents[lhs][rhs],
+                                lhs_extent);
+                        coexistent_live_extents[rhs][lhs] =
+                            std::max(
+                                coexistent_live_extents[rhs][lhs],
+                                rhs_extent);
+                        continue;
+                    }
+                    const bool aliased =
+                        descriptors[lhs].mayAlias(descriptors[rhs].name) ||
+                        descriptors[rhs].mayAlias(descriptors[lhs].name);
+                    if (aliased)
+                        continue; // Proven disjoint intervals: bytes may overlap.
                     coexistent_live_extents[lhs][rhs] =
                         std::max(
                             coexistent_live_extents[lhs][rhs],
@@ -719,6 +826,54 @@ namespace llaminar2
                         "Serial workspace planner overlapped co-resident names '" +
                         descriptors[lhs].name + "' and '" +
                         descriptors[rhs].name + "'";
+                    plan.placements.clear();
+                    plan.total_bytes = 0;
+                    return plan;
+                }
+            }
+        }
+
+        /*
+         * Alias components are admitted at their exact maximum-clique capacity.
+         * Verify the greedy placement never spilled a component past that
+         * bound; a violation is a declaration or heuristic defect.
+         */
+        {
+            std::vector<size_t> alias_parent(count);
+            std::iota(alias_parent.begin(), alias_parent.end(), size_t{0});
+            const auto alias_find = [&](size_t x) {
+                while (alias_parent[x] != x)
+                {
+                    alias_parent[x] = alias_parent[alias_parent[x]];
+                    x = alias_parent[x];
+                }
+                return x;
+            };
+            for (size_t lhs = 0; lhs < count; ++lhs)
+                for (size_t rhs = lhs + 1; rhs < count; ++rhs)
+                    if (descriptors[lhs].mayAlias(descriptors[rhs].name) ||
+                        descriptors[rhs].mayAlias(descriptors[lhs].name))
+                    {
+                        const size_t a = alias_find(lhs), b = alias_find(rhs);
+                        if (a != b) alias_parent[std::max(a, b)] = std::min(a, b);
+                    }
+            std::unordered_map<size_t, std::vector<size_t>> alias_components;
+            for (size_t member = 0; member < count; ++member)
+                alias_components[alias_find(member)].push_back(member);
+            for (const auto &[root, members] : alias_components)
+            {
+                const size_t capacity = maximumSimultaneousCliqueWeight(descriptors, members);
+                size_t begin = std::numeric_limits<size_t>::max(), end = 0;
+                for (const size_t member : members)
+                {
+                    begin = std::min(begin, offsets[member]);
+                    end = std::max(end, offsets[member] + descriptors[member].size_bytes);
+                }
+                if (begin != std::numeric_limits<size_t>::max() && end - begin > capacity)
+                {
+                    plan.error =
+                        "Serial workspace alias component for '" +
+                        descriptors[root].name + "' exceeds its admitted capacity";
                     plan.placements.clear();
                     plan.total_bytes = 0;
                     return plan;
@@ -1139,6 +1294,25 @@ namespace llaminar2
         occupied.reserve(requirements.buffers.size());
         missing.reserve(requirements.buffers.size());
 
+        // Typed launch-scratch alias region: overlapping published intervals are
+        // legal only for a declared non-simultaneous alias pair (same rule as
+        // planSerialFamily). Any other overlap remains a declaration defect.
+        std::unordered_map<std::string, const WorkspaceDescriptor *>
+            descriptors_by_name;
+        for (const WorkspaceDescriptor &descriptor : requirements.buffers)
+            descriptors_by_name.emplace(descriptor.name, &descriptor);
+        const auto mayOverlap = [&](const std::string &lhs, const std::string &rhs) {
+            const auto lhs_it = descriptors_by_name.find(lhs);
+            const auto rhs_it = descriptors_by_name.find(rhs);
+            if (lhs_it == descriptors_by_name.end() || rhs_it == descriptors_by_name.end())
+                return false;
+            const auto *left = lhs_it->second;
+            const auto *right = rhs_it->second;
+            if (left->simultaneousWith(right->name) || right->simultaneousWith(left->name))
+                return false;
+            return left->mayAlias(right->name) || right->mayAlias(left->name);
+        };
+
         for (const WorkspaceDescriptor &descriptor : requirements.buffers)
         {
             const auto existing = buffers_.find(descriptor.name);
@@ -1186,13 +1360,14 @@ namespace llaminar2
         std::sort(occupied.begin(), occupied.end(), intervalOrder);
         for (size_t i = 1; i < occupied.size(); ++i)
         {
-            if (occupied[i].begin < occupied[i - 1].end)
-            {
-                LOG_ERROR("[DeviceWorkspaceManager] Serial graph participant requests previously published aliases '"
-                          << occupied[i - 1].name << "' and '" << occupied[i].name
-                          << "' whose primary-block lifetimes overlap; the graph-family declaration is invalid");
-                return false;
-            }
+            if (occupied[i].begin >= occupied[i - 1].end)
+                continue;
+            if (mayOverlap(occupied[i - 1].name, occupied[i].name))
+                continue; // Declared launch-scratch alias region (rule 15).
+            LOG_ERROR("[DeviceWorkspaceManager] Serial graph participant requests previously published aliases '"
+                      << occupied[i - 1].name << "' and '" << occupied[i].name
+                      << "' whose primary-block lifetimes overlap; the graph-family declaration is invalid");
+            return false;
         }
 
         /*

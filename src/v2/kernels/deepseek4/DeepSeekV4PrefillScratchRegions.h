@@ -1,0 +1,49 @@
+/**
+ * @file DeepSeekV4PrefillScratchRegions.h
+ * @brief Typed workspace-alias region shared by the chunk-local DeepSeek-V4 prefill planes.
+ *
+ * Every member of this region is a participant-local prefill scratch plane
+ * whose [first write, last read] interval lies inside exactly one captured
+ * node of the strictly serial per-layer chain (d51/SEPARATE-LAUNCHES.md order,
+ * one exact non-null capture stream per card):
+ *   - `dsv4_prefill_ingress_split_bf16`      counted ingress node
+ *   - `dsv4.prefill.decoded_kv`              counted attention node
+ *   - `dsv4_prefill_output_split_bf16`       counted Wo node
+ *   - `dsv4_prefill_post_rounded_bf16`       counted post node (router segment)
+ * The canonical FP32 `moe_prefill_gate` is LIVE in the counted post as the
+ * FP32 compact-Down operand and is read by the final fold
+ * (MoEIntermediateShardPipeline.cpp:365-377, CUDAMoEKernelExecution.cpp:77,82,
+ * Program.cuh:151) — its interval starts in the grouped phases, strictly after
+ * the cooperative grid.sync() that retires the router scratch
+ * (Prefix.cuh:126), so every plane above ends before the gate becomes live.
+ * Decode and verifier participants run after the prefill family on the same
+ * event-ordered stream, so this region never overlaps live bytes.
+ *
+ * A member that is live at the same time as another member (ds-5's
+ * grouped-BF16 activation is simultaneous-with middle, and middle is
+ * simultaneous-with the gate because the Down phase reads middle while the
+ * compact-Down/gate is written) declares that pair via `simultaneous_with`
+ * instead of aliasing it. For ds-5's routed pair this raises the region
+ * capacity to gate (402,653,184) + middle (50,331,648) = 452,984,832 B.
+ */
+#pragma once
+#include "DeepSeekV4PrefillIngressWorkspace.h"
+#include "DeepSeekV4PrefillOutputWorkspace.h"
+#include "DeepSeekV4PrefillPostWorkspace.h"
+#include "DeepSeekV4PrefillDecodedKV.h"
+#include "execution/moe/MoEWorkspaceRequirements.h"
+
+#include <string>
+#include <vector>
+
+namespace llaminar2::deepseek4
+{
+    inline constexpr const char *kPrefillGateAnchor = MoEWorkspaceBuffers::PREFILL_GATE;
+
+    /** @return The complete alias set of the chunk-local prefill scratch region. */
+    [[nodiscard]] inline std::vector<std::string> prefillLaunchScratchAliases()
+    {
+        return {kPrefillGateAnchor, kPrefillIngressSplitBank, kPrefillOutputSplitBank,
+                kPrefillPostRoundedBank, kPrefillDecodedKVBank};
+    }
+}
