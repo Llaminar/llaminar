@@ -26,6 +26,7 @@
  */
 
 #include "app/modes/ServerMode.h"
+#include "planning/PhysicalMemoryAuthority.h"
 #include "app/modes/ServerRankMembership.h"
 #include "app/modes/ServerExecutionEvidence.h"
 #include "app/modes/ChatCompletionHandler.h"
@@ -507,7 +508,8 @@ namespace llaminar2
     }
 
     nlohmann::json serverRuntimeDescription(const RankExecutionPlan &plan,
-                                            const OrchestrationConfig &config, int world_size)
+                                            const OrchestrationConfig &config, int world_size,
+                                            const PhysicalMemoryPlan *memory)
     {
         const auto participants = serverExecutionParticipants(plan, config, world_size);
         const auto policy = serverExecutionPolicyTags(plan, config);
@@ -524,6 +526,20 @@ namespace llaminar2
                 {"devices", std::move(members)}, {"backend", collectiveBackendTypeToString(domain.backend)}});
         }
         const auto &runtime = plan.runtime;
+        json admission = nullptr;
+        if (memory)
+        {
+            json resources = json::array();
+            for (const auto &bom : memory->resources())
+            {
+                const auto &resource = bom.resource();
+                resources.push_back({{"rank", resource.world_rank}, {"device", resource.device.toString()},
+                    {"incremental_bytes", bom.incrementalBytes()},
+                    {"available_bytes", resource.admission_available_bytes}});
+            }
+            admission = {{"resources", std::move(resources)}};
+        }
+        const auto &schedule = runtime.overlay_prefill_schedule;
         return {
             {"topology", {{"source", "resolved_execution_plan"}, {"scope", "serving_rank"},
                 {"rank", plan.rank}, {"world_size", world_size},
@@ -532,6 +548,9 @@ namespace llaminar2
                 {"global_tp_domain_size", plan.global_tp_domain_size},
                 {"expert_overlay", policy.at("expert_overlay") == "true"}}},
             {"configuration", {{"context_tokens", config.max_seq_len},
+                {"prefill", {{"resident_rows", runtime.resident_graph_rows},
+                    {"segment_rows", schedule.enabled() ? schedule.graph_row_capacity : runtime.resident_graph_rows}}},
+                {"memory_admission", std::move(admission)},
                 {"mtp", {{"enabled", runtime.mtp.enabled},
                     {"verify_mode", mtpVerifyModeToString(runtime.mtp.verify_mode)},
                     {"depth_policy", mtpDepthPolicyModeToString(runtime.mtp.depth_policy.mode)},
@@ -770,8 +789,11 @@ namespace llaminar2
             if (runner->executionPlan().runtime.prefix_cache.enabled &&
                 runner->executionPlan().runtime.prefix_cache.disk_budget_bytes != 0)
                 process_options.filesystems.push_back(runner->executionPlan().runtime.prefix_cache.disk_dir);
-            registerRuntimeStatsEndpoint(svr, handler, inference_executor, model_name,
-                serverRuntimeDescription(runner->executionPlan(), runner->config(), mpi_ctx->world_size()),
+            const auto memory = runner->physicalMemoryAuthority();
+            const auto admission = memory ? memory->admission() : nullptr;
+            const auto description = serverRuntimeDescription(runner->executionPlan(), runner->config(),
+                mpi_ctx->world_size(), admission ? &admission->plan() : nullptr);
+            registerRuntimeStatsEndpoint(svr, handler, inference_executor, model_name, description,
                 [&request_log_state](const httplib::Request &req, const httplib::Response &res) {
                     logServedRequest(req, res, request_log_state);
                 }, std::make_shared<HttpProcessStats>(std::move(process_options)));
@@ -816,6 +838,10 @@ namespace llaminar2
                 return 1;
             }
 
+            const auto &configuration = description.at("configuration");
+            LOG_INFO("[ServerReady] context_tokens=" << configuration.at("context_tokens")
+                << " prefill=" << configuration.at("prefill").dump()
+                << " memory_admission=" << configuration.at("memory_admission").dump());
             LOG_INFO("Llaminar is ready and serving on " << serve_endpoint);
 
             // Report RSS at server-ready point (after arena + KV cache init)

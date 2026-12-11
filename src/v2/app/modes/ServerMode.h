@@ -30,6 +30,7 @@ namespace llaminar2
     class ChatCompletionHandler;
     class SerializedInferenceExecutor;
     struct RankExecutionPlan;
+    class PhysicalMemoryPlan;
     struct OrchestrationConfig;
 
     /** @brief Optional access-log observer; the stats owner always counts responses first. */
@@ -42,10 +43,12 @@ namespace llaminar2
      * @param plan Runner-owned resolved rank execution plan.
      * @param config Runner-owned resolved orchestration configuration.
      * @param world_size Exact execution communicator size.
-     * @return Immutable topology/policy metadata, explicitly scoped for multi-rank plans.
+     * @param memory Admitted PMA plan, if available to the runner.
+     * @return Immutable topology, installed geometry and physical-memory bill.
      */
     nlohmann::json serverRuntimeDescription(const RankExecutionPlan &plan,
-                                            const OrchestrationConfig &config, int world_size);
+                                            const OrchestrationConfig &config, int world_size,
+                                            const PhysicalMemoryPlan *memory = nullptr);
 
     /**
      * @brief Install the production chat route, including bounded admission and SSE publication.

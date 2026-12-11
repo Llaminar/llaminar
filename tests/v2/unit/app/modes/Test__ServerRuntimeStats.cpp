@@ -8,6 +8,7 @@
  * response, and every observation rejects live probes and mutable state reads.
  */
 #include "app/modes/ServerMode.h"
+#include "planning/PhysicalMemoryAuthority.h"
 #include "app/modes/ChatCompletionHandler.h"
 #include "app/modes/SerializedInferenceExecutor.h"
 #include "mocks/MockOrchestrationRunner.h"
@@ -399,6 +400,34 @@ TEST(ServerRuntimeDescription, ResolvedTPAndCachePolicy)
     EXPECT_EQ(description["configuration"]["prefix_cache"]["disk_budget_bytes"], 32ULL << 30);
 }
 
+
+/** @brief READY describes the installed segment and exact typed PMA per-device bill. */
+TEST(ServerRuntimeDescription, InstalledPrefillGeometryAndPlannerBill)
+{
+    RankExecutionPlan plan;
+    plan.primary_device = GlobalDeviceAddress::cuda(0);
+    plan.local_tp_devices = {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)};
+    plan.runtime.resident_graph_rows = 4096;
+    plan.runtime.moe_routed_prefill.overlay_segment_rows = 2048; // Not the installed contract.
+    plan.runtime.overlay_prefill_schedule = {.graph_row_capacity = 3072, .bucket_rows = {256, 3072}};
+    OrchestrationConfig config;
+    config.max_seq_len = 1048576;
+    const auto memory = PhysicalMemoryPlanBuilder{}
+        .add({0, DeviceId::cuda(0), 1024, 900}, PhysicalMemoryOwner::ExecutionWorkspace, 800)
+        .add({0, DeviceId::cuda(1), 1024, 875}, PhysicalMemoryOwner::ExecutionWorkspace, 750)
+        .build();
+    const auto configuration = serverRuntimeDescription(plan, config, 1, &memory).at("configuration");
+    EXPECT_EQ(configuration.at("prefill"), (json{{"resident_rows", 4096}, {"segment_rows", 3072}}));
+    const auto &resources = configuration.at("memory_admission").at("resources");
+    ASSERT_EQ(resources.size(), 2);
+    EXPECT_EQ(resources[0], (json{{"rank", 0}, {"device", "CUDA:0"},
+                                 {"incremental_bytes", 800}, {"available_bytes", 900}}));
+    EXPECT_EQ(resources[1].at("incremental_bytes"), 750);
+    plan.runtime.overlay_prefill_schedule = {};
+    const auto ordinary = serverRuntimeDescription(plan, config, 1).at("configuration");
+    EXPECT_EQ(ordinary.at("prefill").at("segment_rows"), 4096);
+    EXPECT_TRUE(ordinary.at("memory_admission").is_null());
+}
 
 /** @brief A prefill admitted before reset never enters the new measurement period. */
 TEST_F(Test__ServerRuntimeStats, ResetDuringPrefillStartsFreshEpoch)
