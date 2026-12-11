@@ -17606,6 +17606,26 @@ add_v2_test(V2_Unit_MTPSpecDecodeMetadata
     MPI_PROCS 1
 )
 
+# Test: Track 77C / H-14 Prompt-Suffix Automaton & live E'/T' > E/T hybrid draft gate (device-free)
+add_executable(v2_test_mtp_prompt_suffix_automaton
+    unit/mtp/Test__MTPPromptSuffixAutomaton.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/mtp/MTPPromptSuffixAutomaton.cpp)
+target_include_directories(v2_test_mtp_prompt_suffix_automaton PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_mtp_prompt_suffix_automaton PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_mtp_prompt_suffix_automaton PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_MTPPromptSuffixAutomaton
+    COMMAND $<TARGET_FILE:v2_test_mtp_prompt_suffix_automaton>
+    LABELS "V2;Unit;DeviceFree;MTP;Utility"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+add_v2_test(V2_Integration_MTPPromptSuffixAutomaton
+    COMMAND $<TARGET_FILE:v2_test_mtp_prompt_suffix_automaton>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPPromptSuffixAutomaton)
+
 # Test: device-owned generation response and transaction controller
 add_executable(v2_test_device_generation_controller
     unit/mtp/Test__DeviceGenerationController.cpp

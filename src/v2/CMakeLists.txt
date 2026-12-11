@@ -1913,6 +1913,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/mtp/MTPSpecStatePublisher.cpp
     execution/mtp/MTPSpecTransactionDriver.cpp
     execution/mtp/MTPSpecDecodeTransaction.cpp
+    execution/mtp/MTPPromptSuffixAutomaton.cpp
     execution/mtp/MTPRejectionSampler.cpp
     execution/mtp/MTPWeightManifest.cpp
     execution/runner/MTPVerifierForwardExecutor.cpp
