@@ -23,6 +23,7 @@
 #pragma once
 
 #include "../../attention/AttentionExecutionPolicy.h"
+#include "../../attention/AttentionWorkspaceContract.h"
 #include "kernels/common/ROCmCompiledWaveContract.h"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "../../../tensors/TensorType.h"
@@ -1099,6 +1100,219 @@ namespace llaminar2::rocm::fa2_policy
             candidate_rows = (candidate_tiles - 1) * tile.query_rows;
         }
         return {};
+    }
+
+    /**
+     * @brief Maximum split-decode partition count for ROCm GQA-grouped Flash-Decode.
+     *
+     * Mirrors CUDA's `kMaximumCUDAGQADecodeSplits` (128) so long-context (`> 4096`)
+     * high-GQA low-KV-head geometries saturate full CU waves (120 = 2×60 on MI50,
+     * 96 on gfx1100) while short-context (`<= 4096`) plans retain the canonical
+     * 32-split envelope with zero extra workspace BOM.
+     */
+    inline constexpr int kMaximumROCmGQADecodeSplits =
+        attention_workspace::kMaximumCUDAGQADecodeSplits;
+
+    /**
+     * @brief Decode split workspace capacity for ROCm attention geometry.
+     * @param local_query_heads Participant-local query heads.
+     * @param local_kv_heads Participant-local KV heads (including replicated banks).
+     * @param context_rows Maximum sequence/KV capacity in tokens.
+     * @param replicated_gqa_n_rep Global GQA ratio when K/V heads are replicated across TP shards, else 0.
+     * @return 128 for long-context (`> 4096`) high-GQA low-KV-head shapes, else 32.
+     */
+    [[nodiscard]] inline constexpr int rocmGQADecodeSplitCapacity(
+        int local_query_heads,
+        int local_kv_heads,
+        int context_rows = attention_workspace::kCUDAGQALongContextMinRows + 1,
+        int replicated_gqa_n_rep = 0) noexcept
+    {
+        if (context_rows > attention_workspace::kCUDAGQALongContextMinRows &&
+            local_query_heads > 0 && local_kv_heads > 0 &&
+            local_kv_heads <= 4)
+        {
+            const int effective_ratio =
+                replicated_gqa_n_rep > 0
+                    ? replicated_gqa_n_rep
+                    : (local_query_heads / local_kv_heads);
+            if (effective_ratio >= 4)
+            {
+                return kMaximumROCmGQADecodeSplits;
+            }
+        }
+        return attention_workspace::kMaximumDecodeSplits;
+    }
+
+    /**
+     * @brief Select the largest contiguous GQA query-head subgroup sharing one K/V head.
+     *
+     * Every subgroup `[sub * width .. (sub + 1) * width - 1]` maps to a single
+     * physical `kv_head_idx` under both local TP sharding (`gqa_n_rep == 0`) and
+     * replicated K/V shards (`gqa_n_rep > 0`, `head_start >= 0`).
+     *
+     * @return One of `{12, 8, 6, 4, 3, 2}` when eligible, else `1`.
+     */
+    [[nodiscard]]
+#if defined(__HIPCC__)
+    __host__ __device__
+#endif
+    inline constexpr int selectROCmGQADecodeSubgroupWidth(
+        int n_heads,
+        int n_kv_heads,
+        int head_start = 0,
+        int gqa_n_rep = 0,
+        int max_sub = 12) noexcept
+    {
+        if (n_heads <= 0 || n_kv_heads <= 0 || max_sub < 2)
+            return 1;
+        if (gqa_n_rep > 0)
+        {
+            if (head_start < 0)
+                return 1;
+        }
+        else if (n_heads % n_kv_heads != 0)
+        {
+            return 1;
+        }
+        const int effective_ratio = (gqa_n_rep > 0) ? gqa_n_rep : (n_heads / n_kv_heads);
+        if (effective_ratio <= 1)
+            return 1;
+        constexpr int kCandidates[6] = {12, 8, 6, 4, 3, 2};
+        const int head_phase = (gqa_n_rep > 0) ? (head_start % effective_ratio) : 0;
+        for (int i = 0; i < 6; ++i)
+        {
+            const int c = kCandidates[i];
+            if (c > max_sub)
+                continue;
+            if ((n_heads % c) == 0 &&
+                (effective_ratio % c) == 0 &&
+                (head_phase % c) == 0)
+            {
+                return c;
+            }
+        }
+        return 1;
+    }
+
+    /**
+     * @brief Choose the active ROCm GQA subgroup width for a captured split envelope.
+     *
+     * Short-context (`num_splits <= 32`, L2-resident) high-GQA single-KV-head
+     * envelopes cap the subgroup width to `3` so multiple subgroups fill CU waves
+     * without under-utilizing 60-CU MI50 / 96-CU gfx1100 on short sequences (`p595`).
+     * Long-context (`num_splits > 32`) envelopes unlock full `6`/`8`/`12` grouping so
+     * every K/V byte is read from HBM2 once across the full CU wave.
+     */
+    [[nodiscard]]
+#if defined(__HIPCC__)
+    __host__ __device__
+#endif
+    inline constexpr int selectROCmGQADecodeSubgroupForEnvelope(
+        int n_heads,
+        int n_kv_heads,
+        int num_splits,
+        int head_start = 0,
+        int gqa_n_rep = 0,
+        int max_sub = 12) noexcept
+    {
+        const int full_sub =
+            selectROCmGQADecodeSubgroupWidth(n_heads, n_kv_heads, head_start, gqa_n_rep, max_sub);
+        if (num_splits <= attention_workspace::kMaximumDecodeSplits &&
+            full_sub >= 6 && (n_heads / full_sub) <= 1)
+        {
+            return selectROCmGQADecodeSubgroupWidth(n_heads, n_kv_heads, head_start, gqa_n_rep, 3);
+        }
+        return full_sub;
+    }
+
+    /**
+     * @brief Compute the legacy power-of-two ROCm Flash-Decode split envelope (<= 32).
+     *
+     * Shared by `ROCmFlashAttentionKernelT` and the GQA-aware envelope selector so
+     * short-context (`<= 4096`), non-GQA, and unsupported-HD geometries retain the
+     * exact canonical split envelope with zero workspace BOM growth.
+     */
+    [[nodiscard]] inline int selectROCmLegacyFlashDecodeSplitEnvelope(
+        int num_cus,
+        int kv_capacity,
+        int n_heads) noexcept
+    {
+        constexpr int kLegacyMaxSplits = attention_workspace::kMaximumDecodeSplits;
+        constexpr int kMinKVRowsPerSplit = 16;
+        constexpr int kTargetResidentBlocksPerCU = 7;
+        if (kv_capacity <= 64)
+            return 1;
+        const int occupancy_splits =
+            (kTargetResidentBlocksPerCU * num_cus + n_heads - 1) / n_heads;
+        const int capacity_splits =
+            (kv_capacity / kMinKVRowsPerSplit) > 1 ? (kv_capacity / kMinKVRowsPerSplit) : 1;
+        int desired = occupancy_splits < capacity_splits ? occupancy_splits : capacity_splits;
+        if (desired < 1)
+            desired = 1;
+        if (desired > kLegacyMaxSplits)
+            desired = kLegacyMaxSplits;
+        int envelope = 1;
+        while (envelope < desired && envelope < kLegacyMaxSplits)
+            envelope <<= 1;
+        return envelope > kLegacyMaxSplits ? kLegacyMaxSplits : (envelope < 1 ? 1 : envelope);
+    }
+
+    /**
+     * @brief CU-wave-aware GQA Flash-Decode split envelope for ROCm.
+     *
+     * Preserves the legacy `<= 32` power-of-two envelope on short-context (`<= 4096`),
+     * non-GQA, or non-{64,128,256} geometries (zero extra BOM, exact short-context
+     * split-tree parity). On long-context (`> 4096`) high-GQA shapes, selects an
+     * exact 2-wave or 1-wave CU split count up to `rocmGQADecodeSplitCapacity(...)`
+     * (e.g. `120` = 2×60 on MI50, `96` = 1×96 on gfx1100) independent of `total_rows`,
+     * guaranteeing byte-exact `M=1 == M=2..16` serial-row verifier equivalence.
+     */
+    [[nodiscard]] inline int selectROCmFlashDecodeSplitEnvelopeForGQA(
+        int num_cus,
+        int kv_capacity,
+        int n_heads,
+        int n_kv_heads,
+        int head_dim,
+        int head_start = 0,
+        int gqa_n_rep = 0)
+    {
+        if (num_cus <= 0 || kv_capacity <= 0 || n_heads <= 0 || n_kv_heads <= 0)
+        {
+            throw std::invalid_argument(
+                "ROCm GQA decode split planning requires positive CUs, capacity, and heads");
+        }
+        if (kv_capacity <= 64)
+            return 1;
+        const bool gqa_hd = (head_dim == 64 || head_dim == 128 || head_dim == 256);
+        const int gqa_sub = gqa_hd
+                                ? selectROCmGQADecodeSubgroupWidth(
+                                      n_heads, n_kv_heads, head_start, gqa_n_rep, /*max_sub=*/6)
+                                : 1;
+        const int split_cap = rocmGQADecodeSplitCapacity(
+            n_heads, n_kv_heads, kv_capacity, gqa_n_rep);
+        if (gqa_sub < 4 || split_cap <= attention_workspace::kMaximumDecodeSplits)
+        {
+            return selectROCmLegacyFlashDecodeSplitEnvelope(num_cus, kv_capacity, n_heads);
+        }
+        constexpr int kMinKVRowsPerSplit = 16;
+        const int n_subgroups = (n_heads / gqa_sub) > 1 ? (n_heads / gqa_sub) : 1;
+        const int two_waves = (2 * num_cus) / n_subgroups;
+        const int one_wave = (num_cus / n_subgroups) > 1 ? (num_cus / n_subgroups) : 1;
+        int desired = (two_waves >= 1 && two_waves <= split_cap) ? two_waves : one_wave;
+        // Multi-subgroup geometries (e.g. 4xMI50 ReplicatedPerParticipant blk.48
+        // n_heads=24, n_kv_heads=2 -> 4 subgroups on 60 CUs -> 30 splits/wave)
+        // scale by integer multiples of the 2-WG/CU wave so long-context (>4096)
+        // GQA stays above the >32 split threshold while keeping exact CU-wave balance.
+        while (desired > 0 &&
+               desired <= attention_workspace::kMaximumDecodeSplits &&
+               desired * 2 <= split_cap)
+        {
+            desired *= 2;
+        }
+        const int capacity_bound =
+            (kv_capacity / kMinKVRowsPerSplit) > 1 ? (kv_capacity / kMinKVRowsPerSplit) : 1;
+        const int upper = capacity_bound < split_cap ? capacity_bound : split_cap;
+        return desired > upper ? upper : (desired < 1 ? 1 : desired);
     }
 
 } // namespace llaminar2::rocm::fa2_policy

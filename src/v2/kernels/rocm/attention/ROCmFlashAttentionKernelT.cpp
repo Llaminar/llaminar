@@ -438,9 +438,7 @@ namespace llaminar2
         }
 
         constexpr int MAX_FLASH_DECODE_SPLITS =
-            attention_workspace::kMaximumDecodeSplits;
-        constexpr int MIN_KV_ROWS_PER_SPLIT = 16;
-        constexpr int TARGET_RESIDENT_BLOCKS_PER_CU = 7;
+            fa2_policy::kMaximumROCmGQADecodeSplits;
         /*
          * MTP target verification runs `draft_count + 1` continuation rows.
          * Draft depths through fifteen therefore require M=2..16 to remain on
@@ -609,27 +607,35 @@ namespace llaminar2
             // physical CU facts never acquire a second cache or a driver query.
             const int num_cus =
                 queryROCmFlashAttentionDeviceProperties(device_idx).compute_unit_count;
+            return fa2_policy::selectROCmLegacyFlashDecodeSplitEnvelope(
+                num_cus, kv_capacity, n_heads);
+        }
 
-            if (kv_capacity <= 64)
-                return 1;
-
-            const int occupancy_splits =
-                (TARGET_RESIDENT_BLOCKS_PER_CU * num_cus + n_heads - 1) /
-                n_heads;
-            const int capacity_splits =
-                std::max(1, kv_capacity / MIN_KV_ROWS_PER_SPLIT);
-            const int desired_splits = std::clamp(
-                std::min(occupancy_splits, capacity_splits),
-                1,
-                MAX_FLASH_DECODE_SPLITS);
-
-            int envelope = 1;
-            while (envelope < desired_splits &&
-                   envelope < MAX_FLASH_DECODE_SPLITS)
+        static int selectFlashDecodeSplitEnvelopeForGQA(
+            int kv_capacity,
+            int n_heads,
+            int n_kv_heads,
+            int head_dim,
+            int device_idx,
+            int head_start = 0,
+            int gqa_n_rep = 0)
+        {
+            if (kv_capacity <= 0 || n_heads <= 0 || n_kv_heads <= 0 || device_idx < 0)
             {
-                envelope <<= 1;
+                throw std::invalid_argument(
+                    "[ROCmFlashAttentionKernelT] Stable GQA decode envelope "
+                    "requires positive KV capacity/head counts and an explicit device ordinal");
             }
-            return std::clamp(envelope, 1, MAX_FLASH_DECODE_SPLITS);
+            const int num_cus =
+                queryROCmFlashAttentionDeviceProperties(device_idx).compute_unit_count;
+            return fa2_policy::selectROCmFlashDecodeSplitEnvelopeForGQA(
+                num_cus,
+                kv_capacity,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                head_start,
+                gqa_n_rep);
         }
 
         // =====================================================================
@@ -1201,10 +1207,14 @@ namespace llaminar2
                 const int launch_kv_capacity =
                     dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
                 const int num_splits =
-                    selectFlashDecodeSplitEnvelope(
+                    selectFlashDecodeSplitEnvelopeForGQA(
                         launch_kv_capacity,
                         n_heads,
-                        device_idx);
+                        n_kv_heads,
+                        head_dim,
+                        device_idx,
+                        head_start,
+                        gqa_n_rep);
 
                 allocateWorkspace(n_heads, head_dim, num_splits);
 
@@ -1975,10 +1985,14 @@ namespace llaminar2
                     const int launch_kv_capacity =
                         dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
                     const int num_splits =
-                        selectFlashDecodeSplitEnvelope(
+                        selectFlashDecodeSplitEnvelopeForGQA(
                             launch_kv_capacity,
                             n_heads,
-                            dev);
+                            n_kv_heads,
+                            head_dim,
+                            dev,
+                            head_start,
+                            gqa_n_rep);
 
                     allocateWorkspace(n_heads, head_dim, num_splits);
 
@@ -2428,10 +2442,14 @@ namespace llaminar2
             const int launch_kv_capacity =
                 dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
             const int max_num_splits =
-                selectFlashDecodeSplitEnvelope(
+                selectFlashDecodeSplitEnvelopeForGQA(
                     launch_kv_capacity,
                     n_heads,
-                    dev);
+                    n_kv_heads,
+                    head_dim,
+                    dev,
+                    head_start,
+                    gqa_n_rep);
             allocateWorkspace(n_heads, head_dim, max_num_splits);
             if (!partial_output_buf_ || !partial_m_buf_ || !partial_l_buf_)
             {
@@ -2690,10 +2708,14 @@ namespace llaminar2
             }
 
             const int max_num_splits =
-                selectFlashDecodeSplitEnvelope(
+                selectFlashDecodeSplitEnvelopeForGQA(
                     max_kv_len,
                     n_heads,
-                    dev);
+                    n_kv_heads,
+                    head_dim,
+                    dev,
+                    head_start,
+                    gqa_n_rep);
             allocateWorkspace(n_heads, head_dim, max_num_splits);
             if (!partial_output_buf_ || !partial_m_buf_ || !partial_l_buf_)
             {
@@ -2883,7 +2905,7 @@ namespace llaminar2
                 .local_kv_heads = n_heads,
                 .head_dim = head_dim,
                 .context_rows = max_kv_len,
-                .decode_splits = MAX_FLASH_DECODE_SPLITS,
+                .decode_splits = fa2_policy::kMaximumROCmGQADecodeSplits,
                 .include_device_params = true,
                 .include_fp32_kv_conversion = true,
             };
@@ -2910,7 +2932,7 @@ namespace llaminar2
 
             LOG_TRACE("[ROCmFlashAttentionKernelT<FP32>::getWorkspaceRequirements] "
                       << "batch=" << batch_size << " n_heads=" << n_heads << " head_dim=" << head_dim
-                      << " num_splits=" << MAX_FLASH_DECODE_SPLITS
+                      << " num_splits=" << fa2_policy::kMaximumROCmGQADecodeSplits
                       << " max_kv_len=" << max_kv_len
                       << " => partial_output=" << (partial_output->size_bytes / 1024) << "KB"
                       << ", partial_m=" << partial_m->size_bytes << "B"

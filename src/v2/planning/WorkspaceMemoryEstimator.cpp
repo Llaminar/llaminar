@@ -2215,6 +2215,12 @@ WorkspaceRequirements exactAttentionMemberRequirements(
         }
     }
 
+    const int rocm_replicated_gqa_n_rep =
+        (local_query_heads < profile.n_heads &&
+         local_kv_heads == profile.n_kv_heads &&
+         profile.n_kv_heads > 0)
+            ? (profile.n_heads / profile.n_kv_heads)
+            : 0;
     const attention::AttentionWorkspaceCardinality cardinality =
         attention::planAttentionWorkspaceCardinality(
             geometry.resident_graph_rows,
@@ -2229,7 +2235,13 @@ WorkspaceRequirements exactAttentionMemberRequirements(
                .decode_splits = geometry.device.is_cuda()
                    ? attention_workspace::cudaGQADecodeSplitCapacity(
                          local_query_heads, local_kv_heads, geometry.max_context_rows)
-                   : attention_workspace::kMaximumDecodeSplits,
+                   : (geometry.device.is_rocm()
+                          ? rocm::fa2_policy::rocmGQADecodeSplitCapacity(
+                                local_query_heads,
+                                local_kv_heads,
+                                geometry.max_context_rows,
+                                rocm_replicated_gqa_n_rep)
+                          : attention_workspace::kMaximumDecodeSplits),
                .partial_output_floor_bytes = partial_output,
                .partial_m_floor_bytes = partial_m,
                .partial_l_floor_bytes = partial_l,

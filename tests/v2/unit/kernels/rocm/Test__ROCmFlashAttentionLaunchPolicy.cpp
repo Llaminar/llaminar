@@ -958,3 +958,75 @@ TEST(ROCmFlashAttentionLaunchPolicy, AdaptiveQKLivePrefixReplay)
             EXPECT_FALSE(useContextAdaptiveAttentionWmma(live,other_capacity,live-512,0,0));
     }
 }
+
+/** @test ROCm GQA Flash-Decode subgrouping, split capacity, and CU-wave envelopes are total and BOM-zero <= 4K. */
+TEST(ROCmFlashAttentionLaunchPolicy, GQADecodeSubgroupAndSplitEnvelopeTotality)
+{
+    using namespace llaminar2::rocm::fa2_policy;
+
+    // Short-context (<= 4096) keeps the canonical 32-split BOM (0B extra workspace).
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 1, 595), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 1, 4096), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(12, 1, 4096), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 2, 4096, /*replicated_gqa_n_rep=*/12), 32);
+
+    // Long-context (> 4096) expands high-GQA low-KV-head (both local and replicated TP=4) to 128.
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 1, 4097), 128);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 1, 65536), 128);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(12, 1, 65536), 128);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(16, 2, 65536), 128);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 2, 65536, /*replicated_gqa_n_rep=*/12), 128);
+    // Low-GQA or wide-KV-head stays on 32.
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(8, 4, 65536), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(32, 8, 65536), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 2, 65536, /*replicated_gqa_n_rep=*/0), 32);
+
+    // Subgroup selection covers local TP, replicated TP4 (head_start=0,6,12,18), and misaligned shards.
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(6, 1), 6);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(12, 1), 12);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(8, 1), 8);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(4, 1), 4);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(3, 1), 3);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(2, 1), 2);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(8, 8), 1);
+    for (const int hs : {0, 6, 12, 18})
+    {
+        EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(6, 2, hs, 12), 6) << "head_start=" << hs;
+    }
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(6, 2, 10, 12), 2);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(5, 1, 0, 0), 1);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(6, 2, -1, 12), 1);
+
+    // Short-context envelope caps single-subgroup widths to 3 to saturate CUs; long-context uses full width.
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(6, 1, 32), 3);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(12, 1, 32), 3);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(6, 2, 32, 6, 12), 3);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(6, 1, 120), 6);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(12, 1, 120), 12);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(6, 2, 120, 6, 12), 6);
+
+    // CU-wave-aware split envelope: <= 4K identical to legacy; > 4K saturates exact CU waves across GPUs.
+    for (const int cus : {32, 60, 96, 110})
+    {
+        EXPECT_EQ(
+            selectROCmFlashDecodeSplitEnvelopeForGQA(cus, 4096, 6, 1, 256),
+            selectROCmLegacyFlashDecodeSplitEnvelope(cus, 4096, 6));
+        EXPECT_EQ(
+            selectROCmFlashDecodeSplitEnvelopeForGQA(cus, 65536, 6, 1, 96),
+            selectROCmLegacyFlashDecodeSplitEnvelope(cus, 65536, 6));
+    }
+    // 60-CU MI50: exact 2-WG/CU wave multiples (120 splits for 1 subgroup, 60 for 2 or 4 subgroups).
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 6, 1, 256), 120);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 12, 1, 256), 60);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 6, 2, 256, 6, 12), 120);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 12, 2, 256), 60);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 24, 2, 256), 60);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 16, 4, 256), 60);
+    // 96-CU gfx1100: 1 full CU wave (96 splits for 1 subgroup; 96 for 2; 48 for 4).
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(96, 65536, 6, 1, 256), 96);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(96, 65536, 12, 2, 256), 96);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(96, 65536, 24, 2, 256), 48);
+    // 110-CU MI250X: 1 full CU wave (110 splits for 1-2 subgroups; 55 for 4).
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(110, 65536, 6, 1, 256), 110);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(110, 65536, 24, 2, 256), 55);
+}

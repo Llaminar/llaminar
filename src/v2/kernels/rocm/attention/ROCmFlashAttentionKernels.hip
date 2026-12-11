@@ -57,6 +57,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 #include "../../../backends/rocm/HipDeviceGuard.h"
 #include "../../../utils/DebugEnv.h"
@@ -523,8 +524,11 @@ namespace
     // Flash Decoding Configuration for MI50
     // =========================================================================
 
-    // Max splits supported by reduction kernel shared-memory staging
-    constexpr int FD_MAX_SPLITS_SUPPORTED = 32;
+    // Max splits supported by reduction kernel & Fused LBR shared-memory staging
+    constexpr int FD_LEGACY_MAX_SPLITS =
+        llaminar2::attention_workspace::kMaximumDecodeSplits;
+    constexpr int FD_MAX_SPLITS_SUPPORTED =
+        llaminar2::rocm::fa2_policy::kMaximumROCmGQADecodeSplits;
 
     constexpr int FD_TARGET_ELEMS_PER_SPLIT = 16384;
 
@@ -2275,6 +2279,40 @@ namespace
          * M=1 calls across every boundary, so changing prefix size cannot
          * silently change grouped verifier arithmetic.
          */
+        if (max_launch_splits > FD_LEGACY_MAX_SPLITS)
+        {
+            const int capped_launch = deviceClampInt(
+                max_launch_splits, 1, FD_MAX_SPLITS_SUPPORTED);
+            int row_splits = capped_launch;
+            if (forced_splits_present)
+            {
+                row_splits = deviceClampInt(forced_splits, 1, capped_launch);
+            }
+            else if (kv_len >= 4096)
+            {
+                row_splits = capped_launch;
+            }
+            else if (kv_len >= 1024)
+            {
+                row_splits = deviceClampInt(capped_launch / 2, 1, capped_launch);
+            }
+            else if (kv_len >= 256)
+            {
+                row_splits = deviceClampInt(32, 1, capped_launch);
+            }
+            else
+            {
+                const int short_splits = (kv_len + 15) / 16;
+                row_splits = deviceClampInt(
+                    short_splits, 1, deviceClampInt(16, 1, capped_launch));
+            }
+            row_splits = deviceClampInt(row_splits, 1, kv_len > 0 ? kv_len : 1);
+            int row_threads = 256;
+            if (forced_tpb_present)
+                row_threads = deviceClampInt(forced_tpb, 64, 256);
+            return FlashDecodeRowConfig{row_splits, row_threads};
+        }
+
         int requested_cap = 8;
         if (kv_len >= 8192)
             requested_cap = 32;
@@ -2291,7 +2329,7 @@ namespace
                 1,
                 kv_len > 0 ? kv_len : 1),
             1,
-            FD_MAX_SPLITS_SUPPORTED);
+            FD_LEGACY_MAX_SPLITS);
         const int safe_head_dim = head_dim > 0 ? head_dim : 1;
         const int64_t total_elements =
             static_cast<int64_t>(kv_len) * static_cast<int64_t>(safe_head_dim);
@@ -3039,14 +3077,13 @@ namespace
         // =====================================================================
         if (fused_O_out && fused_split_done_counters)
         {
-            static_assert(FD_MAX_SPLITS_SUPPORTED == 32,
-                          "Fused LBR uses 32-lane warp shuffle for split softmax max");
             const int lbr_num_splits =
                 row_num_splits <= FD_MAX_SPLITS_SUPPORTED
                     ? row_num_splits
                     : FD_MAX_SPLITS_SUPPORTED;
             __shared__ int lbr_is_last;
             __shared__ float lbr_global_l;
+            __shared__ float lbr_wf_max[4];
             __shared__ float lbr_split_scales[FD_MAX_SPLITS_SUPPORTED];
             __shared__ float lbr_split_l[FD_MAX_SPLITS_SUPPORTED];
 
@@ -3076,22 +3113,24 @@ namespace
             if (lbr_is_last)
             {
                 const int base_idx = (batch_idx * n_heads + head_idx) * num_splits;
-                if (tid < 32)
+                float local_m = -FLT_MAX;
+                float local_l = 0.0f;
+                if (tid < lbr_num_splits)
                 {
-                    const bool active_s = (tid < lbr_num_splits);
-                    const float m_val = active_s ? m_partial[base_idx + tid] : -FLT_MAX;
-                    const float l_val = active_s ? l_partial[base_idx + tid] : 0.0f;
-                    float m_max = m_val;
-                    m_max = fmaxf(m_max, __shfl_xor(m_max, 16, 32));
-                    m_max = fmaxf(m_max, __shfl_xor(m_max, 8, 32));
-                    m_max = fmaxf(m_max, __shfl_xor(m_max, 4, 32));
-                    m_max = fmaxf(m_max, __shfl_xor(m_max, 2, 32));
-                    m_max = fmaxf(m_max, __shfl_xor(m_max, 1, 32));
-                    if (active_s)
-                    {
-                        lbr_split_scales[tid] = expf(m_val - m_max);
-                        lbr_split_l[tid] = l_val;
-                    }
+                    local_m = m_partial[base_idx + tid];
+                    local_l = l_partial[base_idx + tid];
+                }
+                const float wf_m = wavefrontReduceMax(local_m);
+                if (lane_id == 0)
+                    lbr_wf_max[wavefront_id] = wf_m;
+                __syncthreads();
+                const float m_max = fmaxf(
+                    fmaxf(lbr_wf_max[0], lbr_wf_max[1]),
+                    fmaxf(lbr_wf_max[2], lbr_wf_max[3]));
+                if (tid < lbr_num_splits)
+                {
+                    lbr_split_scales[tid] = expf(local_m - m_max);
+                    lbr_split_l[tid] = local_l;
                 }
                 __syncthreads();
                 if (tid == 0)
@@ -3201,33 +3240,42 @@ namespace
                 .splits;
         const int base_idx = (batch_idx * n_heads + head_idx) * num_splits;
 
-        // Parallel 32-lane m_max + parallel expf across all splits, preserving exact ascending l_sum FMA order.
+        // Parallel multi-wave m_max + parallel expf across up to 128 splits, preserving exact ascending l_sum FMA order.
         __shared__ float global_l;
-        __shared__ float split_scales[32]; // Support up to 32 splits
-        __shared__ float split_l[32];
+        __shared__ float wf_max[4];
+        __shared__ float split_scales[FD_MAX_SPLITS_SUPPORTED];
+        __shared__ float split_l[FD_MAX_SPLITS_SUPPORTED];
 
-        if (tid < 32)
+        const int clamped_row_splits =
+            row_num_splits <= FD_MAX_SPLITS_SUPPORTED ? row_num_splits : FD_MAX_SPLITS_SUPPORTED;
+        float local_m = -FLT_MAX;
+        for (int s = tid; s < clamped_row_splits; s += static_cast<int>(blockDim.x))
         {
-            const bool active_s = (tid < row_num_splits);
-            const float m_val = active_s ? m_partial[base_idx + tid] : -FLT_MAX;
-            const float l_val = active_s ? l_partial[base_idx + tid] : 0.0f;
-            float m_max = m_val;
-            m_max = fmaxf(m_max, __shfl_xor(m_max, 16, 32));
-            m_max = fmaxf(m_max, __shfl_xor(m_max, 8, 32));
-            m_max = fmaxf(m_max, __shfl_xor(m_max, 4, 32));
-            m_max = fmaxf(m_max, __shfl_xor(m_max, 2, 32));
-            m_max = fmaxf(m_max, __shfl_xor(m_max, 1, 32));
-            if (active_s)
-            {
-                split_scales[tid] = expf(m_val - m_max);
-                split_l[tid] = l_val;
-            }
+            local_m = fmaxf(local_m, m_partial[base_idx + s]);
+        }
+        const float wave_m = wavefrontReduceMax(local_m);
+        const int reduce_wf = tid / WAVEFRONT_SIZE;
+        const int reduce_lane = tid % WAVEFRONT_SIZE;
+        const int reduce_wfs =
+            static_cast<int>(blockDim.x) / WAVEFRONT_SIZE > 0
+                ? static_cast<int>(blockDim.x) / WAVEFRONT_SIZE
+                : 1;
+        if (reduce_lane == 0)
+            wf_max[reduce_wf] = wave_m;
+        __syncthreads();
+        float m_max = wf_max[0];
+        for (int w = 1; w < reduce_wfs; ++w)
+            m_max = fmaxf(m_max, wf_max[w]);
+        for (int s = tid; s < clamped_row_splits; s += static_cast<int>(blockDim.x))
+        {
+            split_scales[s] = expf(m_partial[base_idx + s] - m_max);
+            split_l[s] = l_partial[base_idx + s];
         }
         __syncthreads();
         if (tid == 0)
         {
             float l_sum = 0.0f;
-            for (int s = 0; s < row_num_splits; s++)
+            for (int s = 0; s < clamped_row_splits; s++)
             {
                 l_sum += split_scales[s] * split_l[s];
             }
@@ -3342,6 +3390,8 @@ namespace
             O_out[d] = O_sum * inv_l;
         }
     }
+
+#include "ROCmFlashAttentionDecodeGQA.cuh"
 
 } // anonymous namespace
 
@@ -3896,54 +3946,90 @@ static int launch_decode(
     }
     const dim3 grid_split(n_heads, num_splits, batch_size);
     constexpr int physical_threads = 256;
-    const bool use_fused_lbr =
-        (fused_split_done_counters != nullptr && num_splits <= FD_MAX_SPLITS_SUPPORTED);
-
-    hipLaunchKernelGGL(
-        (head_dim == 256
-             ? flash_decoding_mi50_kernel<KV_TYPE, 256>
-             : flash_decoding_mi50_kernel<KV_TYPE, 0>),
-        grid_split, dim3(physical_threads), smem_size, hip_stream,
+    const bool launched_gqa = rocm_gqa_decode_detail::tryLaunchROCmGQADecode<KV_TYPE>(
         Q, K_cache, V_cache,
         O_partial, m_partial, l_partial,
-        kv_len, n_heads, n_kv_heads, head_dim,
-        num_splits, softmax_scale, device_params,
+        batch_size, kv_len,
+        n_heads, n_kv_heads, head_dim, num_splits,
+        softmax_scale, device_params,
         FlashDecodeRowMode::OrdinaryBatch,
         /*query_rows_per_request=*/1,
         num_cus,
-        forced_splits_present,
-        forced_splits,
-        forced_tpb_present,
-        forced_tpb,
+        forced_splits_present, forced_splits,
+        forced_tpb_present, forced_tpb,
         head_start, gqa_n_rep,
         direct_post_append_cached_tokens,
         direct_ring_head,
         direct_ring_capacity,
         direct_kv_stride,
-        use_fused_lbr ? O : nullptr,
-        fused_split_done_counters);
+        hip_stream);
 
-    if (!use_fused_lbr)
+    // Parallel multi-CU reduction beats serial single-CU Fused LBR at >32 splits.
+    const bool use_fused_lbr =
+        (!launched_gqa && fused_split_done_counters != nullptr && num_splits <= FD_MAX_SPLITS_SUPPORTED);
+
+    if (!launched_gqa)
     {
-        // Reduction kernel (coalesced Split-Major O_partial layout)
-        const int output_tiles = head_dim >= 256 ? 2 : 1;
-        dim3 grid_reduce(n_heads, batch_size, output_tiles);
-        dim3 block_reduce(head_dim == 256 ? 128 : 64);
-
         hipLaunchKernelGGL(
-            flash_decoding_reduce_mi50_kernel<true>,
-            grid_reduce, block_reduce, 0, hip_stream,
-            O_partial, m_partial, l_partial, O,
-            n_heads, head_dim, num_splits,
-            kv_len,
-            device_params,
+            (head_dim == 256
+                 ? flash_decoding_mi50_kernel<KV_TYPE, 256>
+                 : flash_decoding_mi50_kernel<KV_TYPE, 0>),
+            grid_split, dim3(physical_threads), smem_size, hip_stream,
+            Q, K_cache, V_cache,
+            O_partial, m_partial, l_partial,
+            kv_len, n_heads, n_kv_heads, head_dim,
+            num_splits, softmax_scale, device_params,
             FlashDecodeRowMode::OrdinaryBatch,
+            /*query_rows_per_request=*/1,
             num_cus,
             forced_splits_present,
             forced_splits,
             forced_tpb_present,
             forced_tpb,
-            direct_post_append_cached_tokens);
+            head_start, gqa_n_rep,
+            direct_post_append_cached_tokens,
+            direct_ring_head,
+            direct_ring_capacity,
+            direct_kv_stride,
+            use_fused_lbr ? O : nullptr,
+            fused_split_done_counters);
+    }
+
+    if (!use_fused_lbr)
+    {
+        if (launched_gqa)
+        {
+            rocm_gqa_decode_detail::launchROCmGQADecodeReduce(
+                O_partial, m_partial, l_partial, O,
+                batch_size, n_heads, head_dim, num_splits, kv_len,
+                device_params, FlashDecodeRowMode::OrdinaryBatch, num_cus,
+                forced_splits_present, forced_splits,
+                forced_tpb_present, forced_tpb,
+                direct_post_append_cached_tokens,
+                hip_stream);
+        }
+        else
+        {
+            // Reduction kernel (coalesced Split-Major O_partial layout)
+            const int output_tiles = head_dim >= 256 ? 2 : 1;
+            dim3 grid_reduce(n_heads, batch_size, output_tiles);
+            dim3 block_reduce(head_dim == 256 ? 128 : 64);
+
+            hipLaunchKernelGGL(
+                flash_decoding_reduce_mi50_kernel<true>,
+                grid_reduce, block_reduce, 0, hip_stream,
+                O_partial, m_partial, l_partial, O,
+                n_heads, head_dim, num_splits,
+                kv_len,
+                device_params,
+                FlashDecodeRowMode::OrdinaryBatch,
+                num_cus,
+                forced_splits_present,
+                forced_splits,
+                forced_tpb_present,
+                forced_tpb,
+                direct_post_append_cached_tokens);
+        }
     }
 
     (void)hipGetLastError();  // Clear stale errors
@@ -4081,6 +4167,7 @@ static int launch_grouped_decode(
     /* Clear a pre-existing asynchronous launch error before attributing one. */
     (void)hipGetLastError();
 
+    bool launched_gqa = false;
     if (native_verifier)
     {
         const int native_ratio = gqa_n_rep > 0 ? gqa_n_rep : n_heads / n_kv_heads;
@@ -4095,44 +4182,61 @@ static int launch_grouped_decode(
     }
     else
     {
-        const dim3 split_grid(n_heads, max_num_splits, row_count);
-        constexpr int physical_threads = 256;
-        hipLaunchKernelGGL(
-            (head_dim == 256
-                 ? flash_decoding_mi50_kernel<KV_TYPE, 256>
-                 : flash_decoding_mi50_kernel<KV_TYPE, 0>),
-            split_grid,
-            dim3(physical_threads),
-            smem_size,
-            hip_stream,
-            Q,
-            K_cache,
-            V_cache,
-            O_partial,
-            m_partial,
-            l_partial,
-            max_kv_len,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_num_splits,
-            softmax_scale,
-            device_params,
-            ROW_MODE,
-            query_rows_per_request,
-            num_cus,
-            forced_splits_present,
-            forced_splits,
-            forced_tpb_present,
-            forced_tpb,
-            head_start,
-            gqa_n_rep,
+        launched_gqa = rocm_gqa_decode_detail::tryLaunchROCmGQADecode<KV_TYPE>(
+            Q, K_cache, V_cache,
+            O_partial, m_partial, l_partial,
+            row_count, max_kv_len,
+            n_heads, n_kv_heads, head_dim, max_num_splits,
+            softmax_scale, device_params,
+            ROW_MODE, query_rows_per_request, num_cus,
+            forced_splits_present, forced_splits,
+            forced_tpb_present, forced_tpb,
+            head_start, gqa_n_rep,
             static_cast<const int *>(nullptr),
             static_cast<const int *>(nullptr),
-            0,
-            0,
-            static_cast<float *>(nullptr),
-            static_cast<unsigned *>(nullptr));
+            0, 0,
+            hip_stream);
+        if (!launched_gqa)
+        {
+            const dim3 split_grid(n_heads, max_num_splits, row_count);
+            constexpr int physical_threads = 256;
+            hipLaunchKernelGGL(
+                (head_dim == 256
+                     ? flash_decoding_mi50_kernel<KV_TYPE, 256>
+                     : flash_decoding_mi50_kernel<KV_TYPE, 0>),
+                split_grid,
+                dim3(physical_threads),
+                smem_size,
+                hip_stream,
+                Q,
+                K_cache,
+                V_cache,
+                O_partial,
+                m_partial,
+                l_partial,
+                max_kv_len,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                max_num_splits,
+                softmax_scale,
+                device_params,
+                ROW_MODE,
+                query_rows_per_request,
+                num_cus,
+                forced_splits_present,
+                forced_splits,
+                forced_tpb_present,
+                forced_tpb,
+                head_start,
+                gqa_n_rep,
+                static_cast<const int *>(nullptr),
+                static_cast<const int *>(nullptr),
+                0,
+                0,
+                static_cast<float *>(nullptr),
+                static_cast<unsigned *>(nullptr));
+        }
     }
     hipError_t error = hipGetLastError();
     if (error != hipSuccess)
@@ -4142,33 +4246,47 @@ static int launch_grouped_decode(
         return -1;
     }
 
-    const int output_tiles = head_dim >= 256 ? 2 : 1;
-    const dim3 reduce_grid(n_heads, row_count, output_tiles);
-    const dim3 reduce_block((!native_verifier && head_dim == 256) ? 128 : 64);
-    hipLaunchKernelGGL(
-        (native_verifier
-             ? flash_decoding_reduce_mi50_kernel<false>
-             : flash_decoding_reduce_mi50_kernel<true>),
-        reduce_grid,
-        reduce_block,
-        0,
-        hip_stream,
-        O_partial,
-        m_partial,
-        l_partial,
-        O,
-        n_heads,
-        head_dim,
-        max_num_splits,
-        max_kv_len,
-        device_params,
-        ROW_MODE,
-        num_cus,
-        forced_splits_present,
-        forced_splits,
-        forced_tpb_present,
-        forced_tpb,
-        static_cast<const int *>(nullptr));
+    if (launched_gqa)
+    {
+        rocm_gqa_decode_detail::launchROCmGQADecodeReduce(
+            O_partial, m_partial, l_partial, O,
+            row_count, n_heads, head_dim, max_num_splits, max_kv_len,
+            device_params, ROW_MODE, num_cus,
+            forced_splits_present, forced_splits,
+            forced_tpb_present, forced_tpb,
+            static_cast<const int *>(nullptr),
+            hip_stream);
+    }
+    else
+    {
+        const int output_tiles = head_dim >= 256 ? 2 : 1;
+        const dim3 reduce_grid(n_heads, row_count, output_tiles);
+        const dim3 reduce_block((!native_verifier && head_dim == 256) ? 128 : 64);
+        hipLaunchKernelGGL(
+            (native_verifier
+                 ? flash_decoding_reduce_mi50_kernel<false>
+                 : flash_decoding_reduce_mi50_kernel<true>),
+            reduce_grid,
+            reduce_block,
+            0,
+            hip_stream,
+            O_partial,
+            m_partial,
+            l_partial,
+            O,
+            n_heads,
+            head_dim,
+            max_num_splits,
+            max_kv_len,
+            device_params,
+            ROW_MODE,
+            num_cus,
+            forced_splits_present,
+            forced_splits,
+            forced_tpb_present,
+            forced_tpb,
+            static_cast<const int *>(nullptr));
+    }
     error = hipGetLastError();
     if (error != hipSuccess)
     {
