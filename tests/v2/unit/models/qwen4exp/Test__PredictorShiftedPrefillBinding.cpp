@@ -13,6 +13,8 @@
 #include "../../../utils/CPUActivationArenaFixture.h"
 #include "../../../mocks/MockLocalTPContext.h"
 #include "config/TensorParallelConfig.h"
+#include "execution/compute_stages/stages/FusedQKVGEMMStage.h"
+#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorResidualBinding.h"
 #include "kernels/cpu/CPURingKVCache.h"
 #include "utils/MPIContext.h"
@@ -111,6 +113,26 @@ struct FrozenResidualFixture
                binding.tensor->native_type()==TensorType::Q8_0)
                 binding.prepared=store.prepareGemm(binding);
     }
+    /** @brief Prepare native Q8_0 HC, FC, and KV projections for shifted-prefill graph policy verification. */
+    void prepareShiftedPrefillProjections()
+    {
+        auto matches = [](const WeightBinding &binding) {
+            const auto &n = binding.identity.canonical_name;
+            return binding.tensor->native_type() == TensorType::Q8_0 &&
+                   (n.find(".hc_") != std::string::npos ||
+                    n.find(".fc.") != std::string::npos ||
+                    n.find(".attn_k.") != std::string::npos ||
+                    n.find(".attn_v.") != std::string::npos);
+        };
+        std::vector<const TensorBase *> matrices;
+        for (const auto &binding : bindings)
+            if (matches(binding))
+                matrices.push_back(binding.tensor);
+        test::admitCPUPreparedStoreForTest(store, matrices);
+        for (auto &binding : bindings)
+            if (matches(binding))
+                binding.prepared = store.prepareGemm(binding);
+    }
     /** @return Exact frozen full-participant layout; this reads metadata only. */
     Qwen4ExpPredictorProjectionLayout layout() const
     {
@@ -142,6 +164,7 @@ public:
     using Qwen35MoEGraph::Qwen35MoEGraph;
     using Qwen35Graph::buildMTPFAKVCacheAppendGraphForLayer;
     using Qwen35Graph::buildFAAttentionGraphForLayer;
+    using QwenGraphBase::addBranchAttentionReadOnly;
     using QwenGraphBase::addKVCacheAppend;
     using Qwen35MoEGraph::buildFFNGraphForLayer;
     /**
@@ -395,4 +418,142 @@ TEST(PredictorShiftedPrefillBinding, TensorParallelShardedPredictorCacheAdmitsLo
             layer, append_buffers, identity, 1, 1, sharded_rank1.get(), nullptr, nullptr,
             DeviceId::cpu(), nullptr, nullptr, "mtp0_", &draft_binding);
     });
+}
+
+/** @test Large shifted-prefill buckets (M > 16) use fast ordinary prefill GEMM across FC, HC-attn, and KV while Draft & M <= 16 stay decode-equivalent. */
+TEST(PredictorShiftedPrefillBinding, LargeShiftedPrefillUsesFastPrefillGEMMWhileSmallRowsStayDecodeEquivalent)
+{
+    FrozenResidualFixture f;
+    f.weights.fc = f.matrix("fc", 2560, 5120);
+    f.weights.pre_fc_norm_hidden = f.matrix("pre_fc_norm_hidden", 4, 2560, false);
+    f.weights.pre_fc_norm_embedding = f.matrix("pre_fc_norm_embedding", 1, 2560, false);
+    f.prepareShiftedPrefillProjections();
+    const auto layout = f.layout();
+    const auto fa_identity = FullAttentionLayerIdentity::qwen4ExpSharedPredictor(f.identity);
+
+    // 1. Qwen4ExpPredictorBuilder::appendInputMix (`mtp0_fc`):
+    //    Draft (M=1) and small ShiftedPrefill (M<=16) stay decode-equivalent;
+    //    large ShiftedPrefill (M=64, 512) uses ordinary fast prefill GEMM.
+    struct FCCase {
+        Qwen4ExpPredictorInvocation invocation;
+        int rows;
+        bool expect_decode_equivalent;
+    };
+    const std::array fc_cases{
+        FCCase{Qwen4ExpPredictorInvocation::Draft, 1, true},
+        FCCase{Qwen4ExpPredictorInvocation::ShiftedPrefill, 16, true},
+        FCCase{Qwen4ExpPredictorInvocation::ShiftedPrefill, 64, false},
+        FCCase{Qwen4ExpPredictorInvocation::ShiftedPrefill, 512, false},
+    };
+    for (const auto &tc : fc_cases)
+    {
+        BufferArena arena{::llaminar2::test::cpuArenaFixtureConfig(nullptr, 256u * 1024u * 1024u)};
+        ASSERT_TRUE(arena.registerBuffer(BufferId::HIDDEN_STATE, tc.rows, 10240, "FP32", DeviceId::cpu()));
+        ASSERT_TRUE(arena.registerBuffer(BufferId::MTP_EMBEDDING, tc.rows, 2560, "FP32", DeviceId::cpu()));
+        ASSERT_TRUE(arena.registerBuffer(BufferId::MTP_NORM_HIDDEN, tc.rows, 10240, "FP32", DeviceId::cpu()));
+        ASSERT_TRUE(arena.registerBuffer(BufferId::MTP_NORM_EMBEDDING, tc.rows, 2560, "FP32", DeviceId::cpu()));
+        ASSERT_TRUE(arena.registerBuffer(BufferId::MTP_CONCAT, tc.rows, 20480, "FP32", DeviceId::cpu()));
+        ASSERT_TRUE(arena.registerBuffer(BufferId::MTP_PROJECTED, tc.rows, 10240, "FP32", DeviceId::cpu()));
+        ASSERT_TRUE(arena.allocate());
+
+        std::vector<int> live{tc.rows};
+        const auto rows = Qwen4ExpPredictorRows::admit(
+            1, tc.rows, DeviceId::cpu(),
+            tc.invocation == Qwen4ExpPredictorInvocation::ShiftedPrefill ? &live : nullptr,
+            nullptr);
+        const Qwen4ExpPredictorContext ctx{
+            fa_identity, rows, 2560, 320, 1e-6f, DeviceId::cpu(), nullptr, "mtp0_"};
+        ComputeGraph graph;
+        graph.addNode("embed_ready", nullptr, DeviceId::cpu());
+        const auto fc_name = Qwen4ExpPredictorBuilder::appendInputMix(
+            graph, arena, ctx, f.weights, f.store,
+            Qwen4ExpFloatBinding{*arena.getSharedTensor(BufferId::HIDDEN_STATE), BufferId::HIDDEN_STATE},
+            tc.invocation, "embed_ready", {});
+        ASSERT_EQ(fc_name, "mtp0_fc");
+        const auto *fc_node = graph.getNode("mtp0_fc");
+        ASSERT_NE(fc_node, nullptr);
+        const auto *fc_stage = dynamic_cast<const GEMMStage *>(fc_node->stage.get());
+        ASSERT_NE(fc_stage, nullptr);
+        const auto &p = fc_stage->getParams();
+        EXPECT_EQ(p.m, 4 * tc.rows);
+        EXPECT_EQ(p.n, 2560);
+        EXPECT_EQ(p.k, 5120);
+        EXPECT_EQ(p.force_decode_equivalent_verifier_prefill, tc.expect_decode_equivalent);
+        EXPECT_EQ(p.verifier_row_range.has_value(), tc.expect_decode_equivalent);
+        EXPECT_FALSE(p.prefill_live_rows.has_value());
+        if (tc.expect_decode_equivalent)
+        {
+            EXPECT_EQ(p.verifier_row_range->physicalRows(), 4 * tc.rows);
+            EXPECT_EQ(p.verifier_row_range->captureIdentity().repeats_per_row, 4);
+        }
+        EXPECT_NE(fc_stage->graphCaptureVariantSignature(), 0u);
+    }
+
+    // 2. QwenGraphBase::addBranchAttentionReadOnly (`mtp0_hc_attn_read_down/up`)
+    //    and Qwen35Graph::buildMTPFAKVCacheAppendGraphForLayer (`mtp0_kv_proj`):
+    MPIContext mpi{0, 1, MPI_COMM_WORLD};
+    auto kv_cache = createCPURingKVCache(
+        ActivationPrecision::FP32, mpi, 1, 1, 1024, /*n_kv_heads=*/2, /*head_dim=*/256, DeviceId::cpu());
+    const auto legacy_layer = toLegacyLayerWeights(f.weights.fa_block);
+    for (const int rows : {16, 64, 512})
+    {
+        const bool expect_decode_equiv = rows <= 16;
+        std::vector<int> predictor_live{rows};
+        const auto predictor = Qwen4ExpPredictorResidualBinding::forShiftedPrefill(
+            f.identity, f.weights,
+            Qwen4ExpPredictorRows::admit(1, rows, DeviceId::cpu(), &predictor_live, nullptr),
+            layout);
+        test::HCQueryActivations activation(rows);
+        FP32Tensor k_buf{{static_cast<size_t>(rows), 512}}, v_buf{{static_cast<size_t>(rows), 512}};
+        activation.buffers.K = &k_buf;
+        activation.buffers.V = &v_buf;
+        std::vector<int> positions(static_cast<size_t>(rows), 0);
+
+        for (const auto policy : {QuantizedActivationOperandPrecision::SingleQ8,
+                                  QuantizedActivationOperandPrecision::TwoTermQ8})
+        {
+            auto config = f.config;
+            config.qfn_hc_up_activation = policy;
+            ResidualBodyProbe probe(config);
+            probe.setPreparedWeightStore(&f.store);
+
+            ComputeGraph hc_graph;
+            ASSERT_NO_THROW(probe.addBranchAttentionReadOnly(
+                hc_graph, "mtp0_", activation.buffers, 48, rows, DeviceId::cpu(), &predictor));
+            const auto &down_p = test::hcQueryStage(hc_graph, "mtp0_hc_attn_read_down").getParams();
+            const auto &up_p = test::hcQueryStage(hc_graph, "mtp0_hc_attn_read_up").getParams();
+            EXPECT_EQ(down_p.m, rows);
+            EXPECT_EQ(down_p.force_decode_equivalent_verifier_prefill, expect_decode_equiv);
+            EXPECT_EQ(down_p.verifier_row_range.has_value(), expect_decode_equiv);
+            EXPECT_EQ(up_p.m, rows);
+            EXPECT_EQ(up_p.force_decode_equivalent_verifier_prefill, expect_decode_equiv);
+            EXPECT_EQ(up_p.quantized_operand_precision, policy);
+            if (expect_decode_equiv || policy == QuantizedActivationOperandPrecision::TwoTermQ8)
+            {
+                ASSERT_TRUE(up_p.verifier_row_range.has_value());
+                EXPECT_EQ(up_p.verifier_row_range->countOwner(), predictor_live.data());
+                EXPECT_EQ(up_p.verifier_row_range->physicalRows(), rows);
+            }
+            else
+            {
+                EXPECT_FALSE(up_p.verifier_row_range.has_value());
+            }
+        }
+
+        ResidualBodyProbe kv_probe(f.config);
+        kv_probe.setPreparedWeightStore(&f.store);
+        ComputeGraph kv_graph = kv_probe.buildMTPFAKVCacheAppendGraphForLayer(
+            legacy_layer, activation.buffers, fa_identity, rows, 1,
+            kv_cache.get(), positions.data(), nullptr, nullptr,
+            DeviceId::cpu(), "mtp0_", 0, &predictor);
+        const auto *kv_node = kv_graph.getNode("mtp0_kv_proj");
+        ASSERT_NE(kv_node, nullptr);
+        const auto *kv_stage = dynamic_cast<const FusedQKVGEMMStage *>(kv_node->stage.get());
+        ASSERT_NE(kv_stage, nullptr);
+        const auto &kv_p = kv_stage->getParams();
+        EXPECT_EQ(kv_p.m, rows);
+        EXPECT_EQ(kv_p.force_decode_equivalent_verifier_prefill, expect_decode_equiv);
+        EXPECT_EQ(kv_p.verifier_row_range.has_value(), expect_decode_equiv);
+        EXPECT_FALSE(kv_p.prefill_live_rows.has_value());
+    }
 }

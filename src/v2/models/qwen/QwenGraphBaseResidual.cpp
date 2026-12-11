@@ -348,12 +348,19 @@ void QwenGraphBase::addBranchAttentionReadOnly(ComputeGraph &graph,
         throw std::invalid_argument("Dense0 KV-only HC read must retain its original rows and participant");
     const auto prepared_read=readWeights(predictor ? predictor->weights().fa_block.flash_next.attention :
         layerWeightBindingsForGraph(layer_idx).flash_next.attention,prepared_weight_store_,device);
+    // Large shifted-prefill buckets (rows > 16) use ordinary fast prefill GEMM
+    // with device-counted live rows on HC read_down while retaining exact
+    // TwoTermQ8 live-row correction on read_up; M <= 16 keeps exact decode-
+    // equivalent verifier arithmetic.
+    const bool predictor_decode_equivalent = predictor && rows <= 16;
     auto context=mixerContext(config_, mpi_ctx_.get(), prefix + "hc_attn_", prefix + "attn_norm",
         predictor ? predictor->rows().primitives() : modelExtensionRows(rows,device),device,
-        predictor ? std::optional{predictor->rows().tokens()} : std::nullopt);
-    if (predictor) context.arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
+        predictor_decode_equivalent ? std::optional{predictor->rows().tokens()} : std::nullopt);
+    if (predictor_decode_equivalent) context.arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
     else if (usesHCUpCorrection(config_,prepared_read.up))
-        context.upProjectionRows = singleRequestProjectionQueryRows(rows, device);
+        context.upProjectionRows = predictor
+            ? std::optional{predictor->rows().tokens()}
+            : singleRequestProjectionQueryRows(rows, device);
     if(!predictor&&config_.qfn_hc_norm_q8_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)

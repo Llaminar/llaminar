@@ -215,10 +215,21 @@ std::string Qwen4ExpPredictorBuilder::appendInputMix(ComputeGraph &graph,BufferA
     auto concatenation=std::make_unique<Qwen4ExpBranchConcatStage>(Qwen4ExpBranchConcatStage::Params{
         .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows.tokens(),.hidden_dim=c.hidden,
         .hidden=normalized_hidden,.embedding=normalized_embedding,.output=concat});
+    // Large shifted-prefill buckets (M > 16 tokens -> 4*M > 64 branch rows)
+    // populate the shifted predictor KV cache via ordinary fast prefill GEMM
+    // rather than small-M decode-equivalent GEMV, while Draft and small
+    // (M <= 16) shifted-prefill invocations retain exact serial-row arithmetic.
+    // Note: c.rows.branches() carries repeat_ == 4, which ROCm's
+    // activePrefillLiveRowsPtr() does not scale, so ordinary prefill leaves
+    // prefill_live_rows unset and executes over the bucket's physical rows.
+    const bool decode_equivalent_fc =
+        invocation == Qwen4ExpPredictorInvocation::Draft ||
+        c.rows.tokens().physicalRows() <= 16;
     auto projection=std::make_unique<GEMMArenaReshapeStage>(GEMMStage::Params{
         .device_id=c.device,.mpi_ctx=c.mpi,.B=fc.tensor(),
         .m=Qwen4ExpPredictorProjectionGeometry::perBranchRows(c.rows.tokens().physicalRows(),qwen4exp::kResidualBranches),.n=c.hidden,.k=c.hidden*2,
-        .force_decode_equivalent_verifier_prefill=true,.verifier_row_range=c.rows.branches(),
+        .force_decode_equivalent_verifier_prefill=decode_equivalent_fc,
+        .verifier_row_range=decode_equivalent_fc ? std::optional{c.rows.branches()} : std::nullopt,
         .prepared_ref=fc.ref(),.prepared_store=&store},std::move(input_view),std::move(output_view));
     // Constructor validation for every operation completes before adding any node.
     graph.addNode(c.prefix+"norm_hidden",std::move(hidden_norm),c.device);
