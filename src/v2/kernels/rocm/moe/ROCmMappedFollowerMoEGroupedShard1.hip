@@ -71,7 +71,7 @@ namespace llaminar2::rocm
     namespace mapped_follower_moe_grouped
     {
         /** @brief Explicit all-19-codebook compatibility grouped follower kernel (256 VGPRs/wave -> 0B spills). */
-        __global__ __launch_bounds__(128, 1) void fastMappedFollowerMoEGroupedCompatKernel(
+        __global__ __launch_bounds__(256, 1) void fastMappedFollowerMoEGroupedCompatKernel(
             MappedFollowerMoEGroupedArgs args,
             NativeEmbeddingIQTables iq_tables)
         {

@@ -166,7 +166,7 @@ namespace llaminar2::rocm
 
         args.routed_gate_policy = makeGroupedFollowerUniformOrderedPolicy(args.hidden_columns);
         args.routed_down_policy = makeGroupedFollowerUniformOrderedPolicy(args.routed_columns);
-        args.max_group_c = (args.physical_rows <= 8) ? 3u : 4u;
+        args.max_group_c = 4u;
 
         const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
         const std::uint64_t clock_rate_khz = static_cast<std::uint64_t>(rocmServiceWallClockRateKHz(hardware));
@@ -200,18 +200,18 @@ namespace llaminar2::rocm
             cus > 8u ? 6u : (cus > 4u ? 4u : 0u));
 
         const auto adm = NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
-            device, fn, 128u, /*dynamic_bytes=*/0u, generation,
+            device, fn, 256u, /*dynamic_bytes=*/0u, generation,
             NativeResidentLaunchPolicy::Ordinary, co_residency);
         if (adm.resources().private_bytes != 0u)
             throw std::runtime_error("ROCm grouped mapped follower MoE requires zero private memory and zero register spills");
 
-        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors() * 6u));
+        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors() * 3u));
         return PreparedMappedFollowerMoE{
             .device = device,
             .generation = generation,
             .fn = fn,
             .grid = grid,
-            .block_dim = 128u,
+            .block_dim = 256u,
             .dynamic_bytes = 0u,
             .resources = adm.resources(),
             .iq_tables = iq_tables,
@@ -251,7 +251,7 @@ namespace llaminar2::rocm
         const hipError_t err = hipLaunchKernel(
             program.fn,
             dim3(program.grid, 1u, 1u),
-            dim3(128u, 1u, 1u),
+            dim3(program.block_dim, 1u, 1u),
             params,
             0u,
             hip_stream);
