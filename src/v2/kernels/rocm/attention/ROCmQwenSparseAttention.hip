@@ -677,7 +677,7 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
             if (p.decode_screen_mode != QwenSparseDecodeScreenMode::Auto)
                 return p.decode_screen_mode;
             // Track 76 ROCm (gfx906/gfx1100) empirical decode dispatch across 16K/32K/64K x M={1,2,4,8,16}:
-            // FP32 Q x K8 (e_q == 0, 4x64 51-VGPR native v_fma_f32) outperforms 2-Slice Q8 sdot4 on
+            // FP32 Q x K8 (e_q == 0, 4x64 SGPR-q native v_fma_f32) outperforms 2-Slice Q8 sdot4 on
             // non-IMMA AMD GPUs across M = 1..16 (14/15 outright wins, up to -47.3 us vs 2Q and 1.96x vs Oracle).
             return QwenSparseDecodeScreenMode::FP32;
         };

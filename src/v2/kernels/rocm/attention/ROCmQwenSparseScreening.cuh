@@ -901,8 +901,14 @@ __global__ __launch_bounds__(256, 4) void screenPoolsFP32SingleRow256(QwenSparse
 
 /**
  * @brief Track 76 multi-row zero-query-error `FP32 Q x K8` screener (`4 rows x 64 pools`, 1 wave64/row).
- * @details Stages `sQ[4][4][128]` (8 KB), conflict-free `sK[64][33]` (8.4 KB), `sKm[64]` (1 KB),
- * and `sMeta[4]` (576 B) = **18,240 B LDS** (`3 CTAs/CU` on gfx906, `0 B` spills).
+ * @details Each 64-thread row group reads its prepared FP32 query (`4 heads x 128`, 2 KB) as a
+ * wave-uniform operand through the scalar cache (`s_load_dwordx16`, 4 words x 4 heads per step)
+ * instead of broadcasting it out of LDS: every lane of a wave consumes the identical q element, so an
+ * LDS broadcast pays one LDS return per lane while `SMEM` pays one scalar fetch per wave. The q rows
+ * are written by `prepareQueryQ8Kernel` in an earlier launch, so the per-dispatch scalar-cache
+ * invalidation makes the constant-address read coherent. The per-head FMA order is unchanged
+ * (word ascending, `x,y,z,w` within a word), so the scores are bit-identical to the LDS-q form.
+ * LDS: conflict-free `sK[64][33]` (8.4 KB), `sKm[64]` (1 KB), and `sMeta[4]` (576 B) = **10,048 B**.
  */
 template <int KChunk>
 __global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseIndexer p)
@@ -923,24 +929,11 @@ __global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseInd
         return;
     const int k_end = (k_start + KChunk < max_blocks) ? (k_start + KChunk) : max_blocks;
 
-    __shared__ __align__(16) float sQ[4][4][128];          // 8,192 B
     __shared__ __align__(16) std::uint32_t sK[64][33];     // 8,448 B
     __shared__ __align__(16) float4 sKm[64];               // 1,024 B
-    __shared__ __align__(16) QsaFP32RowMetaLDS sMeta[4];   //   576 B -> 18,240 B total
+    __shared__ __align__(16) QsaFP32RowMetaLDS sMeta[4];   //   576 B -> 10,048 B total
 
     const int tid = int(threadIdx.x);
-    #pragma unroll
-    for (int it = 0; it < 2; ++it)
-    {
-        const int i = it * 256 + tid; // 0..511 float4 across 4 rows x 128 float4
-        const int rl = i >> 7;
-        const int f4 = i & 127;
-        const int row = row_base + rl;
-        const int rb = (row < r.live_rows) ? ((r.prefix_tokens + row + 1) / 4) : 0;
-        reinterpret_cast<float4 *>(sQ[rl])[f4] = (rb > QwenSparseBlocks)
-            ? reinterpret_cast<const float4 *>(p.prepared_query + std::size_t(row) * 512)[f4]
-            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
     if (tid < 64)
     {
         const int rl = tid >> 4;
@@ -967,15 +960,24 @@ __global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseInd
     }
     __syncthreads();
 
-    const int rl = tid >> 6;
+    // `rl` is uniform across each wave (wave64: one wave/row; wave32: two waves/row), so `row`,
+    // `row_blocks`, and the query pointer live in SGPRs.
+    const int rl = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int kl = tid & 63;
     const int row = row_base + rl;
     const int raw_b = (row < r.live_rows) ? ((r.prefix_tokens + row + 1) / 4) : 0;
     const int row_blocks = (raw_b > QwenSparseBlocks) ? raw_b : 0;
-    const auto *q0_4 = reinterpret_cast<const float4 *>(sQ[rl][0]);
-    const auto *q1_4 = reinterpret_cast<const float4 *>(sQ[rl][1]);
-    const auto *q2_4 = reinterpret_cast<const float4 *>(sQ[rl][2]);
-    const auto *q3_4 = reinterpret_cast<const float4 *>(sQ[rl][3]);
+    using QsaF32x16 = float __attribute__((ext_vector_type(16)));
+#if defined(__HIP_DEVICE_COMPILE__)
+    using QsaConstF32x16 = const QsaF32x16 __attribute__((address_space(4)));
+    using QsaConstBytes = const std::uint8_t __attribute__((address_space(4)));
+#else
+    using QsaConstF32x16 = const QsaF32x16;
+    using QsaConstBytes = const std::uint8_t;
+#endif
+    // Only dereferenced when `row_blocks > 0`, which implies `row < live_rows` (in-bounds q row).
+    const auto *qs = reinterpret_cast<QsaConstF32x16 *>(reinterpret_cast<QsaConstBytes *>(
+        reinterpret_cast<std::uintptr_t>(p.prepared_query) + std::size_t(row) * 512u * sizeof(float)));
     auto *packed_out = reinterpret_cast<std::uint32_t *>(p.scores);
 
     #pragma unroll 1
@@ -1005,22 +1007,27 @@ __global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseInd
         if (row_blocks > 0 && kl < tlen && blk < row_blocks)
         {
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-            #pragma unroll 2
-            for (int w = 0; w < 32; ++w)
+            #pragma unroll 1
+            for (int j = 0; j < 8; ++j)
             {
-                const std::uint32_t kw = sK[kl][w];
-                const float k0 = static_cast<float>(static_cast<std::int8_t>(kw & 0xffu));
-                const float k1 = static_cast<float>(static_cast<std::int8_t>((kw >> 8) & 0xffu));
-                const float k2 = static_cast<float>(static_cast<std::int8_t>((kw >> 16) & 0xffu));
-                const float k3 = static_cast<float>(static_cast<std::int8_t>(kw >> 24));
-                const float4 q0 = q0_4[w];
-                d0 = fmaf(q0.w, k3, fmaf(q0.z, k2, fmaf(q0.y, k1, fmaf(q0.x, k0, d0))));
-                const float4 q1 = q1_4[w];
-                d1 = fmaf(q1.w, k3, fmaf(q1.z, k2, fmaf(q1.y, k1, fmaf(q1.x, k0, d1))));
-                const float4 q2 = q2_4[w];
-                d2 = fmaf(q2.w, k3, fmaf(q2.z, k2, fmaf(q2.y, k1, fmaf(q2.x, k0, d2))));
-                const float4 q3 = q3_4[w];
-                d3 = fmaf(q3.w, k3, fmaf(q3.z, k2, fmaf(q3.y, k1, fmaf(q3.x, k0, d3))));
+                // Head h, words 4j..4j+3 (16 floats) per scalar load; head stride is 8 x 16 floats.
+                const QsaF32x16 Q0 = qs[0 * 8 + j];
+                const QsaF32x16 Q1 = qs[1 * 8 + j];
+                const QsaF32x16 Q2 = qs[2 * 8 + j];
+                const QsaF32x16 Q3 = qs[3 * 8 + j];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                {
+                    const std::uint32_t kw = sK[kl][j * 4 + i];
+                    const float k0 = static_cast<float>(static_cast<std::int8_t>(kw & 0xffu));
+                    const float k1 = static_cast<float>(static_cast<std::int8_t>((kw >> 8) & 0xffu));
+                    const float k2 = static_cast<float>(static_cast<std::int8_t>((kw >> 16) & 0xffu));
+                    const float k3 = static_cast<float>(static_cast<std::int8_t>(kw >> 24));
+                    d0 = fmaf(Q0[4 * i + 3], k3, fmaf(Q0[4 * i + 2], k2, fmaf(Q0[4 * i + 1], k1, fmaf(Q0[4 * i + 0], k0, d0))));
+                    d1 = fmaf(Q1[4 * i + 3], k3, fmaf(Q1[4 * i + 2], k2, fmaf(Q1[4 * i + 1], k1, fmaf(Q1[4 * i + 0], k0, d1))));
+                    d2 = fmaf(Q2[4 * i + 3], k3, fmaf(Q2[4 * i + 2], k2, fmaf(Q2[4 * i + 1], k1, fmaf(Q2[4 * i + 0], k0, d2))));
+                    d3 = fmaf(Q3[4 * i + 3], k3, fmaf(Q3[4 * i + 2], k2, fmaf(Q3[4 * i + 1], k1, fmaf(Q3[4 * i + 0], k0, d3))));
+                }
             }
             packed_out[std::size_t(row) * p.block_capacity + blk] =
                 qsaPackFP32Joint16BF16(sMeta[rl], sKm[kl], d0, d1, d2, d3);
