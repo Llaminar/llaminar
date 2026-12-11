@@ -691,6 +691,34 @@ namespace llaminar2
 #if defined(HAVE_CUDA)
         if (params_.device_id.is_cuda())
         {
+            // Replace the kernel interface's conservative GQA split upper bound
+            // with the exact stage-local split capacity before applying prefill floors,
+            // matching WorkspaceMemoryEstimator byte-for-byte.
+            const int exact_cuda_decode_splits =
+                attention_workspace::cudaGQADecodeSplitCapacity(
+                    workspace_heads,
+                    std::max(1, params_.n_kv_heads),
+                    workspace_kv_capacity);
+            const auto exact_compact_reqs =
+                attention_workspace::requirements({
+                    .compact_query_rows = workspace_partial_rows,
+                    .request_count = workspace_cardinality.request_count,
+                    .local_query_heads = workspace_heads,
+                    .local_kv_heads = std::max(1, params_.n_kv_heads),
+                    .head_dim = workspace_head_dim,
+                    .context_rows = workspace_kv_capacity,
+                    .decode_splits = exact_cuda_decode_splits,
+                    .include_device_params = false,
+                    .include_fp32_kv_conversion = false,
+                });
+            for (auto &buffer : reqs.buffers)
+            {
+                if (const auto *exact = exact_compact_reqs.find(buffer.name))
+                {
+                    buffer.size_bytes = exact->size_bytes;
+                }
+            }
+
             const int device_index =
                 params_.device_id.toKernelDeviceIndex();
             const auto physical = cuda::fa2_policy::bindCUDAFA2Hardware(

@@ -385,6 +385,25 @@ namespace llaminar2
                 cudaHardwareMetadata().at(device_idx), kv_capacity, n_heads);
         }
 
+        static int computeGQADecodeSplitEnvelopeForDevice(
+            int kv_capacity,
+            int n_heads,
+            int n_kv_heads,
+            int head_dim,
+            int device_idx,
+            int head_start = 0,
+            int gqa_n_rep = 0)
+        {
+            return fa2_policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(
+                cudaHardwareMetadata().at(device_idx),
+                kv_capacity,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                head_start,
+                gqa_n_rep);
+        }
+
         static int sanitizeSmallDecodeQueryRows(int query_rows)
         {
             return (query_rows > 1 && query_rows <= MAX_SMALL_DECODE_ROWS) ? query_rows : 1;
@@ -710,10 +729,14 @@ namespace llaminar2
                 // Flash Decoding for single-token decode
                 const int launch_kv_capacity =
                     dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
-                const int num_splits = computeDecodeSplitEnvelopeForDevice(
+                const int num_splits = computeGQADecodeSplitEnvelopeForDevice(
                     launch_kv_capacity,
                     n_heads,
-                    device_idx);
+                    n_kv_heads,
+                    head_dim,
+                    device_idx,
+                    head_start,
+                    gqa_n_rep);
 
                 if (!allocateWorkspace(n_heads, head_dim, num_splits))
                 {
@@ -1119,10 +1142,14 @@ namespace llaminar2
                     // DECODE: native 16-bit KV loads expand only in registers
                     const int launch_kv_capacity =
                         dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
-                    const int num_splits = computeDecodeSplitEnvelopeForDevice(
+                    const int num_splits = computeGQADecodeSplitEnvelopeForDevice(
                         launch_kv_capacity,
                         n_heads,
-                        dev);
+                        n_kv_heads,
+                        head_dim,
+                        dev,
+                        head_start,
+                        gqa_n_rep);
 
                     if (!allocateWorkspace(n_heads, head_dim, num_splits))
                     {
@@ -1195,10 +1222,14 @@ namespace llaminar2
                     const int launch_kv_capacity =
                         dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
                     const int max_num_splits =
-                        computeDecodeSplitEnvelopeForDevice(
+                        computeGQADecodeSplitEnvelopeForDevice(
                             launch_kv_capacity,
                             n_heads,
-                            dev);
+                            n_kv_heads,
+                            head_dim,
+                            dev,
+                            head_start,
+                            gqa_n_rep);
                     int result;
                     {
                         CUDA_KERNEL_PROFILE_SCOPE_STREAM(
@@ -1739,7 +1770,14 @@ namespace llaminar2
             }
 
             const int max_num_splits =
-                computeDecodeSplitEnvelopeForDevice(max_kv_len, n_heads, dev);
+                computeGQADecodeSplitEnvelopeForDevice(
+                    max_kv_len,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    dev,
+                    head_start,
+                    gqa_n_rep);
             if (!allocateWorkspace(n_heads, head_dim, max_num_splits))
             {
                 LOG_ERROR("[CUDAFlashAttentionKernelT<FP32>::compute_device_request_batch_decode_equivalent] Workspace binding failed");
@@ -1867,7 +1905,7 @@ namespace llaminar2
                 .local_kv_heads = n_heads,
                 .head_dim = head_dim,
                 .context_rows = max_kv_len,
-                .decode_splits = MAX_NUM_SPLITS,
+                .decode_splits = attention_workspace::kMaximumCUDAGQADecodeSplits,
                 .include_device_params = true,
                 .include_fp32_kv_conversion = true,
             };
@@ -1884,7 +1922,7 @@ namespace llaminar2
 
             LOG_TRACE("[CUDAFlashAttentionKernelT<FP32>::getWorkspaceRequirements] "
                       << "batch=" << batch_size << " n_heads=" << n_heads << " head_dim=" << head_dim
-                      << " num_splits=" << MAX_NUM_SPLITS
+                      << " num_splits=" << attention_workspace::kMaximumCUDAGQADecodeSplits
                       << " max_kv_len=" << max_kv_len
                       << " => partial_output=" << (partial_output->size_bytes / 1024) << "KB"
                       << ", partial_m=" << partial_m->size_bytes << "B"

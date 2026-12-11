@@ -1774,7 +1774,7 @@ namespace
             (batch_idx * n_heads + head_idx) * max_num_splits;
 
         __shared__ float global_l;
-        __shared__ float split_scales[32];
+        __shared__ float split_scales[llaminar2::attention_workspace::kMaximumCUDAGQADecodeSplits];
 
         if (tid == 0)
         {
@@ -2049,6 +2049,10 @@ namespace
     }
 
 #if LLAMINAR_CUDA_FLASH_ATTENTION_SHARD_IS(6) // decode/parameter shard
+#include "CUDAFlashAttentionDecodeGQA.cuh"
+#endif
+
+#if LLAMINAR_CUDA_FLASH_ATTENTION_SHARD_IS(6) // decode/parameter shard
     /**
      * @brief Reduce grouped verifier partials with each row's serial split count.
      *
@@ -2083,7 +2087,7 @@ namespace
             (verifier_row * n_heads + head_idx) * max_num_splits;
 
         __shared__ float global_l;
-        __shared__ float split_scales[32];
+        __shared__ float split_scales[llaminar2::attention_workspace::kMaximumCUDAGQADecodeSplits];
 
         if (tid == 0)
         {
@@ -3974,7 +3978,8 @@ static int nativeKVDecodeLaunch(
     if (!Q || !K || !V || !O || !O_partial || !m_partial || !l_partial ||
         !stream || total_rows <= 0 || query_rows <= 0 || kv_len <= 0 ||
         n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || head_dim > 256 ||
-        num_splits <= 0 || num_splits > 32 ||
+        num_splits <= 0 ||
+        num_splits > llaminar2::attention_workspace::kMaximumCUDAGQADecodeSplits ||
         (row_local && (!device_params || total_rows >
             llaminar2::attention::kMaxGroupedVerifierAttentionRows)))
         return -1;
@@ -3983,14 +3988,57 @@ static int nativeKVDecodeLaunch(
 
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
-    const dim3 phase_grid(n_heads, num_splits, total_rows);
-    flash_decoding_nativekv_kernel<KV_TYPE, ROW_MODE>
-        <<<phase_grid, 256, head_dim * sizeof(float), cuda_stream>>>(
-            Q, static_cast<const NativeKVElement<KV_TYPE> *>(K),
-            static_cast<const NativeKVElement<KV_TYPE> *>(V),
-            O_partial, m_partial, l_partial, kv_len, n_heads, n_kv_heads,
-            head_dim, num_splits, scale, device_params, query_rows,
-            head_start, gqa_n_rep);
+    const bool aligned_16b =
+        ((reinterpret_cast<uintptr_t>(K) | reinterpret_cast<uintptr_t>(V)) & 0xFu) == 0u;
+    const bool use_gqa_kernel =
+        aligned_16b && (head_dim == 64 || head_dim == 128 || head_dim == 256);
+    if (use_gqa_kernel)
+    {
+        const int gqa_sub =
+            llaminar2::cuda::fa2_policy::selectGQADecodeSubgroupForSplits(
+                n_heads, n_kv_heads, num_splits, head_start, gqa_n_rep);
+        constexpr int row_mode =
+            (ROW_MODE == FlashDecodeRowMode::OrdinaryBatch)
+                ? 0
+                : (ROW_MODE == FlashDecodeRowMode::SharedKVVerifier ? 1 : 2);
+        const auto *k_typed = static_cast<const NativeKVElement<KV_TYPE> *>(K);
+        const auto *v_typed = static_cast<const NativeKVElement<KV_TYPE> *>(V);
+        if (head_dim == 256)
+        {
+            launchGQADecodeBySubgroup<KV_TYPE, 256>(
+                gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
+                query_rows, kv_len, scale, Q, k_typed, v_typed,
+                O_partial, m_partial, l_partial, device_params,
+                head_start, gqa_n_rep, cuda_stream);
+        }
+        else if (head_dim == 128)
+        {
+            launchGQADecodeBySubgroup<KV_TYPE, 128>(
+                gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
+                query_rows, kv_len, scale, Q, k_typed, v_typed,
+                O_partial, m_partial, l_partial, device_params,
+                head_start, gqa_n_rep, cuda_stream);
+        }
+        else
+        {
+            launchGQADecodeBySubgroup<KV_TYPE, 64>(
+                gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
+                query_rows, kv_len, scale, Q, k_typed, v_typed,
+                O_partial, m_partial, l_partial, device_params,
+                head_start, gqa_n_rep, cuda_stream);
+        }
+    }
+    else
+    {
+        const dim3 phase_grid(n_heads, num_splits, total_rows);
+        flash_decoding_nativekv_kernel<KV_TYPE, ROW_MODE>
+            <<<phase_grid, 256, head_dim * sizeof(float), cuda_stream>>>(
+                Q, static_cast<const NativeKVElement<KV_TYPE> *>(K),
+                static_cast<const NativeKVElement<KV_TYPE> *>(V),
+                O_partial, m_partial, l_partial, kv_len, n_heads, n_kv_heads,
+                head_dim, num_splits, scale, device_params, query_rows,
+                head_start, gqa_n_rep);
+    }
     // Surface a failed producer before submitting its dependent reduction.
     if (cudaGetLastError() != cudaSuccess)
         return -1;

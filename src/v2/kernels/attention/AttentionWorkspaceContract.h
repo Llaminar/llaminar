@@ -41,6 +41,49 @@ namespace llaminar2::attention_workspace
     inline constexpr int kMaximumDecodeSplits = 32;
 
     /**
+     * Maximum split-decode partition count for CUDA GQA-grouped Flash-Decode.
+     *
+     * High-GQA low-KV-head geometries (e.g., 12:1 or 6:1 at TP=2/TP=4) collapse
+     * all query heads sharing one KV head into a single CTA so each KV byte is
+     * read from DRAM once. Allowing up to 128 splits saturates all GPU SMs
+     * (82 on RTX 3090, 108 on A100, 128 on RTX 4090) in one wave without
+     * enlarging workspaces on non-GQA or ROCm/CPU paths.
+     */
+    inline constexpr int kMaximumCUDAGQADecodeSplits = 128;
+
+    /**
+     * Context-length threshold above which CUDA high-GQA Flash-Decode expands
+     * from the 32-split L2-resident envelope to the 128-split SM-wave envelope.
+     *
+     * At `<= 4096` tokens (`<= 4 MB` FP16 KV per head at HD=256), KV fits inside
+     * GPU L2 cache; keeping `<= 32` splits avoids extra partial workspace bytes
+     * and preserves exact short-context split-tree byte-equivalence.
+     */
+    inline constexpr int kCUDAGQALongContextMinRows = 4096;
+
+    /**
+     * @brief Decode split workspace capacity for CUDA attention geometry.
+     * @param local_query_heads Participant-local query heads.
+     * @param local_kv_heads Participant-local KV heads.
+     * @param context_rows Maximum sequence/KV capacity in tokens.
+     * @return Expanded split capacity for long-context high-GQA low-KV-head shapes, else 32.
+     */
+    [[nodiscard]] inline constexpr int cudaGQADecodeSplitCapacity(
+        int local_query_heads,
+        int local_kv_heads,
+        int context_rows = kCUDAGQALongContextMinRows + 1) noexcept
+    {
+        if (context_rows > kCUDAGQALongContextMinRows &&
+            local_query_heads > 0 && local_kv_heads > 0 &&
+            local_kv_heads <= 4 &&
+            (local_query_heads / local_kv_heads) >= 4)
+        {
+            return kMaximumCUDAGQADecodeSplits;
+        }
+        return kMaximumDecodeSplits;
+    }
+
+    /**
      * @brief Complete immutable geometry of one attention workspace member.
      *
      * The compact query cardinality and request cardinality are deliberately

@@ -75,4 +75,112 @@ namespace llaminar2::cuda::fa2_policy
         return static_cast<int>(std::clamp<std::int64_t>(
             desired, 1, std::min(capacity_bound, attention_workspace::kMaximumDecodeSplits)));
     }
+
+    /**
+     * @brief Select the largest exact GQA head-subgroup divisor sharing one KV head.
+     * @param n_heads Participant-local query heads.
+     * @param n_kv_heads Participant-local KV heads.
+     * @param head_start Global query-head offset when replicated KV heads are active.
+     * @param gqa_n_rep Global query-to-KV head ratio when replicated KV heads are active (>0).
+     * @param max_subgroup Optional upper bound on subgroup width (default 12).
+     * @return Subgroup width in {1, 2, 3, 4, 6, 8, 12} where every head in a subgroup
+     *         maps to the identical physical kv_head_idx.
+     */
+    [[nodiscard]] inline constexpr int selectGQADecodeSubgroup(
+        int n_heads,
+        int n_kv_heads,
+        int head_start = 0,
+        int gqa_n_rep = 0,
+        int max_subgroup = 12) noexcept
+    {
+        if (n_heads <= 0 || n_kv_heads <= 0)
+            return 1;
+        const int effective_gqa = (gqa_n_rep > 0)
+                                      ? gqa_n_rep
+                                      : ((n_heads == n_kv_heads) ? 1 : (n_heads / n_kv_heads));
+        if (effective_gqa <= 0)
+            return 1;
+        const int local_offset = (gqa_n_rep > 0) ? head_start : 0;
+        constexpr int kCandidates[] = {12, 8, 6, 4, 3, 2, 1};
+        for (int sub : kCandidates)
+        {
+            if (sub <= max_subgroup &&
+                (effective_gqa % sub == 0) &&
+                (local_offset % sub == 0) &&
+                (n_heads % sub == 0))
+            {
+                return sub;
+            }
+        }
+        return 1;
+    }
+
+    /**
+     * @brief Select launch subgroup width balancing DRAM reuse and SM occupancy for `num_splits`.
+     *
+     * Under the long-context SM-wave split envelope (`num_splits > 32`), full-GQA grouping
+     * (up to 12 heads/CTA) reads each KV byte from DRAM once while filling all SMs in one wave.
+     * Under the short-context / L2-resident split envelope (`num_splits <= 32`), capping `8:1`
+     * and `12:1` subgroups at `4` launches `2..3 * num_splits` CTAs to saturate all SMs at
+     * lower latency while remaining strictly 0-ULP identical to 1-head Flash-Decode.
+     */
+    [[nodiscard]] inline constexpr int selectGQADecodeSubgroupForSplits(
+        int n_heads,
+        int n_kv_heads,
+        int num_splits,
+        int head_start = 0,
+        int gqa_n_rep = 0) noexcept
+    {
+        const int full_sub = selectGQADecodeSubgroup(n_heads, n_kv_heads, head_start, gqa_n_rep, 12);
+        if (num_splits <= attention_workspace::kMaximumDecodeSplits && full_sub >= 8)
+        {
+            return selectGQADecodeSubgroup(n_heads, n_kv_heads, head_start, gqa_n_rep, 4);
+        }
+        return full_sub;
+    }
+
+    /**
+     * @brief GQA-aware decode split envelope for CUDA native-KV Flash-Decode.
+     *
+     * Preserves the canonical 3-arg split rule whenever GQA grouping is inactive,
+     * short-context (`kv_capacity <= kCUDAGQALongContextMinRows`), or unsupported
+     * (`head_dim` outside {64, 128, 256}), and scales splits up to
+     * `attention_workspace::cudaGQADecodeSplitCapacity(query_heads, kv_heads, kv_capacity)`
+     * on long-context high-GQA shapes so GQA-grouped CTAs fill one full SM wave while
+     * reading the KV cache once. Independent of `total_rows`, preserving byte-exact
+     * M=1 vs M=2..16 verifier parity.
+     */
+    [[nodiscard]] inline int selectCUDAFlashDecodeSplitEnvelopeForGQA(
+        const CUDADeviceHardware &hardware,
+        int kv_capacity,
+        int query_heads,
+        int kv_heads,
+        int head_dim,
+        int head_start = 0,
+        int gqa_n_rep = 0)
+    {
+        const auto physical = bindCUDAFA2Hardware(hardware);
+        if (kv_capacity <= 0 || query_heads <= 0 || kv_heads <= 0)
+            throw std::invalid_argument("CUDA GQA decode split planning requires positive capacity and heads");
+        if (kv_capacity == 1)
+            return 1;
+        const bool gqa_hd = (head_dim == 64 || head_dim == 128 || head_dim == 256);
+        const int gqa_sub = gqa_hd
+                                ? selectGQADecodeSubgroup(query_heads, kv_heads, head_start, gqa_n_rep)
+                                : 1;
+        const int split_cap =
+            attention_workspace::cudaGQADecodeSplitCapacity(query_heads, kv_heads, kv_capacity);
+        if (gqa_sub < 4 || split_cap <= attention_workspace::kMaximumDecodeSplits)
+        {
+            return selectCUDAFlashDecodeSplitEnvelope(hardware, kv_capacity, query_heads);
+        }
+        constexpr int minimum_keys_per_split = 16;
+        const int n_subgroups = std::max(1, query_heads / gqa_sub);
+        const std::int64_t target_ctas_per_sm = (gqa_sub >= 6 && head_dim == 256) ? 1 : 2;
+        const auto desired =
+            std::max<std::int64_t>(1, (target_ctas_per_sm * physical.sm_count) / n_subgroups);
+        const auto capacity_bound = std::max(kv_capacity / minimum_keys_per_split, 1);
+        return static_cast<int>(std::clamp<std::int64_t>(
+            desired, 1, std::min(capacity_bound, split_cap)));
+    }
 }

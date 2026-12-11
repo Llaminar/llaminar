@@ -2226,8 +2226,10 @@ WorkspaceRequirements exactAttentionMemberRequirements(
                .local_kv_heads = local_kv_heads,
                .head_dim = profile.head_dim,
                .context_rows = geometry.max_context_rows,
-               .decode_splits =
-                   attention_workspace::kMaximumDecodeSplits,
+               .decode_splits = geometry.device.is_cuda()
+                   ? attention_workspace::cudaGQADecodeSplitCapacity(
+                         local_query_heads, local_kv_heads, geometry.max_context_rows)
+                   : attention_workspace::kMaximumDecodeSplits,
                .partial_output_floor_bytes = partial_output,
                .partial_m_floor_bytes = partial_m,
                .partial_l_floor_bytes = partial_l,

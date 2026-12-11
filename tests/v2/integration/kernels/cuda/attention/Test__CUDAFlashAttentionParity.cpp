@@ -59,6 +59,7 @@
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDABackend.h"
 #include "backends/cuda/CUDAGraphCapture.h"
+#include "kernels/cuda/attention/CUDAFlashAttentionHardware.h"
 #include "kernels/cuda/attention/CUDAFlashAttentionKernelT.h"
 #include "kernels/cuda/attention/CUDAFlashAttentionLaunchPolicy.h"
 #include "kernels/cuda/attention/CUDATensorPrefillKernels.h"
@@ -108,6 +109,18 @@ extern "C"
     /** @brief Production FP16 split decode over the same partial-publication contract. */
     int cudaFlashAttn_decode_fp16kv(
         const float *, const void *, const void *, float *, float *, float *, float *,
+        int, int, int, int, int, int, const attention::AttentionDeviceParams *, void *, int, int, int);
+    /** @brief Production BF16 split decode over the same partial-publication contract. */
+    int cudaFlashAttn_decode_bf16kv(
+        const float *, const void *, const void *, float *, float *, float *, float *,
+        int, int, int, int, int, int, const attention::AttentionDeviceParams *, void *, int, int, int);
+    /** @brief Production grouped verifier decode sharing one K/V cache across rows. */
+    int cudaFlashAttn_decode_nativekv_grouped_verifier_rows(
+        TensorType, const float *, const void *, const void *, float *, float *, float *, float *,
+        int, int, int, int, int, int, const attention::AttentionDeviceParams *, void *, int, int, int);
+    /** @brief Production batched independent-request native-KV decode. */
+    int cudaFlashAttn_decode_nativekv_grouped_request_rows(
+        TensorType, const float *, const void *, const void *, float *, float *, float *, float *,
         int, int, int, int, int, int, const attention::AttentionDeviceParams *, void *, int, int, int);
     /** @brief Production packed Q8_1 split decode over the same partial-publication contract. */
     int cudaFlashAttn_decode_q8_1(
@@ -1482,8 +1495,45 @@ protected:
             capture.finish();
             ASSERT_TRUE(capture_ok);
             if (kv_len >= 256 && n_heads <= 24)
-                expectParallelDecodeProducer(
-                    graph, "flash_decoding_nativekv_kernel", n_heads, seq_len);
+            {
+                if (head_dim == 64 || head_dim == 128 || head_dim == 256)
+                {
+                    std::vector<GPUGraphKernelNodeInfo> nodes;
+                    std::string err;
+                    ASSERT_TRUE(graph.inspectKernelNodes(nodes, &err)) << err;
+                    size_t producers = 0;
+                    for (const auto &node : nodes)
+                    {
+                        if (node.name.find("flash_decoding_nativekv_gqa_kernel") == std::string::npos)
+                            continue;
+                        ++producers;
+                        const int captured_splits = static_cast<int>(seq_len >= 2 ? node.grid_z : node.grid_y);
+                        const int expected_sub =
+                            llaminar2::cuda::fa2_policy::selectGQADecodeSubgroupForSplits(
+                                n_heads, n_kv_heads, captured_splits, head_start, gqa_n_rep);
+                        EXPECT_EQ(node.grid_x, static_cast<uint32_t>(n_heads / expected_sub));
+                        EXPECT_EQ(node.local_memory_bytes_per_thread, 0u);
+                        if (seq_len >= 2)
+                        {
+                            EXPECT_EQ(node.grid_y, static_cast<uint32_t>(seq_len));
+                            EXPECT_GT(node.grid_z, 1u)
+                                << "SharedKVVerifier must retain ordered KV-split parallelism: " << node.name;
+                        }
+                        else
+                        {
+                            EXPECT_GT(node.grid_y, 1u)
+                                << "Decode must retain ordered KV-split parallelism: " << node.name;
+                            EXPECT_EQ(node.grid_z, static_cast<uint32_t>(seq_len));
+                        }
+                    }
+                    EXPECT_EQ(producers, 1u) << "Missing or duplicated GQA decode producer";
+                }
+                else
+                {
+                    expectParallelDecodeProducer(
+                        graph, "flash_decoding_nativekv_kernel", n_heads, seq_len);
+                }
+            }
             ASSERT_TRUE(graph.instantiate());
             ASSERT_TRUE(graph.launch());
             ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
@@ -9988,5 +10038,233 @@ TEST_F(Test__CUDAFlashAttentionParity, Qwen4ExpTP8CapturedReplicatedHeadMapping)
                 rows,5,3,2,256,"QFN TP8 Q3/fullKV2 original global mapping",ActivationPrecision::FP16,head_start,12);
             if(::testing::Test::HasFatalFailure())return;
         }
+}
+
+/** @test GQA-grouped native-KV decode is 0-ULP byte-identical to per-head GQA_SUB=1 across all dtypes, head dims, GQA subgroups, ring wraps, and row modes. */
+TEST_F(Test__CUDAFlashAttentionParity, GQAGroupedNativeKVDecodeZeroULPAndEdgeCases)
+{
+    SKIP_IF_NO_CUDA();
+    ASSERT_EQ(cudaSetDevice(cuda_ordinal_), cudaSuccess);
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto destroy_stream = [&]() {
+        if (stream)
+        {
+            (void)cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+    };
+
+    struct CaseSpec
+    {
+        int n_heads;
+        int n_kv_heads;
+        int head_dim;
+        int kv_len;
+        int num_splits;
+        int head_start;
+        int gqa_n_rep;
+        int ring_origin;
+        int ring_cap;
+    };
+
+    const std::vector<CaseSpec> cases = {
+        {12, 1, 256, 595, 27, 0, 0, 0, 0},       // Qwen4Exp blk.48 TP=2 G=12 -> GQA_SUB=12 (27-split)
+        {12, 1, 256, 2048, 82, 0, 0, 0, 0},      // Qwen4Exp blk.48 TP=2 G=12 -> GQA_SUB=12 (82-split SM-wave!)
+        {8, 1, 256, 2048, 82, 0, 0, 0, 0},       // G=8 HD256 -> GQA_SUB=8 (82-split)
+        {6, 1, 256, 595, 27, 0, 0, 0, 0},        // G=6 -> GQA_SUB=6 (27-split)
+        {6, 1, 256, 2048, 82, 0, 0, 0, 0},       // G=6 -> GQA_SUB=6 (82-split)
+        {3, 2, 256, 595, 16, 3, 12, 0, 0},       // TP=8 replicated shard -> GQA_SUB=3
+        {4, 2, 128, 300, 16, 2, 4, 0, 0},        // Misaligned head_start=2 -> GQA_SUB=2
+        {2, 1, 64, 17, 4, 1, 12, 0, 0},          // Odd head_start=1 -> GQA_SUB=1
+        {12, 1, 256, 1, 82, 0, 0, 0, 0},         // kv_len=1 edge (high split cap)
+        {12, 1, 256, 15, 82, 0, 0, 0, 0},        // kv_len < 16 single-split edge
+        {12, 1, 256, 16, 82, 0, 0, 0, 0},        // kv_len == 16 boundary
+        {8, 2, 128, 2048, 24, 0, 0, 37, 2048},   // Ring wrap G=4 HD128
+        {8, 1, 128, 2048, 82, 0, 0, 19, 2048},   // Ring wrap G=8 HD128 82-split
+        {6, 1, 64, 512, 16, 0, 0, 509, 512},     // Ring wrap G=6 HD64
+        {12, 1, 64, 2048, 82, 0, 0, 77, 2048},   // Ring wrap G=12 HD64 82-split
+    };
+
+    std::mt19937 rng(20261211);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+    for (const TensorType cache_type : {TensorType::FP16, TensorType::BF16, TensorType::FP32})
+    {
+        for (const auto &c : cases)
+        {
+            const int kv_rows_phys = c.ring_cap > 0 ? c.ring_cap : c.kv_len;
+            const size_t q_elems = static_cast<size_t>(c.n_heads) * c.head_dim;
+            const size_t kv_elems = static_cast<size_t>(kv_rows_phys) * c.n_kv_heads * c.head_dim;
+            std::vector<float> h_Q(q_elems), h_K_f32(kv_elems), h_V_f32(kv_elems);
+            for (float &v : h_Q) v = dist(rng);
+            for (float &v : h_K_f32) v = dist(rng);
+            for (float &v : h_V_f32) v = dist(rng);
+
+            const size_t elem_bytes = (cache_type == TensorType::FP32) ? 4u : 2u;
+            std::vector<uint8_t> h_K_raw(kv_elems * elem_bytes), h_V_raw(kv_elems * elem_bytes);
+            if (cache_type == TensorType::FP32)
+            {
+                std::memcpy(h_K_raw.data(), h_K_f32.data(), kv_elems * 4u);
+                std::memcpy(h_V_raw.data(), h_V_f32.data(), kv_elems * 4u);
+            }
+            else if (cache_type == TensorType::FP16)
+            {
+                auto *kh = reinterpret_cast<uint16_t *>(h_K_raw.data());
+                auto *vh = reinterpret_cast<uint16_t *>(h_V_raw.data());
+                for (size_t i = 0; i < kv_elems; ++i)
+                {
+                    kh[i] = fp32_to_fp16(h_K_f32[i]);
+                    vh[i] = fp32_to_fp16(h_V_f32[i]);
+                }
+            }
+            else
+            {
+                auto *kb = reinterpret_cast<uint16_t *>(h_K_raw.data());
+                auto *vb = reinterpret_cast<uint16_t *>(h_V_raw.data());
+                for (size_t i = 0; i < kv_elems; ++i)
+                {
+                    uint32_t uk = std::bit_cast<uint32_t>(h_K_f32[i]);
+                    uint32_t uv = std::bit_cast<uint32_t>(h_V_f32[i]);
+                    kb[i] = static_cast<uint16_t>(uk >> 16);
+                    vb[i] = static_cast<uint16_t>(uv >> 16);
+                }
+            }
+
+            float *d_Q = nullptr, *d_O = nullptr, *d_O_ref = nullptr;
+            float *d_Op = nullptr, *d_mp = nullptr, *d_lp = nullptr;
+            void *d_K = nullptr, *d_V = nullptr;
+            attention::AttentionDeviceParams *d_params = nullptr;
+            ASSERT_EQ(cudaMalloc(&d_Q, q_elems * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_O, q_elems * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_O_ref, q_elems * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_Op, static_cast<size_t>(c.n_heads) * c.num_splits * c.head_dim * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_mp, static_cast<size_t>(c.n_heads) * c.num_splits * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_lp, static_cast<size_t>(c.n_heads) * c.num_splits * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_K, h_K_raw.size()), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_V, h_V_raw.size()), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_params, sizeof(attention::AttentionDeviceParams)), cudaSuccess);
+
+            ASSERT_EQ(cudaMemcpyAsync(d_Q, h_Q.data(), q_elems * sizeof(float), cudaMemcpyHostToDevice, stream), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(d_K, h_K_raw.data(), h_K_raw.size(), cudaMemcpyHostToDevice, stream), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(d_V, h_V_raw.data(), h_V_raw.size(), cudaMemcpyHostToDevice, stream), cudaSuccess);
+            attention::AttentionDeviceParams h_params{};
+            h_params.kv_len = c.kv_len;
+            h_params.kv_stride = kv_rows_phys;
+            h_params.ring_row_origin = c.ring_origin;
+            h_params.ring_row_capacity = c.ring_cap;
+            ASSERT_EQ(cudaMemcpyAsync(d_params, &h_params, sizeof(h_params), cudaMemcpyHostToDevice, stream), cudaSuccess);
+
+            auto launch_ordinary = [&](const float *q_ptr, float *o_ptr, int heads, int h_start, int gqa_rep) -> int {
+                if (cache_type == TensorType::FP32)
+                    return cudaFlashAttn_decode_fp32(
+                        q_ptr, static_cast<const float *>(d_K), static_cast<const float *>(d_V), o_ptr,
+                        d_Op, d_mp, d_lp, 1, c.kv_len, heads, c.n_kv_heads, c.head_dim,
+                        c.num_splits, d_params, stream, cuda_ordinal_, h_start, gqa_rep);
+                if (cache_type == TensorType::FP16)
+                    return cudaFlashAttn_decode_fp16kv(
+                        q_ptr, d_K, d_V, o_ptr, d_Op, d_mp, d_lp, 1, c.kv_len,
+                        heads, c.n_kv_heads, c.head_dim, c.num_splits, d_params,
+                        stream, cuda_ordinal_, h_start, gqa_rep);
+                return cudaFlashAttn_decode_bf16kv(
+                    q_ptr, d_K, d_V, o_ptr, d_Op, d_mp, d_lp, 1, c.kv_len,
+                    heads, c.n_kv_heads, c.head_dim, c.num_splits, d_params,
+                    stream, cuda_ordinal_, h_start, gqa_rep);
+            };
+
+            ASSERT_EQ(launch_ordinary(d_Q, d_O, c.n_heads, c.head_start, c.gqa_n_rep), 0);
+
+            // Reference: invoke 1 head at a time (forces GQA_SUB=1) with exact global head index.
+            const int eff_gqa = (c.gqa_n_rep > 0) ? c.gqa_n_rep : (c.n_heads / c.n_kv_heads);
+            const int base_off = (c.gqa_n_rep > 0) ? c.head_start : 0;
+            for (int h = 0; h < c.n_heads; ++h)
+            {
+                ASSERT_EQ(launch_ordinary(
+                    d_Q + static_cast<size_t>(h) * c.head_dim,
+                    d_O_ref + static_cast<size_t>(h) * c.head_dim,
+                    1, base_off + h, eff_gqa), 0);
+            }
+
+            std::vector<float> out_gqa(q_elems), out_ref(q_elems);
+            ASSERT_EQ(cudaMemcpyAsync(out_gqa.data(), d_O, q_elems * sizeof(float), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(out_ref.data(), d_O_ref, q_elems * sizeof(float), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+            EXPECT_EQ(std::memcmp(out_gqa.data(), out_ref.data(), q_elems * sizeof(float)), 0)
+                << "0-ULP mismatch type=" << static_cast<int>(cache_type)
+                << " H=" << c.n_heads << " KVH=" << c.n_kv_heads
+                << " D=" << c.head_dim << " kv=" << c.kv_len
+                << " hstart=" << c.head_start << " rep=" << c.gqa_n_rep;
+            for (float v : out_gqa) ASSERT_TRUE(std::isfinite(v));
+
+            (void)cudaFree(d_Q); (void)cudaFree(d_O); (void)cudaFree(d_O_ref);
+            (void)cudaFree(d_Op); (void)cudaFree(d_mp); (void)cudaFree(d_lp);
+            (void)cudaFree(d_K); (void)cudaFree(d_V); (void)cudaFree(d_params);
+        }
+    }
+
+    // SharedKVVerifier M=8 vs serial M=1 (G=12, HD256, FP16, 82-split) 0-ULP check.
+    for (int splits_case : {27, 82})
+    {
+        constexpr int M = 8, H = 12, KVH = 1, D = 256, KV_MAX = 2056;
+        const int SPLITS = splits_case;
+        const size_t q_elems = static_cast<size_t>(M) * H * D;
+        const size_t kv_elems = static_cast<size_t>(KV_MAX) * KVH * D;
+        std::vector<float> h_Q(q_elems);
+        std::vector<uint16_t> h_K(kv_elems), h_V(kv_elems);
+        for (float &v : h_Q) v = dist(rng);
+        for (size_t i = 0; i < kv_elems; ++i)
+        {
+            h_K[i] = fp32_to_fp16(dist(rng));
+            h_V[i] = fp32_to_fp16(dist(rng));
+        }
+        std::vector<attention::AttentionDeviceParams> h_params(M);
+        for (int r = 0; r < M; ++r)
+        {
+            h_params[r].kv_len = 2049 + r;
+            h_params[r].kv_stride = KV_MAX;
+        }
+        float *d_Q = nullptr, *d_O_grp = nullptr, *d_O_ser = nullptr;
+        float *d_Op = nullptr, *d_mp = nullptr, *d_lp = nullptr;
+        void *d_K = nullptr, *d_V = nullptr;
+        attention::AttentionDeviceParams *d_params = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_Q, q_elems * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_O_grp, q_elems * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_O_ser, q_elems * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_Op, static_cast<size_t>(M) * H * SPLITS * D * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_mp, static_cast<size_t>(M) * H * SPLITS * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_lp, static_cast<size_t>(M) * H * SPLITS * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_K, kv_elems * sizeof(uint16_t)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_V, kv_elems * sizeof(uint16_t)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_params, M * sizeof(attention::AttentionDeviceParams)), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(d_Q, h_Q.data(), q_elems * sizeof(float), cudaMemcpyHostToDevice, stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(d_K, h_K.data(), kv_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(d_V, h_V.data(), kv_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(d_params, h_params.data(), M * sizeof(attention::AttentionDeviceParams), cudaMemcpyHostToDevice, stream), cudaSuccess);
+
+        ASSERT_EQ(cudaFlashAttn_decode_nativekv_grouped_verifier_rows(
+            TensorType::FP16, d_Q, d_K, d_V, d_O_grp, d_Op, d_mp, d_lp,
+            M, KV_MAX, H, KVH, D, SPLITS, d_params, stream, cuda_ordinal_, 0, 0), 0);
+        for (int r = 0; r < M; ++r)
+        {
+            ASSERT_EQ(cudaFlashAttn_decode_fp16kv(
+                d_Q + static_cast<size_t>(r) * H * D, d_K, d_V,
+                d_O_ser + static_cast<size_t>(r) * H * D,
+                d_Op, d_mp, d_lp, 1, KV_MAX, H, KVH, D, SPLITS,
+                d_params + r, stream, cuda_ordinal_, 0, 0), 0);
+        }
+        std::vector<float> out_grp(q_elems), out_ser(q_elems);
+        ASSERT_EQ(cudaMemcpyAsync(out_grp.data(), d_O_grp, q_elems * sizeof(float), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(out_ser.data(), d_O_ser, q_elems * sizeof(float), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        EXPECT_EQ(std::memcmp(out_grp.data(), out_ser.data(), q_elems * sizeof(float)), 0)
+            << "SharedKVVerifier M=8 vs serial M=1 0-ULP mismatch";
+
+        (void)cudaFree(d_Q); (void)cudaFree(d_O_grp); (void)cudaFree(d_O_ser);
+        (void)cudaFree(d_Op); (void)cudaFree(d_mp); (void)cudaFree(d_lp);
+        (void)cudaFree(d_K); (void)cudaFree(d_V); (void)cudaFree(d_params);
+    }
+
+    destroy_stream();
 }
 #endif
