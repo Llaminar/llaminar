@@ -97,14 +97,23 @@ namespace llaminar2::deepseek4::cuda::post_attention::prefill_fold
             const auto *const route = inverse + row * topK;
             const int own = lane < topK ? route[lane] : -1;
             if (own < -1 || (own >= 0 && static_cast<std::size_t>(own) >= routeCapacity)) __trap();
-            float4 sum{};
-            for (unsigned k = 0; k < topK; ++k)
-            {
+            // Issue each next load before consuming the current contribution.
+            // Every slot, including an absent one, keeps its original add edge.
+            const auto contribution = [&](unsigned k) {
                 const int slot = __shfl_sync(0xffffffffu, own, k);
-                float4 value{};
-                if (slot >= 0 && live) value = load(compact + static_cast<std::size_t>(slot) * width + column, live);
-                sum = add(sum, value);
+                return slot >= 0 && live
+                    ? load(compact + static_cast<std::size_t>(slot) * width + column, live)
+                    : float4{};
+            };
+            float4 sum{};
+            auto current = contribution(0);
+            for (unsigned k = 1; k < topK; ++k)
+            {
+                const auto next = contribution(k);
+                sum = add(sum, current);
+                current = next;
             }
+            sum = add(sum, current);
             if (live) publish(row, column, row * width + column, live, sum);
         }
     }
