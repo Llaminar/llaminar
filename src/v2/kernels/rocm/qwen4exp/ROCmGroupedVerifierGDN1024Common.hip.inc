@@ -2173,6 +2173,24 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
      *   - Phase 6a..7: `Rec8` (with hidden `cp0` NT + FP32 injection), `GatedRMSNorm` + transposed SingleQ8, and
      *     zero-LDS-Act `scalarKProj64Exact<OutCB, 8, 3>` `ssm_out`.
      */
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    /** @brief Phase-exclusive static LDS layout for `groupedVerifierGDNCompact8FastKernel` (60 KB, zero-bank-conflict Rec8). */
+    union alignas(16) VerifierGDN8FastShared
+    {
+        float prefix[kPrefix1024LdsFloats]; // 61,440 B
+        struct
+        {
+            alignas(16) float q_rows[8][160];   //  5,120 B (20-float stride/gl -> zero 4-way ds_read_b128 conflicts!)
+            alignas(16) float k_rows[8][160];   //  5,120 B
+            alignas(16) float v_rows[8][32];    //  1,024 B
+            alignas(16) float cp_slab[55][128]; // 28,160 B ([0..25] init/cp0, [26..51] cp store, [52..54] deferred inj)
+            float decay[8];                     //     32 B
+            float beta[8];                      //     32 B
+        } rec;
+    };
+    static_assert(sizeof(VerifierGDN8FastShared) <= 65536u, "VerifierGDN8FastShared exceeds 64 KB MI50 LDS");
+#endif
+
     template <int QkvCB, bool ABIsFP16, int ZCB = QkvCB, int OutCB = 19,
               GDNFastABMode ABMode = ABIsFP16 ? GDNFastABMode::FP16 : GDNFastABMode::FP32>
     __global__ __launch_bounds__(kThreads1024, 1)
@@ -2192,9 +2210,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         constexpr int Nv = 12;
         constexpr int Nq = 2560;
         constexpr int Nz = 1536;
-        __shared__ VerifierGDN1024Shared shared;
-        __shared__ std::uint32_t s_qh_lut[(QkvCB == 8 || ZCB == 8) ? 256 : 1];
-        __shared__ float s_z2_fold[8 * 16 * 5]; // 2,560 B -> max total LDS = 65,024 B <= 65,536 B!
+        __shared__ VerifierGDN8FastShared shared;
 
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
         const int cap = __builtin_amdgcn_readfirstlane(inv.row_capacity);
@@ -2542,6 +2558,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const int seg = gl & 1;        // 0: elems 0..15 of quarter, 1: elems 16..31 of quarter
             const int local_vi = tid >> 3; // 0..25 -> waves 0..3 (4 waves = 1.0 wave/SIMD!)
             const int key_begin = gl << 4;
+            const int qk_begin = gl * 20;  // 20-float bank-disjoint stride -> 0 bank conflicts on ds_read_b128!
             const int h = bid / cph;
             const int chunk = bid - h * cph;
             const int vi_begin = (chunk * 128) / cph;
@@ -2603,12 +2620,13 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     q_inv = rsqrtf(128.0f) / sqrtf(q_total + 1e-6f);
                     k_inv = 1.0f / sqrtf(k_total + 1e-6f);
                 }
-                shared.rec.q_rows[r_slot][lane] = q0 * q_inv;
-                shared.rec.q_rows[r_slot][lane + 64] = q1 * q_inv;
+                const int qk_idx0 = ((lane >> 4) * 20) + (lane & 15);
+                shared.rec.q_rows[r_slot][qk_idx0] = q0 * q_inv;
+                shared.rec.q_rows[r_slot][qk_idx0 + 80] = q1 * q_inv;
                 const float kn0 = inv.use_qk_l2norm ? (k0 * k_inv) : k0;
                 const float kn1 = inv.use_qk_l2norm ? (k1 * k_inv) : k1;
-                shared.rec.k_rows[r_slot][lane] = kn0;
-                shared.rec.k_rows[r_slot][lane + 64] = kn1;
+                shared.rec.k_rows[r_slot][qk_idx0] = kn0;
+                shared.rec.k_rows[r_slot][qk_idx0 + 80] = kn1;
                 if (retain_rec && ((r_slot % cph) == chunk))
                 {
                     float *record_ptr = compact_head + rec_offset_f +
@@ -2790,7 +2808,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         const float decay = shared.rec.decay[row];
                         const float beta = shared.rec.beta[row];
                         float4 kv[4];
-                        const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + key_begin);
+                        const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + qk_begin);
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
                             kv[i] = kp[i];
@@ -2823,7 +2841,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                                 state[i * 4 + 2] = fmaf(delta, kv[i].z, state[i * 4 + 2]);
                                 state[i * 4 + 3] = fmaf(delta, kv[i].w, state[i * 4 + 3]);
                                 __builtin_amdgcn_sched_barrier(0);
-                                kv[i] = reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + key_begin)[i];
+                                kv[i] = reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + qk_begin)[i];
                             }
                         }
                         const float out_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, kv, seg);
@@ -2996,8 +3014,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         } p4;
         struct
         {
-            alignas(16) float q_rows[16][128];        //  8,192 B
-            alignas(16) float k_rows[16][128];        //  8,192 B
+            alignas(16) float q_rows[16][160];        // 10,240 B (20-float bank-disjoint stride -> 0 bank conflicts!)
+            alignas(16) float k_rows[16][160];        // 10,240 B
             alignas(16) float v_rows[16][32];         //  2,048 B (vi_cnt <= 26 <= 32)
             alignas(16) float cp_slab[52][128];       // 26,624 B ([0..25] init/cp0, [26..51] cp store)
             float decay[16];                          //     64 B
@@ -3095,9 +3113,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         std::uint32_t *bar_ptr = hc_sc.bar;
         unsigned barrier_phase = 0u;
 
-        // Phases 1-3: Proven 2L/col Pipe=4 HC Prefix (FP32/Q8 injection hidden in P2 idle waves 12..15 -> 0 us!)
-        //             + Transposed Phase-3c mixed_q8_T emitter + s_dcache_inv!
-        executeVerifierHCPrefix1024Q8<false, false, true>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+        // Phases 1-3: Silicon-tuned P1_Fast + Prod P2 (FP32/Q8 injection hidden in waves 12..15) +
+        //             2-block/wave P3a_Fast + L1D P3b + Transposed Phase-3c mixed_q8_T emitter + s_dcache_inv!
+        executeGDNQSAPrefix1024Fast<16, false, 0>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
         emitMixedQ8TransposedExact<16, QkvCB == 7>(inv.hc.mixed_out, hc_sc, live, barrier_phase);
 
         // Phase 4: Zero-LDS-Act Single-Pass Scalar-K$ Pass 1 (QKV + Z1)
@@ -3428,6 +3446,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const int seg = gl & 1;        // 0: elems 0..15 of quarter, 1: elems 16..31 of quarter
             const int local_vi = tid >> 3; // 0..25 -> waves 0..3 (4 waves = 1.0 wave/SIMD!)
             const int key_begin = gl << 4;
+            const int qk_begin = gl * 20;  // 20-float bank-disjoint stride -> 0 bank conflicts on ds_read_b128!
             const int h = bid / cph;
             const int chunk = bid - h * cph;
             const int vi_begin = (chunk * 128) / cph;
@@ -3477,12 +3496,13 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     q_inv = rsqrtf(128.0f) / sqrtf((qs0 + qs1) + 1e-6f);
                     k_inv = 1.0f / sqrtf((ks0 + ks1) + 1e-6f);
                 }
-                shared.rec.q_rows[row][lane] = q0 * q_inv;
-                shared.rec.q_rows[row][lane + 64] = q1 * q_inv;
+                const int qk_idx0 = ((lane >> 4) * 20) + (lane & 15);
+                shared.rec.q_rows[row][qk_idx0] = q0 * q_inv;
+                shared.rec.q_rows[row][qk_idx0 + 80] = q1 * q_inv;
                 const float kn0 = inv.use_qk_l2norm ? (k0 * k_inv) : k0;
                 const float kn1 = inv.use_qk_l2norm ? (k1 * k_inv) : k1;
-                shared.rec.k_rows[row][lane] = kn0;
-                shared.rec.k_rows[row][lane + 64] = kn1;
+                shared.rec.k_rows[row][qk_idx0] = kn0;
+                shared.rec.k_rows[row][qk_idx0 + 80] = kn1;
                 if (retain_rec && ((row % cph) == chunk))
                 {
                     float *record_ptr = compact_head + rec_offset_f +
@@ -3578,7 +3598,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         const float decay = shared.rec.decay[row];
                         const float beta = shared.rec.beta[row];
                         float4 kv[4];
-                        const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + key_begin);
+                        const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + qk_begin);
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
                             kv[i] = kp[i];
@@ -3610,7 +3630,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                                 state[i * 4 + 2] = fmaf(delta, kv[i].z, state[i * 4 + 2]);
                                 state[i * 4 + 3] = fmaf(delta, kv[i].w, state[i * 4 + 3]);
                                 __builtin_amdgcn_sched_barrier(0);
-                                kv[i] = reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + key_begin)[i];
+                                kv[i] = reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + qk_begin)[i];
                             }
                         }
                         const float out_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, kv, seg);
@@ -3811,8 +3831,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         } p4;
         struct
         {
-            alignas(16) float q_row[128];          //    512 B
-            alignas(16) float k_row[128];          //    512 B
+            alignas(16) float q_row[160];          //    640 B (20-float bank-disjoint stride -> 0 bank conflicts!)
+            alignas(16) float k_row[160];          //    640 B
             alignas(16) float v_row[32];           //    128 B
             alignas(16) float cp_slab[52][128];    // 26,624 B ([0..25] init/cp0, [26..51] cp1)
             float decay;
@@ -4236,6 +4256,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const int seg = gl & 1;
             const int local_vi = tid >> 3;
             const int key_begin = gl << 4;
+            const int qk_begin = gl * 20;
             const int h = bid / cph;
             const int chunk = bid - h * cph;
             const int vi_begin = (chunk * 128) / cph;
@@ -4246,7 +4267,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             int src_h = (h + phaseKernargField<Inv, int, offsetof(Inv, global_v_offset)>()) % Nk;
             if (src_h < 0)
                 src_h += Nk;
-            const int vi_coal0 = (vi_begin + ((tid >> 6) << 3) + ((gl & 3) << 1)) * 128 + ((gl >> 2) << 2);
+            const std::size_t vi_coal0 = static_cast<std::size_t>(vi) * 128u + static_cast<std::size_t>(gl << 2);
             float *compact_head = tx.storage + static_cast<std::size_t>(h) * head_stride_f;
             const float *gdn_in = phaseKernargField<Inv, float *, offsetof(Inv, gdn_recurrence_in)>();
 
@@ -4263,6 +4284,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 float k_inv = 1.0f;
                 if (use_l2)
                 {
+#pragma clang fp contract(off)
                     float qs0 = q0 * q0, qs1 = q1 * q1;
                     float ks0 = k0 * k0, ks1 = k1 * k1;
                     qs0 += __shfl_xor(qs0, 32); qs1 += __shfl_xor(qs1, 32);
@@ -4280,12 +4302,13 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     q_inv = rsqrtf(128.0f) / sqrtf((qs0 + qs1) + 1e-6f);
                     k_inv = 1.0f / sqrtf((ks0 + ks1) + 1e-6f);
                 }
-                shared.rec.q_row[lane] = q0 * q_inv;
-                shared.rec.q_row[lane + 64] = q1 * q_inv;
+                const int qk_idx0 = ((lane >> 4) * 20) + (lane & 15);
+                shared.rec.q_row[qk_idx0] = q0 * q_inv;
+                shared.rec.q_row[qk_idx0 + 80] = q1 * q_inv;
                 const float kn0 = use_l2 ? (k0 * k_inv) : k0;
                 const float kn1 = use_l2 ? (k1 * k_inv) : k1;
-                shared.rec.k_row[lane] = kn0;
-                shared.rec.k_row[lane + 64] = kn1;
+                shared.rec.k_row[qk_idx0] = kn0;
+                shared.rec.k_row[qk_idx0 + 80] = kn1;
                 if (retain_rec && chunk == 0)
                 {
                     auto *record_ptr = asG1(compact_head + rec_offset_f);
@@ -4369,7 +4392,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     const float decay = shared.rec.decay;
                     const float beta = shared.rec.beta;
                     float4 kv[4];
-                    const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_row + key_begin);
+                    const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_row + qk_begin);
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         kv[i] = kp[i];
@@ -4400,7 +4423,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                             state[i * 4 + 2] = fmaf(delta, kv[i].z, state[i * 4 + 2]);
                             state[i * 4 + 3] = fmaf(delta, kv[i].w, state[i * 4 + 3]);
                             __builtin_amdgcn_sched_barrier(0);
-                            kv[i] = reinterpret_cast<const float4 *>(shared.rec.q_row + key_begin)[i];
+                            kv[i] = reinterpret_cast<const float4 *>(shared.rec.q_row + qk_begin)[i];
                         }
                     }
                     const float out_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, kv, seg);

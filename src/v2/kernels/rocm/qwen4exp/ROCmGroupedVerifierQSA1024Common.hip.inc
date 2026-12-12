@@ -1631,9 +1631,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
             unsigned barrier_phase = 0u;
 
-            // Phases 1-3: Proven 2L/col Pipe=4 HC Prefix (FP32/Q8 Injection hidden in P2 idle waves 12..15 -> 0 us!)
-            //             + Transposed Phase-3c mixed_q8_T emitter + s_dcache_inv!
-            executeVerifierHCPrefix1024Q8<false, false, true>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+            // Phases 1-3: Silicon-tuned P1_Fast + Prod P2 (FP32/Q8 Injection hidden in waves 12..15) +
+            //             2-block/wave P3a_Fast + L1D P3b + Transposed Phase-3c mixed_q8_T emitter + s_dcache_inv!
+            executeGDNQSAPrefix1024Fast<16, false, 0>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
             emitMixedQ8TransposedExact<16, false>(inv.hc.mixed_out, hc_sc, live, barrier_phase);
 
             // Phase 4 Pass 1: Zero-LDS-Act single-pass Scalar-K$ 60 CTAs x 64 lanes = 3,840 cols
