@@ -201,6 +201,17 @@ bool hasHybridRecurrentLayer(
         });
 }
 
+/** @return Exact static GPU local-F arena metadata for the retained source stage. */
+MoEIntermediateShardArenaGeometry intermediateShardArena(const ModelMemoryProfile &profile,
+    const ActivationGraphMemoryGeometry &geometry)
+{
+    const int last = geometry.last_layer < 0 ? profile.mainLayerCount() - 1 : geometry.last_layer;
+    const int retained_last = geometry.retained_mtp_candidate_rows > 0 && last == profile.mainLayerCount() - 1
+        ? profile.totalLayerCount() - 1 : last;
+    return MoEIntermediateShardArenaGeometry::resolve(profile, geometry.total_shards, geometry.shard_index,
+        geometry.shared_tp_assignment, geometry.first_layer, retained_last, geometry.gpu_expert_intermediate_tiling,
+        geometry.mtp_shifted_kv_head_layout);
+}
 } // namespace
 
 GraphArenaStorageLayout ActivationMemoryEstimator::declareCPUStorage(
@@ -326,6 +337,17 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         applyQwen4ExpBufferLayout(schema, *profile.flash_next, dimensions);
         applyQwen4ExpBufferGeometry(resolver, *profile.flash_next, dimensions);
     }
+    if (geometry.routed_projection_workspace ==
+        RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard)
+    {
+        if (!profile.deepseek_v4 || !device.is_cuda() || geometry.total_shards < 2 ||
+            geometry.routed_compute_policy != RoutedExpertComputePolicy::TensorSharded ||
+            geometry.retained_mtp_candidate_rows != 0)
+            throw std::invalid_argument("DeepSeek-V4 native routed arena requires its original ordinary CUDA shard");
+        const auto fragments = intermediateShardArena(profile, geometry);
+        fragments.bindSchema(schema);
+        fragments.bindResolver(resolver);
+    }
     if (profile.deepseek_v4)
     {
         if (geometry.context_tokens <= 0)
@@ -361,21 +383,6 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
             << "' [" << (entry.descriptor.shape.empty() ? 0 : entry.descriptor.shape[0]) << "x"
             << (entry.descriptor.shape.size() < 2 ? 0 : entry.descriptor.shape[1]) << "]");
     return layout;
-}
-
-namespace
-{
-/** @return Exact static GPU local-F arena metadata for the same retained source stage as execution. */
-MoEIntermediateShardArenaGeometry intermediateShardArena(const ModelMemoryProfile &profile,
-    const ActivationGraphMemoryGeometry &geometry)
-{
-    const int last = geometry.last_layer < 0 ? profile.mainLayerCount() - 1 : geometry.last_layer;
-    const int retained_last = geometry.retained_mtp_candidate_rows > 0 && last == profile.mainLayerCount() - 1
-        ? profile.totalLayerCount() - 1 : last;
-    return MoEIntermediateShardArenaGeometry::resolve(profile, geometry.total_shards, geometry.shard_index,
-        geometry.shared_tp_assignment, geometry.first_layer, retained_last, geometry.gpu_expert_intermediate_tiling,
-        geometry.mtp_shifted_kv_head_layout);
-}
 }
 
 size_t ActivationMemoryEstimator::estimate(

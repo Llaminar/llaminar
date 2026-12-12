@@ -12,6 +12,8 @@
 #include "config/TensorParallelAssignmentDeclaration.h"
 #include "kernels/gdn/GDNPreparedQK.h"
 #include "memory/BufferArena.h"
+#include "memory/GraphArenaStorageLayout.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
 
@@ -20,6 +22,82 @@
 #include <string>
 
 using namespace llaminar2;
+
+/** @test The native arena quote retains route storage but not the generic rank banks. */
+TEST(Test__ActivationMemoryEstimator, DeepSeekV4NativeRouteArenaUsesOriginalFragmentGeometry)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.max_seq_len = 1048576;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.expert_shared_feed_forward_length = 2048;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
+        .bindParticipants({DeviceId::cuda(0), DeviceId::cuda(1)}, 2048, profile.vocab_size);
+    const auto bytes = [](const GraphArenaStorageLayout &layout, BufferId id) -> size_t {
+        const auto roots = layout.entries();
+        const auto it = std::find_if(roots.begin(), roots.end(), [id](const auto &entry) { return entry.id == id; });
+        if (it == roots.end()) return 0;
+        size_t result = sizeof(float);
+        for (auto extent : it->descriptor.shape) result *= extent;
+        return result;
+    };
+    for (const int routed_f : {2048, 2304})
+    {
+        profile.expert_feed_forward_length = routed_f;
+        profile.tensors.clear();
+        for (int layer = 0; layer < profile.n_layers; ++layer)
+            for (const auto *name : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+                                     "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"})
+            {
+                const bool routed = std::string_view(name).ends_with("_exps");
+                const bool down = std::string_view(name).starts_with("ffn_down");
+                const size_t f = routed ? routed_f : 2048;
+                profile.tensors.push_back({.name = "blk." + std::to_string(layer) + "." + name + ".weight",
+                    .quant_type = "Q4_K", .elements = 4096 * f * (routed ? 256 : 1),
+                    .K = down ? f : 4096, .layer_index = layer});
+            }
+        for (const auto &a : tp.assignments())
+        {
+            SCOPED_TRACE(::testing::Message() << routed_f << '/' << a.local_rank);
+            ActivationGraphMemoryGeometry geometry{.resident_graph_rows = 4096,
+                .context_tokens = 1048576, .local_d_ff = a.d_ff_count,
+                .local_n_heads = a.head_count, .local_n_kv_heads = a.kv_head_count,
+                .local_vocab = a.vocab_count, .last_layer = 42, .total_shards = 2,
+                .shard_index = a.local_rank, .shared_tp_assignment = a,
+                .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+                .mtp_target_query_rows = 1};
+            const auto generic = ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, a.device);
+            const auto full = ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(profile, geometry, a.device);
+            geometry.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+            const auto native = ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, a.device);
+            const auto focused = ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(profile, geometry, a.device);
+            constexpr auto route = BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS;
+            EXPECT_EQ(bytes(generic, route), 536870912u);
+            EXPECT_EQ(bytes(native, route), 402653184u);
+            size_t removed = bytes(generic, route) - bytes(native, route);
+            for (const auto scratch : {BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH})
+            {
+                EXPECT_GE(bytes(native, scratch), 4096u * 1024u * sizeof(float));
+                EXPECT_LE(bytes(native, scratch), 4096u * (routed_f == 2048 ? 1024u : 1280u) * sizeof(float));
+                removed += bytes(generic, scratch) - bytes(native, scratch);
+            }
+            EXPECT_EQ(full, focused + removed);
+            if (routed_f == 2048) EXPECT_EQ(removed, 167772160u);
+            geometry.retained_mtp_candidate_rows = 4;
+            EXPECT_THROW((void)ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, a.device), std::invalid_argument);
+        }
+    }
+}
 
 TEST(Test__ActivationMemoryEstimator, ReturnsNonZeroForValidInput)
 {

@@ -817,6 +817,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .shared_tp_assignment = cfg.tensor_parallel_assignment,
             .routed_compute_policy = cfg.routed_compute_policy,
             .gpu_expert_intermediate_tiling = cfg.gpu_expert_intermediate_tiling,
+            .routed_projection_workspace = cfg.routed_projection_workspace,
             .mtp_target_query_rows = cfg.mtp_target_query_rows,
             .retained_mtp_candidate_rows = cfg.mtp_enabled ? cfg.mtp_target_query_rows : 0,
             .mtp_terminal_logits_layout =

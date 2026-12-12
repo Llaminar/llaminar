@@ -2,7 +2,7 @@
 
 namespace llaminar2
 {
-/** @brief Which graph declaration owns routed projection scratch. */
+/** @brief Certified routed graph family shared by projection and activation-arena estimators. */
 enum class RoutedProjectionWorkspaceOwnership
 {
     /** Price generic projection consumers in addition to the MoE family. */

@@ -32526,6 +32526,12 @@ add_v2_test(V2_Unit_ActivationMemoryEstimator
     LABELS "V2;Unit;Planning;ActivationMemoryEstimator;Activations"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_DeepSeekV4NativeRouteArenaGeometry
+    COMMAND $<TARGET_FILE:v2_test_activation_memory_estimator>
+        --gtest_filter=Test__ActivationMemoryEstimator.DeepSeekV4NativeRouteArenaUsesOriginalFragmentGeometry
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;MemoryBudget;DeepSeekV4;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4NativeRouteArenaGeometry)
 add_v2_test(V2_Integration_MTPShardedTerminalGatherAccounting
     COMMAND $<TARGET_FILE:v2_test_activation_memory_estimator>
         --gtest_filter=Test__ActivationMemoryEstimator.Qwen35MoE122BLocalTP_MatchesDeclarativeArenaByteForByte
