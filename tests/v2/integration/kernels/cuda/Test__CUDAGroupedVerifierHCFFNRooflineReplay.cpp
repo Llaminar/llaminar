@@ -195,6 +195,13 @@ namespace
         return bits;
     }
 
+    std::uint16_t floatToBf16Bits(float v)
+    {
+        std::uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        return static_cast<std::uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    }
+
     gv::VerifierProjection makeVerifierProj(
         const DeviceNativeQuantisedMatrixDesc &desc,
         float *output,
@@ -221,6 +228,7 @@ namespace
         int routed_intermediate = 160;
         int shared_intermediate = 256;
         const char *sh_dn_fmt = nullptr;
+        bool use_bf16_router = false;
     };
 
     void runRooflineParityCase(const ShardMixCase &tc)
@@ -297,18 +305,21 @@ namespace
         for (int c = 0; c < kH; ++c)
             h_sh_gate[c] = ((c & 1) ? 0.015625f : -0.015625f) * static_cast<float>((c % 7) + 1);
 
-        std::vector<std::uint16_t> h_router_fp16(static_cast<std::size_t>(kE) * kH, floatToHalfBits(0.0f));
+        auto encodeRouter = [&](float v) -> std::uint16_t {
+            return tc.use_bf16_router ? floatToBf16Bits(v) : floatToHalfBits(v);
+        };
+        std::vector<std::uint16_t> h_router_fp16(static_cast<std::size_t>(kE) * kH, encodeRouter(0.0f));
         for (int e = 0; e < 4; ++e)
-            h_router_fp16[static_cast<std::size_t>(e) * kH + 0] = floatToHalfBits(8.0f - 0.25f * static_cast<float>(e));
+            h_router_fp16[static_cast<std::size_t>(e) * kH + 0] = encodeRouter(8.0f - 0.25f * static_cast<float>(e));
         for (int e = 4; e < 6; ++e)
-            h_router_fp16[static_cast<std::size_t>(e) * kH + 1] = floatToHalfBits(6.5f - 0.25f * static_cast<float>(e - 4));
+            h_router_fp16[static_cast<std::size_t>(e) * kH + 1] = encodeRouter(6.5f - 0.25f * static_cast<float>(e - 4));
         for (int g = 0; g < 4; ++g)
         {
             for (int j = 0; j < 4; ++j)
             {
                 const int e = 16 + g * 8 + j;
                 h_router_fp16[static_cast<std::size_t>(e) * kH + (2 + g)] =
-                    floatToHalfBits(5.0f - 0.125f * static_cast<float>(j));
+                    encodeRouter(5.0f - 0.125f * static_cast<float>(j));
             }
         }
         for (int s_id = 0; s_id < 8; ++s_id)
@@ -317,7 +328,7 @@ namespace
             {
                 const int e = 64 + s_id * 4 + j;
                 h_router_fp16[static_cast<std::size_t>(e) * kH + (8 + s_id)] =
-                    floatToHalfBits(3.5f - 0.125f * static_cast<float>(j));
+                    encodeRouter(3.5f - 0.125f * static_cast<float>(j));
             }
         }
 
@@ -369,7 +380,7 @@ namespace
             inv.hc_up_weights = hc_up.desc;
             inv.hc_read_logits_out = d_read_logits.ptr;
             inv.hc_mixed_out = d_mixed.ptr;
-            inv.router_weights_alt.encoding = gv::WeightEncoding::FP16;
+            inv.router_weights_alt.encoding = tc.use_bf16_router ? gv::WeightEncoding::BF16 : gv::WeightEncoding::FP16;
             inv.router_weights_alt.floating_weights = d_router.ptr;
             inv.router_weights_alt.n = kE;
             inv.router_weights_alt.k = kH;
@@ -602,6 +613,10 @@ TEST(Test__CUDAGroupedVerifierHCFFNRooflineReplay, AllLargeQuantAndQ40AndIQ2Shar
         {"ShardQ6_Q6K_Q80_Fr320",            "Q6_K",    "Q8_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardQ6,   false, 72900u, 320, 320, "Q8_0"},
         {"ShardIQd_IQ4NL_IQ4NL_Fr320",       "IQ4_NL",  "IQ4_NL", "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQd,  false, 73000u, 320, 320, "Q8_0"},
         {"ShardIQa_LocalMask50_shQ6",        "IQ3_XXS", "Q5_0",   "Q6_K", gv::PrefillHCFFNCodebookShard::ShardIQa,  true,  73100u, 320, 320, "Q8_0"},
+        {"ShardIQ2_IQ2XXS_Q20_Fr320_BF16",   "IQ2_XXS", "Q2_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQ2,  false, 73200u, 320, 320, "Q8_0", true},
+        {"ShardIQ2_IQ2XS_Q20_Fr320",         "IQ2_XS",  "Q2_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQ2,  false, 73300u, 320, 320, "Q8_0", false},
+        {"ShardIQc_IQ2S_Q20_Fr320_BF16",     "IQ2_S",   "Q2_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQc,  false, 73400u, 320, 320, "Q8_0", true},
+        {"ShardIQc_LocalMask50_Fr320",       "IQ2_S",   "Q2_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQc,  true,  73500u, 320, 320, "Q8_0", false},
     };
     for (const auto &tc : cases)
         runRooflineParityCase(tc);

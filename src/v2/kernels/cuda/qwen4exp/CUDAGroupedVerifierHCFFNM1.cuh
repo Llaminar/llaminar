@@ -281,6 +281,337 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /**
+         * @brief M=1 80-CTA 4-col/CTA 128B-coalesced LDG.64 CTA-Local Q8_0 HC Down (ALL 16 K-partitions
+         *        inside one CTA -> ZERO tmp0 writes, ZERO 16-way global __ldcg loop, 2-blk prefetch,
+         *        2x higher warp occupancy [640 vs 320 warps], strict 0-ULP!).
+         */
+        __device__ __forceinline__ void m1HCDownQ8CtaLocal80(
+            const GroupedVerifierHCFFNInvocation &inv,
+            const int8_t *__restrict__ act_codes,
+            const float *__restrict__ act_scales,
+            int cta_id,
+            int hd_ctas,
+            VerifierHCFFNM1Shared &sh,
+            std::uint32_t *__restrict__ hc_down_done,
+            int8_t *__restrict__ prim_codes,
+            float *__restrict__ prim_scales,
+            int8_t *__restrict__ res_codes,
+            float *__restrict__ res_scales)
+        {
+            const unsigned tid = threadIdx.x;
+            const unsigned p = tid >> 4;             // 0..15 (ALL 16 K-partitions in one CTA!)
+            const unsigned h_lane = tid & 15u;       // 0..15
+            const unsigned c_in4 = h_lane >> 2;      // 0..3 (4 contiguous cols -> 128B exact cache line!)
+            const unsigned q4 = h_lane & 3u;         // 0..3 (4 thr x uint2 [8B] = 32B/block)
+            const auto &w = inv.hc_down.weights;
+            const unsigned n = static_cast<unsigned>(w.n);
+            const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+            const unsigned bps = static_cast<unsigned>(inv.hc_down.blocks_per_partition);
+            const unsigned tiles4 = n >> 2;
+            const auto *w_scales = static_cast<const uint16_t *>(w.scales);
+            const auto *w_u2 = reinterpret_cast<const uint2 *>(w.payload);
+            const auto *a_i2 = reinterpret_cast<const int2 *>(act_codes);
+
+            struct TwoTermOut
+            {
+                float *activated;
+                signed char *primary;
+                float *primaryScales;
+                signed char *residual;
+                float *residualScales;
+            } out_view{
+                inv.hc_activated_down_out,
+                reinterpret_cast<signed char *>(prim_codes),
+                prim_scales,
+                reinterpret_cast<signed char *>(res_codes),
+                res_scales
+            };
+
+#pragma unroll 1
+            for (unsigned tile4 = static_cast<unsigned>(cta_id); tile4 < tiles4; tile4 += static_cast<unsigned>(hd_ctas))
+            {
+                const unsigned col_base4 = tile4 << 2;
+                const unsigned col = col_base4 + c_in4;
+                const unsigned b_begin = p * bps;
+                const unsigned b_end = min(blocks, b_begin + bps);
+                float s0 = 0.0f;
+                if (b_begin < b_end)
+                {
+                    std::size_t elem = static_cast<std::size_t>(b_begin) * n + col;
+                    uint2 w_cur = grouped_verifier::ldGlobalCsU2(w_u2 + elem * 4u + q4);
+#pragma unroll 1
+                    for (unsigned b = b_begin; b < b_end; ++b)
+                    {
+                        uint2 w_nxt{};
+                        if (b + 1u < b_end)
+                            w_nxt = grouped_verifier::ldGlobalCsU2(w_u2 + (elem + n) * 4u + q4);
+                        const int2 av = __ldg(a_i2 + b * 4u + q4);
+                        int32_t d = __dp4a(static_cast<int32_t>(w_cur.y), av.y,
+                                           __dp4a(static_cast<int32_t>(w_cur.x), av.x, 0));
+                        d += __shfl_xor_sync(0xffffffffu, d, 1);
+                        d += __shfl_xor_sync(0xffffffffu, d, 2);
+                        if (q4 == 0u)
+                        {
+                            const float ws = __half2float(__ushort_as_half(grouped_verifier::ldGlobalCsU16(w_scales + elem)));
+                            s0 = __fadd_rn(s0, device_native_quantised_contract::singleScaleBlock(d, ws, __ldg(act_scales + b)));
+                        }
+                        elem += n;
+                        w_cur = w_nxt;
+                    }
+                }
+                if (q4 == 0u)
+                    sh.dp16.partials[p][c_in4] = s0;
+                __syncthreads();
+                if (tid < 4u)
+                {
+                    float raw = sh.dp16.partials[0][tid];
+#pragma unroll
+                    for (unsigned k = 1u; k < 16u; ++k)
+                        raw = __fadd_rn(raw, sh.dp16.partials[k][tid]);
+                    inv.hc_read_logits_out[col_base4 + tid] = raw;
+                }
+                __threadfence();
+                __syncthreads();
+                const unsigned blk32 = tile4 >> 3;
+                if (tid == 0u)
+                    sh.loop_meta[7] = static_cast<int>(atomicAdd(hc_down_done + blk32, 1u) + 1u);
+                __syncthreads();
+                if (sh.loop_meta[7] == 8 && (tid >> 5) == 0u)
+                {
+                    const unsigned col32 = blk32 * 32u + (tid & 31u);
+                    const float raw = __ldcg(inv.hc_read_logits_out + col32);
+                    if (inv.hc_activated_down_out != inv.hc_down.output)
+                        inv.hc_down.output[col32] = raw;
+                    if (inv.hc_activated_down_out != nullptr)
+                        hc_down_publication::publish<hc_down_publication::OriginalScalePublication, true>(raw, out_view, col32);
+                    else
+                        hc_down_publication::publish<hc_down_publication::OriginalScalePublication, false>(raw, out_view, col32);
+                }
+                if (tile4 + static_cast<unsigned>(hd_ctas) < tiles4)
+                    __syncthreads();
+            }
+        }
+
+        /**
+         * @brief Shared 2-stage 8-warp parallel Softmax + Top-K + Compaction (uses coherent `__ldcg`
+         *        on `router_logits` so the last Router CTA can run immediately inside Phase 2a without
+         *        a separate Phase 2b `grid.sync()`, strict 0-ULP!).
+         */
+        __device__ __forceinline__ void m1RunTopKAndCompact(
+            const GroupedVerifierHCFFNInvocation &inv,
+            VerifierHCFFNM1Shared &sh)
+        {
+            const unsigned tid = threadIdx.x;
+            const unsigned warp = tid >> 5;
+            const unsigned lane = tid & 31u;
+            auto *sb = static_cast<unsigned char *>(inv.scratch);
+            auto *router_logits  = reinterpret_cast<float *>(sb + inv.scratch_off[10]);
+            const std::uint8_t *local_mask = inv.runtime_layer
+                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
+                : inv.direct_local_mask;
+            auto *active_experts = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13]);
+            auto *counters       = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]);
+            auto *packed_src     = counters + 8;
+
+            if (inv.num_experts <= 512 && inv.top_k <= 16)
+            {
+                const int e0 = static_cast<int>(tid);
+                const int e1 = e0 + 256;
+                float v0 = (e0 < inv.num_experts) ? __ldcg(router_logits + e0) : -INFINITY;
+                float v1 = (e1 < inv.num_experts) ? __ldcg(router_logits + e1) : -INFINITY;
+                float rmax = fmaxf(v0, v1);
+#pragma unroll
+                for (int m = 16; m > 0; m >>= 1)
+                    rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
+                if (lane == 0u) sh.router.warp_max[warp] = rmax;
+                __syncthreads();
+                float max_val = sh.router.warp_max[0];
+#pragma unroll
+                for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
+                __syncthreads();
+                v0 = (e0 < inv.num_experts) ? expf(v0 - max_val) : 0.0f;
+                v1 = (e1 < inv.num_experts) ? expf(v1 - max_val) : 0.0f;
+                float rsum = v0 + v1;
+#pragma unroll
+                for (int m = 16; m > 0; m >>= 1)
+                    rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
+                if (lane == 0u) sh.router.warp_max[warp] = rsum;
+                __syncthreads();
+                float gs = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
+                const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+                float p0 = (e0 < inv.num_experts) ? (v0 * inv_sum) : -2.0f;
+                float p1 = (e1 < inv.num_experts) ? (v1 * inv_sum) : -2.0f;
+                __syncthreads();
+
+                const int tk = inv.top_k;
+#pragma unroll 1
+                for (int k = 0; k < tk; ++k)
+                {
+                    float bv = p0;
+                    int32_t bi = e0;
+                    if (p1 > bv || (p1 == bv && e1 < bi)) { bv = p1; bi = e1; }
+#pragma unroll
+                    for (int m = 16; m > 0; m >>= 1)
+                    {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
+                        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                    }
+                    if (lane == 0u)
+                    {
+                        const unsigned dst = warp * static_cast<unsigned>(tk) + static_cast<unsigned>(k);
+                        sh.router.cand_val[dst] = bv;
+                        sh.router.cand_idx[dst] = bi;
+                    }
+                    if (e0 == bi) p0 = -2.0f;
+                    if (e1 == bi) p1 = -2.0f;
+                }
+                __syncthreads();
+
+                if (warp == 0u)
+                {
+                    const int n_cand = 8 * tk;
+                    float cv[4];
+                    int32_t ci[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        const int idx = static_cast<int>(lane) + i * 32;
+                        cv[i] = (idx < n_cand) ? sh.router.cand_val[idx] : -2.0f;
+                        ci[i] = (idx < n_cand) ? sh.router.cand_idx[idx] : inv.num_experts;
+                    }
+#pragma unroll 1
+                    for (int k = 0; k < tk; ++k)
+                    {
+                        float bv = cv[0];
+                        int32_t bi = ci[0];
+#pragma unroll
+                        for (int i = 1; i < 4; ++i)
+                        {
+                            if (cv[i] > bv || (cv[i] == bv && ci[i] < bi)) { bv = cv[i]; bi = ci[i]; }
+                        }
+#pragma unroll
+                        for (int m = 16; m > 0; m >>= 1)
+                        {
+                            const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
+                            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
+                            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                        }
+                        if (lane == 0u) { sh.router.top_val[k] = bv; sh.router.top_idx[k] = bi; }
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            if (ci[i] == bi) cv[i] = -2.0f;
+                    }
+                }
+                __syncthreads();
+            }
+            else
+            {
+                float rmax = -INFINITY;
+                for (int e = static_cast<int>(tid); e < inv.num_experts; e += 256)
+                    rmax = fmaxf(rmax, __ldcg(router_logits + e));
+#pragma unroll
+                for (int m = 16; m > 0; m >>= 1)
+                    rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
+                if (lane == 0u) sh.router.warp_max[warp] = rmax;
+                __syncthreads();
+                float max_val = sh.router.warp_max[0];
+#pragma unroll
+                for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
+                __syncthreads();
+                float rsum = 0.0f;
+                for (int e = static_cast<int>(tid); e < inv.num_experts; e += 256)
+                {
+                    const float pv = expf(__ldcg(router_logits + e) - max_val);
+                    router_logits[e] = pv;
+                    rsum += pv;
+                }
+#pragma unroll
+                for (int m = 16; m > 0; m >>= 1)
+                    rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
+                if (lane == 0u) sh.router.warp_max[warp] = rsum;
+                __syncthreads();
+                float gs = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
+                const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+                for (int e = static_cast<int>(tid); e < inv.num_experts; e += 256)
+                    router_logits[e] *= inv_sum;
+                __syncthreads();
+                for (int k = 0; k < inv.top_k; ++k)
+                {
+                    float bv = -1.0f;
+                    int32_t bi = inv.num_experts;
+                    for (int e = static_cast<int>(tid); e < inv.num_experts; e += 256)
+                    {
+                        const float v = router_logits[e];
+                        if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+                    }
+#pragma unroll
+                    for (int m = 16; m > 0; m >>= 1)
+                    {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
+                        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                    }
+                    if (lane == 0u) { sh.router.warp_max[warp] = bv; sh.router.warp_idx[warp] = bi; }
+                    __syncthreads();
+                    if (tid == 0u)
+                    {
+                        float gv = -1.0f; int32_t gi = inv.num_experts;
+                        for (int w = 0; w < 8; ++w)
+                        {
+                            if (sh.router.warp_max[w] > gv || (sh.router.warp_max[w] == gv && sh.router.warp_idx[w] < gi))
+                            { gv = sh.router.warp_max[w]; gi = sh.router.warp_idx[w]; }
+                        }
+                        sh.router.top_val[k] = gv;
+                        sh.router.top_idx[k] = gi;
+                        router_logits[gi] = -2.0f;
+                    }
+                    __syncthreads();
+                }
+            }
+
+            if (static_cast<int>(tid) < inv.top_k)
+            {
+                const int32_t eid = sh.router.top_idx[tid];
+                float wv = sh.router.top_val[tid];
+                if (inv.norm_topk_prob)
+                {
+                    float ts = 0.0f;
+                    for (int k = 0; k < inv.top_k; ++k) ts += sh.router.top_val[k];
+                    if (ts > 0.0f) wv /= ts;
+                }
+                inv.routing_indices_out[tid] = static_cast<float>(eid);
+                inv.routing_weights_out[tid] = wv;
+                sh.router.cand_idx[tid] = (local_mask == nullptr || __ldg(local_mask + eid) != 0u) ? 1 : 0;
+            }
+            {
+                const int max_dn_tiles = min(inv.num_experts, static_cast<int>((static_cast<unsigned>(inv.hidden) + 127u) >> 7));
+                auto *dn_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]);
+                for (int t = static_cast<int>(tid); t < max_dn_tiles; t += 256)
+                    dn_done[t] = 0u;
+            }
+            __syncthreads();
+            if (tid == 0u)
+            {
+                int n_active = 0;
+                for (int slot = 0; slot < inv.top_k; ++slot)
+                {
+                    if (sh.router.cand_idx[slot] != 0)
+                    {
+                        active_experts[n_active] = sh.router.top_idx[slot];
+                        packed_src[n_active] = slot;
+                        ++n_active;
+                    }
+                }
+                counters[0] = n_active;
+            }
+        }
+
+        /**
          * @brief M=1 All-Warps Q8_0 HC Down (int4 512B coalesced + 1-blk prefetch) with optional atomic
          *        last-warp Reduce+SiLU+TwoTerm publication (eliminates 1 full `grid.sync()`, strict 0-ULP!).
          */
@@ -612,40 +943,37 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 {
                     std::size_t elem = static_cast<std::size_t>(col);
                     uint4 w_cur = grouped_verifier::ldGlobalCsU4(w_u4 + elem * 2u + hp);
-                    uint16_t sc_cur = (hp == 0u) ? grouped_verifier::ldGlobalCsU16(w_scales + elem) : 0u;
 #pragma unroll 1
                     for (unsigned b = 0u; b < blocks; ++b)
                     {
                         uint4 w_nxt{};
-                        uint16_t sc_nxt = 0u;
                         if (b + 1u < blocks)
+                            w_nxt = grouped_verifier::ldGlobalCsU4(w_u4 + (elem + n) * 2u + hp);
+                        int32_t dp, dr;
                         {
-                            const std::size_t e_nxt = elem + n;
-                            w_nxt = grouped_verifier::ldGlobalCsU4(w_u4 + e_nxt * 2u + hp);
-                            if (hp == 0u)
-                                sc_nxt = grouped_verifier::ldGlobalCsU16(w_scales + e_nxt);
+                            const int4 ap = __ldg(ap_i4 + b * 2u + hp);
+                            dp = __dp4a(static_cast<int32_t>(w_cur.w), ap.w,
+                                        __dp4a(static_cast<int32_t>(w_cur.z), ap.z,
+                                               __dp4a(static_cast<int32_t>(w_cur.y), ap.y,
+                                                      __dp4a(static_cast<int32_t>(w_cur.x), ap.x, 0))));
                         }
-                        const int4 ap = __ldg(ap_i4 + b * 2u + hp);
-                        const int4 ar = __ldg(ar_i4 + b * 2u + hp);
-                        int32_t dp = __dp4a(static_cast<int32_t>(w_cur.w), ap.w,
-                                            __dp4a(static_cast<int32_t>(w_cur.z), ap.z,
-                                                   __dp4a(static_cast<int32_t>(w_cur.y), ap.y,
-                                                          __dp4a(static_cast<int32_t>(w_cur.x), ap.x, 0))));
-                        int32_t dr = __dp4a(static_cast<int32_t>(w_cur.w), ar.w,
-                                            __dp4a(static_cast<int32_t>(w_cur.z), ar.z,
-                                                   __dp4a(static_cast<int32_t>(w_cur.y), ar.y,
-                                                          __dp4a(static_cast<int32_t>(w_cur.x), ar.x, 0))));
+                        {
+                            const int4 ar = __ldg(ar_i4 + b * 2u + hp);
+                            dr = __dp4a(static_cast<int32_t>(w_cur.w), ar.w,
+                                        __dp4a(static_cast<int32_t>(w_cur.z), ar.z,
+                                               __dp4a(static_cast<int32_t>(w_cur.y), ar.y,
+                                                      __dp4a(static_cast<int32_t>(w_cur.x), ar.x, 0))));
+                        }
                         dp += __shfl_xor_sync(0xffffffffu, dp, 1);
                         dr += __shfl_xor_sync(0xffffffffu, dr, 1);
                         if (hp == 0u)
                         {
-                            const float ws = __half2float(__ushort_as_half(sc_cur));
+                            const float ws = __half2float(__ushort_as_half(grouped_verifier::ldGlobalCsU16(w_scales + elem)));
                             acc_p = __fadd_rn(acc_p, device_native_quantised_contract::singleScaleBlock(dp, ws, __ldg(prim_scales + b)));
                             acc_r = __fadd_rn(acc_r, device_native_quantised_contract::singleScaleBlock(dr, ws, __ldg(res_scales + b)));
                         }
                         elem += n;
                         w_cur = w_nxt;
-                        sc_cur = sc_nxt;
                     }
                 }
                 if (hp == 0u)
@@ -2517,7 +2845,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         auto grid = cooperative_groups::this_grid();
         const unsigned tid = threadIdx.x;
         const unsigned warp = tid >> 5;
-        const unsigned lane = tid & 31u;
 
         // ---------------------------------------------------------------------
         // Phase 1a: Zero-stall 4-CTA HC Write + RMSNorm + Q8 (Sync #1)
@@ -2579,6 +2906,12 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 (static_cast<unsigned>(inv.low_rank >> 5) <= static_cast<unsigned>(inv.num_experts)) &&
                 (static_cast<unsigned>(inv.hc_down.k_partitions) <= hd_slots0 + hd_slots1) &&
                 (hd_ctas > 0);
+            const bool use_cta_local80 = fuse_hc_down_reduce &&
+                (inv.hc_down.weights.codebook_id == 19u) &&
+                (inv.hc_down.k_partitions == 16) &&
+                (inv.low_rank > 0) &&
+                (inv.hc_down.output != nullptr) &&
+                (inv.hc_read_logits_out != nullptr);
             auto *hd_done = fuse_hc_down_reduce
                 ? reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]) : nullptr;
 
@@ -2595,6 +2928,12 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             hd_done, inv.hc_activated_down_out,
                             down_p_codes, down_p_sc, down_r_codes, down_r_sc);
                     }
+                    else if (use_cta_local80)
+                    {
+                        m1_detail::m1HCDownQ8CtaLocal80(
+                            inv, norm_codes, norm_scales, cta_id, hd_ctas, sh,
+                            hd_done, down_p_codes, down_p_sc, down_r_codes, down_r_sc);
+                    }
                     else
                     {
                         m1_detail::m1HCDownQ8Pipelined(
@@ -2607,12 +2946,21 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 }
                 else
                 {
-                    m1_detail::m1HCDownQ8Pipelined(
-                        inv.hc_down, norm_codes, norm_scales,
-                        hd_slots0, inv.hc_read_logits_out, inv.route_partials, hd_slots1,
-                        cta_id, hd_ctas,
-                        hd_done, inv.hc_activated_down_out,
-                        down_p_codes, down_p_sc, down_r_codes, down_r_sc);
+                    if (use_cta_local80)
+                    {
+                        m1_detail::m1HCDownQ8CtaLocal80(
+                            inv, norm_codes, norm_scales, cta_id, hd_ctas, sh,
+                            hd_done, down_p_codes, down_p_sc, down_r_codes, down_r_sc);
+                    }
+                    else
+                    {
+                        m1_detail::m1HCDownQ8Pipelined(
+                            inv.hc_down, norm_codes, norm_scales,
+                            hd_slots0, inv.hc_read_logits_out, inv.route_partials, hd_slots1,
+                            cta_id, hd_ctas,
+                            hd_done, inv.hc_activated_down_out,
+                            down_p_codes, down_p_sc, down_r_codes, down_r_sc);
+                    }
                 }
             }
             else
@@ -2739,298 +3087,147 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         // ---------------------------------------------------------------------
-        // Phase 2a: OVERLAPPED 4x-Prefetched Router (FP32 act x FP16/BF16/FP32 wt) + Shared GU + SharedGateDot (Sync #4)
+        // Phase 2a+2b Fused: Full-Warp Router -> Atomic Last-CTA TopK+Compaction || Shared GU || SharedGateDot
+        //   Eliminates Phase 2b and its entire grid.sync() #5 with ZERO spin-waiting!
         // ---------------------------------------------------------------------
         {
-            const int cta_id = detail::readCtaIdFresh();
-            const int num_ctas = static_cast<int>(gridDim.x);
-            auto *sb = static_cast<unsigned char *>(inv.scratch);
-            const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
-            const bool apply_ffn_norm = (inv.ffn_norm_gain != nullptr);
-            const auto *ffn_codes  = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]);
-            const auto *ffn_scales = reinterpret_cast<const float *>(sb + inv.scratch_off[7]);
-            auto *sh_gate_fac      = reinterpret_cast<float *>(sb + inv.scratch_off[9]);
-            auto *router_logits    = reinterpret_cast<float *>(sb + inv.scratch_off[10]);
+            if (tid == 0u)
+                sh.loop_meta[6] = 0;
+            __syncthreads();
+            const int sh_gu_tasks = (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
+                ? ((inv.shared_intermediate >> 4) * 2) : 0;
+            const int rtr_need = max(1, (inv.num_experts + 7) >> 3);
 
-            const float *ffn_in = apply_ffn_norm ? inv.ffn_normalized_out : inv.hc_mixed_out;
-            const int sh_gu_tasks = has_shared ? ((inv.shared_intermediate >> 4) * 2) : 0;
-            const bool overlap_sh = (sh_gu_tasks > 0) && (num_ctas > sh_gu_tasks);
-            const unsigned sh_step = overlap_sh ? (static_cast<unsigned>(num_ctas) / static_cast<unsigned>(sh_gu_tasks)) : 1u;
-            const unsigned u_cta = static_cast<unsigned>(cta_id);
-            const bool is_sh_cta = overlap_sh && ((u_cta % sh_step) == 0u) && ((u_cta / sh_step) < static_cast<unsigned>(sh_gu_tasks));
-
-            auto run_shared_gu_task = [&](int task) __attribute__((always_inline)) {
-                const int sh_gu_half = sh_gu_tasks >> 1;
-                const bool is_up = (task >= sh_gu_half);
-                const unsigned t = static_cast<unsigned>(is_up ? (task - sh_gu_half) : task);
-                const auto &p_desc = is_up ? inv.shared_up : inv.shared_gate;
-                float *dst_f32 = reinterpret_cast<float *>(sb + inv.scratch_off[0]) +
-                    (is_up ? static_cast<unsigned>(inv.shared_intermediate) : 0u);
-                m1_detail::m1DispatchTile16<Shard, false>(
-                    p_desc.weights, static_cast<unsigned>(p_desc.k_partitions),
-                    static_cast<unsigned>(p_desc.blocks_per_partition),
-                    t << 4, ffn_codes, ffn_scales, sh, dst_f32, 0u);
-            };
-
-            if (!is_sh_cta)
+            if (static_cast<int>(gridDim.x) >= sh_gu_tasks + rtr_need)
             {
-                const int rtr_num_ctas = overlap_sh ? (num_ctas - sh_gu_tasks) : num_ctas;
-                const int rtr_cta_id = overlap_sh
-                    ? (cta_id - static_cast<int>(min(static_cast<unsigned>(sh_gu_tasks), (u_cta / sh_step) + 1u)))
-                    : cta_id;
-
-                m1_detail::m1FloatRouterWarp(
-                    ffn_in, inv.router_weights_alt.floating_weights,
-                    static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
-                    router_logits, inv.num_experts, inv.hidden, rtr_cta_id, rtr_num_ctas);
-
-                if (!apply_ffn_norm && inv.shared_gate_inp != nullptr)
+                const int cta_id = detail::readCtaIdFresh();
+                if (cta_id < rtr_need)
                 {
-                    const unsigned g_warp = warp * static_cast<unsigned>(rtr_num_ctas) + static_cast<unsigned>(rtr_cta_id);
-                    const unsigned total_warps = static_cast<unsigned>(rtr_num_ctas) * 8u;
-                    const unsigned base_w = (inv.num_experts < static_cast<int>(total_warps))
-                        ? static_cast<unsigned>(inv.num_experts) : 0u;
-                    if (g_warp == base_w)
-                        grouped_verifier::verifierSharedGateDotWarp(ffn_in, inv.shared_gate_inp, sh_gate_fac, inv.hidden);
+                    auto *sb = static_cast<unsigned char *>(inv.scratch);
+                    const float *ffn_in = (inv.ffn_norm_gain != nullptr) ? inv.ffn_normalized_out : inv.hc_mixed_out;
+                    m1_detail::m1FloatRouterWarp(
+                        ffn_in, inv.router_weights_alt.floating_weights,
+                        static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
+                        reinterpret_cast<float *>(sb + inv.scratch_off[10]),
+                        inv.num_experts, inv.hidden, cta_id, rtr_need);
+                    __threadfence();
+                    __syncthreads();
+                    if (tid == 0u)
+                    {
+                        auto *rtr_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[14]) + 1u;
+                        const unsigned done = atomicAdd(rtr_done, 1u) + 1u;
+                        sh.loop_meta[6] = (done == static_cast<unsigned>(rtr_need)) ? 1 : 0;
+                    }
+                    __syncthreads();
+                }
+                else if (cta_id < rtr_need + sh_gu_tasks)
+                {
+                    auto *sb = static_cast<unsigned char *>(inv.scratch);
+                    const int task = cta_id - rtr_need;
+                    const int sh_gu_half = sh_gu_tasks >> 1;
+                    const bool is_up = (task >= sh_gu_half);
+                    const unsigned t = static_cast<unsigned>(is_up ? (task - sh_gu_half) : task);
+                    const auto &p_desc = is_up ? inv.shared_up : inv.shared_gate;
+                    float *dst_f32 = reinterpret_cast<float *>(sb + inv.scratch_off[0]) +
+                        (is_up ? static_cast<unsigned>(inv.shared_intermediate) : 0u);
+                    m1_detail::m1DispatchTile16<Shard, false>(
+                        p_desc.weights, static_cast<unsigned>(p_desc.k_partitions),
+                        static_cast<unsigned>(p_desc.blocks_per_partition),
+                        t << 4,
+                        reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
+                        reinterpret_cast<const float *>(sb + inv.scratch_off[7]),
+                        sh, dst_f32, 0u);
+                }
+                if (inv.ffn_norm_gain == nullptr && inv.shared_gate_inp != nullptr && warp == 0u)
+                {
+                    const int sg_cta = (static_cast<int>(gridDim.x) > rtr_need + sh_gu_tasks) ? (rtr_need + sh_gu_tasks) : 0;
+                    if (detail::readCtaIdFresh() == sg_cta)
+                    {
+                        auto *sb = static_cast<unsigned char *>(inv.scratch);
+                        grouped_verifier::verifierSharedGateDotWarp(
+                            inv.hc_mixed_out, inv.shared_gate_inp,
+                            reinterpret_cast<float *>(sb + inv.scratch_off[9]), inv.hidden);
+                    }
                 }
             }
-
-            int sh_init = sh_gu_tasks;
-            int sh_stride = num_ctas;
-            if (sh_gu_tasks > 0)
+            else
             {
-                if (overlap_sh)
+                const int cta_id = detail::readCtaIdFresh();
+                const int num_ctas = static_cast<int>(gridDim.x);
+                const bool overlap_sh = (sh_gu_tasks > 0) && (num_ctas > sh_gu_tasks);
+                const unsigned sh_step = overlap_sh ? (static_cast<unsigned>(num_ctas) / static_cast<unsigned>(sh_gu_tasks)) : 1u;
+                const unsigned u_cta = static_cast<unsigned>(cta_id);
+                const bool is_sh_cta = overlap_sh && ((u_cta % sh_step) == 0u) && ((u_cta / sh_step) < static_cast<unsigned>(sh_gu_tasks));
+
+                if (!is_sh_cta)
                 {
-                    if (is_sh_cta) sh_init = static_cast<int>(u_cta / sh_step);
-                    sh_stride = sh_gu_tasks;
+                    auto *sb = static_cast<unsigned char *>(inv.scratch);
+                    const bool apply_ffn_norm = (inv.ffn_norm_gain != nullptr);
+                    const float *ffn_in = apply_ffn_norm ? inv.ffn_normalized_out : inv.hc_mixed_out;
+                    const int rtr_num_ctas = overlap_sh ? (num_ctas - sh_gu_tasks) : num_ctas;
+                    const int rtr_cta_id = overlap_sh
+                        ? (cta_id - static_cast<int>(min(static_cast<unsigned>(sh_gu_tasks), (u_cta / sh_step) + 1u)))
+                        : cta_id;
+
+                    m1_detail::m1FloatRouterWarp(
+                        ffn_in, inv.router_weights_alt.floating_weights,
+                        static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
+                        reinterpret_cast<float *>(sb + inv.scratch_off[10]),
+                        inv.num_experts, inv.hidden, rtr_cta_id, rtr_num_ctas);
+
+                    if (!apply_ffn_norm && inv.shared_gate_inp != nullptr)
+                    {
+                        const unsigned g_warp = warp * static_cast<unsigned>(rtr_num_ctas) + static_cast<unsigned>(rtr_cta_id);
+                        const unsigned total_warps = static_cast<unsigned>(rtr_num_ctas) * 8u;
+                        const unsigned base_w = (inv.num_experts < static_cast<int>(total_warps))
+                            ? static_cast<unsigned>(inv.num_experts) : 0u;
+                        if (g_warp == base_w)
+                            grouped_verifier::verifierSharedGateDotWarp(
+                                ffn_in, inv.shared_gate_inp,
+                                reinterpret_cast<float *>(sb + inv.scratch_off[9]), inv.hidden);
+                    }
                 }
-                else
+
+                int sh_init = sh_gu_tasks;
+                int sh_stride = num_ctas;
+                if (sh_gu_tasks > 0)
                 {
-                    sh_init = cta_id;
+                    if (overlap_sh)
+                    {
+                        if (is_sh_cta) sh_init = static_cast<int>(u_cta / sh_step);
+                        sh_stride = sh_gu_tasks;
+                    }
+                    else
+                    {
+                        sh_init = cta_id;
+                    }
                 }
-            }
 #pragma unroll 1
-            for (int task = sh_init; task < sh_gu_tasks; task += sh_stride)
-                run_shared_gu_task(task);
-            grid.sync();
-        }
-
-        // ---------------------------------------------------------------------
-        // Phase 2b: 2-Stage 8-Warp Parallel Softmax + Top-K + Compaction (CTA 0)
-        // ---------------------------------------------------------------------
-        {
-            const int cta_id = detail::readCtaIdFresh();
-            auto *sb = static_cast<unsigned char *>(inv.scratch);
-            auto *router_logits  = reinterpret_cast<float *>(sb + inv.scratch_off[10]);
-            const std::uint8_t *local_mask = inv.runtime_layer
-                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
-                : inv.direct_local_mask;
-            auto *active_experts = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13]);
-            auto *counters       = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]);
-            auto *packed_src     = counters + 8;
-
-            if (cta_id == 0)
-            {
-                if (inv.num_experts <= 512 && inv.top_k <= 16)
+                for (int task = sh_init; task < sh_gu_tasks; task += sh_stride)
                 {
-                    // Stage 0: 256-thread Softmax (2 experts/thread -> 64 experts/warp!)
-                    const int e0 = static_cast<int>(tid);
-                    const int e1 = e0 + 256;
-                    float v0 = (e0 < inv.num_experts) ? router_logits[e0] : -INFINITY;
-                    float v1 = (e1 < inv.num_experts) ? router_logits[e1] : -INFINITY;
-                    float rmax = fmaxf(v0, v1);
-#pragma unroll
-                    for (int m = 16; m > 0; m >>= 1)
-                        rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
-                    if (lane == 0u) sh.router.warp_max[warp] = rmax;
-                    __syncthreads();
-                    float max_val = sh.router.warp_max[0];
-#pragma unroll
-                    for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
-                    __syncthreads();
-                    v0 = (e0 < inv.num_experts) ? expf(v0 - max_val) : 0.0f;
-                    v1 = (e1 < inv.num_experts) ? expf(v1 - max_val) : 0.0f;
-                    float rsum = v0 + v1;
-#pragma unroll
-                    for (int m = 16; m > 0; m >>= 1)
-                        rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
-                    if (lane == 0u) sh.router.warp_max[warp] = rsum;
-                    __syncthreads();
-                    float gs = 0.0f;
-#pragma unroll
-                    for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
-                    const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
-                    float p0 = (e0 < inv.num_experts) ? (v0 * inv_sum) : -2.0f;
-                    float p1 = (e1 < inv.num_experts) ? (v1 * inv_sum) : -2.0f;
-                    __syncthreads();
-
-                    // Stage 1: ALL 8 WARPS in parallel find top_k of their 64 experts (ONLY 2 floats/lane, 0 syncs!)
-                    const int tk = inv.top_k;
-#pragma unroll 1
-                    for (int k = 0; k < tk; ++k)
-                    {
-                        float bv = p0;
-                        int32_t bi = e0;
-                        if (p1 > bv || (p1 == bv && e1 < bi)) { bv = p1; bi = e1; }
-#pragma unroll
-                        for (int m = 16; m > 0; m >>= 1)
-                        {
-                            const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
-                            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
-                            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                        }
-                        if (lane == 0u)
-                        {
-                            const unsigned dst = warp * static_cast<unsigned>(tk) + static_cast<unsigned>(k);
-                            sh.router.cand_val[dst] = bv;
-                            sh.router.cand_idx[dst] = bi;
-                        }
-                        if (e0 == bi) p0 = -2.0f;
-                        if (e1 == bi) p1 = -2.0f;
-                    }
-                    __syncthreads();
-
-                    // Stage 2: Warp 0 merges ONLY 8*top_k (<= 128 -> <= 4 floats/lane!) candidates (0 syncs!)
-                    if (warp == 0u)
-                    {
-                        const int n_cand = 8 * tk;
-                        float cv[4];
-                        int32_t ci[4];
-#pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                        {
-                            const int idx = static_cast<int>(lane) + i * 32;
-                            cv[i] = (idx < n_cand) ? sh.router.cand_val[idx] : -2.0f;
-                            ci[i] = (idx < n_cand) ? sh.router.cand_idx[idx] : inv.num_experts;
-                        }
-#pragma unroll 1
-                        for (int k = 0; k < tk; ++k)
-                        {
-                            float bv = cv[0];
-                            int32_t bi = ci[0];
-#pragma unroll
-                            for (int i = 1; i < 4; ++i)
-                            {
-                                if (cv[i] > bv || (cv[i] == bv && ci[i] < bi)) { bv = cv[i]; bi = ci[i]; }
-                            }
-#pragma unroll
-                            for (int m = 16; m > 0; m >>= 1)
-                            {
-                                const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
-                                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
-                                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                            }
-                            if (lane == 0u) { sh.router.top_val[k] = bv; sh.router.top_idx[k] = bi; }
-#pragma unroll
-                            for (int i = 0; i < 4; ++i)
-                                if (ci[i] == bi) cv[i] = -2.0f;
-                        }
-                    }
-                    __syncthreads();
+                    auto *sb = static_cast<unsigned char *>(inv.scratch);
+                    const int sh_gu_half = sh_gu_tasks >> 1;
+                    const bool is_up = (task >= sh_gu_half);
+                    const unsigned t = static_cast<unsigned>(is_up ? (task - sh_gu_half) : task);
+                    const auto &p_desc = is_up ? inv.shared_up : inv.shared_gate;
+                    float *dst_f32 = reinterpret_cast<float *>(sb + inv.scratch_off[0]) +
+                        (is_up ? static_cast<unsigned>(inv.shared_intermediate) : 0u);
+                    m1_detail::m1DispatchTile16<Shard, false>(
+                        p_desc.weights, static_cast<unsigned>(p_desc.k_partitions),
+                        static_cast<unsigned>(p_desc.blocks_per_partition),
+                        t << 4,
+                        reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
+                        reinterpret_cast<const float *>(sb + inv.scratch_off[7]),
+                        sh, dst_f32, 0u);
                 }
-                else
-                {
-                    float rmax = -INFINITY;
-                    for (int e = static_cast<int>(tid); e < inv.num_experts; e += 256)
-                        rmax = fmaxf(rmax, router_logits[e]);
-#pragma unroll
-                    for (int m = 16; m > 0; m >>= 1)
-                        rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
-                    if (lane == 0u) sh.router.warp_max[warp] = rmax;
-                    __syncthreads();
-                    float max_val = sh.router.warp_max[0];
-#pragma unroll
-                    for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
-                    __syncthreads();
-                    float rsum = 0.0f;
-                    for (int e = static_cast<int>(tid); e < inv.num_experts; e += 256)
-                    {
-                        const float pv = expf(router_logits[e] - max_val);
-                        router_logits[e] = pv;
-                        rsum += pv;
-                    }
-#pragma unroll
-                    for (int m = 16; m > 0; m >>= 1)
-                        rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
-                    if (lane == 0u) sh.router.warp_max[warp] = rsum;
-                    __syncthreads();
-                    float gs = 0.0f;
-#pragma unroll
-                    for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
-                    const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
-                    for (int e = static_cast<int>(tid); e < inv.num_experts; e += 256)
-                        router_logits[e] *= inv_sum;
-                    __syncthreads();
-                    for (int k = 0; k < inv.top_k; ++k)
-                    {
-                        float bv = -1.0f;
-                        int32_t bi = inv.num_experts;
-                        for (int e = static_cast<int>(tid); e < inv.num_experts; e += 256)
-                        {
-                            const float v = router_logits[e];
-                            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
-                        }
-#pragma unroll
-                        for (int m = 16; m > 0; m >>= 1)
-                        {
-                            const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
-                            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
-                            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                        }
-                        if (lane == 0u) { sh.router.warp_max[warp] = bv; sh.router.warp_idx[warp] = bi; }
-                        __syncthreads();
-                        if (tid == 0u)
-                        {
-                            float gv = -1.0f; int32_t gi = inv.num_experts;
-                            for (int w = 0; w < 8; ++w)
-                            {
-                                if (sh.router.warp_max[w] > gv || (sh.router.warp_max[w] == gv && sh.router.warp_idx[w] < gi))
-                                { gv = sh.router.warp_max[w]; gi = sh.router.warp_idx[w]; }
-                            }
-                            sh.router.top_val[k] = gv;
-                            sh.router.top_idx[k] = gi;
-                            router_logits[gi] = -2.0f;
-                        }
-                        __syncthreads();
-                    }
-                }
-
-                if (static_cast<int>(tid) < inv.top_k)
-                {
-                    const int32_t eid = sh.router.top_idx[tid];
-                    float wv = sh.router.top_val[tid];
-                    if (inv.norm_topk_prob)
-                    {
-                        float ts = 0.0f;
-                        for (int k = 0; k < inv.top_k; ++k) ts += sh.router.top_val[k];
-                        if (ts > 0.0f) wv /= ts;
-                    }
-                    inv.routing_indices_out[tid] = static_cast<float>(eid);
-                    inv.routing_weights_out[tid] = wv;
-                    sh.router.cand_idx[tid] = (local_mask == nullptr || __ldg(local_mask + eid) != 0u) ? 1 : 0;
-                }
-                {
-                    const int max_dn_tiles = min(inv.num_experts, static_cast<int>((static_cast<unsigned>(inv.hidden) + 127u) >> 7));
-                    auto *dn_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]);
-                    for (int t = static_cast<int>(tid); t < max_dn_tiles; t += 256)
-                        dn_done[t] = 0u;
-                }
-                __syncthreads();
+                grid.sync();
                 if (tid == 0u)
-                {
-                    int n_active = 0;
-                    for (int slot = 0; slot < inv.top_k; ++slot)
-                    {
-                        if (sh.router.cand_idx[slot] != 0)
-                        {
-                            active_experts[n_active] = sh.router.top_idx[slot];
-                            packed_src[n_active] = slot;
-                            ++n_active;
-                        }
-                    }
-                    counters[0] = n_active;
-                }
+                    sh.loop_meta[6] = (cta_id == 0) ? 1 : 0;
+                __syncthreads();
             }
+
+            if (detail::readLmFresh(sh.loop_meta, 6) != 0)
+                m1_detail::m1RunTopKAndCompact(inv, sh);
             grid.sync();
         }
 

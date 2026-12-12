@@ -2312,6 +2312,258 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 __syncwarp(0xffffffffu);
             }
         }
+
+        // =====================================================================
+        // Wave 2: 18xLDG.128 Coalesced SMEM-Deinterleaved IQ2_S (13) & IQ2_XS (14)
+        //         Dual Gate+Up (r_cnt <= 4) & ldmatrix IMMA (r_cnt >= 5)
+        // =====================================================================
+
+        /**
+         * @brief Compact single-copy 18xLDG.128 (CB=13/14) + uint2 (CB=15) `ldmatrix` IMMA 32-col IQ2 projection
+         *        (`5 <= r_cnt <= 16`, uses `sh.ldm_iq2.lut_{xxs,xs,s}` + `verifierPrmtRaw`, 0B spills, 0-ULP!).
+         */
+        template <bool AllowAll>
+        static __device__ __forceinline__ void gvIq2NineByte18Ldg128LdmTmma32Dyn(
+            const DeviceNativeQuantisedMatrixDesc &w,
+            unsigned kb,
+            unsigned bps,
+            unsigned col_base32,
+            int r_cnt,
+            const std::int32_t *__restrict__ packed_rows,
+            const int8_t *__restrict__ act_codes,
+            const float *__restrict__ act_scales,
+            grouped_verifier::VerifierProjectShared &sh,
+            float &o0,
+            float &o1)
+        {
+            namespace sb = ::llaminar2::native_quantised_superblock;
+            using namespace ::llaminar2::native_quantised_scale;
+            const std::uint8_t cb = w.codebook_id;
+            const unsigned tf = grouped_verifier::verifierReadTidFresh();
+            const unsigned warp = tf >> 5;
+            const unsigned lane = tf & 31u;
+            const unsigned n = static_cast<unsigned>(w.n);
+            const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+            const unsigned K = blocks * 32u;
+            const bool has_hi = (r_cnt > 8);
+            const uint32_t kPos = grouped_verifier::verifierLoadImmReg<0x002b1908u>();
+            constexpr uint32_t kNeg = 0x00d5e7f8u;
+
+            auto dec_g = [&](uint32_t iw, uint32_t sw, uint32_t hlo, unsigned g, int32_t &lo, int32_t &hi)
+                __attribute__((always_inline)) {
+                uint32_t idx = (iw >> (8u * g)) & 0xffu;
+                uint32_t sel;
+                if (!AllowAll || cb == 13u)
+                {
+                    idx |= ((hlo >> (2u * g)) & 3u) << 8u;
+                    sel = sh.ldm_iq2.lut_s[idx] |
+                        __ldg(verifier_iq2_sign8_selectors.words + ((sw >> (8u * g)) & 0xffu));
+                }
+                else if (cb == 14u)
+                {
+                    idx |= ((hlo >> g) & 1u) << 8u;
+                    sel = sh.ldm_iq2.lut_xs[idx] |
+                        __ldg(verifier_iq2_sign7_selectors.words + ((sw >> (8u * g)) & 0x7fu));
+                }
+                else
+                {
+                    sel = sh.ldm_iq2.lut_xxs[idx] |
+                        __ldg(verifier_iq2_sign7_selectors.words + ((sw >> (8u * g)) & 0x7fu));
+                }
+                lo = grouped_verifier::verifierPrmtRaw(kPos, kNeg, sel);
+                hi = grouped_verifier::verifierPrmtRaw(kPos, kNeg, sel >> 16u);
+            };
+
+            o0 = 0.0f;
+            o1 = 0.0f;
+#pragma unroll 1
+            for (unsigned p_base = 0u; p_base < kb; p_base += 8u)
+            {
+                const unsigned chunk = min(8u, kb - p_base);
+                const bool active_w = (warp < chunk);
+                float alA[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float ahA[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float alB[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float ahB[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (active_w)
+                {
+                    const unsigned b0 = (p_base + warp) * bps;
+                    const unsigned b1 = min(blocks, b0 + bps);
+#pragma unroll 1
+                    for (unsigned b = b0; b < b1; ++b)
+                    {
+                        if (static_cast<int>(lane) < r_cnt)
+                        {
+                            const unsigned sr = static_cast<unsigned>(__ldg(packed_rows + lane) >> 8);
+                            const uint4 *a4 = reinterpret_cast<const uint4 *>(act_codes + static_cast<std::size_t>(sr) * K + b * 32u);
+                            sh.ldm_iq2.s.a_u4[warp][lane][0u ^ (lane & 1u)] = __ldg(a4);
+                            sh.ldm_iq2.s.a_u4[warp][lane][1u ^ (lane & 1u)] = __ldg(a4 + 1);
+                            sh.ldm_iq2.s.a_sc[warp][lane] = __ldg(act_scales + static_cast<std::size_t>(sr) * blocks + b);
+                        }
+                        else if (lane < 16u)
+                        {
+                            sh.ldm_iq2.s.a_sc[warp][lane] = 0.0f;
+                        }
+                        {
+                            const std::size_t row_e = static_cast<std::size_t>(b) * n + col_base32;
+                            uint32_t wi, sw, hlo = 0u, code = 0u;
+                            if (AllowAll && cb == 15u)
+                            {
+                                const uint2 v2 = grouped_verifier::ldGlobalCsU2(reinterpret_cast<const uint2 *>(w.payload + (row_e + lane) * 8u));
+                                wi = v2.x; sw = v2.y;
+                                code = grouped_verifier::extractTopBits4(sw);
+                            }
+                            else
+                            {
+                                auto *r4 = reinterpret_cast<uint4 *>(sh.ldm_iq2.s.w_u4[warp]);
+                                const auto *r32 = reinterpret_cast<const uint32_t *>(r4);
+                                if (lane < 18u)
+                                    r4[lane] = grouped_verifier::ldGlobalCsU4(reinterpret_cast<const uint4 *>(w.payload + row_e * 9u) + lane);
+                                uint32_t c13 = (!AllowAll || cb == 13u)
+                                    ? grouped_verifier::ldGlobalCsU8(reinterpret_cast<const uint8_t *>(metadataPlanes(w).primary) + row_e + lane)
+                                    : 0u;
+                                __syncwarp(0xffffffffu);
+                                const unsigned w_idx = (lane * 9u) >> 2u;
+                                const unsigned sh_b = (lane & 3u) << 3u;
+                                const uint32_t r0 = r32[w_idx], r1 = r32[w_idx + 1u], r2 = r32[w_idx + 2u];
+                                __syncwarp(0xffffffffu);
+                                wi = __funnelshift_r(r0, r1, sh_b);
+                                hlo = (r1 >> sh_b) & 0xffu;
+                                sw = __funnelshift_rc(r1, r2, sh_b + 8u);
+                                code = (!AllowAll || cb == 13u) ? c13 : (grouped_verifier::extractTopBits4(sw) | ((hlo >> 4u) << 4u));
+                            }
+                            const auto *sec16_b = static_cast<const uint16_t *>(metadataPlanes(w).secondary) + col_base32 + lane;
+                            const unsigned csb = (b + metadataPlanes(w).superblock_phase) >> 3u;
+                            const uint32_t sbr = __ldg(sec16_b + static_cast<std::size_t>(csb) * n);
+                            grouped_verifier::DecodedVerifierBlockScale ws{};
+                            if (AllowAll && cb == 15u)
+                            {
+                                const auto meta = sb::decodeSuperblockMetadata<15>(code, sbr);
+                                ws = grouped_verifier::decodeBlockScaleOnce<15>(meta.primary, meta.secondary, meta.emin, 0u);
+                            }
+                            else if (AllowAll && cb == 14u)
+                            {
+                                const auto meta = sb::decodeSuperblockMetadata<14>(code, sbr);
+                                ws = grouped_verifier::decodeBlockScaleOnce<14>(meta.primary, meta.secondary, meta.emin, 0u);
+                            }
+                            else
+                            {
+                                const auto meta = sb::decodeSuperblockMetadata<13>(code, sbr);
+                                ws = grouped_verifier::decodeBlockScaleOnce<13>(meta.primary, meta.secondary, meta.emin, 0u);
+                            }
+                            {
+                                int32_t w0, w1, w2, w3;
+                                dec_g(wi, sw, hlo, 0u, w0, w1); dec_g(wi, sw, hlo, 1u, w2, w3);
+                                sh.ldm_iq2.s.w_u4[warp][lane][0u ^ (lane & 1u)] = make_uint4(w0, w1, w2, w3);
+                            }
+                            {
+                                int32_t w4, w5, w6, w7;
+                                dec_g(wi, sw, hlo, 2u, w4, w5); dec_g(wi, sw, hlo, 3u, w6, w7);
+                                sh.ldm_iq2.s.w_u4[warp][lane][1u ^ (lane & 1u)] = make_uint4(w4, w5, w6, w7);
+                            }
+                            sh.ldm_iq2.s.w_slo[warp][lane] = ws.s_lo;
+                            if (!AllowAll || cb != 15u) sh.ldm_iq2.s.w_shi[warp][lane] = ws.s_hi;
+                        }
+                        __syncwarp(0xffffffffu);
+
+                        const uint32_t aL_addr = static_cast<uint32_t>(
+                            __cvta_generic_to_shared(&sh.ldm_iq2.s.a_u4[warp][lane & 7u][((lane >> 3) & 1u) ^ (lane & 1u)]));
+                        const uint32_t wA_addr = static_cast<uint32_t>(
+                            __cvta_generic_to_shared(&sh.ldm_iq2.s.w_u4[warp][lane & 15u][(lane >> 4) ^ (lane & 1u)]));
+                        auto run_half = [&](uint32_t wa_a, unsigned co, float (&al)[4], float (&ah)[4]) __attribute__((always_inline)) {
+                            const unsigned lane_row = lane >> 2;
+                            const unsigned r_c0 = (lane & 3u) * 2u;
+                            uint32_t wa[4];
+                            grouped_verifier::verifierLdmatrixX4(wa, wa_a);
+                            grouped_verifier::DecodedVerifierBlockScale ws0{}, ws1{};
+                            ws0.s_lo = sh.ldm_iq2.s.w_slo[warp][co + lane_row];
+                            ws1.s_lo = sh.ldm_iq2.s.w_slo[warp][co + lane_row + 8u];
+                            if (!AllowAll || cb != 15u)
+                            {
+                                ws0.s_hi = sh.ldm_iq2.s.w_shi[warp][co + lane_row];
+                                ws1.s_hi = sh.ldm_iq2.s.w_shi[warp][co + lane_row + 8u];
+                            }
+                            auto dm = [&](uint32_t ab_addr, unsigned ro, float (&acc)[4]) __attribute__((always_inline)) {
+                                uint32_t xb[2];
+                                grouped_verifier::verifierLdmatrixX2(xb, ab_addr);
+                                int32_t dl[4] = {0, 0, 0, 0}, dh[4] = {0, 0, 0, 0};
+                                if (!AllowAll || cb != 15u)
+                                {
+                                    const uint32_t x0[2] = {xb[0], 0u};
+                                    const uint32_t x1[2] = {0u, xb[1]};
+                                    grouped_verifier::mmaM16N8K32(dl, wa, x0);
+                                    grouped_verifier::mmaM16N8K32(dh, wa, x1);
+                                }
+                                else
+                                {
+                                    grouped_verifier::mmaM16N8K32(dl, wa, xb);
+                                }
+                                const float sc0 = sh.ldm_iq2.s.a_sc[warp][ro + r_c0];
+                                const float sc1 = sh.ldm_iq2.s.a_sc[warp][ro + r_c0 + 1u];
+                                if (!AllowAll || cb != 15u)
+                                {
+                                    acc[0] = __fadd_rn(acc[0], grouped_verifier::evalReducedTermsPreDecoded<13>(dl[0], dh[0], sc0, ws0, 0, 0, 0, 0));
+                                    acc[1] = __fadd_rn(acc[1], grouped_verifier::evalReducedTermsPreDecoded<13>(dl[1], dh[1], sc1, ws0, 0, 0, 0, 0));
+                                    acc[2] = __fadd_rn(acc[2], grouped_verifier::evalReducedTermsPreDecoded<13>(dl[2], dh[2], sc0, ws1, 0, 0, 0, 0));
+                                    acc[3] = __fadd_rn(acc[3], grouped_verifier::evalReducedTermsPreDecoded<13>(dl[3], dh[3], sc1, ws1, 0, 0, 0, 0));
+                                }
+                                else
+                                {
+                                    acc[0] = __fadd_rn(acc[0], grouped_verifier::evalReducedTermsPreDecoded<15>(dl[0], 0, sc0, ws0, 0, 0, 0, 0));
+                                    acc[1] = __fadd_rn(acc[1], grouped_verifier::evalReducedTermsPreDecoded<15>(dl[1], 0, sc1, ws0, 0, 0, 0, 0));
+                                    acc[2] = __fadd_rn(acc[2], grouped_verifier::evalReducedTermsPreDecoded<15>(dl[2], 0, sc0, ws1, 0, 0, 0, 0));
+                                    acc[3] = __fadd_rn(acc[3], grouped_verifier::evalReducedTermsPreDecoded<15>(dl[3], 0, sc1, ws1, 0, 0, 0, 0));
+                                }
+                            };
+                            dm(aL_addr, 0u, al);
+                            if (has_hi) dm(aL_addr + 256u, 8u, ah);
+                        };
+                        run_half(wA_addr, 0u, alA, ahA);
+                        run_half(wA_addr + 512u, 16u, alB, ahB);
+                        __syncwarp(0xffffffffu);
+                    }
+                }
+                __syncthreads();
+                if (active_w)
+                {
+                    const unsigned lane_row = lane >> 2;
+                    const unsigned r_c0 = (lane & 3u) * 2u;
+                    sh.ldm_iq2.part[warp][r_c0][lane_row]           = alA[0];
+                    sh.ldm_iq2.part[warp][r_c0 + 1u][lane_row]      = alA[1];
+                    sh.ldm_iq2.part[warp][r_c0][lane_row + 8u]      = alA[2];
+                    sh.ldm_iq2.part[warp][r_c0 + 1u][lane_row + 8u] = alA[3];
+                    sh.ldm_iq2.part[warp][r_c0][16u + lane_row]      = alB[0];
+                    sh.ldm_iq2.part[warp][r_c0 + 1u][16u + lane_row] = alB[1];
+                    sh.ldm_iq2.part[warp][r_c0][24u + lane_row]      = alB[2];
+                    sh.ldm_iq2.part[warp][r_c0 + 1u][24u + lane_row] = alB[3];
+                    if (has_hi)
+                    {
+                        sh.ldm_iq2.part[warp][8u + r_c0][lane_row]           = ahA[0];
+                        sh.ldm_iq2.part[warp][8u + r_c0 + 1u][lane_row]      = ahA[1];
+                        sh.ldm_iq2.part[warp][8u + r_c0][lane_row + 8u]      = ahA[2];
+                        sh.ldm_iq2.part[warp][8u + r_c0 + 1u][lane_row + 8u] = ahA[3];
+                        sh.ldm_iq2.part[warp][8u + r_c0][16u + lane_row]      = ahB[0];
+                        sh.ldm_iq2.part[warp][8u + r_c0 + 1u][16u + lane_row] = ahB[1];
+                        sh.ldm_iq2.part[warp][8u + r_c0][24u + lane_row]      = ahB[2];
+                        sh.ldm_iq2.part[warp][8u + r_c0 + 1u][24u + lane_row] = ahB[3];
+                    }
+                }
+                __syncthreads();
+                if (static_cast<int>(warp) < r_cnt)
+                {
+#pragma unroll
+                    for (unsigned po = 0u; po < 8u; ++po)
+                        if (po < chunk) o0 = __fadd_rn(o0, sh.ldm_iq2.part[po][warp][lane]);
+                }
+                if (has_hi && static_cast<int>(warp + 8u) < r_cnt)
+                {
+#pragma unroll
+                    for (unsigned po = 0u; po < 8u; ++po)
+                        if (po < chunk) o1 = __fadd_rn(o1, sh.ldm_iq2.part[po][warp + 8u][lane]);
+                }
+                __syncthreads();
+            }
+        }
 #endif
     } // namespace roofline_detail
 } // namespace llaminar2::cuda::grouped_verifier_hc_ffn

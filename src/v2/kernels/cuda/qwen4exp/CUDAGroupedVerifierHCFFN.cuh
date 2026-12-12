@@ -2573,7 +2573,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 // Host admission (`CUDAGroupedVerifierHCFFN.cu:67`) strictly enforces `(routed_intermediate % 32) == 0`.
                 {
-                    if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
+                    constexpr bool kAllowAll = (Shard == PrefillHCFFNCodebookShard::ShardIQ2);
+                    if constexpr (kAllowAll)
                     {
                         const std::uint64_t mask = inv.routed_gate_up_codebook_mask
                             ? inv.routed_gate_up_codebook_mask : ~std::uint64_t{0};
@@ -2589,10 +2590,11 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         grouped_verifier::stageVerifierIq2SLutNoSync(sh.proj.ldm_iq2.lut_s, threadIdx.x);
                     }
 
-                    constexpr bool kAllowAll = (Shard == PrefillHCFFNCodebookShard::ShardIQ2);
-                    // Double-buffered (task, mode) in loop_meta[3..4] and loop_meta[5..6] (side in [9], slot in [8]):
-                    // Idle warp 7 (tid==224) fetches next task IN PARALLEL with dp_part reduction + expf + quant32,
-                    // collapsing per-task CTA barriers 3 -> 2 and hiding atomicAdd + cold descriptor latency!
+                    // Double-buffered (task, mode) in loop_meta[3..4] and loop_meta[5..6] (side in [9]):
+                    //   mode 0 = IQ2_XXS Dual Gate+Up DP4A (r_cnt<=4, bps==5)
+                    //   mode 1 = IQ2_S   18xLDG.128 Dual Gate+Up DP4A (r_cnt<=4, bps<=8, 16B-aligned)
+                    //   mode 3 = IQ2_XS  18xLDG.128 Dual Gate+Up DP4A (r_cnt<=4, bps<=8, 16B-aligned)
+                    //   mode 2 = 18xLDG.128 ldm IMMA (r_cnt>=5) or general fallback!
                     auto fetch_next_iq2_task = [&](int dst_slot) __attribute__((always_inline)) {
                         auto *sbp = static_cast<unsigned char *>(inv.scratch);
                         auto *ctrs = reinterpret_cast<std::int32_t *>(sbp + inv.scratch_off[14]);
@@ -2620,15 +2622,14 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     {
                                         mode = 0;
                                     }
-                                    else if (wg.codebook_id == 14u && wu.codebook_id == 14u &&
+                                    else if (wg.codebook_id == 14u && wu.codebook_id == 14u && bps_rt <= 8u &&
                                              grouped_verifier::verifierIq2FastPrimaryEligible<14>(wg) &&
                                              grouped_verifier::verifierIq2FastPrimaryEligible<14>(wu))
                                     {
                                         mode = 3;
                                     }
                                 }
-                                if (mode == 2 &&
-                                    wg.codebook_id == 13u && wu.codebook_id == 13u &&
+                                if (mode == 2 && wg.codebook_id == 13u && wu.codebook_id == 13u && bps_rt <= 8u &&
                                     grouped_verifier::verifierIq2FastPrimaryEligible<13>(wg) &&
                                     grouped_verifier::verifierIq2FastPrimaryEligible<13>(wu))
                                 {
@@ -2636,19 +2637,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 }
                             }
                             sh.loop_meta[5 + dst_slot] = mode;
-                            if constexpr (kAllowAll)
-                            {
-                                if (mode == 0)
-                                {
-                                    const std::uint32_t st_f = reinterpret_cast<const std::uint32_t *>(sbp + inv.scratch_off[12])[eid];
-                                    const auto *pk_f = reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[14]) + 8 + st_f;
-                                    std::uint32_t sp = static_cast<std::uint32_t>(pk_f[0] >> 8) & 0xffu;
-                                    if (rc > 1) sp |= (static_cast<std::uint32_t>(pk_f[1] >> 8) & 0xffu) << 8u;
-                                    if (rc > 2) sp |= (static_cast<std::uint32_t>(pk_f[2] >> 8) & 0xffu) << 16u;
-                                    if (rc > 3) sp |= (static_cast<std::uint32_t>(pk_f[3] >> 8) & 0xffu) << 24u;
-                                    sh.loop_meta[10 + dst_slot] = static_cast<int>(sp);
-                                }
-                            }
                         }
                     };
                     if (threadIdx.x == 0u)
@@ -2660,7 +2648,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         sh.loop_meta[0] = rt_tiles32;
                         sh.loop_meta[1] = static_cast<int>((static_cast<unsigned>(inv.hidden >> 5) + kb_i - 1u) / kb_i);
                         sh.loop_meta[2] = tot_iq2;
-                        sh.loop_meta[3] = (tot_iq2 > 0) ? -1 : 0; // Single fetch_next_iq2_task(1) site saves ~8 KB .text!
+                        sh.loop_meta[3] = (tot_iq2 > 0) ? -1 : 0;
                         sh.loop_meta[5] = -1;
                         sh.loop_meta[9] = 0;
                     }
@@ -2715,23 +2703,19 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     const unsigned blk = static_cast<unsigned>(task - ae * rt_tiles32);
                                     const std::int32_t eid = reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[13])[ae];
                                     const int rc = static_cast<int>(reinterpret_cast<const std::uint32_t *>(sbp + inv.scratch_off[11])[eid]);
+                                    const std::uint32_t st = reinterpret_cast<const std::uint32_t *>(sbp + inv.scratch_off[12])[eid];
                                     const auto *rt_exp = inv.runtime_layer
                                         ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-                                    static_assert(offsetof(detail::VerifierHCFFNShared, proj) == 0u);
-                                    constexpr unsigned kUnsafeModeOff = static_cast<unsigned>(
-                                        offsetof(detail::VerifierHCFFNShared, loop_meta) + 5u * sizeof(int));
-                                    constexpr unsigned kSrPackOff = static_cast<unsigned>(
-                                        offsetof(detail::VerifierHCFFNShared, loop_meta) + 10u * sizeof(int));
-                                    grouped_verifier::verifierIq2XxsBps5DualGateUpDp4a32<kUnsafeModeOff, kSrPackOff>(
+                                    grouped_verifier::verifierIq2XxsBps5DualGateUpDp4a32(
                                         rt_exp ? rt_exp[eid].gate : inv.direct_gate_descs[eid],
                                         rt_exp ? rt_exp[eid].up   : inv.direct_up_descs[eid],
                                         static_cast<unsigned>(inv.routed_gate_up_k_partitions),
                                         blk << 5, rc,
-                                        nullptr,
+                                        reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[14]) + 8 + st,
                                         reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[6]),
                                         reinterpret_cast<const float *>(sbp + inv.scratch_off[7]),
                                         sh.proj, fg0, fu0);
-                                    do_fast_q = (detail::readLmFresh(sh.loop_meta, 5) == 0);
+                                    do_fast_q = true;
                                 }
                             }
                             else if (cur_m == 1)
@@ -2779,9 +2763,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                         reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[14]) + 8 + st,
                                         reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[6]),
                                         reinterpret_cast<const float *>(sbp + inv.scratch_off[7]),
-                                        sh.proj, fg0, fu0,
-                                        static_cast<std::uint32_t>(__cvta_generic_to_shared(&sh.loop_meta[5])));
-                                    do_fast_q = (detail::readLmFresh(sh.loop_meta, 5) == 3);
+                                        sh.proj, fg0, fu0);
+                                    do_fast_q = true;
                                 }
                             }
                             if (do_fast_q)
@@ -2789,9 +2772,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         }
                         if (detail::readLmFresh(sh.loop_meta, 5) == 2)
                         {
-                            // Mode 2 (r_cnt >= 5 IMMA or general fallback): zero live caller pointers across sides!
-                            // Side 0 (Gate) parks (o0, o1) into L1-resident scratch_off[17] (2 KB/tile) so ZERO float
-                            // accumulators stay live across Side 1 (Up) -> strictly 0B stack spills at 128 regs!
                             if (threadIdx.x == 0u)
                                 sh.loop_meta[9] = 0;
                             __syncthreads();
@@ -2818,9 +2798,14 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     const auto *pk = reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[14]) + 8 + st;
                                     const auto *ac = reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[6]);
                                     const auto *as = reinterpret_cast<const float *>(sbp + inv.scratch_off[7]);
-                                    if (rc >= 5 && grouped_verifier::verifierIq2FastEligibleDyn<kAllowAll>(w))
+                                    const bool aligned16_w = ((inv.routed_intermediate & 31) == 0) &&
+                                        ((reinterpret_cast<uintptr_t>(w.payload) & 15u) == 0u);
+                                    const bool imma_ok = (rc >= 5) &&
+                                        ((w.codebook_id == 15u) || aligned16_w) &&
+                                        grouped_verifier::verifierIq2FastEligibleDyn<kAllowAll>(w);
+                                    if (imma_ok)
                                     {
-                                        grouped_verifier::verifierIq2Tile32LdmTmmaDyn<kAllowAll>(
+                                        roofline_detail::gvIq2NineByte18Ldg128LdmTmma32Dyn<kAllowAll>(
                                             w, kb_rt, bps_rt, blk << 5, rc, pk, ac, as, sh.proj, o0, o1);
                                     }
                                     else
@@ -2862,8 +2847,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 __syncthreads();
                             }
                         }
-                        // Idle warp 7 (tid==224) fetches next task into [4]/[6] IN PARALLEL with warps 0..r_cnt-1
-                        // running dp_part reduction + expf + quant_pair + Q2_0 block sum (-2.5..-4.2 us/L on IQ2!).
                         if (threadIdx.x == 224u)
                             fetch_next_iq2_task(1);
                         __syncthreads();
@@ -2871,8 +2854,6 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         {
                             sh.loop_meta[3] = sh.loop_meta[4];
                             sh.loop_meta[5] = sh.loop_meta[6];
-                            if constexpr (kAllowAll)
-                                sh.loop_meta[10] = sh.loop_meta[11];
                         }
                         __syncthreads();
                     }
