@@ -13,6 +13,8 @@
  */
 #pragma once
 
+#include "CountedIndexerScoreLayout.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -31,7 +33,6 @@ inline constexpr unsigned kCompileThreads = kMaxThreads;
 #endif
 inline constexpr unsigned kRows = 16; ///< M dimension of the IMMA.
 inline constexpr unsigned kKeysPerWarp = 8; ///< N dimension of the IMMA.
-inline constexpr unsigned kCachedBlocks = 4; ///< Common shape preloads all 128 key channels.
 
 /** @brief CTA-local radix storage; its lease starts after the grid score publication. */
 struct alignas(16) RadixBank
@@ -79,7 +80,8 @@ struct TileLayout
     }
 };
 static_assert(sizeof(TileLayout) == 3 * sizeof(unsigned));
-inline constexpr TileLayout kReleaseTile{16, 16, 2308};
+inline constexpr TileLayout kReleaseTile{kFixedScoreGeometry.tileRows, kFixedScoreGeometry.tileWarps,
+    kFixedScoreGeometry.queryRowWords};
 static_assert(kReleaseTile.sharedBytes(64, PackedIndexerKeyFormat{128}) == 188992);
 static_assert(TileLayout{1, 1, 32}.sharedBytes(1, PackedIndexerKeyFormat{32}) == sizeof(RadixBank));
 
@@ -262,17 +264,13 @@ __device__ __forceinline__ void stageKeyTile(const IndexerTopKArgs &a, unsigned 
     }
 }
 
-/** @brief The same row/key dot and reduction, with a compile-time common layout
- * so the mature 64×128 fragment hoist need not carry runtime pitches. */
-template<bool CommonLayout>
-__device__ __forceinline__ void scoreRowsImpl(const IndexerTopKArgs &a, TileLayout tile, unsigned chunkStart,
+/** @brief Ordered K32 scorer for the complete admitted geometry domain. */
+__device__ __forceinline__ void scoreRowsGeneral(const IndexerTopKArgs &a, TileLayout tile, unsigned chunkStart,
     ScoreRows owners, unsigned scorePitch, unsigned keyTileBegin, unsigned keyTileEnd, std::uint8_t *shared)
 {
-    if constexpr (CommonLayout) tile = kReleaseTile;
-    const unsigned heads = CommonLayout ? 64u : static_cast<unsigned>(a.heads);
-    const unsigned blocks = CommonLayout ? kCachedBlocks : static_cast<unsigned>(a.format.scaleCount());
-    const auto pitch = CommonLayout ? ScratchPitches::from(64, PackedIndexerKeyFormat{128}) :
-        ScratchPitches::from(heads, a.format);
+    const unsigned heads = static_cast<unsigned>(a.heads);
+    const unsigned blocks = static_cast<unsigned>(a.format.scaleCount());
+    const auto pitch = ScratchPitches::from(heads, a.format);
     const unsigned warp = threadIdx.x / 32u, lane = threadIdx.x % 32u;
     const unsigned g = lane / 4u, t = lane % 4u;
     const bool liveLo = g < owners.count, liveHi = g + 8u < owners.count;
@@ -317,12 +315,6 @@ __device__ __forceinline__ void scoreRowsImpl(const IndexerTopKArgs &a, TileLayo
                 k0 < live ? keyScales[k0 * blocks + blk] : 0.f,
                 k1 < live ? keyScales[k1 * blocks + blk] : 0.f};
         };
-        KeyFragment cached[kCachedBlocks];
-        if constexpr (CommonLayout)
-        {
-#pragma unroll
-            for (unsigned blk = 0; blk < kCachedBlocks; ++blk) cached[blk] = loadKey(blk);
-        }
         const auto key0 = first + k0, key1 = first + k1;
         const bool pub0 = key0 < maxLo, pub1 = key1 < maxLo;
         const bool pub2 = key0 < maxHi, pub3 = key1 < maxHi;
@@ -346,13 +338,7 @@ __device__ __forceinline__ void scoreRowsImpl(const IndexerTopKArgs &a, TileLayo
                 dot2 = qat::fmaRn(qat::mulRn(static_cast<float>(c[2]), hi), key.scale0, dot2);
                 dot3 = qat::fmaRn(qat::mulRn(static_cast<float>(c[3]), hi), key.scale1, dot3);
             };
-            if constexpr (CommonLayout)
-            {
-#pragma unroll
-                for (unsigned blk = 0; blk < kCachedBlocks; ++blk) block(blk, cached[blk]);
-            }
-            else
-                for (unsigned blk = 0; blk < blocks; ++blk) block(blk, loadKey(blk));
+            for (unsigned blk = 0; blk < blocks; ++blk) block(blk, loadKey(blk));
             // Keep the original increasing head order. No inter-CTA fold.
             const float wLo = liveLo ? weights[g * pitch.weightRowWords + h] : 0.f;
             const float wHi = liveHi ? weights[(g + 8u) * pitch.weightRowWords + h] : 0.f;
@@ -369,18 +355,23 @@ __device__ __forceinline__ void scoreRowsImpl(const IndexerTopKArgs &a, TileLayo
     }
 }
 
-/** @brief A disjoint range scored by the one native rows-major scorer. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#include "CUDADeepSeekV4CountedIndexerSM90.inc"
+#endif
+
+/** @brief Dispatch the admitted geometry to the exact ordered K32 implementation. */
 __device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout tile, unsigned chunkStart,
     ScoreRows owners, unsigned scorePitch, unsigned keyTileBegin, unsigned keyTileEnd, std::uint8_t *shared)
 {
-    if constexpr (kCompileThreads == kMaxThreads)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    const ScoreGeometry geometry{static_cast<unsigned>(a.heads), static_cast<unsigned>(a.format.headDim),
+        tile.rows, tile.warps, tile.queryRowWords};
+    if (resolveScoreLayout(__CUDA_ARCH__ / 100u, (__CUDA_ARCH__ / 10u) % 10u, geometry) == ScoreLayout::Sm90Fixed)
     {
-        if (a.heads == 64 && a.format.headDim == 128 && tile.rows == 16 && tile.warps == 16)
-        {
-            scoreRowsImpl<true>(a, tile, chunkStart, owners, scorePitch, keyTileBegin, keyTileEnd, shared);
-            return;
-        }
+        sm90_fixed::scoreRows(a, chunkStart, owners, scorePitch, keyTileBegin, keyTileEnd, shared);
+        return;
     }
-    scoreRowsImpl<false>(a, tile, chunkStart, owners, scorePitch, keyTileBegin, keyTileEnd, shared);
+#endif
+    scoreRowsGeneral(a, tile, chunkStart, owners, scorePitch, keyTileBegin, keyTileEnd, shared);
 }
 }

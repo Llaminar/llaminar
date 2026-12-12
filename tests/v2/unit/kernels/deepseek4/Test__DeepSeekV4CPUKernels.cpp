@@ -22,6 +22,7 @@
 #include "kernels/common/CountedIndexerPass.h"
 #include "kernels/common/CountedIndexerKeyRanges.h"
 #include "kernels/common/CountedIndexerOwnership.h"
+#include "kernels/cuda/deepseek4/CountedIndexerScoreLayout.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "tensors/TensorClasses.h"
@@ -29,6 +30,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -1022,6 +1024,30 @@ TEST(DeepSeekV4BufferLayout, CountedIndexerKeyRangesCoverRaggedRowsExactlyOnce)
         }
     }
     EXPECT_TRUE(crossedInteriorSaturation);
+}
+
+TEST(DeepSeekV4BufferLayout, CountedIndexerScoreLayoutResolvesEveryAdmittedGeometry)
+{
+    using namespace llaminar2::deepseek4::cuda::counted_indexer;
+    constexpr std::array<unsigned, 6> sms{80, 86, 89, 90, 120, 121};
+    constexpr std::array<ScoreGeometry, 6> shapes{{
+        {64, 128, 16, 16, 2308}, // Exact release tile.
+        {33, 128, 16, 16, 1192}, // Odd head count.
+        {64, 64, 16, 16, 1284}, // Different K dimension.
+        {64, 128, 8, 16, 2308}, // Short query tile.
+        {64, 128, 16, 8, 2308}, // Narrow CTA.
+        {64, 128, 16, 16, 2312}, // Foreign query pitch must not enter the fixed body.
+    }};
+    unsigned fixed = 0;
+    for (const auto sm : sms)
+        for (std::size_t shape = 0; shape < shapes.size(); ++shape)
+        {
+            SCOPED_TRACE(::testing::Message() << "sm=" << sm << " shape=" << shape);
+            const auto actual = resolveScoreLayout(sm / 10u, sm % 10u, shapes[shape]);
+            EXPECT_EQ(actual, sm == 90 && shape == 0 ? ScoreLayout::Sm90Fixed : ScoreLayout::General);
+            fixed += actual == ScoreLayout::Sm90Fixed;
+        }
+    EXPECT_EQ(fixed, 1u);
 }
 
 TEST(DeepSeekV4BufferLayout, CountedIndexerOwnershipSnapsOnlySaturatedRowWaves)
