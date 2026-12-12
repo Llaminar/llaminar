@@ -7,6 +7,7 @@
  * is recorded in the native graph; the host never reads the live dimensions.
  */
 #include "DeepSeekV4NativeAttentionLowering.h"
+#include "DeepSeekV4PostAttentionLowering.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
@@ -112,11 +113,11 @@ namespace
     public:
         /** @brief Copy original operation declarations and preserve their external arena read/write semantics. */
         RetainedNativeAttention(AttentionAuthority rows, const Primitive &attention, const Primitive &raw,
-            const Primitive *indexer)
+            const Primitive *indexer, std::unique_ptr<FusedWoProjectionOwner> fused = {})
             : IComputeStage(rows.device), rows_(rows), attention_(std::get<Primitive::SparseAttention>(attention.getParams().operation)),
               raw_(std::get<Primitive::RawStore>(raw.getParams().operation)),
               indexer_(indexer ? std::optional{std::get<Primitive::IndexerTopK>(indexer->getParams().operation)} : std::nullopt),
-              decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows()))
+              decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows())), fused_(std::move(fused))
         {
             checkAttention(attention_.splitDecodePartial.has_value() == !rows.counted() &&
                 (attention_.access == CompressedAccess::Selected) == indexer_.has_value() &&
@@ -137,6 +138,24 @@ namespace
                 appendResidentPostWrites(contract_, source);
                 contract_.weight_tensors.insert(contract_.weight_tensors.end(), source.weight_tensors.begin(), source.weight_tensors.end());
                 flops_ += stage->estimatedFlops();
+            }
+            if (fused_)
+            {
+                const bool window = !decoded_ && attention_.ratio == 0 && attention_.access == CompressedAccess::None;
+                const bool compressed = decoded_ &&
+                    ((attention_.ratio == 4 && attention_.access == CompressedAccess::Selected) ||
+                     (attention_.ratio == 128 && attention_.access == CompressedAccess::All));
+                checkAttention((window || compressed) && rows_.denseGrid && !rows_.publishesRaw(),
+                    "DeepSeek-V4 fused Wo requires counted window or decoded compressed attention and exclusive raw retirement");
+                const auto source = fused_->bufferContract();
+                for (const auto &read : external.observeStage(source)) contract_.inputs.push_back(read);
+                appendResidentPostWrites(contract_, source);
+                contract_.weight_tensors.insert(contract_.weight_tensors.end(), source.weight_tensors.begin(), source.weight_tensors.end());
+                contract_.prepared_weights.insert(contract_.prepared_weights.end(), source.prepared_weights.begin(), source.prepared_weights.end());
+                flops_ += fused_->estimatedFlops();
+                // The original arena allocation survives, but its internal BF16
+                // stripe is not an FP32 result and has no external consumer.
+                std::erase_if(contract_.outputs, [&](const auto &b) { return b.id == attention_.output.buffer; });
             }
         }
 
@@ -167,11 +186,18 @@ namespace
         bool allowsZeroOutput() const override { return true; }
         /** @return Original arena and named raw weight access requirements. */
         StageBufferContract bufferContract() const override { return contract_; }
+        bool validatePreparedWeights(std::string *error) const override
+        { return !fused_ || fused_->validatePreparedWeights(error); }
         /** @return Only this participant's named shared operand image; CSA still uses its original score tensor. */
         WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
         {
             WorkspaceRequirements out;
             if (decoded_) out.buffers.push_back(prefillDecodedKVDescriptor(*decoded_));
+            if (fused_)
+            {
+                const auto wo = fused_->getWorkspaceRequirements(1,1,1);
+                out.buffers.insert(out.buffers.end(),wo.buffers.begin(),wo.buffers.end());
+            }
             return out;
         }
         /** @return Original participant workspace generation, also used by adjacent compute. */
@@ -182,6 +208,7 @@ namespace
         void bindWorkspace(DeviceWorkspaceManager *w) override
         {
             checkAttention(!program_ || w == workspace_, "DeepSeek-V4 attention recording cannot change the workspace owner");
+            if (fused_) fused_->bindWorkspace(w);
             workspace_ = w;
         }
         /** @brief Unbind only after native program retirement. */
@@ -189,6 +216,7 @@ namespace
         /** @return Original principal attention output; no score dump is promised by a production shortlist. */
         StageDumpInfo buildDumpInfoImpl() const override
         {
+            if (fused_) return fused_->getDumpInfoSnapshot(); // Attention backing holds BF16, not an observable FP32 view.
             const auto view = attention_.output;
             const auto *const base = static_cast<const std::byte *>(view.tensor->raw_data());
             StageDumpInfo dump;
@@ -232,6 +260,11 @@ namespace
                 binding.decoded = cuda::NativeDecodedKVBinding{base, *decoded_};
                 decodedBase_ = base;
             }
+            if (fused_)
+            {
+                checkAttention(fused_->prepareGraphLaunch(ctx,stream), "DeepSeek-V4 fused Wo cold preparation failed");
+                binding.fusedWo = fused_->fusedCut(stream);
+            }
             program_.emplace(cuda::NativeAttentionProgram::prepare(device(), binding, generation_, sealCoResidentProcessors()));
             if (rows_.denseGrid) rows_.denseGrid->bind(*program_, stream, generation_);
             stream_ = stream;
@@ -258,9 +291,10 @@ namespace
                 exec.requirePreparedOutput(indexer_->scores->tensor);
                 exec.requirePreparedOutput(indexer_->selected.tensor);
             }
-            exec.requirePreparedOutput(attention_.output.tensor);
+            if (!fused_) exec.requirePreparedOutput(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.requirePreparedOutput(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.requirePreparedOutput(raw_.ring.tensor);
+            if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.requirePreparedOutput(root);
             if (rows_.denseGrid) rows_.denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Attention, exec.nativeStream(), generation_);
             else program_->record(exec.nativeStream(), generation_);
             if (indexer_)
@@ -268,9 +302,10 @@ namespace
                 exec.publish(indexer_->scores->tensor);
                 exec.publish(indexer_->selected.tensor);
             }
-            exec.publish(attention_.output.tensor);
+            if (!fused_) exec.publish(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.publish(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.publish(raw_.ring.tensor);
+            if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.publish(root);
             return true;
         }
 
@@ -295,6 +330,7 @@ namespace
                     pointer(workspace_->getBuffer(kPrefillDecodedKVBank)); mix(workspace_->id());
                 }
             }
+            if (fused_) mix(fused_->graphCaptureVariantSignature());
             mix(a.heads); mix(a.format.headDim); mix(a.format.ropeDim); mix(a.window); mix(a.ratio); mix(a.topK); mix(a.poolRows);
             mix(static_cast<unsigned>(a.access)); fp(a.scale); mix(a.rope.ropeDim); mix(a.rope.yarn);
             for (const auto v : {a.rope.base, a.rope.factor, a.rope.rampLow, a.rope.rampHigh}) fp(v);
@@ -313,7 +349,9 @@ namespace
         void invalidateKernelDynamicState() override
         {
             if (rows_.denseGrid) rows_.denseGrid->retire(cuda::DenseTPPrefillGridControl::Role::Attention);
-            program_.reset(); leases_.clear(); stream_ = nullptr; generation_ = 0u; decodedBase_ = nullptr;
+            program_.reset();
+            if (fused_) fused_->invalidateKernelDynamicState();
+            leases_.clear(); stream_ = nullptr; generation_ = 0u; decodedBase_ = nullptr;
         }
         /** @brief Replay sees data reset through the original publishers, not a new program. */
         void resetSessionStatePreservingCapturedReplay() override {}
@@ -360,6 +398,7 @@ namespace
         const Primitive::RawStore raw_;
         const std::optional<Primitive::IndexerTopK> indexer_;
         const std::optional<PrefillDecodedKVLayout> decoded_;
+        std::unique_ptr<FusedWoProjectionOwner> fused_;
         StageBufferContract contract_;
         std::vector<OperandLease> leases_;
         std::optional<cuda::NativeAttentionProgram> program_;
@@ -390,7 +429,8 @@ void declareCountedDecodedKVWorkspace(ComputeGraph &graph, DeviceId device, Grap
 }
 
 /** @copydoc llaminar2::deepseek4::lowerNativeAttention */
-void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &original, const NativeAttentionRegion &region)
+void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &original, const NativeAttentionRegion &region,
+    const AttentionProjectionFrontier *fusedWo)
 {
     auto rows = AttentionAuthority::from(original);
     if (rows.denseGrid)
@@ -428,12 +468,29 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
     if (region.indexer) members.push_back(*region.indexer);
     members.push_back(region.sparse);
     if (rows.publishesRaw()) members.push_back(region.raw);
-    auto replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer);
+    std::unique_ptr<FusedWoProjectionOwner> fused;
+    if (fusedWo)
+    {
+        const auto *counted = std::get_if<ExactPrefillIngressRows>(&original);
+        const auto consumers = graph.directConsumersOf(region.sparse.name());
+        checkAttention(counted && rows.denseGrid && fusedWo->raw.name() == region.raw.name() &&
+            consumers.size() == 2 && std::find(consumers.begin(), consumers.end(), fusedWo->grouped.name()) != consumers.end(),
+            "DeepSeek-V4 fused Wo requires exact original counted sparse and projection roles");
+        const auto &grouped = primitive.template operator()<Primitive::GroupedProjection>(fusedWo->grouped);
+        const auto &input = std::get<Primitive::GroupedProjection>(grouped.getParams().operation).input;
+        const auto &output = std::get<Primitive::SparseAttention>(sparse.getParams().operation).output;
+        checkAttention(input.tensor == output.tensor && input.buffer == output.buffer && input.byteOffset == output.byteOffset &&
+            !output.byteOffset,
+            "DeepSeek-V4 fused Wo must overlay the sole original sparse activation view");
+        fused = makeFusedWoProjectionOwner(graph, *counted, *fusedWo);
+        members.insert(members.end(), {region.raw, fusedWo->grouped, fusedWo->projection});
+    }
+    auto replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer, std::move(fused));
     if (members.size() == 1u)
         graph.replaceColdLocalStage(region.sparse.name(), std::move(replacement));
     else
         (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members),
-            .terminal = rows.publishesRaw() ? region.raw : region.sparse, .replacement = std::move(replacement)});
+            .terminal = fusedWo ? fusedWo->projection : rows.publishesRaw() ? region.raw : region.sparse, .replacement = std::move(replacement)});
 }
 }
 #endif

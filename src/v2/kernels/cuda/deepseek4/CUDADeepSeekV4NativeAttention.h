@@ -19,6 +19,7 @@
 
 namespace llaminar2::deepseek4::cuda
 {
+    namespace split_output { struct FusedWoOutputCut; }
     /** @brief Phase owns arithmetic and control geometry, not an inference from storage shape. */
     enum class NativeAttentionPhase : std::uint8_t
     {
@@ -49,6 +50,7 @@ namespace llaminar2::deepseek4::cuda
         std::optional<IndexerTopKArgs> indexer;
         NativeAttentionPhase phase = NativeAttentionPhase::CountedPrefill;
         std::optional<NativeDecodedKVBinding> decoded;
+        std::shared_ptr<const split_output::FusedWoOutputCut> fusedWo; ///< Exact additional original obligations; never inferred from scratch shape.
     };
 
     /** @brief Prepared graph-only attention chain, with no manufactured storage or launch arguments. */

@@ -10,6 +10,9 @@
 
 #include "DeepSeekV4DecodeIngressLowering.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "execution/compute_stages/IComputeStage.h"
+#include "interfaces/IWorkspaceConsumer.h"
+#include <array>
 
 namespace llaminar2::deepseek4
 {
@@ -35,6 +38,22 @@ namespace llaminar2::deepseek4
         GraphNodeRef grouped, projection, sum, attentionWrite;
         GraphNodeRef raw; ///< Optional original counted raw store ordered after attention.
     };
+
+    namespace cuda::split_output { struct FusedWoOutputCut; }
+
+    /** @brief Cold output sub-owner of a contracted sparse+Wo capture.
+     * Never inserted as an independent graph node in the fused family. */
+    class FusedWoProjectionOwner : public IComputeStage, public IWorkspaceConsumer
+    {
+    public:
+        using IComputeStage::IComputeStage;
+        virtual std::shared_ptr<const cuda::split_output::FusedWoOutputCut> fusedCut(void *stream) const = 0;
+        virtual std::array<TensorBase *, 3> fusedOutputRoots() const noexcept = 0;
+    };
+
+    /** @brief Validate original local output/collective refs and retain only their fused cold owner. */
+    std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph &graph,
+        const ExactPrefillIngressRows &rows, const AttentionProjectionFrontier &frontier);
 
     /** @brief Contract the verifier's original local Wo pair without committing residual or cache state. */
     void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection);

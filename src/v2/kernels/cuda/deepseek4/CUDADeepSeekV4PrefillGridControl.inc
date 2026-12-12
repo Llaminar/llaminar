@@ -25,7 +25,7 @@ namespace
     static_assert(sizeof(DensePrefillGridImage) + 5u * sizeof(cudaGraphDeviceNode_t) <= 32764u);
 
 #if CUDART_VERSION >= 13000
-    template<bool Selected>
+    template<bool Selected,bool FusedWo=false>
     __device__ void sizeDensePrefillLayer(const DensePrefillGridImage &a, cudaGraphDeviceNode_t ingress,
         cudaGraphDeviceNode_t shortlist, cudaGraphDeviceNode_t sparse, cudaGraphDeviceNode_t projection,
         cudaGraphDeviceNode_t postNode)
@@ -39,7 +39,8 @@ namespace
             setAttentionWork(shortlist, countedScoreBlocks(a.shortlist, first, rows, pass, a.shortlistResident));
         }
         setAttentionWork(sparse, sparsePrefillBlocks(a.attention, first, rows));
-        setAttentionWork(projection, post::nativePrefillProjectionBlocks(a.projection, a.projectionResident));
+        if constexpr (!FusedWo)
+            setAttentionWork(projection, post::nativePrefillProjectionBlocks(a.projection, a.projectionResident));
         setAttentionWork(postNode, post::countedPostBlocks(a.postArgs, rows, a.postResident));
     }
 
@@ -54,6 +55,18 @@ namespace
         const __grid_constant__ DensePrefillGridImage a)
     {
         sizeDensePrefillLayer<true>(a, ingress, shortlist, sparse, projection, post);
+    }
+
+    __global__ void selectDensePrefillFusedWoHCA(cudaGraphDeviceNode_t ingress, cudaGraphDeviceNode_t sparse,
+        cudaGraphDeviceNode_t post, const __grid_constant__ DensePrefillGridImage a)
+    {
+        sizeDensePrefillLayer<false,true>(a, ingress, {}, sparse, {}, post);
+    }
+
+    __global__ void selectDensePrefillFusedWoCSA(cudaGraphDeviceNode_t ingress, cudaGraphDeviceNode_t shortlist,
+        cudaGraphDeviceNode_t sparse, cudaGraphDeviceNode_t post, const __grid_constant__ DensePrefillGridImage a)
+    {
+        sizeDensePrefillLayer<true,true>(a, ingress, shortlist, sparse, {}, post);
     }
 
     /** @brief Expose the prepared cooperative body without replacing its compiled entry or workspace. */
@@ -72,6 +85,7 @@ struct DenseTPPrefillGridControl::Impl
     DeviceRowRange::CaptureIdentity rows;
     const std::int32_t *positions;
     bool selected;
+    WoCut wo;
     std::shared_ptr<const CUDASharedDeferredKernelGroup> group;
     std::shared_ptr<const PrefillIngressProgram::Impl> ingress;
     std::shared_ptr<const NativeAttentionProgram::Impl> attention;
@@ -94,10 +108,10 @@ struct DenseTPPrefillGridControl::Impl
 };
 
 DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows,
-    const std::int32_t *positions, bool selected)
+    const std::int32_t *positions, bool selected, WoCut wo)
     : impl_(std::make_unique<Impl>(Impl{.device = device, .rows = rows.captureIdentity(), .positions = positions,
-          .selected = selected, .group = std::make_shared<const CUDASharedDeferredKernelGroup>(
-              CUDASharedDeferredKernelGroup{4u + static_cast<unsigned>(selected)})}))
+          .selected = selected, .wo = wo, .group = std::make_shared<const CUDASharedDeferredKernelGroup>(
+              CUDASharedDeferredKernelGroup{3u + static_cast<unsigned>(selected) + static_cast<unsigned>(wo == WoCut::ProjectionNode)})}))
 {
     if (!device.is_cuda() || !rows.countOwner() || !positions)
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster requires its original CUDA chunk publication");
@@ -117,6 +131,7 @@ void DenseTPPrefillGridControl::bind(const NativeAttentionProgram &p, void *stre
     if (!p.impl_ || p.impl_->phase != NativeAttentionPhase::CountedTensorParallelPrefill ||
         p.impl_->rows.positions != impl_->positions || p.impl_->generation != generation ||
         !p.impl_->countedSparse || p.impl_->countedSparse->device() != impl_->device ||
+        p.impl_->fusedWo.has_value() != (impl_->wo == WoCut::FusedSparse) ||
         p.impl_->indexed.has_value() != impl_->selected || p.impl_->cooperative.has_value() != impl_->selected ||
         (impl_->selected && p.impl_->cooperative->device() != impl_->device))
         throw std::invalid_argument("DeepSeek-V4 grid roster lost its original sparse/shortlist program");
@@ -125,8 +140,8 @@ void DenseTPPrefillGridControl::bind(const NativeAttentionProgram &p, void *stre
 
 void DenseTPPrefillGridControl::bind(const PrefillAttentionPartialProgram &p, void *stream, std::uint64_t generation)
 {
-    if (!p.impl_ || p.impl_->admission.device() != impl_->device || p.impl_->admission.generation() != generation ||
-        p.impl_->args.raw.positions != impl_->positions)
+    if (impl_->wo != WoCut::ProjectionNode || !p.impl_ || p.impl_->admission.device() != impl_->device ||
+        p.impl_->admission.generation() != generation || p.impl_->args.raw.positions != impl_->positions)
         throw std::invalid_argument("DeepSeek-V4 grid roster lost its original raw publisher/projection");
     impl_->attach(impl_->projection, p.impl_, p.impl_->args.rows, stream, generation);
 }
@@ -162,14 +177,16 @@ std::uint64_t DenseTPPrefillGridControl::captureSignature(Role role) const noexc
 {
     // Distinguish shared, window/selected and ordered role. The stage also
     // fingerprints its own immutable operand values and verifies its leases.
-    return 0x4453503454500000ull | (impl_->group->roles << 8u) | static_cast<unsigned>(role);
+    return 0x4453503454500000ull | (impl_->group->roles << 8u) | (static_cast<unsigned>(impl_->wo) << 4u) |
+        static_cast<unsigned>(role);
 }
 
 void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t generation) const
 {
 #if CUDART_VERSION >= 13000
     const auto &p = *impl_;
-    if (!p.ingress || !p.attention || !p.projection || !p.post || stream != p.stream || generation != p.generation)
+    const bool fused = p.wo == WoCut::FusedSparse;
+    if (!p.ingress || !p.attention || (!fused && !p.projection) || !p.post || stream != p.stream || generation != p.generation)
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster was not completely sealed before recording");
     const auto native = static_cast<cudaStream_t>(stream);
     const auto roles = p.group->roles;
@@ -179,14 +196,16 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         auto args = p.ingress->arguments;
         unsigned resident = p.ingress->residentGrid();
         DensePrefillGridImage image{args, p.attention->rows, p.attention->indexed.value_or(CompetitiveShortlist{}),
-            p.projection->args, p.post->program.args, resident,
-            p.selected ? p.attention->cooperative->availableProcessors() : 0u,
-            p.projection->residentGrid(), p.post->program.admission.maximumGrid()};
+            fused ? post::NativePrefillProjectionArguments{.rows=p.attention->rows.rows} : p.projection->args,
+            p.post->program.args, resident, p.selected ? p.attention->cooperative->availableProcessors() : 0u,
+            fused ? 0u : p.projection->residentGrid(), p.post->program.admission.maximumGrid()};
         cudaGraphDeviceNode_t handles[5]{};
         void *controlArgs[]{&handles[0], &handles[1], &handles[2], &handles[3], &handles[4], &image};
         controlArgs[roles] = &image;
-        const cudaKernelNodeParams control{.func = p.selected ? reinterpret_cast<void *>(selectDensePrefillCSALayer)
-                                                             : reinterpret_cast<void *>(selectDensePrefillWindowLayer),
+        const auto selector = fused
+            ? (p.selected ? reinterpret_cast<void *>(selectDensePrefillFusedWoCSA) : reinterpret_cast<void *>(selectDensePrefillFusedWoHCA))
+            : (p.selected ? reinterpret_cast<void *>(selectDensePrefillCSALayer) : reinterpret_cast<void *>(selectDensePrefillWindowLayer));
+        const cudaKernelNodeParams control{.func = selector,
             .gridDim = dim3(1), .blockDim = dim3(1), .kernelParams = controlArgs};
         status = p.ingress->withWork([&](const CUDACapturedKernelWork &work) {
             return appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, roles + 1, {&work, 1});
@@ -196,12 +215,15 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
     {
         auto args = p.attention->attention;
         auto decoded = p.attention->predecoded;
-        void *workArgs[]{decoded ? static_cast<void *>(&*decoded) : static_cast<void *>(&args)};
+        auto fusedOperands = p.attention->fusedWo;
+        void *workArgs[]{fusedOperands ? static_cast<void *>(&fusedOperands->arguments) :
+            decoded ? static_cast<void *>(&*decoded) : static_cast<void *>(&args),
+            fusedOperands ? static_cast<void *>(&fusedOperands->maps) : nullptr};
         const auto &sparseAdmission = *p.attention->countedSparse;
         const CUDACapturedKernelWork sparse{{.func = const_cast<void *>(sparseAdmission.function()),
             .gridDim = dim3(1), .blockDim = dim3(sparseAdmission.threads()),
             .sharedMemBytes = static_cast<unsigned>(sparseAdmission.dynamicSharedBytes()), .kernelParams = workArgs},
-            decoded ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary};
+            (fusedOperands || decoded) ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary};
         if (p.selected)
         {
             auto shortlist = *p.attention->indexed;
@@ -214,7 +236,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
     }
     else
     {
-        if (role == Role::Projection)
+        if (role == Role::Projection && !fused)
             status = p.projection->withWork([&](const CUDACapturedKernelWork &work) {
                 return appendCUDASharedDeferredKernelChain(native, p.group, roles - 2, nullptr, 0, {&work, 1});
             });

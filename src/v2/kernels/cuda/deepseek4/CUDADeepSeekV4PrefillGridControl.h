@@ -25,7 +25,9 @@ namespace llaminar2::deepseek4::cuda
     class DenseTPPrefillGridControl final
     {
     public:
-        DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected);
+        enum class WoCut : std::uint8_t { ProjectionNode, FusedSparse };
+        DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected,
+            WoCut wo = WoCut::ProjectionNode);
         ~DenseTPPrefillGridControl();
         DenseTPPrefillGridControl(const DenseTPPrefillGridControl &) = delete;
         DenseTPPrefillGridControl &operator=(const DenseTPPrefillGridControl &) = delete;

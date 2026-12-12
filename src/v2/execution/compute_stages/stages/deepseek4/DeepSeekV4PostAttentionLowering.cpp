@@ -8,6 +8,7 @@
  * their original NUMA participant, completion checks and abort behavior.
  */
 #include "DeepSeekV4PostAttentionLowering.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
@@ -234,20 +235,23 @@ namespace
     };
 
     /** @brief Capture local output arithmetic before the original FP32 sum or HC consumer. */
-    class RetainedOutputProjection final : public IComputeStage, public IWorkspaceConsumer,
+    class RetainedOutputProjection final : public FusedWoProjectionOwner,
         public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
         using Program = std::variant<backend::DecodeOutputProgram, backend::PrefillAttentionPartialProgram>;
         enum class Scope { PartialBeforeSum, CountedWhole, VerifierWhole };
     public:
+        enum class Capture { Standalone, Fused };
         /** @brief Adapt only ordinary decode and prefill row authorities. */
-        RetainedOutputProjection(DeviceId device, const AttentionIngressRows &rows, const OriginalAttentionProjectionCut &cut)
+        RetainedOutputProjection(DeviceId device, const AttentionIngressRows &rows, const OriginalAttentionProjectionCut &cut,
+            Capture capture = Capture::Standalone)
             : RetainedOutputProjection(device, std::visit([](const auto &row) -> std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> {
                   return row;
-              }, rows), cut) {}
+              }, rows), cut, capture) {}
         /** @brief Authenticate the original stripe, prepared wo_b bank and adjacent native sum before contraction. */
-        RetainedOutputProjection(DeviceId device, std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows, const OriginalAttentionProjectionCut &cut)
-            : IComputeStage(device), rows_(std::move(rows)),
+        RetainedOutputProjection(DeviceId device, std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows,
+            const OriginalAttentionProjectionCut &cut, Capture capture = Capture::Standalone)
+            : FusedWoProjectionOwner(device), rows_(std::move(rows)), capture_(capture),
               scope_(cut.sum ? Scope::PartialBeforeSum : std::holds_alternative<int>(rows_) ? Scope::VerifierWhole : Scope::CountedWhole),
               grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
               raw_(cut.raw ? std::optional{std::get<Primitive::RawStore>(cut.raw->getParams().operation)} : std::nullopt),
@@ -269,6 +273,10 @@ namespace
                     "DeepSeek-V4 prefill output sum must consume the producer's exact live prefix");
             else requirePost(sum ? !sum->live_rows : std::holds_alternative<int>(rows_) && !raw_,
                 "DeepSeek-V4 fixed output requires its original sum or an exact verifier width");
+            if (capture_ == Capture::Fused)
+                requirePost(prefill() && scope_ == Scope::PartialBeforeSum && raw_ && grouped_.weight.tensor->native_type()==TensorType::BF16 &&
+                    prepared_.tensor->native_type()==TensorType::BF16 && !grouped_.input.byteOffset && splitBankBytes(),
+                    "DeepSeek-V4 fused Wo must own the original whole BF16 pair and native sum cut");
             GraphArenaDependencyTracker external;
             for (const auto *s : std::array<const IComputeStage *, 3>{cut.raw, cut.grouped, cut.output})
             {
@@ -362,7 +370,7 @@ namespace
             requirePost(ctx && ctx->deviceId() == device() && workspace_ && workspace_->device() == device() &&
                 reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive(),
                 "DeepSeek-V4 partial needs the original cold CUDA worker and stream");
-            if (!program_)
+            if (!program_ && !fusedCut_)
             {
                 generation_ = workspace_->id();
                 recordingStream_ = stream;
@@ -410,7 +418,25 @@ namespace
                         fp32(raw_->kv.tensor, raw_->kv.byteOffset, m * raw_->format.headDim),
                         static_cast<std::uint8_t *>(retain(*raw_->ring.tensor, raw_->ring.tensor->size_bytes())) + raw_->ring.byteOffset};
                 }
-                if (p)
+                if (capture_ == Capture::Fused)
+                {
+                    const auto *b = std::get_if<backend::FloatingDecodeProjection>(&w);
+                    requirePost(p && binding.raw && b && b->encoding == backend::FloatingDecodeProjection::Encoding::BF16 &&
+                        b->reduction == prepared_.k && b->columns == prepared_.n && binding.splitPlanes.data(),
+                        "DeepSeek-V4 fused Wo lost its exact original BF16 weight bank");
+                    const auto hd = binding.raw->format.headDim;
+                    requirePost(hd > 0 && a.groupWidth >= hd && a.groupWidth % hd == 0 && a.groups <= INT_MAX/(a.groupWidth/hd),
+                        "DeepSeek-V4 fused Wo lost exact head alignment");
+                    const auto layout = FusedWoAOperandLayout::bind(e.rows, a.groups*(a.groupWidth/hd), hd,
+                        a.groups, a.groupWidth, grouped_.input.tensor->size_bytes());
+                    auto *stripe = reinterpret_cast<std::uint16_t *>(const_cast<float *>(a.input));
+                    using namespace backend::split_output;
+                    const Arguments args{p->rows,*binding.raw,
+                        {a.input,static_cast<const std::uint16_t *>(a.weight),a.output,unsigned(a.groups),unsigned(a.rank),unsigned(a.groupWidth)},
+                        {a.output,static_cast<const std::uint16_t *>(b->weights),output,1u,unsigned(prepared_.n),unsigned(prepared_.k)},binding.splitPlanes.data()};
+                    fusedCut_ = std::make_shared<const FusedWoOutputCut>(FusedWoOutputCut{args,layout,stripe});
+                }
+                else if (p)
                 {
                     const auto placement = scope_ == Scope::PartialBeforeSum ? PrefillWoPlacement::LocalTensorParallel
                                                                            : PrefillWoPlacement::WholeProjection;
@@ -427,10 +453,19 @@ namespace
             return true;
         }
 
+        std::shared_ptr<const backend::split_output::FusedWoOutputCut> fusedCut(void *stream) const override
+        {
+            verify(stream);
+            requirePost(fusedCut_ != nullptr, "DeepSeek-V4 fused Wo cannot borrow a standalone projection cut");
+            return fusedCut_;
+        }
+        std::array<TensorBase *, 3> fusedOutputRoots() const noexcept override
+        { return {grouped_.output.tensor, output_, raw_ ? raw_->ring.tensor : nullptr}; }
+
         /** @brief Publish both stage-owned arena writes on the same captured stream. */
         bool execute(IDeviceContext *ctx) override
         {
-            requirePost(ctx && ctx->deviceId() == device() && isGraphCaptureActive(),
+            requirePost(capture_ == Capture::Standalone && ctx && ctx->deviceId() == device() && isGraphCaptureActive(),
                 "DeepSeek-V4 partial may execute only in its original native graph");
             const auto execution = gpuExecution();
             verify(execution.nativeStream());
@@ -452,7 +487,7 @@ namespace
         /** @return Original prepared, arena and exact live-count identity without reading the prefix. */
         std::uint64_t graphCaptureVariantSignature() const override
         {
-            if (program_) verify(recordingStream_);
+            if (program_ || fusedCut_) verify(recordingStream_);
             auto h = (signature_ ^ reinterpret_cast<std::uintptr_t>(extent().liveRows)) * 1099511628211ull;
             if (const auto bytes = splitBankBytes())
             {
@@ -463,15 +498,17 @@ namespace
                     if (lease.name && std::string(lease.name) == kPrefillOutputSplitBank)
                         h = mixPrefillScratchAddress(h, lease.lease ? lease.lease->data() : nullptr);
             }
-            if (const auto *p = prefill(); p && p->denseGrid)
+            if (fusedCut_) h = mixPrefillScratchAddress(h, fusedCut_->stripeActivation);
+            if (const auto *p = prefill(); p && p->denseGrid && capture_ == Capture::Standalone)
                 h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Projection)) * 1099511628211ull;
             return h;
         }
         /** @brief Destroy only the cold native image and release the original physical leases. */
         void invalidateKernelDynamicState() override
         {
-            if (const auto *p = prefill(); p && p->denseGrid) p->denseGrid->retire(backend::DenseTPPrefillGridControl::Role::Projection);
-            program_.reset(); tensorLeases_.clear(); workLeases_.clear(); recordingStream_ = nullptr; generation_ = 0u;
+            if (const auto *p = prefill(); p && p->denseGrid && capture_ == Capture::Standalone)
+                p->denseGrid->retire(backend::DenseTPPrefillGridControl::Role::Projection);
+            fusedCut_.reset(); program_.reset(); tensorLeases_.clear(); workLeases_.clear(); recordingStream_ = nullptr; generation_ = 0u;
         }
         /** @brief Reset changes no retained binding. */
         void resetSessionStatePreservingCapturedReplay() override {}
@@ -511,7 +548,7 @@ namespace
         /** @brief Detect stale leases, stream, workspace or prepared artifacts before graph recording. */
         void verify(void *stream) const
         {
-            requirePost(program_ && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
+            requirePost((program_ || fusedCut_) && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
                 prepared_.store->gemmKernel(*prepared_.ref) == prepared_.engine, "DeepSeek-V4 partial capture identity changed");
             for (const auto &l : tensorLeases_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*l.lease, *l.source, device(), l.source->size_bytes());
@@ -519,6 +556,7 @@ namespace
                 requirePost(l.lease->data() == workspace_->getBuffer(l.name), "DeepSeek-V4 partial workspace root changed");
         }
         const std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows_;
+        const Capture capture_;
         const Scope scope_;
         const Primitive::GroupedProjection grouped_;
         const std::optional<Primitive::RawStore> raw_;
@@ -531,6 +569,7 @@ namespace
         std::vector<PostTensorLease> tensorLeases_;
         std::vector<PostWorkspaceLease> workLeases_;
         std::optional<Program> program_;
+        std::shared_ptr<const backend::split_output::FusedWoOutputCut> fusedCut_;
     };
 
     /** @brief Copy only original declarations; reusable preparation never runs any retired model arithmetic. */
@@ -1349,6 +1388,15 @@ void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, G
     (void)lowerLocalMegakernelRegion(graph, {.members = {grouped, projection}, .terminal = projection,
         .replacement = std::make_unique<RetainedOutputProjection>(device,
             std::variant<ExactDecodeRow, ExactPrefillIngressRows, int>{width}, cut)});
+}
+
+std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph &graph,
+    const ExactPrefillIngressRows &rows, const AttentionProjectionFrontier &frontier)
+{
+    const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier);
+    requirePost(cut.sum && cut.raw, "DeepSeek-V4 fused Wo requires exact rank-local partial and raw-ring roles");
+    return std::make_unique<RetainedOutputProjection>(rows.device, AttentionIngressRows{rows}, cut,
+        RetainedOutputProjection::Capture::Fused);
 }
 
 void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,

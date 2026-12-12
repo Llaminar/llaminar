@@ -56,6 +56,7 @@
 #include "DeepSeekV4DenseCUDADomain.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
+#include "DeepSeekV4OutputSplitPlan.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #endif
 #include "../../execution/compute_stages/ComputeStageFactory.h"
@@ -971,13 +972,27 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const auto decode_row = deepseek4::ExactDecodeRow::from(
         forward_input_construction_, device, stage_rows, positions_data);
     const auto carry_policy = deepseek4::compressedStateCarryPolicy(decode_row);
+    const int terminal_layer = config_.pp_layer_offset + config_.n_layers - 1;
+    const bool pairedFrontier = cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
+        forward_input_construction_ && modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
+        modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+    const bool standaloneFrontier = kv_cache && device.is_gpu() && layer_idx == terminal_layer && !pairedFrontier;
 #ifdef HAVE_CUDA
     const GraphComposer composer(graph);
     auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
         forward_input_construction_, device, stage_rows, positions_data);
+    using GridControl = deepseek4::cuda::DenseTPPrefillGridControl;
+    const bool fusedWo = tp && prefill_rows && !workspace_declaration && !standaloneFrontier &&
+        rows >= static_cast<int>(deepseek4::kSplitOutputRows / 2) && deepseek4::kDeepSeekV4HopperSplitCompiled &&
+        deepseek4::cuda::prefillDecodedKVArithmetic() == deepseek4::DecodedSparseQP::RoundedBF16 &&
+        (policy.ratio == 0 || policy.ratio == 4 || policy.ratio == 128) && device.is_cuda() &&
+        cudaHardwareMetadata().at(device.ordinal).sm_major == 9 && cudaHardwareMetadata().at(device.ordinal).sm_minor == 0 &&
+        w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor &&
+        deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
+                                      deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput);
     if (tp && prefill_rows)
-        prefill_rows->denseGrid = std::make_shared<deepseek4::cuda::DenseTPPrefillGridControl>(
-            device, prefill_rows->rows, prefill_rows->positions, policy.ratio == 4);
+        prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
+            policy.ratio == 4, fusedWo ? GridControl::WoCut::FusedSparse : GridControl::WoCut::ProjectionNode);
     // M15: the same boundary policy is used by retained admission and the
     // prefix identity resolver. Decode, verifier and draft never enter here.
     if (prefill_rows)
@@ -1110,11 +1125,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // The cache owns no DeepSeek-V4 payload; the terminal layer publishes the
     // forward's real rows to its device frontier exactly once (GPU). CPU
     // execution keeps positions in the orchestrator's host state.
-    const int terminal_layer = config_.pp_layer_offset + config_.n_layers - 1;
-    const bool pairedFrontier = cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
-        forward_input_construction_ && modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
-        modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration;
-    if (kv_cache && device.is_gpu() && layer_idx == terminal_layer && !pairedFrontier)
+    if (standaloneFrontier)
         bank_writers.push_back(prim(prefix + "sequence_frontier", Stage::AdvanceSequenceFrontier{kv_cache, layer_idx,
             positions}, {prefix + "attention"}));
 
@@ -1164,18 +1175,22 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // post owns this complete projection, contract wo_a/wo_b and the raw
     // publication together before the original HC consumer.
     const bool standalone_counted_output = prefill_rows && !resident_layer;
+    std::optional<deepseek4::AttentionProjectionFrontier> tpProjection;
+    if (tp && !workspace_declaration)
+        tpProjection.emplace(deepseek4::AttentionProjectionFrontier{composer.ref(wo_a), composer.ref(wo_b),
+            composer.ref(attentionResult), composer.ref(terminal), composer.ref(raw_store)});
     if (prefill_rows || (decode_row && resident_layer))
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
              (tp || standalone_counted_output) ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
-                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention});
+                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention},
+            fusedWo ? &tpProjection.value() : nullptr);
     // A non-executable declaration contributes the staging/collective geometry
     // before device row owners exist. It can never submit the primitive nodes.
-    if (tp && !workspace_declaration)
+    if (tpProjection && !fusedWo)
         deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
-                                                                     : deepseek4::AttentionIngressRows{*prefill_rows},
-            {composer.ref(wo_a), composer.ref(wo_b), composer.ref(attentionResult), composer.ref(terminal), composer.ref(raw_store)});
+                                                                     : deepseek4::AttentionIngressRows{*prefill_rows}, *tpProjection);
     else if (standalone_counted_output)
         deepseek4::lowerCountedLocalAttentionOutput(graph, *prefill_rows,
             {composer.ref(wo_a), composer.ref(wo_b), {}, composer.ref(terminal), composer.ref(raw_store)});

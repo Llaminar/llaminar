@@ -7,6 +7,7 @@
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4FusedWoAOperandLayout.h"
 #include <cuda.h>
 #include <cstdint>
 
@@ -27,6 +28,14 @@ namespace llaminar2::deepseek4::cuda::split_output
         RawStoreArgs raw;
         Matrix stripe, full;
         std::uint16_t *planes;
+    };
+
+    /** @brief Complete local fused output operands from the exact original retained owners. */
+    struct FusedWoOutputCut
+    {
+        Arguments projection;
+        FusedWoAOperandLayout stripeLayout;
+        std::uint16_t *stripeActivation;
     };
 
     /** @brief Map encodings and operand addresses are sealed before recording.
@@ -52,6 +61,10 @@ namespace llaminar2::deepseek4::cuda::split_output
     /** @return Two 2D compact swizzled maps per role; the caller must first
      * verify their workspace and weight ownership. Never called in capture. */
     [[nodiscard]] Descriptors bindDescriptors(const Arguments &a);
+
+    /** @brief Bind Wo-a to the already-published fused attention plane;
+     * Wo-b still uses the original serial split bank after sparse retirement. */
+    [[nodiscard]] Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripeActivation);
 
     /** @return Exact sm_90a entry with opt-in dynamic shared enabled. */
     [[nodiscard]] const void *prepareEntry();
