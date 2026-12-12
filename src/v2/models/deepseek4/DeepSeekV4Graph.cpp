@@ -112,7 +112,8 @@ GraphSchema DeepSeekV4Graph::getSchema() const
 {
     auto schema = Qwen35MoEGraph::getSchema();
     schema.name = architectureName();
-    applyDeepSeekV4BufferLayout(schema, deepseek4::graphPromptImageLayout(config_));
+    applyDeepSeekV4BufferLayout(schema, deepseek4::graphPromptImageLayout(config_),
+        coreAttentionActivationLayout(config_.attention_state_owner, config_.default_device));
     return schema;
 }
 

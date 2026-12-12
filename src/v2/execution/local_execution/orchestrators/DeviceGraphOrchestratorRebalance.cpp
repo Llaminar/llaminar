@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (13852..17630).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 
@@ -2459,14 +2460,16 @@ namespace llaminar2
                 }
             } });
 
-        // Validate required buffers
-        if (!state_.hidden || !state_.logits || !state_.normalized ||
-            !state_.Q || !state_.K || !state_.V ||
-            !state_.attn_output || !state_.attn_proj ||
-            !state_.gate || !state_.up || !state_.ffn_output)
+        // Model-owned attention binds its own declarations; never satisfy
+        // core validation with a dummy pointer under the generic IDs.
+        const auto attention = coreAttentionActivationLayout(config.attention_state_owner, config.default_device);
+        const bool valid_attention = hasExactCoreAttentionActivationRoots(attention, [&](BufferId id) {
+            return arena_->getTensor(id) != nullptr;
+        });
+        if (!state_.hidden || !state_.logits || !state_.normalized || !valid_attention ||
+            !state_.K || !state_.V || !state_.attn_proj || !state_.gate || !state_.up || !state_.ffn_output)
         {
-            LOG_ERROR("[DeviceGraphOrchestrator] Missing required buffers from arena. "
-                      "Ensure Qwen2Schema provides all layer_buffers and model_buffers.");
+            LOG_ERROR("[DeviceGraphOrchestrator] Missing or incompatible required core activation roots for the admitted graph schema.");
             return false;
         }
 

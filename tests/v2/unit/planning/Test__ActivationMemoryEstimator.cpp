@@ -99,6 +99,68 @@ TEST(Test__ActivationMemoryEstimator, DeepSeekV4NativeRouteArenaUsesOriginalFrag
     }
 }
 
+/** @test CUDA model-bank attention declares only its own required projection roots. */
+TEST(Test__ActivationMemoryEstimator, DeepSeekV4ModelAttentionDeclaresExactCoreRoots)
+{
+    const auto cuda = DeviceId::cuda(0);
+    const auto expected = coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, cuda);
+    const auto generic = coreAttentionActivationLayout(AttentionStateOwner::KVCache, cuda);
+    EXPECT_EQ(expected.query, BufferId::DSV4_Q);
+    EXPECT_EQ(expected.output, BufferId::DSV4_ATTN);
+    for (const auto device : {DeviceId::cpu(), DeviceId::rocm(0)})
+    {
+        const auto other = coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, device);
+        EXPECT_EQ(other.query, generic.query);
+        EXPECT_EQ(other.output, generic.output);
+    }
+    EXPECT_THROW((void)coreAttentionActivationLayout(static_cast<AttentionStateOwner>(99), cuda),
+        std::invalid_argument);
+
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.max_seq_len = 1048576;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.expert_feed_forward_length = profile.expert_shared_feed_forward_length = 2048;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
+        .bindParticipants({cuda, DeviceId::cuda(1)}, 2048, profile.vocab_size);
+    for (const auto &a : tp.assignments())
+    {
+        const ActivationGraphMemoryGeometry geometry{.resident_graph_rows = 4096,
+            .context_tokens = 1048576, .local_d_ff = a.d_ff_count,
+            .local_n_heads = a.head_count, .local_n_kv_heads = a.kv_head_count,
+            .local_vocab = a.vocab_count, .last_layer = 42, .total_shards = 2,
+            .shard_index = a.local_rank, .shared_tp_assignment = a,
+            .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+            .mtp_target_query_rows = 1};
+        const auto resolved = ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, a.device);
+        const auto find = [&](BufferId id) {
+            return std::find_if(resolved.entries().begin(), resolved.entries().end(),
+                [=](const auto &entry) { return entry.id == id; });
+        };
+        const auto has = [&](BufferId id) { return find(id) != resolved.entries().end(); };
+        ASSERT_TRUE(hasExactCoreAttentionActivationRoots(expected, has));
+        EXPECT_FALSE(hasExactCoreAttentionActivationRoots(generic, has));
+        for (auto id : {expected.query, expected.output})
+        {
+            EXPECT_EQ(find(id)->descriptor.shape, (std::vector<size_t>{4096u, 16384u}));
+            EXPECT_FALSE(hasExactCoreAttentionActivationRoots(expected,
+                [&](BufferId candidate) { return candidate != id && has(candidate); }));
+        }
+        EXPECT_FALSE(hasExactCoreAttentionActivationRoots(expected,
+            [&](BufferId id) { return id == generic.query || has(id); }));
+    }
+}
+
 TEST(Test__ActivationMemoryEstimator, ReturnsNonZeroForValidInput)
 {
     size_t bytes = ActivationMemoryEstimator::estimate(

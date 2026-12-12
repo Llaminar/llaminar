@@ -327,8 +327,12 @@ std::size_t deepSeekV4PersistentPoolBytes(const DeepSeekV4MemoryGeometry &g, int
     return bytes;
 }
 
-void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images)
+void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images,
+    CoreAttentionActivationLayout attention)
 {
+    const bool model_roots = attention.query == BufferId::DSV4_Q && attention.output == BufferId::DSV4_ATTN;
+    if (!model_roots && (attention.query != BufferId::Q_PROJ || attention.output != BufferId::ATTN_OUTPUT))
+        throw std::invalid_argument("DeepSeek-V4 schema received a foreign core attention layout");
     const auto widen = [](BufferSpec &spec) {
         if (spec.name == "hidden" || spec.name == "residual") spec.shape.back() = "dsv4_trunk";
     };
@@ -340,13 +344,12 @@ void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayou
     // - fa_q_raw / fa_gate: Qwen gated full attention; the DeepSeek-V4
     //   attention owns dsv4_q / dsv4_attn instead;
     // - mtp_*: the MTP sidecar, which DeepSeek-V4 rejects at admission.
-    // Q and attn_output stay: DeviceGraphOrchestrator binds them as core
-    // state for every architecture.
-    // At 512 resident rows the dropped roots were ~490 MiB of never-touched
-    // device memory.
-    const auto unused = [](const BufferSpec &spec) {
+    // Native CUDA requires the two model-specific attention roots rather
+    // than duplicate generic Q and output storage. Other backend schemas
+    // keep their original core validation and declarations.
+    const auto unused = [model_roots](const BufferSpec &spec) {
         return spec.name.rfind("gdn_", 0) == 0 || spec.name.rfind("mtp_", 0) == 0 || spec.name == "fa_q_raw" ||
-               spec.name == "fa_gate";
+               spec.name == "fa_gate" || (model_roots && (spec.name == "Q" || spec.name == "attn_output"));
     };
     for (auto *buffers : {&schema.layer_buffers, &schema.model_buffers})
         buffers->erase(std::remove_if(buffers->begin(), buffers->end(), unused), buffers->end());

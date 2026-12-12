@@ -26,6 +26,7 @@
 #pragma once
 
 #include "../../memory/BufferId.h"
+#include "models/CoreAttentionActivationLayout.h"
 #include "../../execution/local_execution/graph/GraphSchema.h"
 #include "../../kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "../../config/TensorParallelConfig.h"
@@ -197,7 +198,8 @@ deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4M
 std::span<const DeepSeekV4BufferDeclaration> deepSeekV4BufferDeclarations();
 
 /** @brief Install the trunk/attention declarations and only the admitted image publication roots. */
-void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images);
+void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images,
+    CoreAttentionActivationLayout attention);
 
 /**
  * @brief Publish exact formulas and buffer identities for one admitted envelope.

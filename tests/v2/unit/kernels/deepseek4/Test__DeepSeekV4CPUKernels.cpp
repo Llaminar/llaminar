@@ -1035,7 +1035,9 @@ TEST(DeepSeekV4BufferLayout, ExtensionBytesEqualResolvedDeclarations)
             resolver.d_model = static_cast<int>(g.hidden);
             applyDeepSeekV4BufferGeometry(resolver, g, rows, context);
             GraphSchema schema;
-            applyDeepSeekV4BufferLayout(schema, deepSeekV4PromptImageLayout(g.image_bank_rows != 0, 1, PromptEmbeddingPeerPublication::None));
+            applyDeepSeekV4BufferLayout(schema,
+                deepSeekV4PromptImageLayout(g.image_bank_rows != 0, 1, PromptEmbeddingPeerPublication::None),
+                coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, DeviceId::cpu()));
             std::size_t resolved = 0;
             for (const auto &spec : schema.layer_buffers)
             {
