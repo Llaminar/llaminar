@@ -204,7 +204,9 @@ namespace llaminar2
             void *partial_vals,
             void *partial_idxs,
             int partial_capacity,
-            int output_stride = 1) override;
+            int output_stride = 1,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0) override;
         bool enqueueArgmaxF32RowsShardLocalToPairsDevice(
             const void *local_logits_device,
             int rows,
@@ -229,7 +231,9 @@ namespace llaminar2
             void *chain_position_id_device,
             int chain_position_increment,
             int device_id,
-            void *stream) override;
+            void *stream,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0) override;
         bool enqueueFinalizeShardArgmaxRowsDevice(
             const void *gathered_pairs_device,
             int rows,

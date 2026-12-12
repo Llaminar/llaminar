@@ -1259,12 +1259,15 @@ namespace llaminar2
             void *chain_position_id_device,
             int chain_position_increment,
             int device_id,
-            void *stream)
+            void *stream,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0)
         {
             (void)gathered_pairs_device; (void)participants; (void)out_value_device;
             (void)out_index_device; (void)chain_condition_token_device;
             (void)chain_position_id_device; (void)chain_position_increment;
             (void)device_id; (void)stream;
+            (void)generation_control_device; (void)draft_slot;
             return false;
         }
 
@@ -1302,7 +1305,9 @@ namespace llaminar2
             void *partial_vals,
             void *partial_idxs,
             int partial_capacity,
-            int output_stride = 1)
+            int output_stride = 1,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0)
         {
             (void)data_device;
             (void)rows;
@@ -1318,6 +1323,8 @@ namespace llaminar2
             (void)partial_idxs;
             (void)partial_capacity;
             (void)output_stride;
+            (void)generation_control_device;
+            (void)draft_slot;
             return false;
         }
 

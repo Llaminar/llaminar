@@ -62,9 +62,13 @@ void hash(const Json &j)
 /** @return Exactly the existing control ABI, without numeric coercions. */
 std::array<int,kDeviceGenerationControlCount> control(const Json &j)
 {
-    require(j.is_array()&&j.size()==kDeviceGenerationControlCount,"control must have exactly108 words");
+    constexpr std::size_t kLegacyControlCount =
+        static_cast<std::size_t>(kDeviceGenerationControlDepthUtilityReturns) + 1u;
+    require(j.is_array() && (j.size() == kDeviceGenerationControlCount || j.size() == kLegacyControlCount),
+            "control must have exact current or archived v3 word count");
     std::array<int,kDeviceGenerationControlCount> out{};
-    for (int i=0;i<kDeviceGenerationControlCount;++i) out[i]=static_cast<int>(integer(j[i],INT32_MIN,INT32_MAX));
+    for (std::size_t i = 0; i < j.size(); ++i)
+        out[i] = static_cast<int>(integer(j[i], INT32_MIN, INT32_MAX));
     return out;
 }
 /** @return A checked policy reconstructed only from authority-owned static words. */
@@ -127,8 +131,26 @@ void identity(const Json &j, bool baseline)
         require(j.at("sources").contains(it.key()),"missing compiled source identity");hash(j.at("sources").at(it.key()));
     }
     if(baseline) require(j==own,"compiled controller/policy source identity mismatch");
-    else for(const char *abi:{"control_layout","transaction_trace","policy_types","policy_scope","verifier_width_policy","publication_witness"})
-        require(j.at("sources").at(abi)==own.at("sources").at(abi),"candidate trace/control ABI identity mismatch");
+    else
+    {
+        // Current compiled ABI or the exact prefix-compatible archived 108-word v3 ABI
+        // (words 0..107 are unchanged; Dynamic MTP 2.0 appended words 108..131).
+        constexpr std::string_view kArchivedV3ControlLayout =
+            "d188cc747ce96e5bd332d0437ff5e5f87feb59982c62d2f7683776196c76f2a9";
+        constexpr std::string_view kArchivedV3TransactionTrace =
+            "702eca27105308573e0a05cf61d4a581b6c193274f1ce90165554f08fec81c23";
+        const bool archived_v3_prefix_abi =
+            j.at("sources").at("control_layout") == kArchivedV3ControlLayout &&
+            j.at("sources").at("transaction_trace") == kArchivedV3TransactionTrace;
+        for(const char *abi:{"control_layout","transaction_trace","policy_types","policy_scope","verifier_width_policy","publication_witness"})
+        {
+            const bool is_prefix_extended =
+                std::string_view(abi) == "control_layout" || std::string_view(abi) == "transaction_trace";
+            const bool matches = (j.at("sources").at(abi) == own.at("sources").at(abi)) ||
+                                 (archived_v3_prefix_abi && is_prefix_extended);
+            require(matches,"candidate trace/control ABI identity mismatch");
+        }
+    }
 }
 /**
  * @brief Read the immutable layout tag owned by the original resident capture.

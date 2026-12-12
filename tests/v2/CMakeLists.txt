@@ -17347,6 +17347,27 @@ add_v2_test(V2_Integration_MTPBellmanDinkelbachStopping
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPBellmanDinkelbachStopping)
 
+# Batch 31 Tracks 104-107 Unified Dynamic MTP 2.0 proofs and host/device replay (device-free).
+add_executable(v2_test_mtp_dynamic_policy2
+    unit/mtp/Test__MTPDynamicPolicy2.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/mtp/MTPDepthController.cpp)
+target_include_directories(v2_test_mtp_dynamic_policy2 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_mtp_dynamic_policy2 PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_mtp_dynamic_policy2 PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_MTPDynamicPolicy2
+    COMMAND $<TARGET_FILE:v2_test_mtp_dynamic_policy2>
+    LABELS "V2;Unit;DeviceFree;MTP;Utility"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+add_v2_test(V2_Integration_MTPDynamicPolicy2
+    COMMAND $<TARGET_FILE:v2_test_mtp_dynamic_policy2>
+        --gtest_filter=MTPDynamicPolicy2.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPDynamicPolicy2)
+
 # Test: MTP adaptive draft-depth policy
 # Actual controller replay stays device-free and independent of the full core.
 add_executable(v2_test_mtp_depth_trace_replay

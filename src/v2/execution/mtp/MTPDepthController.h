@@ -13,6 +13,7 @@
 
 #include "../config/RuntimeConfig.h"
 #include "MTPDepthCostProfile.h"
+#include "MTPDynamicPolicy2.h"
 #include "MTPPublicationWitness.h"
 #include "MTPReversibleProposalGate.h"
 #include "MTPSurvivalDepthSelector.h"
@@ -219,14 +220,40 @@ namespace llaminar2
         /** @return Last evaluated or deferred transition, for diagnostics. */
         const MTPDepthDecision &lastDecision() const { return last_decision_; }
 
-        /**
-         * @brief Observe one completed verifier transaction and evaluate if due.
+        /** @brief Observe one completed verifier transaction and evaluate if due.
          * @param observation Actual execution depth and accepted prefix, not capacity.
          * @return Decision after applying policy, hysteresis and explicit bounds.
          */
         MTPDepthDecision recordStep(const MTPDepthObservation &observation);
         /** @return Transition after a step in an explicitly admitted depth-zero mode. */
         MTPDepthDecision recordBypassStep();
+
+        /**
+         * @brief Reset per-transaction Dynamic MTP 2.0 survival state before hop 0.
+         *
+         * Called by CPU execution before issuing draft hop 0 in Dynamic mode.
+         */
+        void beginDraftTransaction() noexcept;
+
+        /**
+         * @brief Evaluate Track 106 per-hop confidence stopping after draft hop
+         *        @p draft_slot (`0..max_depth-1`) produces confidence @p confidence_q.
+         * @return True iff drafting should continue to `draft_slot + 1`.
+         */
+        bool afterDraftHop(int draft_slot, float confidence_q) noexcept;
+
+        /** @return Current Track 106 online renewal rate `EMA(L)/EMA(T)` in tokens/us. */
+        float renewalRateTokPerUs() const noexcept { return mtp2_lambda_; }
+        /** @return Actual drafts issued in the active/most recent Dynamic MTP 2.0 transaction. */
+        int lastIssuedDraftCount() const noexcept { return mtp2_issued_drafts_; }
+        /** @return Track 105 exact 32-byte prefix histogram (`uint16_t[16]` packed in 8 words). */
+        const std::array<int32_t, mtp2::kPrefixHistogramWords> &prefixHistogram32B() const noexcept
+        { return mtp2_prefix_hist_; }
+        /** @return Packed Q15 confidences captured on the most recent transaction. */
+        const std::array<uint16_t, mtp2::kMaxDraftDepth> &lastDraftConfidencesQ15() const noexcept
+        { return mtp2_draft_conf_q15_; }
+        /** @return Resolved immutable Dynamic MTP 2.0 policy entry for this request. */
+        const mtp2::MTPDynamicPolicy2Entry &mtp2Policy() const noexcept { return mtp2_policy_; }
 
     private:
         /**
@@ -289,6 +316,14 @@ namespace llaminar2
         MTPDepthDecision last_decision_;
         MTPDepthControllerStats stats_;
         std::vector<uint8_t> rejected_depths_;
+        mtp2::MTPDynamicPolicy2Entry mtp2_policy_{};
+        std::array<int32_t, mtp2::kPrefixHistogramWords> mtp2_prefix_hist_{};
+        std::array<uint16_t, mtp2::kMaxDraftDepth> mtp2_draft_conf_q15_{};
+        float mtp2_survival_ = 1.0f;
+        float mtp2_ema_l_ = 4.0f;
+        float mtp2_ema_t_ = 16000.0f;
+        float mtp2_lambda_ = 0.00025f;
+        int mtp2_issued_drafts_ = 0;
     };
 
 } // namespace llaminar2

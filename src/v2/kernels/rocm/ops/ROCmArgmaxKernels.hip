@@ -816,7 +816,9 @@ __global__ void rocm_argmax_finalize_f32_batched_rows_kernel(
     int *__restrict__ chain_condition_tokens,
     int *__restrict__ chain_position_ids,
     int chain_position_increment,
-    const int *__restrict__ active_rows_device)
+    const int *__restrict__ active_rows_device,
+    int *__restrict__ generation_control = nullptr,
+    int draft_slot = 0)
 {
     extern __shared__ char shared_mem[];
     const int wave_count = static_cast<int>(blockDim.x) / warpSize;
@@ -864,6 +866,23 @@ __global__ void rocm_argmax_finalize_f32_batched_rows_kernel(
         {
             chain_condition_tokens[row] = block_max.index;
             chain_position_ids[row] += chain_position_increment;
+            if (generation_control != nullptr && row == 0)
+            {
+                float second_val = -FLT_MAX;
+                for (int i = 0; i < num_partials; ++i)
+                {
+                    if (partial_idxs[base + i] != block_max.index)
+                    {
+                        const float v = partial_vals[base + i];
+                        if (v > second_val)
+                            second_val = v;
+                    }
+                }
+                const float q = llaminar2::mtp2::mtpConfidenceFromLogitMargin(
+                    block_max.value, second_val);
+                (void)llaminar2::sampling_math::mtp2_after_draft_hop_device(
+                    draft_slot, q, generation_control);
+            }
         }
     }
 }
@@ -907,7 +926,9 @@ static bool launchROCmArgmaxF32BatchedRowsGeometry(
     int finalize_threads,
     int *chain_condition_tokens,
     int *chain_position_ids,
-    int chain_position_increment)
+    int chain_position_increment,
+    int *generation_control = nullptr,
+    int draft_slot = 0)
 {
     const bool publish_mtp_chain =
         chain_condition_tokens != nullptr || chain_position_ids != nullptr ||
@@ -978,7 +999,9 @@ static bool launchROCmArgmaxF32BatchedRowsGeometry(
             chain_condition_tokens,
             chain_position_ids,
             chain_position_increment,
-            nullptr);
+            nullptr,
+            generation_control,
+            draft_slot);
     }
     else
     {
@@ -1176,11 +1199,14 @@ __global__ void rocm_finalize_shard_argmax_publish_mtp_chain_kernel(
     int *__restrict__ out_index,
     int *__restrict__ chain_condition_token,
     int *__restrict__ chain_position_id,
-    int chain_position_increment)
+    int chain_position_increment,
+    int *__restrict__ generation_control,
+    int draft_slot)
 {
     if (threadIdx.x != 0 || blockIdx.x != 0)
         return;
     float best_val = -FLT_MAX;
+    float second_val = -FLT_MAX;
     int best_idx = INT_MAX;
     for (int p = 0; p < participants; ++p)
     {
@@ -1188,14 +1214,26 @@ __global__ void rocm_finalize_shard_argmax_publish_mtp_chain_kernel(
         const int idx = __float_as_int(gathered_pairs[static_cast<size_t>(p) * 2u + 1u]);
         if (rocm_argmax_better(val, idx, best_val, best_idx))
         {
+            second_val = best_val;
             best_val = val;
             best_idx = idx;
+        }
+        else if (val > second_val)
+        {
+            second_val = val;
         }
     }
     out_value[0] = best_val;
     out_index[0] = best_idx;
     chain_condition_token[0] = best_idx;
     chain_position_id[0] += chain_position_increment;
+    if (generation_control != nullptr)
+    {
+        const float q = llaminar2::mtp2::mtpConfidenceFromLogitMargin(
+            best_val, second_val);
+        (void)llaminar2::sampling_math::mtp2_after_draft_hop_device(
+            draft_slot, q, generation_control);
+    }
 }
 
 /**
@@ -1329,7 +1367,7 @@ bool rocmOps_argmax_f32_rows_shard_local_to_pairs(
     return true;
 }
 
-bool rocmOps_finalize_shard_argmax_publish_mtp_chain(
+bool rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
     const float *gathered_pairs,
     int participants,
     float *out_value,
@@ -1337,6 +1375,8 @@ bool rocmOps_finalize_shard_argmax_publish_mtp_chain(
     int *chain_condition_token,
     int *chain_position_id,
     int chain_position_increment,
+    int *generation_control,
+    int draft_slot,
     int device_idx,
     void *stream)
 {
@@ -1351,7 +1391,8 @@ bool rocmOps_finalize_shard_argmax_publish_mtp_chain(
         rocm_finalize_shard_argmax_publish_mtp_chain_kernel,
         dim3(1), dim3(1), 0, static_cast<hipStream_t>(stream),
         gathered_pairs, participants, out_value, out_index,
-        chain_condition_token, chain_position_id, chain_position_increment);
+        chain_condition_token, chain_position_id, chain_position_increment,
+        generation_control, draft_slot);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess)
     {
@@ -1360,6 +1401,23 @@ bool rocmOps_finalize_shard_argmax_publish_mtp_chain(
         return false;
     }
     return true;
+}
+
+bool rocmOps_finalize_shard_argmax_publish_mtp_chain(
+    const float *gathered_pairs,
+    int participants,
+    float *out_value,
+    int *out_index,
+    int *chain_condition_token,
+    int *chain_position_id,
+    int chain_position_increment,
+    int device_idx,
+    void *stream)
+{
+    return rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
+        gathered_pairs, participants, out_value, out_index,
+        chain_condition_token, chain_position_id, chain_position_increment,
+        nullptr, 0, device_idx, stream);
 }
 
 bool rocmOps_finalize_shard_argmax_rows(
@@ -1521,7 +1579,7 @@ bool rocmOps_argmax_f32_batched_rows(
         0);
 }
 
-bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain(
+bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
     const float *data,
     int rows,
     int cols,
@@ -1536,7 +1594,9 @@ bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain(
     int partial_capacity,
     int device_idx,
     void *stream,
-    int output_stride)
+    int output_stride,
+    int *generation_control,
+    int draft_slot)
 {
     return launchROCmArgmaxF32BatchedRowsGeometry(
         data,
@@ -1556,7 +1616,33 @@ bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain(
         ARGMAX_FINALIZE_THREADS,
         chain_condition_tokens,
         chain_position_ids,
-        chain_position_increment);
+        chain_position_increment,
+        generation_control,
+        draft_slot);
+}
+
+bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain(
+    const float *data,
+    int rows,
+    int cols,
+    int row_stride,
+    float *out_values,
+    int *out_indices,
+    int *chain_condition_tokens,
+    int *chain_position_ids,
+    int chain_position_increment,
+    float *partial_vals,
+    int *partial_idxs,
+    int partial_capacity,
+    int device_idx,
+    void *stream,
+    int output_stride)
+{
+    return rocmOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
+        data, rows, cols, row_stride, out_values, out_indices,
+        chain_condition_tokens, chain_position_ids, chain_position_increment,
+        partial_vals, partial_idxs, partial_capacity,
+        device_idx, stream, output_stride, nullptr, 0);
 }
 
 /**

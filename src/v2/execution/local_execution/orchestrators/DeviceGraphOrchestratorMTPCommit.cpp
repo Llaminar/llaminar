@@ -1218,6 +1218,12 @@ namespace llaminar2
              row == 0 && shouldUseCompactMTPDraftShardArgmax())
                 ? graph_builder_->config().tp_ctx->degree()
                 : 0;
+        if (row == 0 && device_generation_storage_.validFor(1) &&
+            device_generation_storage_.control_device != nullptr)
+        {
+            stage_params.generation_control_device =
+                device_generation_storage_.control_device;
+        }
         if (retain_first_transaction_draft_diagnostics)
         {
             if (!mtp_first_transaction_diagnostic_dev_ ||

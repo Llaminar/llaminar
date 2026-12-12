@@ -137,7 +137,9 @@ struct MTPDepthTransactionTrace
     std::int32_t initial_control[kDeviceGenerationControlCount];
     MTPDepthTransactionTraceRecord records[kMTPDepthTransactionTraceCapacity];
 };
-static_assert(sizeof(MTPDepthTransactionTrace) == 3520);
+static_assert(sizeof(MTPDepthTransactionTrace) ==
+              16u + static_cast<std::size_t>(kDeviceGenerationControlCount) * 4u +
+              static_cast<std::size_t>(kMTPDepthTransactionTraceCapacity) * sizeof(MTPDepthTransactionTraceRecord));
 static_assert(std::is_trivially_copyable_v<MTPDepthTransactionTrace>);
 /** @brief Exact fresh response capacity without a parallel transaction cursor.
  * @param kind Actual admission lifetime. @param requests Actual independent rows.

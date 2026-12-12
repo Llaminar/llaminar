@@ -95,6 +95,14 @@ namespace llaminar2
             .enabled = depth.use_generated_policy && depth.mode == MTPDepthPolicyMode::Dynamic,
             .backend = depth.backend, .model_class = depth.model_class,
             .verify_mode = mtp.verify_mode, .scope = depth.scope};
+        // Native CUDA DynamicDeviceEnvelope / BoundedLogicalBucket graphs lower
+        // per-slot conditional IF nodes inside a single captured parent graph,
+        // enabling zero-sync mid-transaction per-hop stopping (Track 106).
+        policy.enable_per_hop_stopping =
+            policy.mode == DeviceGenerationPolicyMode::Dynamic &&
+            depth.backend == MTPDepthPolicyBackend::CUDA &&
+            depth.scope.verifier_width_policy !=
+                MTPVerifierPhysicalWidthPolicy::ExactLogicalRows;
         return policy;
     }
     /**

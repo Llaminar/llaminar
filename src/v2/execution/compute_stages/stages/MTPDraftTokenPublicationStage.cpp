@@ -190,7 +190,9 @@ namespace llaminar2
                     params_.next_chain_position_id_device,
                     params_.chain_position_increment,
                     params_.device_id.gpu_ordinal(),
-                    stream))
+                    stream,
+                    params_.generation_control_device,
+                    params_.destination_slot))
             {
                 LOG_ERROR("[MTPDraftTokenPublicationStage] Compact shard-argmax MTP publication failed");
                 return false;
@@ -213,7 +215,9 @@ namespace llaminar2
                 params_.argmax_partial_values_device,
                 params_.argmax_partial_indices_device,
                 params_.argmax_partial_capacity,
-                /*output_stride=*/1))
+                /*output_stride=*/1,
+                params_.generation_control_device,
+                params_.destination_slot))
         {
             LOG_ERROR("[MTPDraftTokenPublicationStage] Device argmax publication failed");
             return false;
@@ -296,6 +300,11 @@ namespace llaminar2
         contract.addOutput(BufferId::MTP_POSITION_IDS);
         contract.addOutput(BufferId::ARGMAX_PARTIAL_VALS);
         contract.addOutput(BufferId::ARGMAX_PARTIAL_IDXS);
+        if (params_.generation_control_device)
+        {
+            contract.addInput(BufferId::MTP_GENERATION_CONTROL);
+            contract.addOutput(BufferId::MTP_GENERATION_CONTROL);
+        }
         if (params_.first_transaction_diagnostic_device)
         {
             contract.addInput(BufferId::MTP_GENERATION_CONTROL);
@@ -340,6 +349,8 @@ namespace llaminar2
                    other.argmax_partial_capacity &&
                params_.shard_argmax_participants ==
                    other.shard_argmax_participants &&
+               params_.generation_control_device ==
+                   other.generation_control_device &&
                params_.diagnostic_condition_token_device ==
                    other.diagnostic_condition_token_device &&
                params_.diagnostic_position_id_device ==

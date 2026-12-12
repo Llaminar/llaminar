@@ -2580,6 +2580,7 @@ namespace llaminar2
             runner_->primaryDeviceId().is_gpu() &&
             runner_->supportsMTPDeviceDraftTokenInput();
 
+        float last_host_draft_confidence_q = 1.0f;
         auto sample_mtp_token = [&](int draft_idx, bool defer_host_read) -> int32_t
         {
             mtp_token_sampling_error.clear();
@@ -2800,6 +2801,23 @@ namespace llaminar2
             }
             {
                 PerfStatsCollector::ScopedTimer timer("mtp", "sample_mtp_token_host", "decode");
+                float top1_val = -std::numeric_limits<float>::infinity();
+                float top2_val = -std::numeric_limits<float>::infinity();
+                for (int v = 0; v < vocab; ++v)
+                {
+                    const float z = mtp_logits[v];
+                    if (z > top1_val)
+                    {
+                        top2_val = top1_val;
+                        top1_val = z;
+                    }
+                    else if (z > top2_val)
+                    {
+                        top2_val = z;
+                    }
+                }
+                last_host_draft_confidence_q =
+                    mtp2::mtpConfidenceFromLogitMargin(top1_val, top2_val);
                 token = sampleHostLogitsAtLogicalPosition(
                     sampler_,
                     mtp_logits,
@@ -2883,6 +2901,12 @@ namespace llaminar2
             use_greedy_device_draft_slots &&
             verifier_accepts_device_first_token &&
             runner_->primaryDeviceId().is_gpu();
+        const bool cpu_mtp2_per_hop_stopping =
+            !runner_->primaryDeviceId().is_gpu() &&
+            mtp_depth_controller_ != nullptr &&
+            mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic;
+        if (cpu_mtp2_per_hop_stopping)
+            mtp_depth_controller_->beginDraftTransaction();
         for (int draft_idx = 0; draft_idx < speculative_draft_count; ++draft_idx)
         {
             bool sidecar_ok = false;
@@ -3299,7 +3323,15 @@ namespace llaminar2
 
             ++mtp_stats_.draft_steps;
             PerfStatsCollector::addCounter("mtp", "draft_steps", 1.0, "decode");
+            if (cpu_mtp2_per_hop_stopping &&
+                !mtp_depth_controller_->afterDraftHop(
+                    draft_idx, last_host_draft_confidence_q))
+            {
+                break;
+            }
         }
+        const int executed_host_speculative_draft_count =
+            std::max(0, static_cast<int>(draft_tokens.size()) - 1);
 
         /*
          * vLLM-style stochastic verification can keep every draft token
@@ -4493,7 +4525,7 @@ namespace llaminar2
             mtp_stats_.verifier_token_count +=
                 static_cast<uint64_t>(main_forward_token_count);
             mtp_stats_.last_transaction_draft_depth =
-                speculative_draft_count;
+                executed_host_speculative_draft_count;
             PerfStatsCollector::addCounter("mtp", "verifier_runs", 1.0, "decode");
             PerfStatsCollector::addCounter(
                 "mtp",
@@ -4638,7 +4670,7 @@ namespace llaminar2
             // The same source counts author the learner and diagnostic; no
             // acceptance/rollback arithmetic invents either publication debt.
             recordMTPDepthObservation(
-                requested_speculative_draft_count, speculative_draft_count, accepted_speculative_prefix,
+                requested_speculative_draft_count, executed_host_speculative_draft_count, accepted_speculative_prefix,
                 draft_count_budget_limited, /*rollback=*/false, publication);
             PerfStatsCollector::addCounter(
                 "mtp",

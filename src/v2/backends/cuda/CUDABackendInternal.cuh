@@ -107,6 +107,14 @@ using sampling_math::kSpeculativeBatchMetaCount;
         float *out_values, int *out_indices,
         float *partial_vals, int *partial_idxs, int partial_capacity,
         int device_idx, void *stream, int output_stride);
+    extern "C" bool cudaOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
+        const float *data, int rows, int cols, int row_stride,
+        float *out_values, int *out_indices,
+        int *chain_condition_tokens, int *chain_position_ids,
+        int chain_position_increment,
+        float *partial_vals, int *partial_idxs, int partial_capacity,
+        int device_idx, void *stream, int output_stride,
+        int *generation_control, int draft_slot);
     extern "C" bool cudaOps_argmax_f32_batched_rows_publish_mtp_chain(
         const float *data, int rows, int cols, int row_stride,
         float *out_values, int *out_indices,
@@ -128,6 +136,18 @@ using sampling_math::kSpeculativeBatchMetaCount;
         float *partial_vals,
         int *partial_idxs,
         int partial_capacity,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain_with_control(
+        const float *gathered_pairs,
+        int participants,
+        float *out_value,
+        int *out_index,
+        int *chain_condition_token,
+        int *chain_position_id,
+        int chain_position_increment,
+        int *generation_control,
+        int draft_slot,
         int device_idx,
         void *stream);
     extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain(

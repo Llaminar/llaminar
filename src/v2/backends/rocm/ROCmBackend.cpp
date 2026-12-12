@@ -801,6 +801,14 @@ namespace llaminar2
         float *out_values, int *out_indices,
         float *partial_vals, int *partial_idxs, int partial_capacity,
         int device_idx, void *stream, int output_stride);
+    extern "C" bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
+        const float *data, int rows, int cols, int row_stride,
+        float *out_values, int *out_indices,
+        int *chain_condition_tokens, int *chain_position_ids,
+        int chain_position_increment,
+        float *partial_vals, int *partial_idxs, int partial_capacity,
+        int device_idx, void *stream, int output_stride,
+        int *generation_control, int draft_slot);
     extern "C" bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain(
         const float *data, int rows, int cols, int row_stride,
         float *out_values, int *out_indices,
@@ -833,6 +841,13 @@ namespace llaminar2
         const MTPGreedyPenaltyPolicy *policy, const int *active_rows,
         float *out_pairs, float *partial_vals, int *partial_idxs,
         int partial_capacity, int device_idx, void *stream);
+    extern "C" bool rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
+        const float *gathered_pairs, int participants,
+        float *out_value, int *out_index,
+        int *chain_condition_token, int *chain_position_id,
+        int chain_position_increment,
+        int *generation_control, int draft_slot,
+        int device_idx, void *stream);
     extern "C" bool rocmOps_finalize_shard_argmax_publish_mtp_chain(
         const float *gathered_pairs, int participants,
         float *out_value, int *out_index,
@@ -1121,7 +1136,9 @@ namespace llaminar2
         void *chain_position_id_device,
         int chain_position_increment,
         int device_id,
-        void *stream)
+        void *stream,
+        void *generation_control_device,
+        int draft_slot)
     {
         if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
             participants < 2 || !out_value_device || !out_index_device ||
@@ -1133,14 +1150,17 @@ namespace llaminar2
         HIP_CHECK_OR_THROW(hipSetDevice(device_id));
         PerfStatsCollector::ScopedTimer timer(
             "backend", "rocm_finalize_shard_argmax_mtp_chain_launch", "decode");
-        return rocmOps_finalize_shard_argmax_publish_mtp_chain(
+        return rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
             static_cast<const float *>(gathered_pairs_device),
             participants,
             static_cast<float *>(out_value_device),
             static_cast<int *>(out_index_device),
             static_cast<int *>(chain_condition_token_device),
             static_cast<int *>(chain_position_id_device),
-            chain_position_increment, device_id, stream);
+            chain_position_increment,
+            static_cast<int *>(generation_control_device),
+            draft_slot,
+            device_id, stream);
     }
 
     bool ROCmBackend::enqueueFinalizeShardArgmaxRowsDevice(
@@ -1186,7 +1206,9 @@ namespace llaminar2
         void *partial_vals,
         void *partial_idxs,
         int partial_capacity,
-        int output_stride)
+        int output_stride,
+        void *generation_control_device,
+        int draft_slot)
     {
         if (device_id >= device_count_ || device_id < 0 || !data_device ||
             rows <= 0 || cols <= 0 || !stream || !out_values_device ||
@@ -1203,7 +1225,7 @@ namespace llaminar2
             "backend",
             "rocm_argmax_f32_mtp_chain_publication_launch",
             "decode");
-        return rocmOps_argmax_f32_batched_rows_publish_mtp_chain(
+        return rocmOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
             static_cast<const float *>(data_device),
             rows,
             cols,
@@ -1218,7 +1240,9 @@ namespace llaminar2
             partial_capacity,
             device_id,
             stream,
-            output_stride);
+            output_stride,
+            static_cast<int *>(generation_control_device),
+            draft_slot);
     }
 
     bool ROCmBackend::enqueueRetainMTPFirstTransactionDraftBoundaryDevice(

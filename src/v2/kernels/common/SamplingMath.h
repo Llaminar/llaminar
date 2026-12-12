@@ -20,6 +20,7 @@
 #include "execution/config/MTPDepthDefaults.h"
 #include "execution/mtp/MTPDepthLearnedPolicy.h"
 #include "execution/mtp/MTPDepthCostProfile.h"
+#include "execution/mtp/MTPDynamicPolicy2.h"
 #include "execution/mtp/MTPReversibleProposalGate.h"
 #include "execution/mtp/MTPSurvivalDepthSelector.h"
 #include "execution/mtp/MTPShiftedCacheOrigin.h"
@@ -596,6 +597,7 @@ namespace llaminar2::sampling_math
         int demote_zero_accept_rate_ppm = 300'000;
         int demote_acceptance_rate_ppm = 550'000;
         MTPLearnedDepthPolicyContext learned;
+        bool enable_per_hop_stopping = false;
 
         /** @return Every immutable admission policy field, excluding all live controller state. */
         bool operator==(const DeviceGenerationPolicy &) const = default;
@@ -693,7 +695,8 @@ namespace llaminar2::sampling_math
                 demote_acceptance_rate_ppm >= 0 &&
                 demote_acceptance_rate_ppm <= kRateScale;
             return mode_valid && learned.valid() &&
-                   (!learned.enabled || mode == DeviceGenerationPolicyMode::Dynamic) && minimum_depth > 0 &&
+                   (!learned.enabled || mode == DeviceGenerationPolicyMode::Dynamic) &&
+                   (!enable_per_hop_stopping || mode == DeviceGenerationPolicyMode::Dynamic) && minimum_depth > 0 &&
                    maximum_depth >= minimum_depth &&
                    maximum_depth <= kMaximumSupportedDraftDepth &&
                    initial_depth >= minimum_depth &&
@@ -966,7 +969,9 @@ namespace llaminar2::sampling_math
             control[kDeviceGenerationControlLearnedScopeExpertCount] == static_cast<int>(policy.learned.scope.expert_count) &&
             control[kDeviceGenerationControlLearnedScopeExpertsPerToken] == static_cast<int>(policy.learned.scope.experts_per_token) &&
             control[kDeviceGenerationControlLearnedScopeComputeCapabilityMajor] == policy.learned.scope.compute_capability_major &&
-            control[kDeviceGenerationControlLearnedScopeComputeCapabilityMinor] == policy.learned.scope.compute_capability_minor;
+            control[kDeviceGenerationControlLearnedScopeComputeCapabilityMinor] == policy.learned.scope.compute_capability_minor &&
+            control[kDeviceGenerationControlMtp2PerHopStopEnabled] ==
+                ((policy.mode == DeviceGenerationPolicyMode::Dynamic && policy.enable_per_hop_stopping) ? 1 : 0);
     }
 
     /**
@@ -1257,7 +1262,11 @@ namespace llaminar2::sampling_math
                 (i >= kDeviceGenerationControlDepthStepsSinceChange &&
                  i <= kDeviceGenerationControlDepthWindowAcceptedPrefixSum) ||
                 (i >= kDeviceGenerationControlDepthUtilityPhase &&
-                 i <= kDeviceGenerationControlDepthUtilityWindowEmitted);
+                 i <= kDeviceGenerationControlDepthUtilityWindowEmitted) ||
+                (i >= kDeviceGenerationControlMtp2PrefixHist0 &&
+                 i <= kDeviceGenerationControlMtp2PrefixHist7) ||
+                (i >= kDeviceGenerationControlMtp2EmaLBits &&
+                 i <= kDeviceGenerationControlMtp2LambdaBits);
             // Fixed-head and adaptive PLE perform real native prefill before the first
             // response admission. Its request-reset owner already cleared these
             // observations. Keep that initial work once; continuation windows
@@ -1350,7 +1359,131 @@ namespace llaminar2::sampling_math
         control[kDeviceGenerationControlLearnedScopeComputeCapabilityMajor] = depth_policy.learned.scope.compute_capability_major;
         control[kDeviceGenerationControlLearnedScopeComputeCapabilityMinor] = depth_policy.learned.scope.compute_capability_minor;
 
+        // Initialize Dynamic MTP 2.0 (Regime B) per-transaction and renewal-rate state.
+        control[kDeviceGenerationControlMtp2SurvivalBits] = mtp2::floatToWord(1.0f);
+        control[kDeviceGenerationControlMtp2PerHopContinueFlag] =
+            depth_policy.isOrdinary() || depth_policy.isForwardOnly() ? 0 : 1;
+        control[kDeviceGenerationControlMtp2IssuedDraftCount] = 0;
+        control[kDeviceGenerationControlMtp2PerHopStopEnabled] =
+            (depth_policy.mode == DeviceGenerationPolicyMode::Dynamic &&
+             depth_policy.enable_per_hop_stopping)
+                ? 1
+                : 0;
+        if (!continuing)
+        {
+            mtp2::MTPPrefixHistogram32B::clear(
+                control + kDeviceGenerationControlMtp2PrefixHist0);
+            const int mtp2_idx = mtp2::selectGeneratedMTPDynamicPolicy2Index(
+                depth_policy.learned.backend,
+                depth_policy.learned.model_class,
+                depth_policy.learned.verify_mode,
+                depth_policy.learned.scope.verifier_width_policy,
+                depth_policy.learned.scope.tp_width,
+                depth_policy.learned.scope.pp_stages);
+            const float raw_lambda = mtp2::lookupGeneratedMTP2InitialLambda(mtp2_idx);
+            const float init_lambda = raw_lambda > 0.0f ? raw_lambda : 0.00025f;
+            const float raw_prior = mtp2::lookupGeneratedMTP2PriorTokens(mtp2_idx);
+            const float prior_l = raw_prior > 0.0f ? raw_prior : 4.0f;
+            const float prior_t = prior_l / init_lambda;
+            control[kDeviceGenerationControlMtp2EmaLBits] = mtp2::floatToWord(prior_l);
+            control[kDeviceGenerationControlMtp2EmaTBits] = mtp2::floatToWord(prior_t);
+            control[kDeviceGenerationControlMtp2LambdaBits] = mtp2::floatToWord(init_lambda);
+        }
+
         return true;
+    }
+
+    /**
+     * @brief Resolve the immutable Dynamic MTP 2.0 profile index from a resident
+     *        generation controller row (`PRIV = 0`, pure scalar return).
+     */
+    LLAMINAR_SAMPLING_HD int
+    resolve_device_generation_mtp2_policy_index(const int *control) noexcept
+    {
+        return mtp2::selectGeneratedMTPDynamicPolicy2Index(
+            static_cast<MTPDepthPolicyBackend>(control[kDeviceGenerationControlLearnedDepthBackend]),
+            static_cast<MTPDepthPolicyModelClass>(control[kDeviceGenerationControlLearnedDepthModelClass]),
+            static_cast<MTPVerifyMode>(control[kDeviceGenerationControlLearnedDepthVerifyMode]),
+            static_cast<MTPVerifierPhysicalWidthPolicy>(
+                control[kDeviceGenerationControlLearnedScopeWidthPolicy]),
+            control[kDeviceGenerationControlLearnedScopeTPWidth],
+            control[kDeviceGenerationControlLearnedScopePPStages]);
+    }
+
+    /**
+     * @brief Execute Track 106 per-hop confidence stopping right after draft
+     *        hop `draft_slot` (`0..14`) publishes its token (`PRIV = 0`).
+     *
+     * Always stores packed Q15 confidence in `DraftConfQ0..7` for terminal
+     * calibration telemetry (including `Fixed` mode `fixed_d15` capture).
+     * In `Dynamic` mode, updates `S_{d+1} = S_d * phi(q_d)`, compares against
+     * `lambda * c_d`, and publishes `PerHopContinueFlag`, `IssuedDraftCount`,
+     * `CurrentDraftDepth`, and `ActiveVerifierRowCount` without host syncs.
+     */
+    LLAMINAR_SAMPLING_HD bool mtp2_after_draft_hop_device(
+        int draft_slot,
+        float confidence_q,
+        int *control) noexcept
+    {
+        if (!control || control[kDeviceGenerationControlOk] == 0 ||
+            draft_slot < 0 || draft_slot >= static_cast<int>(mtp2::kMaxDraftDepth))
+        {
+            return false;
+        }
+        // Pack Q15 confidence into the 8-word (16 x uint16) telemetry bank.
+        const uint32_t u_slot = static_cast<uint32_t>(draft_slot);
+        const uint32_t q_word_idx =
+            static_cast<uint32_t>(kDeviceGenerationControlMtp2DraftConfQ0) + (u_slot >> 1u);
+        const uint32_t q_shift = (u_slot & 1u) ? 16u : 0u;
+        const uint32_t q15 = static_cast<uint32_t>(mtp2::packConfidenceQ15(confidence_q));
+        const uint32_t prev_packed = static_cast<uint32_t>(control[q_word_idx]);
+        control[q_word_idx] = static_cast<int32_t>(
+            (prev_packed & ~(0xFFFFu << q_shift)) | (q15 << q_shift));
+
+        if (control[kDeviceGenerationControlDepthPolicyMode] !=
+            static_cast<int>(DeviceGenerationPolicyMode::Dynamic))
+        {
+            return true;
+        }
+
+        const uint32_t issued = u_slot + 1u;
+        const uint32_t min_d = static_cast<uint32_t>(
+            control[kDeviceGenerationControlMinimumDraftDepth] > 0
+                ? control[kDeviceGenerationControlMinimumDraftDepth]
+                : 1);
+        const uint32_t max_d = static_cast<uint32_t>(
+            control[kDeviceGenerationControlMaximumDraftDepth] > 0
+                ? control[kDeviceGenerationControlMaximumDraftDepth]
+                : 1);
+
+        float survival = (draft_slot == 0)
+            ? 1.0f
+            : mtp2::wordToFloat(control[kDeviceGenerationControlMtp2SurvivalBits]);
+        const float lambda =
+            mtp2::wordToFloat(control[kDeviceGenerationControlMtp2LambdaBits]);
+        const int mtp2_idx = resolve_device_generation_mtp2_policy_index(control);
+        const float calibrated_p = mtp2::lookupGeneratedMTP2PAV(mtp2_idx, confidence_q);
+        const float cut_us = mtp2::lookupGeneratedMTP2Cut(mtp2_idx, issued);
+        const bool cont = mtp2::afterDraftHopScalar(
+            issued, min_d, max_d, calibrated_p, lambda, cut_us, survival);
+
+        control[kDeviceGenerationControlMtp2SurvivalBits] = mtp2::floatToWord(survival);
+        control[kDeviceGenerationControlMtp2IssuedDraftCount] = static_cast<int>(issued);
+        control[kDeviceGenerationControlMtp2PerHopContinueFlag] = cont ? 1 : 0;
+        if (control[kDeviceGenerationControlMtp2PerHopStopEnabled] != 0)
+        {
+            // Advance selector to `issued + 1` when continuing so CUDA's per-slot
+            // `IfDeviceSelectorAtLeast(slot + 1)` conditional node admits the next
+            // draft slot; freeze at `issued` when stopping so all remaining slots
+            // are skipped on device and verifier_preparation consumes exact `issued`.
+            const uint32_t next_selector_raw = cont ? (issued + 1u) : issued;
+            const uint32_t next_selector = next_selector_raw < min_d
+                ? min_d
+                : (next_selector_raw > max_d ? max_d : next_selector_raw);
+            control[kDeviceGenerationControlCurrentDraftDepth] = static_cast<int>(next_selector);
+            control[kDeviceGenerationControlActiveVerifierRowCount] = static_cast<int>(issued + 1u);
+        }
+        return cont;
     }
 
     /**
@@ -2047,6 +2180,59 @@ namespace llaminar2::sampling_math
         // above; physical output/cost accounting still includes those outcomes.
         if (publication.publishedStateTokens() != static_cast<uint32_t>(accepted_prefix + 1))
             return fail_device_generation_control(control, DeviceGenerationError::InvalidVerifierCounts);
+
+        // Track 105 & 106 unified update: record exact 32B prefix histogram and
+        // update online ratio-of-EMAs renewal rate lambda = EMA(L)/EMA(T).
+        const int mtp2_issued = control[kDeviceGenerationControlMtp2IssuedDraftCount];
+        const int played_depth = (mtp2_issued > 0 && mtp2_issued <= maximum) ? mtp2_issued : current;
+        mtp2::MTPPrefixHistogram32B::record(
+            control + kDeviceGenerationControlMtp2PrefixHist0,
+            static_cast<uint32_t>(accepted_prefix));
+        {
+            const int mtp2_idx = resolve_device_generation_mtp2_policy_index(control);
+            const float cost_us = mtp2::lookupGeneratedMTP2TransactionCostUs(
+                mtp2_idx, static_cast<uint32_t>(played_depth));
+            const float ema_eta = mtp2::lookupGeneratedMTP2EmaEta(mtp2_idx);
+            if (cost_us > 0.0f)
+            {
+                float ema_l = mtp2::wordToFloat(control[kDeviceGenerationControlMtp2EmaLBits]);
+                float ema_t = mtp2::wordToFloat(control[kDeviceGenerationControlMtp2EmaTBits]);
+                const float new_lambda = mtp2::updateRenewalRateEMA(
+                    ema_l, ema_t,
+                    static_cast<float>(accepted_prefix + 1),
+                    cost_us, ema_eta);
+                control[kDeviceGenerationControlMtp2EmaLBits] = mtp2::floatToWord(ema_l);
+                control[kDeviceGenerationControlMtp2EmaTBits] = mtp2::floatToWord(ema_t);
+                if (new_lambda > 0.0f)
+                    control[kDeviceGenerationControlMtp2LambdaBits] = mtp2::floatToWord(new_lambda);
+            }
+        }
+        // Reset per-hop transaction state for the upcoming transaction.
+        control[kDeviceGenerationControlMtp2SurvivalBits] = mtp2::floatToWord(1.0f);
+        control[kDeviceGenerationControlMtp2PerHopContinueFlag] = 1;
+        control[kDeviceGenerationControlMtp2IssuedDraftCount] = 0;
+
+        // When per-hop Dynamic MTP 2.0 drove this transaction, record window
+        // stats and keep CurrentDraftDepth at the admitted envelope cap so the
+        // next transaction starts cleanly from hop 0 without legacy heuristics.
+        if (mode == static_cast<int>(DeviceGenerationPolicyMode::Dynamic) &&
+            control[kDeviceGenerationControlMtp2PerHopStopEnabled] != 0 &&
+            mtp2_issued > 0)
+        {
+            ++control[kDeviceGenerationControlDepthWindowVerifierRuns];
+            control[kDeviceGenerationControlDepthWindowAttemptedTokens] += played_depth;
+            control[kDeviceGenerationControlDepthWindowAcceptedTokens] += accepted_prefix;
+            control[kDeviceGenerationControlDepthWindowRejectedTokens] += played_depth - accepted_prefix;
+            control[kDeviceGenerationControlDepthWindowAcceptedPrefixSum] += accepted_prefix;
+            control[kDeviceGenerationControlDepthWindowRollbacks] += rollback ? 1 : 0;
+            control[kDeviceGenerationControlDepthWindowFullAccepts] += (accepted_prefix == played_depth) ? 1 : 0;
+            control[kDeviceGenerationControlDepthWindowZeroAccepts] += (accepted_prefix == 0) ? 1 : 0;
+            ++control[kDeviceGenerationControlDepthEvaluatedWindows];
+            control[kDeviceGenerationControlDepthLastRecommendedDepth] = played_depth;
+            control[kDeviceGenerationControlCurrentDraftDepth] = maximum;
+            control[kDeviceGenerationControlActiveVerifierRowCount] = maximum + 1;
+            return true;
+        }
 
         if (!valid_device_generation_prior_depth_window(current, accepted_prefix, control))
             return fail_device_generation_control(control, DeviceGenerationError::InvalidDepthPolicy);

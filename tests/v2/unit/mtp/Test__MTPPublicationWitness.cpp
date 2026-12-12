@@ -59,7 +59,7 @@ TEST(MTPPublicationWitness, InvalidCountsAndOverflowFailWithoutMutation)
 TEST(MTPPublicationWitness, TraceV3BitsRoundTripWithoutChangingPhysicalExtent)
 {
     EXPECT_EQ(kMTPDepthTransactionTraceVersion,3u);
-    EXPECT_EQ(sizeof(MTPDepthTransactionTraceRecord),12u);EXPECT_EQ(sizeof(MTPDepthTransactionTrace),3520u);
+    EXPECT_EQ(sizeof(MTPDepthTransactionTraceRecord),12u);EXPECT_EQ(sizeof(MTPDepthTransactionTrace),3616u);
     for(int depth=1;depth<=15;++depth) for(bool host:{false,true})
         for(bool incoming:{false,true}) for(bool outgoing:{false,true}) for(bool stop:{false,true})
             for(int y=1;y<=depth+1-static_cast<int>(incoming);++y)

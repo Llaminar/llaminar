@@ -342,6 +342,17 @@ namespace llaminar2
         rejected_depths_.assign(
             static_cast<size_t>(std::max(0, config_.max_depth) + 1),
             uint8_t{0});
+        mtp2_policy_ = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+            config_.backend, config_.model_class, verify_mode_, config_.scope);
+        mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());
+        mtp2_draft_conf_q15_.fill(0u);
+        mtp2_survival_ = 1.0f;
+        mtp2_lambda_ = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
+            ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
+        mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
+            ? mtp2_policy_.prior_tokens : 4.0f;
+        mtp2_ema_t_ = mtp2_ema_l_ / mtp2_lambda_;
+        mtp2_issued_drafts_ = 0;
     }
 
     bool MTPDepthController::depthZeroProbeReady() const
@@ -373,7 +384,44 @@ namespace llaminar2
         last_decision_.new_depth = current_depth_;
         last_decision_.recommended_depth = current_depth_;
         stats_ = {};
+        mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());
+        mtp2_draft_conf_q15_.fill(0u);
+        mtp2_survival_ = 1.0f;
+        mtp2_lambda_ = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
+            ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
+        mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
+            ? mtp2_policy_.prior_tokens : 4.0f;
+        mtp2_ema_t_ = mtp2_ema_l_ / mtp2_lambda_;
+        mtp2_issued_drafts_ = 0;
         std::fill(rejected_depths_.begin(), rejected_depths_.end(), uint8_t{0});
+    }
+
+    void MTPDepthController::beginDraftTransaction() noexcept
+    {
+        mtp2_survival_ = 1.0f;
+        mtp2_issued_drafts_ = 0;
+        mtp2_draft_conf_q15_.fill(0u);
+    }
+
+    bool MTPDepthController::afterDraftHop(int draft_slot, float confidence_q) noexcept
+    {
+        if (draft_slot < 0 || draft_slot >= static_cast<int>(mtp2::kMaxDraftDepth))
+            return false;
+        mtp2_draft_conf_q15_[static_cast<size_t>(draft_slot)] =
+            mtp2::packConfidenceQ15(confidence_q);
+        if (config_.mode != MTPDepthPolicyMode::Dynamic)
+            return true;
+        if (draft_slot == 0)
+            mtp2_survival_ = 1.0f;
+        const uint32_t issued = static_cast<uint32_t>(draft_slot + 1);
+        const uint32_t min_d = static_cast<uint32_t>(std::max(1, config_.min_depth));
+        const uint32_t max_d = static_cast<uint32_t>(std::max(1, config_.max_depth));
+        const float calibrated_p = mtp2_policy_.valid
+            ? mtp2_policy_.pav.lookup(confidence_q)
+            : std::clamp(confidence_q, 0.0f, 1.0f);
+        mtp2_issued_drafts_ = static_cast<int>(issued);
+        return mtp2::afterDraftHop(
+            issued, min_d, max_d, calibrated_p, mtp2_lambda_, mtp2_policy_.cuts, mtp2_survival_);
     }
 
     bool MTPDepthController::depthRejected(int depth) const
@@ -801,6 +849,52 @@ namespace llaminar2
         if (observation.publication && observation.publication->publishedStateTokens() !=
                 static_cast<uint32_t>(accepted_prefix + 1))
             throw std::invalid_argument("MTP verified progress violates its eligible prefix contract");
+
+        // Track 105 & 106 unified update: record 32B prefix histogram & EMA(L)/EMA(T).
+        const int mtp2_played = (mtp2_issued_drafts_ > 0 && mtp2_issued_drafts_ <= config_.max_depth)
+            ? mtp2_issued_drafts_ : effective_depth;
+        mtp2::MTPPrefixHistogram32B::record(
+            mtp2_prefix_hist_.data(), static_cast<uint32_t>(accepted_prefix));
+        if (mtp2_policy_.valid && mtp2_policy_.ledger.valid())
+        {
+            const float cost_us =
+                mtp2_policy_.ledger.transactionTimeUs(static_cast<uint32_t>(mtp2_played));
+            if (cost_us > 0.0f)
+            {
+                const float next_lam = mtp2::updateRenewalRateEMA(
+                    mtp2_ema_l_, mtp2_ema_t_,
+                    static_cast<float>(accepted_prefix + 1),
+                    cost_us, mtp2_policy_.ema_eta);
+                if (next_lam > 0.0f)
+                    mtp2_lambda_ = next_lam;
+            }
+        }
+        const int active_mtp2_issued = mtp2_issued_drafts_;
+        mtp2_survival_ = 1.0f;
+        mtp2_issued_drafts_ = 0;
+
+        if (config_.mode == MTPDepthPolicyMode::Dynamic && active_mtp2_issued > 0 && !cost_profile_.active())
+        {
+            ++window_.verifier_runs;
+            window_.attempted_draft_tokens += static_cast<uint64_t>(mtp2_played);
+            window_.accepted_draft_tokens += static_cast<uint64_t>(accepted_prefix);
+            window_.rejected_draft_tokens += static_cast<uint64_t>(mtp2_played - accepted_prefix);
+            window_.accepted_prefix_sum += static_cast<uint64_t>(accepted_prefix);
+            if (accepted_prefix == 0) ++window_.zero_accepts;
+            if (accepted_prefix == mtp2_played) ++window_.full_accepts;
+            if (observation.rollback) ++window_.rollbacks;
+            ++stats_.windows;
+            decision.evaluated = true;
+            decision.old_depth = current_depth_;
+            decision.new_depth = config_.max_depth;
+            decision.recommended_depth = mtp2_played;
+            decision.changed = decision.new_depth != decision.old_depth;
+            decision.reason = MTPDepthDecisionReason::Hold;
+            decision.window = window_;
+            current_depth_ = config_.max_depth;
+            last_decision_ = decision;
+            return decision;
+        }
 
         const bool utility_pending = cost_profile_.active() &&
             utility_state_.phase == MTPReversibleProposalPhase::ProbePending;

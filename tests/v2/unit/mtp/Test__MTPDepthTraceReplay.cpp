@@ -549,10 +549,10 @@ namespace llaminar2::test::mtp_trace_replay
 TEST(MTPDepthTraceReplay, CodecAdmissionAndExactExtentsRemainTotal)
 {
     static_assert(sizeof(MTPDepthTransactionTraceRecord)==12);
-    static_assert(sizeof(MTPDepthTransactionTrace)==3520);
+    static_assert(sizeof(MTPDepthTransactionTrace)==3616);
     static_assert(sizeof(MTPDiagnosticRecordStorage)==3912);
     static_assert(alignof(MTPDiagnosticRecordStorage)==8);
-    static_assert(kDeviceGenerationControlCount==108);
+    static_assert(kDeviceGenerationControlCount==132);
     MTPDiagnosticRecordStorage destination;EXPECT_EQ(destination.depth_transaction_trace.magic,0u);
     EXPECT_EQ(mtpDepthTransactionTraceBytes(0),0u);
     EXPECT_EQ(mtpDepthTransactionTraceBytes(1),offsetof(MTPDepthTransactionTrace,records)+12);
