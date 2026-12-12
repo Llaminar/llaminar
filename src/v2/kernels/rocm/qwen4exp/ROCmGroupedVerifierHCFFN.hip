@@ -30,6 +30,8 @@ namespace detail
     const void *getHCFFNVerifierKernelShardIQ4NL(int hc_cb, int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
     const void *getHCFFNVerifierM1Q8KernelFast() noexcept;
+    const void *getHCFFNVerifierM1TP4FP16RouterQ8KernelFast() noexcept;
+    const void *getHCFFNVerifierM1TP4FP32RouterQ8KernelFast() noexcept;
     const void *getHCFFNVerifierM1Q4KernelFast() noexcept;
     const void *getHCFFNVerifierKernelShardGen() noexcept;
 } // namespace detail
@@ -110,6 +112,17 @@ namespace
             inv.shared_gate.k_partitions == 16 && inv.shared_up.k_partitions == 16 &&
             inv.shared_down.k_partitions >= 1 && inv.shared_down.k_partitions <= 16)
         {
+            if (r_gu == 19 && r_dn == 19 &&
+                inv.routed_intermediate == 160 && inv.shared_intermediate == 160 &&
+                (inv.router_weights.encoding == WeightEncoding::FP16 ||
+                 inv.router_weights.encoding == WeightEncoding::FP32) &&
+                (inv.routed_down_k_partitions == 1 || inv.routed_down_k_partitions >= 5) &&
+                (inv.shared_down.k_partitions == 1 || inv.shared_down.k_partitions >= 5))
+            {
+                return (inv.router_weights.encoding == WeightEncoding::FP16)
+                           ? detail::getHCFFNVerifierM1TP4FP16RouterQ8KernelFast()
+                           : detail::getHCFFNVerifierM1TP4FP32RouterQ8KernelFast();
+            }
             return (r_gu == 0) ? detail::getHCFFNVerifierM1Q4KernelFast()
                                : detail::getHCFFNVerifierM1Q8KernelFast();
         }

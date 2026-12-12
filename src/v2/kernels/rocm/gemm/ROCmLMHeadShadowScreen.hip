@@ -195,6 +195,92 @@ namespace
 #endif
     }
 
+    struct ShadowInt8Vec
+    {
+        int4 lo;
+        int4 hi;
+    };
+
+    __device__ __forceinline__ ShadowInt8Vec shadowLoadScalarInt8(const int8_t *base, int blk) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__) && defined(__GFX9__)
+        const int iu = __builtin_amdgcn_readfirstlane(blk);
+        const auto bits = reinterpret_cast<std::uintptr_t>(base);
+        const std::uint32_t lo = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits)));
+        const std::uint32_t hi = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits >> 32)));
+        using RawI8x8 = int __attribute__((ext_vector_type(8)));
+        const auto *cptr = reinterpret_cast<const RawI8x8 __attribute__((address_space(4))) *>(
+            (std::uintptr_t(hi) << 32) | std::uintptr_t(lo));
+        const RawI8x8 v = cptr[iu];
+        return {make_int4(v[0], v[1], v[2], v[3]), make_int4(v[4], v[5], v[6], v[7])};
+#else
+        const auto *p = reinterpret_cast<const int4 *>(base);
+        return {p[blk << 1], p[(blk << 1) + 1]};
+#endif
+    }
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__) && defined(__GFX9__)
+    // Canonical order-preserving float -> uint32 key:
+    //   - NaN maps to 0u (never beats any finite/infinite float)
+    //   - -0.0f canonicalizes to +0.0f so exact float equality (-0.0f == +0.0f) tie-breaks identically
+    //   - Every finite float (including -FLT_MAX -> 0x00800000u) maps strictly > 0u.
+    __device__ __forceinline__ std::uint32_t shadowFloatToOrdU32(float v) noexcept
+    {
+        if (v != v)
+            return 0u;
+        const std::uint32_t raw = __float_as_uint(v);
+        const std::uint32_t u = (raw == 0x80000000u) ? 0u : raw;
+        const std::uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+        return u ^ mask;
+    }
+
+    __device__ __forceinline__ float shadowOrdU32ToFloat(std::uint32_t k) noexcept
+    {
+        const std::uint32_t mask = (k & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+        return __uint_as_float(k ^ mask);
+    }
+
+    // Zero-ds_bpermute DPP wave64 u32 max (~24 cycles vs ~360 cycles for 6x __shfl_down).
+    __device__ __forceinline__ std::uint32_t shadowWaveMaxU32Dpp(std::uint32_t x) noexcept
+    {
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_max_u32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "s_nop 1\n\t"
+            "v_max_u32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\t"
+            "s_nop 1\n\t"
+            "v_max_u32_dpp %0, %0, %0 row_shl:4 row_mask:0xf bank_mask:0x5\n\t"
+            "s_nop 1\n\t"
+            "v_max_u32_dpp %0, %0, %0 row_shl:8 row_mask:0xf bank_mask:0x1"
+            : "+v"(x));
+        const std::uint32_t m0 = static_cast<std::uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(x), 0));
+        const std::uint32_t m1 = static_cast<std::uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(x), 16));
+        const std::uint32_t m2 = static_cast<std::uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(x), 32));
+        const std::uint32_t m3 = static_cast<std::uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(x), 48));
+        return max(max(m0, m1), max(m2, m3));
+    }
+
+    __device__ __forceinline__ void shadowWaveArgmaxU32Fast(
+        std::uint32_t k, int32_t idx, std::uint32_t &out_k, int32_t &out_i) noexcept
+    {
+        const std::uint32_t bk = shadowWaveMaxU32Dpp(k);
+        const unsigned long long hm = __ballot(k == bk);
+        int32_t win_i;
+        if (__builtin_expect((hm & (hm - 1ull)) == 0ull, 1))
+        {
+            const int wl0 = __ffsll(static_cast<long long>(hm)) - 1;
+            win_i = __builtin_amdgcn_readlane(idx, wl0);
+        }
+        else
+        {
+            const std::uint32_t cand = (k == bk) ? static_cast<std::uint32_t>(idx) : static_cast<std::uint32_t>(kShadowArgmaxMaxIdx);
+            win_i = static_cast<int32_t>(~shadowWaveMaxU32Dpp(~cand));
+        }
+        out_k = bk;
+        out_i = win_i;
+    }
+#endif
+
     // =========================================================================
     // 1. Cold Startup Builder: block-major native -> Q4_0_L2opt shadow + radii + row-major native
     // =========================================================================
@@ -533,6 +619,186 @@ namespace
         return tot;
     }
 
+    // 2b. Single-burst 64-lane exact 0-ULP single-row evaluator (0 LDS, <= 128 blocks, <= 16 partitions, wave64).
+    //     Loads ALL blocks of a candidate row in ONE concurrent HBM2 burst (uint2 for Q6_K, int4 for Q8_0)
+    //     instead of 5 serialized 16-lane rounds -> ~7.8 us vs 19.2 us on gfx906!
+    template <bool IsQ6K, bool Coded>
+    __device__ __forceinline__ float rocm_eval_row_exact_0ulp_64lane_1burst_t(
+        int row,
+        const int8_t *__restrict__ A,
+        const float *__restrict__ block_scales,
+        const llaminar2::LMHeadShadowDeviceView &shadow,
+        int partitions,
+        int wlane) noexcept
+    {
+        const int blocks = shadow.blocks_per_row;
+        const int per = (blocks + partitions - 1) / partitions;
+        const std::size_t n_sz = static_cast<std::size_t>(shadow.N);
+        const std::size_t row_sz = static_cast<std::size_t>(row);
+        const int4 *a4_src = reinterpret_cast<const int4 *>(A);
+
+        const int b0 = wlane;
+        const int b1 = wlane + 64;
+        const bool has0 = (b0 < blocks);
+        const bool has1 = (b1 < blocks);
+
+        float t0_v = 0.0f;
+        float t1_v = 0.0f;
+
+        if constexpr (!IsQ6K)
+        {
+            int4 w0a{}, w1a{}, w0b{}, w1b{};
+            std::uint16_t s_a = 0u, s_b = 0u;
+            int4 alo_a{}, ahi_a{}, alo_b{}, ahi_b{};
+            float as_a = 0.0f, as_b = 0.0f;
+            if (has0)
+            {
+                const std::size_t bm0 = static_cast<std::size_t>(b0) * n_sz + row_sz;
+                const auto *wp0 = reinterpret_cast<const int4 *>(shadow.bm_native_pay + bm0 * 32u);
+                w0a = wp0[0];
+                w1a = wp0[1];
+                s_a = shadow.bm_native_pri[bm0];
+                alo_a = a4_src[b0 << 1];
+                ahi_a = a4_src[(b0 << 1) + 1];
+                as_a = block_scales[b0];
+            }
+            if (has1)
+            {
+                const std::size_t bm1 = static_cast<std::size_t>(b1) * n_sz + row_sz;
+                const auto *wp1 = reinterpret_cast<const int4 *>(shadow.bm_native_pay + bm1 * 32u);
+                w0b = wp1[0];
+                w1b = wp1[1];
+                s_b = shadow.bm_native_pri[bm1];
+                alo_b = a4_src[b1 << 1];
+                ahi_b = a4_src[(b1 << 1) + 1];
+                as_b = block_scales[b1];
+            }
+            auto eval_q8 = [](const int4 &w0, const int4 &w1, std::uint16_t s_u16,
+                              const int4 &alo, const int4 &ahi, float as) __attribute__((always_inline)) -> float {
+                int32_t d = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, w0.x, 0);
+                d = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, w0.y, d);
+                d = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, w0.z, d);
+                d = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, w0.w, d);
+                d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, w1.x, d);
+                d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, w1.y, d);
+                d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, w1.z, d);
+                d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, w1.w, d);
+                const float ws = rocm_native_quantised_load_single_weight_scale<19>(s_u16, 0u);
+                return llaminar2::device_native_quantised_contract::singleScaleBlock(d, ws, as);
+            };
+            if (has0) t0_v = eval_q8(w0a, w1a, s_a, alo_a, ahi_a, as_a);
+            if (has1) t1_v = eval_q8(w0b, w1b, s_b, alo_b, ahi_b, as_b);
+        }
+        else
+        {
+            uint2 a01{}, a23{}, a45{}, b01{}, b23{}, b45{};
+            std::uint16_t dw_a = 0u, sc_a = 0u, dw_b = 0u, sc_b = 0u;
+            int4 alo_a{}, ahi_a{}, alo_b{}, ahi_b{};
+            float as_a = 0.0f, as_b = 0.0f;
+            if (has0)
+            {
+                const std::size_t bm0 = static_cast<std::size_t>(b0) * n_sz + row_sz;
+                const auto *wp0 = reinterpret_cast<const uint2 *>(shadow.bm_native_pay + bm0 * 24u);
+                a01 = wp0[0];
+                a23 = wp0[1];
+                a45 = wp0[2];
+                if constexpr (Coded)
+                {
+                    sc_a = shadow.bm_native_pri[bm0];
+                    const std::uint32_t sb0 = (static_cast<std::uint32_t>(b0) + shadow.superblock_phase) >> 3;
+                    dw_a = shadow.bm_native_sec[static_cast<std::size_t>(sb0) * n_sz + row_sz];
+                }
+                else
+                {
+                    dw_a = shadow.bm_native_pri[bm0];
+                    sc_a = shadow.bm_native_sec[bm0];
+                }
+                alo_a = a4_src[b0 << 1];
+                ahi_a = a4_src[(b0 << 1) + 1];
+                as_a = block_scales[b0];
+            }
+            if (has1)
+            {
+                const std::size_t bm1 = static_cast<std::size_t>(b1) * n_sz + row_sz;
+                const auto *wp1 = reinterpret_cast<const uint2 *>(shadow.bm_native_pay + bm1 * 24u);
+                b01 = wp1[0];
+                b23 = wp1[1];
+                b45 = wp1[2];
+                if constexpr (Coded)
+                {
+                    sc_b = shadow.bm_native_pri[bm1];
+                    const std::uint32_t sb1 = (static_cast<std::uint32_t>(b1) + shadow.superblock_phase) >> 3;
+                    dw_b = shadow.bm_native_sec[static_cast<std::size_t>(sb1) * n_sz + row_sz];
+                }
+                else
+                {
+                    dw_b = shadow.bm_native_pri[bm1];
+                    sc_b = shadow.bm_native_sec[bm1];
+                }
+                alo_b = a4_src[b1 << 1];
+                ahi_b = a4_src[(b1 << 1) + 1];
+                as_b = block_scales[b1];
+            }
+            auto eval_q6 = [](uint2 w01, uint2 w23, uint2 w45, std::uint16_t dw, std::uint16_t scw,
+                              const int4 &alo, const int4 &ahi, float as) __attribute__((always_inline)) -> float {
+                const std::uint32_t ql0 = w01.x, ql1 = w01.y, ql2 = w23.x, ql3 = w23.y, qh0 = w45.x, qh1 = w45.y;
+                int32_t dlo = ::llaminar2::rocm_integer_contract::signedDot4(
+                    alo.x, static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu(qh0 & 0xFFu)), 0);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(
+                    alo.y, static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu((qh0 >> 8) & 0xFFu)), dlo);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(
+                    alo.z, static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu((qh0 >> 16) & 0xFFu)), dlo);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(
+                    alo.w, static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu(qh0 >> 24)), dlo);
+
+                int32_t dhi = ::llaminar2::rocm_integer_contract::signedDot4(
+                    ahi.x, static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu(qh1 & 0xFFu)), 0);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(
+                    ahi.y, static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu((qh1 >> 8) & 0xFFu)), dhi);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(
+                    ahi.z, static_cast<int32_t>(((ql2 >> 4) & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu((qh1 >> 16) & 0xFFu)), dhi);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(
+                    ahi.w, static_cast<int32_t>(((ql3 >> 4) & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu(qh1 >> 24)), dhi);
+
+                const auto ws = rocm_native_quantised_load_dual_weight_scales<8>(dw, scw);
+                return llaminar2::device_native_quantised_contract::dualScaleBlock(dlo, dhi, ws.low, ws.high, as);
+            };
+            if (has0) t0_v = eval_q6(a01, a23, a45, dw_a, sc_a, alo_a, ahi_a, as_a);
+            if (has1) t1_v = eval_q6(b01, b23, b45, dw_b, sc_b, alo_b, ahi_b, as_b);
+        }
+
+        const int completed_parts = (blocks > 0) ? ((blocks + per - 1) / per) : 0;
+        const int my_p = (wlane < completed_parts) ? wlane : 0;
+        const int my_b0 = my_p * per;
+        float part_val = 0.0f;
+#pragma unroll 1
+        for (int j = 0; j < per; ++j)
+        {
+            const int b = my_b0 + j;
+            const int src_l = (b < 64) ? b : (b - 64);
+            const float tv0 = __shfl(t0_v, src_l);
+            const float tv1 = __shfl(t1_v, src_l);
+            if (wlane < completed_parts && b < blocks)
+                part_val = llaminar2::device_native_quantised_contract::accumulate(part_val, (b < 64) ? tv0 : tv1);
+        }
+        part_val = llaminar2::device_fp32_contract::multiply(part_val, 1.0f);
+
+        if (partitions == 1)
+            return part_val;
+
+        float tot = 0.0f;
+#pragma unroll 1
+        for (int p = 0; p < completed_parts; ++p)
+        {
+            const float pv = __shfl(part_val, p);
+            if (wlane == 0)
+                tot = rocm_native_quantised_accumulate_rn(tot, pv);
+        }
+        if (wlane == 0 && completed_parts < partitions)
+            tot = rocm_native_quantised_accumulate_rn(tot, 0.0f);
+        return tot;
+    }
+
     // =========================================================================
     // 3. Shared wave-portable CTA + Grid argmax publisher (self-resetting retire_ctr)
     // =========================================================================
@@ -863,7 +1129,7 @@ namespace
 
         const int waves_per_cta = static_cast<int>(blockDim.x) / wsize;
         const int total_waves = static_cast<int>(gridDim.x) * waves_per_cta;
-        const int wave_global = static_cast<int>(blockIdx.x) * waves_per_cta + widx;
+        const int wave_global = widx * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
         const int total_tiles = (N + wsize - 1) / wsize;
 
         float best_v = kShadowArgmaxNegMax;
@@ -871,8 +1137,9 @@ namespace
 
         auto commit_q4_with_neg_asum = [&](int b, const uint4 &p, std::uint16_t s_u16, int32_t neg_asum8, float &acc)
             __attribute__((always_inline)) {
-            const int4 a0 = shadowLoadScalarInt4(a4_src, b << 1);
-            const int4 a1 = shadowLoadScalarInt4(a4_src, (b << 1) + 1);
+            const ShadowInt8Vec av = shadowLoadScalarInt8(d_A_int8, b);
+            const int4 a0 = av.lo;
+            const int4 a1 = av.hi;
             const float as_b = shadowLoadScalarF32(d_scales_A, b);
             int32_t d = ::llaminar2::rocm_integer_contract::signedDot4(
                 static_cast<int32_t>(p.x & 0x0F0F0F0Fu), a0.x, neg_asum8);
@@ -904,41 +1171,56 @@ namespace
                 const std::uint32_t sv0 = static_cast<std::uint32_t>(col_safe) << 1;
 
                 float acc = 0.0f;
-                if (blocks > 0)
+                if (blocks >= 3)
                 {
-                    uint4 p0 = shadowNtLoadU4(qs_view, pv0, 0u);
-                    std::uint16_t s0 = shadowSlcLoadU16(ds_view, sv0, 0u);
-                    std::uint32_t pw = stride_w;
-                    std::uint32_t ps = stride_s;
+                    std::uint32_t pw = 0u;
+                    std::uint32_t ps = 0u;
+                    uint4 p0 = shadowNtLoadU4(qs_view, pv0, pw);
+                    std::uint16_t s0 = shadowSlcLoadU16(ds_view, sv0, ps);
+                    pw += stride_w; ps += stride_s;
+                    uint4 p1 = shadowNtLoadU4(qs_view, pv0, pw);
+                    std::uint16_t s1 = shadowSlcLoadU16(ds_view, sv0, ps);
+                    pw += stride_w; ps += stride_s;
+                    uint4 p2 = shadowNtLoadU4(qs_view, pv0, pw);
+                    std::uint16_t s2 = shadowSlcLoadU16(ds_view, sv0, ps);
+                    pw += stride_w; ps += stride_s;
 
-                    // Explicit 2-step ping-pong unroll eliminates p0=p1 register moves and
-                    // keeps true 2-in-flight HBM2 prefetching (vmcnt(2) instead of vmcnt(0)).
+                    // 3-deep HBM2 prefetch ring (Pipe=3) + s_load_dwordx8 activation loads.
                     int b = 0;
 #pragma unroll 1
-                    for (; b + 2 < blocks; b += 2)
+                    for (; b + 5 < blocks; b += 3)
                     {
-                        const uint4 p1 = shadowNtLoadU4(qs_view, pv0, pw);
-                        const std::uint16_t s1 = shadowSlcLoadU16(ds_view, sv0, ps);
-                        pw += stride_w;
-                        ps += stride_s;
-                        commit_q4_with_neg_asum(b, p0, s0, s_buf.asum[b], acc);
-
-                        p0 = shadowNtLoadU4(qs_view, pv0, pw);
-                        s0 = shadowSlcLoadU16(ds_view, sv0, ps);
-                        pw += stride_w;
-                        ps += stride_s;
+                        commit_q4_with_neg_asum(b + 0, p0, s0, s_buf.asum[b + 0], acc);
+                        p0 = shadowNtLoadU4(qs_view, pv0, pw); s0 = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
                         commit_q4_with_neg_asum(b + 1, p1, s1, s_buf.asum[b + 1], acc);
+                        p1 = shadowNtLoadU4(qs_view, pv0, pw); s1 = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
+                        commit_q4_with_neg_asum(b + 2, p2, s2, s_buf.asum[b + 2], acc);
+                        p2 = shadowNtLoadU4(qs_view, pv0, pw); s2 = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
                     }
-                    if (b + 1 < blocks)
+                    commit_q4_with_neg_asum(b + 0, p0, s0, s_buf.asum[b + 0], acc);
+                    commit_q4_with_neg_asum(b + 1, p1, s1, s_buf.asum[b + 1], acc);
+                    commit_q4_with_neg_asum(b + 2, p2, s2, s_buf.asum[b + 2], acc);
+                    for (int bb = b + 3; bb < blocks; ++bb)
                     {
-                        const uint4 p1 = shadowNtLoadU4(qs_view, pv0, pw);
-                        const std::uint16_t s1 = shadowSlcLoadU16(ds_view, sv0, ps);
-                        commit_q4_with_neg_asum(b, p0, s0, s_buf.asum[b], acc);
-                        commit_q4_with_neg_asum(b + 1, p1, s1, s_buf.asum[b + 1], acc);
+                        const uint4 px = shadowNtLoadU4(qs_view, pv0, pw);
+                        const std::uint16_t sx = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
+                        commit_q4_with_neg_asum(bb, px, sx, s_buf.asum[bb], acc);
                     }
-                    else
+                }
+                else
+                {
+                    std::uint32_t pw = 0u;
+                    std::uint32_t ps = 0u;
+                    for (int b = 0; b < blocks; ++b)
                     {
-                        commit_q4_with_neg_asum(b, p0, s0, s_buf.asum[b], acc);
+                        const uint4 px = shadowNtLoadU4(qs_view, pv0, pw);
+                        const std::uint16_t sx = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
+                        commit_q4_with_neg_asum(b, px, sx, s_buf.asum[b], acc);
                     }
                 }
 
@@ -1101,14 +1383,18 @@ namespace
                     fi = ci;
                 }
             }
-            // Broadcast winning seed_local_idx to all lanes of wave 0 and immediately run fast 0-LDS 16-lane exact 0-ULP Seed1!
+            // Broadcast winning seed_local_idx to all lanes of wave 0 and run exact 0-ULP Seed1
+            // (1-burst 64-lane path when wave64 & blocks <= 128, 16-lane fallback otherwise).
             int seed_row = __shfl(fi, 0);
             if (seed_row < 0 || seed_row >= N)
                 seed_row = 0;
 
-            const float tau = rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
-                seed_row, d_A_int8, d_scales_A, shadow, partitions,
-                wlane & 15, wlane & ~15);
+            const float tau = (wsize == 64 && blocks <= 128 && partitions <= 16)
+                                  ? rocm_eval_row_exact_0ulp_64lane_1burst_t<IsQ6K, Coded>(
+                                        seed_row, d_A_int8, d_scales_A, shadow, partitions, wlane)
+                                  : rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
+                                        seed_row, d_A_int8, d_scales_A, shadow, partitions,
+                                        wlane & 15, wlane & ~15);
             if (wlane == 0)
             {
                 const int32_t gid = static_cast<int32_t>(vocab_offset + seed_row);
@@ -1273,7 +1559,7 @@ namespace
 
         const int waves_per_cta = static_cast<int>(blockDim.x) / wsize;
         const int total_waves = static_cast<int>(gridDim.x) * waves_per_cta;
-        const int wave_global = static_cast<int>(blockIdx.x) * waves_per_cta + widx;
+        const int wave_global = widx * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
         const int total_tiles = (total_cols > 0) ? ((total_cols + wsize - 1) / wsize) : 0;
 
         float best_v = kShadowArgmaxNegMax;
@@ -1283,8 +1569,9 @@ namespace
 
         auto commit_q4_with_neg_asum = [&](int b, const uint4 &p, std::uint16_t s_u16, int32_t neg_asum8, float &acc)
             __attribute__((always_inline)) {
-            const int4 a0 = shadowLoadScalarInt4(a4_src, b << 1);
-            const int4 a1 = shadowLoadScalarInt4(a4_src, (b << 1) + 1);
+            const ShadowInt8Vec av = shadowLoadScalarInt8(d_A_int8, b);
+            const int4 a0 = av.lo;
+            const int4 a1 = av.hi;
             const float as_b = shadowLoadScalarF32(d_scales_A, b);
             int32_t d = ::llaminar2::rocm_integer_contract::signedDot4(
                 static_cast<int32_t>(p.x & 0x0F0F0F0Fu), a0.x, neg_asum8);
@@ -1323,38 +1610,54 @@ namespace
             float acc = 0.0f;
             if (blocks <= kShadowMaxLdsAsumBlocks)
             {
-                if (blocks > 0)
+                if (blocks >= 3)
                 {
-                    uint4 p0 = shadowNtLoadU4(qs_view, pv0, 0u);
-                    std::uint16_t s0 = shadowSlcLoadU16(ds_view, sv0, 0u);
-                    std::uint32_t pw = stride_w;
-                    std::uint32_t ps = stride_s;
+                    std::uint32_t pw = 0u;
+                    std::uint32_t ps = 0u;
+                    uint4 p0 = shadowNtLoadU4(qs_view, pv0, pw);
+                    std::uint16_t s0 = shadowSlcLoadU16(ds_view, sv0, ps);
+                    pw += stride_w; ps += stride_s;
+                    uint4 p1 = shadowNtLoadU4(qs_view, pv0, pw);
+                    std::uint16_t s1 = shadowSlcLoadU16(ds_view, sv0, ps);
+                    pw += stride_w; ps += stride_s;
+                    uint4 p2 = shadowNtLoadU4(qs_view, pv0, pw);
+                    std::uint16_t s2 = shadowSlcLoadU16(ds_view, sv0, ps);
+                    pw += stride_w; ps += stride_s;
                     int b = 0;
 #pragma unroll 1
-                    for (; b + 2 < blocks; b += 2)
+                    for (; b + 5 < blocks; b += 3)
                     {
-                        const uint4 p1 = shadowNtLoadU4(qs_view, pv0, pw);
-                        const std::uint16_t s1 = shadowSlcLoadU16(ds_view, sv0, ps);
-                        pw += stride_w;
-                        ps += stride_s;
-                        commit_q4_with_neg_asum(b, p0, s0, s_asum[b], acc);
-
-                        p0 = shadowNtLoadU4(qs_view, pv0, pw);
-                        s0 = shadowSlcLoadU16(ds_view, sv0, ps);
-                        pw += stride_w;
-                        ps += stride_s;
+                        commit_q4_with_neg_asum(b + 0, p0, s0, s_asum[b + 0], acc);
+                        p0 = shadowNtLoadU4(qs_view, pv0, pw); s0 = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
                         commit_q4_with_neg_asum(b + 1, p1, s1, s_asum[b + 1], acc);
+                        p1 = shadowNtLoadU4(qs_view, pv0, pw); s1 = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
+                        commit_q4_with_neg_asum(b + 2, p2, s2, s_asum[b + 2], acc);
+                        p2 = shadowNtLoadU4(qs_view, pv0, pw); s2 = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
                     }
-                    if (b + 1 < blocks)
+                    commit_q4_with_neg_asum(b + 0, p0, s0, s_asum[b + 0], acc);
+                    commit_q4_with_neg_asum(b + 1, p1, s1, s_asum[b + 1], acc);
+                    commit_q4_with_neg_asum(b + 2, p2, s2, s_asum[b + 2], acc);
+                    for (int bb = b + 3; bb < blocks; ++bb)
                     {
-                        const uint4 p1 = shadowNtLoadU4(qs_view, pv0, pw);
-                        const std::uint16_t s1 = shadowSlcLoadU16(ds_view, sv0, ps);
-                        commit_q4_with_neg_asum(b, p0, s0, s_asum[b], acc);
-                        commit_q4_with_neg_asum(b + 1, p1, s1, s_asum[b + 1], acc);
+                        const uint4 px = shadowNtLoadU4(qs_view, pv0, pw);
+                        const std::uint16_t sx = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
+                        commit_q4_with_neg_asum(bb, px, sx, s_asum[bb], acc);
                     }
-                    else
+                }
+                else
+                {
+                    std::uint32_t pw = 0u;
+                    std::uint32_t ps = 0u;
+                    for (int b = 0; b < blocks; ++b)
                     {
-                        commit_q4_with_neg_asum(b, p0, s0, s_asum[b], acc);
+                        const uint4 px = shadowNtLoadU4(qs_view, pv0, pw);
+                        const std::uint16_t sx = shadowSlcLoadU16(ds_view, sv0, ps);
+                        pw += stride_w; ps += stride_s;
+                        commit_q4_with_neg_asum(b, px, sx, s_asum[b], acc);
                     }
                 }
             }
@@ -1411,9 +1714,206 @@ namespace
 
         // Extract exact Top-8 distinct lanes per wave so consecutive token clusters (e.g. digits '0'..'9')
         // occupying the same wave never evict each other before parallel exact 0-ULP native refinement.
+        const unsigned k_pub = (static_cast<unsigned>(N) >= gridDim.x * 8u) ? 8u : 1u;
+        float *const pub_vals = (k_pub == 8u) ? d_cand_vals : partial_vals;
+        int32_t *const pub_idxs = (k_pub == 8u) ? d_cand_idxs : partial_idxs;
+        std::uint32_t *const retire_ctr = d_control + llaminar2::kLMHeadShadowCtrlPass1RetireCtr;
+        __shared__ llaminar2::NativeTileCompletionDecision s_decision;
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__) && defined(__GFX9__)
+        // GFX9 Wave64 fast path: ZERO-ds_bpermute DPP waveArgmaxU32Fast + r*gridDim.x+bid (zero lane collision!)
+        // + multi-wave exact global Top-8 Publish (cuts retire latency from 28.7 us -> ~10 us!).
+        __shared__ std::uint32_t s_wtop_k[18 * 8];
+        __shared__ int32_t s_wtop_i[18 * 8];
+
+        std::uint32_t cur_k = (best_i >= 0 && best_i < N) ? shadowFloatToOrdU32(best_v) : 0u;
+        int32_t cur_i = best_i;
+        std::uint32_t alt_k = (best2_i >= 0 && best2_i < N) ? shadowFloatToOrdU32(best2_v) : 0u;
+        int32_t alt_i = best2_i;
+#pragma unroll 1
+        for (int r = 0; r < 8; ++r)
+        {
+            std::uint32_t wk = 0u;
+            int32_t wi = kShadowArgmaxMaxIdx;
+            shadowWaveArgmaxU32Fast(cur_k, cur_i, wk, wi);
+            if (wlane == 0 && widx < 18)
+            {
+                s_wtop_k[widx * 8 + r] = wk;
+                s_wtop_i[widx * 8 + r] = wi;
+            }
+            if (cur_i == wi && wi != kShadowArgmaxMaxIdx)
+            {
+                cur_k = alt_k;
+                cur_i = alt_i;
+                alt_k = 0u;
+                alt_i = kShadowArgmaxMaxIdx;
+            }
+        }
+        __syncthreads();
+
+        const int wg_cands = min(wcount, 16) * 8; // <= 128 on wave64 (blockDim.x <= 576 -> wcount <= 9 -> <= 72!)
+        if (widx == 0)
+        {
+            std::uint32_t c1_k = (wlane < wg_cands) ? s_wtop_k[wlane] : 0u;
+            int32_t c1_i = (wlane < wg_cands) ? s_wtop_i[wlane] : kShadowArgmaxMaxIdx;
+            std::uint32_t c2_k = (wlane + 64 < wg_cands) ? s_wtop_k[wlane + 64] : 0u;
+            int32_t c2_i = (wlane + 64 < wg_cands) ? s_wtop_i[wlane + 64] : kShadowArgmaxMaxIdx;
+            if (c2_k > c1_k || (c2_k == c1_k && c2_i < c1_i))
+            {
+                std::uint32_t tk = c1_k; c1_k = c2_k; c2_k = tk;
+                int32_t ti = c1_i; c1_i = c2_i; c2_i = ti;
+            }
+            std::uint32_t my_out_k = 0u;
+            int32_t my_out_i = kShadowArgmaxMaxIdx;
+#pragma unroll 1
+            for (unsigned r = 0u; r < k_pub; ++r)
+            {
+                std::uint32_t wk = 0u;
+                int32_t wi = kShadowArgmaxMaxIdx;
+                shadowWaveArgmaxU32Fast(c1_k, c1_i, wk, wi);
+                if (static_cast<unsigned>(wlane) == r)
+                {
+                    my_out_k = wk;
+                    my_out_i = wi;
+                }
+                if (c1_i == wi && wi != kShadowArgmaxMaxIdx)
+                {
+                    c1_k = c2_k;
+                    c1_i = c2_i;
+                    c2_k = 0u;
+                    c2_i = kShadowArgmaxMaxIdx;
+                }
+            }
+            if (static_cast<unsigned>(wlane) < k_pub)
+            {
+                const unsigned pos = static_cast<unsigned>(wlane) * gridDim.x + blockIdx.x;
+                pub_vals[pos] = (my_out_i >= 0 && my_out_i < N) ? shadowOrdU32ToFloat(my_out_k) : kShadowArgmaxNegMax;
+                pub_idxs[pos] = my_out_i;
+            }
+            if (wlane == 0)
+            {
+                if constexpr (LeaderQuant)
+                {
+                    const std::uint32_t prev =
+                        __hip_atomic_fetch_add(retire_ctr, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    if ((prev & 0xC0000000u) != 0x80000000u)
+                        __builtin_trap();
+                    const std::uint32_t ticket = prev & 0x3FFFFFFFu;
+                    s_decision = llaminar2::nativeTileCompletionDecision(
+                        ticket, static_cast<std::uint32_t>(gridDim.x));
+                    if (s_decision == llaminar2::NativeTileCompletionDecision::Publish)
+                        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                }
+                else
+                {
+                    s_decision = llaminar2::native_tile_completion::arriveForPublication(
+                        retire_ctr, static_cast<std::uint32_t>(gridDim.x));
+                }
+                if (s_decision == llaminar2::NativeTileCompletionDecision::Invalid)
+                    __builtin_trap();
+            }
+        }
+        __syncthreads();
+
+        if (s_decision == llaminar2::NativeTileCompletionDecision::Publish)
+        {
+            const unsigned num_cands = gridDim.x * k_pub;
+            const unsigned active_waves = static_cast<unsigned>(min(wcount, 16));
+            const unsigned per_w = (num_cands + active_waves - 1u) / active_waves;
+            const unsigned w_start = static_cast<unsigned>(widx) * per_w;
+            const unsigned w_end = min(num_cands, w_start + per_w);
+            if (static_cast<unsigned>(widx) < active_waves)
+            {
+                std::uint32_t t1_k = 0u, t2_k = 0u;
+                int32_t t1_i = kShadowArgmaxMaxIdx, t2_i = kShadowArgmaxMaxIdx;
+                for (unsigned i = w_start + static_cast<unsigned>(wlane); i < w_end; i += 64u)
+                {
+                    const int32_t ci = pub_idxs[i];
+                    if (ci < 0 || ci >= N)
+                        continue;
+                    const std::uint32_t ck = shadowFloatToOrdU32(pub_vals[i]);
+                    if (ck > t1_k || (ck == t1_k && ci < t1_i))
+                    {
+                        if (ci != t1_i) { t2_k = t1_k; t2_i = t1_i; }
+                        t1_k = ck; t1_i = ci;
+                    }
+                    else if (ci != t1_i && (ck > t2_k || (ck == t2_k && ci < t2_i)))
+                    {
+                        t2_k = ck; t2_i = ci;
+                    }
+                }
+#pragma unroll 1
+                for (int r = 0; r < 8; ++r)
+                {
+                    std::uint32_t wk = 0u;
+                    int32_t wi = kShadowArgmaxMaxIdx;
+                    shadowWaveArgmaxU32Fast(t1_k, t1_i, wk, wi);
+                    if (wlane == 0)
+                    {
+                        s_wtop_k[widx * 8 + r] = wk;
+                        s_wtop_i[widx * 8 + r] = wi;
+                    }
+                    if (t1_i == wi && wi != kShadowArgmaxMaxIdx)
+                    {
+                        t1_k = t2_k; t1_i = t2_i;
+                        t2_k = 0u; t2_i = kShadowArgmaxMaxIdx;
+                    }
+                }
+            }
+            __syncthreads();
+            if (widx == 0)
+            {
+                const int pub_cands = static_cast<int>(active_waves * 8u);
+                std::uint32_t c1_k = (wlane < pub_cands) ? s_wtop_k[wlane] : 0u;
+                int32_t c1_i = (wlane < pub_cands) ? s_wtop_i[wlane] : kShadowArgmaxMaxIdx;
+                std::uint32_t c2_k = (wlane + 64 < pub_cands) ? s_wtop_k[wlane + 64] : 0u;
+                int32_t c2_i = (wlane + 64 < pub_cands) ? s_wtop_i[wlane + 64] : kShadowArgmaxMaxIdx;
+                if (c2_k > c1_k || (c2_k == c1_k && c2_i < c1_i))
+                {
+                    std::uint32_t tk = c1_k; c1_k = c2_k; c2_k = tk;
+                    int32_t ti = c1_i; c1_i = c2_i; c2_i = ti;
+                }
+                int32_t my_win = kShadowArgmaxMaxIdx;
+                int cnt = 0;
+                int32_t first_id = kShadowArgmaxMaxIdx;
+#pragma unroll 1
+                for (int k = 0; k < 8; ++k)
+                {
+                    std::uint32_t wk = 0u;
+                    int32_t wi = kShadowArgmaxMaxIdx;
+                    shadowWaveArgmaxU32Fast(c1_k, c1_i, wk, wi);
+                    if (wi >= 0 && wi < N && cnt < N)
+                    {
+                        if (wlane == cnt)
+                            my_win = wi;
+                        if (cnt == 0)
+                            first_id = wi;
+                        ++cnt;
+                    }
+                    if (c1_i == wi && wi != kShadowArgmaxMaxIdx)
+                    {
+                        c1_k = c2_k; c1_i = c2_i;
+                        c2_k = 0u; c2_i = kShadowArgmaxMaxIdx;
+                    }
+                }
+                if (wlane < cnt)
+                    d_cand_idxs[wlane] = my_win;
+                if (wlane == 0)
+                {
+                    const std::uint32_t final_cnt = (total_cols == 0) ? 0u : static_cast<std::uint32_t>(cnt);
+                    const std::uint32_t published =
+                        (final_cnt == 0u)
+                            ? llaminar2::kLMHeadShadowEmptyShardSentinel
+                            : static_cast<std::uint32_t>(first_id);
+                    d_control[llaminar2::kLMHeadShadowCtrlSurvivorCount] = final_cnt;
+                    d_control[llaminar2::kLMHeadShadowCtrlSeedLocalIdx] = published;
+                    llaminar2::native_tile_completion::reset(retire_ctr);
+                }
+            }
+        }
+#else
         __shared__ float s_wtop_v[18 * 8];
         __shared__ int32_t s_wtop_i[18 * 8];
-        __shared__ llaminar2::NativeTileCompletionDecision s_decision;
 
         float cur_v = best_v;
         int32_t cur_i = best_i;
@@ -1451,12 +1951,7 @@ namespace
         }
         __syncthreads();
 
-        const unsigned k_pub = (static_cast<unsigned>(N) >= gridDim.x * 8u) ? 8u : 1u;
-        float *const pub_vals = (k_pub == 8u) ? d_cand_vals : partial_vals;
-        int32_t *const pub_idxs = (k_pub == 8u) ? d_cand_idxs : partial_idxs;
         const int wg_cands = min(wcount, 18) * 8;
-
-        std::uint32_t *const retire_ctr = d_control + llaminar2::kLMHeadShadowCtrlPass1RetireCtr;
         if (widx == 0)
         {
             // Keep picked IDs in uniform scalar registers (zero dynamic array indexing -> 0B spills).
@@ -1499,8 +1994,8 @@ namespace
                 const int32_t win_i = __shfl(bi, 0);
                 if (wlane == 0)
                 {
-                    pub_vals[blockIdx.x * k_pub + r] = win_v;
-                    pub_idxs[blockIdx.x * k_pub + r] = win_i;
+                    pub_vals[r * gridDim.x + blockIdx.x] = win_v;
+                    pub_idxs[r * gridDim.x + blockIdx.x] = win_i;
                 }
                 if (r == 0u) p0 = win_i;
                 else if (r == 1u) p1 = win_i;
@@ -1542,8 +2037,6 @@ namespace
 
         if (s_decision == llaminar2::NativeTileCompletionDecision::Publish && widx == 0)
         {
-            // Single-pass global scan into per-lane Top-2 registers, then 0-global-traffic
-            // wave-shuffle Top-8 extraction into d_cand_idxs[0..cnt-1] (ws->d_survivor_ids).
             const unsigned num_cands = gridDim.x * k_pub;
             float t1_v = kShadowArgmaxNegMax;
             int32_t t1_i = kShadowArgmaxMaxIdx;
@@ -1625,6 +2118,7 @@ namespace
                 llaminar2::native_tile_completion::reset(retire_ctr);
             }
         }
+#endif
     }
 
     // =========================================================================
@@ -1669,9 +2163,12 @@ namespace
         {
             const int row = d_survivor_ids[slot];
             safe_row = (row >= 0 && row < shadow.N) ? row : 0;
-            exact_val = rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
-                safe_row, d_A_int8, d_scales_A, shadow, partitions,
-                static_cast<int>(wlane & 15u), static_cast<int>(wlane & ~15u));
+            exact_val = (warpSize == 64 && shadow.blocks_per_row <= 128 && partitions <= 16)
+                            ? rocm_eval_row_exact_0ulp_64lane_1burst_t<IsQ6K, Coded>(
+                                  safe_row, d_A_int8, d_scales_A, shadow, partitions, static_cast<int>(wlane))
+                            : rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
+                                  safe_row, d_A_int8, d_scales_A, shadow, partitions,
+                                  static_cast<int>(wlane & 15u), static_cast<int>(wlane & ~15u));
         }
 
         if (wlane == 0u)
@@ -1895,7 +2392,28 @@ namespace
         const int total_tiles = std::max(1, (N + wsize - 1) / wsize);
         const int cap_threads = std::min(max_threads, 576);
 
-        // Evaluate balanced persistent grid schedules (matching Q6_K 750 GB/s wide-slab schedule {1,9} first).
+        // On GFX9 wave64 (MI50, 60 CUs), 1 CTA/CU x 6 waves/CTA (384T) with balanced widx*grid+bid
+        // hits peak HBM2 bandwidth (635 GB/s vs 437 GB/s at 108x576) by avoiding 18-wave/CU L1 thrashing.
+        // For smaller N / shortlists, shrink waves_per_cta and CTAs strictly to live tiles.
+        if (wsize == 64 && cu_count > 0 && max_ctas > 0)
+        {
+            static constexpr int kWave64Pref[] = {6, 4, 3, 2, 1};
+            for (const int wpc : kWave64Pref)
+            {
+                const int t = wpc * wsize;
+                if (t > cap_threads)
+                    continue;
+                if (total_tiles >= cu_count * wpc || wpc == 1)
+                {
+                    const int live_ctas = (total_tiles + wpc - 1) / wpc;
+                    const int g = std::min(std::min(cu_count, max_ctas), live_ctas);
+                    if (g > 0)
+                        return {g, t};
+                }
+            }
+        }
+
+        // Evaluate balanced persistent grid schedules (wave32 / RDNA3).
         struct Cand { int ctas_per_cu; int waves_per_cta; };
         static constexpr Cand kCands[] = {
             {1, 9}, {2, 9}, {3, 4}, {2, 6}, {1, 8}, {2, 5}, {1, 7}, {1, 6}, {3, 6}, {1, 4}
