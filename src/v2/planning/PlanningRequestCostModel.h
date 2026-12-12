@@ -48,6 +48,92 @@ namespace llaminar2
      */
     double planningMTPDraftHopsPerToken(const MTPRuntimeConfig &mtp) noexcept;
 
+    /**
+     * @brief Full-duplex S-stripe overlap time for one D2H-then-H2D host-staged transfer (Track 85).
+     * @param d2h_seconds Full-message device-to-host leg duration (>= 0).
+     * @param h2d_seconds Full-message host-to-device leg duration (>= 0).
+     * @param stripes Number of equal stripes S >= 1 (S == 1 is the exact serial fallback d2h + h2d).
+     * @param per_stripe_overhead_seconds Optional startup/sync overhead per stripe (>= 0).
+     * @return Exact `max(d, u) + min(d, u) / S + S * overhead` for S >= 2, or `d + u` for S <= 1.
+     */
+    double planningStripedHostTransferSeconds(
+        double d2h_seconds, double h2d_seconds, int stripes,
+        double per_stripe_overhead_seconds = 0.0);
+
+    /**
+     * @brief Shared NUMA-socket DDR contention floor combining CPU reads and concurrent host DMA (Track 85).
+     * @return Exact `max(cpu_seconds, pcie_seconds, (cpu_memory_bytes + host_dma_bytes) / socket_ddr_bytes_per_second)`.
+     */
+    double planningSharedSocketDDRFloorSeconds(
+        double cpu_seconds, double pcie_seconds,
+        double cpu_memory_bytes, double host_dma_bytes,
+        double socket_ddr_bytes_per_second);
+
+    /**
+     * @brief Capped Zipf slot-selection probability prior over E experts for top-k routing (Track 86).
+     * @param expert_count Total router expert population E > 0.
+     * @param top_k Distinct experts chosen per token (1 <= top_k <= E).
+     * @param zipf_s Non-negative Zipf exponent s >= 0 (s == 0 yields exact uniform 1/E).
+     * @return Descending probabilities summing to 1 with every p_i <= 1 / top_k.
+     */
+    std::vector<double> planningCappedZipfPrior(int expert_count, int top_k, double zipf_s);
+
+    /**
+     * @brief Skew-calibrated routed slot and distinct-expert expectation for an owned expert subset (Track 86).
+     */
+    PlanningExpertWorkExpectation planningSkewedTierExpectation(
+        int expert_count, int top_k,
+        std::span<const double> slot_probabilities,
+        std::span<const int> owned_expert_ids,
+        size_t token_rows);
+
+    /** @brief Longest-Processing-Time (LPT) balanced expert assignment across m participants (Track 86). */
+    struct PlanningLptPartitionResult
+    {
+        std::vector<std::vector<int>> participant_experts;
+        std::vector<double> participant_masses;
+        double peak_to_mean_imbalance = 1.0;
+    };
+
+    /**
+     * @brief Assign experts in descending mass order to the lightest participant (Track 86).
+     * @return Deterministic assignment satisfying max_i q_i <= Q/m + (1 - 1/m) * p_max.
+     */
+    PlanningLptPartitionResult planningLptExpertPartition(
+        std::span<const double> expert_masses, int participant_count);
+
+    /** @brief Observed or calibrated MTP accepted-prefix survival law alpha_j = P(A >= j) (Track 86). */
+    struct PlanningMTPAcceptanceProfile
+    {
+        std::vector<double> survival_probabilities; ///< Monotone 1 >= alpha_1 >= ... >= alpha_D >= 0.
+
+        /** @brief Construct geometric survival alpha_j = r^j for 0 <= r <= 1 and max_depth >= 0. */
+        static PlanningMTPAcceptanceProfile geometric(double conditional_rate, int max_depth);
+
+        /** @return Expected committed token emissions E_D = 1 + sum_{j=1..D} alpha_j. */
+        double expectedEmissions(int draft_depth) const;
+    };
+
+    /**
+     * @brief Acceptance-adjusted MTP decode time per committed token T_D = (V(D+1) + D * d) / E_D (Track 86).
+     */
+    double planningEffectiveMTPSecondsPerToken(
+        double verify_batch_seconds, int draft_depth, double draft_hop_seconds,
+        const PlanningMTPAcceptanceProfile &acceptance);
+
+    /** @brief Optional Track 85/86 calibration bundle shared across compute and communication pricing. */
+    struct PlanningRoutingCalibration
+    {
+        /// Optional per-expert slot probabilities (descending rank or ID order, size == E, sum == 1).
+        std::vector<double> expert_slot_probabilities;
+        /// Optional observed MTP acceptance survival law for effective committed-token decode pricing.
+        std::optional<PlanningMTPAcceptanceProfile> mtp_acceptance;
+        /// Number of independent D2H/H2D staging stripes S >= 1 (1 = serial baseline).
+        int host_staging_stripes = 1;
+        /// Per-stripe startup/sync overhead in seconds (>= 0) when host_staging_stripes >= 2.
+        double per_stripe_overhead_seconds = 0.0;
+    };
+
     /** @brief Immutable measured basis; no device, graph, payload or allocation owner escapes setup. */
     class PlanningRequestCostModel final
     {
@@ -92,12 +178,20 @@ namespace llaminar2
         OrchestrationCostEstimate evaluate(const AdmittedOrchestrationCandidate &candidate,
             const OrchestrationPlanningWorkload &workload) const;
 
+        /**
+         * @brief Price an admitted candidate with optional Track 85/86 routing, striping, and MTP acceptance calibration.
+         */
+        OrchestrationCostEstimate evaluateCalibrated(const AdmittedOrchestrationCandidate &candidate,
+            const OrchestrationPlanningWorkload &workload,
+            const PlanningRoutingCalibration &calibration) const;
+
     private:
         /** @brief Request-local estimate and protocol qualifications, never a persistent runtime ledger. */
         struct InvocationCost;
         /** @return One phase invocation using live rows/context and compiled ownership. */
         InvocationCost invocation(const AdmittedOrchestrationCandidate &candidate,
-            PlanningMainForwardPhase phase, int rows, double context) const;
+            PlanningMainForwardPhase phase, int rows, double context,
+            const PlanningRoutingCalibration *calibration = nullptr) const;
         /** @return One M=1 MTP draft-hop invocation on admitted tail-stage participants. */
         InvocationCost mtpDraftHopInvocation(const AdmittedOrchestrationCandidate &candidate,
             double context) const;

@@ -212,6 +212,198 @@ namespace llaminar2
         return std::sqrt(static_cast<double>(lo) * static_cast<double>(hi));
     }
 
+    double planningStripedHostTransferSeconds(
+        double d2h_seconds, double h2d_seconds, int stripes, double per_stripe_overhead_seconds)
+    {
+        if (!std::isfinite(d2h_seconds) || d2h_seconds < 0.0 ||
+            !std::isfinite(h2d_seconds) || h2d_seconds < 0.0 ||
+            !std::isfinite(per_stripe_overhead_seconds) || per_stripe_overhead_seconds < 0.0 ||
+            stripes < 1)
+            throw std::invalid_argument("Striped host transfer requires non-negative legs/overhead and stripes >= 1");
+        if (stripes == 1)
+            return d2h_seconds + h2d_seconds;
+        return std::max(d2h_seconds, h2d_seconds) +
+               std::min(d2h_seconds, h2d_seconds) / static_cast<double>(stripes) +
+               static_cast<double>(stripes) * per_stripe_overhead_seconds;
+    }
+
+    double planningSharedSocketDDRFloorSeconds(
+        double cpu_seconds, double pcie_seconds,
+        double cpu_memory_bytes, double host_dma_bytes,
+        double socket_ddr_bytes_per_second)
+    {
+        if (!std::isfinite(cpu_seconds) || cpu_seconds < 0.0 ||
+            !std::isfinite(pcie_seconds) || pcie_seconds < 0.0 ||
+            !std::isfinite(cpu_memory_bytes) || cpu_memory_bytes < 0.0 ||
+            !std::isfinite(host_dma_bytes) || host_dma_bytes < 0.0 ||
+            !std::isfinite(socket_ddr_bytes_per_second) || socket_ddr_bytes_per_second <= 0.0)
+            throw std::invalid_argument("Shared socket DDR floor requires non-negative times/bytes and positive DDR bandwidth");
+        const double ddr_floor = (cpu_memory_bytes + host_dma_bytes) / socket_ddr_bytes_per_second;
+        return std::max({cpu_seconds, pcie_seconds, ddr_floor});
+    }
+
+    std::vector<double> planningCappedZipfPrior(int expert_count, int top_k, double zipf_s)
+    {
+        if (expert_count <= 0 || top_k <= 0 || top_k > expert_count || !std::isfinite(zipf_s) || zipf_s < 0.0)
+            throw std::invalid_argument("Capped Zipf prior requires valid E > 0, 1 <= top_k <= E, and s >= 0");
+        std::vector<double> weights(static_cast<std::size_t>(expert_count), 1.0);
+        if (zipf_s > 0.0)
+        {
+            for (int r = 0; r < expert_count; ++r)
+                weights[static_cast<std::size_t>(r)] = std::pow(static_cast<double>(r + 1), -zipf_s);
+        }
+        const double cap = 1.0 / static_cast<double>(top_k);
+        std::vector<double> probs(static_cast<std::size_t>(expert_count), 0.0);
+        std::vector<bool> capped(static_cast<std::size_t>(expert_count), false);
+        double remaining_mass = 1.0;
+        while (true)
+        {
+            double active_weight = 0.0;
+            for (int i = 0; i < expert_count; ++i)
+                if (!capped[static_cast<std::size_t>(i)])
+                    active_weight += weights[static_cast<std::size_t>(i)];
+            if (active_weight <= 0.0) break;
+            bool newly_capped = false;
+            for (int i = 0; i < expert_count; ++i)
+            {
+                if (capped[static_cast<std::size_t>(i)]) continue;
+                const double p = remaining_mass * (weights[static_cast<std::size_t>(i)] / active_weight);
+                if (p > cap + 1e-15)
+                {
+                    probs[static_cast<std::size_t>(i)] = cap;
+                    capped[static_cast<std::size_t>(i)] = true;
+                    remaining_mass -= cap;
+                    newly_capped = true;
+                }
+                else
+                {
+                    probs[static_cast<std::size_t>(i)] = p;
+                }
+            }
+            if (!newly_capped) break;
+        }
+        double total = 0.0;
+        for (const double p : probs) total += p;
+        if (total > 0.0)
+            for (double &p : probs) p /= total;
+        return probs;
+    }
+
+    PlanningExpertWorkExpectation planningSkewedTierExpectation(
+        int expert_count, int top_k,
+        std::span<const double> slot_probabilities,
+        std::span<const int> owned_expert_ids,
+        size_t token_rows)
+    {
+        if (expert_count <= 0 || top_k <= 0 || top_k > expert_count ||
+            static_cast<int>(slot_probabilities.size()) != expert_count)
+            throw std::invalid_argument("Skewed tier expectation requires valid E, top_k, and full slot probability vector");
+        if (token_rows == 0 || owned_expert_ids.empty()) return {0.0, 0.0};
+        double hit_mass = 0.0;
+        double expected_nonempty = 0.0;
+        const double K = static_cast<double>(top_k);
+        const double M = static_cast<double>(token_rows);
+        for (const int id : owned_expert_ids)
+        {
+            if (id < 0 || id >= expert_count)
+                throw std::invalid_argument("Owned expert ID out of [0, E) range");
+            const double p = slot_probabilities[static_cast<std::size_t>(id)];
+            if (!std::isfinite(p) || p < 0.0)
+                throw std::invalid_argument("Slot probability must be finite and non-negative");
+            hit_mass += p;
+            const double inc = std::clamp(K * p, 0.0, 1.0);
+            expected_nonempty += (inc >= 1.0) ? 1.0 : -std::expm1(M * std::log1p(-inc));
+        }
+        const double routed_rows = std::clamp(hit_mass, 0.0, 1.0) * K * M;
+        const double nonempty = std::min({static_cast<double>(owned_expert_ids.size()), routed_rows, expected_nonempty});
+        return {routed_rows, nonempty};
+    }
+
+    PlanningLptPartitionResult planningLptExpertPartition(
+        std::span<const double> expert_masses, int participant_count)
+    {
+        if (participant_count <= 0)
+            throw std::invalid_argument("LPT expert partition requires participant_count > 0");
+        const std::size_t m = static_cast<std::size_t>(participant_count);
+        PlanningLptPartitionResult res;
+        res.participant_experts.resize(m);
+        res.participant_masses.assign(m, 0.0);
+        std::vector<int> order(expert_masses.size());
+        for (std::size_t i = 0; i < expert_masses.size(); ++i)
+        {
+            if (!std::isfinite(expert_masses[i]) || expert_masses[i] < 0.0)
+                throw std::invalid_argument("LPT expert mass must be finite and non-negative");
+            order[i] = static_cast<int>(i);
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return expert_masses[static_cast<std::size_t>(a)] > expert_masses[static_cast<std::size_t>(b)];
+        });
+        double total_mass = 0.0;
+        for (const int id : order)
+        {
+            const double mass = expert_masses[static_cast<std::size_t>(id)];
+            total_mass += mass;
+            std::size_t lightest = 0;
+            for (std::size_t p = 1; p < m; ++p)
+                if (res.participant_masses[p] < res.participant_masses[lightest])
+                    lightest = p;
+            res.participant_experts[lightest].push_back(id);
+            res.participant_masses[lightest] += mass;
+        }
+        const double mean = total_mass / static_cast<double>(m);
+        double peak = 0.0;
+        for (const double q : res.participant_masses) peak = std::max(peak, q);
+        res.peak_to_mean_imbalance = (mean > 0.0) ? (peak / mean) : 1.0;
+        return res;
+    }
+
+    PlanningMTPAcceptanceProfile PlanningMTPAcceptanceProfile::geometric(double conditional_rate, int max_depth)
+    {
+        if (!std::isfinite(conditional_rate) || conditional_rate < 0.0 || conditional_rate > 1.0 || max_depth < 0)
+            throw std::invalid_argument("Geometric MTP acceptance requires 0 <= r <= 1 and max_depth >= 0");
+        PlanningMTPAcceptanceProfile profile;
+        profile.survival_probabilities.reserve(static_cast<std::size_t>(max_depth));
+        double cur = 1.0;
+        for (int j = 1; j <= max_depth; ++j)
+        {
+            cur *= conditional_rate;
+            profile.survival_probabilities.push_back(cur);
+        }
+        return profile;
+    }
+
+    double PlanningMTPAcceptanceProfile::expectedEmissions(int draft_depth) const
+    {
+        if (draft_depth < 0)
+            throw std::invalid_argument("MTP draft depth must be non-negative");
+        if (draft_depth == 0) return 1.0;
+        if (static_cast<int>(survival_probabilities.size()) < draft_depth)
+            throw std::invalid_argument("MTP acceptance profile does not cover requested draft depth");
+        double prev = 1.0;
+        double emitted = 1.0;
+        for (int j = 0; j < draft_depth; ++j)
+        {
+            const double a = survival_probabilities[static_cast<std::size_t>(j)];
+            if (!std::isfinite(a) || a < 0.0 || a > prev + 1e-12)
+                throw std::invalid_argument("MTP survival probabilities must satisfy 1 >= alpha_1 >= ... >= alpha_D >= 0");
+            const double clamped = std::min(a, prev);
+            emitted += clamped;
+            prev = clamped;
+        }
+        return emitted;
+    }
+
+    double planningEffectiveMTPSecondsPerToken(
+        double verify_batch_seconds, int draft_depth, double draft_hop_seconds,
+        const PlanningMTPAcceptanceProfile &acceptance)
+    {
+        if (!std::isfinite(verify_batch_seconds) || verify_batch_seconds <= 0.0 ||
+            draft_depth < 0 || !std::isfinite(draft_hop_seconds) || draft_hop_seconds < 0.0)
+            throw std::invalid_argument("Effective MTP cost requires positive verify time and non-negative depth/draft time");
+        const double E_D = acceptance.expectedEmissions(draft_depth);
+        return (verify_batch_seconds + static_cast<double>(draft_depth) * draft_hop_seconds) / E_D;
+    }
+
     struct PlanningRequestCostModel::InvocationCost
     {
         double compute = 0;
@@ -449,15 +641,113 @@ namespace llaminar2
     }
 
     PlanningRequestCostModel::InvocationCost PlanningRequestCostModel::invocation(
-        const AdmittedOrchestrationCandidate &candidate, PlanningMainForwardPhase phase, int rows, double context) const
+        const AdmittedOrchestrationCandidate &candidate, PlanningMainForwardPhase phase, int rows, double context,
+        const PlanningRoutingCalibration *calibration) const
     {
         const auto work = compilePlanningForwardWeightWork(model_, candidate, phase);
         const auto &devices = candidate.devicePlans();
         if (work.size() != devices.size()) throw std::logic_error("Request work lost compiled participant identity");
         const auto &profile = model_.memoryProfile();
         const int layers = model_.mainLayerCount();
+        const bool use_skewed_prior = calibration &&
+            !calibration->expert_slot_probabilities.empty() &&
+            static_cast<int>(calibration->expert_slot_probabilities.size()) == profile.expert_count;
+        const int staging_stripes = calibration ? std::max(1, calibration->host_staging_stripes) : 1;
+        const double stripe_overhead = calibration ? std::max(0.0, calibration->per_stripe_overhead_seconds) : 0.0;
+
+        // Precompute per-(layer, tier_index) logical expert slices by execution policy (Track 86):
+        // - OwnedExperts partitions distinct experts across participants in that tier (sum quotas).
+        // - ReplicatedExperts / BalancedReplicaAssignment share the same logical quota across
+        //   every cohort participant (take max, never sum across replicas/shards).
+        struct TierSlice
+        {
+            int prefix_offset = 0;
+            int logical_experts = 0;
+        };
+        std::vector<std::map<int, TierSlice>> layer_tier_slices(static_cast<std::size_t>(std::max(0, layers)));
+        if (use_skewed_prior)
+        {
+            struct TierAccum
+            {
+                int owned_sum = 0;
+                int shared_max = 0;
+            };
+            std::vector<std::map<int, TierAccum>> accum(static_cast<std::size_t>(std::max(0, layers)));
+            for (const auto &p : work)
+            {
+                for (const auto &e : p.routed)
+                {
+                    if (e.layer < 0 || e.layer >= layers) continue;
+                    auto &layer_map = accum[static_cast<std::size_t>(e.layer)];
+                    for (const auto &sh : e.execution_shares)
+                    {
+                        if (sh.experts() <= 0) continue;
+                        auto &entry = layer_map[sh.tierIndex()];
+                        if (sh.execution() == PlanningExpertExecution::OwnedExperts)
+                            entry.owned_sum += sh.experts();
+                        else
+                            entry.shared_max = std::max(entry.shared_max, sh.experts());
+                    }
+                }
+            }
+            for (int l = 0; l < layers; ++l)
+            {
+                int running_prefix = 0;
+                auto &slices = layer_tier_slices[static_cast<std::size_t>(l)];
+                for (const auto &[tier_idx, tc] : accum[static_cast<std::size_t>(l)])
+                {
+                    const int raw_logical = tc.owned_sum + tc.shared_max;
+                    const int clamped = std::clamp(raw_logical, 0, std::max(0, profile.expert_count - running_prefix));
+                    slices[tier_idx] = {running_prefix, clamped};
+                    running_prefix += clamped;
+                }
+            }
+        }
+
+        // Shared Track 86 per-layer route expectation across compute and overlay traffic.
+        const auto routedExpectation = [&](const PlanningRoutedExpertWeightWork &expert, size_t token_rows)
+            -> PlanningExpertWorkExpectation
+        {
+            if (!use_skewed_prior || expert.execution_shares.empty() ||
+                expert.layer < 0 || expert.layer >= layers)
+                return expert.uniformExpectation(token_rows);
+            const auto &slices = layer_tier_slices[static_cast<std::size_t>(expert.layer)];
+            const int E = expert.expert_count;
+            PlanningExpertWorkExpectation total{0.0, 0.0};
+            for (const auto &share : expert.execution_shares)
+            {
+                if (share.experts() <= 0) continue;
+                const auto it = slices.find(share.tierIndex());
+                if (it == slices.end() || it->second.logical_experts <= 0) continue;
+                const int start_id = std::clamp(it->second.prefix_offset, 0, E);
+                const int tier_len = std::clamp(it->second.logical_experts, 0, E - start_id);
+                if (tier_len <= 0) continue;
+                std::vector<int> tier_ids;
+                tier_ids.reserve(static_cast<std::size_t>(tier_len));
+                for (int id = start_id; id < start_id + tier_len; ++id)
+                    tier_ids.push_back(id);
+                const auto tier_exp = planningSkewedTierExpectation(
+                    E, expert.routes_per_token, calibration->expert_slot_probabilities, tier_ids, token_rows);
+                double scale = 1.0;
+                if (share.execution() == PlanningExpertExecution::OwnedExperts)
+                    scale = static_cast<double>(share.experts()) / static_cast<double>(tier_len);
+                else if (share.execution() == PlanningExpertExecution::BalancedReplicaAssignment)
+                    scale = 1.0 / static_cast<double>(std::max(1, share.assignmentParticipants()));
+                // ReplicatedExperts executes every route in its tier (scale == 1.0).
+                total.routed_rows += tier_exp.routed_rows * scale;
+                const double cap = share.execution() == PlanningExpertExecution::OwnedExperts
+                    ? static_cast<double>(share.experts())
+                    : static_cast<double>(share.experts()) /
+                          static_cast<double>(std::max(1, share.assignmentParticipants()));
+                total.nonempty_experts += std::min(cap, tier_exp.nonempty_experts * scale);
+            }
+            return total;
+        };
         InvocationCost result;
-        result.qualifications.insert("same-format shape extrapolation; uniform distinct top-k; no future migration benefit");
+        if (use_skewed_prior)
+            result.qualifications.insert("same-format shape extrapolation; skew-calibrated MoE routing prior shared across compute and overlay traffic");
+        else
+            result.qualifications.insert("same-format shape extrapolation; uniform distinct top-k; no future migration benefit");
         if(!compute_cohort_evidence_.empty())result.qualifications.insert(compute_cohort_evidence_);
         result.qualifications.insert("FP32 scalar/attention/GDN roofline proxies with ideal invocation-local state reuse");
         result.qualifications.insert("coarse layer joins; dependent layers and communications; no transfer/compute overlap credit");
@@ -580,7 +870,9 @@ namespace llaminar2
                     });
             }
 
-            for (const auto &state : compilePlanningForwardStateWork(model_, devices[index], phase, {rows, context}))
+            const auto state_phase = (phase == PlanningMainForwardPhase::Decode && rows > 1)
+                ? PlanningMainForwardPhase::Prefill : phase;
+            for (const auto &state : compilePlanningForwardStateWork(model_, devices[index], state_phase, {rows, context}))
             {
                 cost.ordinary[state.layer] += medianSeconds(participant.discovery_rank,participant.device,[&](int observed_rank,DeviceId observed) {
                     const auto &fp32=std::get<PlanningFP32ArithmeticObservations>(
@@ -596,8 +888,11 @@ namespace llaminar2
             }
             for (const auto &expert : participant.routed)
             {
+                const auto expected = routedExpectation(expert, static_cast<size_t>(rows));
                 cost.experts.at(expert.layer) = medianSeconds(participant.discovery_rank,participant.device,[&](int observed_rank,DeviceId observed) {
-                    return weights_.expertSeconds(observed_rank,observed,expert,rows);
+                    return use_skewed_prior
+                        ? weights_.expertSecondsForExpectation(observed_rank, observed, expert, static_cast<size_t>(rows), expected)
+                        : weights_.expertSeconds(observed_rank, observed, expert, static_cast<size_t>(rows));
                 });
                 cost.routed.at(expert.layer) = &expert;
             }
@@ -631,15 +926,28 @@ namespace llaminar2
             if (mapped && same_node)
             {
                 result.qualifications.insert("node-local activation epochs use directed mapped-byte primitives; packet/control overhead not separately fitted");
-                if (a.device.is_gpu())
+                if (staging_stripes >= 2 && a.device.is_gpu() && b.device.is_gpu())
                 {
-                    seconds += staging(a, b.discovery_rank, MappedTransferDirection::DeviceToHost, outgoing);
-                    seconds += staging(a, a.discovery_rank, MappedTransferDirection::HostToDevice, incoming);
+                    const double out_d2h = staging(a, b.discovery_rank, MappedTransferDirection::DeviceToHost, outgoing);
+                    const double out_h2d = staging(b, b.discovery_rank, MappedTransferDirection::HostToDevice, outgoing);
+                    const double in_d2h = staging(b, a.discovery_rank, MappedTransferDirection::DeviceToHost, incoming);
+                    const double in_h2d = staging(a, a.discovery_rank, MappedTransferDirection::HostToDevice, incoming);
+                    seconds += planningStripedHostTransferSeconds(out_d2h, out_h2d, staging_stripes, stripe_overhead);
+                    seconds += planningStripedHostTransferSeconds(in_d2h, in_h2d, staging_stripes, stripe_overhead);
+                    result.qualifications.insert("host-staged GPU-GPU exchange prices S-stripe full-duplex D2H/H2D overlap");
                 }
-                if (b.device.is_gpu())
+                else
                 {
-                    seconds += staging(b, b.discovery_rank, MappedTransferDirection::HostToDevice, outgoing);
-                    seconds += staging(b, a.discovery_rank, MappedTransferDirection::DeviceToHost, incoming);
+                    if (a.device.is_gpu())
+                    {
+                        seconds += staging(a, b.discovery_rank, MappedTransferDirection::DeviceToHost, outgoing);
+                        seconds += staging(a, a.discovery_rank, MappedTransferDirection::HostToDevice, incoming);
+                    }
+                    if (b.device.is_gpu())
+                    {
+                        seconds += staging(b, b.discovery_rank, MappedTransferDirection::HostToDevice, outgoing);
+                        seconds += staging(b, a.discovery_rank, MappedTransferDirection::DeviceToHost, incoming);
+                    }
                 }
                 if (a.device.is_cpu()) seconds += weights_.memorySeconds(a.discovery_rank, a.device, double(outgoing) + incoming);
                 if (b.device.is_cpu()) seconds += weights_.memorySeconds(b.discovery_rank, b.device, double(outgoing) + incoming);
@@ -729,7 +1037,7 @@ namespace llaminar2
                     expert->projection_ownership->participants() != static_cast<int>(group.size()))
                     throw std::logic_error("Projection cost cannot substitute foreign domain/ownership evidence");
                 endpoints.push_back(work[index].device);
-                records.push_back(expert->uniformExpectation(rows).routed_rows);
+                records.push_back(routedExpectation(*expert, static_cast<size_t>(rows)).routed_rows);
             }
             const auto nativeVolume = [&](std::span<const size_t> owner_bytes) {
                 const auto prediction = communication_.calibratedNativeCountedAllgather(root.discovery_rank, endpoints, owner_bytes);
@@ -903,7 +1211,7 @@ namespace llaminar2
                     {
                         if (!overlay_root || std::find(group.begin(), group.end(), *overlay_root) == group.end())
                             throw std::logic_error("Mixed tensor-shard FFN has no admitted continuation root");
-                        const auto routes = std::ceil(first.uniformExpectation(rows).routed_rows);
+                        const auto routes = std::ceil(routedExpectation(first, static_cast<size_t>(rows)).routed_rows);
                         const auto shard_bytes = payload(routes * profile.d_model * sizeof(float));
                         for (const auto member : group)
                             if (member != *overlay_root)
@@ -925,7 +1233,7 @@ namespace llaminar2
                     // CPU members emit a live, unweighted route record per
                     // local contribution. Only member zero returns canonical
                     // weighted rows to the continuation after the rooted gather.
-                    const auto records = std::ceil(first.uniformExpectation(rows).routed_rows);
+                    const auto records = std::ceil(routedExpectation(first, static_cast<size_t>(rows)).routed_rows);
                     const auto bytes = payload(records *
                         canonical_moe_route_record::recordWidth(profile.d_model) * sizeof(float));
                     for (size_t member = 1; member < group.size(); ++member)
@@ -951,7 +1259,7 @@ namespace llaminar2
                 const auto *expert = local[index].routed[layer];
                 if (!overlay_root || !expert || index == *overlay_root ||
                     devices[index].execution_role != DeviceExecutionMemoryRole::RoutedExpertParticipant) continue;
-                const auto expected = expert->uniformExpectation(rows);
+                const auto expected = routedExpectation(*expert, static_cast<size_t>(rows));
                 // Expected routes bound compact unique rows. Canonical route
                 // return preserves each expert contribution rather than an
                 // unrelated maximum packet/buffer capacity.
@@ -1363,7 +1671,19 @@ namespace llaminar2
     OrchestrationCostEstimate PlanningRequestCostModel::evaluate(const AdmittedOrchestrationCandidate &candidate,
         const OrchestrationPlanningWorkload &workload) const
     {
+        return evaluateCalibrated(candidate, workload, PlanningRoutingCalibration{});
+    }
+
+    OrchestrationCostEstimate PlanningRequestCostModel::evaluateCalibrated(
+        const AdmittedOrchestrationCandidate &candidate,
+        const OrchestrationPlanningWorkload &workload,
+        const PlanningRoutingCalibration &calibration) const
+    {
         workload.requireFitsContext(candidate.config().max_seq_len);
+        const bool has_calibration = !calibration.expert_slot_probabilities.empty() ||
+            calibration.mtp_acceptance.has_value() || calibration.host_staging_stripes >= 2;
+        const PlanningRoutingCalibration *cal_ptr = has_calibration ? &calibration : nullptr;
+
         int capacity = workload.promptTokens();
         for (const auto &device : candidate.devicePlans())
         {
@@ -1377,16 +1697,11 @@ namespace llaminar2
                 capacity = std::min(capacity, rank.runtime.overlay_prefill_schedule.graph_row_capacity);
         const int complete = workload.promptTokens() / capacity;
         const int tail = workload.promptTokens() % capacity;
-        // Full chunks have identical weights/geometry. Evaluate their mean
-        // context once, plus the tail, rather than simulate thousands of
-        // synthetic tokens for every candidate. For multi-stage PP (K >= 2),
-        // price exact synchronous chunk-pipelined overlap across stages rather
-        // than summing stages serially across all chunks.
         const auto full_chunk = invocation(candidate, PlanningMainForwardPhase::Prefill, capacity,
-            0.5 * (complete - 1.0) * capacity);
+            0.5 * (complete - 1.0) * capacity, cal_ptr);
         std::optional<InvocationCost> tail_chunk;
         if (tail)
-            tail_chunk = invocation(candidate, PlanningMainForwardPhase::Prefill, tail, double(complete) * capacity);
+            tail_chunk = invocation(candidate, PlanningMainForwardPhase::Prefill, tail, double(complete) * capacity, cal_ptr);
 
         InvocationCost prefill = full_chunk;
         prefill.compute *= complete;
@@ -1405,20 +1720,48 @@ namespace llaminar2
             prefill.qualifications.insert("multi-stage chunked prefill prices synchronous pipeline overlap");
         const double mean_decode_context =
             workload.promptTokens() + 0.5 * (workload.generationTokens() - 1.0);
-        auto decode = invocation(candidate, PlanningMainForwardPhase::Decode, 1, mean_decode_context);
         const double draft_hops = candidate.config().mtp.enabled && model_.memoryProfile().mtp_layer_count > 0
             ? planningMTPDraftHopsPerToken(candidate.config().mtp) : 0.0;
+
+        InvocationCost decode{};
         InvocationCost mtp_hop{};
-        if (draft_hops > 0.0)
+        double decode_seconds_per_token = 0.0;
+        double expected_emissions = 1.0;
+        if (draft_hops > 0.0 && calibration.mtp_acceptance)
         {
+            // Track 86: acceptance-adjusted effective MTP cost T_D = (V(D+1) + D * d) / E_D.
+            const int draft_depth = std::max(1, static_cast<int>(std::lround(draft_hops)));
+            const int verify_rows = std::max(1, std::min({capacity, candidate.config().max_seq_len, draft_depth + 1}));
+            const double verify_context = std::min(mean_decode_context,
+                std::max(0.0, static_cast<double>(candidate.config().max_seq_len - verify_rows)));
+            decode = invocation(candidate, PlanningMainForwardPhase::Decode, verify_rows, verify_context, cal_ptr);
             mtp_hop = mtpDraftHopInvocation(candidate, mean_decode_context);
-            decode.compute += draft_hops * mtp_hop.compute;
-            decode.communication += draft_hops * mtp_hop.communication;
+            expected_emissions = calibration.mtp_acceptance->expectedEmissions(draft_depth);
+            decode_seconds_per_token = planningEffectiveMTPSecondsPerToken(
+                decode.seconds(), draft_depth, mtp_hop.seconds(), *calibration.mtp_acceptance);
+            decode.compute = (decode.compute + static_cast<double>(draft_depth) * mtp_hop.compute) / expected_emissions;
+            decode.communication = (decode.communication + static_cast<double>(draft_depth) * mtp_hop.communication) / expected_emissions;
             decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
-            decode.qualifications.insert("tail MTP draft-hop cost included (no assumed MTP acceptance)");
+            decode.qualifications.insert("acceptance-adjusted MTP decode cost T_D = (V(D+1) + D * d) / E_D");
+        }
+        else
+        {
+            decode = invocation(candidate, PlanningMainForwardPhase::Decode, 1, mean_decode_context, cal_ptr);
+            if (draft_hops > 0.0)
+            {
+                mtp_hop = mtpDraftHopInvocation(candidate, mean_decode_context);
+                decode.compute += draft_hops * mtp_hop.compute;
+                decode.communication += draft_hops * mtp_hop.communication;
+                decode.qualifications.insert(mtp_hop.qualifications.begin(), mtp_hop.qualifications.end());
+                decode.qualifications.insert("tail MTP draft-hop cost included (no assumed MTP acceptance)");
+            }
+            decode_seconds_per_token = decode.seconds();
         }
         std::ostringstream evidence;
-        evidence << "bounded measured ranking; predictions, not model benchmarks; serial main-forward baseline (no assumed MTP acceptance); "
+        evidence << "bounded measured ranking; predictions, not model benchmarks; "
+                 << (draft_hops > 0.0 && calibration.mtp_acceptance
+                         ? "acceptance-adjusted MTP decode baseline; "
+                         : "serial main-forward baseline (no assumed MTP acceptance); ")
                  << "prefill_compute_s=" << prefill.compute << "; prefill_interconnect_s=" << prefill.communication
                  << "; mean_decode_compute_s=" << decode.compute << "; mean_decode_interconnect_s=" << decode.communication
                  << "; admitted_prefill_rows=" << capacity;
@@ -1427,12 +1770,17 @@ namespace llaminar2
                      << "; prefill_pipeline_bottleneck_s=" << prefill_pipeline_bottleneck
                      << "; prefill_pipelined_s=" << prefill_seconds;
         if (draft_hops > 0.0)
+        {
             evidence << "; mtp_draft_hops_per_tok=" << draft_hops
                      << "; mtp_draft_hop_compute_s=" << mtp_hop.compute
                      << "; mtp_draft_hop_interconnect_s=" << mtp_hop.communication;
+            if (calibration.mtp_acceptance)
+                evidence << "; mtp_expected_emissions=" << expected_emissions
+                         << "; mtp_effective_decode_s_per_tok=" << decode_seconds_per_token;
+        }
         evidence << "; mean-context roofline approximation";
         prefill.qualifications.insert(decode.qualifications.begin(), decode.qualifications.end());
         for (const auto &qualification : prefill.qualifications) evidence << "; " << qualification;
-        return {workload, prefill_seconds, decode.seconds(), evidence.str()};
+        return {workload, prefill_seconds, decode_seconds_per_token, evidence.str()};
     }
 }

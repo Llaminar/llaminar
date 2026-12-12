@@ -1986,3 +1986,88 @@ TEST(AutomaticOrchestrationCandidates, HeterogeneousObservedMemoryEmitsWeightedT
     });
     EXPECT_TRUE(saw_non_equal_three_stage);
 }
+
+/** @test Track 85: Exact K-stage PP DP & greedy/harmonic splits recover all 3 Lean witnesses
+ *        and the synthetic GAH/GABH multi-stage optimal partitions. */
+TEST(AutomaticOrchestrationCandidates, Track85HeterogeneousKStagePipelineDPAndWitnesses)
+{
+    // Witness 1 (`memory_only_failure`): slopes (1, 10), caps (40, 64), L=48, C=1, N=0 => 40+8 (cost 120 vs 408 = 3.400x).
+    {
+        const std::array stages{
+            PlanningPipelineStageProfile{40, 1.0, 1.0, 0.0, 0.0},
+            PlanningPipelineStageProfile{64, 10.0, 10.0, 0.0, 0.0},
+        };
+        const auto dp = planningOptimalPipelineSplitDP(48, 1, 0, 0.0, stages);
+        ASSERT_TRUE(dp.has_value());
+        EXPECT_EQ(dp->layer_counts, (std::vector<int>{40, 8}));
+        EXPECT_DOUBLE_EQ(dp->request_seconds, 120.0);
+        const auto greedy = planningGreedyDecodePipelineSplit(48, stages);
+        ASSERT_TRUE(greedy.has_value());
+        EXPECT_EQ(*greedy, (std::vector<int>{40, 8}));
+    }
+
+    // Witness 2 (`eighth_ladder_failure`): slopes (1, 12), caps (46, 64), L=48 => 46+2 (cost 70 vs 114 = 1.629x).
+    {
+        const std::array stages{
+            PlanningPipelineStageProfile{46, 1.0, 1.0, 0.0, 0.0},
+            PlanningPipelineStageProfile{64, 12.0, 12.0, 0.0, 0.0},
+        };
+        const auto dp = planningOptimalPipelineSplitDP(48, 1, 0, 0.0, stages);
+        ASSERT_TRUE(dp.has_value());
+        EXPECT_EQ(dp->layer_counts, (std::vector<int>{46, 2}));
+        EXPECT_DOUBLE_EQ(dp->request_seconds, 70.0);
+    }
+
+    // Witness 3 (`two_stage_limit_failure`): slopes (1, 2, 12), caps (24, 20, 64), L=48 => 24+20+4 (cost 112 vs 312 = 2.786x).
+    {
+        const std::array stages{
+            PlanningPipelineStageProfile{24, 1.0, 1.0, 0.0, 0.0},
+            PlanningPipelineStageProfile{20, 2.0, 2.0, 0.0, 0.0},
+            PlanningPipelineStageProfile{64, 12.0, 12.0, 0.0, 0.0},
+        };
+        const auto dp = planningOptimalPipelineSplitDP(48, 1, 0, 0.0, stages);
+        ASSERT_TRUE(dp.has_value());
+        EXPECT_EQ(dp->layer_counts, (std::vector<int>{24, 20, 4}));
+        EXPECT_DOUBLE_EQ(dp->request_seconds, 112.0);
+    }
+
+    // Synthetic GAH (MI50 A, RTX 3090 G, CPU H) at 48x512 MiB (C=64, N=4) and 48x768 MiB (C=4, N=256).
+    const double us = 1e-6;
+    const double tail_p = 2500.0 * us, tail_d = 420.0 * us, bcomm = 35.0 * us;
+    {
+        // 48x512 MiB: A cap=28, G cap=40, H cap=221 (with 1.5 GiB tail on last stage H).
+        const std::array agh_512{
+            PlanningPipelineStageProfile{28, 1850 * us, 235 * us, 450 * us, 65 * us},
+            PlanningPipelineStageProfile{40, 1180 * us, 150 * us, 360 * us, 40 * us},
+            PlanningPipelineStageProfile{221, 10400 * us, 1700 * us, 850 * us + tail_p, 140 * us + tail_d},
+        };
+        const auto dp_pf = planningOptimalPipelineSplitDP(48, 64, 4, bcomm, agh_512);
+        ASSERT_TRUE(dp_pf.has_value());
+        EXPECT_EQ(dp_pf->layer_counts, (std::vector<int>{18, 28, 2}));
+        EXPECT_NEAR(dp_pf->request_seconds * 1e3, 2272.290, 0.05);
+    }
+    {
+        // 48x768 MiB: A cap=18, G cap=26, H cap=147 => AGH 18+26+4 wins massively over 2-stage!
+        const std::array agh_768{
+            PlanningPipelineStageProfile{18, 1850 * us, 235 * us, 450 * us, 65 * us},
+            PlanningPipelineStageProfile{26, 1180 * us, 150 * us, 360 * us, 40 * us},
+            PlanningPipelineStageProfile{147, 10400 * us, 1700 * us, 850 * us + tail_p, 140 * us + tail_d},
+        };
+        const auto dp_dec = planningOptimalPipelineSplitDP(48, 4, 256, bcomm, agh_768);
+        ASSERT_TRUE(dp_dec.has_value());
+        EXPECT_EQ(dp_dec->layer_counts, (std::vector<int>{18, 26, 4}));
+        EXPECT_NEAR(dp_dec->request_seconds * 1e3, 4255.110, 0.05);
+    }
+
+    // Automatic candidate enumeration with 3 distinct backends (CUDA + ROCm + CPU) emits 3-stage PP!
+    auto tri = hosts(2);
+    cards(tri, 0, DeviceType::CUDA, 1);
+    cards(tri, 1, DeviceType::ROCm, 1);
+    auto tri_cfg = request({DeviceType::CUDA, DeviceType::ROCm, DeviceType::CPU},
+        {OrchestrationStrategy::PipelineParallel});
+    const auto tri_props = candidates(tri_cfg, tri);
+    bool saw_three_stage = false;
+    for (const auto &p : tri_props)
+        if (p.config.pp_stage_definitions.size() == 3u) saw_three_stage = true;
+    EXPECT_TRUE(saw_three_stage);
+}

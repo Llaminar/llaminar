@@ -13,10 +13,13 @@
  */
 
 #include "GPUEnumeration.h"
+#include "PCIeEnumeration.h"
 #include "../utils/Logger.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <climits>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -272,6 +275,94 @@ namespace llaminar2
                              (info.link_speed_gts < info.max_speed_gts || info.link_width < info.max_width));
 
             return info;
+        }
+
+        std::vector<PCIeLinkSegmentObservation> read_pcie_link_segments_for_bdf(const std::string &bdf)
+        {
+            if (bdf.empty())
+                return {};
+            const char *base = "/sys/bus/pci/devices";
+            char path[256];
+            snprintf(path, sizeof(path), "%s/%s/current_link_speed", base, bdf.c_str());
+            const double ep_speed = parse_link_speed(read_sysfs_string(path));
+            snprintf(path, sizeof(path), "%s/%s/current_link_width", base, bdf.c_str());
+            const int ep_width = parse_link_width(read_sysfs_string(path));
+
+            std::vector<PCIeLinkSegmentObservation> leaf_to_root;
+            if (ep_speed > 0 && ep_width > 0)
+            {
+                leaf_to_root.push_back({bdf, {}, ep_speed, ep_width});
+            }
+
+            std::string sysfs_path = resolve_sysfs_path(bdf.c_str());
+            if (!sysfs_path.empty())
+            {
+                std::vector<std::string> upstream_bdfs;
+                const auto upstream_segments = walk_upstream_links(sysfs_path, upstream_bdfs);
+                // Retain every upstream bridge segment (including equal-speed and faster bridges)
+                // so concurrent switch-fabric cuts never drop shared uplinks.
+                for (const auto &seg : upstream_segments)
+                {
+                    leaf_to_root.push_back({seg.bdf, {}, seg.speed_gts, seg.width});
+                }
+            }
+
+            // Reverse into root-first order `[root_port, ..., nearest_bridge, endpoint]`
+            // and link each segment to its immediate upstream parent BDF.
+            std::reverse(leaf_to_root.begin(), leaf_to_root.end());
+            for (std::size_t i = 1; i < leaf_to_root.size(); ++i)
+            {
+                leaf_to_root[i].parent_bdf = leaf_to_root[i - 1].bdf;
+            }
+            return leaf_to_root;
+        }
+
+        std::vector<PCIeLinkSegmentObservation> read_pcie_link_segments(
+            int pci_domain, int pci_bus, int pci_device)
+        {
+            char bdf[64];
+            snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.0", pci_domain, pci_bus, pci_device);
+            return read_pcie_link_segments_for_bdf(std::string(bdf));
+        }
+
+        std::vector<PCIeLinkSegmentObservation> deduplicate_pcie_link_segments(
+            const std::vector<PCIeLinkSegmentObservation> &observations)
+        {
+            struct Merged
+            {
+                PCIeLinkSegmentObservation seg;
+                bool consistent = true;
+            };
+            std::map<std::string, Merged> by_bdf;
+            for (const auto &obs : observations)
+            {
+                if (obs.bdf.empty())
+                    continue;
+                auto [it, inserted] = by_bdf.try_emplace(obs.bdf, Merged{obs, true});
+                if (!inserted)
+                {
+                    auto &m = it->second;
+                    if (m.seg.width != obs.width || m.seg.speed_gts != obs.speed_gts)
+                        m.consistent = false;
+                    if (m.seg.parent_bdf.empty() && !obs.parent_bdf.empty())
+                        m.seg.parent_bdf = obs.parent_bdf;
+                    else if (!m.seg.parent_bdf.empty() && !obs.parent_bdf.empty() &&
+                             m.seg.parent_bdf != obs.parent_bdf)
+                        m.consistent = false;
+                }
+            }
+            std::vector<PCIeLinkSegmentObservation> result;
+            result.reserve(by_bdf.size());
+            for (auto &[bdf, m] : by_bdf)
+            {
+                if (!m.consistent)
+                {
+                    m.seg.width = 0;
+                    m.seg.speed_gts = 0.0;
+                }
+                result.push_back(std::move(m.seg));
+            }
+            return result;
         }
 
     } // namespace pcie_enumeration

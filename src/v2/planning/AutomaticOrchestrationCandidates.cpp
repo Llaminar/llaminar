@@ -350,6 +350,48 @@ namespace llaminar2
                     addPartition({first, main_layers - first});
                 }
             }
+
+            if (stages.size() >= 2u && main_layers >= static_cast<int>(stages.size()) &&
+                stagesAreHeterogeneous(stages, inventory))
+            {
+                // Track 85: propose capacity-capped GPU-saturating greedy splits and
+                // rounded harmonic splits across arbitrary K >= 2 heterogeneous stages
+                // so a high-RAM CPU stage never starves faster GPUs (eliminating the
+                // memory-only 3.4x and eighth-ladder 1.63x failure modes).
+                std::uint64_t total_main_bytes = 0;
+                for (std::size_t i = 0; i < model.memoryProfile().tensors.size(); ++i)
+                {
+                    const auto &t = model.classifiedTensor(i).tensor();
+                    if (t.layer_index >= 0 && t.layer_index < main_layers)
+                        total_main_bytes += t.native_bytes;
+                }
+                const std::uint64_t per_layer_bytes =
+                    main_layers > 0 ? std::max<std::uint64_t>(1u, total_main_bytes / static_cast<std::uint64_t>(main_layers)) : 0u;
+                if (per_layer_bytes > 0)
+                {
+                    std::vector<PlanningPipelineStageProfile> gpu_first_profiles;
+                    gpu_first_profiles.reserve(stages.size());
+                    for (std::size_t i = 0; i < stages.size(); ++i)
+                    {
+                        const std::uint64_t avail = (i + 1u == stages.size() && stage_memory[i] > tail_fixed)
+                            ? (stage_memory[i] - tail_fixed) : stage_memory[i];
+                        // Conservative 85% headroom factor for KV/activation/scratch overhead;
+                        // PhysicalMemoryAuthority remains sole exact admission authority.
+                        const std::uint64_t usable = (avail / 100u) * 85u;
+                        const int cap = std::clamp(
+                            static_cast<int>(std::min<std::uint64_t>(static_cast<std::uint64_t>(main_layers),
+                                std::max<std::uint64_t>(1u, usable / per_layer_bytes))),
+                            1, main_layers);
+                        const bool is_cpu = stages[i].front().address.isCPU();
+                        const double slope = is_cpu ? 10.0 : (1.0 / static_cast<double>(std::max<std::size_t>(1u, stages[i].size())));
+                        gpu_first_profiles.push_back({cap, slope, slope, 0.0, 0.0});
+                    }
+                    if (const auto greedy = planningGreedyDecodePipelineSplit(main_layers, gpu_first_profiles))
+                        addPartition(*greedy);
+                    if (const auto harmonic = planningRoundedWaterFillingPipelineSplit(main_layers, gpu_first_profiles))
+                        addPartition(*harmonic);
+                }
+            }
             return partitions;
         }
 
@@ -1011,14 +1053,43 @@ namespace llaminar2
         if (pipelines)
         {
             const auto& widths=policy->options().pipeline_stage_widths;
-            const std::size_t stage_count=widths?widths->size():2u;
+            std::vector<std::size_t> stage_counts;
+            if (widths)
+            {
+                stage_counts.push_back(widths->size());
+            }
+            else
+            {
+                stage_counts.push_back(2u);
+                // Track 85: when >= 3 distinct backend families (e.g., CUDA + ROCm + CPU) are
+                // present in the admissible pool set, also search 3-stage (and 4-stage when
+                // >= 4 distinct pools exist) heterogeneous pipelines so a two-stage limit
+                // cannot force CPU offload when combining two GPU tiers + CPU is strictly faster.
+                std::set<DeviceType> pool_backends;
+                for (const auto &pool : pools)
+                    if (!pool.empty()) pool_backends.insert(pool.front().address.device_type);
+                if (pool_backends.size() >= 3u)
+                {
+                    stage_counts.push_back(3u);
+                    if (pools.size() >= 4u)
+                        stage_counts.push_back(4u);
+                }
+            }
             // Main transformer layers are indivisible and every stage owns a
             // positive interval. An impossible constraint emits no replacement.
-            if(stage_count<=static_cast<std::size_t>(model.mainLayerCount()))
+            for (const std::size_t stage_count : stage_counts)
             {
+                if(stage_count>static_cast<std::size_t>(model.mainLayerCount())) continue;
+                const bool require_hetero_multi_stage = (!widths && stage_count >= 3u);
                 std::vector<Pool> stages;
                 const auto emit=[&] {
                     if(!permitsPools(*policy,OrchestrationStrategy::PipelineParallel,stages))return;
+                    if (require_hetero_multi_stage)
+                    {
+                        std::set<DeviceType> used_backends;
+                        for (const auto &st : stages) used_backends.insert(st.front().address.device_type);
+                        if (used_backends.size() < 3u) return;
+                    }
                     auto membership=membershipFor(stages,inventory);
                     auto config=explicitRequest(request);
                     for(std::size_t index=0;index<stages.size();++index)
@@ -1129,6 +1200,10 @@ namespace llaminar2
                     {
                         if(widths && pool.size()!=static_cast<std::size_t>((*widths)[stage]))continue;
                         if(std::any_of(stages.begin(),stages.end(),[&](const auto& existing){return overlaps(existing,pool);}))continue;
+                        if(require_hetero_multi_stage && stage_count == 3u &&
+                           std::any_of(stages.begin(),stages.end(),[&](const auto& existing){
+                               return existing.front().address.device_type == pool.front().address.device_type;
+                           })) continue;
                         if(!preservesModelShardOwnership(model.memoryProfile(),pool,request.mtp,
                             DenseParallelPolicy::TensorParallel,false))continue;
                         stages.push_back(pool);self(self,stage+1);stages.pop_back();
@@ -1258,5 +1333,241 @@ namespace llaminar2
         };
         visitDeeper(visitDeeper);
         rejectUnsliceableExactRequest();
+    }
+
+    namespace
+    {
+        bool validatePipelineProfiles(int total_layers, std::span<const PlanningPipelineStageProfile> stages)
+        {
+            if (stages.size() < 2u || total_layers < static_cast<int>(stages.size()))
+                throw std::invalid_argument("Pipeline split requires K >= 2 stages and L >= K layers");
+            std::int64_t cap_sum = 0;
+            for (const auto &s : stages)
+            {
+                if (s.max_layers <= 0 || !std::isfinite(s.prefill_per_layer_s) || s.prefill_per_layer_s <= 0.0 ||
+                    !std::isfinite(s.decode_per_layer_s) || s.decode_per_layer_s <= 0.0 ||
+                    !std::isfinite(s.prefill_fixed_s) || s.prefill_fixed_s < 0.0 ||
+                    !std::isfinite(s.decode_fixed_s) || s.decode_fixed_s < 0.0)
+                    throw std::invalid_argument("Pipeline stage profile requires positive cap/slopes and non-negative fixed terms");
+                cap_sum += s.max_layers;
+            }
+            return cap_sum >= total_layers;
+        }
+    }
+
+    std::optional<std::vector<int>> planningGreedyDecodePipelineSplit(
+        int total_layers, std::span<const PlanningPipelineStageProfile> stages)
+    {
+        if (!validatePipelineProfiles(total_layers, stages))
+            return std::nullopt;
+        const std::size_t K = stages.size();
+        std::vector<int> counts(K, 1);
+        int rem = total_layers - static_cast<int>(K);
+        std::vector<std::size_t> order(K);
+        for (std::size_t i = 0; i < K; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return stages[a].decode_per_layer_s < stages[b].decode_per_layer_s;
+        });
+        for (const std::size_t idx : order)
+        {
+            if (rem <= 0) break;
+            const int add = std::min(rem, stages[idx].max_layers - counts[idx]);
+            counts[idx] += add;
+            rem -= add;
+        }
+        if (rem != 0) return std::nullopt;
+        return counts;
+    }
+
+    std::optional<std::vector<int>> planningRoundedWaterFillingPipelineSplit(
+        int total_layers, std::span<const PlanningPipelineStageProfile> stages)
+    {
+        if (!validatePipelineProfiles(total_layers, stages))
+            return std::nullopt;
+        const std::size_t K = stages.size();
+        double lo = 0.0, hi = 0.0;
+        for (const auto &s : stages)
+        {
+            lo = std::max(lo, s.prefill_per_layer_s + s.prefill_fixed_s);
+            hi = std::max(hi, s.prefill_per_layer_s * static_cast<double>(s.max_layers) + s.prefill_fixed_s);
+        }
+        // Binary search the continuous constrained water-filling peak t*: sum min(U_i, max(1, (t - b_i)/a_i)) == L.
+        for (int iter = 0; iter < 80; ++iter)
+        {
+            const double mid = 0.5 * (lo + hi);
+            double sum = 0.0;
+            for (const auto &s : stages)
+            {
+                const double q = (mid - s.prefill_fixed_s) / s.prefill_per_layer_s;
+                sum += std::clamp(q, 1.0, static_cast<double>(s.max_layers));
+            }
+            if (sum >= static_cast<double>(total_layers)) hi = mid;
+            else lo = mid;
+        }
+        const double t_star = hi;
+        std::vector<int> counts(K, 1);
+        int sum_floor = 0;
+        for (std::size_t i = 0; i < K; ++i)
+        {
+            const double q = std::clamp((t_star - stages[i].prefill_fixed_s) / stages[i].prefill_per_layer_s,
+                1.0, static_cast<double>(stages[i].max_layers));
+            counts[i] = std::clamp(static_cast<int>(std::floor(q)), 1, stages[i].max_layers);
+            sum_floor += counts[i];
+        }
+        // Distribute remaining layers one by one to whichever stage yields the smallest new prefill time.
+        while (sum_floor < total_layers)
+        {
+            std::size_t best_idx = K;
+            double best_next_time = std::numeric_limits<double>::infinity();
+            for (std::size_t i = 0; i < K; ++i)
+            {
+                if (counts[i] >= stages[i].max_layers) continue;
+                const double next_t = stages[i].prefill_per_layer_s * static_cast<double>(counts[i] + 1) +
+                                      stages[i].prefill_fixed_s;
+                if (next_t < best_next_time)
+                {
+                    best_next_time = next_t;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == K) return std::nullopt;
+            ++counts[best_idx];
+            ++sum_floor;
+        }
+        while (sum_floor > total_layers)
+        {
+            std::size_t best_idx = K;
+            double best_cur_time = -1.0;
+            for (std::size_t i = 0; i < K; ++i)
+            {
+                if (counts[i] <= 1) continue;
+                const double cur_t = stages[i].prefill_per_layer_s * static_cast<double>(counts[i]) +
+                                     stages[i].prefill_fixed_s;
+                if (cur_t > best_cur_time)
+                {
+                    best_cur_time = cur_t;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == K) return std::nullopt;
+            --counts[best_idx];
+            --sum_floor;
+        }
+        return counts;
+    }
+
+    std::optional<PlanningPipelineSplitResult> planningOptimalPipelineSplitDP(
+        int total_layers, int prefill_chunks, int generation_tokens, double boundary_seconds,
+        std::span<const PlanningPipelineStageProfile> stages)
+    {
+        if (prefill_chunks < 1 || generation_tokens < 0 || !std::isfinite(boundary_seconds) || boundary_seconds < 0.0)
+            throw std::invalid_argument("Pipeline DP requires C >= 1, N >= 0, and finite non-negative boundary time");
+        if (!validatePipelineProfiles(total_layers, stages))
+            return std::nullopt;
+
+        const std::size_t K = stages.size();
+        const int L = total_layers;
+        const double N = static_cast<double>(generation_tokens);
+        const double C_minus_1 = static_cast<double>(prefill_chunks - 1);
+
+        struct DPNode
+        {
+            double peak_p = 0.0;
+            double add_cost = 0.0;
+            int prev_layers = 0;
+            int prev_state = -1;
+            int assigned = 0;
+        };
+
+        // dp[stage][assigned_layers] holds Pareto-undominated (peak_p ascending, add_cost strictly descending) states.
+        std::vector<std::vector<std::vector<DPNode>>> dp(K, std::vector<std::vector<DPNode>>(static_cast<std::size_t>(L + 1)));
+
+        // Stage 0 initialization: assign x in [1, min(max_layers[0], L - (K - 1))].
+        const int max0 = std::min(stages[0].max_layers, L - static_cast<int>(K - 1u));
+        for (int x = 1; x <= max0; ++x)
+        {
+            const double p = stages[0].prefill_per_layer_s * static_cast<double>(x) + stages[0].prefill_fixed_s;
+            const double d = stages[0].decode_per_layer_s * static_cast<double>(x) + stages[0].decode_fixed_s;
+            dp[0][static_cast<std::size_t>(x)].push_back({p, p + N * d, 0, -1, x});
+        }
+
+        for (std::size_t s = 1; s < K; ++s)
+        {
+            const int min_prev = static_cast<int>(s);
+            const int rem_stages = static_cast<int>(K - 1u - s);
+            const int max_total = L - rem_stages;
+            for (int l = min_prev + 1; l <= max_total; ++l)
+            {
+                auto &bucket = dp[s][static_cast<std::size_t>(l)];
+                const int max_x = std::min(stages[s].max_layers, l - min_prev);
+                for (int x = 1; x <= max_x; ++x)
+                {
+                    const int prev_l = l - x;
+                    const auto &prev_states = dp[s - 1u][static_cast<std::size_t>(prev_l)];
+                    if (prev_states.empty()) continue;
+                    const double p = stages[s].prefill_per_layer_s * static_cast<double>(x) + stages[s].prefill_fixed_s;
+                    const double d = stages[s].decode_per_layer_s * static_cast<double>(x) + stages[s].decode_fixed_s;
+                    const double step_add = p + N * d;
+                    for (int pi = 0; pi < static_cast<int>(prev_states.size()); ++pi)
+                    {
+                        const auto &ps = prev_states[static_cast<std::size_t>(pi)];
+                        bucket.push_back({std::max(ps.peak_p, p), ps.add_cost + step_add, prev_l, pi, x});
+                    }
+                }
+                if (bucket.size() > 1u)
+                {
+                    std::sort(bucket.begin(), bucket.end(), [](const DPNode &a, const DPNode &b) {
+                        if (a.peak_p != b.peak_p) return a.peak_p < b.peak_p;
+                        if (a.add_cost != b.add_cost) return a.add_cost < b.add_cost;
+                        return a.assigned > b.assigned;
+                    });
+                    std::vector<DPNode> pruned;
+                    pruned.reserve(bucket.size());
+                    double best_add = std::numeric_limits<double>::infinity();
+                    for (const auto &node : bucket)
+                    {
+                        if (node.add_cost < best_add)
+                        {
+                            best_add = node.add_cost;
+                            pruned.push_back(node);
+                        }
+                    }
+                    bucket = std::move(pruned);
+                }
+            }
+        }
+
+        const auto &finals = dp[K - 1u][static_cast<std::size_t>(L)];
+        if (finals.empty()) return std::nullopt;
+
+        const double boundary_additive =
+            static_cast<double>(K - 1u) * (static_cast<double>(prefill_chunks) + N) * boundary_seconds;
+        int best_idx = -1;
+        double best_total = std::numeric_limits<double>::infinity();
+        double best_bn = 0.0;
+        for (int i = 0; i < static_cast<int>(finals.size()); ++i)
+        {
+            const double bn = finals[static_cast<std::size_t>(i)].peak_p;
+            const double total = finals[static_cast<std::size_t>(i)].add_cost + C_minus_1 * bn + boundary_additive;
+            if (total < best_total)
+            {
+                best_total = total;
+                best_bn = bn;
+                best_idx = i;
+            }
+        }
+        if (best_idx < 0) return std::nullopt;
+
+        std::vector<int> counts(K, 0);
+        int cur_l = L;
+        int cur_idx = best_idx;
+        for (int s = static_cast<int>(K) - 1; s >= 0; --s)
+        {
+            const auto &node = dp[static_cast<std::size_t>(s)][static_cast<std::size_t>(cur_l)][static_cast<std::size_t>(cur_idx)];
+            counts[static_cast<std::size_t>(s)] = node.assigned;
+            cur_l = node.prev_layers;
+            cur_idx = node.prev_state;
+        }
+        return PlanningPipelineSplitResult{std::move(counts), best_total, best_bn};
     }
 }
