@@ -424,6 +424,23 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             const auto swi = download(swigluCodes), unweighted = download(sharedCodes), outputPack = download(projectionCodes);
             reset();
             ASSERT_TRUE(graph.launch());
+            // Floating decode publishes the activated row rather than separate
+            // Gate/Up scratch. The independent shared Down output remains a
+            // byte oracle; compare activation bytes on the suffix replay too.
+            if (sharedFormat != Format::NativeQuantised)
+            {
+                auto activation = download(floatingGate);
+                EXPECT_EQ(activation.front(), guard);
+                EXPECT_EQ(activation.back(), guard);
+                for (std::size_t j = 1; j + 1 < activation.size(); ++j)
+                    EXPECT_NE(activation[j], guard);
+                const auto gate = std::find(observed.begin(), observed.end(), &floatingGate);
+                ASSERT_NE(gate, observed.end());
+                reference[gate - observed.begin()] = std::move(activation);
+                const auto up = std::find(observed.begin(), observed.end(), &floatingUp);
+                ASSERT_NE(up, observed.end());
+                reference[up - observed.begin()].assign(floatingUp.count, guard);
+            }
             for (std::size_t i = 0; i < observed.size(); ++i)
             {
                 const auto v = download(*observed[i]);
