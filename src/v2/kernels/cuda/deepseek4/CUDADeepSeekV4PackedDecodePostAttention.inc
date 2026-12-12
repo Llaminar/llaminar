@@ -47,6 +47,7 @@ namespace
         float routerWarpSums[32];
         pa::ScoredPostAttentionScratch<1024, 16, kThreads> routing;
         rank_experts::ResidentExpertDecodeScratch experts;
+        pa::FloatingSharedGateScratch floatingSharedGate;
         pa::HostedTicketScratch<kThreads> ticket;
     };
 
@@ -107,7 +108,7 @@ namespace
         publishDecodeFFNRead(a, scratch, grid);
         publishDecodeRoutes<Hosted>(a, scratch, grid);
         if (a.sharedFloating.output)
-            pa::publishFloatingDecodeShared(a.sharedFloating, a.read.output, grid);
+            pa::publishFloatingDecodeShared(a.sharedFloating, a.read.output, scratch.floatingSharedGate, grid);
         pa::publishPackedDecodeExperts<Hosted, !FloatingRoutes>(a.experts, a.terminal, scratch.experts, grid);
         if constexpr (FloatingRoutes)
             pa::publishFloatingDecodeRouted<Hosted>(a.experts, a.routedFloating, a.terminal, grid);

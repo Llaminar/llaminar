@@ -47,9 +47,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         float *gateScratch, *upScratch, *output;
     };
 
+    struct FloatingSharedGateScratch
+    {
+        float gate[expert::original_floating::kThreads], up[expert::original_floating::kThreads];
+    };
+
     /** @brief Original floating shared decode Gate/Up and Down inside the retained whole-layer grid. */
     __device__ __forceinline__ void publishFloatingDecodeShared(const FloatingDecodeSharedExpert &a,
-        const float *hidden, cooperative_groups::grid_group grid)
+        const float *hidden, FloatingSharedGateScratch &scratch, cooperative_groups::grid_group grid)
     {
         namespace warp = device_moe_floating_warp;
         using expert::original_floating::projectWarp;
@@ -59,22 +64,23 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto start = blockIdx.x * warp::columns_per_block + threadIdx.x / warp::width;
         const auto stride = gridDim.x * warp::columns_per_block;
         const bool owner = threadIdx.x % warp::width == 0u;
-        for (auto col = start; col < static_cast<unsigned>(a.gate.n); col += stride)
+        // Spread the narrow Gate/Up wave over the resident grid while keeping
+        // the original 256-partition tree and each partition's K order.
+        for (auto col = blockIdx.x; col < static_cast<unsigned>(a.gate.n); col += gridDim.x)
         {
-            const auto v = projectWarp<true>(a.gate, a.up, static_cast<int>(col), a.format,
-                [&](int k) { return hidden[k]; });
-            if (owner)
-            {
-                a.gateScratch[col] = v.first;
-                a.upScratch[col] = v.second;
-            }
+            expert::original_floating::gateUp(hidden, a.gate, a.up, static_cast<int>(col),
+                a.format, scratch.gate, scratch.up, true);
+            if (threadIdx.x == 0)
+                a.gateScratch[col] = device_swiglu_contract::swigluValue(
+                    scratch.gate[0], scratch.up[0], a.operandLimit);
+            // No next column may overwrite the ordered tree before publication.
+            __syncthreads();
         }
         grid.sync();
         for (auto col = start; col < static_cast<unsigned>(a.down.n); col += stride)
         {
-            const auto v = projectWarp<false>(a.down, {}, static_cast<int>(col), a.format, [&](int k) {
-                return device_swiglu_contract::swigluValue(a.gateScratch[k], a.upScratch[k], a.operandLimit);
-            });
+            const auto v = projectWarp<false>(a.down, {}, static_cast<int>(col), a.format,
+                [&](int k) { return a.gateScratch[k]; });
             if (owner)
                 // The original floating grouped call has one weight of 1.
                 a.output[col] = device_fp32_contract::add(0.0f, device_fp32_contract::multiply(1.0f, v.first));
