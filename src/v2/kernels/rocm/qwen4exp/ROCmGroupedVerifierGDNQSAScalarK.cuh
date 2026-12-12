@@ -871,7 +871,8 @@ namespace llaminar2::rocm::grouped_verifier
 
     /**
      * @brief Exact 0-ULP 1-pass `1.000x`-HBM2 BF16 `qsa_query` (`M <= 8`, `60 CTAs x 8..9 cols`)
-     *        using coalesced 1-`float4`/thread double-buffered LDS `x` staging (`16 KB` total, `0` spills).
+     *        using 5-barrier 2-`ks`-per-barrier coalesced 1-`float4`/thread double-buffered LDS `x`
+     *        staging (`32 KB` total, `0` spills, halving K-loop workgroup barriers vs 10-bar).
      */
     __device__ __forceinline__ void bf16QueryOnePassM8Exact(
         const void *floating_weights,
@@ -888,12 +889,18 @@ namespace llaminar2::rocm::grouped_verifier
         const auto w_rsrc = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(static_cast<const std::uint16_t *>(floating_weights)));
         const auto x_rsrc = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(input));
 
+        // Each double buffer holds 2 ks steps of 8 rows x 256 floats = 16 KB (2 buffers = 32 KB).
+        // Thread tid loads 1 float4: ks_sub = (tid >> 9) [0..1], x_row = (tid >> 6) & 7 [0..7], x_k4 = tid & 63.
         float *s_x0 = lds_64k;
-        float *s_x1 = lds_64k + 8 * 256;
-        const int x_row = tid >> 6;
+        float *s_x1 = lds_64k + 16 * 256;
+        const int ks_sub = tid >> 9;
+        const int x_row = (tid >> 6) & 7;
         const int x_k4 = tid & 63;
         const bool x_load_active = (x_row < live_rows);
-        const std::uint32_t x_row_b = static_cast<std::uint32_t>(x_row) * 10240u + static_cast<std::uint32_t>(x_k4 << 4u);
+        const std::uint32_t x_row_b =
+            static_cast<std::uint32_t>(x_row) * 10240u +
+            static_cast<std::uint32_t>(ks_sub) * 1024u +
+            static_cast<std::uint32_t>(x_k4 << 4u);
         const std::uint32_t c0_b = (static_cast<std::uint32_t>(col_base + team4 * 2) * 2560u + static_cast<std::uint32_t>(t256)) * 2u;
         const std::uint32_t ce_b = (static_cast<std::uint32_t>(col_base + 8) * 2560u + static_cast<std::uint32_t>(t256)) * 2u;
         const int er0 = team4 * 2, er1 = er0 + 1;
@@ -901,59 +908,68 @@ namespace llaminar2::rocm::grouped_verifier
         float a0[8] = {}, a1[8] = {};
         float ae0 = 0.0f, ae1 = 0.0f;
 
-        auto ldX4 = [&](int ks) __attribute__((always_inline)) -> uint4 {
+        auto ldX4 = [&](int pair) __attribute__((always_inline)) -> uint4 {
             return x_load_active
-                ? fast_cb::loadBufL1D4(x_rsrc, x_row_b + static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(ks)) * 1024u)
+                ? fast_cb::loadBufL1D4(x_rsrc, x_row_b + static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(pair)) * 2048u)
                 : make_uint4(0u, 0u, 0u, 0u);
         };
-        auto ldW = [&](int ks, std::uint16_t &u0, std::uint16_t &u1, std::uint16_t &ue) __attribute__((always_inline)) {
-            const std::uint32_t kb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(ks)) * 512u;
-            u0 = fast_cb::loadBufSlc16(w_rsrc, c0_b + kb);
-            u1 = fast_cb::loadBufSlc16(w_rsrc, c0_b + 5120u + kb);
-            ue = has9 ? fast_cb::loadBufL1D16(w_rsrc, ce_b + kb) : 0u;
+        auto ldW2 = [&](int pair,
+                        std::uint16_t &u0a, std::uint16_t &u1a, std::uint16_t &uea,
+                        std::uint16_t &u0b, std::uint16_t &u1b, std::uint16_t &ueb) __attribute__((always_inline)) {
+            const std::uint32_t kb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(pair)) * 1024u;
+            u0a = fast_cb::loadBufSlc16(w_rsrc, c0_b + kb);
+            u1a = fast_cb::loadBufSlc16(w_rsrc, c0_b + 5120u + kb);
+            uea = has9 ? fast_cb::loadBufL1D16(w_rsrc, ce_b + kb) : 0u;
+            u0b = fast_cb::loadBufSlc16(w_rsrc, c0_b + kb + 512u);
+            u1b = fast_cb::loadBufSlc16(w_rsrc, c0_b + 5120u + kb + 512u);
+            ueb = has9 ? fast_cb::loadBufL1D16(w_rsrc, ce_b + kb + 512u) : 0u;
         };
 
-        std::uint16_t u0_c = 0u, u1_c = 0u, ue_c = 0u;
+        std::uint16_t u0a = 0u, u1a = 0u, uea = 0u, u0b = 0u, u1b = 0u, ueb = 0u;
         {
             const uint4 xv0 = ldX4(0);
-            ldW(0, u0_c, u1_c, ue_c);
+            ldW2(0, u0a, u1a, uea, u0b, u1b, ueb);
             if (x_load_active)
                 reinterpret_cast<uint4 *>(s_x0)[tid] = xv0;
         }
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
 #pragma unroll 1
-        for (int ks = 0; ks < 10; ++ks)
+        for (int pair = 0; pair < 5; ++pair)
         {
-            float *sx_r = (ks & 1) ? s_x1 : s_x0;
-            float *sx_w = (ks & 1) ? s_x0 : s_x1;
+            float *sx_r = (pair & 1) ? s_x1 : s_x0;
+            float *sx_w = (pair & 1) ? s_x0 : s_x1;
             uint4 xv_n{};
-            std::uint16_t u0_n = 0u, u1_n = 0u, ue_n = 0u;
-            if (ks + 1 < 10)
+            std::uint16_t n0a = 0u, n1a = 0u, nea = 0u, n0b = 0u, n1b = 0u, neb = 0u;
+            if (pair + 1 < 5)
             {
-                xv_n = ldX4(ks + 1);
-                ldW(ks + 1, u0_n, u1_n, ue_n);
+                xv_n = ldX4(pair + 1);
+                ldW2(pair + 1, n0a, n1a, nea, n0b, n1b, neb);
             }
-            const float w0 = __uint_as_float(static_cast<std::uint32_t>(u0_c) << 16u);
-            const float w1 = __uint_as_float(static_cast<std::uint32_t>(u1_c) << 16u);
-            const float we = __uint_as_float(static_cast<std::uint32_t>(ue_c) << 16u);
+            auto step = [&](float *sxp, std::uint16_t k0, std::uint16_t k1, std::uint16_t ke) __attribute__((always_inline)) {
+                const float w0 = __uint_as_float(static_cast<std::uint32_t>(k0) << 16u);
+                const float w1 = __uint_as_float(static_cast<std::uint32_t>(k1) << 16u);
+                const float we = __uint_as_float(static_cast<std::uint32_t>(ke) << 16u);
 #pragma unroll
-            for (int r = 0; r < 8; ++r)
-            {
-                const float x = sx_r[r * 256 + t256];
-                a0[r] += x * w0;
-                a1[r] += x * w1;
-            }
-            if (has9)
-            {
-                ae0 += sx_r[er0 * 256 + t256] * we;
-                ae1 += sx_r[er1 * 256 + t256] * we;
-            }
-            if (ks + 1 < 10)
+                for (int r = 0; r < 8; ++r)
+                {
+                    const float x = sxp[r * 256 + t256];
+                    a0[r] += x * w0;
+                    a1[r] += x * w1;
+                }
+                if (has9)
+                {
+                    ae0 += sxp[er0 * 256 + t256] * we;
+                    ae1 += sxp[er1 * 256 + t256] * we;
+                }
+            };
+            step(sx_r, u0a, u1a, uea);
+            step(sx_r + 8 * 256, u0b, u1b, ueb);
+            if (pair + 1 < 5)
             {
                 if (x_load_active)
                     reinterpret_cast<uint4 *>(sx_w)[tid] = xv_n;
-                u0_c = u0_n; u1_c = u1_n; ue_c = ue_n;
+                u0a = n0a; u1a = n1a; uea = nea; u0b = n0b; u1b = n1b; ueb = neb;
                 workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
         }

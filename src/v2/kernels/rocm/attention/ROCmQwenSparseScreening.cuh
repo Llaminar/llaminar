@@ -900,27 +900,28 @@ __global__ __launch_bounds__(256, 4) void screenPoolsFP32SingleRow256(QwenSparse
 }
 
 /**
- * @brief Track 76 multi-row zero-query-error `FP32 Q x K8` screener (`4 rows x 64 pools`, 1 wave64/row).
- * @details Each 64-thread row group reads its prepared FP32 query (`4 heads x 128`, 2 KB) as a
- * wave-uniform operand through the scalar cache (`s_load_dwordx16`, 4 words x 4 heads per step)
- * instead of broadcasting it out of LDS: every lane of a wave consumes the identical q element, so an
- * LDS broadcast pays one LDS return per lane while `SMEM` pays one scalar fetch per wave. The q rows
- * are written by `prepareQueryQ8Kernel` in an earlier launch, so the per-dispatch scalar-cache
- * invalidation makes the constant-address read coherent. The per-head FMA order is unchanged
- * (word ascending, `x,y,z,w` within a word), so the scores are bit-identical to the LDS-q form.
- * LDS: conflict-free `sK[64][33]` (8.4 KB), `sKm[64]` (1 KB), and `sMeta[4]` (576 B) = **10,048 B**.
+ * @brief Track 76 multi-row zero-query-error `FP32 Q x K8` screener (`4*RowsPerWave rows x 64 pools`).
+ * @details Each 64-lane group owns `RowsPerWave` strided rows (`wave + rr * 4`, maximizing wave
+ * occupancy for small `live_rows <= 4` while halving `sK` int8->fp32 unpacks and CTA launches for
+ * `RowsPerWave == 2`), reading its prepared FP32 query (`4 heads x 128`, 2 KB/row) as a wave-uniform
+ * operand through the scalar cache (`s_load_dwordx16`, 4 words x 4 heads per step). The per-head FMA
+ * order is unchanged (word ascending, `x,y,z,w` within a word), so scores are bit-identical to the
+ * 1-row/wave LDS-q form.
+ * LDS: conflict-free `sK[64][33]` (8.4 KB), `sKm[64]` (1 KB), and `sMeta[4*RowsPerWave]`
+ * (`576 B` for `4x64` -> **10,048 B**, `1,152 B` for `8x64` -> **10,624 B**).
  */
-template <int KChunk>
-__global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseIndexer p)
+template <int KChunk, int RowsPerWave>
+__device__ __forceinline__ void screenPoolsFP32MultiRowBody(const QwenSparseIndexer &p)
 {
+    constexpr int kRowsPerCta = 4 * RowsPerWave;
     const auto r = indexerReplay(p);
     require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
     if (r.live_rows <= 0)
         return;
-    const int row_base = int(blockIdx.x) * 4;
+    const int row_base = int(blockIdx.x) * kRowsPerCta;
     if (row_base >= r.live_rows)
         return;
-    const int max_row = (row_base + 3 < r.live_rows - 1) ? (row_base + 3) : (r.live_rows - 1);
+    const int max_row = (row_base + kRowsPerCta - 1 < r.live_rows - 1) ? (row_base + kRowsPerCta - 1) : (r.live_rows - 1);
     const int max_blocks = (r.prefix_tokens + max_row + 1) / 4;
     if (max_blocks <= QwenSparseBlocks)
         return;
@@ -929,12 +930,12 @@ __global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseInd
         return;
     const int k_end = (k_start + KChunk < max_blocks) ? (k_start + KChunk) : max_blocks;
 
-    __shared__ __align__(16) std::uint32_t sK[64][33];     // 8,448 B
-    __shared__ __align__(16) float4 sKm[64];               // 1,024 B
-    __shared__ __align__(16) QsaFP32RowMetaLDS sMeta[4];   //   576 B -> 10,048 B total
+    __shared__ __align__(16) std::uint32_t sK[64][33];              // 8,448 B
+    __shared__ __align__(16) float4 sKm[64];                        // 1,024 B
+    __shared__ __align__(16) QsaFP32RowMetaLDS sMeta[kRowsPerCta];  // 576 B (4x64) / 1,152 B (8x64)
 
     const int tid = int(threadIdx.x);
-    if (tid < 64)
+    if (tid < kRowsPerCta * 16)
     {
         const int rl = tid >> 4;
         const int m = tid & 15;
@@ -958,15 +959,11 @@ __global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseInd
             sMeta[rl].flags = 1u;
         }
     }
-    __syncthreads();
 
-    // `rl` is uniform across each wave (wave64: one wave/row; wave32: two waves/row), so `row`,
-    // `row_blocks`, and the query pointer live in SGPRs.
-    const int rl = __builtin_amdgcn_readfirstlane(tid >> 6);
+    // `wave` is uniform across each wave (wave64: one wave/group; wave32: two waves/group), so
+    // `rows[]`, `row_blocks[]`, and the single base query pointer `q_wave0` live in SGPRs.
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int kl = tid & 63;
-    const int row = row_base + rl;
-    const int raw_b = (row < r.live_rows) ? ((r.prefix_tokens + row + 1) / 4) : 0;
-    const int row_blocks = (raw_b > QwenSparseBlocks) ? raw_b : 0;
     using QsaF32x16 = float __attribute__((ext_vector_type(16)));
 #if defined(__HIP_DEVICE_COMPILE__)
     using QsaConstF32x16 = const QsaF32x16 __attribute__((address_space(4)));
@@ -975,9 +972,21 @@ __global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseInd
     using QsaConstF32x16 = const QsaF32x16;
     using QsaConstBytes = const std::uint8_t;
 #endif
-    // Only dereferenced when `row_blocks > 0`, which implies `row < live_rows` (in-bounds q row).
-    const auto *qs = reinterpret_cast<QsaConstF32x16 *>(reinterpret_cast<QsaConstBytes *>(
-        reinterpret_cast<std::uintptr_t>(p.prepared_query) + std::size_t(row) * 512u * sizeof(float)));
+    int rows[RowsPerWave];
+    int row_blocks[RowsPerWave];
+    int any_active = 0;
+    #pragma unroll
+    for (int rr = 0; rr < RowsPerWave; ++rr)
+    {
+        const int rl = wave + rr * 4;
+        rows[rr] = row_base + rl;
+        const int raw_b = (rows[rr] < r.live_rows) ? ((r.prefix_tokens + rows[rr] + 1) / 4) : 0;
+        row_blocks[rr] = (raw_b > QwenSparseBlocks) ? raw_b : 0;
+        any_active |= (row_blocks[rr] > 0) ? 1 : 0;
+    }
+    // Only dereferenced at `rr * 128 + h * 8 + j` when `row_blocks[rr] > 0` (`rows[rr] < live_rows`).
+    const auto *q_wave0 = reinterpret_cast<QsaConstF32x16 *>(reinterpret_cast<QsaConstBytes *>(
+        reinterpret_cast<std::uintptr_t>(p.prepared_query) + std::size_t(row_base + wave) * 512u * sizeof(float)));
     auto *packed_out = reinterpret_cast<std::uint32_t *>(p.scores);
 
     #pragma unroll 1
@@ -1004,36 +1013,70 @@ __global__ __launch_bounds__(256, 3) void screenPoolsFP32Tiled4x64(QwenSparseInd
         __syncthreads();
 
         const int blk = tb + kl;
-        if (row_blocks > 0 && kl < tlen && blk < row_blocks)
+        if (any_active && kl < tlen)
         {
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            float d[RowsPerWave][4] = {};
             #pragma unroll 1
             for (int j = 0; j < 8; ++j)
             {
-                // Head h, words 4j..4j+3 (16 floats) per scalar load; head stride is 8 x 16 floats.
-                const QsaF32x16 Q0 = qs[0 * 8 + j];
-                const QsaF32x16 Q1 = qs[1 * 8 + j];
-                const QsaF32x16 Q2 = qs[2 * 8 + j];
-                const QsaF32x16 Q3 = qs[3 * 8 + j];
+                // Unpack 4 key words ONCE and reuse across all `RowsPerWave` rows in this wave.
+                float kv[4][4];
                 #pragma unroll
                 for (int i = 0; i < 4; ++i)
                 {
                     const std::uint32_t kw = sK[kl][j * 4 + i];
-                    const float k0 = static_cast<float>(static_cast<std::int8_t>(kw & 0xffu));
-                    const float k1 = static_cast<float>(static_cast<std::int8_t>((kw >> 8) & 0xffu));
-                    const float k2 = static_cast<float>(static_cast<std::int8_t>((kw >> 16) & 0xffu));
-                    const float k3 = static_cast<float>(static_cast<std::int8_t>(kw >> 24));
-                    d0 = fmaf(Q0[4 * i + 3], k3, fmaf(Q0[4 * i + 2], k2, fmaf(Q0[4 * i + 1], k1, fmaf(Q0[4 * i + 0], k0, d0))));
-                    d1 = fmaf(Q1[4 * i + 3], k3, fmaf(Q1[4 * i + 2], k2, fmaf(Q1[4 * i + 1], k1, fmaf(Q1[4 * i + 0], k0, d1))));
-                    d2 = fmaf(Q2[4 * i + 3], k3, fmaf(Q2[4 * i + 2], k2, fmaf(Q2[4 * i + 1], k1, fmaf(Q2[4 * i + 0], k0, d2))));
-                    d3 = fmaf(Q3[4 * i + 3], k3, fmaf(Q3[4 * i + 2], k2, fmaf(Q3[4 * i + 1], k1, fmaf(Q3[4 * i + 0], k0, d3))));
+                    kv[i][0] = static_cast<float>(static_cast<std::int8_t>(kw & 0xffu));
+                    kv[i][1] = static_cast<float>(static_cast<std::int8_t>((kw >> 8) & 0xffu));
+                    kv[i][2] = static_cast<float>(static_cast<std::int8_t>((kw >> 16) & 0xffu));
+                    kv[i][3] = static_cast<float>(static_cast<std::int8_t>(kw >> 24));
+                }
+                #pragma unroll
+                for (int rr = 0; rr < RowsPerWave; ++rr)
+                {
+                    if (row_blocks[rr] > 0)
+                    {
+                        // Row stride = 4 rows * 32 vec16/row = 128 vec16 (8192 B, fits in s_load_dwordx16 imm).
+                        const QsaF32x16 Q0 = q_wave0[rr * 128 + 0 * 8 + j];
+                        const QsaF32x16 Q1 = q_wave0[rr * 128 + 1 * 8 + j];
+                        const QsaF32x16 Q2 = q_wave0[rr * 128 + 2 * 8 + j];
+                        const QsaF32x16 Q3 = q_wave0[rr * 128 + 3 * 8 + j];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            d[rr][0] = fmaf(Q0[4 * i + 3], kv[i][3], fmaf(Q0[4 * i + 2], kv[i][2], fmaf(Q0[4 * i + 1], kv[i][1], fmaf(Q0[4 * i + 0], kv[i][0], d[rr][0]))));
+                            d[rr][1] = fmaf(Q1[4 * i + 3], kv[i][3], fmaf(Q1[4 * i + 2], kv[i][2], fmaf(Q1[4 * i + 1], kv[i][1], fmaf(Q1[4 * i + 0], kv[i][0], d[rr][1]))));
+                            d[rr][2] = fmaf(Q2[4 * i + 3], kv[i][3], fmaf(Q2[4 * i + 2], kv[i][2], fmaf(Q2[4 * i + 1], kv[i][1], fmaf(Q2[4 * i + 0], kv[i][0], d[rr][2]))));
+                            d[rr][3] = fmaf(Q3[4 * i + 3], kv[i][3], fmaf(Q3[4 * i + 2], kv[i][2], fmaf(Q3[4 * i + 1], kv[i][1], fmaf(Q3[4 * i + 0], kv[i][0], d[rr][3]))));
+                        }
+                    }
                 }
             }
-            packed_out[std::size_t(row) * p.block_capacity + blk] =
-                qsaPackFP32Joint16BF16(sMeta[rl], sKm[kl], d0, d1, d2, d3);
+            const float4 km = sKm[kl];
+            #pragma unroll
+            for (int rr = 0; rr < RowsPerWave; ++rr)
+            {
+                if (blk < row_blocks[rr])
+                {
+                    packed_out[std::size_t(rows[rr]) * p.block_capacity + blk] =
+                        qsaPackFP32Joint16BF16(sMeta[wave + rr * 4], km, d[rr][0], d[rr][1], d[rr][2], d[rr][3]);
+                }
+            }
         }
-        __syncthreads();
+        if constexpr (KChunk > 64)
+            __syncthreads();
     }
+}
+
+template <int KChunk>
+__global__ __launch_bounds__(256, 6) void screenPoolsFP32Tiled4x64(QwenSparseIndexer p)
+{
+    screenPoolsFP32MultiRowBody<KChunk, 1>(p);
+}
+
+template <int KChunk>
+__global__ __launch_bounds__(256, 5) void screenPoolsFP32Tiled8x64(QwenSparseIndexer p)
+{
+    screenPoolsFP32MultiRowBody<KChunk, 2>(p);
 }
 
 /** @brief Helper packing 4 on-the-fly Track 76 slice-2 int8 codes into one uint32 word. */

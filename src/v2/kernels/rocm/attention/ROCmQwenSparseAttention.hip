@@ -692,6 +692,12 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
                     const int grid_x = (p.block_capacity + 63) / 64;
                     rocm_sparse_detail::screenPoolsFP32SingleRow256<<<grid_x, 256, 0, stream>>>(p);
                 }
+                else if (p.row_capacity > 4)
+                {
+                    constexpr int KChunk = 64;
+                    const dim3 grid((p.row_capacity + 7) / 8, (p.block_capacity + KChunk - 1) / KChunk);
+                    rocm_sparse_detail::screenPoolsFP32Tiled8x64<KChunk><<<grid, 256, 0, stream>>>(p);
+                }
                 else
                 {
                     constexpr int KChunk = 64;
@@ -1194,6 +1200,12 @@ void rocmQwenSparseScreenIntervalsOnly(const QwenSparseIndexer &p, hipStream_t s
         checkLaunch();
         if (p.terminal_row_only || p.row_capacity == 1)
             rocm_sparse_detail::screenPoolsFP32SingleRow256<<<(p.block_capacity + 63) / 64, 256, 0, stream>>>(p);
+        else if (p.row_capacity > 4)
+        {
+            constexpr int KChunk = 64;
+            rocm_sparse_detail::screenPoolsFP32Tiled8x64<KChunk>
+                <<<dim3((p.row_capacity + 7) / 8, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        }
         else
         {
             constexpr int KChunk = 64;

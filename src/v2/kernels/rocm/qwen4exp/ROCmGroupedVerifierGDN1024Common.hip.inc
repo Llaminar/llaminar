@@ -132,6 +132,60 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         acc = shr4(acc) + quarter_value;         // group_lane 15: (((0.0f + q0) + q1) + q2) + q3
         return acc;
     }
+
+    /**
+     * @brief Exact ordered 128-element quarter dot + ascending 0..3 quarter fold delivered at `gl == 7`
+     *        for `8 lanes/vi` (`state[16]`, 2 segments/quarter, 4 waves/CTA = 1.0 wave/SIMD on MI50).
+     *
+     * Segment 0 (`gl & 1 == 0`) accumulates quarter elements `0..15` from `0.0f`, broadcasts via 1-cycle
+     * DPP `quad_perm [0,0,2,2]` (`0xA0`) to segment 1 (`gl & 1 == 1`), which continues `16..31`. The 4
+     * quarter sums at `gl = 1, 3, 5, 7` fold in exact ascending order via 3x DPP `row_shr:2` (`0x112`)
+     * within each 8-lane `local_vi` group (lanes `0..7` and `8..15` of each 16-lane DPP row never cross).
+     * Bit-identical (0-ULP, preserving IEEE `-0.0f`) to `gdn1024OrderedQuarterDot8` + `Fold16Lane15Dpp`.
+     */
+    __device__ __forceinline__ float gdn1024OrderedQuarterDot16Lane7Dpp(
+        const float (&state)[16],
+        const float4 (&vv)[4],
+        int seg) noexcept
+    {
+#pragma clang fp contract(off)
+        float a0 = 0.0f;
+        if (seg == 0)
+        {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                a0 = fmaf(state[i * 4 + 0], vv[i].x, a0);
+                a0 = fmaf(state[i * 4 + 1], vv[i].y, a0);
+                a0 = fmaf(state[i * 4 + 2], vv[i].z, a0);
+                a0 = fmaf(state[i * 4 + 3], vv[i].w, a0);
+            }
+        }
+        float a1 = __uint_as_float(static_cast<unsigned>(
+            __builtin_amdgcn_mov_dpp(static_cast<int>(__float_as_uint(a0)), 0xA0, 0xF, 0xF, true)));
+        if (seg == 1)
+        {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                a1 = fmaf(state[i * 4 + 0], vv[i].x, a1);
+                a1 = fmaf(state[i * 4 + 1], vv[i].y, a1);
+                a1 = fmaf(state[i * 4 + 2], vv[i].z, a1);
+                a1 = fmaf(state[i * 4 + 3], vv[i].w, a1);
+            }
+        }
+        const auto shr2 = [](float v) __attribute__((always_inline)) -> float {
+            return __uint_as_float(static_cast<unsigned>(
+                __builtin_amdgcn_mov_dpp(static_cast<int>(__float_as_uint(v)), 0x112, 0xF, 0xF, true)));
+        };
+        const float t0 = shr2(a1);
+        float zero = 0.0f;
+        __asm__ volatile("" : "+v"(zero));
+        float acc = (zero + t0) + a1; // gl=3: (0.0f + q0) + q1
+        acc = shr2(acc) + a1;         // gl=5: ((0.0f + q0) + q1) + q2
+        acc = shr2(acc) + a1;         // gl=7: (((0.0f + q0) + q1) + q2) + q3
+        return acc;
+    }
 #endif
 
     /**
@@ -2482,11 +2536,10 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const bool retain_rec = !full_snapshots;
             constexpr int key_span = Nk << 7;
             constexpr int cph = 5;
-            const int group_lane = tid & 15;
-            const int local_vi = tid >> 4;
-            const int key_begin = group_lane << 3;
-            const int segment = group_lane & 3;
-            const int quarter = group_lane >> 2;
+            const int gl = tid & 7;        // 0..7 within each 8-lane local_vi group
+            const int seg = gl & 1;        // 0: elems 0..15 of quarter, 1: elems 16..31 of quarter
+            const int local_vi = tid >> 3; // 0..25 -> waves 0..3 (4 waves = 1.0 wave/SIMD!)
+            const int key_begin = gl << 4;
             const int h = bid / cph;
             const int chunk = bid - h * cph;
             const int vi_begin = (chunk * 128) / cph;
@@ -2499,8 +2552,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
             float *compact_head = inv.compact_transaction.storage +
                                   static_cast<std::size_t>(h) * static_cast<std::size_t>(head_stride_f);
-            const std::size_t vi_coal0 = static_cast<std::size_t>(vi) * 128u + static_cast<std::size_t>(group_lane << 2);
-            const std::size_t vi_coal1 = vi_coal0 + 64u;
+            const std::size_t vi_coal0 = static_cast<std::size_t>(vi) * 128u + static_cast<std::size_t>(gl << 2);
 
             // Single-barrier P6a InitQK:
             //   - waves 0..live-1: L2-hot 2-half single-wave64 exact QK L2-norm + v_rows + record_ptr
@@ -2608,17 +2660,20 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            float state[8];
-            if (rec_active)
+            float state[16];
+            if (wave < 4 && rec_active)
             {
-                const float4 *srow = reinterpret_cast<const float4 *>(shared.rec.cp_slab[local_vi]);
-                const float4 r0 = srow[group_lane << 1];
-                const float4 r1 = srow[(group_lane << 1) | 1];
-                state[0] = r0.x; state[1] = r0.y; state[2] = r0.z; state[3] = r0.w;
-                state[4] = r1.x; state[5] = r1.y; state[6] = r1.z; state[7] = r1.w;
+                const float4 *srow = reinterpret_cast<const float4 *>(shared.rec.cp_slab[local_vi] + key_begin);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                {
+                    const float4 r4 = srow[i];
+                    state[i * 4 + 0] = r4.x; state[i * 4 + 1] = r4.y;
+                    state[i * 4 + 2] = r4.z; state[i * 4 + 3] = r4.w;
+                }
             }
 
-            // Concurrent idle-wave execution alongside Rec8 (waves 0..6):
+            // Concurrent idle-wave execution alongside Rec8 (waves 0..3):
             //   - waves 8..11: Deferred FP32 HC injection (`cp_slab[52..54]`, phaseKernargField -> zero SGPR pressure)
             //   - waves 12..15: 100%-coalesced async `cp0` NT streaming from `cp_slab[0..vi_cnt-1]`
             if (wave >= 8 && wave < 12 && bid < (live << 2))
@@ -2709,7 +2764,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
             std::uint32_t suppressed_cp_mask = 0u;
             const std::size_t out_base_off = static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi);
-            if (wave < 7)
+            if (wave < 4)
             {
 #pragma unroll 1
                 for (int row = 0; row < live; ++row)
@@ -2732,56 +2787,69 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     {
                         const float decay = shared.rec.decay[row];
                         const float beta = shared.rec.beta[row];
-                        const float4 k4_0 = *reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + key_begin);
-                        const float4 k4_1 = *reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + key_begin + 4);
+                        float4 kv[4];
+                        const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + key_begin);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            kv[i] = kp[i];
                         const float v_val = shared.rec.v_rows[row][local_vi];
                         {
 #pragma clang fp contract(off)
-                            state[0] = state[0] * decay; state[1] = state[1] * decay;
-                            state[2] = state[2] * decay; state[3] = state[3] * decay;
-                            state[4] = state[4] * decay; state[5] = state[5] * decay;
-                            state[6] = state[6] * decay; state[7] = state[7] * decay;
+#pragma unroll
+                            for (int i = 0; i < 16; ++i)
+                                state[i] = state[i] * decay;
                         }
-                        const float kv_15 = gdn1024OrderedQuarterFold16Lane15Dpp(
-                            gdn1024OrderedQuarterDot8(state, k4_0, k4_1, segment, quarter));
-                        const float d15 = (v_val - kv_15) * beta;
-                        if (retain_rec && group_lane == 15)
+                        const float kv_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, kv, seg);
+                        const float d7 = (v_val - kv_7) * beta;
+                        if (retain_rec && gl == 7)
                         {
                             float *record_ptr = compact_head + rec_offset_f +
                                                 static_cast<std::size_t>(row) * static_cast<std::size_t>(rec_stride_f);
                             record_ptr[inv.compact_transaction.geometry.recordCorrectionOffsetFloats() +
-                                       static_cast<std::size_t>(vi)] = d15;
+                                       static_cast<std::size_t>(vi)] = d7;
                         }
+                        // Broadcast lane 7 of each 8-lane group via bit-mode ds_swizzle (and=0x18, or=0x07).
                         const float delta = __uint_as_float(
-                            __builtin_amdgcn_ds_swizzle(__float_as_uint(d15), (15 << 5) | 0x10));
-                        // Issue q_rows LDS loads ahead of state update to hide ds_read latency behind 8x FMA.
-                        const float4 q4_0 = *reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + key_begin);
-                        const float4 q4_1 = *reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + key_begin + 4);
+                            __builtin_amdgcn_ds_swizzle(__float_as_uint(d7), (7 << 5) | 0x18));
                         {
 #pragma clang fp contract(off)
-                            state[0] = fmaf(delta, k4_0.x, state[0]); state[1] = fmaf(delta, k4_0.y, state[1]);
-                            state[2] = fmaf(delta, k4_0.z, state[2]); state[3] = fmaf(delta, k4_0.w, state[3]);
-                            state[4] = fmaf(delta, k4_1.x, state[4]); state[5] = fmaf(delta, k4_1.y, state[5]);
-                            state[6] = fmaf(delta, k4_1.z, state[6]); state[7] = fmaf(delta, k4_1.w, state[7]);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                state[i * 4 + 0] = fmaf(delta, kv[i].x, state[i * 4 + 0]);
+                                state[i * 4 + 1] = fmaf(delta, kv[i].y, state[i * 4 + 1]);
+                                state[i * 4 + 2] = fmaf(delta, kv[i].z, state[i * 4 + 2]);
+                                state[i * 4 + 3] = fmaf(delta, kv[i].w, state[i * 4 + 3]);
+                            }
                         }
-                        const float out_15 = gdn1024OrderedQuarterFold16Lane15Dpp(
-                            gdn1024OrderedQuarterDot8(state, q4_0, q4_1, segment, quarter));
-                        if (group_lane == 15)
-                            inv.attn_output[static_cast<std::size_t>(row) * static_cast<std::size_t>(Nz) + out_base_off] = out_15;
+                        __builtin_amdgcn_sched_barrier(0);
+                        float4 qv[4];
+                        const float4 *qp = reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + key_begin);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            qv[i] = qp[i];
+                        const float out_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, qv, seg);
+                        if (gl == 7)
+                            inv.attn_output[static_cast<std::size_t>(row) * static_cast<std::size_t>(Nz) + out_base_off] = out_7;
                         if (write_cp)
                         {
                             const std::size_t cp_slot = full_snapshots
                                 ? static_cast<std::size_t>(completed)
                                 : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
-                            // Wave-local 256B coalesced NT checkpoint store in `cp_slab[26..51]` (zero hazard with `cp0`!).
+                            // Wave-local 128B coalesced NT checkpoint store in `cp_slab[26..51]` (zero hazard with `cp0`!).
                             float4 *srow = reinterpret_cast<float4 *>(shared.rec.cp_slab[26 + local_vi]);
-                            srow[group_lane << 1] = make_float4(state[0], state[1], state[2], state[3]);
-                            srow[(group_lane << 1) | 1] = make_float4(state[4], state[5], state[6], state[7]);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                srow[(gl << 2) + i] = make_float4(
+                                    state[i * 4 + 0], state[i * 4 + 1], state[i * 4 + 2], state[i * 4 + 3]);
                             __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                             float *cp_base = compact_head + cp_offset_f +
                                              cp_slot * static_cast<std::size_t>(cp_stride_f);
-                            fast_cb::storeG4NT(reinterpret_cast<float4 *>(cp_base + vi_coal0), srow[group_lane]);
-                            fast_cb::storeG4NT(reinterpret_cast<float4 *>(cp_base + vi_coal1), srow[16 + group_lane]);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                fast_cb::storeG4NT(
+                                    reinterpret_cast<float4 *>(cp_base + vi_coal0 + static_cast<std::size_t>(i) * 32u),
+                                    srow[i * 8 + gl]);
                         }
                     }
                 }
@@ -2795,10 +2863,10 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     inv.compact_transaction.layout, inv.compact_transaction.arithmetic,
                     h, static_cast<unsigned>(live), static_cast<unsigned>(live), suppressed_cp_mask);
             }
-            // Only waves 0..6 write attn_output (consumed by Phase 6b); waves 8..11 (injection_out)
+            // Only waves 0..3 write attn_output (consumed by Phase 6b); waves 8..11 (injection_out)
             // and 12..15 (cp0 NT stores) are never read inside this kernel and drain at s_endpgm.
             // gridBarrier1024 always drains lgkmcnt(0) before workgroupJoin, retiring cp_slab LDS reads.
-            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 7);
+            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
         }
 
         // Phase 6b: 2-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (0B extra PMA BOM!)
@@ -3317,11 +3385,10 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const bool retain_rec = !full_snapshots;
             constexpr int key_span = Nk << 7;
             constexpr int cph = 5;
-            const int group_lane = tid & 15;
-            const int local_vi = tid >> 4;
-            const int key_begin = group_lane << 3;
-            const int segment = group_lane & 3;
-            const int quarter = group_lane >> 2;
+            const int gl = tid & 7;        // 0..7 within each 8-lane local_vi group
+            const int seg = gl & 1;        // 0: elems 0..15 of quarter, 1: elems 16..31 of quarter
+            const int local_vi = tid >> 3; // 0..25 -> waves 0..3 (4 waves = 1.0 wave/SIMD!)
+            const int key_begin = gl << 4;
             const int h = bid / cph;
             const int chunk = bid - h * cph;
             const int vi_begin = (chunk * 128) / cph;
@@ -3333,8 +3400,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             if (src_h < 0) src_h += Nk;
             float *compact_head = inv.compact_transaction.storage +
                                   static_cast<std::size_t>(h) * static_cast<std::size_t>(head_stride_f);
-            const std::size_t vi_coal0 = static_cast<std::size_t>(vi) * 128u + static_cast<std::size_t>(group_lane << 2);
-            const std::size_t vi_coal1 = vi_coal0 + 64u;
+            const std::size_t vi_coal0 = static_cast<std::size_t>(vi) * 128u + static_cast<std::size_t>(gl << 2);
 
             auto stageQKRow = [&](int row) __attribute__((always_inline)) {
                 const float *raw_row = inv.gdn_recurrence_in +
@@ -3436,14 +3502,17 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            float state[8];
-            if (rec_active)
+            float state[16];
+            if (wave < 4 && rec_active)
             {
-                const float4 *srow = reinterpret_cast<const float4 *>(shared.rec.cp_slab[local_vi]);
-                const float4 r0 = srow[group_lane << 1];
-                const float4 r1 = srow[(group_lane << 1) | 1];
-                state[0] = r0.x; state[1] = r0.y; state[2] = r0.z; state[3] = r0.w;
-                state[4] = r1.x; state[5] = r1.y; state[6] = r1.z; state[7] = r1.w;
+                const float4 *srow = reinterpret_cast<const float4 *>(shared.rec.cp_slab[local_vi] + key_begin);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                {
+                    const float4 r4 = srow[i];
+                    state[i * 4 + 0] = r4.x; state[i * 4 + 1] = r4.y;
+                    state[i * 4 + 2] = r4.z; state[i * 4 + 3] = r4.w;
+                }
             }
 
             std::uint32_t suppressed_cp_mask = 0u;
@@ -3469,77 +3538,90 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     {
                         const float decay = shared.rec.decay[row];
                         const float beta = shared.rec.beta[row];
-                        const float4 k4_0 = *reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + key_begin);
-                        const float4 k4_1 = *reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + key_begin + 4);
+                        float4 kv[4];
+                        const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_rows[row] + key_begin);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            kv[i] = kp[i];
                         const float v_val = shared.rec.v_rows[row][local_vi];
                         {
 #pragma clang fp contract(off)
-                            state[0] = state[0] * decay; state[1] = state[1] * decay;
-                            state[2] = state[2] * decay; state[3] = state[3] * decay;
-                            state[4] = state[4] * decay; state[5] = state[5] * decay;
-                            state[6] = state[6] * decay; state[7] = state[7] * decay;
+#pragma unroll
+                            for (int i = 0; i < 16; ++i)
+                                state[i] = state[i] * decay;
                         }
-                        const float kv_15 = gdn1024OrderedQuarterFold16Lane15Dpp(
-                            gdn1024OrderedQuarterDot8(state, k4_0, k4_1, segment, quarter));
-                        const float d15 = (v_val - kv_15) * beta;
-                        if (retain_rec && group_lane == 15)
+                        const float kv_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, kv, seg);
+                        const float d7 = (v_val - kv_7) * beta;
+                        if (retain_rec && gl == 7)
                         {
                             float *record_ptr = compact_head + rec_offset_f +
                                                 static_cast<std::size_t>(row) * static_cast<std::size_t>(rec_stride_f);
                             record_ptr[inv.compact_transaction.geometry.recordCorrectionOffsetFloats() +
-                                       static_cast<std::size_t>(vi)] = d15;
+                                       static_cast<std::size_t>(vi)] = d7;
                         }
                         const float delta = __uint_as_float(
-                            __builtin_amdgcn_ds_swizzle(__float_as_uint(d15), (15 << 5) | 0x10));
-                        const float4 q4_0 = *reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + key_begin);
-                        const float4 q4_1 = *reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + key_begin + 4);
+                            __builtin_amdgcn_ds_swizzle(__float_as_uint(d7), (7 << 5) | 0x18));
                         {
 #pragma clang fp contract(off)
-                            state[0] = fmaf(delta, k4_0.x, state[0]); state[1] = fmaf(delta, k4_0.y, state[1]);
-                            state[2] = fmaf(delta, k4_0.z, state[2]); state[3] = fmaf(delta, k4_0.w, state[3]);
-                            state[4] = fmaf(delta, k4_1.x, state[4]); state[5] = fmaf(delta, k4_1.y, state[5]);
-                            state[6] = fmaf(delta, k4_1.z, state[6]); state[7] = fmaf(delta, k4_1.w, state[7]);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                state[i * 4 + 0] = fmaf(delta, kv[i].x, state[i * 4 + 0]);
+                                state[i * 4 + 1] = fmaf(delta, kv[i].y, state[i * 4 + 1]);
+                                state[i * 4 + 2] = fmaf(delta, kv[i].z, state[i * 4 + 2]);
+                                state[i * 4 + 3] = fmaf(delta, kv[i].w, state[i * 4 + 3]);
+                            }
                         }
-                        const float out_15 = gdn1024OrderedQuarterFold16Lane15Dpp(
-                            gdn1024OrderedQuarterDot8(state, q4_0, q4_1, segment, quarter));
-                        if (group_lane == 15)
-                            inv.attn_output[static_cast<std::size_t>(row) * static_cast<std::size_t>(Nz) + out_base_off] = out_15;
+                        __builtin_amdgcn_sched_barrier(0);
+                        float4 qv[4];
+                        const float4 *qp = reinterpret_cast<const float4 *>(shared.rec.q_rows[row] + key_begin);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            qv[i] = qp[i];
+                        const float out_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, qv, seg);
+                        if (gl == 7)
+                            inv.attn_output[static_cast<std::size_t>(row) * static_cast<std::size_t>(Nz) + out_base_off] = out_7;
                         if (write_cp)
                         {
                             const std::size_t cp_slot = full_snapshots
                                 ? static_cast<std::size_t>(completed)
                                 : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
                             float4 *srow = reinterpret_cast<float4 *>(shared.rec.cp_slab[26 + local_vi]);
-                            srow[group_lane << 1] = make_float4(state[0], state[1], state[2], state[3]);
-                            srow[(group_lane << 1) | 1] = make_float4(state[4], state[5], state[6], state[7]);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                srow[(gl << 2) + i] = make_float4(
+                                    state[i * 4 + 0], state[i * 4 + 1], state[i * 4 + 2], state[i * 4 + 3]);
                             __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                             float *cp_base = compact_head + cp_offset_f +
                                              cp_slot * static_cast<std::size_t>(cp_stride_f);
-                            fast_cb::storeG4NT(reinterpret_cast<float4 *>(cp_base + vi_coal0), srow[group_lane]);
-                            fast_cb::storeG4NT(reinterpret_cast<float4 *>(cp_base + vi_coal1), srow[16 + group_lane]);
+#pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                fast_cb::storeG4NT(
+                                    reinterpret_cast<float4 *>(cp_base + vi_coal0 + static_cast<std::size_t>(i) * 32u),
+                                    srow[i * 8 + gl]);
                         }
                     }
                 }
             };
 
-            // Hide rows 8..15 InitQK (waves 8..11) + cp0 NT stream (waves 12..15) inside Rec rows 0..7 (waves 0..6);
-            // single loop body keeps only one inlined copy of runRecRange for compact L1I footprint (-2.1 us!).
+            // Hide rows 8..15 InitQK (1 row/wave on waves 4..11) + cp0 NT stream (waves 12..15) inside Rec rows 0..7
+            // (waves 0..3 = 1.0 wave/SIMD); single loop body keeps one inlined copy of runRecRange for compact L1I.
             // HC injection already ran for free in P2 idle waves 12..15!
             const int r_mid = (live < 8) ? live : 8;
 #pragma unroll 1
-            for (int seg = 0; seg < 2; ++seg)
+            for (int seg_idx = 0; seg_idx < 2; ++seg_idx)
             {
-                if (wave < 7)
+                if (wave < 4)
                 {
-                    runRecRange((seg == 0) ? 0 : 8, (seg == 0) ? r_mid : live);
+                    runRecRange((seg_idx == 0) ? 0 : 8, (seg_idx == 0) ? r_mid : live);
                 }
-                else if (seg == 0 && wave >= 8 && wave < 12)
+                else if (seg_idx == 0 && wave >= 4 && wave < 12)
                 {
-                    const int w4 = wave - 8;
-                    if (8 + w4 < live) stageQKRow(8 + w4);
-                    if (12 + w4 < live) stageQKRow(12 + w4);
+                    const int r_hi = 4 + wave; // waves 4..11 -> rows 8..15 (1 row/wave!)
+                    if (r_hi < live)
+                        stageQKRow(r_hi);
                 }
-                else if (seg == 0 && wave >= 12)
+                else if (seg_idx == 0 && wave >= 12)
                 {
                     const int t256 = ((wave - 12) << 6) | lane;
                     const int n_f4 = vi_cnt * 32;
@@ -3549,7 +3631,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     for (int i = t256; i < n_f4; i += 256)
                         fast_cb::storeG4NT(dst_cp0 + i, src_lds[i]);
                 }
-                if (seg == 0)
+                if (seg_idx == 0)
                 {
                     if (live <= 8)
                         break;
@@ -3565,7 +3647,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     inv.compact_transaction.layout, inv.compact_transaction.arithmetic,
                     h, static_cast<unsigned>(live), static_cast<unsigned>(live), suppressed_cp_mask);
             }
-            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 7);
+            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
         }
 
         // Phase 6b: All-60-CTA 2-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (0B extra PMA BOM!)
