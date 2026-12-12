@@ -168,9 +168,22 @@ namespace llaminar2::deepseek4::cuda::post_attention
             bool needed = sharedReadsAll;
             if (lane < topK && !needed) needed = inverse[static_cast<std::size_t>(row) * topK + lane] >= 0;
             if (!__any_sync(0xffffffffu, needed)) continue;
-            for (auto chunk = threadIdx.x >> 5u; chunk < packets; chunk += warps)
+            // Load the next independent K32 stripe before reducing this
+            // one. Each stripe keeps the same warp lanes and scale tree.
+            const auto rowBase = static_cast<std::size_t>(row) * packets;
+            auto chunk = threadIdx.x >> 5u;
+            for (; chunk + warps < packets; chunk += 2u * warps)
             {
-                const auto packet = static_cast<std::size_t>(row) * packets + chunk;
+                const auto first = rowBase + chunk;
+                const auto next = first + warps;
+                const float v0 = input[first * 32u + lane];
+                const float v1 = input[next * 32u + lane];
+                expert::publishExpertK32(v0, codes + first * 32u, scales + first, lane);
+                expert::publishExpertK32(v1, codes + next * 32u, scales + next, lane);
+            }
+            if (chunk < packets)
+            {
+                const auto packet = rowBase + chunk;
                 expert::publishExpertK32(input[packet * 32u + lane], codes + packet * 32u, scales + packet, lane);
             }
         }
