@@ -62,7 +62,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param out Existing device-only bank overwritten up to its live extent, including zero.
      * @param scan Scratch of the one control CTA in the surrounding resident kernel.
      * @details Each integer count owns one interval and experts retain the
-     * original descriptor order. No sentinel-tail scan or capacity clearing.
+     * original descriptor order in this ascending form (also used by draft).
+     * The Hopper prefill heavy-first form below emits the same intervals.
+     * Neither scans sentinel tails nor clears capacity.
      */
     template<unsigned TileRows = expert::kGroupedImmaTileRows>
     __device__ __forceinline__ void buildLiveExpertDirectory(const expert::ResidentExpertGroups &g,
@@ -92,6 +94,49 @@ namespace llaminar2::deepseek4::cuda::post_attention
             for (auto tile = 0u; tile < n; ++tile)
             {
                 const auto row = tile * TileRows;
+                if (row >= directory::kMaximumRows) __trap();
+                out.tiles[offset + tile] = (row << directory::kExpertBits) | expertID;
+            }
+            base += batch;
+            __syncthreads(); // All lanes consumed this exact scan before a new expert batch may reuse it.
+        }
+        if (threadIdx.x == 0u) *out.extent = base;
+    }
+
+    /** @brief On Hopper, emit descending live M16 buckets, stable within each bucket. */
+    template<unsigned TileRows>
+    __device__ __forceinline__ void buildHeavyFirstExpertDirectory(const expert::ResidentExpertGroups &g,
+        const LiveExpertDirectory &out, unsigned (&scan)[expert::kResidentGroupedImmaThreads])
+    {
+        constexpr unsigned threads = expert::kResidentGroupedImmaThreads;
+        unsigned base = 0u;
+        static_assert((TileRows >= 16u && TileRows % 16u == 0u));
+        for (unsigned bucket = TileRows / 16u; bucket; --bucket)
+        for (auto first = 0u; first < static_cast<unsigned>(g.experts); first += threads)
+        {
+            const auto tid = threadIdx.x;
+            const auto expertID = first + tid;
+            const int count = expertID < static_cast<unsigned>(g.experts) ? g.counts[expertID] : 0;
+            if (count < 0 || count > g.slots) __trap();
+            const unsigned full = static_cast<unsigned>(count) / TileRows;
+            const unsigned tail = static_cast<unsigned>(count) % TileRows;
+            const unsigned fullInBucket = bucket == TileRows / 16u ? full : 0u;
+            const unsigned n = fullInBucket + (tail != 0u && (groupedTilesFor(tail, 16u) == bucket));
+            scan[tid] = n;
+            __syncthreads();
+            for (unsigned stride = 1u; stride < threads; stride <<= 1u)
+            {
+                const auto addend = tid < stride ? 0u : scan[tid - stride];
+                __syncthreads();
+                scan[tid] += addend;
+                __syncthreads();
+            }
+            const auto batch = scan[threads - 1u];
+            if (batch > out.capacity - base) __trap();
+            const auto offset = base + scan[tid] - n;
+            for (auto tile = 0u; tile < n; ++tile)
+            {
+                const auto row = (tile < fullInBucket ? tile : full) * TileRows;
                 if (row >= directory::kMaximumRows) __trap();
                 out.tiles[offset + tile] = (row << directory::kExpertBits) | expertID;
             }
@@ -169,13 +214,37 @@ namespace llaminar2::deepseek4::cuda::post_attention
         using G=expert::ResidentRoutedImmaGeometry;
         constexpr auto geometry=G::compiled();
         static_assert(G::teams*G::teamThreads==expert::kResidentGroupedImmaThreads);
-        if(blockIdx.x==0u) buildLiveExpertDirectory<geometry.rowCapacity>(a.groups,a.live,scratch);
+        // Only the measured compiled Hopper geometry uses four M16 subtiles
+        // per 64-row ticket. Other geometries retain ascending ownership.
+        constexpr bool balance = geometry.rowCapacity == 64u;
+        if (blockIdx.x == 0u)
+        {
+            if constexpr (balance)
+                buildHeavyFirstExpertDirectory<geometry.rowCapacity>(a.groups, a.live, scratch);
+            else
+                buildLiveExpertDirectory<geometry.rowCapacity>(a.groups, a.live, scratch);
+        }
         grid.sync();
         const auto tickets=*a.live.extent;
         const unsigned team=threadIdx.x/G::teamThreads;
         const auto first=static_cast<std::size_t>(blockIdx.x)*G::teams+team;
         const auto step=static_cast<std::size_t>(gridDim.x)*G::teams;
+        // Heavy-first ordering plus serpentine ownership spreads the heavier
+        // front of successive waves across opposite ends of the team grid.
+        // Reverse only live tickets, including the ragged last wave. Operands,
+        // output addresses and per-row fold order remain fixed.
         const auto ticket=[&](std::size_t linear,unsigned columns,unsigned stripe) {
+            if constexpr (balance)
+            {
+                const auto wave = linear / step;
+                if (wave & 1u)
+                {
+                    const auto base = wave * step;
+                    const auto remaining = static_cast<std::size_t>(tickets) * columns - base;
+                    const auto width = remaining < step ? remaining : step;
+                    linear = base + (width - 1u - (linear - base));
+                }
+            }
             const auto word=a.groups.directory[linear/columns];
             const unsigned ex=word&directory::kExpertMask;
             const int row=static_cast<int>(word>>directory::kExpertBits);

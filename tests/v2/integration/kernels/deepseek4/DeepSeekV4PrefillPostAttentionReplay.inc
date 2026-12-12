@@ -107,7 +107,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     cudaPrefillContext_bindWorkspace(denseContext.get(), partials.data, partials.count * sizeof(float));
     DeviceBuffer<int> counts(experts), offsets(experts), groupedSlots(slots), inverse(slots), runtimeIDs(slots), runtimeOwners(slots);
     DeviceBuffer<float> groupedWeights(slots), runtimeWeights(slots);
-    DeviceBuffer<std::uint32_t> directory(directoryCapacity + 1u);
+    DeviceBuffer<std::uint32_t> directory(directoryCapacity + 1u), referenceDirectory(directoryCapacity);
     DeviceBuffer<DeviceNativeQuantisedMatrixDesc> gate(experts), up(experts), down(experts);
     using FloatMeta = llaminar2::DeviceMoEFloatingMatrixDesc;
     using Format = llaminar2::DeviceMoEWeightFormat;
@@ -741,15 +741,15 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                     upload(hiddenCodes, codeOracle); upload(hiddenScales, scaleOracle);
                     constexpr auto c = moe::GroupedImmaColumns::Columns32;
                     const auto sourceRows = llaminar2::MoEGroupedSourceRows::routeIndices(groupedSlots.data, active, topK);
-                    ASSERT_TRUE(cudaMoEGroupedImma_buildDirectory(counts.data, directory.data + 1, experts, active * topK,
+                    ASSERT_TRUE(cudaMoEGroupedImma_buildDirectory(counts.data, referenceDirectory.data, experts, active * topK,
                         directoryCapacity, llaminar2::cuda::moe::kGroupedImmaTileRows, ordinal, stream_));
                     ASSERT_TRUE(cudaMoEGroupedImma_projectGateUpSwiGlu(hiddenCodes.data, hiddenScales.data, sourceRows,
-                        gate.data, up.data, counts.data, offsets.data, directory.data + 1, swigluCodes.data, swigluScales.data,
+                        gate.data, up.data, counts.data, offsets.data, referenceDirectory.data, swigluCodes.data, swigluScales.data,
                         directoryCapacity, experts, active * topK, intermediate, width,
                         (1u << rg.codebook_id) | (1u << ru.codebook_id), gateParts,
                         c, moe::GroupedImmaGateUpSchedule::PairedProjections, ordinal, stream_, clamp));
                     ASSERT_TRUE(cudaMoEGroupedImma_project(swigluCodes.data, swigluScales.data, down.data, counts.data,
-                        offsets.data, directory.data + 1, groupedWeights.data, compact.data, directoryCapacity, experts,
+                        offsets.data, referenceDirectory.data, groupedWeights.data, compact.data, directoryCapacity, experts,
                         active * topK, width, intermediate, 1u << rd.codebook_id, downParts, c,
                         llaminar2::cuda::moe::kGroupedImmaTileRows, ordinal, stream_));
                 }
@@ -844,6 +844,15 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 for (int e = 0; e < experts; ++e)
                     for (int first = 0; first < expectedCounts[e]; first += ticketRows)
                         expectedDirectory.push_back(static_cast<unsigned>(first * 1024 + e));
+                if (hopper)
+                {
+                    const auto liveM16 = [&](unsigned word) {
+                        const int live = std::min(ticketRows, expectedCounts[word % 1024] - int(word / 1024));
+                        return (live + 15) / 16;
+                    };
+                    std::stable_sort(expectedDirectory.begin() + 1, expectedDirectory.end(),
+                        [&](unsigned lhs, unsigned rhs) { return liveM16(lhs) > liveM16(rhs); });
+                }
                 expectedDirectory[0] = expectedDirectory.size() - 1;
                 ASSERT_LE(expectedDirectory[0], directoryCapacity);
                 expectedDirectory.resize(directory.count, 0xcac31462u);
