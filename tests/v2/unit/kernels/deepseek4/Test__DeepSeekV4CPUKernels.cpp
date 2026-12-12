@@ -21,6 +21,7 @@
 #include "kernels/KernelFactory.h"
 #include "kernels/common/CountedIndexerPass.h"
 #include "kernels/common/CountedIndexerKeyRanges.h"
+#include "kernels/common/CountedIndexerOwnership.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "tensors/TensorClasses.h"
@@ -1021,6 +1022,58 @@ TEST(DeepSeekV4BufferLayout, CountedIndexerKeyRangesCoverRaggedRowsExactlyOnce)
         }
     }
     EXPECT_TRUE(crossedInteriorSaturation);
+}
+
+TEST(DeepSeekV4BufferLayout, CountedIndexerOwnershipSnapsOnlySaturatedRowWaves)
+{
+    constexpr unsigned ratio = 4, ctas = 132;
+    for (const unsigned rows : {0, 7, 1047, 1048, 1049, 1055, 1056, 1057, 2096, 2097, 2112, 3072})
+    for (const unsigned groupRows : {8, 16})
+    for (const unsigned keyTile : {64, 128})
+    for (const unsigned pool : {513, 8192, 65472, 262144})
+    for (const unsigned first : {2048u, pool * ratio - 1u, pool * ratio - rows / 2u})
+    {
+        std::vector<std::uint64_t> prefix{0};
+        for (unsigned base = 0; base < rows; base += groupRows)
+        {
+            const auto v = std::min(pool, (first + std::min(rows, base + groupRows)) / ratio);
+            prefix.push_back(prefix.back() + (v + keyTile - 1u) / keyTile);
+        }
+        const unsigned groups = static_cast<unsigned>(prefix.size() - 1u);
+        const CountedIndexerOwnership owner{{first, rows, groupRows, ratio, keyTile, pool}, ctas};
+        std::uint64_t tiles = 0;
+        for (unsigned cta = 0; cta < ctas; ++cta)
+        {
+            auto cursor = owner.begin(cta);
+            auto index = prefix.back() * cta / ctas;
+            const auto end = prefix.back() * (cta + 1u) / ctas;
+            unsigned nextGroup = cta;
+            while (cursor.more())
+            {
+                const auto range = owner.take(cursor);
+                ASSERT_LT(range.group, groups);
+                ASSERT_LT(range.firstTile, range.pastTile);
+                ASSERT_LE(range.pastTile, prefix[range.group+1u] - prefix[range.group]);
+                if (groups >= ctas)
+                {
+                    ASSERT_EQ(range.group, nextGroup);
+                    ASSERT_EQ(range.firstTile, 0u);
+                    ASSERT_EQ(range.pastTile, prefix[range.group+1u] - prefix[range.group]);
+                    nextGroup += ctas;
+                }
+                else
+                {
+                    ASSERT_EQ(prefix[range.group] + range.firstTile, index);
+                    index = prefix[range.group] + range.pastTile;
+                    ASSERT_LE(index, end);
+                }
+                tiles += range.pastTile - range.firstTile;
+            }
+            if (groups < ctas) EXPECT_EQ(index, end);
+            else EXPECT_GE(nextGroup, groups);
+        }
+        EXPECT_EQ(tiles, prefix.back());
+    }
 }
 
 TEST(DeepSeekV4BufferLayout, ExtensionBytesEqualResolvedDeclarations)

@@ -11,7 +11,7 @@
 #include "CUDADeepSeekV4FixedDecodeGrid.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/CountedIndexerPass.h"
-#include "kernels/common/CountedIndexerKeyRanges.h"
+#include "kernels/common/CountedIndexerOwnership.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 
 #include <cooperative_groups.h>
@@ -74,8 +74,7 @@ namespace
         if (!rows || !pass.pitch || pass.rows >= resident) return pass.blocks(resident);
         const auto bound = [&](unsigned base, unsigned count) {
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
-            const auto work = countedScoreRanges(s, span);
-            return work.prefix(work.groups());
+            return CountedIndexerOwnership{countedScoreRanges(s, span), resident}.scoreBlocks();
         };
         const unsigned full = rows / pass.rows, tail = rows % pass.rows;
         const auto fullWork = bound((full - 1u) * pass.rows, pass.rows);
@@ -86,56 +85,46 @@ namespace
     }
 
     /** @brief Resident row-group × key-range scoring and original ordered radix selection. */
-    __global__ __launch_bounds__(backend::kThreads, 1) void competitiveShortlistKernel(
+    __global__ __launch_bounds__(counted_indexer::kCompileThreads, 1) void competitiveShortlistKernel(
         const __grid_constant__ CompetitiveShortlist s, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(backend::liveRows(s.indexer.extent));
         if (!rows) backend::invalidDeviceState();
         const auto start = checkedStart(s.indexer.positions, rows);
         const auto pass = countedScorePass(s, start, rows);
-        if (gridDim.x != countedScoreBlocks(s, start, rows, pass, resident)) backend::invalidDeviceState();
+        if (blockDim.x != s.tile.threads() || gridDim.x != countedScoreBlocks(s, start, rows, pass, resident))
+            backend::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
-        __shared__ backend::IndexerShortlistScratch selection;
         extern __shared__ __align__(16) std::uint8_t scoreShared[];
         for (unsigned base = 0u; base < rows;)
         {
             const auto count = min(pass.rows, rows - base);
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
-            const auto work = countedScoreRanges(s, span);
-            const auto tiles = work.prefix(work.groups());
-            auto begin = work.boundary(tiles, blockIdx.x, gridDim.x);
-            const auto end = work.boundary(tiles, blockIdx.x + 1u, gridDim.x);
-            if (begin < end)
+            const CountedIndexerOwnership work{countedScoreRanges(s, span), gridDim.x};
+            auto owner = work.begin(blockIdx.x);
+            while (owner.more())
             {
-                auto group = work.locate(begin);
-                auto groupStart = work.prefix(group);
-                while (begin < end)
-                {
-                    const auto groupEnd = groupStart + work.tiles(group);
-                    const auto stop = end < groupEnd ? end : groupEnd;
-                    const auto row = group * s.tile.rows;
-                    counted_indexer::scoreRows(s.indexer, s.tile, start, base, span.skipped + row,
-                        min(s.tile.rows, span.rows - row), pass.pitch, static_cast<unsigned>(begin - groupStart),
-                        static_cast<unsigned>(stop - groupStart), scoreShared);
-                    begin = stop;
-                    ++group;
-                    groupStart = groupEnd;
-                }
+                const auto range = work.take(owner);
+                const auto row = range.group * s.tile.rows;
+                const auto owners = counted_indexer::scoreRowsForGroup(base, span.skipped + row,
+                    min(s.tile.rows, span.rows - row));
+                counted_indexer::scoreRows(s.indexer, s.tile, start, owners, pass.pitch,
+                    range.firstTile, range.pastTile, scoreShared);
             }
             // No score has a reader before the whole pass is complete. An
             // all-fit pass needs neither score writes nor this dependency.
-            if (tiles) grid.sync();
+            if (span.rows) grid.sync();
             for (auto k = blockIdx.x; k < count; k += gridDim.x)
             {
-                const auto visible = min((start + base + k + 1u) / s.work.interval,
+                const auto address = counted_indexer::scoreRowsForGroup(base, k, 1u).at(0u);
+                const auto visible = min((start + address.query + 1u) / s.work.interval,
                     static_cast<unsigned>(s.indexer.poolRows));
-                backend::publishIndexerShortlistRow<IndexerTopKArgs, true>(s.indexer,
-                    static_cast<int>(base + k), static_cast<int>(k), static_cast<int>(visible),
-                    true, selection, static_cast<int>(pass.pitch));
+                counted_indexer::publishShortlistRow(s.indexer, static_cast<int>(address.query),
+                    static_cast<int>(address.score), static_cast<int>(visible), true, pass.pitch);
                 __syncthreads();
             }
             base += count;
-            if (base < rows && tiles) grid.sync(); // Last readers release reusable score storage.
+            if (base < rows && span.rows) grid.sync(); // Last readers release reusable score storage.
         }
     }
 
@@ -426,9 +415,12 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             check(cudaFuncGetAttributes(&attr, entry), "DeepSeek-V4 counted indexer resources");
             const auto limit = cudaHardwareMetadata().at(current).shared_memory_optin_per_block;
             if (limit <= attr.sharedSizeBytes) throw std::invalid_argument("DeepSeek-V4 counted indexer has no dynamic shared budget");
-            p.indexed->tile = counted_indexer::quote(i, limit - attr.sharedSizeBytes);
-            const auto bytes = p.indexed->tile.bytes(i.format);
-            p.cooperative.emplace(Native::prepare(device, entry, backend::kThreads, bytes, generation,
+            const auto admittedThreads = static_cast<unsigned>(attr.maxThreadsPerBlock);
+            if (admittedThreads != 256u && admittedThreads != counted_indexer::kMaxThreads)
+                throw std::invalid_argument("DeepSeek-V4 counted indexer has an unexpected loaded CTA bound");
+            p.indexed->tile = counted_indexer::quote(i, limit - attr.sharedSizeBytes, admittedThreads);
+            const auto bytes = p.indexed->tile.bytes(static_cast<unsigned>(i.heads), i.format);
+            p.cooperative.emplace(Native::prepare(device, entry, p.indexed->tile.threads(), bytes, generation,
                 NativeResidentLaunchPolicy::Cooperative, reserve));
         }
     }
@@ -466,8 +458,8 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     auto raw = impl_->raw;
     void *attentionArgs[]{predecoded ? static_cast<void *>(&*predecoded) : static_cast<void *>(&attention)}, *rawArgs[]{&raw};
     const auto work = [](void *function, void **arguments, unsigned shared = 0u,
-        CUDACapturedKernelGrid grid = CUDACapturedKernelGrid::Ordinary) {
-        return CUDACapturedKernelWork{{.func = function, .gridDim = dim3(1), .blockDim = dim3(backend::kThreads),
+        CUDACapturedKernelGrid grid = CUDACapturedKernelGrid::Ordinary, unsigned threads = backend::kThreads) {
+        return CUDACapturedKernelWork{{.func = function, .gridDim = dim3(1), .blockDim = dim3(threads),
             .sharedMemBytes = shared, .kernelParams = arguments}, grid};
     };
     cudaGraphDeviceNode_t shortlist{}, sparseHandle{}, rawHandle{};
@@ -508,7 +500,8 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
             control.func = reinterpret_cast<void *>(selectPrefillCSAProjectionOwnedRawGrids);
             control.kernelParams = controlArgs;
             const std::array chain{work(const_cast<void *>(impl_->cooperative->function()), scoreArgs,
-                static_cast<unsigned>(impl_->cooperative->dynamicSharedBytes()), CUDACapturedKernelGrid::Cooperative), sparse};
+                static_cast<unsigned>(impl_->cooperative->dynamicSharedBytes()), CUDACapturedKernelGrid::Cooperative,
+                impl_->cooperative->threads()), sparse};
             status = appendCUDADeferredKernelChain(native, control, std::size(controlArgs), chain);
         }
         else
@@ -528,7 +521,8 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
         control.func = reinterpret_cast<void *>(selectPrefillCSAGrids);
         control.kernelParams = controlArgs;
         const std::array chain{work(const_cast<void *>(impl_->cooperative->function()), scoreArgs,
-            static_cast<unsigned>(impl_->cooperative->dynamicSharedBytes()), CUDACapturedKernelGrid::Cooperative), sparse, window};
+            static_cast<unsigned>(impl_->cooperative->dynamicSharedBytes()), CUDACapturedKernelGrid::Cooperative,
+            impl_->cooperative->threads()), sparse, window};
         status = appendCUDADeferredKernelChain(native, control, std::size(controlArgs), chain);
     }
     else

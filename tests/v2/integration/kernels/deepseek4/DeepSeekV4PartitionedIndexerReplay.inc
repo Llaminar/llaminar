@@ -3,7 +3,8 @@
  */
 #include <numeric>
 
-void DeepSeekV4CUDAKernels::replayPartitionedIndexer(int context, int capacity, int deepRows)
+void DeepSeekV4CUDAKernels::replayPartitionedIndexer(int context, int capacity, int deepRows,
+    int idxWidth, int idxHeads, IndexerReplayGeometry geometry)
 {
     namespace backend = llaminar2::deepseek4::cuda;
     int ordinal = -1;
@@ -13,14 +14,15 @@ void DeepSeekV4CUDAKernels::replayPartitionedIndexer(int context, int capacity, 
     const auto &hardware = llaminar2::cudaHardwareMetadata().at(ordinal);
     if (hardware.sm_major != 9 || hardware.sm_minor != 0 || !backend::prefillDecodedKVCompiled())
         GTEST_SKIP() << "Requires the counted Hopper prefill roster";
-    constexpr int width = 128, idxHeads = 64, window = 11, ratio = 4, top = 512;
-    constexpr int threads = 256, idGuard = -53;
+    constexpr int width = 128, window = 11, ratio = 4, top = 512;
+    constexpr unsigned threads = 512;
+    constexpr int idGuard = -53;
     constexpr float scoreGuard = -797.f;
     const int poolRows = context / ratio;
-    const int slabRows = (64 * 1024 * 1024 / sizeof(float)) / poolRows;
-    const PackedIndexerKeyFormat keyFormat{width};
+    const int slabRows = std::min(capacity, static_cast<int>((64 * 1024 * 1024 / sizeof(float)) / poolRows));
+    const PackedIndexerKeyFormat keyFormat{idxWidth};
     const PackedKVEntryFormat kvFormat{width, 64};
-    const auto querySize = std::size_t(capacity) * idxHeads * width;
+    const auto querySize = std::size_t(capacity) * idxHeads * idxWidth;
     const auto slabSize = std::size_t(slabRows) * poolRows;
     const auto outputSize = std::size_t(capacity) * width;
     DeviceBuffer<float> idxQuery(querySize), idxWeights(capacity * idxHeads), scores(slabSize),
@@ -41,9 +43,12 @@ void DeepSeekV4CUDAKernels::replayPartitionedIndexer(int context, int capacity, 
     for (int r = 0; r < deepRows; ++r)
         for (int h = 0; h < idxHeads; ++h)
         {
-            const auto base = (std::size_t(r) * idxHeads + h) * width;
-            q[base] = static_cast<float>(1 + (r & 1));
-            q[base + 1] = static_cast<float>(1 + ((r >> 1) & 1));
+            const auto base = (std::size_t(r) * idxHeads + h) * idxWidth;
+            for (int blk = 0; blk < keyFormat.scaleCount(); ++blk)
+            {
+                q[base + 32u * blk] = static_cast<float>(1 + (r & 1));
+                q[base + 32u * blk + 1u] = static_cast<float>(1 + ((r >> 1) & 1));
+            }
         }
     upload(idxQuery, q);
     upload(idxWeights, std::vector<float>(idxWeights.count, 1.f));
@@ -55,10 +60,16 @@ void DeepSeekV4CUDAKernels::replayPartitionedIndexer(int context, int capacity, 
     {
         const auto base = std::size_t(k) * keyFormat.entryBytes();
         const auto a = (k ^ (k >> 7)) & 7, b = ((k >> 3) ^ (k >> 13)) & 7;
-        keys[base] = static_cast<std::uint8_t>(a | (b << 4));
-        std::fill_n(keys.begin() + base + width / 2, width / 32, std::uint8_t{127});
-        for (int r = 0; r < 4; ++r)
-            exact[r][k] = 8.f * ((1 + (r & 1)) * e2m1[a] + (1 + (r >> 1)) * e2m1[b]);
+        for (int blk = 0; blk < keyFormat.scaleCount(); ++blk)
+        {
+            const int aCode = (a + blk) & 7, bCode = (b ^ blk) & 7;
+            const int exponent = blk & 1;
+            keys[base + 16u * blk] = static_cast<std::uint8_t>(aCode | (bCode << 4));
+            keys[base + keyFormat.scaleOffset() + blk] = static_cast<std::uint8_t>(127 + exponent);
+            for (int r = 0; r < 4; ++r)
+                exact[r][k] += (.125f * idxHeads) * static_cast<float>(1 << exponent) *
+                    ((1 + (r & 1)) * e2m1[aCode] + (1 + (r >> 1)) * e2m1[bCode]);
+        }
     }
     upload(indexPool, keys);
     const std::vector<float> zero(width, 0.f);
@@ -133,7 +144,7 @@ void DeepSeekV4CUDAKernels::replayPartitionedIndexer(int context, int capacity, 
     const unsigned resident = hardware.sm_count;
     const std::array frames{
         Frame{context-deepRows, deepRows, resident}, Frame{context-7, 7, resident},
-        Frame{2051, 11, 18}, Frame{2000, 11, 11}, Frame{0, 0, 0},
+        Frame{2051, 11, 11}, Frame{2000, 11, 11}, Frame{0, 0, 0},
         Frame{context-deepRows, deepRows, resident}};
     for (const auto [start, active, grid] : frames)
     {
@@ -178,17 +189,37 @@ void DeepSeekV4CUDAKernels::replayPartitionedIndexer(int context, int capacity, 
         ASSERT_TRUE(probe.launch());
         CUDA_OK(cudaStreamSynchronize(stream_));
         const auto observed = download(submitted);
-        EXPECT_EQ(observed[0], std::min(grid, resident));
-        EXPECT_EQ(observed[3], active ? threads : 0u);
+        if (geometry == IndexerReplayGeometry::DeepGrid)
+        {
+            EXPECT_EQ(observed[0], std::min(grid, resident));
+            EXPECT_EQ(observed[3], active ? threads : 0u);
+        }
+        else if (active)
+        {
+            EXPECT_GT(observed[0], 0u);
+            EXPECT_GT(observed[3], 0u);
+            EXPECT_LE(observed[3], threads);
+        }
+        else EXPECT_EQ(observed, std::vector<unsigned>(6, 0u));
     }
 }
 
 TEST_F(DeepSeekV4CUDAKernels, PartitionedIndexer256KReplay)
 {
-    replayPartitionedIndexer(262144,4096,263);
+    replayPartitionedIndexer(262144,4096,263,128,64,IndexerReplayGeometry::DeepGrid);
 }
 
 TEST_F(DeepSeekV4CUDAKernels, PartitionedIndexer1MReplay)
 {
-    replayPartitionedIndexer(1048576,3072,137);
+    replayPartitionedIndexer(1048576,3072,137,128,64,IndexerReplayGeometry::DeepGrid);
+}
+
+TEST_F(DeepSeekV4CUDAKernels, PartitionedIndexerShapeReplay)
+{
+    // Odd heads and both sides of the common four-block K32 specialization.
+    for (int indexWidth : {32, 64, 128, 256, 512})
+    {
+        SCOPED_TRACE(indexWidth);
+        ASSERT_NO_FATAL_FAILURE(replayPartitionedIndexer(2080,17,11,indexWidth,33,IndexerReplayGeometry::Shape));
+    }
 }

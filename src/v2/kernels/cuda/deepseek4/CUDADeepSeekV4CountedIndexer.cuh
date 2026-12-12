@@ -1,10 +1,15 @@
 /**
  * @file CUDADeepSeekV4CountedIndexer.cuh
- * @brief Adjacent-row INT8 MMA scorer inside the cooperative CSA prefill node.
+ * @brief Rows-major IMMA scores for the resident counted prefill shortlist.
  *
- * Included after the original DeepSeek device helpers. A CTA keeps its
- * complete quantized queries across the key sweep. It decodes a key tile
- * once, to share across every head and every row of its CTA tile.
+ * A lane holds the complete ordered head fold for rows g and g+8, keys
+ * 2t and 2t+1. Products use the same integer K32 primitive, per-block
+ * scaling and increasing head order as the scalar authority. The caller
+ * owns a contiguous interval of aligned key tiles; no CTA transposes or
+ * exchanges partial scores. The production 64×128 geometry on Hopper
+ * admits 16 rows, 128 keys and 512 threads with 188,992 B dynamic scratch.
+ * Smaller physical shared-memory quotes choose shorter native tiles in
+ * this same kernel. The mandatory grid fence before radix retires stores.
  */
 #pragma once
 
@@ -16,46 +21,79 @@ namespace llaminar2::deepseek4::cuda::counted_indexer
 {
 namespace original = cuda_detail;
 
-// Four independent 8-lane row cohorts consume one common eight-column MMA
-// tile per warp. An extra eight floats stagger row cohorts across banks at
-// the shared transpose. The exact score fold starts at +0 per (row,key).
-inline constexpr unsigned kMaximumRows = 8;
-inline constexpr unsigned kKeysPerWarp = 8;
-inline constexpr unsigned kRowsPerCohort = 32 / kKeysPerWarp;
-inline constexpr unsigned kCohorts = (kMaximumRows + kRowsPerCohort - 1) / kRowsPerCohort;
-inline constexpr unsigned kDotRowPitch = original::kIndexerHeadTile * kKeysPerWarp + 8;
+inline constexpr unsigned kMaxThreads = 512;
+// The only admitted 512-thread, 188,992-B shape is the Hopper image.
+// Other SMs compile the same ordered algorithm for their bounded tiles.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
+inline constexpr unsigned kCompileThreads = 256;
+#else
+inline constexpr unsigned kCompileThreads = kMaxThreads;
+#endif
+inline constexpr unsigned kRows = 16; ///< M dimension of the IMMA.
+inline constexpr unsigned kKeysPerWarp = 8; ///< N dimension of the IMMA.
+inline constexpr unsigned kCachedBlocks = 4; ///< Common shape preloads all 128 key channels.
 
-/** @brief Cold sizing image for the very same scorer at every admitted shape. */
-struct TileLayout
+/** @brief Pitches recoverable from the original index shape without extending capture arguments. */
+struct ScratchPitches
 {
-    unsigned rows = 0, warps = 0, queryBytes = 0;
+    unsigned queryStride, basisRowWords, keyWords, weightRowWords;
 
-    __host__ __device__ unsigned keys() const { return warps * kKeysPerWarp; }
-    __host__ __device__ unsigned transposeRows() const { return rows < kRowsPerCohort ? rows : kRowsPerCohort; }
-    __host__ __device__ std::size_t decodedBytes(PackedIndexerKeyFormat format) const
+    __host__ __device__ static constexpr ScratchPitches from(unsigned heads, PackedIndexerKeyFormat format)
     {
-        return std::size_t(keys()) * (format.headDim + format.scaleCount() * sizeof(float));
-    }
-    __host__ __device__ std::size_t bytes(PackedIndexerKeyFormat format) const
-    {
-        return std::size_t(rows) * queryBytes + decodedBytes(format) +
-            std::size_t(warps) * transposeRows() * kDotRowPitch * sizeof(float);
+        const auto stride = static_cast<unsigned>(format.headDim) + original::kIndexerQueryPad;
+        return {stride, heads * static_cast<unsigned>(format.scaleCount()) + 4u, stride / 4u, heads + 1u};
     }
 };
 
-/** @brief Prefer wider query residency, then more key warps, under the exact
- * physical CTA shared-memory budget. The narrow bank is still the same
- * integer MMA and shared fold, not another arithmetic implementation. */
-inline TileLayout quote(const IndexerTopKArgs &args, std::size_t limit)
+/** @brief Keep the legacy captured tile envelope, also embedded in the fixed-decode ABI. */
+struct TileLayout
 {
-    const auto queryBytes = original::indexerScoreSharedBytes(args.heads, args.format.headDim);
-    for (unsigned rows = kMaximumRows; rows; rows /= 2u)
-        for (unsigned warps = original::kWarps; warps; warps /= 2u)
+    unsigned rows{}, warps{}, queryRowWords{};
+
+    __host__ __device__ constexpr unsigned threads() const { return warps * 32u; }
+    __host__ __device__ constexpr unsigned keys() const { return warps * kKeysPerWarp; }
+    __host__ __device__ constexpr std::size_t bytes(unsigned heads, PackedIndexerKeyFormat format) const
+    {
+        const auto pitch = ScratchPitches::from(heads, format);
+        return sizeof(std::uint32_t) * (std::size_t(rows) * (queryRowWords + pitch.basisRowWords + pitch.weightRowWords) +
+            std::size_t(keys()) * (pitch.keyWords + format.scaleCount()));
+    }
+};
+static_assert(sizeof(TileLayout) == 3 * sizeof(unsigned));
+inline constexpr TileLayout kReleaseTile{16, 16, 2308};
+static_assert(kReleaseTile.bytes(64, PackedIndexerKeyFormat{128}) == 188992);
+
+/** @brief One shape-independent scorer, with the largest exact resident tile. */
+inline TileLayout quote(const IndexerTopKArgs &args, std::size_t limit, unsigned threads)
+{
+    if (args.heads <= 0 || !args.format.valid())
+        throw std::invalid_argument("DeepSeek-V4 rows-major scorer has invalid original index geometry");
+    const auto heads = static_cast<std::size_t>(args.heads);
+    const auto dim = static_cast<std::size_t>(args.format.headDim);
+    if (heads > limit || dim > limit / heads)
+        throw std::invalid_argument("DeepSeek-V4 rows-major scorer cannot admit a query row in its CTA budget");
+    const auto pad = original::kIndexerQueryPad;
+    for (unsigned rows = kRows; rows; rows /= 2u)
+        for (unsigned warps = threads / 32u; warps; warps /= 2u)
         {
-            const TileLayout layout{rows, warps, static_cast<unsigned>(queryBytes)};
-            if (layout.bytes(args.format) <= limit) return layout;
+            const TileLayout tile{rows, warps, static_cast<unsigned>((heads * (dim + pad) + 16u) / 4u)};
+            if (tile.bytes(static_cast<unsigned>(heads), args.format) <= limit) return tile;
         }
-    throw std::invalid_argument("DeepSeek-V4 counted indexer cannot admit even one row and one key warp");
+    throw std::invalid_argument("DeepSeek-V4 rows-major scorer cannot admit one row and one key warp");
+}
+
+/** @brief Original query/position row and compact score row remain distinct. */
+struct ScoreRows
+{
+    unsigned queryBase, scoreBase, count;
+    struct Address { unsigned query, score; };
+    __device__ __forceinline__ Address at(unsigned local) const { return {queryBase + local, scoreBase + local}; }
+};
+
+__device__ __forceinline__ ScoreRows scoreRowsForGroup(unsigned passBase, unsigned firstWithinPass,
+    unsigned count)
+{
+    return {passBase + firstWithinPass, firstWithinPass, count};
 }
 
 __device__ __forceinline__ int visibleKeys(const IndexerTopKArgs &a, unsigned position)
@@ -63,145 +101,270 @@ __device__ __forceinline__ int visibleKeys(const IndexerTopKArgs &a, unsigned po
     return min(static_cast<int>((position + 1u) / static_cast<unsigned>(a.ratio)), a.poolRows);
 }
 
-/** @brief Decode exactly the union of visible key fragments once per CTA tile. */
-__device__ __forceinline__ void stageKeys(const IndexerTopKArgs &a, int first, int live,
+/** @brief Original ascending shortlist and smallest-ID ties at the admitted CTA width. */
+__device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
+    int visible, bool skipAllFitScores, unsigned scorePitch)
+{
+    __shared__ __align__(16) struct {
+        unsigned histogram[256], prefix, prefixMask, remaining;
+        int aboveBefore[kMaxThreads], tiesBefore[kMaxThreads];
+    } bank;
+    const auto threads = static_cast<int>(blockDim.x);
+    const int keep = min(a.topK, visible);
+    std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;
+    if (skipAllFitScores && visible <= a.topK)
+    {
+        for (auto k = static_cast<int>(threadIdx.x); k < a.topK; k += threads) out[k] = k < keep ? k : -1;
+        return;
+    }
+    const float *scores = a.scores + static_cast<std::size_t>(passRow) * scorePitch;
+    auto &histogram = bank.histogram;
+    auto &prefix = bank.prefix;
+    auto &prefixMask = bank.prefixMask;
+    auto &remaining = bank.remaining;
+    if (threadIdx.x == 0) { prefix = 0; prefixMask = 0; remaining = static_cast<unsigned>(keep); }
+    __syncthreads();
+    for (int shift = 24; shift >= 0 && keep > 0; shift -= 8)
+    {
+        for (auto digit = threadIdx.x; digit < 256u; digit += blockDim.x) histogram[digit] = 0;
+        __syncthreads();
+        for (int b = threadIdx.x; b < visible; b += threads)
+        {
+            const unsigned key = original::orderedKey(scores[b]);
+            if ((key & prefixMask) == prefix) atomicAdd(&histogram[(key >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            unsigned need = remaining;
+            int digit = 255;
+            for (; digit > 0; --digit)
+            {
+                if (histogram[digit] >= need) break;
+                need -= histogram[digit];
+            }
+            prefix |= static_cast<unsigned>(digit) << shift;
+            prefixMask |= 0xFFu << shift;
+            remaining = need;
+        }
+        __syncthreads();
+    }
+    auto &aboveBefore = bank.aboveBefore;
+    auto &tiesBefore = bank.tiesBefore;
+    if (keep > 0)
+    {
+        const auto span = 1u + (static_cast<unsigned>(visible) - 1u) / blockDim.x;
+        const int begin = static_cast<int>(min(static_cast<unsigned>(visible), threadIdx.x * span));
+        const int end = begin + min(visible - begin, static_cast<int>(span));
+        int above = 0, ties = 0;
+        for (int b = begin; b < end; ++b)
+        {
+            const unsigned key = original::orderedKey(scores[b]);
+            above += key > prefix;
+            ties += key == prefix;
+        }
+        aboveBefore[threadIdx.x] = above;
+        tiesBefore[threadIdx.x] = ties;
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            int aboveSum = 0, tieSum = 0;
+            for (unsigned t = 0; t < blockDim.x; ++t)
+            {
+                const int nextAbove = aboveSum + aboveBefore[t], nextTies = tieSum + tiesBefore[t];
+                aboveBefore[t] = aboveSum;
+                tiesBefore[t] = tieSum;
+                aboveSum = nextAbove;
+                tieSum = nextTies;
+            }
+        }
+        __syncthreads();
+        int tie = tiesBefore[threadIdx.x];
+        int at = aboveBefore[threadIdx.x] + min(tie, static_cast<int>(remaining));
+        for (int b = begin; b < end; ++b)
+        {
+            const unsigned key = original::orderedKey(scores[b]);
+            if (key > prefix)
+                out[at++] = b;
+            else if (key == prefix && tie++ < static_cast<int>(remaining))
+                out[at++] = b;
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < a.topK; i += threads)
+        if (i >= keep) out[i] = -1;
+}
+
+/** @brief Stage only live query rows, keeping exact int8 values and FP32 K32 scales. */
+__device__ __forceinline__ void stageRows(const IndexerTopKArgs &a, TileLayout tile, ScratchPitches pitch,
+    ScoreRows owners, std::uint8_t *queryBank, unsigned *basis)
+{
+    const unsigned heads = a.heads, dim = a.format.headDim, blocks = a.format.scaleCount();
+    const unsigned warp = threadIdx.x / 32u, lane = threadIdx.x % 32u;
+    for (unsigned r = 0; r < owners.count; ++r)
+    {
+        const auto *query = a.query + std::size_t(owners.at(r).query) * heads * dim;
+        auto *rowBytes = queryBank + std::size_t(r) * tile.queryRowWords * 4u;
+        auto *rowBasis = basis + std::size_t(r) * pitch.basisRowWords;
+        for (unsigned hb = warp; hb < heads * blocks; hb += tile.warps)
+        {
+            const unsigned h = hb / blocks, blk = hb % blocks;
+            const float v = h < heads ? query[std::size_t(h) * dim + blk * 32u + lane] : 0.0f;
+            const int maxClass = static_cast<int>(__reduce_max_sync(0xffffffffu,
+                static_cast<unsigned>(qat::indexerExponentClass(v))));
+            const int b = qat::indexerQueryBasis(maxClass);
+            int integer = 0;
+            if (!qat::indexerQueryInteger(v, b, integer)) original::invalidDeviceState();
+            rowBytes[std::size_t(h) * pitch.queryStride + blk * 32u + lane] = static_cast<std::int8_t>(integer);
+            if (lane == 0)
+            {
+                const int exponent = b - 151;
+                rowBasis[h * blocks + blk] = exponent >= -126
+                    ? static_cast<unsigned>((exponent + 127) << 23) : 1u << (exponent + 149);
+            }
+        }
+    }
+}
+
+/** @brief Decode the live key tile into padded int8 rows and exact K32 scales. */
+__device__ __forceinline__ void stageKeyTile(const IndexerTopKArgs &a, unsigned keyWords, int first, int live,
     std::uint32_t *codes, float *scales)
 {
     const unsigned words = a.format.headDim / sizeof(std::uint32_t);
     const unsigned blocks = a.format.scaleCount();
     const unsigned entryBytes = a.format.entryBytes();
-    for (unsigned i = threadIdx.x; i < unsigned(live) * words; i += original::kThreads)
+    for (unsigned i = threadIdx.x; i < unsigned(live) * words; i += blockDim.x)
     {
         const auto *packed = a.pool + std::size_t(first + i / words) * entryBytes;
-        codes[i] = original::e2m1TwiceX4(*reinterpret_cast<const std::uint16_t *>(packed + 2u * (i % words)));
+        codes[(i / words) * keyWords + (i % words)] =
+            original::e2m1TwiceX4(*reinterpret_cast<const std::uint16_t *>(packed + 2u * (i % words)));
     }
-    for (unsigned i = threadIdx.x; i < unsigned(live) * blocks; i += original::kThreads)
+    for (unsigned i = threadIdx.x; i < unsigned(live) * blocks; i += blockDim.x)
     {
         const auto *packed = a.pool + std::size_t(first + i / blocks) * entryBytes;
-        scales[i] = qat::exp2i(static_cast<int>(packed[a.format.scaleOffset() + i % blocks]) - 127);
+        scales[(i / blocks) * blocks + (i % blocks)] = qat::exp2i(static_cast<int>(packed[a.format.scaleOffset() + i % blocks]) - 127);
     }
 }
 
-/** @brief Own one contiguous group and publish only its live (row, key) scores.
- * The row-group wave is within one original score window. Q rows remain in
- * shared through all of their visible keys; only the key and dot banks rotate.
- * Warp cohorts transpose products before the original ordered FP32 head fold. */
-__device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout layout,
-    unsigned chunkStart, unsigned passBase, unsigned passRow, unsigned count,
-    unsigned scorePitch, unsigned keyTileBegin, unsigned keyTileEnd, std::uint8_t *shared)
+/** @brief The same row/key dot and reduction, with a compile-time common layout
+ * so the mature 64×128 fragment hoist need not carry runtime pitches. */
+template<bool CommonLayout>
+__device__ __forceinline__ void scoreRowsImpl(const IndexerTopKArgs &a, TileLayout tile, unsigned chunkStart,
+    ScoreRows owners, unsigned scorePitch, unsigned keyTileBegin, unsigned keyTileEnd, std::uint8_t *shared)
 {
-    const unsigned heads = a.heads, dim = a.format.headDim, blocks = a.format.scaleCount();
-    const unsigned qStride = dim + original::kIndexerQueryPad;
-    const unsigned paddedHeads = (heads + original::kIndexerHeadTile - 1) / original::kIndexerHeadTile * original::kIndexerHeadTile;
-    const auto qInt = [&](unsigned r) { return shared + std::size_t(r) * layout.queryBytes; };
-    const auto qScales = [&](unsigned r) { return reinterpret_cast<int *>(qInt(r) + paddedHeads * qStride); };
+    if constexpr (CommonLayout) tile = kReleaseTile;
+    const unsigned heads = CommonLayout ? 64u : static_cast<unsigned>(a.heads);
+    const unsigned blocks = CommonLayout ? kCachedBlocks : static_cast<unsigned>(a.format.scaleCount());
+    const auto pitch = CommonLayout ? ScratchPitches::from(64, PackedIndexerKeyFormat{128}) :
+        ScratchPitches::from(heads, a.format);
     const unsigned warp = threadIdx.x / 32u, lane = threadIdx.x % 32u;
     const unsigned g = lane / 4u, t = lane % 4u;
-    const unsigned firstRow = passBase + passRow;
-    for (unsigned r = 0; r < count; ++r)
-        original::stageIndexerIntegerQuery<original::IndexerBlockPublication::Binary32Scale>(
-            a.query + std::size_t(firstRow + r) * heads * dim,
-            heads, dim, blocks, paddedHeads, qStride, reinterpret_cast<std::int8_t *>(qInt(r)), qScales(r));
+    const bool liveLo = g < owners.count, liveHi = g + 8u < owners.count;
+    const auto rowLo = owners.at(g), rowHi = owners.at(g + 8u);
+    const auto keysPerTile = tile.keys();
+    auto *queryBank = shared;
+    auto *basis = reinterpret_cast<unsigned *>(queryBank + tile.rows * tile.queryRowWords * 4u);
+    auto *keys = reinterpret_cast<std::uint32_t *>(basis + tile.rows * pitch.basisRowWords);
+    auto *keyScales = reinterpret_cast<float *>(keys + keysPerTile * pitch.keyWords);
+    auto *weights = keyScales + keysPerTile * blocks;
 
-    const unsigned words = dim / sizeof(std::uint32_t);
-    auto *keys = reinterpret_cast<std::uint32_t *>(shared + std::size_t(layout.rows) * layout.queryBytes);
-    auto *scales = reinterpret_cast<float *>(keys + layout.keys() * words);
-    const unsigned rowSlot = lane / kKeysPerWarp, keySlot = lane % kKeysPerWarp;
-    const int lastVisible = min(visibleKeys(a, chunkStart + firstRow + count - 1u),
-        static_cast<int>(keyTileEnd * layout.keys()));
-    for (int first = static_cast<int>(keyTileBegin * layout.keys()); first < lastVisible;)
+    stageRows(a, tile, pitch, owners, queryBank, basis);
+    for (unsigned i = threadIdx.x; i < owners.count * heads; i += tile.threads())
     {
-        const int live = min(int(layout.keys()), lastVisible - first);
-        stageKeys(a, first, live, keys, scales);
-        __syncthreads(); // Key writers release this tile; this also acquires staged queries on the first tile.
-        const int warpFirst = int(warp * kKeysPerWarp);
-        if (warpFirst < live)
-        {
-            // Some earlier rows can end before this warp's first key; their
-            // slots get no MMA. A partial eight-key operand is masked in place.
-            auto *dotBank = scales + layout.keys() * blocks + warp * layout.transposeRows() * kDotRowPitch;
-            const int absoluteFirst = first + warpFirst;
-            const int scoreKey = absoluteFirst + static_cast<int>(keySlot);
-            const auto groupStart = chunkStart + firstRow;
-            // V(p) > key iff p >= (key+1)*ratio-1 for an admitted key.
-            // Hoist the warp-uniform first-row clipping outside the MMA loop.
-            const auto firstPosition = unsigned(absoluteFirst + 1) * unsigned(a.ratio) - 1u;
-            const unsigned firstRowWithWork = firstPosition > groupStart ? firstPosition - groupStart : 0u;
-            bool publish[kCohorts]{};
-            float score[kCohorts]{};
-#pragma unroll
-            for (unsigned c = 0; c < kCohorts; ++c)
-            {
-                const unsigned r = c*kRowsPerCohort + rowSlot;
-                publish[c] = r < count && scoreKey < visibleKeys(a, groupStart + r);
-            }
-            for (unsigned h = 0; h < heads; h += original::kIndexerHeadTile)
-            {
-                float dots[kMaximumRows][4]{};
-                for (unsigned blk = 0; blk < blocks; ++blk)
-                {
-                    const unsigned offset = blk * (kFP4BlockSize / sizeof(std::uint32_t)) + t;
-                    const unsigned column = warpFirst + g;
-                    const auto *key = keys + column * words + offset;
-                    const auto b0 = column < unsigned(live) ? key[0] : 0u;
-                    const auto b1 = column < unsigned(live) ? key[4] : 0u;
-                    const auto scale0 = warpFirst + 2u*t < unsigned(live) ? scales[(warpFirst + 2u*t)*blocks+blk] : 0.f;
-                    const auto scale1 = warpFirst + 2u*t + 1u < unsigned(live) ? scales[(warpFirst + 2u*t+1u)*blocks+blk] : 0.f;
-#pragma unroll
-                    for (unsigned r = 0; r < kMaximumRows; ++r)
-                    {
-                        if (r < firstRowWithWork || r >= count) continue;
-                        const auto *qLo = reinterpret_cast<const std::uint32_t *>(qInt(r) + (h + g) * qStride) + offset;
-                        const auto *qHi = reinterpret_cast<const std::uint32_t *>(qInt(r) + (h + g + 8u) * qStride) + offset;
-                        const std::uint32_t af[4]{qLo[0], qHi[0], qLo[4], qHi[4]};
-                        int c[4]{};
-                        original::mmaS8(c, af, b0, b1);
-                        const auto *rowScales = qScales(r);
-                        const float lo = __int_as_float(rowScales[(h + g) * blocks + blk]);
-                        const float hi = __int_as_float(rowScales[(h + g + 8u) * blocks + blk]);
-                        dots[r][0] = qat::fmaRn(qat::mulRn(static_cast<float>(c[0]), lo), scale0, dots[r][0]);
-                        dots[r][1] = qat::fmaRn(qat::mulRn(static_cast<float>(c[1]), lo), scale1, dots[r][1]);
-                        dots[r][2] = qat::fmaRn(qat::mulRn(static_cast<float>(c[2]), hi), scale0, dots[r][2]);
-                        dots[r][3] = qat::fmaRn(qat::mulRn(static_cast<float>(c[3]), hi), scale1, dots[r][3]);
-                    }
-                }
-#pragma unroll
-                for (unsigned c = 0; c < kCohorts; ++c)
-                {
-                    const unsigned offset = c*kRowsPerCohort;
-                    if (offset >= count) continue;
-#pragma unroll
-                    for (unsigned slot = 0; slot < kRowsPerCohort; ++slot)
-                    {
-                        const unsigned r = offset + slot;
-                        if (r < kMaximumRows && r < count)
-                        {
-                            auto *d = dotBank + slot*kDotRowPitch + g*kKeysPerWarp + 2u*t;
-                            *reinterpret_cast<float2 *>(d) = make_float2(dots[r][0], dots[r][1]);
-                            *reinterpret_cast<float2 *>(d + 8u*kKeysPerWarp) = make_float2(dots[r][2], dots[r][3]);
-                        }
-                    }
-                    __syncwarp();
-                    if (publish[c])
-                    {
-                        const auto *weights = a.weights + std::size_t(firstRow + offset + rowSlot)*heads + h;
-                        const auto *d = dotBank + rowSlot*kDotRowPitch + keySlot;
-                        const unsigned liveHeads = min(unsigned(original::kIndexerHeadTile), heads - h);
-                        // One lane retains the ordered FP32 fold for each of
-                        // its cohorts; only the shared transpose is recycled.
-                        for (unsigned j = 0; j < liveHeads; ++j)
-                            score[c] = qat::indexerAccumulate(score[c], d[j*kKeysPerWarp], weights[j], a.weightScale);
-                    }
-                    __syncwarp();
-                }
-            }
-#pragma unroll
-            for (unsigned c = 0; c < kCohorts; ++c)
-                if (publish[c])
-                    a.scores[std::size_t(passRow + c*kRowsPerCohort + rowSlot)*scorePitch + scoreKey] = score[c];
-        }
-        __syncthreads(); // All readers are done before any warp can recycle the key tile.
-        first += live;
+        const auto localRow = i / heads, head = i % heads;
+        weights[localRow * pitch.weightRowWords + head] = qat::mulRn(
+            a.weights[std::size_t(owners.at(localRow).query) * heads + head], a.weightScale);
     }
+    __syncthreads();
+
+    const auto lastVisible = min(static_cast<unsigned>(visibleKeys(a, chunkStart + owners.at(owners.count - 1u).query)),
+        keyTileEnd * keysPerTile);
+    const unsigned warpFirst = warp * kKeysPerWarp;
+    const unsigned maxLo = liveLo ? static_cast<unsigned>(visibleKeys(a, chunkStart + rowLo.query)) : 0u;
+    const unsigned maxHi = liveHi ? static_cast<unsigned>(visibleKeys(a, chunkStart + rowHi.query)) : 0u;
+    // Pointers to inactive halves always remain inside the allocated tile;
+    // the loads are masked separately even for a physically short tile.
+    const auto *rowQlo = reinterpret_cast<const std::uint32_t *>(queryBank) + (liveLo ? g * tile.queryRowWords : 0u);
+    const auto *rowQhi = reinterpret_cast<const std::uint32_t *>(queryBank) + (liveHi ? (g + 8u) * tile.queryRowWords : 0u);
+    const auto *rowBlo = basis + (liveLo ? g * pitch.basisRowWords : 0u);
+    const auto *rowBhi = basis + (liveHi ? (g + 8u) * pitch.basisRowWords : 0u);
+    for (unsigned first = keyTileBegin * keysPerTile; first < lastVisible; first += keysPerTile)
+    {
+        const auto live = min(keysPerTile, lastVisible - first);
+        stageKeyTile(a, pitch.keyWords, static_cast<int>(first), static_cast<int>(live), keys, keyScales);
+        __syncthreads();
+        const unsigned c0 = warpFirst + g, k0 = warpFirst + 2u * t, k1 = k0 + 1u;
+        struct KeyFragment { std::uint32_t low, high; float scale0, scale1; };
+        const auto loadKey = [&](unsigned blk) -> KeyFragment {
+            const auto word = c0 * pitch.keyWords + blk * 8u + t;
+            return {c0 < live ? keys[word] : 0u, c0 < live ? keys[word + 4u] : 0u,
+                k0 < live ? keyScales[k0 * blocks + blk] : 0.f,
+                k1 < live ? keyScales[k1 * blocks + blk] : 0.f};
+        };
+        KeyFragment cached[kCachedBlocks];
+        if constexpr (CommonLayout)
+        {
+#pragma unroll
+            for (unsigned blk = 0; blk < kCachedBlocks; ++blk) cached[blk] = loadKey(blk);
+        }
+        const auto key0 = first + k0, key1 = first + k1;
+        const bool pub0 = key0 < maxLo, pub1 = key1 < maxLo;
+        const bool pub2 = key0 < maxHi, pub3 = key1 < maxHi;
+        float score0 = 0.f, score1 = 0.f, score2 = 0.f, score3 = 0.f;
+        for (unsigned h = 0; h < heads; ++h)
+        {
+            const auto headWords = h * (pitch.queryStride / 4u);
+            const auto *qLo = rowQlo + headWords, *qHi = rowQhi + headWords;
+            float dot0 = 0.f, dot1 = 0.f, dot2 = 0.f, dot3 = 0.f;
+            const auto block = [&](unsigned blk, KeyFragment key) {
+                const unsigned off = blk * 8u + t;
+                const std::uint32_t af[4]{liveLo ? qLo[off] : 0u, liveHi ? qHi[off] : 0u,
+                    liveLo ? qLo[off + 4u] : 0u, liveHi ? qHi[off + 4u] : 0u};
+                int c[4]{};
+                original::mmaS8(c, af, key.low, key.high);
+                const auto basisAt = h * blocks + blk;
+                const float lo = liveLo ? __uint_as_float(rowBlo[basisAt]) : 0.f;
+                const float hi = liveHi ? __uint_as_float(rowBhi[basisAt]) : 0.f;
+                dot0 = qat::fmaRn(qat::mulRn(static_cast<float>(c[0]), lo), key.scale0, dot0);
+                dot1 = qat::fmaRn(qat::mulRn(static_cast<float>(c[1]), lo), key.scale1, dot1);
+                dot2 = qat::fmaRn(qat::mulRn(static_cast<float>(c[2]), hi), key.scale0, dot2);
+                dot3 = qat::fmaRn(qat::mulRn(static_cast<float>(c[3]), hi), key.scale1, dot3);
+            };
+            if constexpr (CommonLayout)
+            {
+#pragma unroll
+                for (unsigned blk = 0; blk < kCachedBlocks; ++blk) block(blk, cached[blk]);
+            }
+            else
+                for (unsigned blk = 0; blk < blocks; ++blk) block(blk, loadKey(blk));
+            // Keep the original increasing head order. No inter-CTA fold.
+            const float wLo = liveLo ? weights[g * pitch.weightRowWords + h] : 0.f;
+            const float wHi = liveHi ? weights[(g + 8u) * pitch.weightRowWords + h] : 0.f;
+            if (pub0) score0 = qat::indexerAccumulate(score0, dot0, wLo, 1.f);
+            if (pub1) score1 = qat::indexerAccumulate(score1, dot1, wLo, 1.f);
+            if (pub2) score2 = qat::indexerAccumulate(score2, dot2, wHi, 1.f);
+            if (pub3) score3 = qat::indexerAccumulate(score3, dot3, wHi, 1.f);
+        }
+        if (pub0) a.scores[std::size_t(rowLo.score) * scorePitch + key0] = score0;
+        if (pub1) a.scores[std::size_t(rowLo.score) * scorePitch + key1] = score1;
+        if (pub2) a.scores[std::size_t(rowHi.score) * scorePitch + key0] = score2;
+        if (pub3) a.scores[std::size_t(rowHi.score) * scorePitch + key1] = score3;
+        __syncthreads(); // Last readers release the overlaid key tile.
+    }
+}
+
+/** @brief A disjoint range scored by the one native rows-major scorer. */
+__device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout tile, unsigned chunkStart,
+    ScoreRows owners, unsigned scorePitch, unsigned keyTileBegin, unsigned keyTileEnd, std::uint8_t *shared)
+{
+    if constexpr (kCompileThreads == kMaxThreads)
+    {
+        if (a.heads == 64 && a.format.headDim == 128 && tile.rows == 16 && tile.warps == 16)
+        {
+            scoreRowsImpl<true>(a, tile, chunkStart, owners, scorePitch, keyTileBegin, keyTileEnd, shared);
+            return;
+        }
+    }
+    scoreRowsImpl<false>(a, tile, chunkStart, owners, scorePitch, keyTileBegin, keyTileEnd, shared);
 }
 }

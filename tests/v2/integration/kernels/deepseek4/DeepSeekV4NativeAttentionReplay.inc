@@ -204,6 +204,9 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                     }
                 }
                 ASSERT_NE(leaf, nullptr);
+                const unsigned submitThreads = work.blockDim.x;
+                if (decode) ASSERT_EQ(submitThreads, 256u);
+                else ASSERT_TRUE(submitThreads >= 32u && submitThreads <= 512u && submitThreads % 32u == 0u);
                 int residentBlocks = 0;
                 CUDA_OK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&residentBlocks, work.func,
                     static_cast<int>(work.blockDim.x), work.sharedMemBytes));
@@ -241,12 +244,12 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                     const auto got = download(submitted);
                     const auto workRows = decode ? stockBlocks : static_cast<unsigned>(rows);
                     if (decode || (start + rows) / ratio <= topK)
-                        EXPECT_EQ(got, (std::vector<unsigned>{std::min(resident, workRows), 1, 1, 256, 1, 1}));
+                        EXPECT_EQ(got, (std::vector<unsigned>{std::min(resident, workRows), 1, 1, submitThreads, 1, 1}));
                     else
                     {
                         EXPECT_GE(got[0], std::min(resident, workRows));
                         EXPECT_LE(got[0], resident);
-                        EXPECT_TRUE(std::equal(got.begin()+1, got.end(), std::array<unsigned,5>{1,1,256,1,1}.begin()));
+                        EXPECT_TRUE(std::equal(got.begin()+1, got.end(), std::array<unsigned,5>{1,1,submitThreads,1,1}.begin()));
                     }
                 }
             }

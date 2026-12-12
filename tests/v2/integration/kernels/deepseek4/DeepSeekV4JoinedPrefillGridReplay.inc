@@ -111,12 +111,13 @@ if (mode == PackedPostReplay::JoinedGrid)
         CUDA_OK(cudaStreamSynchronize(stream_));
         const auto actual=download(submitted);
         const auto *seen=actual.data()+6*shortlistLeaf;
-        // Positions 3070..3088 admit 13 key tiles per 8-row group;
-        // the key partition can use more CTAs than the radix row count.
-        const auto groups = static_cast<unsigned>((count + 7) / 8);
+        // Positions 3070..3088 admit seven 128-key tiles per 16 rows;
+        // the one joined grid serves peak score work or radix rows.
+        const auto groups = static_cast<unsigned>((count + 15) / 16);
         const auto resident = llaminar2::cudaHardwareMetadata().at(ordinal).sm_count - 1u;
-        EXPECT_EQ(seen[0], std::min(resident, 13u * groups));
-        EXPECT_EQ(seen[3],count?256u:0u);
+        const auto peak = std::max(static_cast<unsigned>(count), 7u * groups);
+        EXPECT_EQ(seen[0], std::min(resident, peak));
+        EXPECT_EQ(seen[3], count ? 512u : 0u);
     }
     // Restore the shared test fixtures for the surrounding post replay.
     upload(rawPositions,rawPositionValues);

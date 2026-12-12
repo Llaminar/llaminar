@@ -96,7 +96,9 @@ protected:
     /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
     struct RoutedMXFP4Shape { int hidden, intermediate; };
 
-    void replayPartitionedIndexer(int context, int capacity, int deepRows);
+    enum class IndexerReplayGeometry { DeepGrid, Shape };
+    void replayPartitionedIndexer(int context, int capacity, int deepRows, int idxWidth, int idxHeads,
+        IndexerReplayGeometry geometry);
 
     enum class PackedPostReplay { Arithmetic, JoinedGrid };
 
