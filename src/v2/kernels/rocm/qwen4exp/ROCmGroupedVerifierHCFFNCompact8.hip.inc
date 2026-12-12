@@ -2592,11 +2592,44 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         int lane_w,
         std::uint8_t *wave_lds, // 2,688 B/wave >= 8 * 8 * 40 B + 64 B = 2,624 B
         const rocm_q8_residual::NativeDecoder &decoder,
-        StoreFn &&store_fn) noexcept
+        StoreFn &&store_fn,
+        const std::uint32_t *lds_q2_lut = nullptr) noexcept
     {
         const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
         const int i4_row = bpr << 1;
         const auto up = fast_cb::hoistUniformPlanes(desc, 2560u);
+        if constexpr (AllowPipe2 && FixedCB == 26)
+        {
+            if (tryDirectDownScalarK2560<FixedCB, true, RMax>(
+                    up, col, 2560, bpr, r_count, src_rows, x_q8, x_meta, store_fn, lds_q2_lut))
+                return;
+        }
+#if defined(__GFX9__)
+        if constexpr (AllowPipe2 && FixedCB == 26)
+        {
+            if (col >= 2560 || bpr <= 0)
+                return;
+            float acc[RMax]{};
+#pragma unroll 1
+            for (int b = 0; b < bpr; ++b)
+            {
+                const auto cur = fast_cb::prefetchFastBlock<FixedCB, true>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col));
+                std::int32_t w[8]; float s_lo = 0.0f, s_hi = 0.0f;
+                const std::uint32_t lin = static_cast<std::uint32_t>(b) * up.n + static_cast<std::uint32_t>(col);
+                fast_cb::decodeFastBlock<FixedCB>(cur, up, lin, decoder, nullptr, nullptr, w, s_lo, s_hi);
+                auto rdA0 = [&](int r) __attribute__((always_inline)) { return fast_cb::loadActInt4(x_q8 + static_cast<std::size_t>(src_rows[r]) * static_cast<std::size_t>(K) + static_cast<std::size_t>(b) * 32u); };
+                auto rdA1 = [&](int r) __attribute__((always_inline)) { return fast_cb::loadActInt4(x_q8 + static_cast<std::size_t>(src_rows[r]) * static_cast<std::size_t>(K) + static_cast<std::size_t>(b) * 32u + 16u); };
+                auto rdMt = [&](int r) __attribute__((always_inline)) { const uint2 mu = fast_cb::loadG2<false>(x_meta + static_cast<std::size_t>(src_rows[r]) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(b)); return make_float2(__uint_as_float(mu.x), __uint_as_float(mu.y)); };
+                fast_cb::accumulateFastBlockRows<FixedCB, RMax>(acc, r_count, w, s_lo, s_hi, rdA0, rdA1, rdMt);
+            }
+#pragma unroll
+            for (int r = 0; r < RMax; ++r)
+                if (r < r_count) store_fn(r, col, acc[r]);
+            return;
+        }
+        else
+#endif
+        {
         auto *lds_q8_u4 = reinterpret_cast<uint4 *>(wave_lds);
         const auto *lds_q8_i4 = reinterpret_cast<const int4 *>(wave_lds);
         auto *lds_meta_u2 = reinterpret_cast<uint2 *>(wave_lds + static_cast<std::size_t>(r_count * bpr) * 32u);
@@ -2673,6 +2706,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #pragma unroll
         for (int r = 0; r < RMax; ++r)
             if (r < r_count) store_fn(r, col, acc[r]);
+        }
     }
 
     /**
@@ -4167,9 +4201,11 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             }
         }
-        // Invalidate scalar K$ (`s_dcache_inv`) at Bar5 ONLY when Phase 6 `runDirectDownLoopCompact8`
-        // actually issues `s_load` on `routed_q8`/`routed_meta` (`RoutedDnCB == 7 || RoutedDnCB == 19`).
-        gridBarrier1024<(RoutedDnCB == 7 || RoutedDnCB == 19)>(sc.hc.bar, kGrid, barrier_phase, true);
+        // Invalidate scalar K$ (`s_dcache_inv`) at Bar5 when Phase 6 `runDirectDownLoopCompact8`
+        // (`RoutedDnCB == 7 || 19`) or `tryDirectDownScalarK2560<26>` issues `s_load` on `routed_q8`/`shared_q8`.
+        constexpr bool kP6UsesScalarK =
+            (RoutedDnCB == 7 || RoutedDnCB == 19 || RoutedDnCB == 26 || ShDnCB == 26);
+        gridBarrier1024<kP6UsesScalarK>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
         // Phase 6: 4-Wave Sub-CTA Zero-Atomic Heavy-Alone Static Pairing (`<= 1920`
@@ -4187,6 +4223,23 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             constexpr int kP6ShRMax = (ShDnCB == 19) ? 8 : 4;
             constexpr int kP6RtRMax = (RoutedDnCB == 8 || RoutedDnCB == 13) ? 4 : 8;
             constexpr int kTotalWaves = kGrid * kP6Waves; // 960
+            const std::uint32_t *lds_q2_lut = nullptr;
+            if constexpr (ShDnCB == 26 || RoutedDnCB == 26)
+            {
+                constexpr std::size_t kQ2LutOff = kP6Waves * kP6WaveLdsBytes; // 43,008 B
+                static_assert(kQ2LutOff + 256u * sizeof(std::uint32_t) <= kActDirOff,
+                              "Compact8 P6 Q2_0 1 KB LDS LUT must fit before lds_act_*");
+                auto *q2l = reinterpret_cast<std::uint32_t *>(shared.u.raw + kQ2LutOff);
+                if (tid < 256)
+                {
+                    const std::uint32_t bv = static_cast<std::uint32_t>(tid);
+                    const std::uint32_t u =
+                        (bv & 0x03u) | ((bv & 0x0Cu) << 6u) | ((bv & 0x30u) << 12u) | ((bv & 0xC0u) << 18u);
+                    q2l[tid] = (u + 0x7F7F7F7Fu) ^ 0x80808080u;
+                }
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                lds_q2_lut = q2l;
+            }
             std::uint8_t *my_wave_lds = shared.u.raw + static_cast<std::size_t>(wave) * kP6WaveLdsBytes;
             const int sh_dn_rg = (live + kP6ShRMax - 1) / kP6ShRMax;
             const int sh_dn_tiles = kHTiles * sh_dn_rg;
@@ -4226,7 +4279,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         const float val = rocm_native_quantised_accumulate_rn(
                             0.0f, rocm_native_quantised_weight_route_rn(1.0f, raw));
                         shared_raw[static_cast<std::size_t>(r0 + r) * 2560u + c] = val;
-                    });
+                    },
+                    lds_q2_lut);
                 g_tile = use_static_pair ? ((2 * kTotalWaves - 1) - wave_gid) : claimP6();
             }
             bool did_first_rt = (wave_gid < sh_dn_tiles);
@@ -4259,7 +4313,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                 scLoad32(slot_wt, static_cast<std::uint32_t>(sl))));
                             p6_route_partials[static_cast<std::size_t>(sl) * 2560u + c] =
                                 rocm_native_quantised_weight_route_rn(wt, raw);
-                        });
+                        },
+                        lds_q2_lut);
                 }
                 else
                 {
@@ -4283,7 +4338,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                     scLoad32(slot_wt, static_cast<std::uint32_t>(sl))));
                                 p6_route_partials[static_cast<std::size_t>(sl) * 2560u + c] =
                                     rocm_native_quantised_weight_route_rn(wt, raw);
-                            });
+                            },
+                            lds_q2_lut);
                     }
                 }
                 if (total_p6_tiles <= kTotalWaves)

@@ -96,6 +96,15 @@ namespace llaminar2
 #endif
         }
 
+        __device__ __forceinline__ void vmBarrier() noexcept
+        {
+#if defined(__gfx906__) && defined(__clang__)
+            asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+            __syncthreads();
+#endif
+        }
+
         /**
          * @brief Load one vector from a receiver-local uncached peer inbox without serializing sibling loads.
          *
@@ -1740,6 +1749,296 @@ namespace llaminar2
                 if (metadata_bytes)
                     atomicAdd(metadata_bytes, static_cast<unsigned long long>(
                         (2u * std::size_t(gridDim.x) * 2u + tr_blocks) * sizeof(std::uint64_t) * std::size_t(P - 1)));
+            }
+        }
+
+        /**
+         * @brief 4-Wave (256-thread, 4,096-float/CTA) Mode 1 (+0) ReduceScatter + AllGather for P == 4.
+         *
+         * Coalesces 4 contiguous Mode-1 blocks (`sub0 = bid * 4 .. sub0 + 3`) per CTA so all 4 waves on
+         * a CU emit contiguous 4 KB P2P write bursts per peer and slash remote PCIe epoch atomics and
+         * uncached polling streams by 4x (`5` CTAs at `M = 8`, `10` CTAs at `M = 16` for `H = 2560`).
+         * Uses `ldsOnlyBarrier()` for epoch/abort joins and `vmBarrier()` before flag releases, keeps
+         * all 4 sub-block self epochs synchronized on exit for arbitrary interleaved Mode 1/2/3 & M=1
+         * launches, and preserves bit-exact ascending rank-order FP32 addition `((v0 + v1) + v2) + v3`.
+         */
+        __global__ __launch_bounds__(PeerPushLayout::threads)
+        void peerPushFourWaveRSAGP4FP32Kernel(PeerPushBinding binding, const float *__restrict__ input,
+            float *__restrict__ output, const std::int32_t *__restrict__ live_rows,
+            std::size_t rows, std::size_t columns,
+            unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+        {
+            constexpr int P = 4;
+            constexpr unsigned kBlockElems = 4u * static_cast<unsigned>(PeerPushLayout::elements_per_block); // 4,096 floats
+            constexpr unsigned kShardElems = kBlockElems / 4u;                                              // 1,024 floats
+            static_assert(kShardElems == PeerPushLayout::threads * 4u);
+
+            const auto layout = binding.layout;
+            if (layout.participants != P) __builtin_trap();
+            const int r = binding.rank;
+            const auto own = binding.endpoints[r];
+            const unsigned bid = blockIdx.x;
+            const unsigned sub0 = bid * 4u;
+            const unsigned tid = threadIdx.x;
+            const std::size_t own_blk0_line = std::size_t(r) * layout.blocks * layout.flag_stride;
+            const std::size_t fidx0 = (std::size_t(r) * layout.blocks + sub0) * layout.flag_stride;
+            const int live = live_rows ? *live_rows : int(rows);
+            if (live < 0 || std::size_t(live) > rows) __builtin_trap();
+            const std::size_t first = std::size_t(bid) * kBlockElems;
+            const std::size_t live_elements = std::size_t(live) * columns;
+            if (first >= live_elements) return;
+
+            __shared__ PeerPushEpochState s_ep;
+            __shared__ int shared_aborted;
+
+            // 1. Issue all 10 uncached Mode 1 epoch words (4 sub-block epochs + 4 last_other + Mode 2/3)
+            //    in ONE parallel RTT on wave-0 lanes 0..9, overlapped with peer pointers & RS loads.
+            std::uint64_t flag_word = 0u;
+            if (tid < 10u)
+            {
+                std::size_t off = fidx0;
+                if (tid < 4u)
+                    off = (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride;
+                else if (tid < 8u)
+                    off = (std::size_t(r) * layout.blocks + (sub0 + (tid - 4u))) * layout.flag_stride + 7u;
+                else if (tid == 8u)
+                    off = own_blk0_line + 1u;
+                else
+                    off = own_blk0_line + 5u;
+                flag_word = loadUncachedInbox(own.flags + off);
+            }
+
+            const int p1 = (r + 1) & 3;
+            const int p2 = (r + 2) & 3;
+            const int p3 = (r + 3) & 3;
+            float *const p1_inbox = binding.endpoints[p1].inbox;
+            float *const p2_inbox = binding.endpoints[p2].inbox;
+            float *const p3_inbox = binding.endpoints[p3].inbox;
+            std::uint64_t *const my_release_flag = (tid < 4u) ? binding.endpoints[tid].flags : nullptr;
+
+            const std::size_t bank = layout.bank_elements;
+            const unsigned e0 = tid * 4u;
+            const unsigned own_sh = static_cast<unsigned>(r) * kShardElems;
+            const unsigned sh1 = static_cast<unsigned>(p1) * kShardElems;
+            const unsigned sh2 = static_cast<unsigned>(p2) * kShardElems;
+            const unsigned sh3 = static_cast<unsigned>(p3) * kShardElems;
+            const bool block_full = (first + kBlockElems <= live_elements);
+
+            // Overlap RS input loads with the uncached Mode 1 epoch flag RTT.
+            Vector s1{}, s2{}, s3{};
+            if (__builtin_expect(block_full, 1))
+            {
+                const float *in_blk = input + first;
+                s1 = loadGlobal<Vector>(in_blk + sh1 + e0);
+                s2 = loadGlobal<Vector>(in_blk + sh2 + e0);
+                s3 = loadGlobal<Vector>(in_blk + sh3 + e0);
+            }
+
+            // 2. Resolve Mode 1 epoch across all 4 owned sub-blocks on wave 0 (width=16 works on wave32 & wave64).
+            if (tid < 16u)
+            {
+                const std::uint64_t p0_ep = __shfl(flag_word, 0, 16);
+                const std::uint64_t p1_ep = __shfl(flag_word, 1, 16);
+                const std::uint64_t p2_ep = __shfl(flag_word, 2, 16);
+                const std::uint64_t p3_ep = __shfl(flag_word, 3, 16);
+                const std::uint64_t l0 = __shfl(flag_word, 4, 16);
+                const std::uint64_t l1 = __shfl(flag_word, 5, 16);
+                const std::uint64_t l2 = __shfl(flag_word, 6, 16);
+                const std::uint64_t l3 = __shfl(flag_word, 7, 16);
+                const std::uint64_t cur_other = __shfl(flag_word, 8, 16) + __shfl(flag_word, 9, 16);
+                if (tid == 0u)
+                {
+                    const std::uint64_t m01 = (p0_ep >= p1_ep) ? p0_ep : p1_ep;
+                    const std::uint64_t m23 = (p2_ep >= p3_ep) ? p2_ep : p3_ep;
+                    const std::uint64_t base_ep = (m01 >= m23) ? m01 : m23;
+                    if (base_ep + 1u == 0u || base_ep + 2u == 0u || base_ep + 3u == 0u)
+                        __builtin_trap();
+                    s_ep.epoch = base_ep + 1u;
+                    s_ep.cur_other = cur_other;
+                    s_ep.did_transition =
+                        (l0 != cur_other || l1 != cur_other || l2 != cur_other || l3 != cur_other) ? 1 : 0;
+                }
+            }
+            ldsOnlyBarrier();
+
+            std::uint64_t rs_ep = s_ep.epoch;
+            const bool did_transition = (s_ep.did_transition != 0);
+            if (__builtin_expect(did_transition, 0))
+            {
+                const std::uint64_t enter_ep = rs_ep;
+                if (tid < 4u)
+                    releaseGlobalEpoch(my_release_flag + fidx0, enter_ep);
+                bool tr_aborted = false;
+                if (tid < 4u && static_cast<int>(tid) != r)
+                {
+                    const auto index = (std::size_t(tid) * layout.blocks + sub0) * layout.flag_stride;
+                    tr_aborted = waitPeerEpochSystem(own.flags + index, enter_ep, binding.abort);
+                }
+                if (blockJoinAbort(tr_aborted, P, shared_aborted)) return;
+                if (tid < 4u)
+                    storeGlobalVolatile(
+                        own.flags + (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride + 7u,
+                        s_ep.cur_other);
+                rs_ep = enter_ep + 1u;
+            }
+            const std::uint64_t ag_ep = rs_ep + 1u;
+
+            if (__builtin_expect(block_full, 1))
+            {
+                // Phase 1: RS push (4 KB contiguous burst per peer) -> vmBarrier -> peer RS flag release.
+                const std::size_t rs_base = (rs_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first;
+                storeGlobal<Vector>(p1_inbox + rs_base + sh1 + e0, s1);
+                storeGlobal<Vector>(p2_inbox + rs_base + sh2 + e0, s2);
+                storeGlobal<Vector>(p3_inbox + rs_base + sh3 + e0, s3);
+                vmBarrier();
+                if (tid < 4u && static_cast<int>(tid) != r)
+                    releaseGlobalEpoch(my_release_flag + fidx0, rs_ep);
+
+                // Overlap own-shard FP32 load with peer RS flag arrival.
+                const Vector own_v = loadGlobal<Vector>(input + first + own_sh + e0);
+                bool rs_aborted = false;
+                if (tid < 4u && static_cast<int>(tid) != r)
+                {
+                    const auto index = (std::size_t(tid) * layout.blocks + sub0) * layout.flag_stride;
+                    rs_aborted = waitPeerEpochSystem(own.flags + index, rs_ep, binding.abort);
+                }
+                if (blockJoinAbort(rs_aborted, P, shared_aborted)) return;
+
+                // Phase 2: Exact ascending-rank FP32 reduce + AG push -> vmBarrier -> AG flag release.
+                const float *own_rs = own.inbox + (rs_ep & 1u) * std::size_t(P) * bank + first + own_sh;
+                const Vector v0 = (r == 0) ? own_v : loadUncachedInbox(reinterpret_cast<const Vector *>(own_rs + std::size_t(0) * bank + e0));
+                const Vector v1 = (r == 1) ? own_v : loadUncachedInbox(reinterpret_cast<const Vector *>(own_rs + std::size_t(1) * bank + e0));
+                const Vector v2 = (r == 2) ? own_v : loadUncachedInbox(reinterpret_cast<const Vector *>(own_rs + std::size_t(2) * bank + e0));
+                const Vector v3 = (r == 3) ? own_v : loadUncachedInbox(reinterpret_cast<const Vector *>(own_rs + std::size_t(3) * bank + e0));
+                const Vector red{
+                    __fadd_rn(__fadd_rn(__fadd_rn(v0[0], v1[0]), v2[0]), v3[0]),
+                    __fadd_rn(__fadd_rn(__fadd_rn(v0[1], v1[1]), v2[1]), v3[1]),
+                    __fadd_rn(__fadd_rn(__fadd_rn(v0[2], v1[2]), v2[2]), v3[2]),
+                    __fadd_rn(__fadd_rn(__fadd_rn(v0[3], v1[3]), v2[3]), v3[3])};
+                const std::size_t ag_base = (ag_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first + own_sh;
+                storeGlobal<Vector>(p1_inbox + ag_base + e0, red);
+                storeGlobal<Vector>(p2_inbox + ag_base + e0, red);
+                storeGlobal<Vector>(p3_inbox + ag_base + e0, red);
+                vmBarrier();
+                if (tid < 4u)
+                    releaseGlobalEpoch(my_release_flag + fidx0, ag_ep);
+                storeGlobal<Vector>(output + first + own_sh + e0, red);
+
+                // Phase 3: Wait AG arrival -> sync sub-block 1..3 self epochs -> overlapped AG reads & output writes.
+                bool ag_aborted = false;
+                if (tid < 4u && static_cast<int>(tid) != r)
+                {
+                    const auto index = (std::size_t(tid) * layout.blocks + sub0) * layout.flag_stride;
+                    ag_aborted = waitPeerEpochSystem(own.flags + index, ag_ep, binding.abort);
+                }
+                if (blockJoinAbort(ag_aborted, P, shared_aborted)) return;
+                if (tid >= 1u && tid < 4u)
+                    storeGlobalVolatile(
+                        own.flags + (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride, ag_ep);
+
+                const float *own_ag = own.inbox + (ag_ep & 1u) * std::size_t(P) * bank + first;
+                const Vector r1 = loadUncachedInbox(reinterpret_cast<const Vector *>(own_ag + std::size_t(p1) * bank + sh1 + e0));
+                const Vector r2 = loadUncachedInbox(reinterpret_cast<const Vector *>(own_ag + std::size_t(p2) * bank + sh2 + e0));
+                const Vector r3 = loadUncachedInbox(reinterpret_cast<const Vector *>(own_ag + std::size_t(p3) * bank + sh3 + e0));
+                storeGlobal<Vector>(output + first + sh1 + e0, r1);
+                storeGlobal<Vector>(output + first + sh2 + e0, r2);
+                storeGlobal<Vector>(output + first + sh3 + e0, r3);
+            }
+            else
+            {
+                // COLD PATH: dynamic partial live_rows (< rows) inside a captured graph.
+                const std::size_t rs_base = (rs_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first;
+                if (first < live_elements)
+                {
+                    #pragma clang loop unroll(disable)
+                    for (unsigned c = 0u; c < 4u; ++c)
+                    {
+                        const unsigned off = e0 + c;
+                        if (first + sh1 + off < live_elements)
+                            storeGlobal<float>(p1_inbox + rs_base + sh1 + off, input[first + sh1 + off]);
+                        if (first + sh2 + off < live_elements)
+                            storeGlobal<float>(p2_inbox + rs_base + sh2 + off, input[first + sh2 + off]);
+                        if (first + sh3 + off < live_elements)
+                            storeGlobal<float>(p3_inbox + rs_base + sh3 + off, input[first + sh3 + off]);
+                    }
+                }
+                vmBarrier();
+                if (tid < 4u && static_cast<int>(tid) != r)
+                    releaseGlobalEpoch(my_release_flag + fidx0, rs_ep);
+
+                bool rs_aborted = false;
+                if (tid < 4u && static_cast<int>(tid) != r)
+                {
+                    const auto index = (std::size_t(tid) * layout.blocks + sub0) * layout.flag_stride;
+                    rs_aborted = waitPeerEpochSystem(own.flags + index, rs_ep, binding.abort);
+                }
+                if (blockJoinAbort(rs_aborted, P, shared_aborted)) return;
+
+                const float *own_rs = own.inbox + (rs_ep & 1u) * std::size_t(P) * bank + first + own_sh;
+                const std::size_t ag_base = (ag_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first + own_sh;
+                if (first + own_sh + e0 < live_elements)
+                {
+                    #pragma clang loop unroll(disable)
+                    for (unsigned c = 0u; c < 4u; ++c)
+                    {
+                        const unsigned off = e0 + c;
+                        const std::size_t idx = first + own_sh + off;
+                        if (idx < live_elements)
+                        {
+                            const float ov = input[idx];
+                            const float f0 = (r == 0) ? ov : loadGlobalVolatile(own_rs + std::size_t(0) * bank + off);
+                            const float f1 = (r == 1) ? ov : loadGlobalVolatile(own_rs + std::size_t(1) * bank + off);
+                            const float f2 = (r == 2) ? ov : loadGlobalVolatile(own_rs + std::size_t(2) * bank + off);
+                            const float f3 = (r == 3) ? ov : loadGlobalVolatile(own_rs + std::size_t(3) * bank + off);
+                            const float s = __fadd_rn(__fadd_rn(__fadd_rn(f0, f1), f2), f3);
+                            storeGlobal<float>(p1_inbox + ag_base + off, s);
+                            storeGlobal<float>(p2_inbox + ag_base + off, s);
+                            storeGlobal<float>(p3_inbox + ag_base + off, s);
+                            output[idx] = s;
+                        }
+                    }
+                }
+                vmBarrier();
+                if (tid < 4u)
+                    releaseGlobalEpoch(my_release_flag + fidx0, ag_ep);
+
+                bool ag_aborted = false;
+                if (tid < 4u && static_cast<int>(tid) != r)
+                {
+                    const auto index = (std::size_t(tid) * layout.blocks + sub0) * layout.flag_stride;
+                    ag_aborted = waitPeerEpochSystem(own.flags + index, ag_ep, binding.abort);
+                }
+                if (blockJoinAbort(ag_aborted, P, shared_aborted)) return;
+                if (tid >= 1u && tid < 4u)
+                    storeGlobalVolatile(
+                        own.flags + (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride, ag_ep);
+
+                if (first < live_elements)
+                {
+                    const float *own_ag = own.inbox + (ag_ep & 1u) * std::size_t(P) * bank + first;
+                    #pragma clang loop unroll(disable)
+                    for (unsigned c = 0u; c < 4u; ++c)
+                    {
+                        const unsigned off = e0 + c;
+                        if (first + sh1 + off < live_elements)
+                            output[first + sh1 + off] = loadGlobalVolatile(own_ag + std::size_t(p1) * bank + sh1 + off);
+                        if (first + sh2 + off < live_elements)
+                            output[first + sh2 + off] = loadGlobalVolatile(own_ag + std::size_t(p2) * bank + sh2 + off);
+                        if (first + sh3 + off < live_elements)
+                            output[first + sh3 + off] = loadGlobalVolatile(own_ag + std::size_t(p3) * bank + sh3 + off);
+                    }
+                }
+            }
+
+            if (bid == 0u && tid == 0u)
+            {
+                const std::size_t active_blocks = (live_elements + kBlockElems - 1u) / kBlockElems;
+                if (payload_bytes)
+                    atomicAdd(payload_bytes, static_cast<unsigned long long>(
+                        (live_elements * sizeof(float) * 2u * std::size_t(P - 1)) / std::size_t(P)));
+                if (metadata_bytes)
+                    atomicAdd(metadata_bytes, static_cast<unsigned long long>(
+                        (did_transition ? 3u : 2u) * active_blocks * sizeof(std::uint64_t) * std::size_t(P - 1)));
             }
         }
 
@@ -4812,7 +5111,7 @@ namespace llaminar2
     bool rocmPeerPushResidentCapacity(std::size_t &capacity)
     {
         capacity = 0;
-        int per_cu = 0, per_cu_p4_small = 0, per_cu_fp32_rsag4 = 0, per_cu_fp32_rsag4_dual = 0, per_cu_fp16 = 0, per_cu_fused = 0, per_cu_stream = 0;
+        int per_cu = 0, per_cu_p4_small = 0, per_cu_fp32_rsag4 = 0, per_cu_fp32_rsag4_dual = 0, per_cu_fp32_rsag4_4w = 0, per_cu_fp16 = 0, per_cu_fused = 0, per_cu_stream = 0;
         int per_cu_ag1 = 0, per_cu_ag_wave1 = 0, per_cu_ag_stream = 0;
         int per_cu_small_fp16 = 0, per_cu_small_fused = 0, per_cu_wave1_rsag4 = 0;
         int per_cu_bcast = 0, per_cu_bcast_fp16 = 0, per_cu_bcast_chain_fp16 = 0, per_cu_bcast_packed = 0;
@@ -4822,6 +5121,7 @@ namespace llaminar2
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_p4_small, peerPushP4SmallFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fp32_rsag4, peerPushWave1RSAGP4FP32Kernel, 64u, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fp32_rsag4_dual, peerPushWave1RSAGP4DualFP32Kernel, 64u, 0) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fp32_rsag4_4w, peerPushFourWaveRSAGP4FP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fp16, peerPushFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fused, peerPushFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_stream, peerPushStreamingRSAGFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
@@ -4835,7 +5135,7 @@ namespace llaminar2
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_bcast_fp16, peerPushBroadcastFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_bcast_chain_fp16, peerPushBroadcastChainFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_bcast_packed, peerPushBroadcastPackedKernel, PeerPushLayout::threads, 0) != hipSuccess ||
-            per_cu <= 0 || per_cu_p4_small <= 0 || per_cu_fp32_rsag4 <= 0 || per_cu_fp32_rsag4_dual <= 0 || per_cu_fp16 <= 0 || per_cu_fused <= 0 || per_cu_stream <= 0 ||
+            per_cu <= 0 || per_cu_p4_small <= 0 || per_cu_fp32_rsag4 <= 0 || per_cu_fp32_rsag4_dual <= 0 || per_cu_fp32_rsag4_4w <= 0 || per_cu_fp16 <= 0 || per_cu_fused <= 0 || per_cu_stream <= 0 ||
             per_cu_ag1 <= 0 || per_cu_ag_wave1 <= 0 || per_cu_ag_stream <= 0 ||
             per_cu_small_fp16 <= 0 || per_cu_small_fused <= 0 || per_cu_wave1_rsag4 <= 0 ||
             per_cu_bcast <= 0 || per_cu_bcast_fp16 <= 0 || per_cu_bcast_chain_fp16 <= 0 || per_cu_bcast_packed <= 0) return false;
@@ -4851,6 +5151,7 @@ namespace llaminar2
         if (per_cu_p4_small < effective_per_cu) effective_per_cu = per_cu_p4_small;
         if (per_cu_fp32_rsag4 < effective_per_cu) effective_per_cu = per_cu_fp32_rsag4;
         if (per_cu_fp32_rsag4_dual < effective_per_cu) effective_per_cu = per_cu_fp32_rsag4_dual;
+        if (per_cu_fp32_rsag4_4w < effective_per_cu) effective_per_cu = per_cu_fp32_rsag4_4w;
         if (per_cu_fp16 < effective_per_cu) effective_per_cu = per_cu_fp16;
         if (per_cu_fused < effective_per_cu) effective_per_cu = per_cu_fused;
         if (per_cu_ag1 < effective_per_cu) effective_per_cu = per_cu_ag1;
@@ -4880,10 +5181,23 @@ namespace llaminar2
         if (a > UINTPTR_MAX - elements * sizeof(float) || b > UINTPTR_MAX - elements * sizeof(float) ||
             (a != b && a < b + elements * sizeof(float) && b < a + elements * sizeof(float))) return false;
         const std::size_t blocks = PeerPushLayout::blocksFor(elements);
-        // For P == 4 and aligned even-block >= 80 KB (M = 8, 12, 16 at H = 2560), 2-stage software-pipelined
-        // Wave64 Mode 1 RS+AG halves PCIe egress AND overlaps Stage 0/1 RTTs with <= 32 VGPRs and 0 spills.
+        // For P == 4 and aligned 4-block decode multiples in [64 KB, 256 KB] (M = 8, 12, 16, 24 at H = 2560),
+        // 4-Wave (256T) Mode 1 RS+AG emits 4 KB contiguous peer write bursts and cuts remote PCIe flag atomics 4x
+        // without touching prefill buckets (e.g. M = 128).
+        constexpr std::size_t kFP32RSAGP4FourWaveMinElements = 16384u;
+        constexpr std::size_t kFP32RSAGP4FourWaveMaxElements = 65536u;
         constexpr std::size_t kFP32RSAGP4DualMinElements = 20480u;
         constexpr std::size_t kFP32RSAGP4MinElements = 15360u;
+        if (binding.layout.participants == 4 && elements >= kFP32RSAGP4FourWaveMinElements &&
+            elements <= kFP32RSAGP4FourWaveMaxElements &&
+            (elements % (4u * PeerPushLayout::elements_per_block)) == 0u &&
+            ((a & 15u) == 0u) && ((b & 15u) == 0u))
+        {
+            hipLaunchKernelGGL(peerPushFourWaveRSAGP4FP32Kernel, dim3(blocks / 4u),
+                dim3(PeerPushLayout::threads), 0, static_cast<hipStream_t>(stream),
+                binding, input, output, live_rows, rows, columns, payload_bytes, metadata_bytes);
+            return hipGetLastError() == hipSuccess;
+        }
         if (binding.layout.participants == 4 && elements >= kFP32RSAGP4DualMinElements &&
             (elements % (2u * PeerPushLayout::elements_per_block)) == 0u &&
             ((a & 15u) == 0u) && ((b & 15u) == 0u))
