@@ -264,7 +264,7 @@ TEST(ROCmLMHeadShadowScreenReplay, SingleStageQ8AndQ6KCapturedBitExactAndTies)
             std::vector<GPUGraphKernelNodeInfo> nodes;
             std::string inspect_err;
             ASSERT_TRUE(graph.inspectKernelNodes(nodes, &inspect_err)) << inspect_err;
-            EXPECT_EQ(nodes.size(), 3u); // Phase A (LeaderQuant+Pass1+Seed1) + Phase B1 (Compact) + Phase B2 (16-lane Pass2)
+            EXPECT_EQ(nodes.size(), 2u); // Phase A (LeaderQuant+Pass1+Seed1) + fused Phase B (CoopCompact+Pass2)
             for (const auto &node : nodes)
                 EXPECT_EQ(node.local_memory_bytes_per_thread, 0u);
 

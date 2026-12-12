@@ -21,6 +21,10 @@
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.h"
 #endif
+#ifdef HAVE_ROCM
+#include "collective/ILocalTPContext.h"
+#include "collective/PeerPushReduction.h"
+#endif
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.h"
@@ -281,6 +285,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             nullptr);
     const auto draft_diet = resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet);
     std::string logits_ready;
+    bool terminal_allgather_fused = false;
     if (use_shadow_screen && draft_diet.head_mode == MTPDraftHeadMode::ShortlistQ4Shadow)
     {
         auto phase_a = *fused_shard_argmax;
@@ -302,22 +307,62 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     }
     else if (use_shadow_screen)
     {
+        const int gather_offset_floats = static_cast<int>(
+            NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(rows.tokens().capacity()));
+        bool fuse_rocm_pp_ag = false;
+#ifdef HAVE_ROCM
+        PeerPushBinding rocm_pp{};
+        const auto *local_tp = dynamic_cast<const ILocalTPContext *>(config_.tp_ctx);
+        if (device.is_rocm() &&
+            local_tp &&
+            local_tp->isLocal() &&
+            local_tp->degree() == 4 &&
+            local_tp->exportPeerPushBinding(config_.tp_device_idx, rocm_pp) &&
+            rocm_pp.endpoints != nullptr &&
+            rocm_pp.abort != nullptr &&
+            rocm_pp.layout.participants == 4 &&
+            rocm_pp.layout.blocks >= 1u &&
+            rocm_pp.layout.bank_elements >= 2u &&
+            rocm_pp.rank == config_.tp_device_idx &&
+            gather_offset_floats >= 2)
+        {
+            fuse_rocm_pp_ag = true;
+        }
+#endif
         auto phase_a = *fused_shard_argmax;
         phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+#ifdef HAVE_ROCM
+        if (fuse_rocm_pp_ag)
+        {
+            phase_a.rocm_fused_peer_push_allgather = true;
+            phase_a.rocm_peer_push_binding = rocm_pp;
+            phase_a.rocm_fused_allgather_offset_floats = gather_offset_floats;
+        }
+#endif
         const auto screen_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
             graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
             head_ready, phase_a, config_.lm_head_shadow_screen_policy,
             context.prefix + "lm_head_shadow_screen");
-        const auto seed_gathered = addTerminalLogitsCollectiveToGraph(graph, screen_ready, {
-            .collective = collective, .local_logits = output.logits, .full_logits = output.gathered_logits,
-            .rows = rows.tokens(), .input_id = BufferId::MTP_LOGITS, .output_id = BufferId::MTP_LOGITS_GATHERED,
-            .device = device, .stage_name = context.prefix + "lm_head_shadow_seed_allgather",
-            .compact_shard_argmax = true});
+        const auto seed_gathered = fuse_rocm_pp_ag
+            ? screen_ready
+            : addTerminalLogitsCollectiveToGraph(graph, screen_ready, {
+                  .collective = collective, .local_logits = output.logits, .full_logits = output.gathered_logits,
+                  .rows = rows.tokens(), .input_id = BufferId::MTP_LOGITS, .output_id = BufferId::MTP_LOGITS_GATHERED,
+                  .device = device, .stage_name = context.prefix + "lm_head_shadow_seed_allgather",
+                  .compact_shard_argmax = true});
         auto phase_b = *fused_shard_argmax;
         phase_b.shadow_phase = LMHeadStage::ShadowScreenPhase::CompactAndRefine;
         phase_b.shadow_seed_participants = config_.tp_ctx->degree();
-        phase_b.shadow_gather_offset_floats = static_cast<int>(
-            NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(rows.tokens().capacity()));
+        phase_b.shadow_gather_offset_floats = gather_offset_floats;
+#ifdef HAVE_ROCM
+        if (fuse_rocm_pp_ag)
+        {
+            phase_b.rocm_fused_peer_push_allgather = true;
+            phase_b.rocm_peer_push_binding = rocm_pp;
+            phase_b.rocm_fused_allgather_offset_floats = gather_offset_floats;
+            terminal_allgather_fused = true;
+        }
+#endif
         logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
             graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
             seed_gathered, phase_b, config_.lm_head_shadow_screen_policy);
@@ -351,11 +396,13 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         graph.addDependency(shard_stage_name, terminal_dep);
         terminal_dep = shard_stage_name;
     }
-    const auto terminal = addTerminalLogitsCollectiveToGraph(graph, terminal_dep, {
-        .collective = collective, .local_logits = output.logits, .full_logits = output.gathered_logits,
-        .rows = rows.tokens(), .input_id = BufferId::MTP_LOGITS, .output_id = BufferId::MTP_LOGITS_GATHERED,
-        .device = device, .stage_name = context.prefix + "lm_head_allgather",
-        .compact_shard_argmax = use_compact_shard_argmax});
+    const auto terminal = terminal_allgather_fused
+        ? terminal_dep
+        : addTerminalLogitsCollectiveToGraph(graph, terminal_dep, {
+              .collective = collective, .local_logits = output.logits, .full_logits = output.gathered_logits,
+              .rows = rows.tokens(), .input_id = BufferId::MTP_LOGITS, .output_id = BufferId::MTP_LOGITS_GATHERED,
+              .device = device, .stage_name = context.prefix + "lm_head_allgather",
+              .compact_shard_argmax = use_compact_shard_argmax});
     sealInferenceTransactionGraph(graph, terminal);
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA

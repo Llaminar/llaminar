@@ -40,6 +40,7 @@
  * or the enclosing whole HIP capture; no global ordinal resource pool survives.
  */
 
+#include "collective/PeerPushReduction.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedEncoding.h"
 #include "kernels/common/HCDownOutputPublication.h"
 #include "kernels/common/ProjectionWorkLaunch.h"
@@ -535,6 +536,20 @@ namespace llaminar2
                 int device_id,
                 void *stream);
 
+            /** @brief Track 70 Phase A + inline P==4 Wave1 PeerPush seed pair AllGather. */
+            int rocmLMHeadShadow_screenAndSeedFusedAllGather(
+                const float *d_input_fp32,
+                bool fused_leader_quant,
+                const ::llaminar2::LMHeadShadowDeviceView *shadow,
+                const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+                int partitions,
+                int vocab_offset,
+                float *d_seed_pair_out,
+                const ::llaminar2::PeerPushBinding *pp_binding,
+                int fused_ag_offset_floats,
+                int device_id,
+                void *stream);
+
             /** @brief Track 70 Phase B: Compact(ub >= max_r tau_r) + Row-Major Native Pass 2 (0-ULP). */
             int rocmLMHeadShadow_compactAndRefine(
                 const float *d_gathered_seed_pairs,
@@ -545,6 +560,21 @@ namespace llaminar2
                 int partitions,
                 int vocab_offset,
                 float *d_final_pair_out,
+                int device_id,
+                void *stream);
+
+            /** @brief Track 70 Phase B (1-launch CoopCompact+Pass2) + inline P==4 Wave1 PeerPush AllGather. */
+            int rocmLMHeadShadow_compactAndRefineFusedAllGather(
+                const float *d_gathered_seed_pairs,
+                int gather_offset_floats,
+                int seed_participants,
+                const ::llaminar2::LMHeadShadowDeviceView *shadow,
+                const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+                int partitions,
+                int vocab_offset,
+                float *d_final_pair_out,
+                const ::llaminar2::PeerPushBinding *pp_binding,
+                int fused_ag_offset_floats,
                 int device_id,
                 void *stream);
 

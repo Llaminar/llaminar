@@ -279,6 +279,20 @@ namespace llaminar2
         mix(static_cast<uint64_t>(fused.shadow_gather_offset_floats));
         mix(static_cast<uint64_t>(fused.draft_shortlist_prefix_cols));
         mix(static_cast<uint64_t>(fused.draft_shortlist_min_extra));
+#ifdef HAVE_ROCM
+        mix(static_cast<uint64_t>(fused.rocm_fused_peer_push_allgather ? 1u : 0u));
+        if (fused.rocm_fused_peer_push_allgather)
+        {
+            mix(static_cast<uint64_t>(fused.rocm_fused_allgather_offset_floats));
+            mix(reinterpret_cast<std::uintptr_t>(fused.rocm_peer_push_binding.endpoints));
+            mix(reinterpret_cast<std::uintptr_t>(fused.rocm_peer_push_binding.abort));
+            mix(static_cast<uint64_t>(fused.rocm_peer_push_binding.rank));
+            mix(static_cast<uint64_t>(fused.rocm_peer_push_binding.layout.participants));
+            mix(static_cast<uint64_t>(fused.rocm_peer_push_binding.layout.blocks));
+            mix(static_cast<uint64_t>(fused.rocm_peer_push_binding.layout.bank_elements));
+            mix(static_cast<uint64_t>(fused.rocm_peer_push_binding.layout.flag_stride));
+        }
+#endif
         if (fused_completion_state_ && fused_completion_state_->shadow_ready)
         {
             mix(reinterpret_cast<std::uintptr_t>(fused_completion_state_->shadow_view.shadow_q4_qs));
@@ -572,17 +586,47 @@ namespace llaminar2
                     fused.shadow_phase == ShadowScreenPhase::DraftScreenAndSeedUnrefined ||
                     fused.shadow_phase == ShadowScreenPhase::DraftShortlistScreenAndSeed)
                 {
-                    const auto st = provider->launchLMHeadShadowScreenAndSeed(
-                        hidden_states,
-                        pairs_output,
-                        params_.vocab_size,
-                        params_.d_model,
-                        lm_activation_offset,
-                        fused.vocab_offset,
-                        params_.bias_tensor,
-                        shadow_view,
-                        shadow_ws,
-                        bound_workspace_);
+                    LMHeadShadowLaunchStatus st = LMHeadShadowLaunchStatus::Error;
+#ifdef HAVE_ROCM
+                    if (fused.rocm_fused_peer_push_allgather &&
+                        fused.shadow_phase == ShadowScreenPhase::ScreenAndSeed &&
+                        params_.device_id.is_rocm())
+                    {
+                        auto *rocm_gemm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(lm_gemm);
+                        if (!rocm_gemm)
+                        {
+                            LOG_ERROR("[LMHeadStage] Fused ROCm shadow PeerPush AllGather requires ROCmQuantisedGemmKernel");
+                            return false;
+                        }
+                        st = rocm_gemm->launchLMHeadShadowScreenAndSeedFusedAllGather(
+                            hidden_states,
+                            pairs_output,
+                            params_.vocab_size,
+                            params_.d_model,
+                            lm_activation_offset,
+                            fused.vocab_offset,
+                            params_.bias_tensor,
+                            shadow_view,
+                            shadow_ws,
+                            fused.rocm_peer_push_binding,
+                            fused.rocm_fused_allgather_offset_floats,
+                            bound_workspace_);
+                    }
+                    else
+#endif
+                    {
+                        st = provider->launchLMHeadShadowScreenAndSeed(
+                            hidden_states,
+                            pairs_output,
+                            params_.vocab_size,
+                            params_.d_model,
+                            lm_activation_offset,
+                            fused.vocab_offset,
+                            params_.bias_tensor,
+                            shadow_view,
+                            shadow_ws,
+                            bound_workspace_);
+                    }
                     if (st != LMHeadShadowLaunchStatus::Launched)
                     {
                         LOG_ERROR("[LMHeadStage] Track 70/77 ScreenAndSeed launch failed (status="
@@ -601,17 +645,47 @@ namespace llaminar2
                         (fused.shadow_phase == ShadowScreenPhase::SingleStageFull)
                             ? 0
                             : fused.shadow_gather_offset_floats;
-                    const auto st = provider->launchLMHeadShadowCompactAndRefine(
-                        pairs_output,
-                        pairs_output,
-                        params_.vocab_size,
-                        params_.d_model,
-                        seed_participants,
-                        gather_offset_floats,
-                        fused.vocab_offset,
-                        shadow_view,
-                        shadow_ws,
-                        bound_workspace_);
+                    LMHeadShadowLaunchStatus st = LMHeadShadowLaunchStatus::Error;
+#ifdef HAVE_ROCM
+                    if (fused.rocm_fused_peer_push_allgather &&
+                        fused.shadow_phase == ShadowScreenPhase::CompactAndRefine &&
+                        params_.device_id.is_rocm())
+                    {
+                        auto *rocm_gemm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(lm_gemm);
+                        if (!rocm_gemm)
+                        {
+                            LOG_ERROR("[LMHeadStage] Fused ROCm shadow PeerPush AllGather requires ROCmQuantisedGemmKernel");
+                            return false;
+                        }
+                        st = rocm_gemm->launchLMHeadShadowCompactAndRefineFusedAllGather(
+                            pairs_output,
+                            pairs_output,
+                            params_.vocab_size,
+                            params_.d_model,
+                            seed_participants,
+                            gather_offset_floats,
+                            fused.vocab_offset,
+                            shadow_view,
+                            shadow_ws,
+                            fused.rocm_peer_push_binding,
+                            fused.rocm_fused_allgather_offset_floats,
+                            bound_workspace_);
+                    }
+                    else
+#endif
+                    {
+                        st = provider->launchLMHeadShadowCompactAndRefine(
+                            pairs_output,
+                            pairs_output,
+                            params_.vocab_size,
+                            params_.d_model,
+                            seed_participants,
+                            gather_offset_floats,
+                            fused.vocab_offset,
+                            shadow_view,
+                            shadow_ws,
+                            bound_workspace_);
+                    }
                     if (st != LMHeadShadowLaunchStatus::Launched)
                     {
                         LOG_ERROR("[LMHeadStage] Track 70 CompactAndRefine launch failed (status="

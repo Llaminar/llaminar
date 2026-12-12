@@ -16,6 +16,7 @@
  * non-null streams, self-resetting (zero per-token memset/sync), and compile with 0B register spills.
  */
 
+#include "collective/PeerPushReduction.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
 #include "kernels/common/NativeTileCompletion.cuh"
 #include "kernels/rocm/common/ROCmSignedDot4.h"
@@ -800,6 +801,216 @@ namespace
     }
 
     // =========================================================================
+    // 2c. Inline 1-Wave64 Adaptive Mode 1/2 P==4 PeerPush Pair AllGather (0 LDS, 0 Barriers)
+    //     Protocol-identical to peerPushWave1AllGatherP4FP32Kernel (own_blk0_line + {0,7,1,5,6}),
+    //     eliminating separate AG#1 / AG#2 kernel launches and dispatch gaps on 4-GPU ROCm TP.
+    // =========================================================================
+    __device__ __forceinline__ void rocmShadowWave1AllGatherP4Pair(
+        const llaminar2::PeerPushBinding &binding,
+        float *__restrict__ d_gathered_out,
+        std::uint32_t val_bits,
+        std::uint32_t id_bits,
+        int wlane) noexcept
+    {
+        constexpr int P = 4;
+        const auto layout = binding.layout;
+        if (layout.participants != P || !binding.endpoints || !binding.abort || layout.blocks < 1u || layout.bank_elements < 2u)
+            __builtin_trap();
+        const int r = binding.rank;
+        const auto own = binding.endpoints[r];
+        const std::size_t own_blk0_line = std::size_t(r) * layout.blocks * layout.flag_stride;
+        const unsigned lane = static_cast<unsigned>(wlane);
+
+        auto loadUncachedU64 = [](const std::uint64_t *ptr) __attribute__((always_inline)) -> std::uint64_t {
+#if defined(__gfx906__) && defined(__clang__)
+            const auto *gptr = reinterpret_cast<const std::uint64_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(ptr));
+            return __builtin_nontemporal_load(gptr);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+            return *reinterpret_cast<const volatile std::uint64_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(ptr));
+#else
+            return *reinterpret_cast<const volatile std::uint64_t *>(ptr);
+#endif
+        };
+        auto loadUncachedU32 = [](const std::uint32_t *ptr) __attribute__((always_inline)) -> std::uint32_t {
+#if defined(__gfx906__) && defined(__clang__)
+            const auto *gptr = reinterpret_cast<const std::uint32_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(ptr));
+            return __builtin_nontemporal_load(gptr);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+            return *reinterpret_cast<const volatile std::uint32_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(ptr));
+#else
+            return *reinterpret_cast<const volatile std::uint32_t *>(ptr);
+#endif
+        };
+        auto storeGlobU32 = [](std::uint32_t *ptr, std::uint32_t val) __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+            *reinterpret_cast<std::uint32_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(ptr)) = val;
+#else
+            *ptr = val;
+#endif
+        };
+        auto storeGlobVolU64 = [](std::uint64_t *ptr, std::uint64_t val) __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+            *reinterpret_cast<volatile std::uint64_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(ptr)) = val;
+#else
+            *reinterpret_cast<volatile std::uint64_t *>(ptr) = val;
+#endif
+        };
+        auto releaseEp = [](std::uint64_t *ptr, std::uint64_t ep) __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+            auto *gptr = reinterpret_cast<std::uint64_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(ptr));
+            __scoped_atomic_store_n(gptr, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+#else
+            __hip_atomic_store(ptr, ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
+        };
+        auto waitEp = [](const std::uint64_t *flag_addr, std::uint64_t target,
+                         const volatile std::uint32_t *abort_flag) __attribute__((always_inline)) -> bool {
+            unsigned spins = 0u;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+            const auto *gflag = reinterpret_cast<const std::uint64_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(flag_addr));
+            const auto *gabort = reinterpret_cast<const std::uint32_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(abort_flag));
+            while (__scoped_atomic_load_n(gflag, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) < target)
+            {
+                if ((spins & 63u) == 63u)
+                {
+                    if (__scoped_atomic_load_n(gabort, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM))
+                        return true;
+                }
+                ++spins;
+            }
+#else
+            while (__hip_atomic_load(flag_addr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < target)
+            {
+                if ((spins & 63u) == 63u)
+                {
+                    if (__atomic_load_n(abort_flag, __ATOMIC_RELAXED))
+                        return true;
+                }
+                ++spins;
+            }
+#endif
+#if defined(__gfx906__)
+            asm volatile("" ::: "memory");
+#else
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+#endif
+            return false;
+        };
+
+        std::uint64_t flag_word = 0u;
+        if (lane < 5u)
+        {
+            std::size_t off = own_blk0_line;
+            if (lane == 1u) off = own_blk0_line + 7u;
+            else if (lane == 2u) off = own_blk0_line + 1u;
+            else if (lane == 3u) off = own_blk0_line + 5u;
+            else if (lane == 4u) off = own_blk0_line + 6u;
+            flag_word = loadUncachedU64(own.flags + off);
+        }
+
+        const int p1 = (r + 1) & 3;
+        const int p2 = (r + 2) & 3;
+        const int p3 = (r + 3) & 3;
+        auto *const p1_inbox = reinterpret_cast<std::uint32_t *>(binding.endpoints[p1].inbox);
+        auto *const p2_inbox = reinterpret_cast<std::uint32_t *>(binding.endpoints[p2].inbox);
+        auto *const p3_inbox = reinterpret_cast<std::uint32_t *>(binding.endpoints[p3].inbox);
+        std::uint64_t *const my_release_flag = (lane < 4u) ? binding.endpoints[lane].flags : nullptr;
+        const std::size_t bank = layout.bank_elements;
+
+        auto rd64 = [&](int src_lane) __attribute__((always_inline)) -> std::uint64_t {
+#if defined(__GFX9__) && defined(__clang__)
+            return static_cast<std::uint64_t>(__builtin_amdgcn_readlane(static_cast<std::uint32_t>(flag_word), src_lane)) |
+                   (static_cast<std::uint64_t>(__builtin_amdgcn_readlane(static_cast<std::uint32_t>(flag_word >> 32), src_lane)) << 32);
+#else
+            return __shfl(flag_word, src_lane);
+#endif
+        };
+        const std::uint64_t m1_ep = rd64(0);
+        const std::uint64_t m1_last = rd64(1);
+        const std::uint64_t m3_ep = rd64(2);
+        const std::uint64_t m2_ep = rd64(3);
+        const std::uint64_t m2_last = rd64(4);
+        const bool m1_active = (m1_ep >= m2_ep);
+        const std::uint64_t prev_ep = m1_active ? m1_ep : m2_ep;
+        const std::uint64_t last_other = m1_active ? m1_last : m2_last;
+        const std::uint64_t cur_other = m1_active ? (m3_ep + m2_ep) : (m3_ep + m1_ep);
+        if (prev_ep + 1u == 0u || prev_ep + 2u == 0u)
+            __builtin_trap();
+        std::uint64_t epoch = prev_ep + 1u;
+        const std::size_t ep_off = m1_active ? 0u : 5u;
+        const std::size_t last_other_off = m1_active ? 7u : 6u;
+        const bool did_transition = (cur_other != last_other);
+
+        if (__builtin_expect(did_transition, 0))
+        {
+            const std::uint64_t enter_ep = epoch;
+            if (lane < 4u)
+                releaseEp(my_release_flag + own_blk0_line + ep_off, enter_ep);
+            bool tr_aborted = false;
+            if (lane < 4u && static_cast<int>(lane) != r)
+            {
+                const auto index = std::size_t(lane) * layout.blocks * layout.flag_stride + ep_off;
+                tr_aborted = waitEp(own.flags + index, enter_ep, binding.abort);
+            }
+            if (__ballot(tr_aborted) != 0ull)
+                return;
+            if (lane == 0u)
+                storeGlobVolU64(own.flags + own_blk0_line + last_other_off, cur_other);
+            epoch = enter_ep + 1u;
+        }
+
+        const std::size_t slot = (epoch & 1u) * std::size_t(P) * bank;
+        const std::size_t send_off = slot + std::size_t(r) * bank;
+        const bool active = (lane < 2u);
+        const std::uint32_t own_val = (lane == 0u) ? val_bits : id_bits;
+        if (active)
+        {
+            storeGlobU32(p1_inbox + send_off + lane, own_val);
+            storeGlobU32(p2_inbox + send_off + lane, own_val);
+            storeGlobU32(p3_inbox + send_off + lane, own_val);
+        }
+#if defined(__GFX9__) && defined(__clang__)
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#else
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#endif
+        if (lane < 4u)
+            releaseEp(my_release_flag + own_blk0_line + ep_off, epoch);
+        auto *const out_u32 = reinterpret_cast<std::uint32_t *>(d_gathered_out);
+        if (active)
+            storeGlobU32(out_u32 + std::size_t(r) * 2u + lane, own_val);
+
+        bool aborted = false;
+        if (lane < 4u && static_cast<int>(lane) != r)
+        {
+            const auto index = std::size_t(lane) * layout.blocks * layout.flag_stride + ep_off;
+            aborted = waitEp(own.flags + index, epoch, binding.abort);
+        }
+        if (__ballot(aborted) != 0ull)
+            return;
+
+        if (active)
+        {
+            const auto *own_in = reinterpret_cast<const std::uint32_t *>(own.inbox) + slot;
+            const std::uint32_t v1 = loadUncachedU32(own_in + std::size_t(p1) * bank + lane);
+            const std::uint32_t v2 = loadUncachedU32(own_in + std::size_t(p2) * bank + lane);
+            const std::uint32_t v3 = loadUncachedU32(own_in + std::size_t(p3) * bank + lane);
+            storeGlobU32(out_u32 + std::size_t(p1) * 2u + lane, v1);
+            storeGlobU32(out_u32 + std::size_t(p2) * 2u + lane, v2);
+            storeGlobU32(out_u32 + std::size_t(p3) * 2u + lane, v3);
+        }
+    }
+
+    // =========================================================================
     // 3. Shared wave-portable CTA + Grid argmax publisher (self-resetting retire_ctr)
     // =========================================================================
     template <bool PackedLeaderQuant, bool WritePairOutput>
@@ -810,7 +1021,10 @@ namespace
         int32_t *__restrict__ partial_idxs,
         std::uint32_t *__restrict__ retire_ctr,
         float *__restrict__ out_pairs,
-        std::uint32_t *__restrict__ out_idx_u32) noexcept
+        std::uint32_t *__restrict__ out_idx_u32,
+        std::uint32_t *__restrict__ survivor_ctr_to_reset = nullptr,
+        const llaminar2::PeerPushBinding *pp_binding = nullptr,
+        int fused_ag_offset_floats = 0) noexcept
     {
         const unsigned tid = threadIdx.x;
         const int wsize = warpSize;
@@ -918,7 +1132,19 @@ namespace
                 {
                     *out_idx_u32 = static_cast<std::uint32_t>(fi >= 0 && fi < kShadowArgmaxMaxIdx ? fi : 0);
                 }
+                if (survivor_ctr_to_reset)
+                    *survivor_ctr_to_reset = 0u;
                 llaminar2::native_tile_completion::reset(retire_ctr);
+            }
+            if constexpr (WritePairOutput)
+            {
+                if (pp_binding && pp_binding->endpoints != nullptr && pp_binding->layout.participants == 4)
+                {
+                    const std::uint32_t val_bits = __shfl(__float_as_uint(fv), 0);
+                    const std::uint32_t id_bits = __shfl(static_cast<std::uint32_t>(fi), 0);
+                    rocmShadowWave1AllGatherP4Pair(
+                        *pp_binding, out_pairs + fused_ag_offset_floats, val_bits, id_bits, wlane);
+                }
             }
         }
     }
@@ -938,7 +1164,9 @@ namespace
         std::uint32_t *__restrict__ d_control,
         float *__restrict__ partial_vals,
         int32_t *__restrict__ partial_idxs,
-        float *__restrict__ d_seed_pair_out)
+        float *__restrict__ d_seed_pair_out,
+        llaminar2::PeerPushBinding pp_binding,
+        int fused_ag_offset_floats)
     {
         const int blocks = shadow.blocks_per_row;
         const int N = shadow.N;
@@ -1395,9 +1623,9 @@ namespace
                                   : rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
                                         seed_row, d_A_int8, d_scales_A, shadow, partitions,
                                         wlane & 15, wlane & ~15);
+            const int32_t gid = static_cast<int32_t>(vocab_offset + seed_row);
             if (wlane == 0)
             {
-                const int32_t gid = static_cast<int32_t>(vocab_offset + seed_row);
                 d_seed_pair_out[0] = tau;
                 d_seed_pair_out[1] = __int_as_float(gid);
                 d_control[llaminar2::kLMHeadShadowCtrlSeedLocalIdx] = static_cast<std::uint32_t>(seed_row);
@@ -1405,6 +1633,13 @@ namespace
                 d_control[llaminar2::kLMHeadShadowCtrlSeedGlobalIdx] = static_cast<std::uint32_t>(gid);
                 d_control[llaminar2::kLMHeadShadowCtrlSurvivorCount] = 0u;
                 llaminar2::native_tile_completion::reset(retire_ctr);
+            }
+            if (pp_binding.endpoints != nullptr && pp_binding.layout.participants == 4)
+            {
+                const std::uint32_t tau_bits = __shfl(__float_as_uint(tau), 0);
+                const std::uint32_t gid_bits = __shfl(static_cast<std::uint32_t>(gid), 0);
+                rocmShadowWave1AllGatherP4Pair(
+                    pp_binding, d_seed_pair_out + fused_ag_offset_floats, tau_bits, gid_bits, wlane);
             }
         }
     }
@@ -2209,23 +2444,63 @@ namespace
     }
 
     // =========================================================================
-    // 5a. Phase B1: Vectorized float4 Wave-Compaction Kernel (Zero English-Cluster Straggler Skew!)
+    // 5. Phase B (1 Cooperative Launch!): Vectorized float4 Wave Compaction +
+    //    Adaptive Contiguous-Chunk All-CU Pass 2 (64-Lane 1-Burst for S <= grid*waves,
+    //    Partition-Owned 16-Lane LDS-A Pipe=2 for large-S Q8_0, general 16-Lane fallback).
+    //
+    //    Zero English-cluster skew (flat d_survivor_ids compacted before self-resetting
+    //    gridBarrier on reserved zero-initialized d_control[8..9]), zero stride thrashing
+    //    (contiguous [bid*S/grid, (bid+1)*S/grid) chunks), full 0-ULP Q8_0 & Q6_K coverage,
+    //    and ~2 us fast exit when S == 0!
     // =========================================================================
-    __global__ __launch_bounds__(256, 4) void k_rocm_shadow_compact_t(
+    template <bool IsQ6K, bool Coded>
+    __global__ __launch_bounds__(512, 1) void k_rocm_shadow_compact_and_pass2_coop_t(
         const float *__restrict__ d_ub,
         const float *__restrict__ d_gathered_seed_pairs,
         int gather_offset_floats,
         int seed_participants,
-        int N,
+        int32_t *__restrict__ d_survivor_ids,
+        const int8_t *__restrict__ A,
+        const float *__restrict__ block_scales,
+        llaminar2::LMHeadShadowDeviceView shadow,
+        int partitions,
+        int vocab_offset,
         std::uint32_t *__restrict__ d_control,
-        int32_t *__restrict__ d_survivor_ids)
+        float *__restrict__ partial_vals,
+        int32_t *__restrict__ partial_idxs,
+        float *__restrict__ d_final_pair_out,
+        llaminar2::PeerPushBinding pp_binding,
+        int fused_ag_offset_floats)
     {
-        const int wsize = warpSize;
+        constexpr int kCtrlCoopBarArr = 8;
+        constexpr int kCtrlCoopBarSense = 9;
+        constexpr int kMaxLdsBlocks = 80;
+        __shared__ int4 s_a[kMaxLdsBlocks * 2];
+        __shared__ float s_sa[kMaxLdsBlocks];
+
         const int tid = static_cast<int>(threadIdx.x);
+        const int wsize = warpSize;
         const int wlane = tid & (wsize - 1);
         const int widx = tid / wsize;
         const int waves_per_cta = static_cast<int>(blockDim.x) / wsize;
+        const int N = shadow.N;
+        const int blocks = shadow.blocks_per_row;
 
+        // Read cooperative barrier sense before Phase B1 compaction so wraparound is race-free.
+        const std::uint32_t target_sense =
+            __hip_atomic_load(d_control + kCtrlCoopBarSense, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+
+        // Preload A & block_scales into LDS for Q8_0 Partition-Owned fast path (overlapped with seed read).
+        const bool use_ldsa = (!IsQ6K && blocks == kMaxLdsBlocks && partitions == 16);
+        if (use_ldsa && tid < kMaxLdsBlocks)
+        {
+            const int4 *a4 = reinterpret_cast<const int4 *>(A);
+            s_a[tid << 1] = a4[tid << 1];
+            s_a[(tid << 1) + 1] = a4[(tid << 1) + 1];
+            s_sa[tid] = block_scales[tid];
+        }
+
+        // Phase B1: Vectorized float4 wave compaction into flat d_survivor_ids (zero cluster skew).
         float tau_global = kShadowArgmaxNegMax;
         bool any_nonfinite = false;
         const float *seed_base = d_gathered_seed_pairs + gather_offset_floats;
@@ -2298,48 +2573,49 @@ namespace
                 if (eval_mask4 & 8u) d_survivor_ids[dst_pos++] = col4 + 3;
             }
         }
-    }
 
-    // =========================================================================
-    // 5b. Phase B2: Work-Balanced 16-Lane/Row Row-Major Native Pass 2 (0-ULP, 0 LDS!)
-    //     1,920 parallel 16-lane row evaluators across 60 CUs; ~2 us fast exit when S == 0!
-    // =========================================================================
-    template <bool IsQ6K, bool Coded>
-    __global__ __launch_bounds__(512, 1) void k_rocm_shadow_pass2_t(
-        const int32_t *__restrict__ d_survivor_ids,
-        const int8_t *__restrict__ A,
-        const float *__restrict__ block_scales,
-        llaminar2::LMHeadShadowDeviceView shadow,
-        int partitions,
-        int vocab_offset,
-        std::uint32_t *__restrict__ d_control,
-        float *__restrict__ partial_vals,
-        int32_t *__restrict__ partial_idxs,
-        float *__restrict__ d_final_pair_out)
-    {
-        const std::uint32_t S_eval = d_control[llaminar2::kLMHeadShadowCtrlSurvivorCount];
+        // Self-resetting cooperative grid barrier (gridDim.x <= cu_count, guaranteed resident).
+        __syncthreads();
+        if (tid == 0)
+        {
+            const std::uint32_t arr =
+                __hip_atomic_fetch_add(d_control + kCtrlCoopBarArr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            if (arr == gridDim.x)
+            {
+                __hip_atomic_store(d_control + kCtrlCoopBarArr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(d_control + kCtrlCoopBarSense, target_sense, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            else
+            {
+                while (__hip_atomic_load(d_control + kCtrlCoopBarSense, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != target_sense)
+                {
+                }
+            }
+        }
+        __syncthreads();
+
+        const std::uint32_t S_eval =
+            __hip_atomic_load(d_control + llaminar2::kLMHeadShadowCtrlSurvivorCount, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         if (S_eval == 0u)
         {
-            // Zero non-seed survivors: publish exact finite Seed1 pair immediately with zero atomics!
-            if (blockIdx.x == 0u && threadIdx.x == 0u)
+            if (blockIdx.x == 0u && widx == 0)
             {
-                d_final_pair_out[0] = __uint_as_float(d_control[llaminar2::kLMHeadShadowCtrlSeedTauBits]);
-                d_final_pair_out[1] =
-                    __int_as_float(static_cast<int32_t>(d_control[llaminar2::kLMHeadShadowCtrlSeedGlobalIdx]));
+                const std::uint32_t seed_tau_bits = d_control[llaminar2::kLMHeadShadowCtrlSeedTauBits];
+                const std::uint32_t seed_gid_bits = d_control[llaminar2::kLMHeadShadowCtrlSeedGlobalIdx];
+                if (wlane == 0)
+                {
+                    d_final_pair_out[0] = __uint_as_float(seed_tau_bits);
+                    d_final_pair_out[1] = __int_as_float(static_cast<int32_t>(seed_gid_bits));
+                }
+                if (pp_binding.endpoints != nullptr && pp_binding.layout.participants == 4)
+                {
+                    rocmShadowWave1AllGatherP4Pair(
+                        pp_binding, d_final_pair_out + fused_ag_offset_floats,
+                        seed_tau_bits, seed_gid_bits, wlane);
+                }
             }
             return;
         }
-
-        const int tid = static_cast<int>(threadIdx.x);
-        const int wsize = warpSize;
-        const int wlane = tid & (wsize - 1);
-        const int sg_lane = wlane & 15;
-        const int sg_base_lane = wlane & ~15;
-        const int sgs_per_cta = static_cast<int>(blockDim.x) >> 4;
-        const std::uint32_t sg_global =
-            static_cast<std::uint32_t>(static_cast<int>(blockIdx.x) * sgs_per_cta + (tid >> 4));
-        const std::uint32_t total_sgs =
-            static_cast<std::uint32_t>(static_cast<int>(gridDim.x) * sgs_per_cta);
 
         float best_v = kShadowArgmaxNegMax;
         int32_t best_i = kShadowArgmaxMaxIdx;
@@ -2355,19 +2631,123 @@ namespace
             }
         }
 
-#pragma unroll 1
-        for (std::uint32_t idx = sg_global; idx < S_eval; idx += total_sgs)
+        // Phase B2: All-CU contiguous-chunk distribution (100% CU spread at small S, 100% L2 locality at large S).
+        const std::uint32_t chunk_start = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(blockIdx.x) * static_cast<std::uint64_t>(S_eval)) /
+            static_cast<std::uint64_t>(gridDim.x));
+        const std::uint32_t chunk_end = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(blockIdx.x + 1u) * static_cast<std::uint64_t>(S_eval)) /
+            static_cast<std::uint64_t>(gridDim.x));
+
+        if (S_eval <= static_cast<std::uint32_t>(total_waves) && wsize == 64 && blocks <= 128 && partitions <= 16)
         {
-            const int row = d_survivor_ids[idx];
-            const float val = rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
-                row, A, block_scales, shadow, partitions, sg_lane, sg_base_lane);
-            if (sg_lane == 0)
+            // Small/medium-S single-burst 64-lane exact 0-ULP evaluator (all 80 blocks loaded in 1 round!).
+#pragma unroll 1
+            for (std::uint32_t idx = chunk_start + static_cast<std::uint32_t>(widx);
+                 idx < chunk_end;
+                 idx += static_cast<std::uint32_t>(waves_per_cta))
             {
-                const int32_t gid = static_cast<int32_t>(vocab_offset + row);
-                if (val > best_v || (val == best_v && gid < best_i))
+                const int row = d_survivor_ids[idx];
+                const float val = rocm_eval_row_exact_0ulp_64lane_1burst_t<IsQ6K, Coded>(
+                    row, A, block_scales, shadow, partitions, wlane);
+                if (wlane == 0)
                 {
-                    best_v = val;
-                    best_i = gid;
+                    const int32_t gid = static_cast<int32_t>(vocab_offset + row);
+                    if (val > best_v || (val == best_v && gid < best_i))
+                    {
+                        best_v = val;
+                        best_i = gid;
+                    }
+                }
+            }
+        }
+        else
+        {
+            const int sg_lane = wlane & 15;
+            const int sg_base_lane = wlane & ~15;
+            const int sgs_per_cta = static_cast<int>(blockDim.x) >> 4;
+            const std::uint32_t sg_loc = static_cast<std::uint32_t>(tid >> 4);
+
+            if (use_ldsa)
+            {
+                // Partition-owned 16-lane Q8_0 LDS-A Pipe=2 evaluator (5x fewer ds_bpermute, 0-ULP exact!).
+                const std::size_t n_sz = static_cast<std::size_t>(N);
+                const int b_start = sg_lane * 5;
+                auto ld_blk = [&](int b, std::size_t r_sz, uint4 &w0, uint4 &w1, std::uint16_t &s16) __attribute__((always_inline)) {
+                    const std::size_t bm = static_cast<std::size_t>(b) * n_sz + r_sz;
+                    const auto *wp = reinterpret_cast<const uint4 *>(shadow.bm_native_pay + bm * 32u);
+                    w0 = wp[0];
+                    w1 = wp[1];
+                    s16 = shadow.bm_native_pri[bm];
+                };
+                auto cs_blk = [&](int b, const uint4 &w0, const uint4 &w1, std::uint16_t s16, float &pacc) __attribute__((always_inline)) {
+                    const int4 alo = s_a[b << 1];
+                    const int4 ahi = s_a[(b << 1) + 1];
+                    int32_t d = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, static_cast<int32_t>(w0.x), 0);
+                    d = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, static_cast<int32_t>(w0.y), d);
+                    d = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, static_cast<int32_t>(w0.z), d);
+                    d = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, static_cast<int32_t>(w0.w), d);
+                    d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, static_cast<int32_t>(w1.x), d);
+                    d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, static_cast<int32_t>(w1.y), d);
+                    d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, static_cast<int32_t>(w1.z), d);
+                    d = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, static_cast<int32_t>(w1.w), d);
+                    const float ws = rocm_native_quantised_load_single_weight_scale<19>(s16, 0u);
+                    const float term = llaminar2::device_native_quantised_contract::singleScaleBlock(d, ws, s_sa[b]);
+                    pacc = llaminar2::device_native_quantised_contract::accumulate(pacc, term);
+                };
+
+#pragma unroll 1
+                for (std::uint32_t idx = chunk_start + sg_loc; idx < chunk_end; idx += static_cast<std::uint32_t>(sgs_per_cta))
+                {
+                    const int row = d_survivor_ids[idx];
+                    const std::size_t r_sz = static_cast<std::size_t>(row);
+                    float pacc = 0.0f;
+                    uint4 w0A{}, w1A{}, w0B{}, w1B{};
+                    std::uint16_t sA = 0u, sB = 0u;
+                    ld_blk(b_start + 0, r_sz, w0A, w1A, sA);
+                    ld_blk(b_start + 1, r_sz, w0B, w1B, sB);
+                    cs_blk(b_start + 0, w0A, w1A, sA, pacc); ld_blk(b_start + 2, r_sz, w0A, w1A, sA);
+                    cs_blk(b_start + 1, w0B, w1B, sB, pacc); ld_blk(b_start + 3, r_sz, w0B, w1B, sB);
+                    cs_blk(b_start + 2, w0A, w1A, sA, pacc); ld_blk(b_start + 4, r_sz, w0A, w1A, sA);
+                    cs_blk(b_start + 3, w0B, w1B, sB, pacc);
+                    cs_blk(b_start + 4, w0A, w1A, sA, pacc);
+                    const float pv = llaminar2::device_fp32_contract::multiply(pacc, 1.0f);
+                    float tot = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < 16; ++p)
+                    {
+                        const float pp = __shfl(pv, sg_base_lane + p);
+                        if (sg_lane == 0)
+                            tot = rocm_native_quantised_accumulate_rn(tot, pp);
+                    }
+                    if (sg_lane == 0)
+                    {
+                        const int32_t gid = static_cast<int32_t>(vocab_offset + row);
+                        if (tot > best_v || (tot == best_v && gid < best_i))
+                        {
+                            best_v = tot;
+                            best_i = gid;
+                        }
+                    }
+                }
+            }
+            else
+            {
+#pragma unroll 1
+                for (std::uint32_t idx = chunk_start + sg_loc; idx < chunk_end; idx += static_cast<std::uint32_t>(sgs_per_cta))
+                {
+                    const int row = d_survivor_ids[idx];
+                    const float val = rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
+                        row, A, block_scales, shadow, partitions, sg_lane, sg_base_lane);
+                    if (sg_lane == 0)
+                    {
+                        const int32_t gid = static_cast<int32_t>(vocab_offset + row);
+                        if (val > best_v || (val == best_v && gid < best_i))
+                        {
+                            best_v = val;
+                            best_i = gid;
+                        }
+                    }
                 }
             }
         }
@@ -2376,7 +2756,10 @@ namespace
             best_v, best_i, partial_vals, partial_idxs,
             d_control + llaminar2::kLMHeadShadowCtrlPass2RetireCtr,
             d_final_pair_out,
-            nullptr);
+            nullptr,
+            d_control + llaminar2::kLMHeadShadowCtrlSurvivorCount,
+            &pp_binding,
+            fused_ag_offset_floats);
     }
 
     struct ShadowGridSchedule
@@ -2511,7 +2894,7 @@ bool rocmLMHeadShadow_buildWeights(
     return true;
 }
 
-int rocmLMHeadShadow_screenAndSeed(
+int rocmLMHeadShadow_screenAndSeedFusedAllGather(
     const float *d_input_fp32,
     bool fused_leader_quant,
     const ::llaminar2::LMHeadShadowDeviceView *shadow,
@@ -2519,6 +2902,8 @@ int rocmLMHeadShadow_screenAndSeed(
     int partitions,
     int vocab_offset,
     float *d_seed_pair_out,
+    const ::llaminar2::PeerPushBinding *pp_binding,
+    int fused_ag_offset_floats,
     int device_id,
     void *stream)
 {
@@ -2528,12 +2913,28 @@ int rocmLMHeadShadow_screenAndSeed(
     {
         return -1;
     }
+    ::llaminar2::PeerPushBinding effective_pp{};
+    int effective_ag_off = 0;
+    if (pp_binding != nullptr)
+    {
+        if (pp_binding->endpoints == nullptr || pp_binding->abort == nullptr ||
+            pp_binding->layout.participants != 4 || pp_binding->layout.blocks < 1u ||
+            pp_binding->layout.bank_elements < 2u ||
+            pp_binding->rank < 0 || pp_binding->rank >= 4 || fused_ag_offset_floats < 2)
+        {
+            return -1;
+        }
+        effective_pp = *pp_binding;
+        effective_ag_off = fused_ag_offset_floats;
+    }
 
     const auto &hw = llaminar2::rocmHardwareMetadata().at(device_id);
     const int cu_count = std::max(1, hw.compute_units);
     const bool draft_shortlist = ws->draft_shortlist.enabled;
     const bool draft_unrefined = !draft_shortlist && ws->draft_shortlist.skip_upper_bound_write;
     if (draft_shortlist && !ws->draft_shortlist.validForShortlist())
+        return -1;
+    if ((draft_shortlist || draft_unrefined) && pp_binding != nullptr)
         return -1;
     const int grid_n = draft_shortlist
                            ? std::max(1, ws->draft_shortlist.prefix_cols + ws->draft_shortlist.minimum_live_extra)
@@ -2610,7 +3011,8 @@ int rocmLMHeadShadow_screenAndSeed(
                 dim3(static_cast<unsigned>(pass1_grid), 1, 1), dim3(static_cast<unsigned>(pass1_threads), 1, 1), 0, hip_stream,
                 in_ptr, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
                 partitions, vocab_offset, ws->d_ub, ws->d_control,
-                ws->d_partial_vals, ws->d_partial_idxs, d_seed_pair_out);
+                ws->d_partial_vals, ws->d_partial_idxs, d_seed_pair_out,
+                effective_pp, effective_ag_off);
         }
         else if (shadow->native_meta_coded)
         {
@@ -2619,7 +3021,8 @@ int rocmLMHeadShadow_screenAndSeed(
                 dim3(static_cast<unsigned>(pass1_grid), 1, 1), dim3(static_cast<unsigned>(pass1_threads), 1, 1), 0, hip_stream,
                 in_ptr, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
                 partitions, vocab_offset, ws->d_ub, ws->d_control,
-                ws->d_partial_vals, ws->d_partial_idxs, d_seed_pair_out);
+                ws->d_partial_vals, ws->d_partial_idxs, d_seed_pair_out,
+                effective_pp, effective_ag_off);
         }
         else
         {
@@ -2628,7 +3031,8 @@ int rocmLMHeadShadow_screenAndSeed(
                 dim3(static_cast<unsigned>(pass1_grid), 1, 1), dim3(static_cast<unsigned>(pass1_threads), 1, 1), 0, hip_stream,
                 in_ptr, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
                 partitions, vocab_offset, ws->d_ub, ws->d_control,
-                ws->d_partial_vals, ws->d_partial_idxs, d_seed_pair_out);
+                ws->d_partial_vals, ws->d_partial_idxs, d_seed_pair_out,
+                effective_pp, effective_ag_off);
         }
     };
     if (fused_leader_quant)
@@ -2640,6 +3044,115 @@ int rocmLMHeadShadow_screenAndSeed(
     if (err != hipSuccess)
     {
         fprintf(stderr, "[rocmLMHeadShadow_screenAndSeed] Launch failed: %s\n", hipGetErrorString(err));
+        return -1;
+    }
+    return 1;
+}
+
+int rocmLMHeadShadow_screenAndSeed(
+    const float *d_input_fp32,
+    bool fused_leader_quant,
+    const ::llaminar2::LMHeadShadowDeviceView *shadow,
+    const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+    int partitions,
+    int vocab_offset,
+    float *d_seed_pair_out,
+    int device_id,
+    void *stream)
+{
+    return rocmLMHeadShadow_screenAndSeedFusedAllGather(
+        d_input_fp32, fused_leader_quant, shadow, ws, partitions, vocab_offset,
+        d_seed_pair_out, nullptr, 0, device_id, stream);
+}
+
+int rocmLMHeadShadow_compactAndRefineFusedAllGather(
+    const float *d_gathered_seed_pairs,
+    int gather_offset_floats,
+    int seed_participants,
+    const ::llaminar2::LMHeadShadowDeviceView *shadow,
+    const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+    int partitions,
+    int vocab_offset,
+    float *d_final_pair_out,
+    const ::llaminar2::PeerPushBinding *pp_binding,
+    int fused_ag_offset_floats,
+    int device_id,
+    void *stream)
+{
+    if (!validExplicitHipStream(stream) || device_id < 0 || !d_gathered_seed_pairs ||
+        gather_offset_floats < 0 || seed_participants < 1 || !shadow || !ws || !d_final_pair_out ||
+        !shadow->valid() || !ws->valid() || partitions < 1 || partitions > 16 || vocab_offset < 0)
+    {
+        return -1;
+    }
+    ::llaminar2::PeerPushBinding effective_pp{};
+    int effective_ag_off = 0;
+    if (pp_binding != nullptr)
+    {
+        if (pp_binding->endpoints == nullptr || pp_binding->abort == nullptr ||
+            pp_binding->layout.participants != 4 || pp_binding->layout.blocks < 1u ||
+            pp_binding->layout.bank_elements < 2u ||
+            pp_binding->rank < 0 || pp_binding->rank >= 4 || fused_ag_offset_floats < 2)
+        {
+            return -1;
+        }
+        effective_pp = *pp_binding;
+        effective_ag_off = fused_ag_offset_floats;
+    }
+
+    const auto &hw = llaminar2::rocmHardwareMetadata().at(device_id);
+    const int cu_count = std::max(1, hw.compute_units);
+    const int pass2_threads = (hw.maximum_threads_per_block >= 512) ? 512 : 256;
+    const int pass2_sgs_per_cta = pass2_threads >> 4;
+    const int pass2_live_ctas = std::max(1, (shadow->N + pass2_sgs_per_cta - 1) / pass2_sgs_per_cta);
+    const int pass2_grid = std::min(std::min(cu_count, ws->partial_capacity), pass2_live_ctas);
+    if (pass2_grid <= 0)
+        return -1;
+
+    llaminar2::HipDeviceGuard::setDevice(device_id);
+    auto hip_stream = static_cast<hipStream_t>(stream);
+
+    // Single cooperative launch: float4 wave compaction -> self-resetting gridBarrier ->
+    // adaptive all-CU contiguous-chunk exact 0-ULP Pass 2 (+ optional inline P==4 Wave1 AllGather).
+    const bool is_q8 = (shadow->native_codebook_id == llaminar2::kLMHeadShadowCodebookQ8_0);
+    if (is_q8)
+    {
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(k_rocm_shadow_compact_and_pass2_coop_t<false, false>),
+            dim3(static_cast<unsigned>(pass2_grid), 1, 1), dim3(static_cast<unsigned>(pass2_threads), 1, 1), 0, hip_stream,
+            ws->d_ub, d_gathered_seed_pairs, gather_offset_floats, seed_participants,
+            ws->d_survivor_ids, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
+            partitions, vocab_offset, ws->d_control,
+            ws->d_partial_vals, ws->d_partial_idxs, d_final_pair_out,
+            effective_pp, effective_ag_off);
+    }
+    else if (shadow->native_meta_coded)
+    {
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(k_rocm_shadow_compact_and_pass2_coop_t<true, true>),
+            dim3(static_cast<unsigned>(pass2_grid), 1, 1), dim3(static_cast<unsigned>(pass2_threads), 1, 1), 0, hip_stream,
+            ws->d_ub, d_gathered_seed_pairs, gather_offset_floats, seed_participants,
+            ws->d_survivor_ids, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
+            partitions, vocab_offset, ws->d_control,
+            ws->d_partial_vals, ws->d_partial_idxs, d_final_pair_out,
+            effective_pp, effective_ag_off);
+    }
+    else
+    {
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(k_rocm_shadow_compact_and_pass2_coop_t<true, false>),
+            dim3(static_cast<unsigned>(pass2_grid), 1, 1), dim3(static_cast<unsigned>(pass2_threads), 1, 1), 0, hip_stream,
+            ws->d_ub, d_gathered_seed_pairs, gather_offset_floats, seed_participants,
+            ws->d_survivor_ids, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
+            partitions, vocab_offset, ws->d_control,
+            ws->d_partial_vals, ws->d_partial_idxs, d_final_pair_out,
+            effective_pp, effective_ag_off);
+    }
+
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+    {
+        fprintf(stderr, "[rocmLMHeadShadow_compactAndRefine] Launch failed: %s\n", hipGetErrorString(err));
         return -1;
     }
     return 1;
@@ -2657,75 +3170,10 @@ int rocmLMHeadShadow_compactAndRefine(
     int device_id,
     void *stream)
 {
-    if (!validExplicitHipStream(stream) || device_id < 0 || !d_gathered_seed_pairs ||
-        gather_offset_floats < 0 || seed_participants < 1 || !shadow || !ws || !d_final_pair_out ||
-        !shadow->valid() || !ws->valid() || partitions < 1 || partitions > 16 || vocab_offset < 0)
-    {
-        return -1;
-    }
-
-    const auto &hw = llaminar2::rocmHardwareMetadata().at(device_id);
-    const int cu_count = std::max(1, hw.compute_units);
-    const int wsize = (hw.native_wave_width == 32 || hw.native_wave_width == 64) ? hw.native_wave_width : 64;
-    const int total_vec_tiles = std::max(1, (shadow->N + wsize * 4 - 1) / (wsize * 4));
-    const int compact_waves_per_cta = 256 / wsize;
-    const int compact_live_ctas = std::max(1, (total_vec_tiles + compact_waves_per_cta - 1) / compact_waves_per_cta);
-    const int compact_grid = std::min(cu_count * 2, compact_live_ctas);
-
-    const int pass2_threads = (hw.maximum_threads_per_block >= 512) ? 512 : 256;
-    const int pass2_sgs_per_cta = pass2_threads >> 4;
-    const int pass2_live_ctas = std::max(1, (shadow->N + pass2_sgs_per_cta - 1) / pass2_sgs_per_cta);
-    const int pass2_grid = std::min(std::min(cu_count, ws->partial_capacity), pass2_live_ctas);
-    if (compact_grid <= 0 || pass2_grid <= 0)
-        return -1;
-
-    llaminar2::HipDeviceGuard::setDevice(device_id);
-    auto hip_stream = static_cast<hipStream_t>(stream);
-
-    // Phase B1: Vectorized float4 wave compaction into d_survivor_ids (zero English-cluster skew).
-    hipLaunchKernelGGL(
-        k_rocm_shadow_compact_t,
-        dim3(static_cast<unsigned>(compact_grid), 1, 1), dim3(256, 1, 1), 0, hip_stream,
-        ws->d_ub, d_gathered_seed_pairs, gather_offset_floats, seed_participants,
-        shadow->N, ws->d_control, ws->d_survivor_ids);
-
-    // Phase B2: Work-balanced 16-lane/row exact 0-ULP Pass 2 (0 LDS, ~2 us fast exit when S_eval == 0).
-    const bool is_q8 = (shadow->native_codebook_id == llaminar2::kLMHeadShadowCodebookQ8_0);
-    if (is_q8)
-    {
-        hipLaunchKernelGGL(
-            HIP_KERNEL_NAME(k_rocm_shadow_pass2_t<false, false>),
-            dim3(static_cast<unsigned>(pass2_grid), 1, 1), dim3(static_cast<unsigned>(pass2_threads), 1, 1), 0, hip_stream,
-            ws->d_survivor_ids, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
-            partitions, vocab_offset, ws->d_control,
-            ws->d_partial_vals, ws->d_partial_idxs, d_final_pair_out);
-    }
-    else if (shadow->native_meta_coded)
-    {
-        hipLaunchKernelGGL(
-            HIP_KERNEL_NAME(k_rocm_shadow_pass2_t<true, true>),
-            dim3(static_cast<unsigned>(pass2_grid), 1, 1), dim3(static_cast<unsigned>(pass2_threads), 1, 1), 0, hip_stream,
-            ws->d_survivor_ids, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
-            partitions, vocab_offset, ws->d_control,
-            ws->d_partial_vals, ws->d_partial_idxs, d_final_pair_out);
-    }
-    else
-    {
-        hipLaunchKernelGGL(
-            HIP_KERNEL_NAME(k_rocm_shadow_pass2_t<true, false>),
-            dim3(static_cast<unsigned>(pass2_grid), 1, 1), dim3(static_cast<unsigned>(pass2_threads), 1, 1), 0, hip_stream,
-            ws->d_survivor_ids, ws->d_A_int8, ws->d_scales_A_blockwise, *shadow,
-            partitions, vocab_offset, ws->d_control,
-            ws->d_partial_vals, ws->d_partial_idxs, d_final_pair_out);
-    }
-
-    const hipError_t err = hipGetLastError();
-    if (err != hipSuccess)
-    {
-        fprintf(stderr, "[rocmLMHeadShadow_compactAndRefine] Launch failed: %s\n", hipGetErrorString(err));
-        return -1;
-    }
-    return 1;
+    return rocmLMHeadShadow_compactAndRefineFusedAllGather(
+        d_gathered_seed_pairs, gather_offset_floats, seed_participants,
+        shadow, ws, partitions, vocab_offset, d_final_pair_out,
+        nullptr, 0, device_id, stream);
 }
 
 } // extern "C"

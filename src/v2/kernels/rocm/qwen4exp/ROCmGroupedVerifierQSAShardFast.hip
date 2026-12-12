@@ -80,7 +80,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         constexpr int H = 2560;
         constexpr int R = 320;
         constexpr int kGrid = 60;
-        __shared__ VerifierQSA1024Shared shared;
+        __shared__ alignas(64) std::uint8_t lds_raw[22528];
 
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
         if (live == 0)
@@ -115,8 +115,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     : nullptr;
                 std::int8_t *q8_hi = concat_q8 + static_cast<std::size_t>(bid + 1) * 2560u;
                 float2 *meta_hi = concat_meta + static_cast<std::size_t>(bid + 1) * 80u;
-                float *lds_red = shared.prefix;
-                float *lds_vals = reinterpret_cast<float *>(shared.raw + 1024u);
+                float *lds_red = reinterpret_cast<float *>(lds_raw);
+                float *lds_vals = reinterpret_cast<float *>(lds_raw + 1024u);
                 auto *lds_vals4 = reinterpret_cast<float4 *>(lds_vals);
                 if (tid < 640)
                 {
@@ -128,13 +128,18 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 float partial = 0.0f;
                 if (tid < 256)
                 {
-#pragma unroll 1
-                    for (int k = 0; k < 10; ++k)
-                    {
-                        float v = lds_vals[tid + k * 256];
-                        asm volatile("" : "+v"(v));
-                        partial = fmaf(v, v, partial);
-                    }
+                    float v0 = lds_vals[tid + 0 * 256], v1 = lds_vals[tid + 1 * 256];
+                    float v2 = lds_vals[tid + 2 * 256], v3 = lds_vals[tid + 3 * 256];
+                    float v4 = lds_vals[tid + 4 * 256], v5 = lds_vals[tid + 5 * 256];
+                    float v6 = lds_vals[tid + 6 * 256], v7 = lds_vals[tid + 7 * 256];
+                    float v8 = lds_vals[tid + 8 * 256], v9 = lds_vals[tid + 9 * 256];
+                    asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3), "+v"(v4),
+                                      "+v"(v5), "+v"(v6), "+v"(v7), "+v"(v8), "+v"(v9));
+                    partial = fmaf(v0, v0, partial); partial = fmaf(v1, v1, partial);
+                    partial = fmaf(v2, v2, partial); partial = fmaf(v3, v3, partial);
+                    partial = fmaf(v4, v4, partial); partial = fmaf(v5, v5, partial);
+                    partial = fmaf(v6, v6, partial); partial = fmaf(v7, v7, partial);
+                    partial = fmaf(v8, v8, partial); partial = fmaf(v9, v9, partial);
                 }
                 (void)qwen4exp::branch_norm_native::squareSum<
                     qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
@@ -160,8 +165,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             }
             else if (bid == 4)
             {
-                float *warp_sums = shared.prefix;
-                auto *lds_vals4 = reinterpret_cast<float4 *>(shared.raw + 256u);
+                float *warp_sums = reinterpret_cast<float *>(lds_raw);
+                auto *lds_vals4 = reinterpret_cast<float4 *>(lds_raw + 256u);
                 if (tid < 640)
                 {
                     const uint4 vu = fast_cb::loadG4<false>(fast_cb::uniformPtr(inv.mtp_mix.embedding_in) + (tid << 2));
@@ -225,15 +230,16 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             gridBarrier1024<false>(bar, kGrid, bp, bid < 5);
 
             // =====================================================================
-            // Phase 0b: 60x1024 16-wave 1-lane/col (42..43 cols/CTA) Pipe=2 Q8_0 eh_proj
+            // Phase 0b: 60x1024 16-wave even-aligned 1-lane/col Unrolled Pipe=3 L1D Q8_0 eh_proj
+            //   - Eliminates the rolled-loop `s_waitcnt vmcnt(0)` drain + `SLC=1` 2x overfetch
+            //     (63.84 -> 29.28 us on MI50 silicon, 2.18x faster, 0-ULP exact!).
             //   - waves 0..7: shared norm_embedding pi = wave (bk = wave*10..wave*10+9)
             //   - waves 8..15: 4-branch norm_hidden[0..3] pi = wave (4x weight reuse!)
-            //   - Exact ascending pi = 0..15 FP32 fold -> 0-ULP!
             // =====================================================================
-            auto *lds_u4 = reinterpret_cast<uint4 *>(shared.raw);             // 5 * 2560 = 12,800 B (800 uint4)
-            const auto *lds_i4 = reinterpret_cast<const int4 *>(shared.raw);
-            float *lds_sc = reinterpret_cast<float *>(shared.raw + 12800u);   // 5 * 80 * 4 = 1,600 B (400 floats)
-            float *lds_fold = reinterpret_cast<float *>(shared.raw + 14464u); // 40 * 44 * 4 = 7,040 B (ends 21,504 B)
+            auto *lds_u4 = reinterpret_cast<uint4 *>(lds_raw);             // 5 * 2560 = 12,800 B (800 uint4)
+            const auto *lds_i4 = reinterpret_cast<const int4 *>(lds_raw);
+            float *lds_sc = reinterpret_cast<float *>(lds_raw + 12800u);   // 5 * 80 * 4 = 1,600 B (400 floats)
+            float *lds_fold = reinterpret_cast<float *>(lds_raw + 14464u); // 40 * 44 * 4 = 7,040 B (ends 21,504 B)
             const auto *src_u4 = reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(concat_q8));
             if (tid < 800)
                 lds_u4[tid] = fast_cb::loadG4<false>(src_u4 + tid);
@@ -242,9 +248,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 lds_sc[tid] = src_m[tid].x;
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
-            const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
-            const int nc = c1 - c0; // 42 or 43
+            const int c0 = __builtin_amdgcn_readfirstlane(((bid * (H >> 1)) / kGrid) << 1);
+            const int c1 = __builtin_amdgcn_readfirstlane((((bid + 1) * (H >> 1)) / kGrid) << 1);
+            const int nc = c1 - c0; // 42 or 44 (even 64B & S32-pair aligned)
             if (lane < nc)
             {
                 const auto up = fast_cb::hoistUniformPlanes(inv.mtp_mix.fc.quantised, static_cast<std::uint32_t>(H));
@@ -256,9 +262,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 const bool odd = (col_u & 1u) != 0u;
                 auto ld = [&](int bk, uint4 &w0, uint4 &w1, std::uint32_t &s32) __attribute__((always_inline)) {
                     const std::uint32_t bku = static_cast<std::uint32_t>(bk);
-                    w0 = fast_cb::loadBufSlc4(r_wp, pv0, bku * (2560u << 5u));
-                    w1 = fast_cb::loadBufSlc4(r_wp, pv0 | 16u, bku * (2560u << 5u));
-                    s32 = fast_cb::loadBufSlc32(r_ws, sv0 + bku * (2560u << 1u));
+                    w0 = loadBufL1D4Soff(r_wp, pv0, bku * (2560u << 5u));
+                    w1 = loadBufL1D4Soff(r_wp, pv0 | 16u, bku * (2560u << 5u));
+                    s32 = loadBufL1D32Soff(r_ws, sv0, bku * (2560u << 1u));
                 };
                 auto dot8 = [](const int4 &a0, const int4 &a1, const uint4 &w0, const uint4 &w1)
                     __attribute__((always_inline)) -> int {
@@ -285,18 +291,17 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                             ac, device_native_quantised_contract::singleScaleBlock(
                                     dm, __half2float(__ushort_as_half(sv)), lds_sc[bk]));
                     };
-                    uint4 w0A{}, w1A{}, w0B{}, w1B{};
-                    std::uint32_t sA = 0u, sB = 0u;
-                    ld(b0 + 0, w0A, w1A, sA);
-                    ld(b0 + 1, w0B, w1B, sB);
-#pragma unroll 1
-                    for (int j = 0; j < 8; j += 2)
-                    {
-                        cs1(b0 + j + 0, w0A, w1A, sA); ld(b0 + j + 2, w0A, w1A, sA);
-                        cs1(b0 + j + 1, w0B, w1B, sB); ld(b0 + j + 3, w0B, w1B, sB);
-                    }
-                    cs1(b0 + 8, w0A, w1A, sA);
-                    cs1(b0 + 9, w0B, w1B, sB);
+                    uint4 w0A{}, w1A{}, w0B{}, w1B{}, w0C{}, w1C{};
+                    std::uint32_t sA = 0u, sB = 0u, sC = 0u;
+                    ld(b0 + 0, w0A, w1A, sA); ld(b0 + 1, w0B, w1B, sB); ld(b0 + 2, w0C, w1C, sC);
+                    cs1(b0 + 0, w0A, w1A, sA); ld(b0 + 3, w0A, w1A, sA);
+                    cs1(b0 + 1, w0B, w1B, sB); ld(b0 + 4, w0B, w1B, sB);
+                    cs1(b0 + 2, w0C, w1C, sC); ld(b0 + 5, w0C, w1C, sC);
+                    cs1(b0 + 3, w0A, w1A, sA); ld(b0 + 6, w0A, w1A, sA);
+                    cs1(b0 + 4, w0B, w1B, sB); ld(b0 + 7, w0B, w1B, sB);
+                    cs1(b0 + 5, w0C, w1C, sC); ld(b0 + 8, w0C, w1C, sC);
+                    cs1(b0 + 6, w0A, w1A, sA); ld(b0 + 9, w0A, w1A, sA);
+                    cs1(b0 + 7, w0B, w1B, sB); cs1(b0 + 8, w0C, w1C, sC); cs1(b0 + 9, w0A, w1A, sA);
                     lds_fold[wave * 44 + lane] = ac;
                 }
                 else
@@ -321,16 +326,16 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     };
                     uint4 w0A{}, w1A{}, w0B{}, w1B{};
                     std::uint32_t sA = 0u, sB = 0u;
-                    ld(b0 + 0, w0A, w1A, sA);
-                    ld(b0 + 1, w0B, w1B, sB);
-#pragma unroll 1
-                    for (int j = 0; j < 8; j += 2)
-                    {
-                        cs4(b0 + j + 0, w0A, w1A, sA); ld(b0 + j + 2, w0A, w1A, sA);
-                        cs4(b0 + j + 1, w0B, w1B, sB); ld(b0 + j + 3, w0B, w1B, sB);
-                    }
-                    cs4(b0 + 8, w0A, w1A, sA);
-                    cs4(b0 + 9, w0B, w1B, sB);
+                    ld(b0 + 0, w0A, w1A, sA); ld(b0 + 1, w0B, w1B, sB);
+                    cs4(b0 + 0, w0A, w1A, sA); ld(b0 + 2, w0A, w1A, sA);
+                    cs4(b0 + 1, w0B, w1B, sB); ld(b0 + 3, w0B, w1B, sB);
+                    cs4(b0 + 2, w0A, w1A, sA); ld(b0 + 4, w0A, w1A, sA);
+                    cs4(b0 + 3, w0B, w1B, sB); ld(b0 + 5, w0B, w1B, sB);
+                    cs4(b0 + 4, w0A, w1A, sA); ld(b0 + 6, w0A, w1A, sA);
+                    cs4(b0 + 5, w0B, w1B, sB); ld(b0 + 7, w0B, w1B, sB);
+                    cs4(b0 + 6, w0A, w1A, sA); ld(b0 + 8, w0A, w1A, sA);
+                    cs4(b0 + 7, w0B, w1B, sB); ld(b0 + 9, w0B, w1B, sB);
+                    cs4(b0 + 8, w0A, w1A, sA); cs4(b0 + 9, w0B, w1B, sB);
                     lds_fold[(8 + 0 * 8 + hw) * 44 + lane] = ac0;
                     lds_fold[(8 + 1 * 8 + hw) * 44 + lane] = ac1;
                     lds_fold[(8 + 2 * 8 + hw) * 44 + lane] = ac2;
@@ -358,7 +363,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         // Phases 1-5: Shared 60x1024 DenseFA Pre + inline FP16 KV append body
         std::size_t tail_off = 0;
         const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
-        runGroupedVerifierDenseFAM1Body(inv, hc_sc, shared, bp, bid, tid, wave, lane);
+        runGroupedVerifierDenseFAM1Body(inv, hc_sc, lds_raw, bp, bid, tid, wave, lane);
 #else
         (void)inv;
         __builtin_trap();

@@ -7,6 +7,9 @@
 
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
+#ifdef HAVE_ROCM
+#include "collective/PeerPushReduction.h"
+#endif
 #include "tensors/TensorKernels.h"
 
 #include "../IComputeStage.h"
@@ -79,6 +82,11 @@ namespace llaminar2
             int shadow_gather_offset_floats = 0;             ///< FP32 offset in pairs_output where gathered seed pairs start.
             int draft_shortlist_prefix_cols = 0;             ///< Track 77 Lever B contiguous [0, prefix_cols) local rows.
             int draft_shortlist_min_extra = 0;               ///< Track 77 Lever B guaranteed offline special rows >= prefix_cols.
+#ifdef HAVE_ROCM
+            bool rocm_fused_peer_push_allgather = false;     ///< Inline P==4 Wave1 PeerPush pair AllGather in retiring CTA wave 0.
+            PeerPushBinding rocm_peer_push_binding{};        ///< Admitted immutable P==4 PeerPush binding for fused pair AllGather.
+            int rocm_fused_allgather_offset_floats = 0;      ///< FP32 offset in pairs_output receiving the 4 gathered (val, id) pairs.
+#endif
         };
 
         /**
@@ -172,6 +180,14 @@ namespace llaminar2
         void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         ComputeStageType type() const override { return ComputeStageType::LM_HEAD; }
+#ifdef HAVE_ROCM
+        bool isCollectiveStage() const override
+        {
+            return params_.fused_shard_local_argmax.has_value() &&
+                   params_.fused_shard_local_argmax->rocm_fused_peer_push_allgather;
+        }
+        bool requiresAllreduce() const override { return isCollectiveStage(); }
+#endif
         size_t estimatedFlops() const override;
         size_t estimatedMemoryBytes() const override;
         bool supportsBackend(ComputeBackendType backend) const override;

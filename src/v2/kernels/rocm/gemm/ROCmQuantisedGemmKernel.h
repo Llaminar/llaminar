@@ -102,6 +102,7 @@
 #include "kernels/rocm/gdn/ROCmGatedNormSingleQ8.h"
 #include "../../../tensors/BlockStructures.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
+#include "collective/PeerPushReduction.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
 
 #include <limits>
@@ -844,6 +845,34 @@ namespace llaminar2
                 const LMHeadShadowDeviceView &shadow,
                 const LMHeadShadowLaunchWorkspace &ws,
                 DeviceWorkspaceManager *workspace) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowScreenAndSeedFusedAllGather(
+                const TensorBase *hidden_states,
+                TensorBase *seed_pair_out,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                const ::llaminar2::PeerPushBinding &pp_binding,
+                int fused_ag_offset_floats,
+                DeviceWorkspaceManager *workspace);
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowCompactAndRefineFusedAllGather(
+                const TensorBase *gathered_seed_pairs,
+                TensorBase *final_pair_out,
+                int n,
+                int k,
+                int seed_participants,
+                int gather_offset_floats,
+                int vocab_offset,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                const ::llaminar2::PeerPushBinding &pp_binding,
+                int fused_ag_offset_floats,
+                DeviceWorkspaceManager *workspace);
 
             /**
              * @brief Prepare weights for efficient execution (ITensorGemm interface)
