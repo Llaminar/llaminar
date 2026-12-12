@@ -31,6 +31,12 @@ namespace detail
     const void *getGDNVerifierCompact16Q8Q6FastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact16Q8OutQ6FastKernel(bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact16Q5Q6FastKernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact1Q8FastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact1Q8FastQ8ABKernel() noexcept;
+    const void *getGDNVerifierCompact1Q6KFastKernel(int out, bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact1Q8Q6FastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact1Q8OutQ6FastKernel(bool ab_is_fp16) noexcept;
+    const void *getGDNVerifierCompact1Q5Q6FastKernel(int out, bool ab_is_fp16) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ5(int qkv, int z, int out) noexcept;
     const void *getGDNVerifierCompact8KernelShardQ4(int qkv, int out) noexcept;
     const void *getGDNVerifierKernelShardGen() noexcept;
@@ -211,6 +217,30 @@ hipError_t prepareROCmGroupedVerifierGDN(
                     fast_fn = detail::getGDNVerifierCompact8Q8OutQ6FastKernel(ab_fp16);
                 else if (ab_float && qkv_cb == 7 && z_cb == 8 && (out_cb == 19 || out_cb == 7))
                     fast_fn = detail::getGDNVerifierCompact8Q5Q6FastKernel(out_cb, ab_fp16);
+            }
+            else if (bound.row_capacity == 1 && bound.hc.hc_up.k_partitions == 1 &&
+                     bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
+                     bound.w_qkv.k_partitions == 16 &&
+                     bound.w_z.k_partitions == 16 &&
+                     bound.w_out.k_partitions == 16 &&
+                     bound.w_a.encoding == bound.w_b.encoding)
+            {
+                const bool ab_float =
+                    (bound.w_a.encoding == WeightEncoding::FP16 || bound.w_a.encoding == WeightEncoding::FP32);
+                const bool ab_fp16 = (bound.w_a.encoding == WeightEncoding::FP16);
+                const bool ab_q8 = (bound.w_a.encoding == WeightEncoding::NativeQuantised);
+                if (ab_float && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact1Q8FastKernel(ab_fp16);
+                else if (ab_q8 && qkv_cb == 19 && z_cb == 19 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact1Q8FastQ8ABKernel();
+                else if (ab_float && qkv_cb == 8 && z_cb == 8 && (out_cb == 19 || out_cb == 8))
+                    fast_fn = detail::getGDNVerifierCompact1Q6KFastKernel(out_cb, ab_fp16);
+                else if (ab_float && qkv_cb == 19 && z_cb == 8 && out_cb == 19)
+                    fast_fn = detail::getGDNVerifierCompact1Q8Q6FastKernel(ab_fp16);
+                else if (ab_float && qkv_cb == 19 && z_cb == 19 && out_cb == 8)
+                    fast_fn = detail::getGDNVerifierCompact1Q8OutQ6FastKernel(ab_fp16);
+                else if (ab_float && qkv_cb == 7 && z_cb == 8 && (out_cb == 19 || out_cb == 7))
+                    fast_fn = detail::getGDNVerifierCompact1Q5Q6FastKernel(out_cb, ab_fp16);
             }
             if (fast_fn)
             {

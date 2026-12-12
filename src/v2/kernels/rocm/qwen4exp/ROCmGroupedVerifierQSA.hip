@@ -25,6 +25,8 @@ namespace detail
     const void *getQSAPostVerifierCompact8KernelFast(int wo) noexcept;
     const void *getQSAPreVerifierCompact16KernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierCompact16KernelFast(int wo) noexcept;
+    const void *getQSAPreVerifierCompact1KernelFast(int qkv) noexcept;
+    const void *getQSAPostVerifierCompact1Q6KKernelFast() noexcept;
     const void *getDenseFAM1PreVerifierKernelFast() noexcept;
     const void *getDenseFAM1WithInputMixVerifierKernelFast() noexcept;
     const void *getDenseFAM1PostVerifierKernelFast() noexcept;
@@ -250,6 +252,29 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
             }
         }
     }
+    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+        bound.row_capacity == 1 &&
+        bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
+        bound.hc.hc_down.quantised.codebook_id == 19 &&
+        bound.hc.hc_up.quantised.codebook_id == 19 &&
+        bound.hc.hc_down.k_partitions == 16 && bound.hc.hc_up.k_partitions == 1 &&
+        bound.hc.read_logits_out == nullptr &&
+        bound.has_qsa_indexer &&
+        !bound.has_mtp_input_mix &&
+        bound.qsa_key.encoding == WeightEncoding::BF16 &&
+        (!bound.has_query_proj || bound.qsa_query.encoding == WeightEncoding::BF16) &&
+        ((bound.hc.injection.encoding == WeightEncoding::Absent) ||
+         (bound.hc.injection.encoding == WeightEncoding::FP32 &&
+          bound.hc.injection.n == 4 && bound.hc.injection.k == 10240)) &&
+        bound.wq.quantised.codebook_id == bound.wk.quantised.codebook_id &&
+        bound.wk.quantised.codebook_id == bound.wv.quantised.codebook_id &&
+        bound.local_q_heads == 6 && bound.local_kv_heads == 2 &&
+        bound.wq.n == 3072 &&
+        bound.wq.k_partitions == 16 && bound.wk.k_partitions == 16 && bound.wv.k_partitions == 16)
+    {
+        if (const void *compact1_fn = detail::getQSAPreVerifierCompact1KernelFast(bound.wq.quantised.codebook_id))
+            fn = compact1_fn;
+    }
     else if (dense_fa_m1_geometry_ok && bound.has_mtp_input_mix &&
              !bound.hc.has_previous_write &&
              bound.mtp_mix.fc.encoding == WeightEncoding::NativeQuantised &&
@@ -414,6 +439,14 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
         fn = detail::getDenseFAM1PostVerifierKernelFast();
         launch_threads = 1024;
         use_densefa_m1_post = true;
+    }
+    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+             invocation.row_capacity == 1 && invocation.hidden == 2560 &&
+             invocation.feature_dim == 1536 &&
+             invocation.wo.quantised.codebook_id == 8 &&
+             invocation.wo.k_partitions == 16)
+    {
+        fn = detail::getQSAPostVerifierCompact1Q6KKernelFast();
     }
 
     int max_blocks_per_cu = 0;

@@ -537,7 +537,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         std::uint32_t suppressed_cp_mask = 0u) noexcept
     {
         using G = gdn::GDNDenseCompactGeometry;
-        float *words = storage + static_cast<std::size_t>(head_idx) * head_stride_floats;
+        auto *words = reinterpret_cast<float __attribute__((address_space(1))) *>(
+                          reinterpret_cast<std::uintptr_t>(storage)) +
+                      static_cast<std::size_t>(head_idx) * head_stride_floats;
         words[G::format_word] = __uint_as_float(static_cast<std::uint32_t>(encoding));
         words[G::published_rows_word] = __uint_as_float(observed_rows);
         words[G::planned_rows_word] = __uint_as_float(planned_rows);
@@ -3786,6 +3788,769 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         offsetof(GroupedVerifierGDNInvocation, attn_proj_out)>();
                     proj_p[static_cast<std::size_t>(row) * static_cast<std::size_t>(H) +
                            static_cast<std::size_t>(col)] = val;
+                });
+        }
+#else
+        (void)inv;
+        __builtin_trap();
+#endif
+    }
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    /** @brief Compact phase-exclusive static LDS layout for `groupedVerifierGDNCompact1FastKernel` (27.8 KB). */
+    union alignas(16) VerifierGDN1Shared
+    {
+        float prefix[2816]; // 11,264 B (P1: 256+2560; P2: 2560+17*87*4=8,476 B; P3: 768+4*44*4=1,472 B)
+        struct
+        {
+            alignas(16) std::uint8_t lds_q8[2560]; //    0..2559 (2,560 B)
+            alignas(16) float lds_sc[80];          // 2560..2879 (  320 B)
+            alignas(16) float lds_sm[80];          // 2880..3199 (  320 B)
+            alignas(16) std::uint32_t qh_lut[256]; // 3200..4223 (1,024 B)
+            alignas(16) float fold[16 * 64];       // 4224..8319 (4,096 B)
+        } p4;
+        struct
+        {
+            alignas(16) float q_row[128];          //    512 B
+            alignas(16) float k_row[128];          //    512 B
+            alignas(16) float v_row[32];           //    128 B
+            alignas(16) float cp_slab[52][128];    // 26,624 B ([0..25] init/cp0, [26..51] cp1)
+            float decay;
+            float beta;
+        } rec;
+    };
+    static_assert(sizeof(VerifierGDN1Shared) <= 32768u, "VerifierGDN1Shared exceeds 32 KB LDS");
+#endif
+
+    /**
+     * @brief L1I-compact (< 32 KB), 0-spill (`VS=0, SS=0, PRIV=0`) MI50 canonical TP=4 M=1 (`off` mode)
+     *        GDN megakernel covering all Switch #1 mixes (`row_capacity == 1`, `live in {0, 1}`, `H = 2560`,
+     *        `R = 320`, `n_k = 4`, `n_v = 12`, `kp = 16`, `Q8_0`/`Q6_K`/`Q5_K`, `FP32`/`FP16`/`Q8_0` `a/b`).
+     *
+     * Eliminates 3 grid barriers, global `mixed_q8` traffic, `s_dcache_inv`, and LDS staging overhead via:
+     *   - Phases 1-3: 3-barrier `executeM1HCPrefix1024` (P1 4-CTA norm -> P2 15-wave Split-P HC_Down ->
+     *     zero-Bar-3a in-CTA 20 KB fold + 4-wave Pipe=3 HC_Up + ResidualRead -> L2-hot 10 KB `mixed_out`).
+     *   - Phase 4 Pass 1: In-CTA `0.3 us` `mixed_out -> lds_q8` + `Pipe=3` LDS-broadcast `QKV`/`Z1` with
+     *     register-direct fused `ShortConv1d` inside `QKV` `storeP1` (zero `qkv_out` read-back!).
+     *   - Phase 4 Pass 2: 40-lane 1-shot `Z2` (CTAs `0..31`, reads `lds_q8` in-place!) || 24-CTA `AB`
+     *     (CTAs `32..55`) || 4-CTA deferred `FP32` HC injection (CTAs `56..59`, `0.00 us`!).
+     *   - Phase 6a..7: 1-row `Rec1` (`InPlaceQV` + `cp0` NT) + 12-CTA `GatedRMSNorm` + `Pipe=3` `ssm_out`.
+     */
+    template <int QkvCB, bool ABIsFP16, int ZCB = QkvCB, int OutCB = 19,
+              GDNFastABMode ABMode = ABIsFP16 ? GDNFastABMode::FP16 : GDNFastABMode::FP32>
+    __global__ __launch_bounds__(kThreads1024, 1)
+    void groupedVerifierGDNCompact1FastKernel(GroupedVerifierGDNInvocation inv)
+    {
+        static_assert(QkvCB == 19 || QkvCB == 8 || QkvCB == 7);
+        static_assert(ZCB == 19 || ZCB == 8);
+        static_assert(OutCB == 19 || OutCB == 8 || OutCB == 7);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int H = 2560;
+        constexpr int R = 320;
+        constexpr int kGrid = 60;
+        constexpr int Nk = 4;
+        constexpr int Nv = 12;
+        constexpr int Nq = 2560;
+        constexpr int Nz = 1536;
+        __shared__ VerifierGDN1Shared shared;
+
+        const int live = readLiveRows(inv.live_rows, inv.row_capacity);
+        const int tid = static_cast<int>(threadIdx.x);
+        const int bid = static_cast<int>(blockIdx.x);
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+        const int lane = tid & 63;
+
+        using Inv = GroupedVerifierGDNInvocation;
+        auto asG1 = [](float *p) __attribute__((always_inline)) -> float __attribute__((address_space(1))) * {
+            return reinterpret_cast<float __attribute__((address_space(1))) *>(reinterpret_cast<std::uintptr_t>(p));
+        };
+        if (__builtin_expect(live == 0, 0))
+        {
+            const std::size_t idx = static_cast<std::size_t>(bid) * kThreads1024 + static_cast<std::size_t>(tid);
+            if (idx < 2560u)
+                asG1(phaseKernargField<Inv, float *, offsetof(Inv, attn_proj_out)>())[idx] = 0.0f;
+            if (bid < Nv && tid == 0)
+            {
+                typedef unsigned char ConstantByte __attribute__((opencl_constant));
+                typedef std::uint32_t ConstantU32 __attribute__((opencl_constant));
+                alignas(alignof(gdn::GDNDenseCompactTransaction)) std::uint32_t raw_tx[
+                    sizeof(gdn::GDNDenseCompactTransaction) / sizeof(std::uint32_t)];
+                const auto *kwords = reinterpret_cast<const volatile ConstantU32 *>(
+                    ((const ConstantByte *)__builtin_amdgcn_kernarg_segment_ptr()) +
+                    offsetof(Inv, compact_transaction));
+                for (std::size_t wi = 0; wi < sizeof(raw_tx) / sizeof(std::uint32_t); ++wi)
+                    raw_tx[wi] = kwords[wi];
+                const auto &tx0 = *reinterpret_cast<const gdn::GDNDenseCompactTransaction *>(raw_tx);
+                gdn1024WriteCompactHeader(
+                    tx0.storage, tx0.geometry.headStrideFloats(), tx0.encoding,
+                    tx0.geometry.retentionProgram(), tx0.geometry.rowsPerRequest(),
+                    tx0.generation, tx0.layout, tx0.arithmetic, bid, 0u, 0u);
+            }
+            return;
+        }
+
+        auto loadKernDesc = [](std::size_t byte_off) __attribute__((always_inline)) -> DeviceNativeQuantisedMatrixDesc {
+            typedef unsigned char ConstantByte __attribute__((opencl_constant));
+            typedef std::uint32_t ConstantU32 __attribute__((opencl_constant));
+            alignas(alignof(DeviceNativeQuantisedMatrixDesc)) std::uint32_t raw[
+                sizeof(DeviceNativeQuantisedMatrixDesc) / sizeof(std::uint32_t)];
+            const auto *kw = reinterpret_cast<const volatile ConstantU32 *>(
+                ((const ConstantByte *)__builtin_amdgcn_kernarg_segment_ptr()) + byte_off);
+#pragma unroll
+            for (std::size_t wi = 0; wi < sizeof(raw) / sizeof(std::uint32_t); ++wi)
+                raw[wi] = kw[wi];
+            return *reinterpret_cast<const DeviceNativeQuantisedMatrixDesc *>(raw);
+        };
+
+        std::size_t tail_off = 0;
+        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, 1, H, R, tail_off);
+        std::uint32_t *bar_ptr = hc_sc.bar;
+        unsigned barrier_phase = 0u;
+
+        // Phases 1-3: 3-barrier M=1 HC Prefix (leaves 10 KB mixed_out L2-hot, ZERO s_dcache_inv!)
+        executeM1HCPrefix1024(inv.hc, hc_sc, shared.prefix, barrier_phase);
+
+        // Phase 4: In-CTA 0.3 us MixedQ8 -> Pass 1 Pipe=3 QKV(+fused ShortConv1d)/Z1 -> Pass 2 (Z2 || AB || FP32 Inj)
+        {
+            const float *mixed_p = phaseKernargField<
+                Inv, float *, offsetof(Inv, hc) + offsetof(VerifierHCPrefixArgs, mixed_out)>();
+            stageMixedQ8M1ToLds<QkvCB == 7>(mixed_p, shared.p4.lds_q8, tid);
+            if constexpr (QkvCB == 8 || ZCB == 8)
+            {
+                if (tid >= 640 && tid < 896)
+                {
+                    const std::uint32_t b = static_cast<std::uint32_t>(tid - 640);
+                    auto map2 = [](std::uint32_t q) -> std::uint32_t {
+                        return ((q & 2u) ? 0x00u : 0xE0u) | ((q & 1u) << 4u);
+                    };
+                    shared.p4.qh_lut[b] = map2(b & 3u) |
+                                          (map2((b >> 2u) & 3u) << 8u) |
+                                          (map2((b >> 4u) & 3u) << 16u) |
+                                          (map2((b >> 6u) & 3u) << 24u);
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+            const auto *lds_q8_i4 = reinterpret_cast<const int4 *>(shared.p4.lds_q8);
+            const bool is_q = (bid < 40);
+            const int p1_c0 = __builtin_amdgcn_readfirstlane(is_q ? (bid << 6) : ((bid - 40) << 6));
+            const std::uint32_t p1_n = is_q ? static_cast<std::uint32_t>(Nq) : static_cast<std::uint32_t>(Nz);
+            const auto p1_desc = loadKernDesc(
+                is_q ? (offsetof(Inv, w_qkv) + offsetof(VerifierMatrixOperand, quantised))
+                     : (offsetof(Inv, w_z) + offsetof(VerifierMatrixOperand, quantised)));
+            const auto p1_up = fast_cb::hoistUniformPlanes(p1_desc, p1_n);
+
+            auto storeP1 = [&](int col, float val) __attribute__((always_inline)) {
+                if (is_q)
+                {
+                    asG1(phaseKernargField<Inv, float *, offsetof(Inv, qkv_out)>())[col] = val;
+                    // Register-direct fused M=1 ShortConv1d (0-ULP bit-identical, zero qkv_out read-back!)
+                    const float *cw = phaseKernargField<Inv, const float *, offsetof(Inv, conv_weight)>();
+                    const float *cb = phaseKernargField<Inv, const float *, offsetof(Inv, conv_bias)>();
+                    const float *cs = phaseKernargField<Inv, const float *, offsetof(Inv, conv_state)>();
+                    const uint4 w4 = fast_cb::loadG4<false>(cw + static_cast<std::size_t>(col) * 4u);
+                    const float bias = cb ? __uint_as_float(fast_cb::loadG32<false>(cb + col)) : 0.0f;
+                    const float *init = cs + static_cast<std::size_t>(col) * 3u;
+                    const float i0 = __uint_as_float(fast_cb::loadG32<false>(init + 0));
+                    const float i1 = __uint_as_float(fast_cb::loadG32<false>(init + 1));
+                    const float i2 = __uint_as_float(fast_cb::loadG32<false>(init + 2));
+                    float csum = 0.0f;
+                    csum += i0 * __uint_as_float(w4.x);
+                    csum += i1 * __uint_as_float(w4.y);
+                    csum += i2 * __uint_as_float(w4.z);
+                    csum += val * __uint_as_float(w4.w);
+                    if (cb)
+                        csum += bias;
+                    asG1(phaseKernargField<Inv, float *, offsetof(Inv, gdn_recurrence_in)>())[col] = csum / (1.0f + expf(-csum));
+                    auto *snap = asG1(phaseKernargField<Inv, float *, offsetof(Inv, conv_snapshots)>()) +
+                                 static_cast<std::size_t>(col) * 3u;
+                    snap[0] = i1; snap[1] = i2; snap[2] = val;
+                }
+                else
+                {
+                    asG1(phaseKernargField<Inv, float *, offsetof(Inv, z_out)>())[col] = val;
+                }
+            };
+
+            if constexpr (QkvCB == ZCB)
+            {
+                ldsBroadcastProj64M1Exact<QkvCB, 5>(
+                    p1_up, 0u, p1_c0, 64, lds_q8_i4, shared.p4.lds_sc, shared.p4.lds_sm,
+                    shared.p4.qh_lut, shared.p4.fold, storeP1);
+            }
+            else if (is_q)
+            {
+                ldsBroadcastProj64M1Exact<QkvCB, 5>(
+                    p1_up, static_cast<std::uint32_t>(Nq), p1_c0, 64, lds_q8_i4, shared.p4.lds_sc, shared.p4.lds_sm,
+                    shared.p4.qh_lut, shared.p4.fold, storeP1);
+            }
+            else
+            {
+                ldsBroadcastProj64M1Exact<ZCB, 5>(
+                    p1_up, static_cast<std::uint32_t>(Nz), p1_c0, 64, lds_q8_i4, shared.p4.lds_sc, shared.p4.lds_sm,
+                    shared.p4.qh_lut, shared.p4.fold, storeP1);
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+            // Pass 2: 32-CTA 40-lane 1-shot Z2 || 24-CTA AB || 4-CTA Deferred FP32 HC Injection!
+            if (bid < 32)
+            {
+                const auto wz_desc = loadKernDesc(offsetof(Inv, w_z) + offsetof(VerifierMatrixOperand, quantised));
+                tailLDS32ProjM1Exact<ZCB, Nz>(
+                    wz_desc, 1280, bid, lds_q8_i4, shared.p4.lds_sc,
+                    shared.p4.qh_lut, shared.p4.fold,
+                    phaseKernargField<Inv, float *, offsetof(Inv, z_out)>());
+            }
+            else if (bid < 56)
+            {
+                if (wave == 0)
+                {
+                    const int c_ab = bid - 32;
+                    const bool is_a = (c_ab < Nv);
+                    const int col = is_a ? c_ab : (c_ab - Nv);
+                    const std::size_t op_off = is_a ? offsetof(Inv, w_a) : offsetof(Inv, w_b);
+                    auto *dst = asG1(is_a
+                        ? phaseKernargField<Inv, float *, offsetof(Inv, a_out)>()
+                        : phaseKernargField<Inv, float *, offsetof(Inv, b_out)>());
+                    if constexpr (ABMode == GDNFastABMode::Q8_0)
+                    {
+                        const int kp_in = is_a
+                            ? phaseKernargField<Inv, int, offsetof(Inv, w_a) + offsetof(VerifierMatrixOperand, k_partitions)>()
+                            : phaseKernargField<Inv, int, offsetof(Inv, w_b) + offsetof(VerifierMatrixOperand, k_partitions)>();
+                        const int kb = (kp_in > 0) ? ((kp_in > 80) ? 80 : kp_in) : 1;
+                        const int stride = (80 + kb - 1) / kb;
+                        const auto up = fast_cb::hoistUniformPlanes(
+                            loadKernDesc(op_off + offsetof(VerifierMatrixOperand, quantised)),
+                            static_cast<std::uint32_t>(Nv));
+                        const auto rwp = fast_cb::makeSlcBufferRsrc(up.payload);
+                        const auto rws = fast_cb::makeSlcBufferRsrc(up.scales);
+                        float running = 0.0f;
+#pragma unroll 1
+                        for (int p_base = 0; p_base < kb; p_base += 64)
+                        {
+                            const int p = p_base + lane;
+                            float part = 0.0f;
+                            if (p < kb)
+                            {
+                                const int b_begin = p * stride;
+                                const int b_end = (b_begin + stride < 80) ? (b_begin + stride) : 80;
+#pragma unroll 1
+                                for (int b = b_begin; b < b_end; ++b)
+                                {
+                                    const std::uint32_t lin = static_cast<std::uint32_t>(b) * up.n + static_cast<std::uint32_t>(col);
+                                    const uint4 w0 = fast_cb::loadBufL1D4(rwp, lin << 5u);
+                                    const uint4 w1 = fast_cb::loadBufL1D4(rwp, (lin << 5u) | 16u);
+                                    const std::uint16_t sv = fast_cb::loadBufL1D16(rws, lin << 1u);
+                                    const int4 x0 = lds_q8_i4[b << 1];
+                                    const int4 x1 = lds_q8_i4[(b << 1) | 1];
+                                    const float as = shared.p4.lds_sc[b];
+                                    int dlo = rocm_integer_contract::signedDot4(x0.x, static_cast<int>(w0.x), 0);
+                                    int dhi = rocm_integer_contract::signedDot4(x1.x, static_cast<int>(w1.x), 0);
+                                    dlo = rocm_integer_contract::signedDot4(x0.y, static_cast<int>(w0.y), dlo);
+                                    dhi = rocm_integer_contract::signedDot4(x1.y, static_cast<int>(w1.y), dhi);
+                                    dlo = rocm_integer_contract::signedDot4(x0.z, static_cast<int>(w0.z), dlo);
+                                    dhi = rocm_integer_contract::signedDot4(x1.z, static_cast<int>(w1.z), dhi);
+                                    dlo = rocm_integer_contract::signedDot4(x0.w, static_cast<int>(w0.w), dlo);
+                                    dhi = rocm_integer_contract::signedDot4(x1.w, static_cast<int>(w1.w), dhi);
+                                    part = device_fp32_contract::add(
+                                        part, device_native_quantised_contract::singleScaleBlock(
+                                                  dlo + dhi, __half2float(__ushort_as_half(sv)), as));
+                                }
+                            }
+                            if (kb == 1)
+                            {
+                                running = part;
+                            }
+                            else
+                            {
+                                const int p_cnt = (kb - p_base < 64) ? (kb - p_base) : 64;
+#pragma unroll 1
+                                for (int pi = 0; pi < p_cnt; ++pi)
+                                {
+                                    const float pv = __shfl(part, pi, 64);
+                                    if (lane == 0)
+                                        running = device_fp32_contract::add(running, pv);
+                                }
+                            }
+                        }
+                        if (lane == 0)
+                            dst[col] = running;
+                    }
+                    else
+                    {
+                        const float *x_g = fast_cb::uniformPtr(
+                            phaseKernargField<Inv, float *, offsetof(Inv, hc) + offsetof(VerifierHCPrefixArgs, mixed_out)>());
+                        const void *fw = is_a
+                            ? phaseKernargField<Inv, const void *, offsetof(Inv, w_a) + offsetof(VerifierMatrixOperand, floating_weights)>()
+                            : phaseKernargField<Inv, const void *, offsetof(Inv, w_b) + offsetof(VerifierMatrixOperand, floating_weights)>();
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                        if constexpr (ABMode == GDNFastABMode::FP16)
+                        {
+                            const auto *w_h = fast_cb::uniformPtr(
+                                static_cast<const std::uint16_t *>(fw) + static_cast<std::size_t>(col) * 2560u);
+                            const bool rne_act = is_a
+                                ? phaseKernargField<Inv, bool, offsetof(Inv, w_a) + offsetof(VerifierMatrixOperand, fp16_rne_activation)>()
+                                : phaseKernargField<Inv, bool, offsetof(Inv, w_b) + offsetof(VerifierMatrixOperand, fp16_rne_activation)>();
+                            auto ldAB16 = [&](int base, float &x0, float &x1, float &x2, float &x3,
+                                              std::uint16_t &w0, std::uint16_t &w1, std::uint16_t &w2, std::uint16_t &w3) __attribute__((always_inline)) {
+                                x0 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane));
+                                x1 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 64));
+                                x2 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 128));
+                                x3 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 192));
+                                w0 = fast_cb::loadG16<false>(w_h + base + lane);
+                                w1 = fast_cb::loadG16<false>(w_h + base + lane + 64);
+                                w2 = fast_cb::loadG16<false>(w_h + base + lane + 128);
+                                w3 = fast_cb::loadG16<false>(w_h + base + lane + 192);
+                            };
+                            auto csAB16 = [&](float x0, float x1, float x2, float x3,
+                                              std::uint16_t w0, std::uint16_t w1, std::uint16_t w2, std::uint16_t w3) __attribute__((always_inline)) {
+                                asm volatile("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3),
+                                                  "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3));
+                                if (rne_act)
+                                {
+                                    s0 += __half2float(__float2half_rn(x0)) * __half2float(__ushort_as_half(w0));
+                                    s1 += __half2float(__float2half_rn(x1)) * __half2float(__ushort_as_half(w1));
+                                    s2 += __half2float(__float2half_rn(x2)) * __half2float(__ushort_as_half(w2));
+                                    s3 += __half2float(__float2half_rn(x3)) * __half2float(__ushort_as_half(w3));
+                                }
+                                else
+                                {
+                                    s0 = fmaf(x0, __half2float(__ushort_as_half(w0)), s0);
+                                    s1 = fmaf(x1, __half2float(__ushort_as_half(w1)), s1);
+                                    s2 = fmaf(x2, __half2float(__ushort_as_half(w2)), s2);
+                                    s3 = fmaf(x3, __half2float(__ushort_as_half(w3)), s3);
+                                }
+                            };
+                            float xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3;
+                            std::uint16_t wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
+                            ldAB16(0, xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+#pragma unroll 1
+                            for (int base = 0; base < 2048; base += 512)
+                            {
+                                ldAB16(base + 256, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                                csAB16(xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                                ldAB16(base + 512, xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                                csAB16(xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                            }
+                            ldAB16(2304, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                            csAB16(xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                            csAB16(xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                        }
+                        else
+                        {
+                            const float *w_g = fast_cb::uniformPtr(
+                                static_cast<const float *>(fw) + static_cast<std::size_t>(col) * 2560u);
+                            auto ldAB32 = [&](int base, float &x0, float &x1, float &x2, float &x3,
+                                              float &w0, float &w1, float &w2, float &w3) __attribute__((always_inline)) {
+                                x0 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane));
+                                x1 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 64));
+                                x2 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 128));
+                                x3 = __uint_as_float(fast_cb::loadG32<false>(x_g + base + lane + 192));
+                                w0 = __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane));
+                                w1 = __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 64));
+                                w2 = __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 128));
+                                w3 = __uint_as_float(fast_cb::loadG32<false>(w_g + base + lane + 192));
+                            };
+                            auto csAB32 = [&](float x0, float x1, float x2, float x3,
+                                              float w0, float w1, float w2, float w3) __attribute__((always_inline)) {
+                                asm volatile("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3),
+                                                  "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3));
+                                s0 += x0 * w0; s1 += x1 * w1; s2 += x2 * w2; s3 += x3 * w3;
+                            };
+                            float xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3;
+                            float wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
+                            ldAB32(0, xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+#pragma unroll 1
+                            for (int base = 0; base < 2048; base += 512)
+                            {
+                                ldAB32(base + 256, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                                csAB32(xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                                ldAB32(base + 512, xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                                csAB32(xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                            }
+                            ldAB32(2304, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                            csAB32(xa0, xa1, xa2, xa3, wa0, wa1, wa2, wa3);
+                            csAB32(xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
+                        }
+                        float val = (s0 + s2) + (s1 + s3);
+#pragma unroll
+                        for (unsigned stride = 32u; stride > 0u; stride >>= 1u)
+                        {
+                            const float partner = __shfl_down(val, stride, 64);
+                            if (static_cast<unsigned>(lane) < stride)
+                                val += partner;
+                        }
+                        if (lane == 0)
+                            dst[col] = val;
+                    }
+                }
+            }
+            else
+            {
+                auto *inj_out = phaseKernargField<
+                    Inv, float *, offsetof(Inv, hc) + offsetof(VerifierHCPrefixArgs, injection_out)>();
+                const auto inj_enc = phaseKernargField<
+                    Inv, WeightEncoding,
+                    offsetof(Inv, hc) + offsetof(VerifierHCPrefixArgs, injection) + offsetof(VerifierMatrixOperand, encoding)>();
+                if (inj_out != nullptr && inj_enc == WeightEncoding::FP32)
+                {
+                    VerifierHCPrefixArgs hc_inj{};
+                    hc_inj.injection_out = inj_out;
+                    hc_inj.injection.encoding = inj_enc;
+                    hc_inj.normalized_out = phaseKernargField<
+                        Inv, float *, offsetof(Inv, hc) + offsetof(VerifierHCPrefixArgs, normalized_out)>();
+                    hc_inj.injection.floating_weights = phaseKernargField<
+                        Inv, const void *,
+                        offsetof(Inv, hc) + offsetof(VerifierHCPrefixArgs, injection) + offsetof(VerifierMatrixOperand, floating_weights)>();
+                    runDeferredFP32InjectionM1Cta(hc_inj, bid - 56, shared.p4.fold);
+                }
+            }
+        }
+        gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, true);
+
+        // Phase 6a: 60-CTA 1-Row ValueMajor Recurrence (`cph = 5`) + Async cp0 NT stream (waves 12..15)
+        {
+            typedef unsigned char ConstantByte __attribute__((opencl_constant));
+            typedef std::uint32_t ConstantU32 __attribute__((opencl_constant));
+            alignas(alignof(gdn::GDNDenseCompactTransaction)) std::uint32_t raw_tx[
+                sizeof(gdn::GDNDenseCompactTransaction) / sizeof(std::uint32_t)];
+            const auto *kwords = reinterpret_cast<const volatile ConstantU32 *>(
+                ((const ConstantByte *)__builtin_amdgcn_kernarg_segment_ptr()) +
+                offsetof(Inv, compact_transaction));
+#pragma unroll
+            for (std::size_t wi = 0; wi < sizeof(raw_tx) / sizeof(std::uint32_t); ++wi)
+                raw_tx[wi] = kwords[wi];
+            const auto &tx = *reinterpret_cast<const gdn::GDNDenseCompactTransaction *>(raw_tx);
+
+            const std::uint32_t head_stride_f = static_cast<std::uint32_t>(tx.geometry.headStrideFloats());
+            const std::uint32_t cp_offset_f = static_cast<std::uint32_t>(tx.geometry.checkpointOffsetFloats());
+            const std::uint32_t cp_stride_f = static_cast<std::uint32_t>(tx.geometry.checkpointStrideFloats());
+            const std::uint32_t rec_offset_f = static_cast<std::uint32_t>(tx.geometry.recordsOffsetFloats());
+            const gdn::GDNDenseRetentionProgram ret_prog = tx.geometry.retentionProgram();
+            const int tx_rows_cap = tx.geometry.rowsPerRequest();
+            const bool full_snapshots = gdn1024IsFullSnapshotRetention(ret_prog, 1, tx_rows_cap);
+            const bool retain_rec = !full_snapshots;
+            constexpr int key_span = Nk << 7;
+            constexpr int cph = 5;
+            const int gl = tid & 7;
+            const int seg = gl & 1;
+            const int local_vi = tid >> 3;
+            const int key_begin = gl << 4;
+            const int h = bid / cph;
+            const int chunk = bid - h * cph;
+            const int vi_begin = (chunk * 128) / cph;
+            const int vi_end = ((chunk + 1) * 128) / cph;
+            const int vi_cnt = vi_end - vi_begin;
+            const bool rec_active = (local_vi < vi_cnt);
+            const int vi = vi_begin + (rec_active ? local_vi : 0);
+            int src_h = (h + phaseKernargField<Inv, int, offsetof(Inv, global_v_offset)>()) % Nk;
+            if (src_h < 0)
+                src_h += Nk;
+            const int vi_coal0 = (vi_begin + ((tid >> 6) << 3) + ((gl & 3) << 1)) * 128 + ((gl >> 2) << 2);
+            float *compact_head = tx.storage + static_cast<std::size_t>(h) * head_stride_f;
+            const float *gdn_in = phaseKernargField<Inv, float *, offsetof(Inv, gdn_recurrence_in)>();
+
+            if (wave == 0)
+            {
+                const float *q_ptr = gdn_in + static_cast<std::size_t>(src_h) * 128u;
+                const float *k_ptr = q_ptr + static_cast<std::size_t>(key_span);
+                const float q0 = __uint_as_float(fast_cb::loadG32<false>(q_ptr + lane));
+                const float q1 = __uint_as_float(fast_cb::loadG32<false>(q_ptr + lane + 64));
+                const float k0 = __uint_as_float(fast_cb::loadG32<false>(k_ptr + lane));
+                const float k1 = __uint_as_float(fast_cb::loadG32<false>(k_ptr + lane + 64));
+                const bool use_l2 = phaseKernargField<Inv, bool, offsetof(Inv, use_qk_l2norm)>();
+                float q_inv = rsqrtf(128.0f);
+                float k_inv = 1.0f;
+                if (use_l2)
+                {
+                    float qs0 = q0 * q0, qs1 = q1 * q1;
+                    float ks0 = k0 * k0, ks1 = k1 * k1;
+                    qs0 += __shfl_xor(qs0, 32); qs1 += __shfl_xor(qs1, 32);
+                    ks0 += __shfl_xor(ks0, 32); ks1 += __shfl_xor(ks1, 32);
+                    qs0 += swizzleXorFloat1024<16>(qs0); qs1 += swizzleXorFloat1024<16>(qs1);
+                    ks0 += swizzleXorFloat1024<16>(ks0); ks1 += swizzleXorFloat1024<16>(ks1);
+                    qs0 += swizzleXorFloat1024<8>(qs0); qs1 += swizzleXorFloat1024<8>(qs1);
+                    ks0 += swizzleXorFloat1024<8>(ks0); ks1 += swizzleXorFloat1024<8>(ks1);
+                    qs0 += swizzleXorFloat1024<4>(qs0); qs1 += swizzleXorFloat1024<4>(qs1);
+                    ks0 += swizzleXorFloat1024<4>(ks0); ks1 += swizzleXorFloat1024<4>(ks1);
+                    qs0 += swizzleXorFloat1024<2>(qs0); qs1 += swizzleXorFloat1024<2>(qs1);
+                    ks0 += swizzleXorFloat1024<2>(ks0); ks1 += swizzleXorFloat1024<2>(ks1);
+                    qs0 += swizzleXorFloat1024<1>(qs0); qs1 += swizzleXorFloat1024<1>(qs1);
+                    ks0 += swizzleXorFloat1024<1>(ks0); ks1 += swizzleXorFloat1024<1>(ks1);
+                    q_inv = rsqrtf(128.0f) / sqrtf((qs0 + qs1) + 1e-6f);
+                    k_inv = 1.0f / sqrtf((ks0 + ks1) + 1e-6f);
+                }
+                shared.rec.q_row[lane] = q0 * q_inv;
+                shared.rec.q_row[lane + 64] = q1 * q_inv;
+                const float kn0 = use_l2 ? (k0 * k_inv) : k0;
+                const float kn1 = use_l2 ? (k1 * k_inv) : k1;
+                shared.rec.k_row[lane] = kn0;
+                shared.rec.k_row[lane + 64] = kn1;
+                if (retain_rec && chunk == 0)
+                {
+                    auto *record_ptr = asG1(compact_head + rec_offset_f);
+                    record_ptr[lane] = kn0;
+                    record_ptr[lane + 64] = kn1;
+                }
+            }
+            else if (wave == 1)
+            {
+                if (lane < vi_cnt)
+                {
+                    shared.rec.v_row[lane] = __uint_as_float(fast_cb::loadG32<false>(
+                        gdn_in + static_cast<std::size_t>(key_span * 2) +
+                        static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi_begin + lane)));
+                }
+                if (lane == 0)
+                {
+                    const float dt_h_v = __uint_as_float(fast_cb::loadG32<false>(
+                        phaseKernargField<Inv, const float *, offsetof(Inv, dt_bias)>() + h));
+                    const float alog_h_v = __uint_as_float(fast_cb::loadG32<false>(
+                        phaseKernargField<Inv, const float *, offsetof(Inv, A_log)>() + h));
+                    const float a_raw = __uint_as_float(fast_cb::loadG32<false>(
+                        phaseKernargField<Inv, float *, offsetof(Inv, a_out)>() + h));
+                    const float b_raw = __uint_as_float(fast_cb::loadG32<false>(
+                        phaseKernargField<Inv, float *, offsetof(Inv, b_out)>() + h));
+                    const float x = a_raw + dt_h_v;
+                    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+                    const float dec = expf(alog_h_v * sp);
+                    shared.rec.decay = dec;
+                    shared.rec.beta = 1.0f / (1.0f + expf(-b_raw));
+                    if (retain_rec && chunk == 0)
+                        asG1(compact_head)[rec_offset_f + tx.geometry.recordDecayOffsetFloats()] = dec;
+                }
+            }
+            else if (wave >= 8)
+            {
+                const int t512 = ((wave - 8) << 6) | lane;
+                const int n_f4 = vi_cnt * 32;
+                const auto r_init = fast_cb::makeSlcBufferRsrc(
+                    tx.initial_state +
+                    static_cast<std::size_t>(h) * (128u * 128u) +
+                    static_cast<std::size_t>(vi_begin) * 128u);
+                const uint4 u0 = fast_cb::loadBufSlc4(r_init, static_cast<std::uint32_t>(t512) << 4u);
+                uint4 u1{};
+                const bool has1 = (t512 + 512 < n_f4);
+                if (has1)
+                    u1 = fast_cb::loadBufSlc4(r_init, static_cast<std::uint32_t>(t512 + 512) << 4u);
+                auto *slab4 = reinterpret_cast<uint4 *>(shared.rec.cp_slab[0]);
+                slab4[t512] = u0;
+                if (has1)
+                    slab4[t512 + 512] = u1;
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+            std::uint32_t suppressed_cp_mask = 0u;
+            if (wave < 4)
+            {
+                constexpr unsigned completed = 1u;
+                const bool is_cp_row = ((completed % gdn::GDNDenseCompactGeometry::checkpoint_interval) == 0u);
+                bool write_cp = false;
+                if (retain_rec && is_cp_row)
+                {
+                    suppressed_cp_mask |= (1u << (completed / gdn::GDNDenseCompactGeometry::checkpoint_interval));
+                    write_cp = false;
+                }
+                else
+                {
+                    write_cp = full_snapshots || is_cp_row;
+                }
+                if (rec_active)
+                {
+                    float state[16];
+                    const float4 *srow = reinterpret_cast<const float4 *>(shared.rec.cp_slab[local_vi] + key_begin);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        const float4 r4 = srow[i];
+                        state[i * 4 + 0] = r4.x; state[i * 4 + 1] = r4.y;
+                        state[i * 4 + 2] = r4.z; state[i * 4 + 3] = r4.w;
+                    }
+                    const float decay = shared.rec.decay;
+                    const float beta = shared.rec.beta;
+                    float4 kv[4];
+                    const float4 *kp = reinterpret_cast<const float4 *>(shared.rec.k_row + key_begin);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        kv[i] = kp[i];
+                    const float v_val = shared.rec.v_row[local_vi];
+                    {
+#pragma clang fp contract(off)
+#pragma unroll
+                        for (int i = 0; i < 16; ++i)
+                            state[i] = state[i] * decay;
+                    }
+                    const float kv_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, kv, seg);
+                    const float d7 = (v_val - kv_7) * beta;
+                    if (retain_rec && gl == 7)
+                    {
+                        asG1(compact_head)[rec_offset_f +
+                                           tx.geometry.recordCorrectionOffsetFloats() +
+                                           static_cast<std::size_t>(vi)] = d7;
+                    }
+                    const float delta = __uint_as_float(
+                        __builtin_amdgcn_ds_swizzle(__float_as_uint(d7), (7 << 5) | 0x18));
+                    {
+#pragma clang fp contract(off)
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            state[i * 4 + 0] = fmaf(delta, kv[i].x, state[i * 4 + 0]);
+                            state[i * 4 + 1] = fmaf(delta, kv[i].y, state[i * 4 + 1]);
+                            state[i * 4 + 2] = fmaf(delta, kv[i].z, state[i * 4 + 2]);
+                            state[i * 4 + 3] = fmaf(delta, kv[i].w, state[i * 4 + 3]);
+                            __builtin_amdgcn_sched_barrier(0);
+                            kv[i] = reinterpret_cast<const float4 *>(shared.rec.q_row + key_begin)[i];
+                        }
+                    }
+                    const float out_7 = gdn1024OrderedQuarterDot16Lane7Dpp(state, kv, seg);
+                    if (gl == 7)
+                    {
+                        asG1(phaseKernargField<Inv, float *, offsetof(Inv, attn_output)>())[
+                            static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi)] = out_7;
+                    }
+                    if (write_cp)
+                    {
+                        const std::size_t cp_slot = full_snapshots
+                            ? 1u
+                            : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
+                        float4 *csrow = reinterpret_cast<float4 *>(shared.rec.cp_slab[26 + local_vi]);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            csrow[(gl << 2) + i] = make_float4(
+                                state[i * 4 + 0], state[i * 4 + 1], state[i * 4 + 2], state[i * 4 + 3]);
+                        __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        float *cp_base = compact_head + cp_offset_f + cp_slot * static_cast<std::size_t>(cp_stride_f);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            fast_cb::storeG4NT(
+                                reinterpret_cast<float4 *>(cp_base + vi_coal0 + static_cast<std::size_t>(i) * 32u),
+                                csrow[i * 8 + gl]);
+                    }
+                }
+            }
+            else if (wave >= 12)
+            {
+                const int t256 = ((wave - 12) << 6) | lane;
+                const int n_f4 = vi_cnt * 32;
+                float4 *dst_cp0 = reinterpret_cast<float4 *>(
+                    compact_head + cp_offset_f + static_cast<std::size_t>(vi_begin) * 128u);
+                const float4 *src_lds = reinterpret_cast<const float4 *>(shared.rec.cp_slab[0]);
+                for (int i = t256; i < n_f4; i += 256)
+                    fast_cb::storeG4NT(dst_cp0 + i, src_lds[i]);
+            }
+
+            if (chunk == 0 && tid == 0)
+            {
+                gdn1024WriteCompactHeader(
+                    tx.storage, head_stride_f, tx.encoding,
+                    ret_prog, tx_rows_cap, tx.generation,
+                    tx.layout, tx.arithmetic,
+                    h, 1u, 1u, suppressed_cp_mask);
+            }
+            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
+        }
+
+        // Phase 6b: 12-CTA 1-Wave GatedRMSNorm + SingleQ8 || OutCB==8 LUT init on waves 4..7 (ZERO s_dcache_inv!)
+        auto *raw_scratch = hc_sc.raw;
+        auto *gdn_out_q8 = reinterpret_cast<std::int8_t *>(raw_scratch + tail_off);
+        auto *gdn_out_sc = reinterpret_cast<float *>(raw_scratch + tail_off + 1536u);
+        auto *gdn_out_sm = gdn_out_sc + 48u;
+        {
+            const bool norm_wrote = (bid < Nv && wave == 0);
+            if (norm_wrote)
+            {
+                auto *attn_p = phaseKernargField<Inv, float *, offsetof(Inv, attn_output)>();
+                auto *attn_g1 = asG1(attn_p);
+                const auto *z_p = phaseKernargField<Inv, float *, offsetof(Inv, z_out)>();
+                const auto *gam_p = phaseKernargField<Inv, const float *, offsetof(Inv, ssm_norm_gamma)>();
+                const float eps = phaseKernargField<Inv, float, offsetof(Inv, ssm_norm_eps)>();
+                const bool sub1 = phaseKernargField<Inv, bool, offsetof(Inv, ssm_norm_subtract_one)>();
+                const auto act = phaseKernargField<Inv, GatedNormActivation, offsetof(Inv, ssm_norm_activation)>();
+                const std::size_t head_off = static_cast<std::size_t>(bid) * 128u;
+                const float v0 = __uint_as_float(fast_cb::loadG32<false>(attn_p + head_off + static_cast<std::size_t>(lane)));
+                const float v1 = __uint_as_float(fast_cb::loadG32<false>(attn_p + head_off + static_cast<std::size_t>(lane + 64)));
+                const float gv0 = __uint_as_float(fast_cb::loadG32<false>(z_p + head_off + static_cast<std::size_t>(lane)));
+                const float gv1 = __uint_as_float(fast_cb::loadG32<false>(z_p + head_off + static_cast<std::size_t>(lane + 64)));
+                const float gr0 = __uint_as_float(fast_cb::loadG32<false>(gam_p + lane));
+                const float gr1 = __uint_as_float(fast_cb::loadG32<false>(gam_p + lane + 64));
+                float sq0 = device_fp32_contract::multiply(v0, v0);
+                float sq1 = device_fp32_contract::multiply(v1, v1);
+                sq0 = device_fp32_contract::add(sq0, __shfl_xor(sq0, 32));
+                sq1 = device_fp32_contract::add(sq1, __shfl_xor(sq1, 32));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<16>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<16>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<8>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<8>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<4>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<4>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<2>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<2>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<1>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<1>(sq1));
+                const float inv_rms = rsqrtf(device_fp32_contract::add((sq0 + sq1) * (1.0f / 128.0f), eps));
+                const float ge0 = sub1 ? (1.0f + gr0) : gr0;
+                const float ge1 = sub1 ? (1.0f + gr1) : gr1;
+                float ga0 = gv0, ga1 = gv1;
+                if (act != GatedNormActivation::Identity)
+                {
+                    const float n0 = (act == GatedNormActivation::SiLU) ? gv0 : 1.0f;
+                    const float n1 = (act == GatedNormActivation::SiLU) ? gv1 : 1.0f;
+                    ga0 = n0 / (1.0f + expf(-gv0));
+                    ga1 = n1 / (1.0f + expf(-gv1));
+                }
+                const float out0 = ((v0 * inv_rms) * ge0) * ga0;
+                const float out1 = ((v1 * inv_rms) * ge1) * ga1;
+                attn_g1[head_off + static_cast<std::size_t>(lane)] = out0;
+                attn_g1[head_off + static_cast<std::size_t>(lane + 64)] = out1;
+                const int bk0 = (bid << 2) + (lane >> 5);
+                quantizeBlock32TransposedExact<1, OutCB == 7>(
+                    out0, gdn_out_q8, gdn_out_sc, gdn_out_sm, bk0, 0, lane & 31);
+                quantizeBlock32TransposedExact<1, OutCB == 7>(
+                    out1, gdn_out_q8, gdn_out_sc, gdn_out_sm, bk0 + 2, 0, lane & 31);
+            }
+            else if constexpr (OutCB == 8)
+            {
+                if (wave >= 4 && wave < 8)
+                {
+                    const std::uint32_t b = static_cast<std::uint32_t>(tid - 256);
+                    auto map2 = [](std::uint32_t q) -> std::uint32_t {
+                        return ((q & 2u) ? 0x00u : 0xE0u) | ((q & 1u) << 4u);
+                    };
+                    shared.p4.qh_lut[b] = map2(b & 3u) |
+                                          (map2((b >> 2u) & 3u) << 8u) |
+                                          (map2((b >> 4u) & 3u) << 16u) |
+                                          (map2((b >> 6u) & 3u) << 24u);
+                }
+            }
+            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, norm_wrote);
+        }
+
+        // Phase 7: 0.15 us 1.5 KB LDS stage + Pipe=3 LDS-broadcast ssm_out [2560, 1536] (SS = 0!)
+        {
+            if (tid < 96)
+                reinterpret_cast<uint4 *>(shared.p4.lds_q8)[tid] =
+                    fast_cb::loadG4<false>(reinterpret_cast<const uint4 *>(gdn_out_q8) + tid);
+            if (tid < 48)
+                shared.p4.lds_sc[tid] = __uint_as_float(fast_cb::loadG32<false>(gdn_out_sc + tid));
+            if constexpr (OutCB == 7)
+            {
+                if (tid < 48)
+                    shared.p4.lds_sm[tid] = __uint_as_float(fast_cb::loadG32<false>(gdn_out_sm + tid));
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+            const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
+            const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
+            const auto up_out = fast_cb::hoistUniformPlanes(
+                loadKernDesc(offsetof(Inv, w_out) + offsetof(VerifierMatrixOperand, quantised)),
+                static_cast<std::uint32_t>(H));
+            ldsBroadcastProj64M1Exact<OutCB, 3>(
+                up_out, static_cast<std::uint32_t>(H), c0, c1 - c0,
+                reinterpret_cast<const int4 *>(shared.p4.lds_q8),
+                shared.p4.lds_sc, shared.p4.lds_sm, shared.p4.qh_lut, shared.p4.fold,
+                [&](int col, float val) __attribute__((always_inline)) {
+                    asG1(phaseKernargField<Inv, float *, offsetof(Inv, attn_proj_out)>())[col] = val;
                 });
         }
 #else

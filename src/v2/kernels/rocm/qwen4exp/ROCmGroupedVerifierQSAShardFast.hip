@@ -53,6 +53,18 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         return nullptr;
     }
 
+    const void *getQSAPreVerifierCompact1KernelFast(int qkv) noexcept
+    {
+        if (qkv == 19) return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact1Kernel<19, 19>);
+        if (qkv == 8)  return reinterpret_cast<const void *>(groupedVerifierQSAPreCompact1Kernel<19, 8>);
+        return nullptr;
+    }
+
+    const void *getQSAPostVerifierCompact1Q6KKernelFast() noexcept
+    {
+        return reinterpret_cast<const void *>(groupedVerifierQSAPostCompact1Kernel<8>);
+    }
+
     /**
      * @brief Persistent 60x1024 M=1 Q8_0 Fused MTPInputMix + DenseFA Pre + inline FP16 KV Append megakernel.
      *
