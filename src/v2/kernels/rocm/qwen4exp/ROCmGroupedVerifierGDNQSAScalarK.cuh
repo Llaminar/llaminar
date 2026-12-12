@@ -182,14 +182,27 @@ namespace llaminar2::rocm::grouped_verifier
         gridBarrier1024<true, true>(sc.bar, kGrid, barrier_phase, wave < active_waves);
     }
 
+    template <int N, typename Fn, int... Is>
+    __device__ __forceinline__ void scalarKUnrollImpl(Fn &&fn, std::integer_sequence<int, Is...>) noexcept
+    {
+        (fn(std::integral_constant<int, Is>{}), ...);
+    }
+
+    template <int N, typename Fn>
+    __device__ __forceinline__ void scalarKUnroll(Fn &&fn) noexcept
+    {
+        scalarKUnrollImpl<N>(static_cast<Fn &&>(fn), std::make_integer_sequence<int, N>{});
+    }
+
     /**
      * @brief Zero-spill, 0-ULP 1024-thread (16 k-partitions x 64 lanes) Scalar-K$ projection
      *        supporting `Q8_0 (19)`, `Q6_K (8)`, and `Q5_K (7)` for `kM in {8, 16}` and
      *        `kBlocksPerWave in {3, 5}` (including non-canonical `PerBlockPlanes`/`code_shift` parity).
      *
-     * Uses straight-line 3/5-block `Pipe=2` weight prefetch (`aux=2`, `slc`) and uniform `address_space(4)`
-     * `s_load_dwordx16` + `v_dot4_i32_i8 v,s,v,v` directly from transposed `q8_T[B][kM][32B]`, `sc_T[B][kM]`,
-     * and (for `Q5_K`) `sm_T[B][kM]`, folding 8 rows at a time in 32 KB `s_fold` and invoking `store_fn(row, col, val)`.
+     * Uses continuous cross-block pipelined `s_load_dwordx16` (`P[2]`) + `f32x8` `sc_T`/`sm_T` prefetch
+     * (`MS[2]` for `Q8_0`/`Q6_K`, single-`MS` 2-pair-ahead prefetch for `Q5_K` saving 8 SGPRs) paired
+     * with `Pipe=2` weight prefetch (`aux=2`, `slc`) and uniform SGPR `soffset` on all 3 codebooks,
+     * eliminating cross-block SMEM bubbles across all 96 calls/tx (36L GDN P4p1/P7 + 12L QSA Pre/Post).
      */
     template <int CB, int kM, int kBlocksPerWave, typename StoreFn>
     __device__ __forceinline__ void scalarKProj64Exact(
@@ -229,340 +242,325 @@ namespace llaminar2::rocm::grouped_verifier
         const auto r_wp = fast_cb::makeSlcBufferRsrc(up.payload);
         const auto r_ws = fast_cb::makeSlcBufferRsrc(up.scales);
         const ConstU32x16 *q8_s16 = reinterpret_cast<const ConstU32x16 *>(toPrefixSmemPtr(q8_T));
-        const ConstF32x8 *sc_s8 = reinterpret_cast<const ConstF32x8 *>(toPrefixSmemPtr(sc_T));
         const ConstF32x4 *sc_s4 = reinterpret_cast<const ConstF32x4 *>(toPrefixSmemPtr(sc_T));
         const ConstF32x4 *sm_s4 = (CB == 7) ? reinterpret_cast<const ConstF32x4 *>(toPrefixSmemPtr(sm_T)) : nullptr;
 
         float acc[kM] = {};
         if (lane < col_cnt)
         {
-            if constexpr (CB == 19)
+            const bool use_fast = (CB == 19) ||
+                (__builtin_amdgcn_readfirstlane((up.is_sb != 0u && up.code_shift == 0u) ? 1 : 0) != 0);
+            if (__builtin_expect(use_fast, 1))
             {
-                auto ld = [&](int bk, uint4 &w0, uint4 &w1, std::uint32_t &sw) __attribute__((always_inline)) {
-                    const std::uint32_t ro = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(bk)) * n_u;
-                    const auto a = __builtin_bit_cast(
-                        u32x4, __builtin_amdgcn_raw_buffer_load_b128(r_wp, static_cast<int>(col_u << 5u), static_cast<int>(ro << 5u), 2));
-                    const auto b = __builtin_bit_cast(
-                        u32x4, __builtin_amdgcn_raw_buffer_load_b128(r_wp, static_cast<int>((col_u << 5u) | 16u), static_cast<int>(ro << 5u), 2));
-                    w0 = make_uint4(a[0], a[1], a[2], a[3]);
-                    w1 = make_uint4(b[0], b[1], b[2], b[3]);
-                    sw = static_cast<std::uint32_t>(
-                        __builtin_amdgcn_raw_buffer_load_b32(r_ws, static_cast<int>((col_u & ~1u) << 1u), static_cast<int>(ro << 1u), 2));
-                };
-                auto doPair = [&](const u32x16 &v, float m0, float m1,
-                                  const uint4 &w0, const uint4 &w1, float wsf,
-                                  float &r0, float &r1) __attribute__((always_inline)) {
-                    int d0a = prefixSignedDot4SV(v[0], w0.x, 0), d0b = prefixSignedDot4SV(v[4], w1.x, 0);
-                    int d1a = prefixSignedDot4SV(v[8], w0.x, 0), d1b = prefixSignedDot4SV(v[12], w1.x, 0);
-                    d0a = prefixSignedDot4SV(v[1], w0.y, d0a); d0b = prefixSignedDot4SV(v[5], w1.y, d0b);
-                    d1a = prefixSignedDot4SV(v[9], w0.y, d1a); d1b = prefixSignedDot4SV(v[13], w1.y, d1b);
-                    d0a = prefixSignedDot4SV(v[2], w0.z, d0a); d0b = prefixSignedDot4SV(v[6], w1.z, d0b);
-                    d1a = prefixSignedDot4SV(v[10], w0.z, d1a); d1b = prefixSignedDot4SV(v[14], w1.z, d1b);
-                    d0a = prefixSignedDot4SV(v[3], w0.w, d0a); d0b = prefixSignedDot4SV(v[7], w1.w, d0b);
-                    d1a = prefixSignedDot4SV(v[11], w0.w, d1a); d1b = prefixSignedDot4SV(v[15], w1.w, d1b);
-                    r0 = device_fp32_contract::add(r0, device_native_quantised_contract::singleScaleBlock(d0a + d0b, wsf, m0));
-                    r1 = device_fp32_contract::add(r1, device_native_quantised_contract::singleScaleBlock(d1a + d1b, wsf, m1));
-                };
-                auto cs = [&](int bk, const uint4 &w0, const uint4 &w1, std::uint32_t sw) __attribute__((always_inline)) {
-                    const float wsf = __half2float(__ushort_as_half(
-                        odd ? static_cast<std::uint16_t>(sw >> 16u) : static_cast<std::uint16_t>(sw & 0xFFFFu)));
-                    const ConstU32x16 *qp = q8_s16 + bk * (kM / 2);
-                    const ConstF32x8 *sp = sc_s8 + bk * (kM / 8);
-                    {
-                        const f32x8 ms = sp[0];
-                        u32x16 p0 = qp[0], p1 = qp[1];
-                        doPair(p0, ms[0], ms[1], w0, w1, wsf, acc[0], acc[1]); p0 = qp[2];
-                        doPair(p1, ms[2], ms[3], w0, w1, wsf, acc[2], acc[3]); p1 = qp[3];
-                        doPair(p0, ms[4], ms[5], w0, w1, wsf, acc[4], acc[5]);
-                        doPair(p1, ms[6], ms[7], w0, w1, wsf, acc[6], acc[7]);
-                    }
-                    if constexpr (kM == 16)
-                    {
-                        if (has_hi)
-                        {
-                            __builtin_amdgcn_sched_barrier(0);
-                            const f32x8 ms = sp[1];
-                            u32x16 p0 = qp[4], p1 = qp[5];
-                            doPair(p0, ms[0], ms[1], w0, w1, wsf, acc[8], acc[9]); p0 = qp[6];
-                            doPair(p1, ms[2], ms[3], w0, w1, wsf, acc[10], acc[11]); p1 = qp[7];
-                            doPair(p0, ms[4], ms[5], w0, w1, wsf, acc[12], acc[13]);
-                            doPair(p1, ms[6], ms[7], w0, w1, wsf, acc[14], acc[15]);
-                        }
-                    }
-                };
-                uint4 w0A{}, w1A{}, w0B{}, w1B{};
-                std::uint32_t sA = 0u, sB = 0u;
-                ld(wb + 0, w0A, w1A, sA);
-                ld(wb + 1, w0B, w1B, sB);
-                cs(wb + 0, w0A, w1A, sA); ld(wb + 2, w0A, w1A, sA);
-                cs(wb + 1, w0B, w1B, sB);
-                if constexpr (kBlocksPerWave == 5)
+                constexpr bool kSingleMS = (CB == 7);
+                const ConstU32x16 *q8_w = q8_s16 + wb * (kM / 2);
+                const ConstF32x4 *sc_w = sc_s4 + wb * (kM / 4);
+                const ConstF32x4 *sm_w = (CB == 7) ? (sm_s4 + wb * (kM / 4)) : nullptr;
+
+                const std::uint32_t sb0 = (CB != 19) ? ((static_cast<std::uint32_t>(wb) + up.sb_phase) >> 3u) : 0u;
+                const std::uint32_t sb1 = (CB != 19) ? ((static_cast<std::uint32_t>(wb + kBlocksPerWave - 1) + up.sb_phase) >> 3u) : 0u;
+                const bool two_sb = (CB != 19) && (sb1 != sb0);
+                float df0 = 0.0f, df1 = 0.0f, dm0 = 0.0f, dm1 = 0.0f;
+                if constexpr (CB == 8)
                 {
-                    ld(wb + 3, w0B, w1B, sB);
-                    cs(wb + 2, w0A, w1A, sA); ld(wb + 4, w0A, w1A, sA);
-                    cs(wb + 3, w0B, w1B, sB);
-                    cs(wb + 4, w0A, w1A, sA);
-                }
-                else
-                {
-                    cs(wb + 2, w0A, w1A, sA);
-                }
-            }
-            else if constexpr (CB == 8)
-            {
-                auto doPair6 = [&](const u32x16 &v, float m0, float m1,
-                                   std::uint32_t w0, std::uint32_t w1, std::uint32_t w2, std::uint32_t w3,
-                                   std::uint32_t w4, std::uint32_t w5, std::uint32_t w6, std::uint32_t w7,
-                                   float slo, float shi, float &r0, float &r1) __attribute__((always_inline)) {
-                    int d0a = prefixSignedDot4SV(v[0], w0, 0), d0b = prefixSignedDot4SV(v[4], w4, 0);
-                    int d1a = prefixSignedDot4SV(v[8], w0, 0), d1b = prefixSignedDot4SV(v[12], w4, 0);
-                    d0a = prefixSignedDot4SV(v[1], w1, d0a); d0b = prefixSignedDot4SV(v[5], w5, d0b);
-                    d1a = prefixSignedDot4SV(v[9], w1, d1a); d1b = prefixSignedDot4SV(v[13], w5, d1b);
-                    d0a = prefixSignedDot4SV(v[2], w2, d0a); d0b = prefixSignedDot4SV(v[6], w6, d0b);
-                    d1a = prefixSignedDot4SV(v[10], w2, d1a); d1b = prefixSignedDot4SV(v[14], w6, d1b);
-                    d0a = prefixSignedDot4SV(v[3], w3, d0a); d0b = prefixSignedDot4SV(v[7], w7, d0b);
-                    d1a = prefixSignedDot4SV(v[11], w3, d1a); d1b = prefixSignedDot4SV(v[15], w7, d1b);
-                    r0 = device_fp32_contract::add(r0, device_native_quantised_contract::dualScaleBlock(d0a, d0b, slo, shi, m0));
-                    r1 = device_fp32_contract::add(r1, device_native_quantised_contract::dualScaleBlock(d1a, d1b, slo, shi, m1));
-                };
-                auto acc6All = [&](int bk, std::uint32_t w0, std::uint32_t w1, std::uint32_t w2, std::uint32_t w3,
-                                   std::uint32_t w4, std::uint32_t w5, std::uint32_t w6, std::uint32_t w7,
-                                   float slo, float shi) __attribute__((always_inline)) {
-                    const ConstU32x16 *qp = q8_s16 + bk * (kM / 2);
-                    const ConstF32x8 *sp = sc_s8 + bk * (kM / 8);
-                    {
-                        const f32x8 ms = sp[0];
-                        u32x16 p0 = qp[0], p1 = qp[1];
-                        doPair6(p0, ms[0], ms[1], w0,w1,w2,w3,w4,w5,w6,w7, slo,shi, acc[0], acc[1]); p0 = qp[2];
-                        doPair6(p1, ms[2], ms[3], w0,w1,w2,w3,w4,w5,w6,w7, slo,shi, acc[2], acc[3]); p1 = qp[3];
-                        doPair6(p0, ms[4], ms[5], w0,w1,w2,w3,w4,w5,w6,w7, slo,shi, acc[4], acc[5]);
-                        doPair6(p1, ms[6], ms[7], w0,w1,w2,w3,w4,w5,w6,w7, slo,shi, acc[6], acc[7]);
-                    }
-                    if constexpr (kM == 16)
-                    {
-                        if (has_hi)
-                        {
-                            __builtin_amdgcn_sched_barrier(0);
-                            const f32x8 ms = sp[1];
-                            u32x16 p0 = qp[4], p1 = qp[5];
-                            doPair6(p0, ms[0], ms[1], w0,w1,w2,w3,w4,w5,w6,w7, slo,shi, acc[8], acc[9]); p0 = qp[6];
-                            doPair6(p1, ms[2], ms[3], w0,w1,w2,w3,w4,w5,w6,w7, slo,shi, acc[10], acc[11]); p1 = qp[7];
-                            doPair6(p0, ms[4], ms[5], w0,w1,w2,w3,w4,w5,w6,w7, slo,shi, acc[12], acc[13]);
-                            doPair6(p1, ms[6], ms[7], w0,w1,w2,w3,w4,w5,w6,w7, slo,shi, acc[14], acc[15]);
-                        }
-                    }
-                };
-                const bool fast_q6 = (__builtin_amdgcn_readfirstlane((up.is_sb != 0u && up.code_shift == 0u) ? 1 : 0) != 0);
-                if (__builtin_expect(fast_q6, 1))
-                {
-                    const std::uint32_t sb0 = (static_cast<std::uint32_t>(wb) + up.sb_phase) >> 3u;
-                    const std::uint32_t sb1 = (static_cast<std::uint32_t>(wb + kBlocksPerWave - 1) + up.sb_phase) >> 3u;
-                    const bool two_sb = (sb1 != sb0);
                     const auto r_wm = fast_cb::makeSlcBufferRsrc(up.mins);
                     const std::uint16_t rdf0 = fast_cb::loadBufL1D16(r_wm, (sb0 * n_u + col_u) << 1u);
                     const std::uint16_t rdf1 = two_sb ? fast_cb::loadBufL1D16(r_wm, (sb1 * n_u + col_u) << 1u) : 0u;
-                    auto ld = [&](int bk, uint4 &p0v, uint2 &p1v, std::uint32_t &sw) __attribute__((always_inline)) {
-                        const std::uint32_t ro = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(bk)) * n_u;
-                        const auto a = __builtin_bit_cast(
-                            u32x4, __builtin_amdgcn_raw_buffer_load_b128(r_wp, static_cast<int>(col_u * 24u), static_cast<int>(ro * 24u), 2));
-                        const auto b = __builtin_bit_cast(
-                            u32x2, __builtin_amdgcn_raw_buffer_load_b64(r_wp, static_cast<int>(col_u * 24u + 16u), static_cast<int>(ro * 24u), 2));
-                        p0v = make_uint4(a[0], a[1], a[2], a[3]);
-                        p1v = make_uint2(b[0], b[1]);
-                        sw = static_cast<std::uint32_t>(
-                            __builtin_amdgcn_raw_buffer_load_b32(r_ws, static_cast<int>((col_u & ~1u) << 1u), static_cast<int>(ro << 1u), 2));
-                    };
-                    uint4 p0A{}, p0B{};
-                    uint2 p1A{}, p1B{};
-                    std::uint32_t sA = 0u, sB = 0u;
-                    ld(wb + 0, p0A, p1A, sA);
-                    ld(wb + 1, p0B, p1B, sB);
-                    const float df0 = __half2float(__ushort_as_half(rdf0));
-                    const float df1 = two_sb ? __half2float(__ushort_as_half(rdf1)) : df0;
-                    auto cs = [&](int bk, const uint4 &p0v, const uint2 &p1v, std::uint32_t sw) __attribute__((always_inline)) {
-                        const std::uint16_t cw = odd ? static_cast<std::uint16_t>(sw >> 16u) : static_cast<std::uint16_t>(sw & 0xFFFFu);
-                        const std::uint32_t w0 = (p0v.x & 0x0F0F0F0Fu) | s_qh_lut[p1v.x & 0xFFu];
-                        const std::uint32_t w1 = (p0v.y & 0x0F0F0F0Fu) | s_qh_lut[(p1v.x >> 8u) & 0xFFu];
-                        const std::uint32_t w2 = (p0v.z & 0x0F0F0F0Fu) | s_qh_lut[(p1v.x >> 16u) & 0xFFu];
-                        const std::uint32_t w3 = (p0v.w & 0x0F0F0F0Fu) | s_qh_lut[(p1v.x >> 24u) & 0xFFu];
-                        const std::uint32_t w4 = ((p0v.x >> 4u) & 0x0F0F0F0Fu) | s_qh_lut[p1v.y & 0xFFu];
-                        const std::uint32_t w5 = ((p0v.y >> 4u) & 0x0F0F0F0Fu) | s_qh_lut[(p1v.y >> 8u) & 0xFFu];
-                        const std::uint32_t w6 = ((p0v.z >> 4u) & 0x0F0F0F0Fu) | s_qh_lut[(p1v.y >> 16u) & 0xFFu];
-                        const std::uint32_t w7 = ((p0v.w >> 4u) & 0x0F0F0F0Fu) | s_qh_lut[(p1v.y >> 24u) & 0xFFu];
-                        const float df = (((static_cast<std::uint32_t>(bk) + up.sb_phase) >> 3u) == sb0) ? df0 : df1;
-                        const float slo = device_fp32_contract::multiply(
-                            df, static_cast<float>(::llaminar2::native_quantised_q6_scale::low(cw)));
-                        const float shi = device_fp32_contract::multiply(
-                            df, static_cast<float>(::llaminar2::native_quantised_q6_scale::high(cw)));
-                        acc6All(bk, w0, w1, w2, w3, w4, w5, w6, w7, slo, shi);
-                    };
-                    cs(wb + 0, p0A, p1A, sA); ld(wb + 2, p0A, p1A, sA);
-                    cs(wb + 1, p0B, p1B, sB);
-                    if constexpr (kBlocksPerWave == 5)
-                    {
-                        ld(wb + 3, p0B, p1B, sB);
-                        cs(wb + 2, p0A, p1A, sA); ld(wb + 4, p0A, p1A, sA);
-                        cs(wb + 3, p0B, p1B, sB);
-                        cs(wb + 4, p0A, p1A, sA);
-                    }
-                    else
-                    {
-                        cs(wb + 2, p0A, p1A, sA);
-                    }
+                    df0 = __half2float(__ushort_as_half(rdf0));
+                    df1 = two_sb ? __half2float(__ushort_as_half(rdf1)) : df0;
                 }
-                else
+                else if constexpr (CB == 7)
                 {
-                    const NativeEmbeddingIQTables empty_iq{};
-                    rocm_q8_residual::NativeDecoder dec(empty_iq);
-                    const fast_cb::HoistedSuperblock dummy{};
-#pragma unroll 1
-                    for (int bk = wb; bk < wb + kBlocksPerWave; ++bk)
-                    {
-                        const auto raw = fast_cb::prefetchFastBlock<8, true, 0>(up, static_cast<std::uint32_t>(bk), col_u);
-                        std::int32_t w[8];
-                        float slo = 0.0f, shi = 0.0f;
-                        fast_cb::decodeFastBlock<8, 0>(
-                            raw, up, static_cast<std::uint32_t>(bk) * n_u + col_u, dec, nullptr, nullptr,
-                            w, slo, shi, static_cast<std::uint32_t>(bk), dummy);
-                        acc6All(bk, static_cast<std::uint32_t>(w[0]), static_cast<std::uint32_t>(w[1]),
-                                static_cast<std::uint32_t>(w[2]), static_cast<std::uint32_t>(w[3]),
-                                static_cast<std::uint32_t>(w[4]), static_cast<std::uint32_t>(w[5]),
-                                static_cast<std::uint32_t>(w[6]), static_cast<std::uint32_t>(w[7]), slo, shi);
-                    }
-                }
-            }
-            else // CB == 7 (Q5_K)
-            {
-                auto doPair5 = [&](const u32x16 &v, float m0, float m1, float sm0, float sm1,
-                                   std::uint32_t w0, std::uint32_t w1, std::uint32_t w2, std::uint32_t w3,
-                                   std::uint32_t w4, std::uint32_t w5, std::uint32_t w6, std::uint32_t w7,
-                                   float s_lo, float s_min, float &r0, float &r1) __attribute__((always_inline)) {
-                    int d0a = prefixSignedDot4SV(v[0], w0, 0), d0b = prefixSignedDot4SV(v[4], w4, 0);
-                    int d1a = prefixSignedDot4SV(v[8], w0, 0), d1b = prefixSignedDot4SV(v[12], w4, 0);
-                    d0a = prefixSignedDot4SV(v[1], w1, d0a); d0b = prefixSignedDot4SV(v[5], w5, d0b);
-                    d1a = prefixSignedDot4SV(v[9], w1, d1a); d1b = prefixSignedDot4SV(v[13], w5, d1b);
-                    d0a = prefixSignedDot4SV(v[2], w2, d0a); d0b = prefixSignedDot4SV(v[6], w6, d0b);
-                    d1a = prefixSignedDot4SV(v[10], w2, d1a); d1b = prefixSignedDot4SV(v[14], w6, d1b);
-                    d0a = prefixSignedDot4SV(v[3], w3, d0a); d0b = prefixSignedDot4SV(v[7], w7, d0b);
-                    d1a = prefixSignedDot4SV(v[11], w3, d1a); d1b = prefixSignedDot4SV(v[15], w7, d1b);
-                    // Bit-identical to device_native_quantised_contract::singleScaleCorrection (sm0 is exact float(int32_t sum)):
-                    // saves 32 redundant float->int32->float VALU conversions per block!
-                    const float c0 = device_native_quantised_contract::singleScaleBlock(d0a + d0b, s_lo, m0);
-                    const float cr0 = device_fp32_contract::multiply(device_fp32_contract::multiply(m0, s_min), sm0);
-                    r0 = device_fp32_contract::add(r0, device_native_quantised_contract::accumulate(c0, cr0));
-                    const float c1 = device_native_quantised_contract::singleScaleBlock(d1a + d1b, s_lo, m1);
-                    const float cr1 = device_fp32_contract::multiply(device_fp32_contract::multiply(m1, s_min), sm1);
-                    r1 = device_fp32_contract::add(r1, device_native_quantised_contract::accumulate(c1, cr1));
-                };
-                // Pipelined p0/p1 K$ loads with compact f32x4 ms/sm (zero K$ stalls, -8 SGPRs!).
-                auto acc5All = [&](int bk, std::uint32_t w0, std::uint32_t w1, std::uint32_t w2, std::uint32_t w3,
-                                   std::uint32_t w4, std::uint32_t w5, std::uint32_t w6, std::uint32_t w7,
-                                   float s_lo, float s_min) __attribute__((always_inline)) {
-                    const ConstU32x16 *qp = q8_s16 + bk * (kM / 2);
-                    const ConstF32x4 *sp = sc_s4 + bk * (kM / 4);
-                    const ConstF32x4 *mp = sm_s4 + bk * (kM / 4);
-                    {
-                        const f32x4 ms = sp[0], sm = mp[0];
-                        u32x16 p0 = qp[0], p1 = qp[1];
-                        doPair5(p0, ms[0], ms[1], sm[0], sm[1], w0,w1,w2,w3,w4,w5,w6,w7, s_lo, s_min, acc[0], acc[1]);
-                        p0 = qp[2];
-                        doPair5(p1, ms[2], ms[3], sm[2], sm[3], w0,w1,w2,w3,w4,w5,w6,w7, s_lo, s_min, acc[2], acc[3]);
-                        p1 = qp[3];
-                        const f32x4 ms1 = sp[1], sm1 = mp[1];
-                        doPair5(p0, ms1[0], ms1[1], sm1[0], sm1[1], w0,w1,w2,w3,w4,w5,w6,w7, s_lo, s_min, acc[4], acc[5]);
-                        doPair5(p1, ms1[2], ms1[3], sm1[2], sm1[3], w0,w1,w2,w3,w4,w5,w6,w7, s_lo, s_min, acc[6], acc[7]);
-                    }
-                    if constexpr (kM == 16)
-                    {
-                        if (has_hi)
-                        {
-                            __builtin_amdgcn_sched_barrier(0);
-                            const f32x4 ms = sp[2], sm = mp[2];
-                            u32x16 p0 = qp[4], p1 = qp[5];
-                            doPair5(p0, ms[0], ms[1], sm[0], sm[1], w0,w1,w2,w3,w4,w5,w6,w7, s_lo, s_min, acc[8], acc[9]);
-                            p0 = qp[6];
-                            doPair5(p1, ms[2], ms[3], sm[2], sm[3], w0,w1,w2,w3,w4,w5,w6,w7, s_lo, s_min, acc[10], acc[11]);
-                            p1 = qp[7];
-                            const f32x4 ms1 = sp[3], sm1 = mp[3];
-                            doPair5(p0, ms1[0], ms1[1], sm1[0], sm1[1], w0,w1,w2,w3,w4,w5,w6,w7, s_lo, s_min, acc[12], acc[13]);
-                            doPair5(p1, ms1[2], ms1[3], sm1[2], sm1[3], w0,w1,w2,w3,w4,w5,w6,w7, s_lo, s_min, acc[14], acc[15]);
-                        }
-                    }
-                };
-                const bool fast_q5 = (__builtin_amdgcn_readfirstlane((up.is_sb != 0u && up.code_shift == 0u) ? 1 : 0) != 0);
-                if (__builtin_expect(fast_q5, 1))
-                {
-                    const std::uint32_t sb0 = (static_cast<std::uint32_t>(wb) + up.sb_phase) >> 3u;
-                    const std::uint32_t sb1 = (static_cast<std::uint32_t>(wb + kBlocksPerWave - 1) + up.sb_phase) >> 3u;
-                    const bool two_sb = (sb1 != sb0);
                     const auto r_wm = fast_cb::makeSlcBufferRsrc(up.mins);
                     const std::uint32_t rsb0 = fast_cb::loadBufL1D32(r_wm, (sb0 * n_u + col_u) << 2u);
                     const std::uint32_t rsb1 = two_sb ? fast_cb::loadBufL1D32(r_wm, (sb1 * n_u + col_u) << 2u) : 0u;
-                    auto ld = [&](int bk, uint4 &p0v, std::uint32_t &qhv, std::uint16_t &scw) __attribute__((always_inline)) {
-                        const std::uint32_t lin = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(bk)) * n_u + col_u;
-                        p0v = fast_cb::loadBufSlc4(r_wp, lin * 20u);
-                        qhv = fast_cb::loadBufSlc32(r_wp, lin * 20u + 16u);
-                        scw = fast_cb::loadBufSlc16(r_ws, (lin * 12u) >> 3u);
-                    };
-                    uint4 p0A{}, p0B{};
-                    std::uint32_t qhA = 0u, qhB = 0u;
-                    std::uint16_t sA = 0u, sB = 0u;
-                    ld(wb + 0, p0A, qhA, sA);
-                    ld(wb + 1, p0B, qhB, sB);
-                    const float d0 = __half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb0 & 0xFFFFu)));
-                    const float dm0 = -__half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb0 >> 16u)));
-                    const float d1 = two_sb ? __half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb1 & 0xFFFFu))) : d0;
-                    const float dm1 = two_sb ? -__half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb1 >> 16u))) : dm0;
-                    auto cs = [&](int bk, const uint4 &p0v, std::uint32_t qhv, std::uint16_t scw) __attribute__((always_inline)) {
-                        const std::uint32_t w0 = (p0v.x & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast(qhv & 0xFu);
-                        const std::uint32_t w1 = (p0v.y & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 4u) & 0xFu);
-                        const std::uint32_t w2 = (p0v.z & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 8u) & 0xFu);
-                        const std::uint32_t w3 = (p0v.w & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 12u) & 0xFu);
-                        const std::uint32_t w4 = ((p0v.x >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 16u) & 0xFu);
-                        const std::uint32_t w5 = ((p0v.y >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 20u) & 0xFu);
-                        const std::uint32_t w6 = ((p0v.z >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 24u) & 0xFu);
-                        const std::uint32_t w7 = ((p0v.w >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhv >> 28u) & 0xFu);
-                        const std::uint32_t lin = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(bk)) * n_u + col_u;
-                        const std::uint32_t code = (static_cast<std::uint32_t>(scw) >> ((lin & 1u) << 2u)) & 0xFFFu;
-                        const bool in0 = (((static_cast<std::uint32_t>(bk) + up.sb_phase) >> 3u) == sb0);
-                        const float d = in0 ? d0 : d1;
-                        const float dm = in0 ? dm0 : dm1;
-                        const float s_lo = __fadd_rn(__half2float(__float2half_rn(d * static_cast<float>(code & 63u))), 0.0f);
-                        const float s_min = __fadd_rn(__half2float(__float2half_rn(dm * static_cast<float>((code >> 6u) & 63u))), 0.0f);
-                        acc5All(bk, w0, w1, w2, w3, w4, w5, w6, w7, s_lo, s_min);
-                    };
-                    cs(wb + 0, p0A, qhA, sA); ld(wb + 2, p0A, qhA, sA);
-                    cs(wb + 1, p0B, qhB, sB);
-                    if constexpr (kBlocksPerWave == 5)
+                    df0 = __half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb0 & 0xFFFFu)));
+                    dm0 = -__half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb0 >> 16u)));
+                    df1 = two_sb ? __half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb1 & 0xFFFFu))) : df0;
+                    dm1 = two_sb ? -__half2float(__ushort_as_half(static_cast<std::uint16_t>(rsb1 >> 16u))) : dm0;
+                }
+
+                struct RawW { uint4 a; uint4 b; std::uint32_t sw; };
+                auto ldW = [&](int bk) __attribute__((always_inline)) -> RawW {
+                    RawW r{};
+                    const std::uint32_t ro = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(wb + bk)) * n_u;
+                    if constexpr (CB == 19)
                     {
-                        ld(wb + 3, p0B, qhB, sB);
-                        cs(wb + 2, p0A, qhA, sA); ld(wb + 4, p0A, qhA, sA);
-                        cs(wb + 3, p0B, qhB, sB);
-                        cs(wb + 4, p0A, qhA, sA);
+                        const auto v0 = __builtin_bit_cast(
+                            u32x4, __builtin_amdgcn_raw_buffer_load_b128(r_wp, static_cast<int>(col_u << 5u), static_cast<int>(ro << 5u), 2));
+                        const auto v1 = __builtin_bit_cast(
+                            u32x4, __builtin_amdgcn_raw_buffer_load_b128(r_wp, static_cast<int>((col_u << 5u) | 16u), static_cast<int>(ro << 5u), 2));
+                        r.a = make_uint4(v0[0], v0[1], v0[2], v0[3]);
+                        r.b = make_uint4(v1[0], v1[1], v1[2], v1[3]);
+                        r.sw = static_cast<std::uint32_t>(
+                            __builtin_amdgcn_raw_buffer_load_b32(r_ws, static_cast<int>((col_u & ~1u) << 1u), static_cast<int>(ro << 1u), 2));
+                    }
+                    else if constexpr (CB == 8)
+                    {
+                        const auto v0 = __builtin_bit_cast(
+                            u32x4, __builtin_amdgcn_raw_buffer_load_b128(r_wp, static_cast<int>(col_u * 24u), static_cast<int>(ro * 24u), 2));
+                        const auto v1 = __builtin_bit_cast(
+                            u32x2, __builtin_amdgcn_raw_buffer_load_b64(r_wp, static_cast<int>(col_u * 24u + 16u), static_cast<int>(ro * 24u), 2));
+                        r.a = make_uint4(v0[0], v0[1], v0[2], v0[3]);
+                        r.b = make_uint4(v1[0], v1[1], 0u, 0u);
+                        r.sw = static_cast<std::uint32_t>(
+                            __builtin_amdgcn_raw_buffer_load_b32(r_ws, static_cast<int>((col_u & ~1u) << 1u), static_cast<int>(ro << 1u), 2));
                     }
                     else
                     {
-                        cs(wb + 2, p0A, qhA, sA);
+                        const auto v0 = __builtin_bit_cast(
+                            u32x4, __builtin_amdgcn_raw_buffer_load_b128(r_wp, static_cast<int>(col_u * 20u), static_cast<int>(ro * 20u), 2));
+                        r.a = make_uint4(v0[0], v0[1], v0[2], v0[3]);
+                        r.b.x = static_cast<std::uint32_t>(
+                            __builtin_amdgcn_raw_buffer_load_b32(r_wp, static_cast<int>(col_u * 20u + 16u), static_cast<int>(ro * 20u), 2));
+                        const std::uint32_t lin = ro + col_u;
+                        r.sw = static_cast<std::uint32_t>(static_cast<std::uint16_t>(
+                            __builtin_amdgcn_raw_buffer_load_b16(r_ws, static_cast<int>((lin * 12u) >> 3u), 0, 2)));
+                    }
+                    return r;
+                };
+                auto unpackW = [&](int bk, const RawW &rw, std::uint32_t (&w)[8], float &s0, float &s1) __attribute__((always_inline)) {
+                    if constexpr (CB == 19)
+                    {
+                        w[0] = rw.a.x; w[1] = rw.a.y; w[2] = rw.a.z; w[3] = rw.a.w;
+                        w[4] = rw.b.x; w[5] = rw.b.y; w[6] = rw.b.z; w[7] = rw.b.w;
+                        s0 = __half2float(__ushort_as_half(
+                            odd ? static_cast<std::uint16_t>(rw.sw >> 16u) : static_cast<std::uint16_t>(rw.sw & 0xFFFFu)));
+                        s1 = 0.0f;
+                    }
+                    else if constexpr (CB == 8)
+                    {
+                        const std::uint16_t cw = odd ? static_cast<std::uint16_t>(rw.sw >> 16u) : static_cast<std::uint16_t>(rw.sw & 0xFFFFu);
+                        w[0] = (rw.a.x & 0x0F0F0F0Fu) | s_qh_lut[rw.b.x & 0xFFu];
+                        w[1] = (rw.a.y & 0x0F0F0F0Fu) | s_qh_lut[(rw.b.x >> 8u) & 0xFFu];
+                        w[2] = (rw.a.z & 0x0F0F0F0Fu) | s_qh_lut[(rw.b.x >> 16u) & 0xFFu];
+                        w[3] = (rw.a.w & 0x0F0F0F0Fu) | s_qh_lut[(rw.b.x >> 24u) & 0xFFu];
+                        w[4] = ((rw.a.x >> 4u) & 0x0F0F0F0Fu) | s_qh_lut[rw.b.y & 0xFFu];
+                        w[5] = ((rw.a.y >> 4u) & 0x0F0F0F0Fu) | s_qh_lut[(rw.b.y >> 8u) & 0xFFu];
+                        w[6] = ((rw.a.z >> 4u) & 0x0F0F0F0Fu) | s_qh_lut[(rw.b.y >> 16u) & 0xFFu];
+                        w[7] = ((rw.a.w >> 4u) & 0x0F0F0F0Fu) | s_qh_lut[(rw.b.y >> 24u) & 0xFFu];
+                        const float df = (((static_cast<std::uint32_t>(wb + bk) + up.sb_phase) >> 3u) == sb0) ? df0 : df1;
+                        s0 = device_fp32_contract::multiply(df, static_cast<float>(::llaminar2::native_quantised_q6_scale::low(cw)));
+                        s1 = device_fp32_contract::multiply(df, static_cast<float>(::llaminar2::native_quantised_q6_scale::high(cw)));
+                    }
+                    else
+                    {
+                        const std::uint32_t qhc = rw.b.x;
+                        w[0] = (rw.a.x & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast(qhc & 0xFu);
+                        w[1] = (rw.a.y & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhc >> 4u) & 0xFu);
+                        w[2] = (rw.a.z & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhc >> 8u) & 0xFu);
+                        w[3] = (rw.a.w & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhc >> 12u) & 0xFu);
+                        w[4] = ((rw.a.x >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhc >> 16u) & 0xFu);
+                        w[5] = ((rw.a.y >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhc >> 20u) & 0xFu);
+                        w[6] = ((rw.a.z >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhc >> 24u) & 0xFu);
+                        w[7] = ((rw.a.w >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qhc >> 28u) & 0xFu);
+                        const std::uint32_t lin = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(wb + bk)) * n_u + col_u;
+                        const std::uint32_t code = (rw.sw >> ((lin & 1u) << 2u)) & 0xFFFu;
+                        const bool in0 = (((static_cast<std::uint32_t>(wb + bk) + up.sb_phase) >> 3u) == sb0);
+                        s0 = __fadd_rn(__half2float(__float2half_rn((in0 ? df0 : df1) * static_cast<float>(code & 63u))), 0.0f);
+                        s1 = __fadd_rn(__half2float(__float2half_rn((in0 ? dm0 : dm1) * static_cast<float>((code >> 6u) & 63u))), 0.0f);
+                    }
+                };
+                auto accPair = [&](const u32x16 &v, float m0, float m1, float sm0, float sm1,
+                                   const std::uint32_t (&wcur)[8], float s0, float s1,
+                                   float &r0, float &r1) __attribute__((always_inline)) {
+                    int d0a = prefixSignedDot4SV(v[0], wcur[0], 0), d0b = prefixSignedDot4SV(v[4], wcur[4], 0);
+                    int d1a = prefixSignedDot4SV(v[8], wcur[0], 0), d1b = prefixSignedDot4SV(v[12], wcur[4], 0);
+                    d0a = prefixSignedDot4SV(v[1], wcur[1], d0a); d0b = prefixSignedDot4SV(v[5], wcur[5], d0b);
+                    d1a = prefixSignedDot4SV(v[9], wcur[1], d1a); d1b = prefixSignedDot4SV(v[13], wcur[5], d1b);
+                    d0a = prefixSignedDot4SV(v[2], wcur[2], d0a); d0b = prefixSignedDot4SV(v[6], wcur[6], d0b);
+                    d1a = prefixSignedDot4SV(v[10], wcur[2], d1a); d1b = prefixSignedDot4SV(v[14], wcur[6], d1b);
+                    d0a = prefixSignedDot4SV(v[3], wcur[3], d0a); d0b = prefixSignedDot4SV(v[7], wcur[7], d0b);
+                    d1a = prefixSignedDot4SV(v[11], wcur[3], d1a); d1b = prefixSignedDot4SV(v[15], wcur[7], d1b);
+                    if constexpr (CB == 19)
+                    {
+                        r0 = device_fp32_contract::add(r0, device_native_quantised_contract::singleScaleBlock(d0a + d0b, s0, m0));
+                        r1 = device_fp32_contract::add(r1, device_native_quantised_contract::singleScaleBlock(d1a + d1b, s0, m1));
+                    }
+                    else if constexpr (CB == 8)
+                    {
+                        r0 = device_fp32_contract::add(r0, device_native_quantised_contract::dualScaleBlock(d0a, d0b, s0, s1, m0));
+                        r1 = device_fp32_contract::add(r1, device_native_quantised_contract::dualScaleBlock(d1a, d1b, s0, s1, m1));
+                    }
+                    else
+                    {
+                        const float c0 = device_native_quantised_contract::singleScaleBlock(d0a + d0b, s0, m0);
+                        const float cr0 = device_fp32_contract::multiply(device_fp32_contract::multiply(m0, s1), sm0);
+                        r0 = device_fp32_contract::add(r0, device_native_quantised_contract::accumulate(c0, cr0));
+                        const float c1 = device_native_quantised_contract::singleScaleBlock(d1a + d1b, s0, m1);
+                        const float cr1 = device_fp32_contract::multiply(device_fp32_contract::multiply(m1, s1), sm1);
+                        r1 = device_fp32_contract::add(r1, device_native_quantised_contract::accumulate(c1, cr1));
+                    }
+                };
+
+                // Compact-SGPR cross-block pipelined loop: f32x4 MS[2] (8 SGPRs = same as prod f32x8!) for
+                // Q8_0/Q6_K and single f32x4 MS/SM (8+4 SGPRs) for Q5_K -> 72+ cycle SMEM prefetch ahead with
+                // zero SGPR-cliff regression; single unrolled path per kM (compact rolled path for kM=16 live<=8).
+                auto runPipeFull = [&]() __attribute__((always_inline)) {
+                    constexpr int NP = kM / 2;
+                    constexpr int S = kBlocksPerWave * NP;
+                    constexpr int GPB = kM / 4; // 4-row f32x4 groups per block
+                    constexpr int G = kBlocksPerWave * GPB;
+
+                    RawW W[2];
+                    W[0] = ldW(0);
+                    u32x16 P[2];
+                    P[0] = q8_w[0];
+                    if constexpr (S > 1) P[1] = q8_w[1];
+                    f32x4 MS[kSingleMS ? 1 : 2];
+                    f32x4 SM[kSingleMS ? 1 : 2];
+                    MS[0] = sc_w[0];
+                    if constexpr (CB == 7) SM[0] = sm_w[0];
+                    float m2_sav = 0.0f, m3_sav = 0.0f, sm2_sav = 0.0f, sm3_sav = 0.0f;
+                    std::uint32_t wcur[8] = {};
+                    float s0 = 0.0f, s1 = 0.0f;
+
+                    scalarKUnroll<S>([&](auto SI) __attribute__((always_inline)) {
+                        constexpr int st = SI.value;
+                        constexpr int b = st / NP;
+                        constexpr int j = st % NP;
+                        constexpr int g = st >> 1;
+                        constexpr int r0 = j * 2;
+                        if constexpr (j == 0)
+                        {
+                            if constexpr (b + 1 < kBlocksPerWave)
+                                W[(b + 1) & 1] = ldW(b + 1);
+                            unpackW(b, W[b & 1], wcur, s0, s1);
+                        }
+                        float m0, m1, sm0 = 0.0f, sm1 = 0.0f;
+                        if constexpr (kSingleMS)
+                        {
+                            if constexpr ((st & 1) == 0)
+                            {
+                                m0 = MS[0][0]; m1 = MS[0][1];
+                                m2_sav = MS[0][2]; m3_sav = MS[0][3];
+                                if constexpr (CB == 7) { sm0 = SM[0][0]; sm1 = SM[0][1]; sm2_sav = SM[0][2]; sm3_sav = SM[0][3]; }
+                                if constexpr (g + 1 < G)
+                                {
+                                    MS[0] = sc_w[g + 1];
+                                    if constexpr (CB == 7) SM[0] = sm_w[g + 1];
+                                }
+                            }
+                            else
+                            {
+                                m0 = m2_sav; m1 = m3_sav;
+                                if constexpr (CB == 7) { sm0 = sm2_sav; sm1 = sm3_sav; }
+                            }
+                        }
+                        else
+                        {
+                            if constexpr ((st & 1) == 0 && g + 1 < G)
+                            {
+                                MS[(g + 1) & 1] = sc_w[g + 1];
+                                if constexpr (CB == 7) SM[(g + 1) & 1] = sm_w[g + 1];
+                            }
+                            m0 = MS[g & 1][(st & 1) * 2 + 0]; m1 = MS[g & 1][(st & 1) * 2 + 1];
+                            if constexpr (CB == 7) { sm0 = SM[g & 1][(st & 1) * 2 + 0]; sm1 = SM[g & 1][(st & 1) * 2 + 1]; }
+                        }
+                        accPair(P[st & 1], m0, m1, sm0, sm1, wcur, s0, s1, acc[r0], acc[r0 + 1]);
+                        if constexpr (st + 2 < S)
+                            P[st & 1] = q8_w[st + 2];
+                        __builtin_amdgcn_sched_barrier(0);
+                    });
+                };
+
+                if constexpr (kM == 16)
+                {
+                    if (__builtin_expect(has_hi, 1))
+                    {
+                        runPipeFull();
+                    }
+                    else
+                    {
+                        // Compact rolled 8-row path for kM=16 when dyn live<=8 (saves ~15 KB L1I .text!).
+#pragma unroll 1
+                        for (int b = 0; b < kBlocksPerWave; ++b)
+                        {
+                            const RawW rw = ldW(b);
+                            std::uint32_t wcur[8];
+                            float s0 = 0.0f, s1 = 0.0f;
+                            unpackW(b, rw, wcur, s0, s1);
+                            const ConstU32x16 *qp = q8_w + b * 8;
+                            const ConstF32x4 *sp = sc_w + b * 4;
+                            const ConstF32x4 *mp = (CB == 7) ? (sm_w + b * 4) : nullptr;
+                            const f32x4 ms0 = sp[0], ms1 = sp[1];
+                            const f32x4 sm0v = (CB == 7) ? mp[0] : f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+                            const f32x4 sm1v = (CB == 7) ? mp[1] : f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+                            u32x16 p0 = qp[0], p1 = qp[1];
+                            accPair(p0, ms0[0], ms0[1], sm0v[0], sm0v[1], wcur, s0, s1, acc[0], acc[1]); p0 = qp[2];
+                            accPair(p1, ms0[2], ms0[3], sm0v[2], sm0v[3], wcur, s0, s1, acc[2], acc[3]); p1 = qp[3];
+                            accPair(p0, ms1[0], ms1[1], sm1v[0], sm1v[1], wcur, s0, s1, acc[4], acc[5]);
+                            accPair(p1, ms1[2], ms1[3], sm1v[2], sm1v[3], wcur, s0, s1, acc[6], acc[7]);
+                        }
                     }
                 }
                 else
                 {
-                    const NativeEmbeddingIQTables empty_iq{};
-                    rocm_q8_residual::NativeDecoder dec(empty_iq);
-                    const fast_cb::HoistedSuperblock dummy{};
+                    runPipeFull();
+                }
+            }
+            else if constexpr (CB == 8 || CB == 7)
+            {
+                // General non-SuperblockCoded / nonzero-code_shift fallback (0-ULP parity across all layouts).
+                const ConstF32x4 *sc_s4 = reinterpret_cast<const ConstF32x4 *>(toPrefixSmemPtr(sc_T));
+                const ConstF32x4 *sm_s4 = (CB == 7) ? reinterpret_cast<const ConstF32x4 *>(toPrefixSmemPtr(sm_T)) : nullptr;
+                const NativeEmbeddingIQTables empty_iq{};
+                rocm_q8_residual::NativeDecoder dec(empty_iq);
+                const fast_cb::HoistedSuperblock dummy{};
 #pragma unroll 1
-                    for (int bk = wb; bk < wb + kBlocksPerWave; ++bk)
+                for (int bk = wb; bk < wb + kBlocksPerWave; ++bk)
+                {
+                    const auto raw = fast_cb::prefetchFastBlock<CB, true, 0>(up, static_cast<std::uint32_t>(bk), col_u);
+                    std::int32_t w[8];
+                    float s0 = 0.0f, s1 = 0.0f;
+                    fast_cb::decodeFastBlock<CB, 0>(
+                        raw, up, static_cast<std::uint32_t>(bk) * n_u + col_u, dec, nullptr, nullptr,
+                        w, s0, s1, static_cast<std::uint32_t>(bk), dummy);
+                    const ConstU32x16 *qp = q8_s16 + bk * (kM / 2);
+                    const ConstF32x4 *sp = sc_s4 + bk * (kM / 4);
+                    const ConstF32x4 *mp = (CB == 7) ? (sm_s4 + bk * (kM / 4)) : nullptr;
+                    const int npairs = (kM == 16 && has_hi) ? 8 : 4;
+#pragma unroll 1
+                    for (int pr = 0; pr < npairs; ++pr)
                     {
-                        const auto raw = fast_cb::prefetchFastBlock<7, true, 0>(up, static_cast<std::uint32_t>(bk), col_u);
-                        std::int32_t w[8];
-                        float s_lo = 0.0f, s_min = 0.0f;
-                        fast_cb::decodeFastBlock<7, 0>(
-                            raw, up, static_cast<std::uint32_t>(bk) * n_u + col_u, dec, nullptr, nullptr,
-                            w, s_lo, s_min, static_cast<std::uint32_t>(bk), dummy);
-                        acc5All(bk, static_cast<std::uint32_t>(w[0]), static_cast<std::uint32_t>(w[1]),
-                                static_cast<std::uint32_t>(w[2]), static_cast<std::uint32_t>(w[3]),
-                                static_cast<std::uint32_t>(w[4]), static_cast<std::uint32_t>(w[5]),
-                                static_cast<std::uint32_t>(w[6]), static_cast<std::uint32_t>(w[7]), s_lo, s_min);
+                        const u32x16 v = qp[pr];
+                        const f32x4 ms = sp[pr >> 1];
+                        const float m0 = (pr & 1) ? ms[2] : ms[0];
+                        const float m1 = (pr & 1) ? ms[3] : ms[1];
+                        int d0a = prefixSignedDot4SV(v[0], static_cast<std::uint32_t>(w[0]), 0);
+                        int d0b = prefixSignedDot4SV(v[4], static_cast<std::uint32_t>(w[4]), 0);
+                        int d1a = prefixSignedDot4SV(v[8], static_cast<std::uint32_t>(w[0]), 0);
+                        int d1b = prefixSignedDot4SV(v[12], static_cast<std::uint32_t>(w[4]), 0);
+                        d0a = prefixSignedDot4SV(v[1], static_cast<std::uint32_t>(w[1]), d0a);
+                        d0b = prefixSignedDot4SV(v[5], static_cast<std::uint32_t>(w[5]), d0b);
+                        d1a = prefixSignedDot4SV(v[9], static_cast<std::uint32_t>(w[1]), d1a);
+                        d1b = prefixSignedDot4SV(v[13], static_cast<std::uint32_t>(w[5]), d1b);
+                        d0a = prefixSignedDot4SV(v[2], static_cast<std::uint32_t>(w[2]), d0a);
+                        d0b = prefixSignedDot4SV(v[6], static_cast<std::uint32_t>(w[6]), d0b);
+                        d1a = prefixSignedDot4SV(v[10], static_cast<std::uint32_t>(w[2]), d1a);
+                        d1b = prefixSignedDot4SV(v[14], static_cast<std::uint32_t>(w[6]), d1b);
+                        d0a = prefixSignedDot4SV(v[3], static_cast<std::uint32_t>(w[3]), d0a);
+                        d0b = prefixSignedDot4SV(v[7], static_cast<std::uint32_t>(w[7]), d0b);
+                        d1a = prefixSignedDot4SV(v[11], static_cast<std::uint32_t>(w[3]), d1a);
+                        d1b = prefixSignedDot4SV(v[15], static_cast<std::uint32_t>(w[7]), d1b);
+                        const int r0 = pr * 2;
+                        if constexpr (CB == 8)
+                        {
+                            acc[r0] = device_fp32_contract::add(acc[r0], device_native_quantised_contract::dualScaleBlock(d0a, d0b, s0, s1, m0));
+                            acc[r0 + 1] = device_fp32_contract::add(acc[r0 + 1], device_native_quantised_contract::dualScaleBlock(d1a, d1b, s0, s1, m1));
+                        }
+                        else
+                        {
+                            const f32x4 sm = mp[pr >> 1];
+                            const float sm0 = (pr & 1) ? sm[2] : sm[0];
+                            const float sm1 = (pr & 1) ? sm[3] : sm[1];
+                            const float c0 = device_native_quantised_contract::singleScaleBlock(d0a + d0b, s0, m0);
+                            const float cr0 = device_fp32_contract::multiply(device_fp32_contract::multiply(m0, s1), sm0);
+                            acc[r0] = device_fp32_contract::add(acc[r0], device_native_quantised_contract::accumulate(c0, cr0));
+                            const float c1 = device_native_quantised_contract::singleScaleBlock(d1a + d1b, s0, m1);
+                            const float cr1 = device_fp32_contract::multiply(device_fp32_contract::multiply(m1, s1), sm1);
+                            acc[r0 + 1] = device_fp32_contract::add(acc[r0 + 1], device_native_quantised_contract::accumulate(c1, cr1));
+                        }
                     }
                 }
             }

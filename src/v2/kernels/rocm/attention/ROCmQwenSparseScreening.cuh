@@ -1931,21 +1931,17 @@ __device__ __forceinline__ void q8FlushRefineBuffer16(
             continue;
         }
         const float *kp = p.pooled_keys + std::size_t(b) * 128 + sub_lane;
-        float a0, a1, a2, a3;
-        {
-            const float k0 = kp[0], k1 = kp[32], k2 = kp[64], k3 = kp[96];
-            a0 = fmaf(qA[96],  k3, fmaf(qA[64],  k2, fmaf(qA[32],  k1, fmaf(qA[0],   k0, 0.0f))));
-            a1 = fmaf(qA[224], k3, fmaf(qA[192], k2, fmaf(qA[160], k1, fmaf(qA[128], k0, 0.0f))));
-            a2 = fmaf(qA[352], k3, fmaf(qA[320], k2, fmaf(qA[288], k1, fmaf(qA[256], k0, 0.0f))));
-            a3 = fmaf(qA[480], k3, fmaf(qA[448], k2, fmaf(qA[416], k1, fmaf(qA[384], k0, 0.0f))));
-        }
-        {
-            const float k4 = kp[16], k5 = kp[48], k6 = kp[80], k7 = kp[112];
-            a0 += fmaf(qB[96],  k7, fmaf(qB[64],  k6, fmaf(qB[32],  k5, fmaf(qB[0],   k4, 0.0f))));
-            a1 += fmaf(qB[224], k7, fmaf(qB[192], k6, fmaf(qB[160], k5, fmaf(qB[128], k4, 0.0f))));
-            a2 += fmaf(qB[352], k7, fmaf(qB[320], k6, fmaf(qB[288], k5, fmaf(qB[256], k4, 0.0f))));
-            a3 += fmaf(qB[480], k7, fmaf(qB[448], k6, fmaf(qB[416], k5, fmaf(qB[384], k4, 0.0f))));
-        }
+        // Issue all 8 loads together up front so both halves overlap in flight.
+        const float k0 = kp[0], k1 = kp[32], k2 = kp[64], k3 = kp[96];
+        const float k4 = kp[16], k5 = kp[48], k6 = kp[80], k7 = kp[112];
+        float a0 = fmaf(qA[96],  k3, fmaf(qA[64],  k2, fmaf(qA[32],  k1, fmaf(qA[0],   k0, 0.0f))));
+        float a1 = fmaf(qA[224], k3, fmaf(qA[192], k2, fmaf(qA[160], k1, fmaf(qA[128], k0, 0.0f))));
+        float a2 = fmaf(qA[352], k3, fmaf(qA[320], k2, fmaf(qA[288], k1, fmaf(qA[256], k0, 0.0f))));
+        float a3 = fmaf(qA[480], k3, fmaf(qA[448], k2, fmaf(qA[416], k1, fmaf(qA[384], k0, 0.0f))));
+        a0 += fmaf(qB[96],  k7, fmaf(qB[64],  k6, fmaf(qB[32],  k5, fmaf(qB[0],   k4, 0.0f))));
+        a1 += fmaf(qB[224], k7, fmaf(qB[192], k6, fmaf(qB[160], k5, fmaf(qB[128], k4, 0.0f))));
+        a2 += fmaf(qB[352], k7, fmaf(qB[320], k6, fmaf(qB[288], k5, fmaf(qB[256], k4, 0.0f))));
+        a3 += fmaf(qB[480], k7, fmaf(qB[448], k6, fmaf(qB[416], k5, fmaf(qB[384], k4, 0.0f))));
         const float v0 = reduce16ExactLane0(a0);
         const float v1 = reduce16ExactLane0(a1);
         const float v2 = reduce16ExactLane0(a2);
@@ -2118,37 +2114,127 @@ __global__ __launch_bounds__(256, 3) void refineSliceMultiCTAKernel(
     }
     const auto *gHLo = reinterpret_cast<const std::uint32_t *>(sel_row);
     const auto *gHHi = gHLo + 992;
-    std::uint32_t dyn_tL = q8FindHistBF16_992(gHLo, s.shift, false);
-    {
-        const std::uint32_t t_H_val = q8FindHistBF16_992(gHHi, s.rank, true);
-        if (tid == 0)
-            s.wave_cnt[10] = t_H_val;
-        __syncthreads();
-    }
-
     const int wave_id = tid / kQsaWaveSize;
     const int wave_lane = tid % kQsaWaveSize;
+    // Parallel 2-wave gHLo (wave 0) + gHHi (wave 1) suffix scan: 1 barrier instead of 3, uint4 loads on wave64.
+    if (wave_id < 2)
+    {
+        const std::uint32_t *hist = (wave_id == 0) ? gHLo : gHHi;
+        const bool upper = (wave_id == 1);
+        if constexpr (kQsaWaveSize >= 64)
+        {
+            std::uint32_t tot = 0u;
+            uint4 b0{}, b1{}, b2{}, b3{};
+            if (wave_lane < 62)
+            {
+                const auto *h4 = reinterpret_cast<const uint4 *>(hist + wave_lane * 16);
+                b0 = h4[0]; b1 = h4[1]; b2 = h4[2]; b3 = h4[3];
+                tot = (b0.x + b0.y + b0.z + b0.w) + (b1.x + b1.y + b1.z + b1.w) +
+                      (b2.x + b2.y + b2.z + b2.w) + (b3.x + b3.y + b3.z + b3.w);
+            }
+            std::uint32_t suf = tot;
+            #pragma unroll
+            for (int d = 1; d <= 32; d <<= 1)
+            {
+                const auto o = __shfl_down(suf, d, 64);
+                if (wave_lane + d < 64)
+                    suf += o;
+            }
+            const auto parent_total = __shfl(suf, 0, 64);
+            require(parent_total >= static_cast<std::uint32_t>(QwenSparseBlocks));
+            std::uint32_t gt = suf - tot;
+            if (gt < static_cast<std::uint32_t>(QwenSparseBlocks) &&
+                static_cast<std::uint32_t>(QwenSparseBlocks) <= suf)
+            {
+                const std::uint32_t arr[16] = {
+                    b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w,
+                    b2.x, b2.y, b2.z, b2.w, b3.x, b3.y, b3.z, b3.w};
+                int sel = -1;
+                for (int i = 15; i >= 0; --i)
+                {
+                    if (sel < 0)
+                    {
+                        if (static_cast<std::uint32_t>(QwenSparseBlocks) <= gt + arr[i])
+                            sel = i;
+                        else
+                            gt += arr[i];
+                    }
+                }
+                require(sel >= 0);
+                const int bin = wave_lane * 16 + sel;
+                const int val = upper
+                    ? ((bin >= 991) ? 0x7f80 : (0x3b80 + (bin << 1) + 1))
+                    : ((bin <= 0) ? 0x0000 : (0x3b80 + (bin << 1)));
+                if (upper) s.rank = val; else s.shift = val;
+            }
+        }
+        else
+        {
+            std::uint32_t tot = 0u;
+            for (int i = 0; i < 31; ++i)
+                tot += hist[wave_lane * 31 + i];
+            std::uint32_t suf = tot;
+            #pragma unroll
+            for (int d = 1; d <= 16; d <<= 1)
+            {
+                const auto o = __shfl_down(suf, d, 32);
+                if (wave_lane + d < 32)
+                    suf += o;
+            }
+            const auto parent_total = __shfl(suf, 0, 32);
+            require(parent_total >= static_cast<std::uint32_t>(QwenSparseBlocks));
+            std::uint32_t gt = suf - tot;
+            if (gt < static_cast<std::uint32_t>(QwenSparseBlocks) &&
+                static_cast<std::uint32_t>(QwenSparseBlocks) <= suf)
+            {
+                int sel = -1;
+                for (int i = 30; i >= 0; --i)
+                {
+                    const std::uint32_t cv = hist[wave_lane * 31 + i];
+                    if (sel < 0)
+                    {
+                        if (static_cast<std::uint32_t>(QwenSparseBlocks) <= gt + cv)
+                            sel = i;
+                        else
+                            gt += cv;
+                    }
+                }
+                require(sel >= 0);
+                const int bin = wave_lane * 31 + sel;
+                const int val = upper
+                    ? ((bin >= 991) ? 0x7f80 : (0x3b80 + (bin << 1) + 1))
+                    : ((bin <= 0) ? 0x0000 : (0x3b80 + (bin << 1)));
+                if (upper) s.rank = val; else s.shift = val;
+            }
+        }
+    }
+    __syncthreads();
+    std::uint32_t dyn_tL = static_cast<std::uint32_t>(s.shift);
+    const std::uint32_t t_H_val = static_cast<std::uint32_t>(s.rank);
+
     const QsaWaveMask prior_wave = (QsaWaveMask{1} << wave_lane) - QsaWaveMask{1};
     auto *pk = reinterpret_cast<std::uint32_t *>(p.scores + std::size_t(row) * p.block_capacity);
 
     int bank_sz = 0, bank_act = 0, n_buf = 0;
     std::uint64_t min_key = 0ULL;
-    for (int base = beg; base < end; base += 256)
+    int iter = 0;
+    for (int base = beg; base < end; base += 256, ++iter)
     {
         const int blk = base + tid;
         const bool v = blk < end;
         const std::uint32_t w = v ? pk[blk] : 0u;
         const bool pass = v && ((w >> 16) >= dyn_tL);
-        const bool def_in = pass && ((w & 0xffffu) > s.wave_cnt[10]);
+        const bool def_in = pass && ((w & 0xffffu) > t_H_val);
         const QsaWaveMask pm = qsaWaveBallot(pass);
+        const int wc_off = (iter & 1) * kQsaWaves256;
         if (wave_lane == 0)
-            s.wave_cnt[wave_id] = static_cast<std::uint32_t>(qsaWavePopc(pm));
+            s.wave_cnt[wc_off + wave_id] = static_cast<std::uint32_t>(qsaWavePopc(pm));
         __syncthreads();
         int before = qsaWavePopc(pm & prior_wave), total = 0;
         #pragma unroll
         for (int wv = 0; wv < kQsaWaves256; ++wv)
         {
-            const int wc = static_cast<int>(s.wave_cnt[wv]);
+            const int wc = static_cast<int>(s.wave_cnt[wc_off + wv]);
             if (wv < wave_id) before += wc;
             total += wc;
         }
@@ -2161,8 +2247,8 @@ __global__ __launch_bounds__(256, 3) void refineSliceMultiCTAKernel(
                     static_cast<std::uint32_t>(blk) | (def_in ? 0x80000000u : 0u));
             n_buf += total;
         }
-        __syncthreads();
     }
+    __syncthreads();
     if (n_buf > 0)
         q8FlushRefineBuffer16(p, s, sQ, n_buf, bank_sz, bank_act, min_key, dyn_tL);
     if (bank_sz > QwenSparseBlocks)
