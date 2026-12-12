@@ -17,6 +17,21 @@ namespace llaminar2::test
         std::uint16_t *roundedPlane = nullptr;
     };
 
+    struct PairedSharedReplay
+    {
+        const float *hidden;
+        const std::uint16_t *gateWeight, *upWeight, *downWeight;
+        float *middle, *up, *down;
+        const unsigned *live;
+        unsigned capacity;
+    };
+
+    /** @brief Import the production shared waves with selectable exact reference schedule. */
+    cudaError_t recordPairedSharedReplay(cudaStream_t stream, PairedSharedReplay b, bool paired);
+
+    /** @brief Exercise the production hot-shape predicate without a device. */
+    bool checkPairedSharedDispatch();
+
     enum class InlinePostReplayMember { RoundedRouter, OriginalRouter };
 
     /** @brief Import selector plus one cooperative producer into a pre-bound graph. */

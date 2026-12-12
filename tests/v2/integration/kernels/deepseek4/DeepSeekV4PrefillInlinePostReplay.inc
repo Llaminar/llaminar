@@ -1,5 +1,78 @@
 /** @file DeepSeekV4PrefillInlinePostReplay.inc @brief Host oracle and retained scored top-six comparison. */
 
+TEST(DeepSeekV4SharedDispatch, OnlyHotBF16TripletPairs)
+{
+    EXPECT_TRUE(llaminar2::test::checkPairedSharedDispatch());
+}
+
+/** @test Paired-panel production shared waves against the original fixed-K schedule. */
+TEST_F(DeepSeekV4CUDAKernels, CountedPairedSharedReplay)
+{
+#if CUDART_VERSION >= 13000
+    using namespace llaminar2::test;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    cudaDeviceProp hardware{};
+    CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
+    if (hardware.major != 9 || hardware.minor != 0) GTEST_SKIP() << "Counted paired shared requires Hopper";
+    constexpr unsigned capacity = 79, hidden = 4096, middle = 1024;
+    DeviceBuffer<float> input(capacity * hidden);
+    DeviceBuffer<std::uint16_t> gateWeight(hidden * middle), upWeight(hidden * middle), downWeight(hidden * middle);
+    DeviceBuffer<float> ag(capacity * middle), au(ag.count), ad(capacity * hidden), bg(ag.count), bu(au.count), bd(ad.count);
+    DeviceBuffer<unsigned> live(1);
+    upload(input, randomVector(input.count, 7601, 0.125f));
+    const auto weight = [](unsigned count, unsigned seed) {
+        std::vector<std::uint16_t> out(count);
+        std::uint32_t x = seed;
+        for (auto &v : out)
+        {
+            x = x * 1664525u + 1013904223u;
+            v = static_cast<std::uint16_t>(0x3c80u | ((x >> 16u) & 0x807fu));
+        }
+        return out;
+    };
+    upload(gateWeight, weight(gateWeight.count, 1));
+    upload(upWeight, weight(upWeight.count, 2));
+    upload(downWeight, weight(downWeight.count, 3));
+    llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+    ASSERT_TRUE(graph.beginCapture());
+    CUDA_OK(recordPairedSharedReplay(stream_, {input.data, gateWeight.data, upWeight.data, downWeight.data,
+        ag.data, au.data, ad.data, live.data, capacity}, false));
+    CUDA_OK(recordPairedSharedReplay(stream_, {input.data, gateWeight.data, upWeight.data, downWeight.data,
+        bg.data, bu.data, bd.data, live.data, capacity}, true));
+    ASSERT_TRUE(graph.endCapture());
+    ASSERT_TRUE(graph.instantiate());
+    ASSERT_EQ(graph.loweredLiveLaunchSiteCount(), 2u);
+    const std::array originals{&ag, &au, &ad}, paired{&bg, &bu, &bd};
+    const std::array widths{middle, middle, hidden};
+    std::array<std::vector<float>, 3> full;
+    for (const unsigned rows : {capacity, 33u, 0u, 1u, capacity})
+    {
+        const float poison = -7000.0f - float(rows);
+        SCOPED_TRACE(rows);
+        for (unsigned i = 0; i < widths.size(); ++i)
+        {
+            upload(*originals[i], std::vector<float>(originals[i]->count, poison));
+            upload(*paired[i], std::vector<float>(paired[i]->count, poison));
+        }
+        upload(live, std::vector{rows});
+        ASSERT_TRUE(graph.launch());
+        for (unsigned i = 0; i < widths.size(); ++i)
+        {
+            const auto a = download(*originals[i]), b = download(*paired[i]);
+            const auto used = rows * widths[i];
+            ASSERT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0);
+            EXPECT_TRUE(std::all_of(b.begin() + used, b.end(), [&](float v) { return v == poison; }));
+            EXPECT_TRUE(std::all_of(b.begin(), b.begin() + used, [&](float v) { return std::isfinite(v) && v != poison; }));
+            if (rows == capacity && full[i].empty()) full[i] = b;
+            else if (rows == capacity) EXPECT_EQ(std::memcmp(full[i].data(), b.data(), b.size() * sizeof(float)), 0);
+        }
+    }
+#else
+    GTEST_SKIP() << "Counted paired shared replay requires CUDA 13 device-updatable work nodes";
+#endif
+}
+
 /** @test Rounded router plane, independent whole-K oracle and original scored route control across dirty replays. */
 TEST_F(DeepSeekV4CUDAKernels, CountedInlinePostReplay)
 {

@@ -82,11 +82,69 @@ namespace llaminar2::deepseek4::cuda::post_attention
         grid.sync();
     }
 
+    namespace fixed = ::llaminar2::cuda::resident_fixed_k_double;
+
+    /** @brief Paired scheduling is qualified only for the counted aligned TP shared triplet. */
+    __host__ __device__ __forceinline__ bool usesPairedSharedTiles(const NativeDenseSharedPrefill &a)
+    {
+        const auto &g = a.gateUp.projections[0], &u = a.gateUp.projections[1], &d = a.down.projections[0];
+        if (!a.gateUp.fixedKDouble || !a.down.fixedKDouble || a.gateUp.packs || a.down.packs ||
+            a.gateUp.count != 2u || a.down.count != 1u || a.gateUp.reduction != 4096u || a.down.reduction != 1024u ||
+            g.columns != 1024u || u.columns != 1024u || d.columns != 4096u ||
+            g.kind != wave::ResidentProjectionEncoding::BF16 || u.kind != g.kind || d.kind != g.kind)
+            return false;
+        return (reinterpret_cast<std::uintptr_t>(a.gateUp.input) | reinterpret_cast<std::uintptr_t>(g.output) |
+                reinterpret_cast<std::uintptr_t>(g.floating) | reinterpret_cast<std::uintptr_t>(u.floating) |
+                reinterpret_cast<std::uintptr_t>(d.floating)) % 16u == 0u;
+    }
+
+    enum class SharedPostEntry { General, Paired };
+
+    /** @brief Resolve only the schedule; all other admitted shapes retain the complete entry. */
+    inline SharedPostEntry resolveSharedPostEntry(const NativeDenseSharedPrefill &a, bool hasShared,
+        int major, int minor)
+    {
+        return hasShared && major == 9 && minor == 0 && usesPairedSharedTiles(a)
+            ? SharedPostEntry::Paired : SharedPostEntry::General;
+    }
+
+    /** @brief Reuse A across GU, or across adjacent Down panels, without crossing the existing grid join. */
+    template<bool GateUp>
+    __device__ __forceinline__ void publishPairedSharedWave(const NativeDenseSharedPrefill &a, unsigned rows,
+        fixed::wide::PairedScratch &scratch, cooperative_groups::grid_group grid)
+    {
+        constexpr unsigned kColumns = GateUp ? 64u : 128u;
+        constexpr unsigned kPanels = GateUp ? 16u : 32u;
+        const auto &g = a.gateUp.projections[0];
+        const auto &w = GateUp ? g : a.down.projections[0];
+        const auto &v = GateUp ? a.gateUp.projections[1] : w;
+        const auto reduction = GateUp ? a.gateUp.reduction : a.down.reduction;
+        const auto *input = GateUp ? a.gateUp.input : g.output;
+        const fixed::Projection p{input, w.floating, w.output, w.columns, reduction, reduction, w.columns};
+        const fixed::Projection q{input, v.floating, v.output, v.columns, reduction, reduction, v.columns};
+        const auto rowTiles = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, fixed::wide::rows);
+        for (auto work = blockIdx.x; work < rowTiles * kPanels; work += gridDim.x)
+        {
+            const unsigned r = work / kPanels * fixed::wide::rows, c = work % kPanels * kColumns;
+            fixed::wide::pairedBF16Tile(p, q, r, min(rows - r, fixed::wide::rows), c, c + (GateUp ? 0u : 64u), scratch);
+        }
+        grid.sync();
+    }
+
     /** @brief Produce the original dense shared expert, without synthetic local routing. */
-    template<::llaminar2::cuda::prefill::ResidentBK64TileDomain Domain>
+    template<::llaminar2::cuda::prefill::ResidentBK64TileDomain Domain, bool Paired = false>
     __device__ __forceinline__ void publishDenseSharedPrefill(const NativeDenseSharedPrefill &a, unsigned rows,
         wave::ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid)
     {
+        // Only the Hopper counted inline member admits the paired geometry;
+        // other supported formats and shapes keep their own existing leaf.
+        // Pairing changes only delivery and ticket order, not the numerical
+        // policy or prefix identity: every output retains its FP64 K chain,
+        // ordered FP32 fold, and original SwiGLU/publication.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        if constexpr (Paired) publishPairedSharedWave<true>(a, rows, scratch.doublePaired, grid);
+        else
+#endif
         wave::publishResidentProjectionWave<Domain>(a.gateUp, a.bank, rows, scratch, grid);
         auto *const gate = a.gateUp.projections[0].output;
         auto *const up = a.gateUp.projections[1].output;
@@ -94,6 +152,21 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto stride = gridDim.x * blockDim.x;
         const auto cells = rows * a.down.reduction;
         const auto swiglu = [](float g, float u) { return (g / (1.0f + expf(-g))) * u; };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        if constexpr (Paired)
+        {
+            for (auto i = first; i < cells; i += stride)
+            {
+                float g = gate[i], u = up[i];
+                if (a.operandLimit > 0.0f) device_swiglu_contract::clampOperands(g, u, a.operandLimit);
+                gate[i] = swiglu(g, u);
+            }
+            grid.sync();
+            publishPairedSharedWave<false>(a, rows, scratch.doublePaired, grid);
+        }
+        else
+#endif
+        {
         if (a.down.packs)
         {
             // Exactly one warp owns each dense K32 packet and optionally its
@@ -141,5 +214,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const auto i = static_cast<std::size_t>(r) * a.down.reduction + k;
             return swiglu(gate[i], up[i]);
         }, a.down.fixedKDouble ? gate : nullptr);
+        }
     }
 }

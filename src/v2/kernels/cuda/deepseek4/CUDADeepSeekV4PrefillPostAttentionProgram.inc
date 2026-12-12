@@ -134,8 +134,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto entry = [&]<bool FloatingRoutes>() -> const void * {
             if constexpr (kDeepSeekV4HopperSplitCompiled)
                 if (prefix.arithmetic == kCountedPostInlineArithmetic)
+                {
+                    if constexpr (!FloatingRoutes)
+                        if (resolveSharedPostEntry(a.shared, a.commit.shared != nullptr, hardware.sm_major, hardware.sm_minor) == SharedPostEntry::Paired)
+                            return onlyQ8 ? reinterpret_cast<const void *>(nativePrefillPairedSharedPostAttentionKernel<Domain::Q8Only>)
+                                          : reinterpret_cast<const void *>(nativePrefillPairedSharedPostAttentionKernel<Domain::AllCodebooks>);
                     return onlyQ8 ? reinterpret_cast<const void *>(nativePrefillInlinePostAttentionKernel<Domain::Q8Only, FloatingRoutes>)
                                   : reinterpret_cast<const void *>(nativePrefillInlinePostAttentionKernel<Domain::AllCodebooks, FloatingRoutes>);
+                }
             if (a.dsparkTape.bank)
                 return onlyQ8 ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::Q8Only,
                                          FloatingRoutes, AttentionHCProducer::LocalProjection, true>)

@@ -12,7 +12,7 @@
 #include "CUDANativeQuantisedResidentBK64.cuh"
 #include "CUDAOriginalDecodeProjection.h"
 #include "CUDAOriginalFloatingProjectionTile.cuh"
-#include "CUDAResidentFixedKDoubleTile.cuh"
+#include "CUDAResidentFixedKPairedTile.cuh"
 
 #include <cooperative_groups.h>
 #include <limits>
@@ -86,6 +86,7 @@ namespace llaminar2::cuda::resident_projection
         float floating[kResidentFloatingRows][kResidentProjectionThreads];
         ResidentRowVectorStage rowVectors;
         fixed_double::wide::Scratch doubleWide;
+        fixed_double::wide::PairedScratch doublePaired;
     };
     // The FP64 cp.async ring is the largest member; the packed and floating tiles reuse its prefix.
     static_assert(sizeof(ResidentProjectionScratch) == sizeof(fixed_double::wide::Scratch));

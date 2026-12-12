@@ -77,7 +77,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param grid Same cooperative group through every phase; joins never submit child kernels.
      */
     template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes, AttentionHCProducer Producer,
-        bool CaptureTape, bool ExactVerifier, bool SingleTerm, int ExpertCapacity, int TopKCapacity>
+        bool CaptureTape, bool ExactVerifier, bool SingleTerm, int ExpertCapacity, int TopKCapacity, bool PairedShared = false>
     __device__ __forceinline__ void executeNativePrefillPostAttention(const NativePrefillPostAttention &a,
         const HostedTicketEndpoints &endpoints, unsigned rows,
         NativePostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch, cooperative_groups::grid_group grid,
@@ -134,7 +134,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             if constexpr (ExactVerifier)
                 publishVerifierShared(a.verifierShared, a.hiddenCodes, a.hiddenScales, a.prefix.ffnRead.hidden,
                     rows, scratch.verifierShared, grid);
-            else publishDenseSharedPrefill<Domain>(a.shared, rows, scratch.shared, grid);
+            else publishDenseSharedPrefill<Domain, PairedShared>(a.shared, rows, scratch.shared, grid);
         }
         if constexpr (Hosted)
         {
@@ -222,6 +222,24 @@ namespace llaminar2::deepseek4::cuda::post_attention
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
         executeNativePrefillPostAttention<false, Domain, FloatingRoutes, AttentionHCProducer::Reduced, false, false, true>(
             a.compute, a.ticket, rows, scratch, cooperative_groups::this_grid(), roundedPlane);
+    }
+
+    /** @brief Counted inline work for a cold-bound aligned fixed-K BF16 shared triplet. */
+    template<tiles::ResidentBK64TileDomain Domain>
+    static __global__ __launch_bounds__(cuda_detail::kThreads) void nativePrefillPairedSharedPostAttentionKernel(
+        const __grid_constant__ NativePrefillPostArguments a, unsigned resident, std::uint16_t *roundedPlane)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        if (!roundedPlane || !a.compute.commit.shared || a.compute.prefix.arithmetic != kCountedPostInlineArithmetic ||
+            !rows || gridDim.x != nativePrefillPostBlocks<true>(a, rows, resident)) __trap();
+        __shared__ NativePostAttentionScratch<1024, 16> scratch;
+        executeNativePrefillPostAttention<false, Domain, false, AttentionHCProducer::Reduced, false, false, true,
+            1024, 16, true>(a.compute, a.ticket, rows, scratch, cooperative_groups::this_grid(), roundedPlane);
+#else
+        (void)a; (void)resident; (void)roundedPlane;
+        __trap();
+#endif
     }
 
 #if CUDART_VERSION >= 13000
