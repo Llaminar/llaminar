@@ -121,9 +121,10 @@ __global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(QwenSparseIndexer
     const int d = int(threadIdx.x);
     if constexpr (ClearMultiHist)
     {
-        // `QwenSparseSelected == 2052` (multiple of 4) and 1984 ints = 496 uint4s -> 4 iterations vs 16.
-        auto *hist4 = reinterpret_cast<uint4 *>(p.selected + std::size_t(row) * QwenSparseSelected);
-        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        // `QwenSparseSelected == 2051` (8,204 B, 4B-aligned row stride); 1984 ints = 496 4B-aligned quads.
+        struct alignas(4) QsaU32x4 { std::uint32_t x, y, z, w; };
+        auto *hist4 = reinterpret_cast<QsaU32x4 *>(p.selected + std::size_t(row) * QwenSparseSelected);
+        constexpr QsaU32x4 z4{0u, 0u, 0u, 0u};
         #pragma unroll
         for (int i = d; i < 496; i += 128)
             hist4[i] = z4;
@@ -2178,10 +2179,12 @@ __global__ __launch_bounds__(256, 3) void refineSliceMultiCTAKernel(
         if constexpr (kQsaWaveSize >= 64)
         {
             std::uint32_t tot = 0u;
-            uint4 b0{}, b1{}, b2{}, b3{};
+            struct alignas(4) QsaU32x4 { std::uint32_t x, y, z, w; };
+            QsaU32x4 b0{}, b1{}, b2{}, b3{};
             if (wave_lane < 62)
             {
-                const auto *h4 = reinterpret_cast<const uint4 *>(hist + wave_lane * 16);
+                // `QwenSparseSelected == 2051` (8,204 B, 4B-aligned row stride); alignas(4) emits dwordx4 UB-free.
+                const auto *h4 = reinterpret_cast<const QsaU32x4 *>(hist + wave_lane * 16);
                 b0 = h4[0]; b1 = h4[1]; b2 = h4[2]; b3 = h4[3];
                 tot = (b0.x + b0.y + b0.z + b0.w) + (b1.x + b1.y + b1.z + b1.w) +
                       (b2.x + b2.y + b2.z + b2.w) + (b3.x + b3.y + b3.z + b3.w);
