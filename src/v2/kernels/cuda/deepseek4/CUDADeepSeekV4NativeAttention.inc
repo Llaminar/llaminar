@@ -115,15 +115,23 @@ namespace
             // all-fit pass needs neither score writes nor this dependency.
             if (span.rows) grid.sync();
             auto &radix = counted_indexer::radixBank(scoreShared);
-            for (auto k = blockIdx.x; k < count; k += gridDim.x)
-            {
-                const auto address = counted_indexer::scoreRowsForGroup(base, k, 1u).at(0u);
-                const auto visible = min((start + address.query + 1u) / s.work.interval,
-                    static_cast<unsigned>(s.indexer.poolRows));
-                counted_indexer::publishShortlistRow(s.indexer, static_cast<int>(address.query),
-                    static_cast<int>(address.score), static_cast<int>(visible), true, pass.pitch, radix);
-                __syncthreads();
-            }
+            const auto select = [&]<unsigned FixedWidth>() {
+                for (auto k = blockIdx.x; k < count; k += gridDim.x)
+                {
+                    const auto address = counted_indexer::scoreRowsForGroup(base, k, 1u).at(0u);
+                    const auto visible = min((start + address.query + 1u) / s.work.interval,
+                        static_cast<unsigned>(s.indexer.poolRows));
+                    counted_indexer::publishShortlistRow<FixedWidth>(s.indexer, static_cast<int>(address.query),
+                        static_cast<int>(address.score), static_cast<int>(visible), true, pass.pitch, radix);
+                    __syncthreads();
+                }
+            };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+            if (counted_indexer::usesFixedScoreLayout(s.indexer, s.tile))
+                select.template operator()<counted_indexer::kMaxThreads>();
+            else
+#endif
+                select.template operator()<0>();
             base += count;
             if (base < rows && span.rows) grid.sync(); // Last readers release reusable score storage.
         }

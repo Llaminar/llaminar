@@ -123,11 +123,16 @@ __device__ __forceinline__ int visibleKeys(const IndexerTopKArgs &a, unsigned po
     return min(static_cast<int>((position + 1u) / static_cast<unsigned>(a.ratio)), a.poolRows);
 }
 
-/** @brief Original ascending shortlist and smallest-ID ties at the admitted CTA width. */
+/** @brief Original ascending shortlist and smallest-ID ties at the admitted CTA width.
+ * FixedWidth folds the scan stride and tile division only; the reduction order is unchanged.
+ */
+template<unsigned FixedWidth = 0>
 __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
     int visible, bool skipAllFitScores, unsigned scorePitch, RadixBank &bank)
 {
-    const auto threads = static_cast<int>(blockDim.x);
+    static_assert(FixedWidth == 0 || FixedWidth == kMaxThreads);
+    const unsigned width = FixedWidth ? FixedWidth : blockDim.x;
+    const auto threads = static_cast<int>(width);
     const int keep = min(a.topK, visible);
     std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;
     if (skipAllFitScores && visible <= a.topK)
@@ -144,7 +149,7 @@ __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, in
     __syncthreads();
     for (int shift = 24; shift >= 0 && keep > 0; shift -= 8)
     {
-        for (auto digit = threadIdx.x; digit < 256u; digit += blockDim.x) histogram[digit] = 0;
+        for (auto digit = threadIdx.x; digit < 256u; digit += width) histogram[digit] = 0;
         __syncthreads();
         for (int b = threadIdx.x; b < visible; b += threads)
         {
@@ -171,7 +176,7 @@ __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, in
     auto &tiesBefore = bank.tiesBefore;
     if (keep > 0)
     {
-        const auto span = 1u + (static_cast<unsigned>(visible) - 1u) / blockDim.x;
+        const auto span = 1u + (static_cast<unsigned>(visible) - 1u) / width;
         const int begin = static_cast<int>(min(static_cast<unsigned>(visible), threadIdx.x * span));
         const int end = begin + min(visible - begin, static_cast<int>(span));
         int above = 0, ties = 0;
@@ -187,7 +192,7 @@ __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, in
         if (threadIdx.x == 0)
         {
             int aboveSum = 0, tieSum = 0;
-            for (unsigned t = 0; t < blockDim.x; ++t)
+            for (unsigned t = 0; t < width; ++t)
             {
                 const int nextAbove = aboveSum + aboveBefore[t], nextTies = tieSum + tiesBefore[t];
                 aboveBefore[t] = aboveSum;
@@ -359,14 +364,24 @@ __device__ __forceinline__ void scoreRowsGeneral(const IndexerTopKArgs &a, TileL
 #include "CUDADeepSeekV4CountedIndexerSM90.inc"
 #endif
 
+/** @brief The score and radix phases share the same admitted fixed-geometry predicate. */
+__device__ __forceinline__ bool usesFixedScoreLayout(const IndexerTopKArgs &a, TileLayout tile)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    const ScoreGeometry geometry{static_cast<unsigned>(a.heads), static_cast<unsigned>(a.format.headDim),
+        tile.rows, tile.warps, tile.queryRowWords};
+    return resolveScoreLayout(__CUDA_ARCH__ / 100u, (__CUDA_ARCH__ / 10u) % 10u, geometry) == ScoreLayout::Sm90Fixed;
+#else
+    return false;
+#endif
+}
+
 /** @brief Dispatch the admitted geometry to the exact ordered K32 implementation. */
 __device__ __forceinline__ void scoreRows(const IndexerTopKArgs &a, TileLayout tile, unsigned chunkStart,
     ScoreRows owners, unsigned scorePitch, unsigned keyTileBegin, unsigned keyTileEnd, std::uint8_t *shared)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-    const ScoreGeometry geometry{static_cast<unsigned>(a.heads), static_cast<unsigned>(a.format.headDim),
-        tile.rows, tile.warps, tile.queryRowWords};
-    if (resolveScoreLayout(__CUDA_ARCH__ / 100u, (__CUDA_ARCH__ / 10u) % 10u, geometry) == ScoreLayout::Sm90Fixed)
+    if (usesFixedScoreLayout(a, tile))
     {
         sm90_fixed::scoreRows(a, chunkStart, owners, scorePitch, keyTileBegin, keyTileEnd, shared);
         return;
