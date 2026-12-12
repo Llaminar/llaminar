@@ -338,11 +338,12 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         const float *in_scales = reinterpret_cast<const float *>(sptr(8)) + kv_r_off * static_cast<std::size_t>(inv.hidden >> 5);
                         const int out_ld = (kv == 0) ? q_dim : ((kv < 3) ? (inv.local_kv_heads * 256) : w_mat->n);
                         const int rot_cta = (cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas;
+                        const int t128_cnt = ((kv_rows + 127) / 128) * ((w_mat->n + 127) / 128);
                         if (kv_rows >= 128)
                         {
                             __syncthreads();
                             if (retained_prefill::localTid() == 0)
-                                s_prev_t = s_prev_t + ((kv_rows + 127) / 128) * ((w_mat->n + 127) / 128);
+                                s_prev_t = s_prev_t + t128_cnt;
                             __syncthreads();
                             if constexpr (kProjCb == 8u)
                             {
@@ -375,8 +376,18 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 }
             }
 
+            // Free-CTA wave-tail pool: when Wq/Wk/Wv leaves >= 32 idle CTAs in its final partial wave,
+            // run BF16/FP16 qsa_key + qsa_query exclusively on those idle CTAs (and in parallel at M<128)
+            // so P4b Indexer hides completely behind Wq/Wk/Wv wave tail with 0 extra grid_sync & 0-ULP!
             __shared__ volatile int s_which;
-            if (retained_prefill::localTid() == 0) s_which = 0;
+            __shared__ volatile int s_idx_t;
+            __shared__ volatile int s_kv_rem;
+            if (retained_prefill::localTid() == 0)
+            {
+                s_which = 0;
+                s_idx_t = 0;
+                s_kv_rem = s_prev_t % num_ctas;
+            }
             __syncthreads();
 #pragma unroll 1
             for (;;)
@@ -405,46 +416,77 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         (w_idx.quantised.codebook_id == kProjCb);
                     if (!already_done)
                     {
-                        const int idx_cta = !kCompat ? ((cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas) : cta_id;
-                        __syncthreads();
-                        if (!kCompat && retained_prefill::localTid() == 0)
-                            s_prev_t = s_prev_t + ((idx_rows + 63) / 64) * ((w_idx.n + 63) / 64);
-                        __syncthreads();
-                        if (w_idx.encoding == WeightEncoding::NativeQuantised)
+                        const bool use_tc16 = !kCompat &&
+                            (w_idx.encoding == WeightEncoding::FP16 || w_idx.encoding == WeightEncoding::BF16) &&
+                            live_rows >= 16 && w_idx.n >= 32 && ((w_idx.k & 31) == 0) &&
+                            ((reinterpret_cast<std::uintptr_t>(inv.mixed_out) & 15u) == 0u) &&
+                            ((reinterpret_cast<std::uintptr_t>(w_idx.floating_weights) & 15u) == 0u);
+                        if (use_tc16)
                         {
-                            if constexpr (kCompat)
-                                retained_prefill::dispatchImmaGemmAll19(
-                                    sh.imma,
-                                    reinterpret_cast<int8_t *>(sptr(7)) + idx_h_off,
-                                    reinterpret_cast<float *>(sptr(8)) + idx_blk_off,
-                                    reinterpret_cast<int16_t *>(sptr(9)) + idx_blk_off * 4u,
-                                    w_idx.quantised, idx_rows,
-                                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{out_idx, w_idx.n});
-                            else if (w_idx.quantised.codebook_id == 19u)
-                                retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<19u, retained_prefill::PrefillEpilogueKind::DirectStore>(
-                                    sh.v2_imma64,
-                                    reinterpret_cast<const int8_t *>(sptr(7)) + idx_h_off,
-                                    reinterpret_cast<const float *>(sptr(8)) + idx_blk_off,
-                                    w_idx.quantised, idx_rows, out_idx, nullptr, w_idx.n, idx_cta, num_ctas);
-                            else
-                                __trap();
-                        }
-                        else if (!kCompat &&
-                                 (w_idx.encoding == WeightEncoding::FP16 || w_idx.encoding == WeightEncoding::BF16) &&
-                                 live_rows >= 16 && w_idx.n >= 32 && ((w_idx.k & 31) == 0) &&
-                                 ((reinterpret_cast<std::uintptr_t>(inv.mixed_out) & 15u) == 0u) &&
-                                 ((reinterpret_cast<std::uintptr_t>(w_idx.floating_weights) & 15u) == 0u))
-                        {
-                            retained_prefill::persistentF32x16TC(
-                                reinterpret_cast<uint8_t *>(&sh.two_term),
-                                inv.mixed_out + idx_h_off, static_cast<const uint16_t *>(w_idx.floating_weights),
-                                out_idx, nullptr, 1, idx_rows, w_idx.n, w_idx.k, idx_cta, num_ctas,
-                                w_idx.encoding == WeightEncoding::BF16);
+                            const int kv_rem = s_kv_rem;
+                            const int free_ctas = (kv_rem > 0) ? (num_ctas - kv_rem) : 0;
+                            const bool use_free_pool = (free_ctas >= 32);
+                            const int pool_num = use_free_pool ? free_ctas : num_ctas;
+                            const int idx_rot = use_free_pool ? (s_idx_t % pool_num) : (s_prev_t % num_ctas);
+                            const bool run_cta = !use_free_pool || (cta_id >= kv_rem);
+                            const int idx_cta = use_free_pool
+                                ? ((cta_id - kv_rem + pool_num - idx_rot) % pool_num)
+                                : ((cta_id + num_ctas - idx_rot) % num_ctas);
+                            __syncthreads();
+                            if (retained_prefill::localTid() == 0)
+                            {
+                                const int tile_cnt = ((idx_rows + 31) / 32) * ((w_idx.n + 63) / 64);
+                                if (use_free_pool)
+                                    s_idx_t = s_idx_t + tile_cnt;
+                                else
+                                    s_prev_t = s_prev_t + tile_cnt;
+                            }
+                            __syncthreads();
+                            if (run_cta)
+                            {
+                                retained_prefill::persistentF32x16TC(
+                                    reinterpret_cast<uint8_t *>(&sh.two_term),
+                                    inv.mixed_out + idx_h_off, static_cast<const uint16_t *>(w_idx.floating_weights),
+                                    out_idx, nullptr, 1, idx_rows, w_idx.n, w_idx.k, idx_cta, pool_num,
+                                    w_idx.encoding == WeightEncoding::BF16);
+                            }
                         }
                         else
                         {
-                            retained_prefill::persistentFloatingProjection<false>(
-                                inv.mixed_out + idx_h_off, w_idx, out_idx, idx_rows, idx_cta, num_ctas, kCompat ? &sh.imma : nullptr);
+                            const int idx_cta = !kCompat
+                                ? ((cta_id + num_ctas - (s_prev_t % num_ctas)) % num_ctas)
+                                : cta_id;
+                            if (!kCompat)
+                            {
+                                __syncthreads();
+                                if (retained_prefill::localTid() == 0)
+                                    s_prev_t = s_prev_t + ((idx_rows + 63) / 64) * ((w_idx.n + 63) / 64);
+                                __syncthreads();
+                            }
+                            if (w_idx.encoding == WeightEncoding::NativeQuantised)
+                            {
+                                if constexpr (kCompat)
+                                    retained_prefill::dispatchImmaGemmAll19(
+                                        sh.imma,
+                                        reinterpret_cast<int8_t *>(sptr(7)) + idx_h_off,
+                                        reinterpret_cast<float *>(sptr(8)) + idx_blk_off,
+                                        reinterpret_cast<int16_t *>(sptr(9)) + idx_blk_off * 4u,
+                                        w_idx.quantised, idx_rows,
+                                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{out_idx, w_idx.n});
+                                else if (w_idx.quantised.codebook_id == 19u)
+                                    retained_prefill_gdn_qsa::persistentV2Imma64x64BK64<19u, retained_prefill::PrefillEpilogueKind::DirectStore>(
+                                        sh.v2_imma64,
+                                        reinterpret_cast<const int8_t *>(sptr(7)) + idx_h_off,
+                                        reinterpret_cast<const float *>(sptr(8)) + idx_blk_off,
+                                        w_idx.quantised, idx_rows, out_idx, nullptr, w_idx.n, idx_cta, num_ctas);
+                                else
+                                    __trap();
+                            }
+                            else
+                            {
+                                retained_prefill::persistentFloatingProjection<false>(
+                                    inv.mixed_out + idx_h_off, w_idx, out_idx, idx_rows, idx_cta, num_ctas, kCompat ? &sh.imma : nullptr);
+                            }
                         }
                         asm volatile("" ::: "memory");
                     }

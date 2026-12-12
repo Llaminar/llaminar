@@ -148,14 +148,16 @@ namespace llaminar2::cuda::retained_prefill
             const float *x_row = vr_ld ? (ra.x + static_cast<std::size_t>(rb + a_row) * ra.K + (a_q << 2)) : nullptr;
             const uint16_t *w_row = vc_ld ? (ra.w16 + static_cast<std::size_t>(cb + b_col) * ra.K + (b_c8 << 3)) : ra.w16;
 
-            auto stage_kb = [&](int stg, int kb) __attribute__((always_inline)) {
+            auto issue_kb = [&](int stg, int kb, float4 &xv_out) __attribute__((always_inline)) {
                 const int k0 = kb << 5;
                 cp_async_cg_16_zfill_128(&s_b[stg][b_col][b_swz], w_row + k0, vc_ld ? 16 : 0);
                 cp_async_commit();
+                xv_out = vr_ld ? *reinterpret_cast<const float4 *>(x_row + k0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            };
+            auto commit_x = [&](int stg, const float4 &xv) __attribute__((always_inline)) {
                 uint2 hi2 = {0u, 0u}, lo2 = {0u, 0u};
                 if (vr_ld)
                 {
-                    const float4 xv = *reinterpret_cast<const float4 *>(x_row + k0);
                     pack2(xv.x, xv.y, bf16, hi2.x, lo2.x);
                     pack2(xv.z, xv.w, bf16, hi2.y, lo2.y);
                 }
@@ -164,7 +166,9 @@ namespace llaminar2::cuda::retained_prefill
             };
 
             float acc[2][4] = {};
-            stage_kb(0, kb_beg);
+            float4 xv_cur = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            issue_kb(0, kb_beg, xv_cur);
+            commit_x(0, xv_cur);
             cp_async_wait<0>();
             __syncthreads();
 
@@ -173,8 +177,9 @@ namespace llaminar2::cuda::retained_prefill
             {
                 const int cur = (kb - kb_beg) & 1;
                 const int nxt = cur ^ 1;
+                float4 xv_nxt = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (kb + 1 < kb_end)
-                    stage_kb(nxt, kb + 1);
+                    issue_kb(nxt, kb + 1, xv_nxt);
 
                 const int warp = tid >> 5;
                 const int lane = tid & 31;
@@ -204,17 +209,18 @@ namespace llaminar2::cuda::retained_prefill
                     asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
                         : "=r"(bf1[0]), "=r"(bf1[1]) : "r"(pb1));
 
+                    // Interleave acc[0]/acc[1] across ahi then alo (0 RAW MMA stall, exact same hi->lo order per acc!).
                     if (bf16)
                     {
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                             : "+f"(acc[0][0]), "+f"(acc[0][1]), "+f"(acc[0][2]), "+f"(acc[0][3])
                             : "r"(ahi[0]), "r"(ahi[1]), "r"(ahi[2]), "r"(ahi[3]), "r"(bf0[0]), "r"(bf0[1]));
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                            : "+f"(acc[0][0]), "+f"(acc[0][1]), "+f"(acc[0][2]), "+f"(acc[0][3])
-                            : "r"(alo[0]), "r"(alo[1]), "r"(alo[2]), "r"(alo[3]), "r"(bf0[0]), "r"(bf0[1]));
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                             : "+f"(acc[1][0]), "+f"(acc[1][1]), "+f"(acc[1][2]), "+f"(acc[1][3])
                             : "r"(ahi[0]), "r"(ahi[1]), "r"(ahi[2]), "r"(ahi[3]), "r"(bf1[0]), "r"(bf1[1]));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(acc[0][0]), "+f"(acc[0][1]), "+f"(acc[0][2]), "+f"(acc[0][3])
+                            : "r"(alo[0]), "r"(alo[1]), "r"(alo[2]), "r"(alo[3]), "r"(bf0[0]), "r"(bf0[1]));
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                             : "+f"(acc[1][0]), "+f"(acc[1][1]), "+f"(acc[1][2]), "+f"(acc[1][3])
                             : "r"(alo[0]), "r"(alo[1]), "r"(alo[2]), "r"(alo[3]), "r"(bf1[0]), "r"(bf1[1]));
@@ -225,18 +231,21 @@ namespace llaminar2::cuda::retained_prefill
                             : "+f"(acc[0][0]), "+f"(acc[0][1]), "+f"(acc[0][2]), "+f"(acc[0][3])
                             : "r"(ahi[0]), "r"(ahi[1]), "r"(ahi[2]), "r"(ahi[3]), "r"(bf0[0]), "r"(bf0[1]));
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                            : "+f"(acc[0][0]), "+f"(acc[0][1]), "+f"(acc[0][2]), "+f"(acc[0][3])
-                            : "r"(alo[0]), "r"(alo[1]), "r"(alo[2]), "r"(alo[3]), "r"(bf0[0]), "r"(bf0[1]));
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                             : "+f"(acc[1][0]), "+f"(acc[1][1]), "+f"(acc[1][2]), "+f"(acc[1][3])
                             : "r"(ahi[0]), "r"(ahi[1]), "r"(ahi[2]), "r"(ahi[3]), "r"(bf1[0]), "r"(bf1[1]));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(acc[0][0]), "+f"(acc[0][1]), "+f"(acc[0][2]), "+f"(acc[0][3])
+                            : "r"(alo[0]), "r"(alo[1]), "r"(alo[2]), "r"(alo[3]), "r"(bf0[0]), "r"(bf0[1]));
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                             : "+f"(acc[1][0]), "+f"(acc[1][1]), "+f"(acc[1][2]), "+f"(acc[1][3])
                             : "r"(alo[0]), "r"(alo[1]), "r"(alo[2]), "r"(alo[3]), "r"(bf1[0]), "r"(bf1[1]));
                     }
                 }
                 if (kb + 1 < kb_end)
+                {
+                    commit_x(nxt, xv_nxt);
                     cp_async_wait<0>();
+                }
                 __syncthreads();
             }
 
