@@ -32484,6 +32484,12 @@ add_v2_test(V2_Integration_MoEProjectionOwnershipAccounting
     NO_MODELS
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEProjectionOwnershipAccounting)
+add_v2_test(V2_Integration_DeepSeekV4ExactRouterHashWeightAdmission
+    COMMAND $<TARGET_FILE:v2_test_weight_memory_estimator>
+        --gtest_filter=Test__WeightMemoryEstimator.DeepSeekV4RouterHashUsesExactOriginalI32Bytes
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;MemoryBudget;DeepSeekV4;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ExactRouterHashWeightAdmission)
 
 # Test: KVCacheMemoryEstimator — KV cache sizing for fp16/fp32/q8_1/tq
 add_executable(v2_test_sampling_wide_topk unit/kernels/Test__SamplingWideTopK.cpp)

@@ -618,6 +618,15 @@ namespace llaminar2
                     if (isEmbeddingTensor(t.name)) est.prepared_embedding_bytes+=device_size;
                 }
             }
+            else if (device.is_gpu() && role == WeightRole::DeepSeekV4HashTable)
+            {
+                // The router reads the original integer rows, not a prepared
+                // GEMM matrix. Full replicated views have no nativeWindow.
+                if (tensorTypeFromName(t.quant_type) != TensorType::INT32 ||
+                    prepared_representation != ModelPreparedWeightRepresentation::SourceNative)
+                    throw std::invalid_argument("DeepSeek-V4 routed hash table requires original I32 storage");
+                device_size = native;
+            }
             else if (prepared_representation != ModelPreparedWeightRepresentation::SourceNative)
             {
                 /*
