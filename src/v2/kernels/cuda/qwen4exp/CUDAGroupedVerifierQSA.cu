@@ -410,6 +410,7 @@ namespace
     union DenseFAM1PreShared
     {
         float norm256[256];
+        float inj_blk[(4u * kMaxM1Hidden) >> 5]; // 320 floats = 1,280 B for 4-CTA parallel Q8_0 hc_injection!
         struct
         {
             alignas(16) std::int8_t p_codes[kM1Rank];
@@ -555,9 +556,8 @@ namespace
                                      inv.hc_injection.encoding == WeightEncoding::FP16 ||
                                      inv.hc_injection.encoding == WeightEncoding::BF16));
             const unsigned down_min_ctas = (down_tasks + 7u) >> 3;
-            const bool overlap_f_inj = has_f_inj && (gdim >= down_min_ctas + 4u);
-            const unsigned hd_gdim = overlap_f_inj ? (gdim - 4u) : gdim;
-            const unsigned total_tasks = down_tasks + (has_q_inj ? 4u : 0u);
+            const bool overlap_inj = (has_f_inj || has_q_inj) && (gdim >= down_min_ctas + 4u);
+            const unsigned hd_gdim = overlap_inj ? (gdim - 4u) : gdim;
             const unsigned g_warp = bid * 8u + warp;
             const unsigned total_warps = hd_gdim * 8u;
             const unsigned col_in_sub = lane >> 2;
@@ -566,108 +566,136 @@ namespace
             if (bid < hd_gdim)
             {
 #pragma unroll 1
-            for (unsigned task = g_warp; task < total_tasks; task += total_warps)
+            for (unsigned task = g_warp; task < down_tasks; task += total_warps)
             {
-                if (task < down_tasks)
+                const unsigned part = task / kSubTiles;
+                const unsigned sub = task - part * kSubTiles;
+                const unsigned col = (sub << 3) | col_in_sub;
+                const unsigned b0 = part * bps;
+                const unsigned b1 = min(total_blocks, b0 + bps);
+                float sum = 0.0f;
+                if (b0 < b1)
                 {
-                    const unsigned part = task / kSubTiles;
-                    const unsigned sub = task - part * kSubTiles;
-                    const unsigned col = (sub << 3) | col_in_sub;
-                    const unsigned b0 = part * bps;
-                    const unsigned b1 = min(total_blocks, b0 + bps);
-                    float sum = 0.0f;
-                    if (b0 < b1)
-                    {
-                        unsigned elem = b0 * kM1Rank + col;
-                        int2 w_cur = ldCsInt2(
-                            reinterpret_cast<const int2 *>(wd.payload + static_cast<std::size_t>(elem) * 32u) + q_part);
-                        uint16_t sc_cur = (q_part == 0u) ? ldCsU16(wd_scales + elem) : 0u;
+                    unsigned elem = b0 * kM1Rank + col;
+                    int2 w_cur = ldCsInt2(
+                        reinterpret_cast<const int2 *>(wd.payload + static_cast<std::size_t>(elem) * 32u) + q_part);
+                    uint16_t sc_cur = (q_part == 0u) ? ldCsU16(wd_scales + elem) : 0u;
 #pragma unroll 1
-                        for (unsigned b = b0; b < b1; ++b)
+                    for (unsigned b = b0; b < b1; ++b)
+                    {
+                        int2 w_nxt = make_int2(0, 0);
+                        uint16_t sc_nxt = 0u;
+                        if (b + 1u < b1)
                         {
-                            int2 w_nxt = make_int2(0, 0);
-                            uint16_t sc_nxt = 0u;
-                            if (b + 1u < b1)
-                            {
-                                const unsigned ne = elem + kM1Rank;
-                                w_nxt = ldCsInt2(
-                                    reinterpret_cast<const int2 *>(wd.payload + static_cast<std::size_t>(ne) * 32u) + q_part);
-                                if (q_part == 0u)
-                                    sc_nxt = ldCsU16(wd_scales + ne);
-                            }
-                            const int2 a2 =
-                                reinterpret_cast<const int2 *>(norm_codes + static_cast<std::size_t>(b) * 32u)[q_part];
-                            int d = __dp4a(w_cur.y, a2.y, __dp4a(w_cur.x, a2.x, 0));
-                            d += __shfl_xor_sync(0xffffffffu, d, 1);
-                            d += __shfl_xor_sync(0xffffffffu, d, 2);
+                            const unsigned ne = elem + kM1Rank;
+                            w_nxt = ldCsInt2(
+                                reinterpret_cast<const int2 *>(wd.payload + static_cast<std::size_t>(ne) * 32u) + q_part);
                             if (q_part == 0u)
-                            {
-                                const float ws = __half2float(__ushort_as_half(sc_cur));
-                                sum = __fadd_rn(sum,
-                                    device_native_quantised_contract::singleScaleBlock(d, ws, norm_scales[b]));
-                            }
-                            w_cur = w_nxt;
-                            sc_cur = sc_nxt;
-                            elem += kM1Rank;
+                                sc_nxt = ldCsU16(wd_scales + ne);
                         }
-                    }
-                    if (q_part == 0u)
-                        down_partials[part * kM1Rank + col] = sum;
-                }
-                else
-                {
-                    // Exact ascending K-partition Q8_0 hc_injection row (1 warp/col, 100% hidden in Phase 2 tail).
-                    const unsigned inj_col = task - down_tasks;
-                    const auto &wi = inv.hc_injection_quant.weights;
-                    const auto *wi_scales = static_cast<const uint16_t *>(wi.scales);
-                    const unsigned i_blocks = static_cast<unsigned>(wi.blocks_per_row);
-                    const unsigned i_kb = static_cast<unsigned>(inv.hc_injection_quant.k_partitions);
-                    const unsigned i_bps = static_cast<unsigned>(inv.hc_injection_quant.blocks_per_partition);
-                    const unsigned n_i = static_cast<unsigned>(wi.n); // 4
-                    float total = 0.0f;
-#pragma unroll 1
-                    for (unsigned p = 0u; p < i_kb; ++p)
-                    {
-                        const unsigned b0 = p * i_bps;
-                        const unsigned b1 = min(i_blocks, b0 + i_bps);
-                        float psum = 0.0f;
-#pragma unroll 1
-                        for (unsigned b = b0; b < b1; ++b)
+                        const int2 a2 =
+                            reinterpret_cast<const int2 *>(norm_codes + static_cast<std::size_t>(b) * 32u)[q_part];
+                        int d = __dp4a(w_cur.y, a2.y, __dp4a(w_cur.x, a2.x, 0));
+                        d += __shfl_xor_sync(0xffffffffu, d, 1);
+                        d += __shfl_xor_sync(0xffffffffu, d, 2);
+                        if (q_part == 0u)
                         {
-                            const unsigned elem = b * n_i + inj_col;
-                            int d = 0;
-                            if (lane < 8u)
-                            {
-                                const int wv = reinterpret_cast<const int *>(
-                                    wi.payload + static_cast<std::size_t>(elem) * 32u)[lane];
-                                const int av = reinterpret_cast<const int *>(
-                                    norm_codes + static_cast<std::size_t>(b) * 32u)[lane];
-                                d = __dp4a(wv, av, 0);
-                            }
-                            d += __shfl_xor_sync(0xffffffffu, d, 1);
-                            d += __shfl_xor_sync(0xffffffffu, d, 2);
-                            d += __shfl_xor_sync(0xffffffffu, d, 4);
-                            if (lane == 0u)
-                            {
-                                const float ws = __half2float(__ushort_as_half(ldCsU16(wi_scales + elem)));
-                                psum = __fadd_rn(psum,
-                                    device_native_quantised_contract::singleScaleBlock(d, ws, norm_scales[b]));
-                            }
+                            const float ws = __half2float(__ushort_as_half(sc_cur));
+                            sum = __fadd_rn(sum,
+                                device_native_quantised_contract::singleScaleBlock(d, ws, norm_scales[b]));
                         }
-                        if (lane == 0u)
-                            total = __fadd_rn(total, psum);
+                        w_cur = w_nxt;
+                        sc_cur = sc_nxt;
+                        elem += kM1Rank;
                     }
-                    if (lane == 0u)
-                        inv.injection_out[inj_col] = total;
                 }
+                if (q_part == 0u)
+                    down_partials[part * kM1Rank + col] = sum;
             }
             } // if (bid < hd_gdim)
 
-            // Exact 0-ULP floating hc_injection (FP32/FP16/BF16, stride-256 + 128..1 tree matching verifierFloatingRowProjectionSlice).
-            if (has_f_inj && (!overlap_f_inj || bid >= hd_gdim))
+            // Exact 0-ULP 4-CTA parallel 256T int4 Q8_0 hc_injection (128 2-lane pairs/CTA -> 3 parallel steps
+            // for 320 K-blocks + exact ascending K-partition fold from SMEM, 100% hidden inside hc_down!).
+            if (has_q_inj && (!overlap_inj || bid >= hd_gdim))
             {
-                const unsigned col_start = overlap_f_inj ? (bid - hd_gdim) : bid;
-                const unsigned col_step = overlap_f_inj ? 4u : gdim;
+                const auto &wi = inv.hc_injection_quant.weights;
+                const auto *wi_scales = static_cast<const uint16_t *>(wi.scales);
+                const unsigned i_blocks = static_cast<unsigned>(wi.blocks_per_row);
+                const unsigned i_kb = static_cast<unsigned>(inv.hc_injection_quant.k_partitions);
+                const unsigned i_bps = static_cast<unsigned>(inv.hc_injection_quant.blocks_per_partition);
+                const unsigned n_i = static_cast<unsigned>(wi.n); // 4
+                const unsigned col_start = overlap_inj ? (bid - hd_gdim) : bid;
+                const unsigned col_step = overlap_inj ? 4u : gdim;
+                const unsigned pair_id = tid >> 1;   // 0..127
+                const unsigned pair_part = tid & 1u; // 0..1
+
+                for (unsigned inj_col = col_start; inj_col < n_i; inj_col += col_step)
+                {
+#pragma unroll 1
+                    for (unsigned b_base = 0u; b_base < i_blocks; b_base += 128u)
+                    {
+                        const unsigned b = b_base + pair_id;
+                        int d = 0;
+                        if (b < i_blocks)
+                        {
+                            const unsigned elem = b * n_i + inj_col;
+                            const int4 w4 = ldCsInt4(
+                                reinterpret_cast<const int4 *>(wi.payload + static_cast<std::size_t>(elem) * 32u) + pair_part);
+                            const int4 a4 =
+                                reinterpret_cast<const int4 *>(norm_codes + static_cast<std::size_t>(b) * 32u)[pair_part];
+                            d = __dp4a(w4.x, a4.x, 0);
+                            d = __dp4a(w4.y, a4.y, d);
+                            d = __dp4a(w4.z, a4.z, d);
+                            d = __dp4a(w4.w, a4.w, d);
+                        }
+                        d += __shfl_xor_sync(0xffffffffu, d, 1);
+                        if (pair_part == 0u && b < i_blocks)
+                        {
+                            const unsigned elem = b * n_i + inj_col;
+                            const float ws = __half2float(__ushort_as_half(ldCsU16(wi_scales + elem)));
+                            sh.inj_blk[b] =
+                                device_native_quantised_contract::singleScaleBlock(d, ws, norm_scales[b]);
+                        }
+                    }
+                    __syncthreads();
+                    if (warp == 0u)
+                    {
+                        float total = 0.0f;
+#pragma unroll 1
+                        for (unsigned p_base = 0u; p_base < i_kb; p_base += 32u)
+                        {
+                            const unsigned p = p_base + lane;
+                            float psum = 0.0f;
+                            if (p < i_kb)
+                            {
+                                const unsigned b0 = p * i_bps;
+                                const unsigned b1 = min(i_blocks, b0 + i_bps);
+#pragma unroll 1
+                                for (unsigned b = b0; b < b1; ++b)
+                                    psum = __fadd_rn(psum, sh.inj_blk[b]);
+                            }
+                            const unsigned chunk = min(32u, i_kb - p_base);
+#pragma unroll 1
+                            for (unsigned k = 0u; k < chunk; ++k)
+                            {
+                                const float pv = __shfl_sync(0xffffffffu, psum, static_cast<int>(k));
+                                if (lane == 0u)
+                                    total = __fadd_rn(total, pv);
+                            }
+                        }
+                        if (lane == 0u)
+                            inv.injection_out[inj_col] = total;
+                    }
+                    if (inj_col + col_step < n_i)
+                        __syncthreads();
+                }
+            }
+
+            // Exact 0-ULP floating hc_injection (FP32/FP16/BF16, stride-256 + 128..1 tree matching verifierFloatingRowProjectionSlice).
+            if (has_f_inj && (!overlap_inj || bid >= hd_gdim))
+            {
+                const unsigned col_start = overlap_inj ? (bid - hd_gdim) : bid;
+                const unsigned col_step = overlap_inj ? 4u : gdim;
                 const int K4 = static_cast<int>(H * 4u);
                 const float *x0 = inv.normalized_out;
                 const WeightEncoding enc = inv.hc_injection.encoding;

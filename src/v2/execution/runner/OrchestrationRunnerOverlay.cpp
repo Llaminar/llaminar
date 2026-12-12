@@ -329,19 +329,23 @@ namespace llaminar2
                     }
                     return allocs;
                 }();
-                const auto all_tiers_automatic = std::all_of(
-                    config_.moe_routed_expert_plan->routed_tiers.begin(),
-                    config_.moe_routed_expert_plan->routed_tiers.end(),
-                    [](const RoutedExpertTier &tier) { return tier.resolved_live_experts_per_layer.empty(); });
                 const auto try_apply_shadow_pre_reserve =
                     [&](const LMHeadShadowAdmissionRequest &req,
                         const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &budgets)
                         -> std::optional<std::vector<MoEOverlayBoundPhysicalMemoryBudget>> {
-                    const bool allow_q6k_for_draft_diet =
+                    const bool wide_cuda_mtp_shadow =
                         retainsMTPGraphCapacity(config_.mtp) &&
-                        resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).usesQ4ShadowDraftHead();
+                        !req.participants.empty() &&
+                        std::all_of(req.participants.begin(), req.participants.end(),
+                                    [](const LMHeadShadowParticipantCharge &p) {
+                                        return p.resource.device.is_cuda() && p.vocab_local >= 96000;
+                                    });
+                    const bool allow_q6k_for_mtp =
+                        retainsMTPGraphCapacity(config_.mtp) &&
+                        (resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).usesQ4ShadowDraftHead() ||
+                         wide_cuda_mtp_shadow);
                     if (!lmHeadShadowShouldPreReserveAheadOfOverlayExperts(
-                            req, fallback_allocators, allow_q6k_for_draft_diet))
+                            req, fallback_allocators, allow_q6k_for_mtp))
                         return std::nullopt;
                     PhysicalMemoryPlanBuilder base_builder;
                     for (const auto &b : budgets)
@@ -432,7 +436,7 @@ namespace llaminar2
                                     expected_shards > 0 &&
                                     candidate_shadow_req.participants.size() == static_cast<std::size_t>(expected_shards);
                             }
-                            if (all_tiers_automatic && all_terminal_shards_local)
+                            if (all_terminal_shards_local)
                             {
                                 if (auto reserved = try_apply_shadow_pre_reserve(candidate_shadow_req, local_reserved_budgets))
                                 {

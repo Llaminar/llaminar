@@ -378,11 +378,20 @@ namespace llaminar2
                     }
                 }
                 std::optional<MoEOverlayCapacityDraft> draft;
-                const bool allow_q6k_for_draft_diet =
+                const bool wide_cuda_mtp_shadow =
                     retainsMTPGraphCapacity(candidate.config.mtp) &&
-                    resolveEffectiveMTPDraftDiet(candidate.config.mtp_draft_diet).usesQ4ShadowDraftHead();
+                    !candidate_shadow_req.participants.empty() &&
+                    std::all_of(candidate_shadow_req.participants.begin(),
+                                candidate_shadow_req.participants.end(),
+                                [](const LMHeadShadowParticipantCharge &p) {
+                                    return p.resource.device.is_cuda() && p.vocab_local >= 96000;
+                                });
+                const bool allow_q6k_for_mtp =
+                    retainsMTPGraphCapacity(candidate.config.mtp) &&
+                    (resolveEffectiveMTPDraftDiet(candidate.config.mtp_draft_diet).usesQ4ShadowDraftHead() ||
+                     wide_cuda_mtp_shadow);
                 if (lmHeadShadowShouldPreReserveAheadOfOverlayExperts(
-                        candidate_shadow_req, fallback_allocators, allow_q6k_for_draft_diet))
+                        candidate_shadow_req, fallback_allocators, allow_q6k_for_mtp))
                 {
                     PhysicalMemoryPlanBuilder base_builder;
                     for (const auto &b : budgets)
