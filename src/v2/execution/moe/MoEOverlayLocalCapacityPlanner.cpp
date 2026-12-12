@@ -934,9 +934,10 @@ namespace llaminar2
                             const bool native_shard = device.is_gpu() && rank_plan.usesLocalTP() &&
                                 continuation_uses_dense_tp && total_shards > 1 &&
                                 domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded;
-                            if (selectGPUIntermediateShardGraphPath(&overlay_plan, device, native_shard,
-                                    profile.deepseek_v4.has_value(), config.mtp_enabled) ==
-                                GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint)
+                            const auto shard_path = selectGPUIntermediateShardGraphPath(&overlay_plan, device,
+                                native_shard, profile.deepseek_v4.has_value(), config.mtp_enabled);
+                            config.routed_projection_workspace = routedProjectionWorkspaceOwnership(shard_path);
+                            if (shard_path == GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint)
                                 config.routed_expert_compact_buffer_lifetime = RoutedExpertCompactBufferLifetime::NoCompactEndpoint;
                             config.local_gpu_expert_kernel_policy = overlay_plan.local_gpu_expert_kernel_policy;
                             config.gpu_expert_intermediate_tiling = overlay_plan.gpu_expert_intermediate_tiling;

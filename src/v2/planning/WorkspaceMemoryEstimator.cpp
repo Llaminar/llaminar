@@ -1423,7 +1423,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
                 tied_embedding = &tensor;
             continue;
         }
-        if (!isQuantizedMatrixWeight(tensor))
+        if (!WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(tensor, profile, geometry))
             continue;
 
         const bool terminal = isTerminalProjectionWeight(tensor.name);
@@ -1483,11 +1483,8 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
 
     for (const auto& anchor : profile.tensors)
     {
-        if (!WorkspaceMemoryEstimator::ownsProjectionSource(anchor, profile, geometry) ||
-            !isQuantizedMatrixWeight(anchor))
-        {
+        if (!WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(anchor, profile, geometry))
             continue;
-        }
 
         std::vector<int> fused_columns;
         if (anchor.name.ends_with(".attn_qkv.weight"))
@@ -2346,10 +2343,35 @@ bool WorkspaceMemoryEstimator::ownsProjectionSource(const TensorSizeInfo &tensor
     return workspaceOwnsTensorImpl(tensor, profile, geometry);
 }
 
+bool WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(
+    const TensorSizeInfo &tensor, const ModelMemoryProfile &profile,
+    const WorkspaceMemoryGeometry &geometry)
+{
+    return ownsProjectionSource(tensor, profile, geometry) &&
+        workspaceSourceRole(tensor, profile, geometry) != WeightRole::Embedding &&
+        isQuantizedMatrixWeight(tensor) &&
+        (geometry.routed_projection_workspace !=
+            RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard ||
+            !isRoutedExpertWeight(tensor.name));
+}
+
+size_t WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(
+    const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry)
+{
+    LazyWorkspaceSharding schema(profile);
+    return exactCUDAQuantizedGemmWorkspaceBytes(profile, geometry, schema);
+}
+
 size_t WorkspaceMemoryEstimator::estimate(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    const bool native_routed_projection_owner = geometry.routed_projection_workspace ==
+        RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+    if (native_routed_projection_owner &&
+        (!profile.deepseek_v4 || !geometry.device.is_cuda() || geometry.total_shards < 2 ||
+         !geometry.runtime_device_policy_available || geometry.mtp_target_query_rows != 0))
+        throw std::invalid_argument("Native DeepSeek-V4 routed projection quote requires its admitted ordinary CUDA shard");
     if(geometry.source_tensor_index)geometry.source_tensor_index->requireProfile(profile);
     if (geometry.gpu_gdn_retention &&
         (!geometry.device.is_gpu() || geometry.mtp_target_query_rows <= 0))
@@ -2446,8 +2468,10 @@ size_t WorkspaceMemoryEstimator::estimate(
      */
     const size_t exact_quantized_gemm_bytes = std::max(
         cuda_quantized_gemm_bytes, rocm_quantized_gemm_bytes);
+    // A native shard can have an exact empty generic projection family.
+    // Do not reinterpret that declaration as missing device/source geometry.
     const size_t dense_baseline_bytes =
-        exact_quantized_gemm_bytes > 0u
+        exact_quantized_gemm_bytes > 0u || native_routed_projection_owner
             ? 0u
             : legacy_dense_baseline_bytes;
     size_t bytes = std::max(

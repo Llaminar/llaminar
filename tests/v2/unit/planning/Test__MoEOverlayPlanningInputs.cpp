@@ -17,6 +17,7 @@
 #include "execution/moe/MoEOverlayActivationChannelPlan.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "planning/WorkspaceMemoryEstimator.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
 #include "config/OrchestrationConfig.h"
@@ -430,6 +431,43 @@ namespace llaminar2
         plan.routed_tiers.push_back({.name = "host", .domain = cpu.name});
         EXPECT_NE(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false),
                   Path::NativeShardWithoutCompactEndpoint);
+    }
+
+    TEST(MoEOverlayMemoryPlanInputs, GenericRoutedProjectionQuoteFollowsGraphPath)
+    {
+        using Path = GPUIntermediateShardGraphPath;
+        ModelMemoryProfile profile;
+        profile.architecture = "deepseek4";
+        profile.n_layers = 1;
+        const TensorSizeInfo routed{.name = "blk.0.ffn_gate_exps.weight", .quant_type = "Q8_0",
+            .elements = 128u * 128u, .K = 128, .layer_index = 0};
+        const TensorSizeInfo ordinary{.name = "blk.0.ffn_gate_shexp.weight", .quant_type = "Q8_0",
+            .elements = 128u * 128u, .K = 128, .layer_index = 0};
+        auto plan = topology(DeviceType::CUDA);
+        plan.domains.front().routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        const auto check = [&](Path path, bool generic_routed) {
+            SCOPED_TRACE(static_cast<int>(path));
+            WorkspaceMemoryGeometry geometry{.device = DeviceId::cuda(0), .last_layer = 0,
+                .routed_projection_workspace = routedProjectionWorkspaceOwnership(path)};
+            EXPECT_EQ(WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(
+                routed, profile, geometry), generic_routed);
+            EXPECT_TRUE(WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(
+                ordinary, profile, geometry));
+        };
+        check(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false), false);
+        check(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, true), true);
+        check(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), false, true, false), true);
+        check(selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, false, false), true);
+        auto cpu = topology(DeviceType::CPU).domains.front();
+        cpu.name = "mapped-target";
+        cpu.scope = ExecutionDomainScope::NODE_LOCAL;
+        cpu.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        plan.authority_execution = MoEOverlayAuthorityExecutionKind::HostResident;
+        plan.domains.push_back(cpu);
+        plan.routed_tiers.push_back({.name = "host", .domain = cpu.name});
+        const auto mapped = selectGPUIntermediateShardGraphPath(&plan, DeviceId::cuda(0), true, true, false);
+        EXPECT_EQ(mapped, Path::MappedEndpoint);
+        check(mapped, true);
     }
 
     TEST(MoEOverlayMemoryPlanInputs, BackendSymmetryPreservesExactOwnersAndLimits)

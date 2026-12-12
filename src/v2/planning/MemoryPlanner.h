@@ -20,6 +20,7 @@
 #include "backends/NativeOrderingEventBudgetProjection.h"
 #include "backends/CPUExecutionGeometry.h"
 #include "planning/MemoryPlan.h"
+#include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/GraphSnapshotMemoryCapacity.h"
@@ -574,6 +575,10 @@ struct DevicePlanConfig
     /** Exact ownership contract for compact routed-expert activation packets. */
     RoutedExpertCompactBufferLifetime routed_expert_compact_buffer_lifetime =
         RoutedExpertCompactBufferLifetime::PerLayerGraphOwned;
+
+    /** Routed projection arithmetic selected by the original graph decision. */
+    RoutedProjectionWorkspaceOwnership routed_projection_workspace =
+        RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
 
     /** Native graph family whose opaque driver storage must be admitted. */
     CapturedServingGraphMemoryInventory captured_serving_graphs;

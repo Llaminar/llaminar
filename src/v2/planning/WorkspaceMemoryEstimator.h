@@ -14,6 +14,7 @@
 #include "backends/CPUExecutionGeometry.h"
 #include "execution/config/RuntimeConfig.h"
 #include "planning/ModelMemoryProfile.h"
+#include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "kernels/attention/AttentionExecutionPolicy.h"
 #include "kernels/common/QuantizedActivationOperandPrecision.h"
@@ -141,6 +142,8 @@ struct WorkspaceMemoryGeometry
      * ordinary graph geometry when no explicit compact capacity is supplied.
      */
     std::optional<int> compact_routed_expert_token_rows;
+    RoutedProjectionWorkspaceOwnership routed_projection_workspace =
+        RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
     TensorType attention_kv_format = TensorType::FP32; ///< Actual native attention operands.
     attention::AttentionVisibilityPolicy attention_visibility =
         attention::AttentionVisibilityPolicy::General; ///< Model schema's immutable visibility.
@@ -175,6 +178,14 @@ public:
      * @throws std::invalid_argument For an invalid global component scope.
      */
     [[nodiscard]] static bool ownsProjectionSource(const TensorSizeInfo &tensor,
+        const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry);
+
+    /** @return Whether this admitted graph uses generic CUDA quantized projection scratch for this source. */
+    [[nodiscard]] static bool ownsGenericCUDAQuantizedProjectionSource(const TensorSizeInfo &tensor,
+        const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry);
+
+    /** @return The named generic CUDA quantized projection component, before other family owners. */
+    [[nodiscard]] static size_t genericCUDAQuantizedProjectionBytes(
         const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry);
 
     /**

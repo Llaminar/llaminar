@@ -42,6 +42,7 @@
 #include "../../utils/CPUExecutionTestGeometry.h"
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
+#include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #include "execution/compute_stages/stages/LMHeadStage.h"
 #include "tensors/TensorClasses.h"
@@ -3025,6 +3026,81 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProdu
             EXPECT_EQ(WorkspaceMemoryEstimator::estimate(smallerGate, geometry),
                 WorkspaceMemoryEstimator::estimate(smallerGate, withoutCountedScratch) + largestPlane - kSmallGateBytes);
         }
+#endif
+}
+
+/** @test Native routed ownership leaves exact-empty generic scratch and retains a quantized head. */
+TEST(Test__WorkspaceMemoryEstimator, NativeDeepSeekV4ExactEmptyGenericProjectionRetainsOtherOwners)
+{
+#ifdef HAVE_CUDA
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.max_seq_len = 33024;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.expert_feed_forward_length = profile.expert_shared_feed_forward_length = 2048;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    profile.tensors = {{.name = "blk.0.ffn_gate_shexp.weight", .quant_type = "F32",
+        .elements = 4096u * 2048u, .K = 4096, .layer_index = 0}};
+    auto geometry = graphGeometry(DeviceId::cuda(0), 1024, 2);
+    geometry.last_layer = 42;
+    // Decode-only estimator input: the single row is implicit, and no
+    // counted-prefill hardware query is needed. The GEMM contract has
+    // its recorded compute-unit observation from graphGeometry().
+    geometry.resident_graph_rows = 0;
+    geometry.runtime_device_policy_available = true;
+    geometry.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+    using Cache = MoEWorkspaceBuffers::CUDARouterGateCache;
+    const auto cache = debugEnv().gemm.cuda_moe_router_q8 ? Cache::Q8 : Cache::None;
+    const size_t moe = MoEWorkspaceBuffers::cudaMoE(1, 4096, 2048, 256, 6, cache).total_bytes_with_alignment();
+    const size_t floating = cuda::floating_gemm_workspace::projectionRequirements(1, 1024).total_bytes_with_alignment();
+    // A native routed Gate source must not admit either its individual
+    // generic projection or the fused Gate/Up side-stream owner.
+    geometry.apportioned_routed_experts = true;
+    profile.tensors.push_back({.name = "blk.0.ffn_gate_exps.weight", .quant_type = "Q8_0",
+        .elements = 256u * 2048u * 4096u, .K = 4096, .layer_index = 0});
+    const size_t exact_empty = WorkspaceMemoryEstimator::estimate(profile, geometry);
+    EXPECT_EQ(exact_empty, moe + floating);
+
+    const std::vector<int> fused_columns(2 * profile.expert_used_count, profile.expert_feed_forward_length);
+    WorkspaceRequirements fused_prefill;
+    cuda::quantized_gemm_workspace::appendFusedProjectionRequirements(fused_prefill, 4096, fused_columns, 4096);
+    EXPECT_EQ(fused_prefill.total_bytes_with_alignment(), 117440512u);
+    // Quote the real retained width without initializing a CUDA context.
+    auto prefill = geometry;
+    prefill.resident_graph_rows = 4096;
+    EXPECT_EQ(WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill), 0u);
+    prefill.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+    const size_t generic_prefill = WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill);
+    auto generic_decode = geometry;
+    generic_decode.routed_projection_workspace = prefill.routed_projection_workspace;
+    const size_t generic_with_anchor = WorkspaceMemoryEstimator::estimate(profile, generic_decode);
+    profile.tensors.back().name = "blk.0.ffn_up_exps.weight";
+    EXPECT_EQ(generic_prefill, WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill) +
+        fused_prefill.total_bytes_with_alignment());
+    WorkspaceRequirements fused_decode;
+    cuda::quantized_gemm_workspace::appendFusedProjectionRequirements(fused_decode, 1, fused_columns, 4096);
+    EXPECT_GT(fused_decode.total_bytes_with_alignment(), 0u);
+    EXPECT_EQ(generic_with_anchor, WorkspaceMemoryEstimator::estimate(profile, generic_decode) +
+        fused_decode.total_bytes_with_alignment());
+    profile.tensors.pop_back();
+
+    profile.tensors.push_back({.name = "output.weight", .quant_type = "Q8_0",
+        .elements = 4096u * 129280u, .K = 4096, .layer_index = -1});
+    const size_t with_head = WorkspaceMemoryEstimator::estimate(profile, geometry);
+    // Only the generic quantized head was added. It must still be priced,
+    // with an identical quote under the ordinary generic routed policy.
+    EXPECT_GT(with_head, exact_empty);
+    geometry.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+    EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry), with_head);
 #endif
 }
 

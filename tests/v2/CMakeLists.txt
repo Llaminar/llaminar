@@ -32583,6 +32583,12 @@ add_v2_test(V2_Integration_CUDAGroupedImmaDirectoryStorageContract
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Workspace;PhysicalMemoryAuthority;MoE;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAGroupedImmaDirectoryStorageContract)
+add_v2_test(V2_Integration_DeepSeekV4ExactGenericProjectionWorkspace
+    COMMAND $<TARGET_FILE:v2_test_workspace_memory_estimator>
+        --gtest_filter=Test__WorkspaceMemoryEstimator.NativeDeepSeekV4ExactEmptyGenericProjectionRetainsOtherOwners
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Workspace;PhysicalMemoryAuthority;MoE;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ExactGenericProjectionWorkspace)
 add_v2_test(V2_Integration_CPUProjectionPanelWorkspaceAdmission
     COMMAND $<TARGET_FILE:v2_test_workspace_memory_estimator>
         --gtest_filter=Test__WorkspaceMemoryEstimator.CPUProjectionPanelUsesParticipantAndPhysicalStrips:Test__WorkspaceMemoryEstimator.CPUProjectionPanelQuoteCoversNarrowerTeams:Test__WorkspaceMemoryEstimator.CPUDownTransformUsesCanonicalShapeAndSerialNameMerge
@@ -32675,7 +32681,7 @@ add_v2_test(V2_Integration_HostedCompositeFailsFast
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HostedCompositeFailsFast)
 add_v2_test(V2_Integration_DeepSeekV4NativeShardCompactEndpointAdmission
     COMMAND $<TARGET_FILE:v2_test_memory_planner>
-        --gtest_filter=MoEOverlayMemoryPlanInputs.NativeDeepSeekV4ShardOwnsNoCompactEndpoint:Test__MemoryPlanner.NativeShardWithoutCompactEndpointKeepsAllOtherOwners
+        --gtest_filter=MoEOverlayMemoryPlanInputs.NativeDeepSeekV4ShardOwnsNoCompactEndpoint:Test__MemoryPlanner.NativeShardWithoutCompactEndpointKeepsAllOtherOwners:MoEOverlayMemoryPlanInputs.GenericRoutedProjectionQuoteFollowsGraphPath
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;MemoryBudget;DeepSeekV4;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")

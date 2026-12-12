@@ -2498,6 +2498,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .mtp_terminal_logits_collective =
                         terminal_logits_collective,
                     .compact_routed_expert_token_rows = compact_routed_expert_token_rows,
+                    .routed_projection_workspace = cfg.routed_projection_workspace,
                     .attention_kv_format = KVCacheMemoryEstimator::attentionExecutionFormat(cfg.kv_precision),
                     .attention_visibility = cfg.device.is_gpu() &&
                             KVCacheMemoryEstimator::attentionExecutionFormat(cfg.kv_precision) == TensorType::FP16

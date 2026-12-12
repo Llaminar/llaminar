@@ -10,6 +10,7 @@
 #pragma once
 #include "MoEExpertOwnerMap.h"
 #include "MoEExpertShardCohort.h"
+#include "RoutedProjectionWorkspaceOwnership.h"
 #include "collective/ILocalTPContext.h"
 #include "execution/config/RuntimeConfig.h"
 #include <algorithm>
@@ -59,6 +60,15 @@ enum class GPUIntermediateShardGraphPath
     NativeShard,
     NativeShardWithoutCompactEndpoint,
 };
+
+/** @return Generic projection ownership for the exact graph family, not the weight placement. */
+[[nodiscard]] constexpr RoutedProjectionWorkspaceOwnership routedProjectionWorkspaceOwnership(
+    GPUIntermediateShardGraphPath path)
+{
+    return path == GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint
+        ? RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard
+        : RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+}
 
 /** @brief Select the graph path and identify the original topology proven to own no compact endpoint. */
 [[nodiscard]] inline GPUIntermediateShardGraphPath selectGPUIntermediateShardGraphPath(
