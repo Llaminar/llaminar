@@ -1639,8 +1639,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             // Phase 4 Pass 1: Zero-LDS-Act single-pass Scalar-K$ 60 CTAs x 64 lanes = 3,840 cols
             {
                 auto *lds_raw = reinterpret_cast<std::uint8_t *>(shared.prefix);
-                auto *s_fold = reinterpret_cast<float *>(lds_raw);                    // 32,768 B (Pass 1)
-                auto *s_qh_lut = reinterpret_cast<std::uint32_t *>(lds_raw + 54272u); //  1,024 B (persists)
+                auto *s_fold = reinterpret_cast<float *>(lds_raw);                    // 61,440 B (1-bar 15-slot Fold16!)
+                auto *s_qh_lut = reinterpret_cast<std::uint32_t *>(lds_raw + 61440u); //  1,024 B (ends 62,464 B <= 65,536 B)
                 const auto *mixed_sc_T = reinterpret_cast<const float *>(hc_sc.mixed_meta);
                 const bool p1_is_q = (bid < 48);
                 const bool p1_is_k = (!p1_is_q && bid < 56);
@@ -1870,6 +1870,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 const int b1 = __builtin_amdgcn_readfirstlane(((bid + 1) * total_blocks) / kGrid);
                 const int b = b0 + (tid >> 3);
                 const int q = tid & 7;
+                auto *s_fold = reinterpret_cast<float *>(lds_raw);                    // 32,768 B
+                auto *s_qh_lut = reinterpret_cast<std::uint32_t *>(lds_raw + 32768u); //  1,024 B
                 if (b < b1)
                 {
                     const int row = b / 48;
@@ -1885,6 +1887,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     *reinterpret_cast<float4 *>(inv.attn_in_out + el) = gated;
                     quantizeQuad8LaneTransposedExact<8, false>(gated, attn_q8, attn_sc_T, nullptr, bk, row, q);
                 }
+                else if constexpr (WoCB == 8)
+                {
+                    if (wave >= 4 && wave < 8)
+                        initQ6KHighBitLut256(s_qh_lut, tid - 256);
+                }
                 const int active_waves = __builtin_amdgcn_readfirstlane((b1 - b0 + 7) >> 3);
                 gridBarrier1024<true, true>(bar, kGrid, barrier_phase, wave < active_waves);
 
@@ -1892,13 +1899,6 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
                 const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
                 const auto up_wo = fast_cb::hoistUniformPlanes(inv.wo.quantised, static_cast<std::uint32_t>(H));
-                auto *s_fold = reinterpret_cast<float *>(lds_raw);                    // 32,768 B
-                auto *s_qh_lut = reinterpret_cast<std::uint32_t *>(lds_raw + 32768u); //  1,024 B
-                if constexpr (WoCB == 8)
-                {
-                    initQ6KHighBitLut256(s_qh_lut, tid);
-                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-                }
                 scalarKProj64Exact<WoCB, 8, 3>(
                     up_wo, static_cast<std::uint32_t>(H), c0, c1 - c0, live,
                     attn_q8, attn_sc_T, nullptr, s_qh_lut, s_fold,
@@ -1966,7 +1966,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         constexpr int H = 2560;
         constexpr int F = 1536;
         constexpr int kGrid = 60;
-        __shared__ alignas(64) std::uint8_t lds_raw[33792u]; // 32,768 B s_fold + 1,024 B s_qh_lut
+        __shared__ alignas(64) std::uint8_t lds_raw[43264u]; // 42,240 B 15-slot Fold16 + 1,024 B s_qh_lut
 
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
         if (live == 0)
@@ -1984,7 +1984,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
         unsigned barrier_phase = 0u;
 
+        auto *s_fold = reinterpret_cast<float *>(lds_raw);
+        auto *s_qh_lut = reinterpret_cast<std::uint32_t *>(lds_raw + 42240u);
+
         // Phase 1: Vectorized 8-lane DPP sigmoid(fa_gate) * attn + transposed SingleQ8 (`live = 1..16`)
+        //          || parallel WoCB == 8 Q6_K LUT init on idle waves 4..7 (eliminates Phase 2 CTA barrier!)
         {
             const int total_blocks = live * 48; // <= 768 (<= 13 blocks/CTA -> <= 2 waves/CTA)
             const int b0 = __builtin_amdgcn_readfirstlane((bid * total_blocks) / kGrid);
@@ -2006,6 +2010,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 *reinterpret_cast<float4 *>(inv.attn_in_out + el) = gated;
                 quantizeQuad8LaneTransposedExact<16, false>(gated, attn_q8, attn_sc_T, nullptr, bk, row, q);
             }
+            else if constexpr (WoCB == 8)
+            {
+                if (wave >= 4 && wave < 8)
+                    initQ6KHighBitLut256(s_qh_lut, tid - 256);
+            }
             const int active_waves = __builtin_amdgcn_readfirstlane((b1 - b0 + 7) >> 3);
             gridBarrier1024<true, true>(bar, kGrid, barrier_phase, wave < active_waves);
         }
@@ -2015,13 +2024,6 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             const int c0 = __builtin_amdgcn_readfirstlane((bid * H) / kGrid);
             const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * H) / kGrid);
             const auto up_wo = fast_cb::hoistUniformPlanes(inv.wo.quantised, static_cast<std::uint32_t>(H));
-            auto *s_fold = reinterpret_cast<float *>(lds_raw);
-            auto *s_qh_lut = reinterpret_cast<std::uint32_t *>(lds_raw + 32768u);
-            if constexpr (WoCB == 8)
-            {
-                initQ6KHighBitLut256(s_qh_lut, tid);
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-            }
             scalarKProj64Exact<WoCB, 16, 3>(
                 up_wo, static_cast<std::uint32_t>(H), c0, c1 - c0, live,
                 attn_q8, attn_sc_T, nullptr, s_qh_lut, s_fold,
