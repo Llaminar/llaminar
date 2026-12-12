@@ -7,6 +7,58 @@
  */
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedHC.h"
 
+namespace llaminar2::test
+{
+    cudaError_t recordDeepSeekV4HCSerialOracle(deepseek4::HCReadArgs args, cudaStream_t stream);
+}
+
+/** @test Parallel coefficient lanes retain the serial FP32 order at odd hidden widths. */
+TEST_F(DeepSeekV4CUDAKernels, OrderedHCReadReplay)
+{
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    constexpr int rows = 3, hidden = 93;
+    for (const int hc : {1, 2, 3, 4})
+    {
+        SCOPED_TRACE(hc);
+        const int mixWidth = (2 + hc) * hc;
+        DeviceBuffer<float> trunk(rows * hc * hidden), mix(rows * mixWidth), scale(3), base(mixWidth), gain(hidden),
+            destination(rows * hidden), post(rows * hc), comb(rows * hc * hc);
+        upload(mix, randomVector(mix.count, 669, 0.75f));
+        upload(scale, std::vector<float>{0.25f, -0.5f, 0.125f});
+        upload(base, randomVector(base.count, 655, 0.25f));
+        upload(gain, randomVector(gain.count, 664, 1.0f));
+        const HCReadArgs read{.extent = {rows, nullptr}, .hc = hc, .hidden = hidden, .sinkhornIters = 20,
+            .trunk = trunk.data, .mixes = mix.data, .scale = scale.data, .base = base.data, .gain = gain.data,
+            .output = destination.data, .post = post.data, .comb = comb.data};
+        llaminar2::CUDAGraphCapture candidate(stream_, ordinal), reference(stream_, ordinal);
+        ASSERT_TRUE(candidate.beginCapture());
+        gpu_->hcRead(read, stream_);
+        ASSERT_TRUE(candidate.endCapture());
+        ASSERT_TRUE(reference.beginCapture());
+        CUDA_OK(llaminar2::test::recordDeepSeekV4HCSerialOracle(read, stream_));
+        ASSERT_TRUE(reference.endCapture());
+        ASSERT_TRUE(candidate.instantiate() && reference.instantiate());
+        const std::array observed{&destination, &post, &comb};
+        const auto replay = [&](auto &graph) {
+            for (auto *bank : observed) upload(*bank, std::vector<float>(bank->count, -17033.f));
+            EXPECT_TRUE(graph.launch());
+            std::vector<std::vector<float>> outputs;
+            for (auto *bank : observed) outputs.push_back(download(*bank));
+            return outputs;
+        };
+        for (const int seed : {442, 447, 442})
+        {
+            upload(trunk, randomVector(trunk.count, seed, 0.625f));
+            const auto expected = replay(reference);
+            const auto actual = replay(candidate);
+            for (std::size_t i = 0; i < observed.size(); ++i)
+                EXPECT_EQ(std::memcmp(actual[i].data(), expected[i].data(), actual[i].size() * sizeof(float)), 0)
+                    << "HC read bank " << i;
+        }
+    }
+}
+
 /** @test Full, partial, empty and repeated HC rows preserve original bytes and inactive tails. */
 TEST_F(DeepSeekV4CUDAKernels, CountedHCReplay)
 {

@@ -1168,7 +1168,11 @@ if(HAVE_CUDA)
         integration/kernels/deepseek4/DeepSeekV4PrefillFloatingTileReplay.cu
         integration/kernels/deepseek4/DeepSeekV4PrefillInlinePostReplay.cu
         integration/kernels/deepseek4/DeepSeekV4PrefillIndexQueryReplay.cu
-        integration/kernels/deepseek4/DeepSeekV4PrefillRouteFoldReplay.cu)
+        integration/kernels/deepseek4/DeepSeekV4PrefillRouteFoldReplay.cu
+        integration/kernels/deepseek4/DeepSeekV4HCSerialOracle.cu)
+    # Compare device bytes using the production CUDA arithmetic mode, not host libm.
+    set_source_files_properties(integration/kernels/deepseek4/DeepSeekV4HCSerialOracle.cu
+        PROPERTIES COMPILE_OPTIONS "--use_fast_math;--ftz=true;--prec-div=false;--prec-sqrt=false")
     target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
     target_compile_definitions(v2_test_deepseek4_cuda_kernels PRIVATE
         LLAMINAR_HEADMIX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/integration/kernels/deepseek4/data")
@@ -1463,7 +1467,7 @@ if(HAVE_CUDA)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PackedPrefillRoutedMXFP4ShapeReplay)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedHCReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-            --gtest_filter=DeepSeekV4CUDAKernels.CountedHCReplay
+            --gtest_filter=DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.OrderedHCReadReplay
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 90)
