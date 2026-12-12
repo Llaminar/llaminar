@@ -33,6 +33,19 @@ inline constexpr unsigned kRows = 16; ///< M dimension of the IMMA.
 inline constexpr unsigned kKeysPerWarp = 8; ///< N dimension of the IMMA.
 inline constexpr unsigned kCachedBlocks = 4; ///< Common shape preloads all 128 key channels.
 
+/** @brief CTA-local radix storage; its lease starts after the grid score publication. */
+struct alignas(16) RadixBank
+{
+    unsigned histogram[256], prefix, prefixMask, remaining;
+    int aboveBefore[kMaxThreads], tiesBefore[kMaxThreads];
+};
+
+/** @brief Rebind the aligned staging storage after all score producers have joined. */
+__device__ __forceinline__ RadixBank &radixBank(std::uint8_t *scoreShared)
+{
+    return *reinterpret_cast<RadixBank *>(scoreShared);
+}
+
 /** @brief Pitches recoverable from the original index shape without extending capture arguments. */
 struct ScratchPitches
 {
@@ -58,10 +71,17 @@ struct TileLayout
         return sizeof(std::uint32_t) * (std::size_t(rows) * (queryRowWords + pitch.basisRowWords + pitch.weightRowWords) +
             std::size_t(keys()) * (pitch.keyWords + format.scaleCount()));
     }
+    /** @brief Score staging and radix selection are serial users of this CTA bank. */
+    [[nodiscard]] constexpr std::size_t sharedBytes(unsigned heads, PackedIndexerKeyFormat format) const
+    {
+        const auto scoring = bytes(heads, format);
+        return scoring > sizeof(RadixBank) ? scoring : sizeof(RadixBank);
+    }
 };
 static_assert(sizeof(TileLayout) == 3 * sizeof(unsigned));
 inline constexpr TileLayout kReleaseTile{16, 16, 2308};
-static_assert(kReleaseTile.bytes(64, PackedIndexerKeyFormat{128}) == 188992);
+static_assert(kReleaseTile.sharedBytes(64, PackedIndexerKeyFormat{128}) == 188992);
+static_assert(TileLayout{1, 1, 32}.sharedBytes(1, PackedIndexerKeyFormat{32}) == sizeof(RadixBank));
 
 /** @brief One shape-independent scorer, with the largest exact resident tile. */
 inline TileLayout quote(const IndexerTopKArgs &args, std::size_t limit, unsigned threads)
@@ -77,7 +97,7 @@ inline TileLayout quote(const IndexerTopKArgs &args, std::size_t limit, unsigned
         for (unsigned warps = threads / 32u; warps; warps /= 2u)
         {
             const TileLayout tile{rows, warps, static_cast<unsigned>((heads * (dim + pad) + 16u) / 4u)};
-            if (tile.bytes(static_cast<unsigned>(heads), args.format) <= limit) return tile;
+            if (tile.sharedBytes(static_cast<unsigned>(heads), args.format) <= limit) return tile;
         }
     throw std::invalid_argument("DeepSeek-V4 rows-major scorer cannot admit one row and one key warp");
 }
@@ -103,12 +123,8 @@ __device__ __forceinline__ int visibleKeys(const IndexerTopKArgs &a, unsigned po
 
 /** @brief Original ascending shortlist and smallest-ID ties at the admitted CTA width. */
 __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
-    int visible, bool skipAllFitScores, unsigned scorePitch)
+    int visible, bool skipAllFitScores, unsigned scorePitch, RadixBank &bank)
 {
-    __shared__ __align__(16) struct {
-        unsigned histogram[256], prefix, prefixMask, remaining;
-        int aboveBefore[kMaxThreads], tiesBefore[kMaxThreads];
-    } bank;
     const auto threads = static_cast<int>(blockDim.x);
     const int keep = min(a.topK, visible);
     std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;

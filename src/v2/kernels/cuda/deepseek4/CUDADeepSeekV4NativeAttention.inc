@@ -114,13 +114,14 @@ namespace
             // No score has a reader before the whole pass is complete. An
             // all-fit pass needs neither score writes nor this dependency.
             if (span.rows) grid.sync();
+            auto &radix = counted_indexer::radixBank(scoreShared);
             for (auto k = blockIdx.x; k < count; k += gridDim.x)
             {
                 const auto address = counted_indexer::scoreRowsForGroup(base, k, 1u).at(0u);
                 const auto visible = min((start + address.query + 1u) / s.work.interval,
                     static_cast<unsigned>(s.indexer.poolRows));
                 counted_indexer::publishShortlistRow(s.indexer, static_cast<int>(address.query),
-                    static_cast<int>(address.score), static_cast<int>(visible), true, pass.pitch);
+                    static_cast<int>(address.score), static_cast<int>(visible), true, pass.pitch, radix);
                 __syncthreads();
             }
             base += count;
@@ -419,7 +420,7 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             if (admittedThreads != 256u && admittedThreads != counted_indexer::kMaxThreads)
                 throw std::invalid_argument("DeepSeek-V4 counted indexer has an unexpected loaded CTA bound");
             p.indexed->tile = counted_indexer::quote(i, limit - attr.sharedSizeBytes, admittedThreads);
-            const auto bytes = p.indexed->tile.bytes(static_cast<unsigned>(i.heads), i.format);
+            const auto bytes = p.indexed->tile.sharedBytes(static_cast<unsigned>(i.heads), i.format);
             p.cooperative.emplace(Native::prepare(device, entry, p.indexed->tile.threads(), bytes, generation,
                 NativeResidentLaunchPolicy::Cooperative, reserve));
         }
