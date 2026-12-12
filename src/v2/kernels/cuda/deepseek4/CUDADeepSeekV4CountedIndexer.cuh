@@ -14,6 +14,7 @@
 #pragma once
 
 #include "CountedIndexerScoreLayout.h"
+#include "CUDADeepSeekV4IndexerRadix.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -35,17 +36,6 @@ inline constexpr unsigned kRows = 16; ///< M dimension of the IMMA.
 inline constexpr unsigned kKeysPerWarp = 8; ///< N dimension of the IMMA.
 
 /** @brief CTA-local radix storage; its lease starts after the grid score publication. */
-struct alignas(16) RadixBank
-{
-    unsigned histogram[256], prefix, prefixMask, remaining;
-    int aboveBefore[kMaxThreads], tiesBefore[kMaxThreads];
-};
-
-/** @brief Rebind the aligned staging storage after all score producers have joined. */
-__device__ __forceinline__ RadixBank &radixBank(std::uint8_t *scoreShared)
-{
-    return *reinterpret_cast<RadixBank *>(scoreShared);
-}
 
 /** @brief Pitches recoverable from the original index shape without extending capture arguments. */
 struct ScratchPitches
@@ -116,106 +106,6 @@ __device__ __forceinline__ ScoreRows scoreRowsForGroup(unsigned passBase, unsign
     unsigned count)
 {
     return {passBase + firstWithinPass, firstWithinPass, count};
-}
-
-__device__ __forceinline__ int visibleKeys(const IndexerTopKArgs &a, unsigned position)
-{
-    return min(static_cast<int>((position + 1u) / static_cast<unsigned>(a.ratio)), a.poolRows);
-}
-
-/** @brief Original ascending shortlist and smallest-ID ties at the admitted CTA width.
- * FixedWidth folds the scan stride and tile division only; the reduction order is unchanged.
- */
-template<unsigned FixedWidth = 0>
-__device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
-    int visible, bool skipAllFitScores, unsigned scorePitch, RadixBank &bank)
-{
-    static_assert(FixedWidth == 0 || FixedWidth == kMaxThreads);
-    const unsigned width = FixedWidth ? FixedWidth : blockDim.x;
-    const auto threads = static_cast<int>(width);
-    const int keep = min(a.topK, visible);
-    std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;
-    if (skipAllFitScores && visible <= a.topK)
-    {
-        for (auto k = static_cast<int>(threadIdx.x); k < a.topK; k += threads) out[k] = k < keep ? k : -1;
-        return;
-    }
-    const float *scores = a.scores + static_cast<std::size_t>(passRow) * scorePitch;
-    auto &histogram = bank.histogram;
-    auto &prefix = bank.prefix;
-    auto &prefixMask = bank.prefixMask;
-    auto &remaining = bank.remaining;
-    if (threadIdx.x == 0) { prefix = 0; prefixMask = 0; remaining = static_cast<unsigned>(keep); }
-    __syncthreads();
-    for (int shift = 24; shift >= 0 && keep > 0; shift -= 8)
-    {
-        for (auto digit = threadIdx.x; digit < 256u; digit += width) histogram[digit] = 0;
-        __syncthreads();
-        for (int b = threadIdx.x; b < visible; b += threads)
-        {
-            const unsigned key = original::orderedKey(scores[b]);
-            if ((key & prefixMask) == prefix) atomicAdd(&histogram[(key >> shift) & 0xFFu], 1u);
-        }
-        __syncthreads();
-        if (threadIdx.x == 0)
-        {
-            unsigned need = remaining;
-            int digit = 255;
-            for (; digit > 0; --digit)
-            {
-                if (histogram[digit] >= need) break;
-                need -= histogram[digit];
-            }
-            prefix |= static_cast<unsigned>(digit) << shift;
-            prefixMask |= 0xFFu << shift;
-            remaining = need;
-        }
-        __syncthreads();
-    }
-    auto &aboveBefore = bank.aboveBefore;
-    auto &tiesBefore = bank.tiesBefore;
-    if (keep > 0)
-    {
-        const auto span = 1u + (static_cast<unsigned>(visible) - 1u) / width;
-        const int begin = static_cast<int>(min(static_cast<unsigned>(visible), threadIdx.x * span));
-        const int end = begin + min(visible - begin, static_cast<int>(span));
-        int above = 0, ties = 0;
-        for (int b = begin; b < end; ++b)
-        {
-            const unsigned key = original::orderedKey(scores[b]);
-            above += key > prefix;
-            ties += key == prefix;
-        }
-        aboveBefore[threadIdx.x] = above;
-        tiesBefore[threadIdx.x] = ties;
-        __syncthreads();
-        if (threadIdx.x == 0)
-        {
-            int aboveSum = 0, tieSum = 0;
-            for (unsigned t = 0; t < width; ++t)
-            {
-                const int nextAbove = aboveSum + aboveBefore[t], nextTies = tieSum + tiesBefore[t];
-                aboveBefore[t] = aboveSum;
-                tiesBefore[t] = tieSum;
-                aboveSum = nextAbove;
-                tieSum = nextTies;
-            }
-        }
-        __syncthreads();
-        int tie = tiesBefore[threadIdx.x];
-        int at = aboveBefore[threadIdx.x] + min(tie, static_cast<int>(remaining));
-        for (int b = begin; b < end; ++b)
-        {
-            const unsigned key = original::orderedKey(scores[b]);
-            if (key > prefix)
-                out[at++] = b;
-            else if (key == prefix && tie++ < static_cast<int>(remaining))
-                out[at++] = b;
-        }
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < a.topK; i += threads)
-        if (i >= keep) out[i] = -1;
 }
 
 /** @brief Stage only live query rows, keeping exact int8 values and FP32 K32 scales. */

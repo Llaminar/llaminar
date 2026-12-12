@@ -67,6 +67,8 @@
 #error "Compile DeepSeek-V4 GPU primitives through a native backend translation unit"
 #endif
 
+#include "DeepSeekV4IndexerOrderedKey.cuh"
+
 namespace llaminar2::deepseek4
 {
 namespace DSV4_BACKEND_NAMESPACE
@@ -442,14 +444,6 @@ __global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a
 }
 
 /** @brief Order-preserving map of a float to an unsigned key (larger float -> larger key). */
-__device__ inline unsigned orderedKey(float value)
-{
-    // Bit-level zero test (an FTZ compare would also map subnormals to zero);
-    // -0 ties +0, as in the CPU comparator.
-    const unsigned raw = __float_as_uint(value);
-    const unsigned bits = (raw & 0x7FFFFFFFu) == 0 ? 0u : raw;
-    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
-}
 
 /** @brief One CTA's radix and stable rank work at the selected-row frontier. */
 struct IndexerShortlistScratch
