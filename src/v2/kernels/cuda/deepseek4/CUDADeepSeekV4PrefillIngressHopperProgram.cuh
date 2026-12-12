@@ -361,7 +361,22 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
     else if (usesBF16(a.query)) roundQueryWave();
     projectWave<Member>(a.query,maps.a[2],maps.query,rows,ring,ready,a.bank,grid,tables);
     grid.sync();
-    finishIngressQueryHeads(a,rows,head);
+    if constexpr (Member == IngressMember::HopperBF16)
+    {
+        // This geometry owns exactly sixteen source words per warp lane.
+        if (a.queryOwner == QueryFinishOwner::CountedWarp && a.queryFinish.headDim == 512 &&
+            a.queryFinish.rope.ropeDim == 64)
+        {
+            constexpr auto warps = counted_query::kWarpsPerCTA;
+            const auto first = blockIdx.x * warps + threadIdx.x / 32u;
+            for (auto task = first; task < rows * static_cast<unsigned>(a.queryFinish.heads);
+                task += gridDim.x * warps)
+                counted_query::publishHead512Rotary64(a.queryFinish, task);
+            counted_index_query::publish(a.indexFinish, rows * static_cast<unsigned>(a.indexFinish.heads));
+        }
+        else finishIngressQueryHeads(a, rows, head);
+    }
+    else finishIngressQueryHeads(a, rows, head);
     auto *compact=reinterpret_cast<cuda_detail::CompressorIntervalScratch *>(alignedStorage);
     commitPrefillCompactState<true>(a.compressedAttention,rows,grid,compact);
     commitPrefillCompactState<true>(a.compressedIndexer,rows,grid,compact);
