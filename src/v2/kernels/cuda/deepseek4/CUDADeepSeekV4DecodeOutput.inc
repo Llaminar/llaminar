@@ -77,8 +77,45 @@ namespace
                 __syncthreads(); // This CTA can now reuse its raw scratch for the first projection.
             }
         }
-        for (auto tile = blockIdx.x; tile < args.groupsTiles; tile += gridDim.x)
-            executeGroupedProjectionTile(args.a, static_cast<int>(tile), 0, 1, scratch.grouped);
+        if constexpr (WriteHC)
+        {
+            for (auto tile = blockIdx.x; tile < args.groupsTiles; tile += gridDim.x)
+                executeGroupedProjectionTile(args.a, static_cast<int>(tile), 0, 1, scratch.grouped);
+        }
+        else
+        {
+            // Fixed M=1: read the live input directly instead of staging every
+            // K slice. Preserve each original lane's FMA chain and XOR fold.
+            const auto &a = args.a;
+            constexpr unsigned warps = kThreads / 32u;
+            const unsigned lane = threadIdx.x % 32u;
+            for (auto col = blockIdx.x * warps + threadIdx.x / 32u;
+                 col < static_cast<unsigned>(a.groups * a.rank); col += gridDim.x * warps)
+            {
+                const auto *x = a.input + static_cast<std::size_t>(col / a.rank) * a.groupWidth;
+                const auto base = static_cast<std::size_t>(col) * a.groupWidth;
+                float acc = 0.0f;
+                for (auto k = lane; k < static_cast<unsigned>(a.groupWidth); k += 32u)
+                {
+                    if (a.format == WeightFormat::Q8_0)
+                    {
+                        const auto *b = static_cast<const std::uint8_t *>(a.weight) +
+                            ((base + k) / 32u) * math::kQ8BlockBytes;
+                        const float d = math::halfToFloat(static_cast<std::uint16_t>(b[0] | (b[1] << 8)));
+                        acc = fmaf(d, static_cast<float>(static_cast<std::int8_t>(b[2 + lane])) * x[k], acc);
+                    }
+                    else
+                    {
+                        const float w = a.format == WeightFormat::BF16
+                            ? math::bf16ToFloat(static_cast<const std::uint16_t *>(a.weight)[base + k])
+                            : static_cast<const float *>(a.weight)[base + k];
+                        acc = fmaf(w, x[k], acc);
+                    }
+                }
+                const float sum = cuda_detail::warpSum(acc);
+                if (lane == 0u) a.output[col] = sum;
+            }
+        }
         // Every low-rank stripe is complete before any K32 packet, or any
         // floating native reader, consumes the original FP32 intermediate.
         grid.sync();
