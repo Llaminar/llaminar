@@ -696,13 +696,20 @@ std::string QwenGraphBase::addDeepSeekV4BlockWrite(ComputeGraph &graph, DeepSeek
 }
 
 std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase *hidden,
-    TensorBase *normalized_out, const std::string &dependency, int rows, DeviceId device, BufferId input_buffer_id)
+    TensorBase *normalized_out, const std::string &dependency, int rows, DeviceId device,
+    BufferId input_buffer_id, TerminalTrunkRows trunk_rows)
 {
     if (forward_input_construction_) applyForwardGraphConstructionIntent(graph, *forward_input_construction_);
     const auto &model = *config_.deepseek_v4;
     const auto &head = weight_bindings_.deepseek_v4_head;
     auto &buffers = buffers_.layer_buffers;
-    const auto stageRows = modelExtensionRows(rows, device);
+    // A selected terminal trunk is already a complete one-row operand.
+    // Do not bind the enclosing prefill bucket's length to its HC reader.
+    const bool compactTerminal = trunk_rows == TerminalTrunkRows::SelectedRow;
+    if (compactTerminal && rows != 1)
+        throw std::invalid_argument("DeepSeek-V4 compact terminal HC requires exactly one row");
+    const auto stageRows = compactTerminal ? Qwen4ExpStageRows{1, std::nullopt}
+                                           : modelExtensionRows(rows, device);
     const auto work = deepSeekV4HCWork(config_, device, stageRows);
     using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
     const auto live = work == Work::NativeCounted ? prefillCollectiveRows(device, rows) : std::nullopt;
@@ -730,7 +737,7 @@ std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase
         .base = dsv4Gain(head.base, "head base"),
         .gain = dsv4Gain(modelFinalNormBinding(), "output norm"),
         .mixed = std::nullopt,
-        .output = {*normalized_out, BufferId::NORMALIZED},
+        .output = {*normalized_out, compactTerminal ? BufferId::LM_HEAD_INPUT_ROW : BufferId::NORMALIZED},
         .post = std::nullopt,
         .comb = std::nullopt,
     };

@@ -1357,9 +1357,11 @@ namespace llaminar2
         /** @brief DeepSeek-V4 Sinkhorn trunk write consuming its paired read. */
         std::string addDeepSeekV4BlockWrite(ComputeGraph &graph, DeepSeekV4BlockRead &&read,
             ActivationBuffers &buffers, const std::string &dependency);
+        enum class TerminalTrunkRows { ForwardRows, SelectedRow };
         /** @brief DeepSeek-V4 terminal head read (pre mix + output RMSNorm) published as final_norm. */
         std::string addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase *hidden, TensorBase *normalized_out,
-            const std::string &dependency, int rows, DeviceId device, BufferId input_buffer_id);
+            const std::string &dependency, int rows, DeviceId device, BufferId input_buffer_id,
+            TerminalTrunkRows trunk_rows = TerminalTrunkRows::ForwardRows);
         /** @brief Hyper-connection mix projection of the flattened trunk into DSV4_HC_MIXES. */
         std::string addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::string &node, const WeightBinding *fn,
             TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device, std::optional<DeviceRowRange> liveRows,

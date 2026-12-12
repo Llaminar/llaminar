@@ -40,6 +40,21 @@ namespace llaminar2
 {
 struct GraphConfig;
 struct GraphResolverConfig;
+
+/** @brief Terminal selection borrows one FP32 trunk row from the Q root.
+ * All attention Q readers retire before the final trunk producer. The terminal
+ * selector follows that producer, so no additional allocation or live overlap
+ * is introduced. Capacity is checked against the root at graph construction.
+ */
+struct DeepSeekV4TerminalTrunkBorrow
+{
+    static constexpr BufferId owner = BufferId::DSV4_Q;
+    [[nodiscard]] static constexpr size_t words(size_t hc, size_t hidden) noexcept { return hc * hidden; }
+    [[nodiscard]] static constexpr bool fits(size_t trunk_words, size_t q_rows, size_t q_columns) noexcept
+    {
+        return trunk_words && q_columns && 1 + (trunk_words - 1) / q_columns <= q_rows;
+    }
+};
 struct DeepSeekV4AttentionShard;
 class DeepSeekV4Config;
 

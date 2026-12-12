@@ -187,6 +187,27 @@ namespace
     }
 }
 
+TEST(Test__HiddenStateRowSelectStage, BorrowedWordPrefixCopiesOnlySelectedRow)
+{
+    auto hidden = makeHiddenStates(3, 8);
+    FP32Tensor scratch({3, 4}, DeviceId::cpu());
+    std::fill_n(scratch.mutable_data(), 12, -1.0f);
+    HiddenStateRowSelectStage::Params params;
+    params.device_id = DeviceId::cpu();
+    params.input = hidden.get();
+    params.output = &scratch;
+    params.seq_len = 3;
+    params.d_model = 8;
+    params.selected_row_idx = 1;
+    params.input_buffer_id = BufferId::HIDDEN_STATE;
+    params.output_buffer_id = BufferId::Q_PROJ;
+    params.output_layout = HiddenStateRowSelectStage::Params::OutputLayout::BorrowedWordPrefix;
+    HiddenStateRowSelectStage stage(params);
+    ASSERT_TRUE(stage.execute(nullptr));
+    EXPECT_TRUE(std::equal(scratch.data(), scratch.data() + 8, hidden->data() + 8));
+    EXPECT_TRUE(std::all_of(scratch.data() + 8, scratch.data() + 12, [](float x) { return x == -1; }));
+}
+
 TEST(Test__HiddenStateRowSelectStage, CPUReplayParamsChangeSelectedRow)
 {
     const int bucket_seq_len = 6;

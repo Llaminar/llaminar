@@ -194,10 +194,17 @@ namespace llaminar2
             return false;
         }
 
+        const auto width = static_cast<size_t>(params_.d_model);
+        const auto output_columns = resolved_output->cols();
+        const bool borrowed = params_.output_layout == Params::OutputLayout::BorrowedWordPrefix;
+        if (borrowed && (!params_.output_buffer_id || params_.output_buffer_id == params_.input_buffer_id || resolved_output == resolved_input))
+            return false;
+        const auto required_output_rows = borrowed && output_columns
+            ? 1 + (width - 1) / output_columns : size_t{1};
         if (resolved_input->rows() < static_cast<size_t>(params_.seq_len) ||
-            resolved_input->cols() < static_cast<size_t>(params_.d_model) ||
-            resolved_output->rows() < 1 ||
-            resolved_output->cols() < static_cast<size_t>(params_.d_model))
+            resolved_input->cols() < width || !output_columns ||
+            resolved_output->rows() < required_output_rows ||
+            (!borrowed && output_columns < width))
         {
             LOG_ERROR("[HiddenStateRowSelectStage] Tensor shapes do not cover requested row select: input="
                       << resolved_input->rows() << "x" << resolved_input->cols()

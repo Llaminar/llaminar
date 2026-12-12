@@ -108,6 +108,8 @@ namespace llaminar2
 
             std::optional<BufferId> input_buffer_id;  ///< Arena input binding, usually NORMALIZED.
             std::optional<BufferId> output_buffer_id; ///< Arena output binding, usually LM_HEAD_INPUT_ROW.
+            enum class OutputLayout { ModelWidthRow, BorrowedWordPrefix };
+            OutputLayout output_layout = OutputLayout::ModelWidthRow; ///< A borrowed prefix uses total owner capacity, not its logical stride.
             std::string workspace_buffer_name;        ///< Optional stable selected-row scalar buffer name.
         };
 

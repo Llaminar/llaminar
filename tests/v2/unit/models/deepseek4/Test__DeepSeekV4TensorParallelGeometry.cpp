@@ -84,6 +84,22 @@ void expectTiling(const std::vector<DeepSeekV4Interval> &intervals, std::size_t 
 }
 } // namespace
 
+TEST(DeepSeekV4TensorParallelGeometry, TerminalTrunkBorrowFitsEachReleaseTP2QueryRoot)
+{
+    // The served and public Flash Vision Exp files have the same trunk and Q
+    // geometry; the source weight encoding does not change the FP32 root.
+    const auto model = releaseGeometry();
+    const auto tp = DeepSeekV4TensorParallelGeometry::partition(model, 2);
+    using Borrow = DeepSeekV4TerminalTrunkBorrow;
+    EXPECT_EQ(Borrow::owner, BufferId::DSV4_Q);
+    const auto words = Borrow::words(4, 4096);
+    for (const size_t rows : {64u, 2560u, 4096u})
+        for (int rank = 0; rank < tp.participants(); ++rank)
+            EXPECT_TRUE(Borrow::fits(words, rows, tp.shard(rank).head_count * model.head_dim));
+    EXPECT_FALSE(Borrow::fits(words, 1, words - 1));
+    EXPECT_FALSE(Borrow::fits(words, 64, 0));
+}
+
 TEST(DeepSeekV4TensorParallelGeometry, PartitionIsGroupAlignedForEveryAdmissibleWidth)
 {
     for (const auto &model : {releaseGeometry(), narrowGeometry()})
