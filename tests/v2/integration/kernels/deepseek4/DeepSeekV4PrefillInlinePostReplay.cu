@@ -11,7 +11,8 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PostAttentionRouting.cuh"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillInlineDense.cuh"
 #define DSV4_CUDA 1
-#include "kernels/deepseek4/GPUDeepSeekV4Kernels.cuh"
+// Include the shared-expert leaf without instantiating the unrelated
+// standalone kernel catalogue in this replay translation unit.
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillSharedExpert.cuh"
 
 namespace llaminar2::test
