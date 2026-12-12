@@ -2869,60 +2869,80 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
         }
 
-        // Phase 6b: 2-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (0B extra PMA BOM!)
+        // Phase 6b: 1-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (ZERO CTA barrier, ZERO LDS!)
+        //           || parallel OutCB==8 Q6_K LUT init on idle waves 4..7 (eliminates Phase 7 CTA barrier!)
         const std::size_t m_cap = static_cast<std::size_t>(cap);
         auto *raw_scratch = static_cast<std::uint8_t *>(inv.scratch);
         auto *gdn_out_q8 = reinterpret_cast<std::int8_t *>(raw_scratch + tail_off);
         auto *gdn_out_sc = reinterpret_cast<float *>(
             raw_scratch + tail_off + align64(m_cap * static_cast<std::size_t>(Nz) * sizeof(std::int8_t)));
         auto *gdn_out_sm = gdn_out_sc + 48u * 8u;
+        auto *s_out_lut = reinterpret_cast<std::uint32_t *>(reinterpret_cast<std::uint8_t *>(shared.prefix) + 32768u);
         {
-            const int total_heads = live * Nv;
-            const int hslot = wave & 1;   // 0 -> bid, 1 -> 60 + bid (total_heads <= 96 <= 120)
-            const int half = wave >> 1;   // 0 -> elems 0..63, 1 -> elems 64..127
-            const int task = hslot * kGrid + bid;
-            const bool norm_wrote = (wave < 4) && (task < total_heads);
-            const int elem_l = (half << 6) | lane;
-            std::size_t head_off = 0u;
-            int norm_row = 0, norm_h = 0;
-            float v_val = 0.0f, g_raw = 0.0f, gv = 0.0f;
+            const int total_heads = live * Nv; // <= 96 <= 120 (2 * 60)
+            const int task = wave * kGrid + bid;
+            const bool norm_wrote = (wave < 2) && (task < total_heads);
             if (norm_wrote)
             {
-                norm_row = task / Nv;
-                norm_h = task - norm_row * Nv;
-                head_off = static_cast<std::size_t>(norm_row) * static_cast<std::size_t>(Nz) +
-                           static_cast<std::size_t>(norm_h) * 128u;
-                v_val = __uint_as_float(fast_cb::loadG32<false>(inv.attn_output + head_off + static_cast<std::size_t>(elem_l)));
-                gv = __uint_as_float(fast_cb::loadG32<false>(inv.z_out + head_off + static_cast<std::size_t>(elem_l)));
-                g_raw = __uint_as_float(fast_cb::loadG32<false>(inv.ssm_norm_gamma + elem_l));
-                float sq = device_fp32_contract::multiply(v_val, v_val);
-                sq = device_fp32_contract::add(sq, __shfl_xor(sq, 32));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<16>(sq));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<8>(sq));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<4>(sq));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<2>(sq));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<1>(sq));
-                if (lane == 0)
-                    shared.norm.sg_sq[hslot][half] = sq;
-            }
-            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-            if (norm_wrote)
-            {
-                const float total = shared.norm.sg_sq[hslot][0] + shared.norm.sg_sq[hslot][1];
+                const int norm_row = task / Nv;
+                const int norm_h = task - norm_row * Nv;
+                const std::size_t head_off = static_cast<std::size_t>(norm_row) * static_cast<std::size_t>(Nz) +
+                                             static_cast<std::size_t>(norm_h) * 128u;
+                const float v0 = __uint_as_float(fast_cb::loadG32<false>(inv.attn_output + head_off + static_cast<std::size_t>(lane)));
+                const float v1 = __uint_as_float(fast_cb::loadG32<false>(inv.attn_output + head_off + static_cast<std::size_t>(lane + 64)));
+                const float gv0 = __uint_as_float(fast_cb::loadG32<false>(inv.z_out + head_off + static_cast<std::size_t>(lane)));
+                const float gv1 = __uint_as_float(fast_cb::loadG32<false>(inv.z_out + head_off + static_cast<std::size_t>(lane + 64)));
+                const float gr0 = __uint_as_float(fast_cb::loadG32<false>(inv.ssm_norm_gamma + lane));
+                const float gr1 = __uint_as_float(fast_cb::loadG32<false>(inv.ssm_norm_gamma + lane + 64));
+                float sq0 = device_fp32_contract::multiply(v0, v0);
+                float sq1 = device_fp32_contract::multiply(v1, v1);
+                sq0 = device_fp32_contract::add(sq0, __shfl_xor(sq0, 32));
+                sq1 = device_fp32_contract::add(sq1, __shfl_xor(sq1, 32));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<16>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<16>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<8>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<8>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<4>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<4>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<2>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<2>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<1>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<1>(sq1));
+                const float total = sq0 + sq1;
                 const float inv_rms = rsqrtf(device_fp32_contract::add(total * (1.0f / 128.0f), inv.ssm_norm_eps));
-                const float g_eff = inv.ssm_norm_subtract_one ? (1.0f + g_raw) : g_raw;
-                float ga = gv;
+                const float ge0 = inv.ssm_norm_subtract_one ? (1.0f + gr0) : gr0;
+                const float ge1 = inv.ssm_norm_subtract_one ? (1.0f + gr1) : gr1;
+                float ga0 = gv0, ga1 = gv1;
                 if (inv.ssm_norm_activation != GatedNormActivation::Identity)
                 {
-                    const float num = (inv.ssm_norm_activation == GatedNormActivation::SiLU) ? gv : 1.0f;
-                    ga = num / (1.0f + expf(-gv));
+                    const float n0 = (inv.ssm_norm_activation == GatedNormActivation::SiLU) ? gv0 : 1.0f;
+                    const float n1 = (inv.ssm_norm_activation == GatedNormActivation::SiLU) ? gv1 : 1.0f;
+                    ga0 = n0 / (1.0f + expf(-gv0));
+                    ga1 = n1 / (1.0f + expf(-gv1));
                 }
-                const float out_v = ((v_val * inv_rms) * g_eff) * ga;
-                const std::size_t eoff = head_off + static_cast<std::size_t>(elem_l);
-                inv.attn_output[eoff] = out_v;
-                const int bk = (norm_h << 2) + (elem_l >> 5);
+                const float out0 = ((v0 * inv_rms) * ge0) * ga0;
+                const float out1 = ((v1 * inv_rms) * ge1) * ga1;
+                inv.attn_output[head_off + static_cast<std::size_t>(lane)] = out0;
+                inv.attn_output[head_off + static_cast<std::size_t>(lane + 64)] = out1;
+                const int bk0 = (norm_h << 2) + (lane >> 5);
                 quantizeBlock32TransposedExact<8, OutCB == 7>(
-                    out_v, gdn_out_q8, gdn_out_sc, gdn_out_sm, bk, norm_row, lane & 31);
+                    out0, gdn_out_q8, gdn_out_sc, gdn_out_sm, bk0, norm_row, lane & 31);
+                quantizeBlock32TransposedExact<8, OutCB == 7>(
+                    out1, gdn_out_q8, gdn_out_sc, gdn_out_sm, bk0 + 2, norm_row, lane & 31);
+            }
+            else if constexpr (OutCB == 8)
+            {
+                if (wave >= 4 && wave < 8)
+                {
+                    const std::uint32_t b = static_cast<std::uint32_t>(tid - 256);
+                    auto map2 = [](std::uint32_t q) -> std::uint32_t {
+                        return ((q & 2u) ? 0x00u : 0xE0u) | ((q & 1u) << 4u);
+                    };
+                    s_out_lut[b] = map2(b & 3u) |
+                                   (map2((b >> 2u) & 3u) << 8u) |
+                                   (map2((b >> 4u) & 3u) << 16u) |
+                                   (map2((b >> 6u) & 3u) << 24u);
+                }
             }
             gridBarrier1024<true, true>(bar_ptr, kGrid, barrier_phase, norm_wrote);
         }
@@ -2945,22 +2965,6 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const auto up_out = fast_cb::hoistUniformPlanes(
                 *reinterpret_cast<const DeviceNativeQuantisedMatrixDesc *>(raw_wo), static_cast<std::uint32_t>(H));
             auto *s_fold = reinterpret_cast<float *>(shared.prefix);
-            auto *s_out_lut = reinterpret_cast<std::uint32_t *>(reinterpret_cast<std::uint8_t *>(shared.prefix) + 32768u);
-            if constexpr (OutCB == 8)
-            {
-                if (tid < 256)
-                {
-                    const std::uint32_t b = static_cast<std::uint32_t>(tid);
-                    auto map2 = [](std::uint32_t q) -> std::uint32_t {
-                        return ((q & 2u) ? 0x00u : 0xE0u) | ((q & 1u) << 4u);
-                    };
-                    s_out_lut[tid] = map2(b & 3u) |
-                                     (map2((b >> 2u) & 3u) << 8u) |
-                                     (map2((b >> 4u) & 3u) << 16u) |
-                                     (map2((b >> 6u) & 3u) << 24u);
-                }
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-            }
             scalarKProj64Exact<OutCB, 8, 3>(
                 up_out, static_cast<std::uint32_t>(H), c0, c1 - c0, live,
                 gdn_out_q8, gdn_out_sc, gdn_out_sm, s_out_lut, s_fold,
@@ -3650,7 +3654,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
         }
 
-        // Phase 6b: All-60-CTA 2-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (0B extra PMA BOM!)
+        // Phase 6b: All-60-CTA 1-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (ZERO CTA barrier, ZERO LDS!)
+        //           || parallel OutCB==8 Q6_K LUT init on idle waves 4..7 (eliminates Phase 7 CTA barrier!)
         const std::size_t m_cap = static_cast<std::size_t>(cap);
         auto *raw_scratch = static_cast<std::uint8_t *>(inv.scratch);
         auto *gdn_out_q8 = reinterpret_cast<std::int8_t *>(raw_scratch + tail_off);
@@ -3659,51 +3664,69 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         auto *gdn_out_sm = gdn_out_sc + 48u * 16u;
         {
             const int total_heads = live * Nv; // <= 192 <= 240 (4 * 60)
-            const int hslot = wave & 3;        // 0..3 -> hslot * 60 + bid
-            const int half = wave >> 2;        // 0 -> elems 0..63, 1 -> elems 64..127
-            const int task = hslot * kGrid + bid;
-            const bool norm_wrote = (wave < 8) && (task < total_heads);
-            const int elem_l = (half << 6) | lane;
-            std::size_t head_off = 0u;
-            int norm_row = 0, norm_h = 0;
-            float v_val = 0.0f, g_raw = 0.0f, gv = 0.0f;
+            const int task = wave * kGrid + bid;
+            const bool norm_wrote = (wave < 4) && (task < total_heads);
             if (norm_wrote)
             {
-                norm_row = task / Nv;
-                norm_h = task - norm_row * Nv;
-                head_off = static_cast<std::size_t>(norm_row) * static_cast<std::size_t>(Nz) +
-                           static_cast<std::size_t>(norm_h) * 128u;
-                v_val = __uint_as_float(fast_cb::loadG32<false>(inv.attn_output + head_off + static_cast<std::size_t>(elem_l)));
-                gv = __uint_as_float(fast_cb::loadG32<false>(inv.z_out + head_off + static_cast<std::size_t>(elem_l)));
-                g_raw = __uint_as_float(fast_cb::loadG32<false>(inv.ssm_norm_gamma + elem_l));
-                float sq = device_fp32_contract::multiply(v_val, v_val);
-                sq = device_fp32_contract::add(sq, __shfl_xor(sq, 32));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<16>(sq));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<8>(sq));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<4>(sq));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<2>(sq));
-                sq = device_fp32_contract::add(sq, swizzleXorFloat1024<1>(sq));
-                if (lane == 0)
-                    shared.norm.sg_sq[hslot][half] = sq;
-            }
-            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-            if (norm_wrote)
-            {
-                const float total = shared.norm.sg_sq[hslot][0] + shared.norm.sg_sq[hslot][1];
+                const int norm_row = task / Nv;
+                const int norm_h = task - norm_row * Nv;
+                const std::size_t head_off = static_cast<std::size_t>(norm_row) * static_cast<std::size_t>(Nz) +
+                                             static_cast<std::size_t>(norm_h) * 128u;
+                const float v0 = __uint_as_float(fast_cb::loadG32<false>(inv.attn_output + head_off + static_cast<std::size_t>(lane)));
+                const float v1 = __uint_as_float(fast_cb::loadG32<false>(inv.attn_output + head_off + static_cast<std::size_t>(lane + 64)));
+                const float gv0 = __uint_as_float(fast_cb::loadG32<false>(inv.z_out + head_off + static_cast<std::size_t>(lane)));
+                const float gv1 = __uint_as_float(fast_cb::loadG32<false>(inv.z_out + head_off + static_cast<std::size_t>(lane + 64)));
+                const float gr0 = __uint_as_float(fast_cb::loadG32<false>(inv.ssm_norm_gamma + lane));
+                const float gr1 = __uint_as_float(fast_cb::loadG32<false>(inv.ssm_norm_gamma + lane + 64));
+                float sq0 = device_fp32_contract::multiply(v0, v0);
+                float sq1 = device_fp32_contract::multiply(v1, v1);
+                sq0 = device_fp32_contract::add(sq0, __shfl_xor(sq0, 32));
+                sq1 = device_fp32_contract::add(sq1, __shfl_xor(sq1, 32));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<16>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<16>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<8>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<8>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<4>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<4>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<2>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<2>(sq1));
+                sq0 = device_fp32_contract::add(sq0, swizzleXorFloat1024<1>(sq0));
+                sq1 = device_fp32_contract::add(sq1, swizzleXorFloat1024<1>(sq1));
+                const float total = sq0 + sq1;
                 const float inv_rms = rsqrtf(device_fp32_contract::add(total * (1.0f / 128.0f), inv.ssm_norm_eps));
-                const float g_eff = inv.ssm_norm_subtract_one ? (1.0f + g_raw) : g_raw;
-                float ga = gv;
+                const float ge0 = inv.ssm_norm_subtract_one ? (1.0f + gr0) : gr0;
+                const float ge1 = inv.ssm_norm_subtract_one ? (1.0f + gr1) : gr1;
+                float ga0 = gv0, ga1 = gv1;
                 if (inv.ssm_norm_activation != GatedNormActivation::Identity)
                 {
-                    const float num = (inv.ssm_norm_activation == GatedNormActivation::SiLU) ? gv : 1.0f;
-                    ga = num / (1.0f + expf(-gv));
+                    const float n0 = (inv.ssm_norm_activation == GatedNormActivation::SiLU) ? gv0 : 1.0f;
+                    const float n1 = (inv.ssm_norm_activation == GatedNormActivation::SiLU) ? gv1 : 1.0f;
+                    ga0 = n0 / (1.0f + expf(-gv0));
+                    ga1 = n1 / (1.0f + expf(-gv1));
                 }
-                const float out_v = ((v_val * inv_rms) * g_eff) * ga;
-                const std::size_t eoff = head_off + static_cast<std::size_t>(elem_l);
-                inv.attn_output[eoff] = out_v;
-                const int bk = (norm_h << 2) + (elem_l >> 5);
+                const float out0 = ((v0 * inv_rms) * ge0) * ga0;
+                const float out1 = ((v1 * inv_rms) * ge1) * ga1;
+                inv.attn_output[head_off + static_cast<std::size_t>(lane)] = out0;
+                inv.attn_output[head_off + static_cast<std::size_t>(lane + 64)] = out1;
+                const int bk0 = (norm_h << 2) + (lane >> 5);
                 quantizeBlock32TransposedExact<16, OutCB == 7>(
-                    out_v, gdn_out_q8, gdn_out_sc, gdn_out_sm, bk, norm_row, lane & 31);
+                    out0, gdn_out_q8, gdn_out_sc, gdn_out_sm, bk0, norm_row, lane & 31);
+                quantizeBlock32TransposedExact<16, OutCB == 7>(
+                    out1, gdn_out_q8, gdn_out_sc, gdn_out_sm, bk0 + 2, norm_row, lane & 31);
+            }
+            else if constexpr (OutCB == 8)
+            {
+                if (wave >= 4 && wave < 8)
+                {
+                    const std::uint32_t b = static_cast<std::uint32_t>(tid - 256);
+                    auto map2 = [](std::uint32_t q) -> std::uint32_t {
+                        return ((q & 2u) ? 0x00u : 0xE0u) | ((q & 1u) << 4u);
+                    };
+                    shared.p7.qh_lut[b] = map2(b & 3u) |
+                                          (map2((b >> 2u) & 3u) << 8u) |
+                                          (map2((b >> 4u) & 3u) << 16u) |
+                                          (map2((b >> 6u) & 3u) << 24u);
+                }
             }
             gridBarrier1024<true, true>(bar_ptr, kGrid, barrier_phase, norm_wrote);
         }
@@ -3725,21 +3748,6 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 raw_wo[wi] = kwo[wi];
             const auto up_out = fast_cb::hoistUniformPlanes(
                 *reinterpret_cast<const DeviceNativeQuantisedMatrixDesc *>(raw_wo), static_cast<std::uint32_t>(H));
-            if constexpr (OutCB == 8)
-            {
-                if (tid < 256)
-                {
-                    const std::uint32_t b = static_cast<std::uint32_t>(tid);
-                    auto map2 = [](std::uint32_t q) -> std::uint32_t {
-                        return ((q & 2u) ? 0x00u : 0xE0u) | ((q & 1u) << 4u);
-                    };
-                    shared.p7.qh_lut[tid] = map2(b & 3u) |
-                                            (map2((b >> 2u) & 3u) << 8u) |
-                                            (map2((b >> 4u) & 3u) << 16u) |
-                                            (map2((b >> 6u) & 3u) << 24u);
-                }
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-            }
             scalarKProj64Exact<OutCB, 16, 3>(
                 up_out, static_cast<std::uint32_t>(H), c0, c1 - c0, live,
                 gdn_out_q8, gdn_out_sc, gdn_out_sm, shared.p7.qh_lut, shared.p7.fold,
