@@ -224,8 +224,14 @@ namespace llaminar2::deepseek4::cuda::ingress
         {
             // Every HC output column is independent, including in-place trunk.
             const auto width = static_cast<unsigned>(a.priorFFN.hidden);
-            for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * width; i += gridDim.x * blockDim.x)
-                cuda_detail::publishHCColumn(a.priorFFN, i / width, static_cast<int>(i % width), a.priorFFN.block[i]);
+            // Keep the same work mapping and arithmetic. Expose shift/mask
+            // indexing for the checkpoint's 4096 columns.
+            const auto writeColumns = [&](unsigned columns) {
+                for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * columns; i += gridDim.x * blockDim.x)
+                    cuda_detail::publishHCColumn(a.priorFFN, i / columns, static_cast<int>(i % columns), a.priorFFN.block[i]);
+            };
+            if (width == 4096u) writeColumns(4096u);
+            else writeColumns(width);
             grid.sync();
         }
     }

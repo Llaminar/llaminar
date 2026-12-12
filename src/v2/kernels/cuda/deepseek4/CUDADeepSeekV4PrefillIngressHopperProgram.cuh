@@ -40,9 +40,11 @@ __device__ __forceinline__ std::uint32_t pairRNE(float lo, float hi)
 }
 
 /** @brief Round each consumed row once and zero the last tile's padding. */
+template<unsigned FixedReduction = 0>
 __device__ __forceinline__ void producePlane(const float *input, std::uint16_t *plane, unsigned rows,
-    unsigned livePadded, unsigned reduction)
+    unsigned livePadded, unsigned runtimeReduction)
 {
+    const unsigned reduction = FixedReduction ? FixedReduction : runtimeReduction;
     const unsigned rowWidth = ingressPad(reduction,K);
     for (auto i=(std::size_t(blockIdx.x)*Threads+threadIdx.x)*4u, end=std::size_t(livePadded)*rowWidth;
          i<end; i+=std::size_t(gridDim.x)*Threads*4u)
@@ -287,7 +289,7 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
     const unsigned rows=a.rows.activeRows(), live=ingressPad(rows,M);
     if (!rows || gridDim.x!=prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident))
         cuda_detail::invalidDeviceState();
-    static_assert(sizeof(hc_warp::Scratch) <= kHopperIngressDynamicShared &&
+    static_assert(sizeof(cuda_detail::HCPrefillReadScratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::HeadNormRopeTileScratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::CompressorIntervalScratch) <= kHopperIngressDynamicShared);
     extern __shared__ __align__(1024) unsigned char storage[];
@@ -306,14 +308,37 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
     }();
     auto *ring=reinterpret_cast<Element *>(alignedStorage);
     const auto grid=cooperative_groups::this_grid();
-    publishPriorFFN(a,rows,grid);
+    // Experiment: publish the rounded mixer operand alongside the exact
+    // in-place trunk. The existing pack join orders WGMMA consumption.
+    const bool packPrior = Member == IngressMember::HopperBF16 &&
+        a.priorFFN.output && a.priorFFN.output == a.mix.input &&
+        a.priorFFN.hc == 4 && a.priorFFN.hidden == 4096 && a.mix.reduction == 16384u && live == rows;
+    if (packPrior)
+    {
+        constexpr unsigned Width = 4096, Trunk = 4 * Width;
+        for (auto i = blockIdx.x * Threads + threadIdx.x; i < rows * Width; i += gridDim.x * Threads)
+        {
+            const unsigned row = i / Width, col = i % Width;
+            cuda_detail::publishHCColumn(a.priorFFN, row, col, a.priorFFN.block[i], [&](int stream, float y) {
+                maps.activation[static_cast<std::size_t>(row) * Trunk + stream * Width + col] =
+                    static_cast<std::uint16_t>(pairRNE(y, y));
+            });
+        }
+    }
+    else
+        publishPriorFFN(a,rows,grid);
     const auto &mix=a.mix.projections[0];
     const auto roundMixer = [&] {
         const auto mixerN=ingressPad(mix.columns,kIngressMixTileN);
-        producePlane(a.mix.input,maps.activation,rows,live,a.mix.reduction);
-        // Unlike the stored BF16 projection weights below, this HC B
-        // operand originates in FP32 and is rounded once for this member.
-        producePlane(static_cast<const float *>(mix.floating),maps.mixerWeights,mix.columns,mixerN,a.mix.reduction);
+        const auto packMixer = [&]<unsigned Reduction> {
+            if (!packPrior) producePlane<Reduction>(a.mix.input,maps.activation,rows,live,a.mix.reduction);
+            // Unlike the stored BF16 projection weights below, this HC B
+            // operand originates in FP32 and is rounded once for this member.
+            producePlane<Reduction>(static_cast<const float *>(mix.floating),maps.mixerWeights,
+                mix.columns,mixerN,a.mix.reduction);
+        };
+        if (a.mix.reduction == 16384u) packMixer.template operator()<16384u>();
+        else packMixer.template operator()<0u>();
         joinSplit(grid);
         Ring<kIngressMixTileN>::project(maps.a[0],maps.mixer,nullptr,mix.output,rows,
             mix.columns,a.mix.reduction,ring,ready);
@@ -333,7 +358,8 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
     }
     grid.sync();
 
-    hc_warp::publishRows(a.read,rows,*reinterpret_cast<hc_warp::Scratch *>(alignedStorage));
+    cuda_detail::publishHCPrefillRows(a.read, rows,
+        *reinterpret_cast<cuda_detail::HCPrefillReadScratch *>(alignedStorage));
     grid.sync();
     const auto usesBF16 = [](const auto &w) {
         for (auto i=0u;i<w.count;++i)

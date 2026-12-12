@@ -93,7 +93,9 @@ struct HCReadScratch
  * @param r Live request row owned by this CTA.
  * @param scratch Shared CTA storage; the caller must join before recycling it.
  */
-__device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCReadScratch &scratch)
+template<bool StageHidden = false>
+__device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCReadScratch &scratch,
+                                               float *hiddenStage = nullptr)
 {
     float *const pre = scratch.pre;
     const int hc = a.hc;
@@ -165,14 +167,43 @@ __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCR
     {
         float y = 0.0f;
         for (int j = 0; j < hc; ++j) y = fmaf(pre[j], x[static_cast<std::size_t>(j) * a.hidden + d], y);
-        out[d] = y;
+        if constexpr (StageHidden)
+        {
+            if (a.gain) hiddenStage[d] = y;
+            else out[d] = y;
+        }
+        else out[d] = y;
         if (a.mixed) a.mixed[static_cast<std::size_t>(r) * a.hidden + d] = y;
         sq = fmaf(y, y, sq);
     }
     if (!a.gain) return;
     const float total = blockSum(sq, scratch.sum);
     const float inv = originalRMSInverse(total, a.hidden, a.outputEps);
-    for (int d = threadIdx.x; d < a.hidden; d += kThreads) out[d] = out[d] * inv * a.gain[d];
+    for (int d = threadIdx.x; d < a.hidden; d += kThreads)
+    {
+        const float y = StageHidden ? hiddenStage[d] : out[d];
+        out[d] = y * inv * a.gain[d];
+    }
+}
+
+/** @brief CTA-local prefill scratch; the caller retires the overlay at its grid join. */
+struct HCPrefillReadScratch
+{
+    static constexpr int hiddenCapacity = 4096;
+    HCReadScratch row;
+    float hidden[hiddenCapacity];
+};
+
+/** @brief Publish whole CTA-owned rows without changing either ordered RMS tree. */
+__device__ __forceinline__ void publishHCPrefillRows(const HCReadArgs &a, unsigned rows,
+                                                    HCPrefillReadScratch &scratch)
+{
+    if (a.hidden <= 0 || a.hidden > HCPrefillReadScratch::hiddenCapacity) __trap();
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x)
+    {
+        executeHCReadRow<true>(a, static_cast<int>(row), scratch.row, scratch.hidden);
+        __syncthreads();
+    }
 }
 
 /** @brief Compile away the optional ordered HC lane observation in ordinary execution. */

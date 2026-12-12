@@ -50,10 +50,24 @@ namespace llaminar2::deepseek4::cuda::hc_warp
         const int mixWidth = a.head ? hc : (2 + hc) * hc;
         const float *x = a.trunk + static_cast<std::size_t>(r) * width;
         float partial[kParts] = {};
+        // Interleave independent square chains for complete stripes. Each
+        // chain still advances in the original kThreads order.
+        const int bulk = width - width % cuda_detail::kThreads;
+        for (int offset = 0; offset < bulk; offset += cuda_detail::kThreads)
+        {
+#pragma unroll
+            for (unsigned p = 0; p < kParts; ++p)
+            {
+                const float v = x[offset + lane + 32u * p];
+                partial[p] = fmaf(v, v, partial[p]);
+            }
+        }
 #pragma unroll
         for (unsigned p = 0; p < kParts; ++p)
-            for (int i = static_cast<int>(lane + 32u * p); i < width; i += cuda_detail::kThreads)
-                partial[p] = fmaf(x[i], x[i], partial[p]);
+        {
+            const int i = bulk + static_cast<int>(lane + 32u * p);
+            if (i < width) partial[p] = fmaf(x[i], x[i], partial[p]);
+        }
         const float ss = originalBlockSum(partial);
         float *const pre = scratch.pre;
         if (lane == 0u)
@@ -74,16 +88,33 @@ namespace llaminar2::deepseek4::cuda::hc_warp
         __syncwarp();
         float *out = a.output + static_cast<std::size_t>(r) * a.hidden;
         float sq[kParts] = {};
+        for (int offset = 0; offset < a.hidden; offset += cuda_detail::kThreads)
+        {
+            // Pair independent elements; keep the stream order of each dot
+            // and the update order of each hidden square accumulator.
 #pragma unroll
-        for (unsigned p = 0; p < kParts; ++p)
-            for (int d = static_cast<int>(lane + 32u * p); d < a.hidden; d += cuda_detail::kThreads)
+            for (unsigned p = 0; p < kParts; p += 2)
             {
-                float y = 0.0f;
-                for (int j = 0; j < hc; ++j) y = fmaf(pre[j], x[static_cast<std::size_t>(j) * a.hidden + d], y);
-                out[d] = y;
-                if (a.mixed) a.mixed[static_cast<std::size_t>(r) * a.hidden + d] = y;
-                sq[p] = fmaf(y, y, sq[p]);
+                const int d0 = offset + static_cast<int>(lane + 32u * p);
+                const int d1 = d0 + 32;
+                if (d0 >= a.hidden) continue;
+                const bool valid1 = d1 < a.hidden;
+                float y0 = 0.0f, y1 = 0.0f;
+                for (int j = 0; j < hc; ++j)
+                {
+                    const float *stream = x + static_cast<std::size_t>(j) * a.hidden;
+                    y0 = fmaf(pre[j], stream[d0], y0);
+                    if (valid1) y1 = fmaf(pre[j], stream[d1], y1);
+                }
+                const auto store = [&](int d, float y, unsigned part) {
+                    out[d] = y;
+                    if (a.mixed) a.mixed[static_cast<std::size_t>(r) * a.hidden + d] = y;
+                    sq[part] = fmaf(y, y, sq[part]);
+                };
+                store(d0, y0, p);
+                if (valid1) store(d1, y1, p + 1);
             }
+        }
         if (a.gain)
         {
             const float total = originalBlockSum(sq);
