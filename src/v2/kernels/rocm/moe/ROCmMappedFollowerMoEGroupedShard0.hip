@@ -205,7 +205,7 @@ namespace llaminar2::rocm
         if (adm.resources().private_bytes != 0u)
             throw std::runtime_error("ROCm grouped mapped follower MoE requires zero private memory and zero register spills");
 
-        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors() * 3u));
+        const unsigned grid = std::max(1u, std::min(adm.maximumGrid(), adm.availableProcessors() * 4u));
         return PreparedMappedFollowerMoE{
             .device = device,
             .generation = generation,

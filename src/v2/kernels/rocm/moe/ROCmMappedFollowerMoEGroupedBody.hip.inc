@@ -51,21 +51,39 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
          CB == 11u || CB == 12u || CB == 13u || CB == 14u || CB == 15u || CB == 16u ||
          CB == 19u || CB == 24u || CB == 25u || CB == 26u);
 
-    /** @brief High-half K-partition capacity in LDS (keeps static LDS <= 20,608 B -> 3 CTAs/CU on gfx906!). */
+    /** @brief High-half K-partition capacity in LDS for 64-col Gate/Up (`<= 20.6 KB` -> 3 CTAs/CU). */
     template <std::uint8_t GateCB, std::uint8_t UpCB>
     inline constexpr int kGroupedV6HiParts =
         (GateCB == 13u && UpCB == 15u) ? 5
         : (GateCB == 13u || UpCB == 13u) ? 6
         : 8;
 
+    /** @brief Use V9b 32-col x 4-K-quarter dual-base P1 on all homogeneous fast codebooks except 8KB-LUT IQ2_S (13). */
+    template <std::uint8_t GateCB, std::uint8_t UpCB>
+    inline constexpr bool kGroupedUseV9bP1 = (GateCB == UpCB) && (GateCB != 13u);
+
+    /** @brief Lean codebooks fitting `<= 64` VGPRs & `<= 2 KB` LUT for 4-CTA/CU (`216` CTA) gfx906 occupancy. */
+    template <std::uint8_t CB>
+    inline constexpr bool kGroupedOcc4Codebook =
+        (CB == 0u || CB == 4u || CB == 5u || CB == 6u || CB == 7u ||
+         CB == 12u || CB == 15u || CB == 19u || CB == 24u || CB == 25u || CB == 26u);
+
+    template <std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t UpCB>
+    inline constexpr bool kGroupedOcc4Eligible =
+        kGroupedUseV9bP1<GateCB, UpCB> && (GateCB != 7u) && kGroupedOcc4Codebook<GateCB> && kGroupedOcc4Codebook<DownCB>;
+
     /** @brief Heavy bandwidth-bound codebooks that benefit from L2 sharing (`aux=0`) on split hot experts. */
     template <int CB>
     inline constexpr bool kGroupedSplitL2CB = (CB == 5 || CB == 7 || CB == 8 || CB == 19);
 
-    /** @brief Software pipeline depth for `rows == 1` (`Pipe=3` when VGPR-clean at 3 CTAs/CU). */
+    /** @brief Codebooks whose 2x16B interleaved payloads benefit from L2-cached loads (`aux=0`) even when unsplit. */
+    template <int CB>
+    inline constexpr bool kGroupedAlwaysL2CB = (CB == 19);
+
+    /** @brief Software pipeline depth for `rows == 1` (`Pipe=2` on wide-slot Q5_K/Q8_0/IQ3_S/IQ1_S keeps <= 64 VGPRs -> 0B spills at 4 CTAs/CU!). */
     template <int CB>
     inline constexpr int kGroupedR1Pipe =
-        (CB == 11 || CB == 16) ? 2 : 3;
+        (CB == 7 || CB == 11 || CB == 16 || CB == 19) ? 2 : 3;
 
     __device__ __forceinline__ unsigned grpDivModSmallRows(unsigned x, unsigned rows, unsigned &rem) noexcept
     {
@@ -197,7 +215,21 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
     template <> struct GroupedDnLutStorage<14u> { alignas(16) uint2 iq2[512]; };
     template <> struct GroupedDnLutStorage<13u> { alignas(16) uint2 iq2[1024]; };
 
-    /** @brief Tight template-sized static LDS (<= 20,608 B across ALL 55 fast specializations -> 3 CTAs/CU!). */
+    /** @brief Tight per-mode Phase 1 partial storage: 13,056 B for V9b 32c4K (`kGroupedUseV9bP1` -> 4 CTAs/CU!) or V6 64c2K. */
+    template <std::uint8_t GateCB, std::uint8_t UpCB, bool UseV9b = kGroupedUseV9bP1<GateCB, UpCB>>
+    struct alignas(16) GroupedGuPartStorage
+    {
+        static constexpr int kHiP = kGroupedV6HiParts<GateCB, UpCB>;
+        alignas(16) float part[2 * kGroupedMaxC * kHiP * 64];
+    };
+    template <std::uint8_t GateCB, std::uint8_t UpCB>
+    struct alignas(16) GroupedGuPartStorage<GateCB, UpCB, true>
+    {
+        alignas(16) float part[kGroupedMaxC * 12 * 64];        // 12,288 B (W1..W3 up to 12 hi parts)
+        alignas(16) float w0_acc[(kGroupedMaxC - 1) * 64];     //    768 B (W0 r=1..3 handoff for 4-wave parallel epilogue)
+    };
+
+    /** @brief Tight template-sized static LDS (<= 15.2 KB on 4-CTA/CU pairs, <= 21.4 KB on 8 KB IQ2_S LUT -> 3 CTAs/CU!). */
     template <std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t UpCB>
     struct alignas(16) GroupedSharedLds
     {
@@ -217,12 +249,20 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
             } p2b;
             struct
             {
-                alignas(16) float part[2 * kGroupedMaxC * kHiP * 64]; // 16,384 B (kHiP=8) / 12,288 B (6) / 10,240 B (5)
+                GroupedGuPartStorage<GateCB, UpCB> st;
                 GroupedGuLutStorage<GateCB, UpCB> lut;
             } gu;
             struct
             {
-                alignas(16) float sub_stage[8][32]; // 1,024 B (8 disjoint subwarps for FP32Canonical output)
+                union alignas(16)
+                {
+                    struct
+                    {
+                        alignas(16) float part[kGroupedMaxC * 12 * 64];    // 12,288 B (W1..W3 up to 12 hi parts -> arbitrary F!)
+                        alignas(16) float w0_acc[(kGroupedMaxC - 1) * 64]; //    768 B (W0 r=1..3 handoff)
+                    } k4;
+                    alignas(16) float sub_stage[8][32]; // 1,024 B (FP32Canonical cold path after __syncthreads())
+                } s;
                 GroupedDnLutStorage<DownCB> lut;
             } dn;
             struct
@@ -627,7 +667,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
     // V6 Hot Hoisted-Buffer-SLC Scalar-K$ Core (ALL 17 Fast Codebooks!)
     // Serves P1 (`BppConst == 5`) and P2 (`BppConst == 2`) for `0x80` SB, `0x00` Q4_1/Q5_1, and flat weights.
     // =========================================================================
-    template <int CB, int RMax, int Pipe, int BppConst, bool UseQ6Lut, bool UseSlc, bool FlatAsym = false, typename EmitPartFn>
+    template <int CB, int RMax, int Pipe, int BppConst, bool UseQ6Lut, bool UseSlc, bool FlatAsym = false, bool DualBase = false, bool ExactRows = false, typename EmitPartFn>
     __device__ __forceinline__ void v6ScalarKCoreHot(
         const std::uint8_t *p_mat,
         const std::uint8_t *s_mat,
@@ -644,9 +684,13 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         const std::uint32_t *iq3_lds,
         const uint2 *iq2_lds,
         const std::uint64_t *iq1_glb,
-        EmitPartFn &&emit_part) noexcept
+        EmitPartFn &&emit_part,
+        std::uint32_t p_delta = 0u,
+        std::uint32_t s_delta = 0u,
+        std::uint32_t m_delta = 0u) noexcept
     {
         const int n_blk = n_parts * BppConst;
+        if (n_blk <= 0) return;
         const std::uint32_t lin0 = static_cast<std::uint32_t>(b_start) * uN + ucol;
 
         constexpr bool kHasScales = (CB != 12 && CB != 14 && CB != 15 && CB != 16);
@@ -768,6 +812,18 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         {
             p_voff0 = lin0 * 8u;  p_step = uN * 8u;
             s_voff0 = lin0 * 2u;  s_step = uN * 2u;
+        }
+        if constexpr (DualBase)
+        {
+            p_voff0 += p_delta;
+            if constexpr (kHasScales)          s_voff0 += s_delta;
+            if constexpr (kHasSB || kHasFlatMin) m_voff0 += m_delta;
+        }
+        else
+        {
+            (void)p_delta;
+            (void)s_delta;
+            (void)m_delta;
         }
 
         auto ldM = [&](int sb) __attribute__((always_inline)) -> std::uint32_t {
@@ -1348,7 +1404,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
             #pragma unroll
             for (int r = 0; r < RMax; ++r)
             {
-                if (r < rows)
+                if (ExactRows || r < rows)
                 {
                     const std::uint32_t alin = s_row_base[r] + bu;
                     if constexpr (CB == 5 || CB == 7 || CB == 19)
@@ -1507,7 +1563,11 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
     }
 
     // =========================================================================
-    // Phase 1 Fast: 64-Col x 2-K-Half Gate+Up (Wave0/1=Gate, Wave2/3=Up, 0-ULP!)
+    // Phase 1 Fast:
+    //   - GateCB == UpCB (V9b 32-col x 4-K-quarter): lanes 0..31 = Gate, lanes 32..63 = Up,
+    //     dual-base 32-bit raw_buffer_load, 20 claims/group on F=640, 13.06 KB LDS (4 CTAs/CU!),
+    //     4-wave parallel epilogue (0-ULP across arbitrary H/F/w_lay/pointer distance!).
+    //   - GateCB != UpCB (V6 64-col x 2-K-half): Wave0/1 = Gate, Wave2/3 = Up (100% wave-uniform!).
     // =========================================================================
     template <std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t UpCB>
     __device__ __forceinline__ void runGroupedPhase1Fast(
@@ -1521,13 +1581,9 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         const unsigned num_groups = __builtin_amdgcn_readfirstlane(smem.hdr.num_groups);
         if (num_groups == 0u) return;
 
-        constexpr int kHiP = kGroupedV6HiParts<GateCB, UpCB>;
         const unsigned tid = static_cast<unsigned>(freshTid());
         const unsigned w_id = __builtin_amdgcn_readfirstlane(tid >> 6u);
         const unsigned lane = tid & 63u;
-        const bool is_up = (w_id >= 2u);
-        const bool is_hi = (w_id & 1u) != 0u;
-        const unsigned gu_idx = is_up ? 1u : 0u;
 
         const int N = __builtin_amdgcn_readfirstlane(LLAMINAR_GFOLLOWER_FIELD(routed_columns));
         const int K = __builtin_amdgcn_readfirstlane(LLAMINAR_GFOLLOWER_FIELD(hidden_columns));
@@ -1537,9 +1593,6 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
             min(bpr, MoEProjectionNumericalContract::ordered_k_partitions));
         const int bpp = __builtin_amdgcn_readfirstlane(k_parts > 0 ? ((bpr + k_parts - 1) / k_parts) : 1);
         const int active_parts = __builtin_amdgcn_readfirstlane(bpp > 0 ? min(k_parts, (bpr + bpp - 1) / bpp) : 0);
-        const int hi_parts = __builtin_amdgcn_readfirstlane(min(kHiP, active_parts >> 1));
-        const int lo_parts = __builtin_amdgcn_readfirstlane(active_parts - hi_parts);
-        const int mid_b = __builtin_amdgcn_readfirstlane(min(bpr, lo_parts * bpp));
         const bool is_hot_shape = (bpr == 80 && k_parts == 16 && bpp == 5);
 
         auto *gh = readfirstlaneMutPtr(LLAMINAR_GFOLLOWER_FIELD(scratch_header));
@@ -1612,48 +1665,82 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         const GrpActBytePtr s_sm_base = toGrpActPtr(soa.hsm);
         const std::uint32_t uN = static_cast<std::uint32_t>(N);
         const std::uint32_t bpr_u = static_cast<std::uint32_t>(bpr);
-        const unsigned claims_per_group = __builtin_amdgcn_readfirstlane(static_cast<unsigned>((N + 63) >> 6));
-        const unsigned total_claims = __builtin_amdgcn_readfirstlane(num_groups * claims_per_group);
 
-        #pragma unroll 1
-        while (true)
+        if constexpr (kGroupedUseV9bP1<GateCB, UpCB>)
         {
-            if (tid == 0u) smem.hdr.work_item = atomicAdd(&gh->next_gu_tile, 1u);
-            __syncthreads();
-            const unsigned claim_id = __builtin_amdgcn_readfirstlane(smem.hdr.work_item);
-            if (claim_id >= total_claims) break;
+            // V9b 32-col x 4-K-quarter: lanes 0..31 = Gate, lanes 32..63 = Up!
+            constexpr int CB = static_cast<int>(GateCB);
+            constexpr bool kHasScales = (CB != 12 && CB != 14 && CB != 15 && CB != 16);
+            constexpr bool kUseQ6L = (CB == 8 && kGateQ6Lut);
+            constexpr bool kBaseSlc = !kGroupedAlwaysL2CB<CB>;
 
-            const unsigned g = __builtin_amdgcn_readfirstlane(grpDivClaims(claim_id, claims_per_group));
-            const unsigned tile64 = __builtin_amdgcn_readfirstlane(claim_id - g * claims_per_group);
-            const int eid = __builtin_amdgcn_readfirstlane(gh->group_expert[g]);
-            const unsigned g_begin = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(gh->group_begin[g]));
-            const std::uint8_t raw_cnt = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(gh->group_cnt[g]));
-            const int rows = __builtin_amdgcn_readfirstlane(static_cast<int>(raw_cnt & 0x7Fu));
-            const bool is_split = ((raw_cnt & 0x80u) != 0u);
+            const unsigned c32 = lane & 31u;
+            const bool is_up = (lane >= 32u);
+            const unsigned q_base = static_cast<unsigned>(active_parts) >> 2u;
+            const unsigned q_rem = static_cast<unsigned>(active_parts) & 3u;
+            const unsigned q0_n = q_base + (q_rem > 0u ? 1u : 0u);
+            const unsigned hi_total = static_cast<unsigned>(active_parts) - q0_n;
+            const int my_n_parts = static_cast<int>(q_base + (w_id < q_rem ? 1u : 0u));
+            const int my_p_beg = static_cast<int>(w_id * q_base + min(w_id, q_rem));
+            const int my_b_beg = min(bpr, my_p_beg * bpp);
+            const int my_b_end = min(bpr, (my_p_beg + my_n_parts) * bpp);
+            const unsigned my_slot_base = (w_id > 0u) ? (static_cast<unsigned>(my_p_beg) - q0_n) : 0u;
+            const unsigned claims_per_group = __builtin_amdgcn_readfirstlane(static_cast<unsigned>((N + 31) >> 5));
+            const unsigned total_claims = __builtin_amdgcn_readfirstlane(num_groups * claims_per_group);
 
-            const int col = static_cast<int>(tile64 * 64u + lane);
-            const std::uint32_t ucol = static_cast<std::uint32_t>(min(col, N - 1));
-            const DeviceNativeQuantisedMatrixDesc wdesc = is_up ? bank_experts[eid].up : bank_experts[eid].gate;
-            const auto *wp = readfirstlanePtr(wdesc.payload);
-            const auto *ws16 = readfirstlanePtr(static_cast<const std::uint16_t *>(wdesc.scales));
-            const auto *wm16 = readfirstlanePtr(static_cast<const std::uint16_t *>(wdesc.mins));
-            const std::uint8_t w_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(wdesc.metadata_layout));
-
-            float acc[kGroupedMaxC]{};
-            const int my_b_beg = is_hi ? mid_b : 0;
-            const int my_b_end = is_hi ? bpr : mid_b;
-            const int my_p_beg = is_hi ? lo_parts : 0;
-            const int my_n_parts = is_hi ? hi_parts : lo_parts;
-
-            auto runWaveCB = [&]<int CB>(
-                const std::uint32_t *i3, const uint2 *i2, const std::uint64_t *i_glb) __attribute__((always_inline))
+            #pragma unroll 1
+            while (true)
             {
-                constexpr bool kUseQ6L = (CB == 8 && kGateQ6Lut);
-                constexpr bool kCanFlatAsym = (CB == 5 || CB == 7);
-                const bool hot_sb_ok = is_hot_shape && (!kFastIsSBCodedCapable<CB> || w_lay == 0x80u);
-                const bool hot_flat_ok = kCanFlatAsym && is_hot_shape && (w_lay == 0u);
-                auto runHotMode = [&]<bool FlatAsym>() __attribute__((always_inline)) {
-                    auto runHot = [&]<int RMax, int Pipe, bool UseSlc>() __attribute__((always_inline)) {
+                if (tid == 0u) smem.hdr.work_item = atomicAdd(&gh->next_gu_tile, 1u);
+                __syncthreads();
+                const unsigned claim_id = __builtin_amdgcn_readfirstlane(smem.hdr.work_item);
+                if (claim_id >= total_claims) break;
+
+                const unsigned g = __builtin_amdgcn_readfirstlane(grpDivClaims(claim_id, claims_per_group));
+                const unsigned tile32 = __builtin_amdgcn_readfirstlane(claim_id - g * claims_per_group);
+                const int eid = __builtin_amdgcn_readfirstlane(gh->group_expert[g]);
+                const unsigned g_begin = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(gh->group_begin[g]));
+                const std::uint8_t raw_cnt = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(gh->group_cnt[g]));
+                const int rows = __builtin_amdgcn_readfirstlane(static_cast<int>(raw_cnt & 0x7Fu));
+                const bool is_split = ((raw_cnt & 0x80u) != 0u);
+
+                const int col = static_cast<int>(tile32 * 32u + c32);
+                const std::uint32_t ucol = static_cast<std::uint32_t>(min(col, N - 1));
+                const DeviceNativeQuantisedMatrixDesc wg = bank_experts[eid].gate;
+                const DeviceNativeQuantisedMatrixDesc wu = bank_experts[eid].up;
+                const auto *pg = readfirstlanePtr(wg.payload);
+                const auto *pu = readfirstlanePtr(wu.payload);
+                const auto *sg = readfirstlanePtr(static_cast<const std::uint8_t *>(wg.scales));
+                const auto *su = readfirstlanePtr(static_cast<const std::uint8_t *>(wu.scales));
+                const auto *mg = readfirstlanePtr(static_cast<const std::uint8_t *>(wg.mins));
+                const auto *mu = readfirstlanePtr(static_cast<const std::uint8_t *>(wu.mins));
+                const std::uint8_t wg_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(wg.metadata_layout));
+                const std::uint8_t wu_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(wu.metadata_layout));
+
+                const std::uintptr_t pg_a = reinterpret_cast<std::uintptr_t>(pg);
+                const std::uintptr_t pu_a = reinterpret_cast<std::uintptr_t>(pu);
+                const std::uintptr_t sg_a = reinterpret_cast<std::uintptr_t>(sg);
+                const std::uintptr_t su_a = reinterpret_cast<std::uintptr_t>(su);
+                const std::uintptr_t mg_a = reinterpret_cast<std::uintptr_t>(mg);
+                const std::uintptr_t mu_a = reinterpret_cast<std::uintptr_t>(mu);
+                constexpr std::uintptr_t kMaxDelta = 0x70000000ULL;
+                const bool p_near = ((pu_a >= pg_a) ? (pu_a - pg_a) : (pg_a - pu_a)) < kMaxDelta;
+                const bool s_near = !kHasScales || (((su_a >= sg_a) ? (su_a - sg_a) : (sg_a - su_a)) < kMaxDelta);
+                const bool m_near = !kFastIsSBCodedCapable<CB> ||
+                    (((mu_a >= mg_a) ? (mu_a - mg_a) : (mg_a - mu_a)) < kMaxDelta);
+                const bool hot_sb_ok = is_hot_shape && (wg_lay == wu_lay) &&
+                    p_near && s_near && m_near && (!kFastIsSBCodedCapable<CB> || wg_lay == 0x80u);
+
+                float acc[kGroupedMaxC]{};
+                if (__builtin_expect(hot_sb_ok, 1))
+                {
+                    const std::uint8_t *p_base = (pg_a <= pu_a) ? pg : pu;
+                    const std::uint8_t *s_base = (sg_a <= su_a) ? sg : su;
+                    const std::uint8_t *m_base = (mg_a <= mu_a) ? mg : mu;
+                    const std::uint32_t p_delta = is_up ? static_cast<std::uint32_t>(pu - p_base) : static_cast<std::uint32_t>(pg - p_base);
+                    const std::uint32_t s_delta = is_up ? static_cast<std::uint32_t>(su - s_base) : static_cast<std::uint32_t>(sg - s_base);
+                    const std::uint32_t m_delta = is_up ? static_cast<std::uint32_t>(mu - m_base) : static_cast<std::uint32_t>(mg - m_base);
+                    auto runHot = [&]<int RMax, int Pipe, bool UseSlc, bool Exact>() __attribute__((always_inline)) {
                         std::uint32_t s_row_base[RMax];
                         #pragma unroll
                         for (int r = 0; r < RMax; ++r)
@@ -1662,57 +1749,52 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                             const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + idx_r]));
                             s_row_base[r] = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(gh->entry_row[ei])) * bpr_u;
                         }
-                        v6ScalarKCoreHot<CB, RMax, Pipe, 5, kUseQ6L, UseSlc, FlatAsym>(
-                            wp,
-                            reinterpret_cast<const std::uint8_t *>(ws16),
-                            reinterpret_cast<const std::uint8_t *>(wm16),
-                            ucol, uN, my_b_beg, my_n_parts, rows, s_row_base,
-                            s_q8_base, s_sc_base, s_sm_base, i3, i2, i_glb,
+                        v6ScalarKCoreHot<CB, RMax, Pipe, 5, kUseQ6L, UseSlc, false, true, Exact>(
+                            p_base, s_base, m_base,
+                            ucol, uN, static_cast<int>(w_id * 20u), 4, rows, s_row_base,
+                            s_q8_base, s_sc_base, s_sm_base, iq3_lds, iq2_lds, gate_iq2_glb,
                             [&](int pi, const float (&pacc)[RMax]) __attribute__((always_inline)) {
-                                if (is_hi)
+                                if (w_id == 0u)
                                 {
                                     #pragma unroll
                                     for (int r = 0; r < RMax; ++r)
-                                        if (r < rows)
-                                            smem.u.gu.part[(((gu_idx * 4u + static_cast<unsigned>(r)) * kHiP + static_cast<unsigned>(pi)) << 6u) + lane] = pacc[r];
+                                        if (Exact || r < rows) acc[r] = device_fp32_contract::add(acc[r], pacc[r]);
                                 }
                                 else
                                 {
+                                    const unsigned slot_p = (w_id - 1u) * 4u + static_cast<unsigned>(pi);
                                     #pragma unroll
                                     for (int r = 0; r < RMax; ++r)
-                                        if (r < rows) acc[r] = device_fp32_contract::add(acc[r], pacc[r]);
+                                        if (Exact || r < rows)
+                                            smem.u.gu.st.part[((static_cast<unsigned>(r) * 12u + slot_p) << 6u) + lane] = pacc[r];
                                 }
-                            });
+                            },
+                            p_delta, s_delta, m_delta);
                     };
                     if (rows == 1)
                     {
-                        runHot.template operator()<1, kGroupedR1Pipe<CB>, true>();
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                        runHot.template operator()<1, kGroupedR1Pipe<CB>, kBaseSlc, true>();
+#else
+                        runHot.template operator()<1, kGroupedR1Pipe<CB>, false, true>();
+#endif
                     }
                     else
                     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-                        if constexpr (kGroupedSplitL2CB<CB>)
+                        if constexpr (kGroupedSplitL2CB<CB> && kBaseSlc)
                         {
-                            if (!is_split) runHot.template operator()<kGroupedMaxC, 2, true>();
-                            else           runHot.template operator()<kGroupedMaxC, 2, false>();
+                            if (!is_split) runHot.template operator()<kGroupedMaxC, 2, true, false>();
+                            else           runHot.template operator()<kGroupedMaxC, 2, false, false>();
                         }
                         else
                         {
-                            runHot.template operator()<kGroupedMaxC, 2, true>();
+                            runHot.template operator()<kGroupedMaxC, 2, kBaseSlc, false>();
                         }
 #else
-                        runHot.template operator()<kGroupedMaxC, 2, false>();
+                        runHot.template operator()<kGroupedMaxC, 2, false, false>();
 #endif
                     }
-                };
-                if (__builtin_expect(hot_sb_ok, 1))
-                {
-                    runHotMode.template operator()<false>();
-                }
-                else if (hot_flat_ok)
-                {
-                    if constexpr (kCanFlatAsym)
-                        runHotMode.template operator()<true>();
                 }
                 else
                 {
@@ -1724,81 +1806,276 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                         const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + idx_r]));
                         s_row_base[r] = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(gh->entry_row[ei])) * bpr_u;
                     }
+                    const std::uint8_t *wp_l = is_up ? pu : pg;
+                    const std::uint16_t *ws_l = reinterpret_cast<const std::uint16_t *>(is_up ? su : sg);
+                    const std::uint16_t *wm_l = reinterpret_cast<const std::uint16_t *>(is_up ? mu : mg);
+                    const std::uint8_t w_lay_l = is_up ? wu_lay : wg_lay;
                     v6ScalarKCoreGeneral<CB, kUseQ6L>(
-                        wp, ws16, wm16, w_lay, ucol, uN, my_b_beg, my_b_end, my_p_beg, bpp, rows, s_row_base,
-                        s_q8_base, s_sc_base, s_sm_base, i3, i2, i_glb,
+                        wp_l, ws_l, wm_l, w_lay_l, ucol, uN, my_b_beg, my_b_end, my_p_beg, bpp, rows, s_row_base,
+                        s_q8_base, s_sc_base, s_sm_base, iq3_lds, iq2_lds, gate_iq2_glb,
                         [&](int pi, const float (&pacc)[kGroupedMaxC]) __attribute__((always_inline)) {
-                            if (is_hi)
-                            {
-                                #pragma unroll
-                                for (int r = 0; r < kGroupedMaxC; ++r)
-                                    if (r < rows)
-                                        smem.u.gu.part[(((gu_idx * 4u + static_cast<unsigned>(r)) * kHiP + static_cast<unsigned>(pi)) << 6u) + lane] = pacc[r];
-                            }
-                            else
+                            if (w_id == 0u)
                             {
                                 #pragma unroll
                                 for (int r = 0; r < kGroupedMaxC; ++r)
                                     if (r < rows)
                                         acc[r] = (k_parts == 1) ? pacc[r] : device_fp32_contract::add(acc[r], pacc[r]);
                             }
+                            else
+                            {
+                                const unsigned slot_p = my_slot_base + static_cast<unsigned>(pi);
+                                #pragma unroll
+                                for (int r = 0; r < kGroupedMaxC; ++r)
+                                    if (r < rows)
+                                        smem.u.gu.st.part[((static_cast<unsigned>(r) * 12u + slot_p) << 6u) + lane] = pacc[r];
+                            }
                         });
                 }
-            };
 
-            if constexpr (GateCB == UpCB) runWaveCB.template operator()<GateCB>(iq3_lds, iq2_lds, gate_iq2_glb);
-            else if (!is_up)              runWaveCB.template operator()<GateCB>(iq3_lds, iq2_lds, gate_iq2_glb);
-            else                          runWaveCB.template operator()<UpCB>(nullptr, up_iq2_lds, up_iq2_glb);
-
-            __syncthreads();
-            if (!is_hi)
-            {
-                #pragma unroll 1
-                for (int pi = 0; pi < hi_parts; ++pi)
+                if (w_id == 0u && rows > 1)
                 {
+                    smem.u.gu.st.w0_acc[0u * 64u + lane] = acc[1];
+                    if (rows > 2) smem.u.gu.st.w0_acc[1u * 64u + lane] = acc[2];
+                    if (rows > 3) smem.u.gu.st.w0_acc[2u * 64u + lane] = acc[3];
+                }
+                __syncthreads();
+
+                if (w_id < static_cast<unsigned>(rows))
+                {
+                    float a = (w_id == 0u) ? acc[0] : smem.u.gu.st.w0_acc[(w_id - 1u) * 64u + lane];
+                    const float *base = smem.u.gu.st.part + ((w_id * 12u) << 6u) + lane;
+                    if (__builtin_expect(hi_total == 12u, 1))
+                    {
+                        #pragma unroll
+                        for (unsigned p = 0u; p < 12u; ++p)
+                            a = device_fp32_contract::add(a, base[p << 6u]);
+                    }
+                    else
+                    {
+                        #pragma unroll 1
+                        for (unsigned p = 0u; p < hi_total; ++p)
+                            a = device_fp32_contract::add(a, base[p << 6u]);
+                        if (k_parts > 1 && active_parts < k_parts)
+                            a = device_fp32_contract::add(a, 0.0f);
+                    }
+                    const float uv = __shfl_down(a, 32, 64);
+                    if (!is_up && col < N)
+                    {
+                        const float sw = m1BranchlessSwiGLU(a, uv);
+                        const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + w_id]));
+                        const std::size_t slot = static_cast<std::size_t>(ei);
+                        const std::size_t blk = slot * static_cast<std::size_t>(bpr_n) + static_cast<std::size_t>(tile32);
+                        m1Quantize32ToSoA(
+                            sw, c32,
+                            soa.aq8 + slot * static_cast<std::size_t>(N) + static_cast<std::size_t>(tile32) * 32u,
+                            soa.asc + blk, soa.asm_ + blk);
+                    }
+                }
+            }
+        }
+        else
+        {
+            // Heterogeneous GateCB != UpCB (e.g. IQ2_S Gate + IQ2_XXS Up): 100% wave-uniform 64-col x 2-K-half!
+            constexpr int kHiP = kGroupedV6HiParts<GateCB, UpCB>;
+            const bool is_up = (w_id >= 2u);
+            const bool is_hi = (w_id & 1u) != 0u;
+            const unsigned gu_idx = is_up ? 1u : 0u;
+            const int hi_parts = __builtin_amdgcn_readfirstlane(min(kHiP, active_parts >> 1));
+            const int lo_parts = __builtin_amdgcn_readfirstlane(active_parts - hi_parts);
+            const int mid_b = __builtin_amdgcn_readfirstlane(min(bpr, lo_parts * bpp));
+            const unsigned claims_per_group = __builtin_amdgcn_readfirstlane(static_cast<unsigned>((N + 63) >> 6));
+            const unsigned total_claims = __builtin_amdgcn_readfirstlane(num_groups * claims_per_group);
+
+            #pragma unroll 1
+            while (true)
+            {
+                if (tid == 0u) smem.hdr.work_item = atomicAdd(&gh->next_gu_tile, 1u);
+                __syncthreads();
+                const unsigned claim_id = __builtin_amdgcn_readfirstlane(smem.hdr.work_item);
+                if (claim_id >= total_claims) break;
+
+                const unsigned g = __builtin_amdgcn_readfirstlane(grpDivClaims(claim_id, claims_per_group));
+                const unsigned tile64 = __builtin_amdgcn_readfirstlane(claim_id - g * claims_per_group);
+                const int eid = __builtin_amdgcn_readfirstlane(gh->group_expert[g]);
+                const unsigned g_begin = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(gh->group_begin[g]));
+                const std::uint8_t raw_cnt = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(gh->group_cnt[g]));
+                const int rows = __builtin_amdgcn_readfirstlane(static_cast<int>(raw_cnt & 0x7Fu));
+                const bool is_split = ((raw_cnt & 0x80u) != 0u);
+
+                const int col = static_cast<int>(tile64 * 64u + lane);
+                const std::uint32_t ucol = static_cast<std::uint32_t>(min(col, N - 1));
+                const DeviceNativeQuantisedMatrixDesc wdesc = is_up ? bank_experts[eid].up : bank_experts[eid].gate;
+                const auto *wp = readfirstlanePtr(wdesc.payload);
+                const auto *ws16 = readfirstlanePtr(static_cast<const std::uint16_t *>(wdesc.scales));
+                const auto *wm16 = readfirstlanePtr(static_cast<const std::uint16_t *>(wdesc.mins));
+                const std::uint8_t w_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(wdesc.metadata_layout));
+
+                float acc[kGroupedMaxC]{};
+                const int my_b_beg = is_hi ? mid_b : 0;
+                const int my_b_end = is_hi ? bpr : mid_b;
+                const int my_p_beg = is_hi ? lo_parts : 0;
+                const int my_n_parts = is_hi ? hi_parts : lo_parts;
+
+                auto runWaveCB = [&]<int CB>(
+                    const std::uint32_t *i3, const uint2 *i2, const std::uint64_t *i_glb) __attribute__((always_inline))
+                {
+                    constexpr bool kUseQ6L = (CB == 8 && kGateQ6Lut);
+                    constexpr bool kCanFlatAsym = (CB == 5 || CB == 7);
+                    const bool hot_sb_ok = is_hot_shape && (!kFastIsSBCodedCapable<CB> || w_lay == 0x80u);
+                    const bool hot_flat_ok = kCanFlatAsym && is_hot_shape && (w_lay == 0u);
+                    auto runHotMode = [&]<bool FlatAsym>() __attribute__((always_inline)) {
+                        auto runHot = [&]<int RMax, int Pipe, bool UseSlc>() __attribute__((always_inline)) {
+                            std::uint32_t s_row_base[RMax];
+                            #pragma unroll
+                            for (int r = 0; r < RMax; ++r)
+                            {
+                                const unsigned idx_r = (r < rows) ? static_cast<unsigned>(r) : 0u;
+                                const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + idx_r]));
+                                s_row_base[r] = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(gh->entry_row[ei])) * bpr_u;
+                            }
+                            v6ScalarKCoreHot<CB, RMax, Pipe, 5, kUseQ6L, UseSlc, FlatAsym>(
+                                wp,
+                                reinterpret_cast<const std::uint8_t *>(ws16),
+                                reinterpret_cast<const std::uint8_t *>(wm16),
+                                ucol, uN, my_b_beg, my_n_parts, rows, s_row_base,
+                                s_q8_base, s_sc_base, s_sm_base, i3, i2, i_glb,
+                                [&](int pi, const float (&pacc)[RMax]) __attribute__((always_inline)) {
+                                    if (is_hi)
+                                    {
+                                        #pragma unroll
+                                        for (int r = 0; r < RMax; ++r)
+                                            if (r < rows)
+                                                smem.u.gu.st.part[(((gu_idx * 4u + static_cast<unsigned>(r)) * kHiP + static_cast<unsigned>(pi)) << 6u) + lane] = pacc[r];
+                                    }
+                                    else
+                                    {
+                                        #pragma unroll
+                                        for (int r = 0; r < RMax; ++r)
+                                            if (r < rows) acc[r] = device_fp32_contract::add(acc[r], pacc[r]);
+                                    }
+                                });
+                        };
+                        if (rows == 1)
+                        {
+                            runHot.template operator()<1, kGroupedR1Pipe<CB>, true>();
+                        }
+                        else
+                        {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            if constexpr (kGroupedSplitL2CB<CB>)
+                            {
+                                if (!is_split) runHot.template operator()<kGroupedMaxC, 2, true>();
+                                else           runHot.template operator()<kGroupedMaxC, 2, false>();
+                            }
+                            else
+                            {
+                                runHot.template operator()<kGroupedMaxC, 2, true>();
+                            }
+#else
+                            runHot.template operator()<kGroupedMaxC, 2, false>();
+#endif
+                        }
+                    };
+                    if (__builtin_expect(hot_sb_ok, 1))
+                    {
+                        runHotMode.template operator()<false>();
+                    }
+                    else if (hot_flat_ok)
+                    {
+                        if constexpr (kCanFlatAsym)
+                            runHotMode.template operator()<true>();
+                    }
+                    else
+                    {
+                        std::uint32_t s_row_base[kGroupedMaxC];
+                        #pragma unroll
+                        for (int r = 0; r < kGroupedMaxC; ++r)
+                        {
+                            const unsigned idx_r = (r < rows) ? static_cast<unsigned>(r) : 0u;
+                            const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + idx_r]));
+                            s_row_base[r] = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(gh->entry_row[ei])) * bpr_u;
+                        }
+                        v6ScalarKCoreGeneral<CB, kUseQ6L>(
+                            wp, ws16, wm16, w_lay, ucol, uN, my_b_beg, my_b_end, my_p_beg, bpp, rows, s_row_base,
+                            s_q8_base, s_sc_base, s_sm_base, i3, i2, i_glb,
+                            [&](int pi, const float (&pacc)[kGroupedMaxC]) __attribute__((always_inline)) {
+                                if (is_hi)
+                                {
+                                    #pragma unroll
+                                    for (int r = 0; r < kGroupedMaxC; ++r)
+                                        if (r < rows)
+                                            smem.u.gu.st.part[(((gu_idx * 4u + static_cast<unsigned>(r)) * kHiP + static_cast<unsigned>(pi)) << 6u) + lane] = pacc[r];
+                                }
+                                else
+                                {
+                                    #pragma unroll
+                                    for (int r = 0; r < kGroupedMaxC; ++r)
+                                        if (r < rows)
+                                            acc[r] = (k_parts == 1) ? pacc[r] : device_fp32_contract::add(acc[r], pacc[r]);
+                                }
+                            });
+                    }
+                };
+
+                if constexpr (GateCB == UpCB) runWaveCB.template operator()<GateCB>(iq3_lds, iq2_lds, gate_iq2_glb);
+                else if (!is_up)              runWaveCB.template operator()<GateCB>(iq3_lds, iq2_lds, gate_iq2_glb);
+                else                          runWaveCB.template operator()<UpCB>(nullptr, up_iq2_lds, up_iq2_glb);
+
+                __syncthreads();
+                if (!is_hi)
+                {
+                    #pragma unroll 1
+                    for (int pi = 0; pi < hi_parts; ++pi)
+                    {
+                        #pragma unroll
+                        for (int r = 0; r < kGroupedMaxC; ++r)
+                            if (r < rows)
+                                acc[r] = device_fp32_contract::add(
+                                    acc[r], smem.u.gu.st.part[(((gu_idx * 4u + static_cast<unsigned>(r)) * kHiP + static_cast<unsigned>(pi)) << 6u) + lane]);
+                    }
+                    if (k_parts > 1 && active_parts < k_parts)
+                    {
+                        #pragma unroll
+                        for (int r = 0; r < kGroupedMaxC; ++r)
+                            if (r < rows) acc[r] = device_fp32_contract::add(acc[r], 0.0f);
+                    }
                     #pragma unroll
                     for (int r = 0; r < kGroupedMaxC; ++r)
                         if (r < rows)
-                            acc[r] = device_fp32_contract::add(
-                                acc[r], smem.u.gu.part[(((gu_idx * 4u + static_cast<unsigned>(r)) * kHiP + static_cast<unsigned>(pi)) << 6u) + lane]);
+                            smem.u.gu.st.part[(((gu_idx * 4u + static_cast<unsigned>(r)) * kHiP) << 6u) + lane] = acc[r];
                 }
-                if (k_parts > 1 && active_parts < k_parts)
-                {
-                    #pragma unroll
-                    for (int r = 0; r < kGroupedMaxC; ++r)
-                        if (r < rows) acc[r] = device_fp32_contract::add(acc[r], 0.0f);
-                }
-                #pragma unroll
-                for (int r = 0; r < kGroupedMaxC; ++r)
-                    if (r < rows)
-                        smem.u.gu.part[(((gu_idx * 4u + static_cast<unsigned>(r)) * kHiP) << 6u) + lane] = acc[r];
-            }
-            __syncthreads();
+                __syncthreads();
 
-            if (w_id < static_cast<unsigned>(rows))
-            {
-                const float gv = smem.u.gu.part[(((0u * 4u + w_id) * kHiP) << 6u) + lane];
-                const float uv = smem.u.gu.part[(((1u * 4u + w_id) * kHiP) << 6u) + lane];
-                const unsigned half = lane >> 5u;
-                const unsigned l32 = lane & 31u;
-                const unsigned tile32 = tile64 * 2u + half;
-                if (static_cast<int>(tile32 * 32u + l32) < N)
+                if (w_id < static_cast<unsigned>(rows))
                 {
-                    const float sw = m1BranchlessSwiGLU(gv, uv);
-                    const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + w_id]));
-                    const std::size_t slot = static_cast<std::size_t>(ei);
-                    const std::size_t blk = slot * static_cast<std::size_t>(bpr_n) + static_cast<std::size_t>(tile32);
-                    m1Quantize32ToSoA(
-                        sw, l32,
-                        soa.aq8 + slot * static_cast<std::size_t>(N) + static_cast<std::size_t>(tile32) * 32u,
-                        soa.asc + blk, soa.asm_ + blk);
+                    const float gv = smem.u.gu.st.part[(((0u * 4u + w_id) * kHiP) << 6u) + lane];
+                    const float uv = smem.u.gu.st.part[(((1u * 4u + w_id) * kHiP) << 6u) + lane];
+                    const unsigned half = lane >> 5u;
+                    const unsigned l32 = lane & 31u;
+                    const unsigned tile32 = tile64 * 2u + half;
+                    if (static_cast<int>(tile32 * 32u + l32) < N)
+                    {
+                        const float sw = m1BranchlessSwiGLU(gv, uv);
+                        const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + w_id]));
+                        const std::size_t slot = static_cast<std::size_t>(ei);
+                        const std::size_t blk = slot * static_cast<std::size_t>(bpr_n) + static_cast<std::size_t>(tile32);
+                        m1Quantize32ToSoA(
+                            sw, l32,
+                            soa.aq8 + slot * static_cast<std::size_t>(N) + static_cast<std::size_t>(tile32) * 32u,
+                            soa.asc + blk, soa.asm_ + blk);
+                    }
                 }
             }
         }
     }
 
     // =========================================================================
-    // Phase 2 Fast: 256-Col CTA-Shared Scalar-K$ Down (1 sync/tile, 0-ULP!)
+    // Phase 2 Fast (V9b 64-Col x 4-K-Quarter):
+    //   - 40 claims/group on H=2560 (4x finer tail vs 256-col V6!)
+    //   - 13.06 KB LDS (W0 keeps q0_n parts in regs + 768B w0_acc, W1..W3 up to 12 hi parts ->
+    //     arbitrary F up to 65536, 4 CTAs/CU on gfx906!)
+    //   - 4-wave parallel row epilogue -> direct L2 row_fixed32 (FixedPoint) OR coalesced float4
+    //     NT PCIe stores (FP32Canonical, unioned sub_stage after 1 grid-uniform __syncthreads())!
     // =========================================================================
     template <std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t UpCB>
     __device__ __forceinline__ void runGroupedPhase2Fast(
@@ -1817,8 +2094,8 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         if (num_groups == 0u) return;
 
         const unsigned tid = static_cast<unsigned>(freshTid());
-        const unsigned sub = tid >> 5u;
-        const unsigned l32 = tid & 31u;
+        const unsigned w_id = __builtin_amdgcn_readfirstlane(tid >> 6u);
+        const unsigned lane = tid & 63u;
         const int H = __builtin_amdgcn_readfirstlane(LLAMINAR_GFOLLOWER_FIELD(hidden_columns));
         const int F = __builtin_amdgcn_readfirstlane(LLAMINAR_GFOLLOWER_FIELD(routed_columns));
         const int bpr = __builtin_amdgcn_readfirstlane(F >> 5);
@@ -1828,6 +2105,16 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         const int active_parts = __builtin_amdgcn_readfirstlane(bpp > 0 ? min(k_parts, (bpr + bpp - 1) / bpp) : 0);
         const bool is_hot_shape = (bpr == 20 && k_parts == 16 && bpp == 2);
         const bool need_tail_zero = (k_parts > 1 && active_parts < k_parts);
+
+        const unsigned q_base = static_cast<unsigned>(active_parts) >> 2u;
+        const unsigned q_rem = static_cast<unsigned>(active_parts) & 3u;
+        const unsigned q0_n = q_base + (q_rem > 0u ? 1u : 0u);
+        const unsigned hi_total = static_cast<unsigned>(active_parts) - q0_n;
+        const int my_n_parts = static_cast<int>(q_base + (w_id < q_rem ? 1u : 0u));
+        const int my_p_beg = static_cast<int>(w_id * q_base + min(w_id, q_rem));
+        const int my_b_beg = min(bpr, my_p_beg * bpp);
+        const int my_b_end = min(bpr, (my_p_beg + my_n_parts) * bpp);
+        const unsigned my_slot_base = (w_id > 0u) ? (static_cast<unsigned>(my_p_beg) - q0_n) : 0u;
 
         const bool dst_aligned =
             __builtin_amdgcn_readfirstlane((reinterpret_cast<std::uintptr_t>(dst_base) & 15u) == 0u) && ((H & 3) == 0);
@@ -1889,35 +2176,28 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         const GrpActBytePtr s_sm_base = toGrpActPtr(soa.asm_);
         const std::uint32_t uH = static_cast<std::uint32_t>(H);
         const std::uint32_t bpr_u = static_cast<std::uint32_t>(bpr);
-        const unsigned claims_per_group = __builtin_amdgcn_readfirstlane(static_cast<unsigned>((H + 255) >> 8));
+        const unsigned claims_per_group = __builtin_amdgcn_readfirstlane(static_cast<unsigned>((H + 63) >> 6));
         const unsigned total_claims = __builtin_amdgcn_readfirstlane(num_groups * claims_per_group);
-        float *my_stage = smem.u.dn.sub_stage[sub];
 
-        unsigned iter = 0u;
         #pragma unroll 1
         while (true)
         {
-            // Double-buffered work_item allows 1 __syncthreads() per Down tile with zero race!
-            std::uint32_t *wi_slot = ((iter & 1u) == 0u) ? &smem.hdr.work_item : &smem.hdr.work_item_alt;
-            if (tid == 0u) *wi_slot = atomicAdd(&gh->next_dn_tile, 1u);
+            if (tid == 0u) smem.hdr.work_item = atomicAdd(&gh->next_dn_tile, 1u);
             __syncthreads();
-            const unsigned claim_id = __builtin_amdgcn_readfirstlane(*wi_slot);
+            const unsigned claim_id = __builtin_amdgcn_readfirstlane(smem.hdr.work_item);
             if (claim_id >= total_claims) break;
-            ++iter;
 
             const unsigned g = __builtin_amdgcn_readfirstlane(grpDivClaims(claim_id, claims_per_group));
-            const unsigned tile256 = __builtin_amdgcn_readfirstlane(claim_id - g * claims_per_group);
+            const unsigned tile64 = __builtin_amdgcn_readfirstlane(claim_id - g * claims_per_group);
             const int eid = __builtin_amdgcn_readfirstlane(gh->group_expert[g]);
             const unsigned g_begin = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(gh->group_begin[g]));
             const std::uint8_t raw_cnt = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(gh->group_cnt[g]));
             const int rows = __builtin_amdgcn_readfirstlane(static_cast<int>(raw_cnt & 0x7Fu));
             const bool is_split = ((raw_cnt & 0x80u) != 0u);
 
-            const int first256 = static_cast<int>(tile256 * 256u);
-            const int first_sub = first256 + static_cast<int>(sub * 32u);
-            const int col = first256 + static_cast<int>(tid);
+            const int first64 = static_cast<int>(tile64 * 64u);
+            const int col = first64 + static_cast<int>(lane);
             const bool col_valid = (col < H);
-            const bool full_sub32 = dst_aligned && (first_sub + 32 <= H);
             const std::uint32_t ucol = static_cast<std::uint32_t>(min(col, H - 1));
             const DeviceNativeQuantisedMatrixDesc wdesc = bank_experts[eid].down;
             const auto *wp = readfirstlanePtr(wdesc.payload);
@@ -1925,69 +2205,11 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
             const auto *wm16 = readfirstlanePtr(static_cast<const std::uint16_t *>(wdesc.mins));
             const std::uint8_t w_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(wdesc.metadata_layout));
 
-            auto emitAcc = [&]<int RMax>(const float (&acc)[RMax]) __attribute__((always_inline)) {
-                #pragma unroll 1
-                for (int rr = 0; rr < rows; ++rr)
-                {
-                    float av = acc[0];
-                    #pragma unroll
-                    for (int r = 1; r < RMax; ++r)
-                        if (r == rr) av = acc[r];
-                    if (need_tail_zero)
-                        av = device_fp32_contract::add(av, 0.0f);
-                    const int ei = __builtin_amdgcn_readfirstlane(
-                        static_cast<int>(gh->grouped_entry_idx[g_begin + static_cast<unsigned>(rr)]));
-                    const float swt = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(gh->weights[ei])));
-                    if (use_wire_now != 0u)
-                    {
-                        if (col_valid)
-                        {
-                            const float out_v = rocm_native_quantised_weight_route_rn(swt, av);
-                            const std::int32_t q = moe_activation_packet_device::quantizePrefillFixed32(out_v);
-                            const std::size_t srow = static_cast<std::size_t>(
-                                __builtin_amdgcn_readfirstlane(gh->entry_row[ei]));
-                            atomicAdd(row_fixed32 + srow * static_cast<std::size_t>(H) + static_cast<std::size_t>(col), q);
-                        }
-                    }
-                    else if (first_sub < H)
-                    {
-                        const int orig_slot = __builtin_amdgcn_readfirstlane(gh->original_slots[ei]);
-                        if (orig_slot >= 0 && static_cast<unsigned>(orig_slot) < slot_cap)
-                        {
-                            const std::size_t dst_slot = static_cast<std::size_t>(orig_slot);
-                            const float out_v = col_valid ? rocm_native_quantised_weight_route_rn(swt, av) : 0.0f;
-                            if (full_sub32)
-                            {
-                                my_stage[l32] = out_v;
-#if defined(__HIP_DEVICE_COMPILE__)
-                                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
-                                if (l32 < 8u)
-                                {
-                                    const auto *s4 = reinterpret_cast<const RawInt4 *>(my_stage);
-                                    auto *d4 = reinterpret_cast<RawInt4 *>(
-                                        dst_base + dst_slot * static_cast<std::size_t>(H) + static_cast<std::size_t>(first_sub));
-                                    __builtin_nontemporal_store(s4[l32], d4 + l32);
-                                }
-#if defined(__HIP_DEVICE_COMPILE__)
-                                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
-                            }
-                            else if (col_valid)
-                            {
-                                __builtin_nontemporal_store(
-                                    out_v, dst_base + dst_slot * static_cast<std::size_t>(H) + static_cast<std::size_t>(col));
-                            }
-                        }
-                    }
-                }
-            };
-
-            constexpr bool kDnCanFlatAsym = (DownCB == 5u || DownCB == 7u);
+            float acc[kGroupedMaxC]{};
             const bool hot_sb_ok = is_hot_shape && (!kFastIsSBCodedCapable<DownCB> || w_lay == 0x80u);
-            const bool hot_flat_ok = kDnCanFlatAsym && is_hot_shape && (w_lay == 0u);
-            auto runDnMode = [&]<bool FlatAsym>() __attribute__((always_inline)) {
-                auto runDnHot = [&]<int RMax, int Pipe, bool UseSlc>() __attribute__((always_inline)) {
+            if (__builtin_expect(hot_sb_ok, 1))
+            {
+                auto runDnHot = [&]<int RMax, int Pipe, bool UseSlc, bool Exact>() __attribute__((always_inline)) {
                     std::uint32_t s_eidx_base[RMax];
                     #pragma unroll
                     for (int r = 0; r < RMax; ++r)
@@ -1996,49 +2218,53 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                         const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + idx_r]));
                         s_eidx_base[r] = static_cast<std::uint32_t>(ei) * bpr_u;
                     }
-                    float acc[RMax]{};
-                    v6ScalarKCoreHot<DownCB, RMax, Pipe, 2, (DownCB == 8u), UseSlc, FlatAsym>(
+                    v6ScalarKCoreHot<DownCB, RMax, Pipe, 2, (DownCB == 8u), UseSlc, false, false, Exact>(
                         wp,
                         reinterpret_cast<const std::uint8_t *>(ws16),
                         reinterpret_cast<const std::uint8_t *>(wm16),
-                        ucol, uH, 0, 10, rows, s_eidx_base,
+                        ucol, uH, my_b_beg, my_n_parts, rows, s_eidx_base,
                         s_q8_base, s_sc_base, s_sm_base, dn_iq3_lds, dn_iq2_lds, dn_iq2_glb,
-                        [&](int, const float (&pacc)[RMax]) __attribute__((always_inline)) {
-                            #pragma unroll
-                            for (int r = 0; r < RMax; ++r)
-                                if (r < rows) acc[r] = device_fp32_contract::add(acc[r], pacc[r]);
+                        [&](int pi, const float (&pacc)[RMax]) __attribute__((always_inline)) {
+                            if (w_id == 0u)
+                            {
+                                #pragma unroll
+                                for (int r = 0; r < RMax; ++r)
+                                    if (Exact || r < rows) acc[r] = device_fp32_contract::add(acc[r], pacc[r]);
+                            }
+                            else
+                            {
+                                const unsigned slot_p = my_slot_base + static_cast<unsigned>(pi);
+                                #pragma unroll
+                                for (int r = 0; r < RMax; ++r)
+                                    if (Exact || r < rows)
+                                        smem.u.dn.s.k4.part[((static_cast<unsigned>(r) * 12u + slot_p) << 6u) + lane] = pacc[r];
+                            }
                         });
-                    emitAcc.template operator()<RMax>(acc);
                 };
                 if (rows == 1)
                 {
-                    runDnHot.template operator()<1, kGroupedR1Pipe<DownCB>, true>();
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                    runDnHot.template operator()<1, kGroupedR1Pipe<DownCB>, true, true>();
+#else
+                    runDnHot.template operator()<1, kGroupedR1Pipe<DownCB>, false, true>();
+#endif
                 }
                 else
                 {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                     if constexpr (kGroupedSplitL2CB<DownCB>)
                     {
-                        if (!is_split) runDnHot.template operator()<kGroupedMaxC, 2, true>();
-                        else           runDnHot.template operator()<kGroupedMaxC, 2, false>();
+                        if (!is_split) runDnHot.template operator()<kGroupedMaxC, 2, true, false>();
+                        else           runDnHot.template operator()<kGroupedMaxC, 2, false, false>();
                     }
                     else
                     {
-                        runDnHot.template operator()<kGroupedMaxC, 2, true>();
+                        runDnHot.template operator()<kGroupedMaxC, 2, true, false>();
                     }
 #else
-                    runDnHot.template operator()<kGroupedMaxC, 2, false>();
+                    runDnHot.template operator()<kGroupedMaxC, 2, false, false>();
 #endif
                 }
-            };
-            if (__builtin_expect(hot_sb_ok, 1))
-            {
-                runDnMode.template operator()<false>();
-            }
-            else if (hot_flat_ok)
-            {
-                if constexpr (kDnCanFlatAsym)
-                    runDnMode.template operator()<true>();
             }
             else
             {
@@ -2050,17 +2276,121 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                     const int ei = __builtin_amdgcn_readfirstlane(static_cast<int>(gh->grouped_entry_idx[g_begin + idx_r]));
                     s_eidx_base[r] = static_cast<std::uint32_t>(ei) * bpr_u;
                 }
-                float acc[kGroupedMaxC]{};
                 v6ScalarKCoreGeneral<DownCB, (DownCB == 8u)>(
-                    wp, ws16, wm16, w_lay, ucol, uH, 0, bpr, 0, bpp, rows, s_eidx_base,
+                    wp, ws16, wm16, w_lay, ucol, uH, my_b_beg, my_b_end, my_p_beg, bpp, rows, s_eidx_base,
                     s_q8_base, s_sc_base, s_sm_base, dn_iq3_lds, dn_iq2_lds, dn_iq2_glb,
-                    [&](int, const float (&pacc)[kGroupedMaxC]) __attribute__((always_inline)) {
-                        #pragma unroll
-                        for (int r = 0; r < kGroupedMaxC; ++r)
-                            if (r < rows)
-                                acc[r] = (k_parts == 1) ? pacc[r] : device_fp32_contract::add(acc[r], pacc[r]);
+                    [&](int pi, const float (&pacc)[kGroupedMaxC]) __attribute__((always_inline)) {
+                        if (w_id == 0u)
+                        {
+                            #pragma unroll
+                            for (int r = 0; r < kGroupedMaxC; ++r)
+                                if (r < rows)
+                                    acc[r] = (k_parts == 1) ? pacc[r] : device_fp32_contract::add(acc[r], pacc[r]);
+                        }
+                        else
+                        {
+                            const unsigned slot_p = my_slot_base + static_cast<unsigned>(pi);
+                            #pragma unroll
+                            for (int r = 0; r < kGroupedMaxC; ++r)
+                                if (r < rows)
+                                    smem.u.dn.s.k4.part[((static_cast<unsigned>(r) * 12u + slot_p) << 6u) + lane] = pacc[r];
+                        }
                     });
-                emitAcc.template operator()<kGroupedMaxC>(acc);
+            }
+
+            if (w_id == 0u && rows > 1)
+            {
+                const unsigned ln_w0 = static_cast<unsigned>(freshTid()) & 63u;
+                smem.u.dn.s.k4.w0_acc[0u * 64u + ln_w0] = acc[1];
+                if (rows > 2) smem.u.dn.s.k4.w0_acc[1u * 64u + ln_w0] = acc[2];
+                if (rows > 3) smem.u.dn.s.k4.w0_acc[2u * 64u + ln_w0] = acc[3];
+            }
+            __syncthreads();
+
+            float av = 0.0f;
+            int ei_out = 0;
+            float swt_out = 0.0f;
+            const unsigned tid_ep = static_cast<unsigned>(freshTid());
+            const unsigned wid_ep = __builtin_amdgcn_readfirstlane(tid_ep >> 6u);
+            const unsigned ln_ep = tid_ep & 63u;
+            const bool active_row = (wid_ep < static_cast<unsigned>(rows));
+            if (active_row)
+            {
+                float a = (wid_ep == 0u) ? acc[0] : smem.u.dn.s.k4.w0_acc[(wid_ep - 1u) * 64u + ln_ep];
+                const float *base = smem.u.dn.s.k4.part + ((wid_ep * 12u) << 6u) + ln_ep;
+                if (__builtin_expect(hi_total == 7u, 1))
+                {
+                    #pragma unroll
+                    for (unsigned p = 0u; p < 7u; ++p)
+                        a = device_fp32_contract::add(a, base[p << 6u]);
+                }
+                else
+                {
+                    #pragma unroll 1
+                    for (unsigned p = 0u; p < hi_total; ++p)
+                        a = device_fp32_contract::add(a, base[p << 6u]);
+                }
+                if (need_tail_zero)
+                    a = device_fp32_contract::add(a, 0.0f);
+                av = a;
+                ei_out = __builtin_amdgcn_readfirstlane(
+                    static_cast<int>(gh->grouped_entry_idx[g_begin + wid_ep]));
+                swt_out = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(gh->weights[ei_out])));
+            }
+
+            if (__builtin_expect(use_wire_now != 0u, 1))
+            {
+                if (active_row && col_valid)
+                {
+                    const float out_v = rocm_native_quantised_weight_route_rn(swt_out, av);
+                    const std::int32_t q = moe_activation_packet_device::quantizePrefillFixed32(out_v);
+                    const std::size_t srow = static_cast<std::size_t>(
+                        __builtin_amdgcn_readfirstlane(gh->entry_row[ei_out]));
+                    atomicAdd(row_fixed32 + srow * static_cast<std::size_t>(H) + static_cast<std::size_t>(col), q);
+                }
+            }
+            else
+            {
+                // Cold FP32Canonical path: synchronize once so unioned sub_stage safely reuses k4.part!
+                // Recompute sub/l32 from freshTid() here so LLVM never hoists cold address VGPRs across the hot loop!
+                __syncthreads();
+                const unsigned tid_fp = static_cast<unsigned>(freshTid());
+                const unsigned sub_fp = tid_fp >> 5u;
+                const unsigned l32_fp = tid_fp & 31u;
+                float *my_stage = smem.u.dn.s.sub_stage[sub_fp];
+                const int first_sub = first64 + static_cast<int>(tid_fp & 32u);
+                if (active_row && first_sub < H)
+                {
+                    const int orig_slot = __builtin_amdgcn_readfirstlane(gh->original_slots[ei_out]);
+                    if (orig_slot >= 0 && static_cast<unsigned>(orig_slot) < slot_cap)
+                    {
+                        const std::size_t dst_slot = static_cast<std::size_t>(orig_slot);
+                        const float out_v = col_valid ? rocm_native_quantised_weight_route_rn(swt_out, av) : 0.0f;
+                        const bool full_sub32 = dst_aligned && (first_sub + 32 <= H);
+                        if (full_sub32)
+                        {
+                            my_stage[l32_fp] = out_v;
+#if defined(__HIP_DEVICE_COMPILE__)
+                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+                            if (l32_fp < 8u)
+                            {
+                                const auto *s4 = reinterpret_cast<const RawInt4 *>(my_stage);
+                                auto *d4 = reinterpret_cast<RawInt4 *>(
+                                    dst_base + dst_slot * static_cast<std::size_t>(H) + static_cast<std::size_t>(first_sub));
+                                __builtin_nontemporal_store(s4[l32_fp], d4 + l32_fp);
+                            }
+#if defined(__HIP_DEVICE_COMPILE__)
+                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+                        }
+                        else if (col_valid)
+                        {
+                            __builtin_nontemporal_store(
+                                out_v, dst_base + dst_slot * static_cast<std::size_t>(H) + static_cast<std::size_t>(col));
+                        }
+                    }
+                }
             }
         }
     }
@@ -3077,6 +3407,16 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                     __syncthreads();
                 }
             }
+
+            // Reset lightweight sub-grid P0b/P2b agent sync counters once before Barrier 0.
+            if (tid == 0u)
+            {
+                gh->p0b_push_done = 0u;
+                gh->p0b_peer_ready = 0u;
+                gh->p2b_push_done = 0u;
+                gh->p2b_mask_ready = 0u;
+                gh->p2b_fold_done = 0u;
+            }
         }
 
         // Barrier 0: Block 0 published header + balanced expert groups (or empty return!)
@@ -3108,16 +3448,16 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         const unsigned F = static_cast<unsigned>(LLAMINAR_GFOLLOWER_FIELD(routed_columns));
         const unsigned phys_rows = static_cast<unsigned>(LLAMINAR_GFOLLOWER_FIELD(physical_rows));
         const unsigned top_k = static_cast<unsigned>(LLAMINAR_GFOLLOWER_FIELD(top_k));
-        const GroupedSoAViews soa = makeGroupedSoAViews(
-            LLAMINAR_GFOLLOWER_FIELD(scratch_hidden_q8),
-            LLAMINAR_GFOLLOWER_FIELD(scratch_gate_partials),
-            phys_rows, top_k, H, F);
-        auto *row_fixed32 = LLAMINAR_GFOLLOWER_FIELD(scratch_row_fixed32);
 
         // =====================================================================
         // Phase 0b (ALL CTAs in parallel): In-Switch P2P Broadcast OR Coalesced ExactQ8 / FP32 -> SoA Q8 + Zero row_fixed32
         // =====================================================================
         {
+            const GroupedSoAViews soa = makeGroupedSoAViews(
+                LLAMINAR_GFOLLOWER_FIELD(scratch_hidden_q8),
+                LLAMINAR_GFOLLOWER_FIELD(scratch_gate_partials),
+                phys_rows, top_k, H, F);
+            auto *row_fixed32 = LLAMINAR_GFOLLOWER_FIELD(scratch_row_fixed32);
             const unsigned tid = threadIdx.x;
             const unsigned bid = blockIdx.x;
             const unsigned gdim = gridDim.x;
@@ -3145,36 +3485,86 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 const unsigned K = args.p2p.peer_count;
                 const unsigned my_peer = args.p2p.my_peer_id;
                 const unsigned union_cnt = smem.hdr.p2p_union_count;
-                #pragma unroll 1
-                for (unsigned u = my_peer + bid * K; u < union_cnt; u += gdim * K)
+                auto *gh_mut = LLAMINAR_GFOLLOWER_FIELD(scratch_header);
+                const unsigned push_total =
+                    (union_cnt > my_peer) ? ((union_cnt - 1u - my_peer) / K + 1u) : 0u;
+                const unsigned push_ctas = min(push_total, gdim);
+
+                if (bid < push_ctas)
                 {
-                    const unsigned rid = static_cast<unsigned>(gh->p2p_union_rows[u]);
-                    const unsigned other_peers =
-                        static_cast<unsigned>(gh->p2p_rid_peer_mask[rid]) & ~(1u << my_peer);
-                    const int my_local_row = static_cast<int>(gh->p2p_rid_to_local_row[rid]);
-                    const float *src_row = pkt_hidden + std::size_t(rid) * H;
-                    p2pExactQ8PushRow<256u>(
-                        args.p2p, other_peers, my_local_row, rid, src_row,
-                        soa.hq8, soa.hsc, soa.hsm, smem.u.p0b.q8_stage, H);
+                    #pragma unroll 1
+                    for (unsigned u = my_peer + bid * K; u < union_cnt; u += gdim * K)
+                    {
+                        const unsigned rid = static_cast<unsigned>(gh->p2p_union_rows[u]);
+                        const unsigned other_peers =
+                            static_cast<unsigned>(gh->p2p_rid_peer_mask[rid]) & ~(1u << my_peer);
+                        const int my_local_row = static_cast<int>(gh->p2p_rid_to_local_row[rid]);
+                        const float *src_row = pkt_hidden + std::size_t(rid) * H;
+                        p2pExactQ8PushRow<256u>(
+                            args.p2p, other_peers, my_local_row, rid, src_row,
+                            soa.hq8, soa.hsc, soa.hsm, smem.u.p0b.q8_stage, H);
+                    }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#endif
+                    __syncthreads();
+                    if (tid == 0u)
+                        __hip_atomic_fetch_add(
+                            asGlobal(&gh_mut->p0b_push_done), 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 }
 
-                FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<1>();
-                p2pBlock0SyncPeers<0u>(args.p2p, args.dispatch_packet.control);
-                FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<0>();
-
-                std::uint8_t *own_slab = args.p2p.peer_slabs[my_peer];
-                #pragma unroll 1
-                for (unsigned r = bid; r < lr; r += gdim)
+                // Only Block 0 waits on the <= 4 pushing CTAs and executes the cross-GPU P2P sync!
+                // Eliminates 2 full-grid barriers across all 162..216 CTAs.
+                if (bid == 0u)
                 {
-                    const unsigned rid = static_cast<unsigned>(globalWeight<std::int32_t>(&gh->row_ids[r]));
-                    if (gh->p2p_rid_reader[rid] == static_cast<std::int8_t>(my_peer))
-                        continue;
-                    p2pExactQ8ConsumeRow<256u>(
-                        own_slab, rid,
-                        soa.hq8 + std::size_t(r) * H,
-                        soa.hsc + std::size_t(r) * blocks,
-                        soa.hsm + std::size_t(r) * blocks,
-                        smem.u.p0b.q8_stage, H);
+                    if (tid == 0u && push_ctas > 0u)
+                    {
+                        while (__hip_atomic_load(
+                                   asGlobal(&gh_mut->p0b_push_done), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < push_ctas)
+                            __builtin_amdgcn_s_sleep(1u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                        asm volatile("buffer_wbinvl1_vol" ::: "memory");
+#endif
+                    }
+                    __syncthreads();
+                    p2pBlock0SyncPeers<0u>(args.p2p, args.dispatch_packet.control);
+                    if (tid == 0u)
+                        __hip_atomic_store(
+                            asGlobal(&gh_mut->p0b_peer_ready), 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
+
+                // Only the <= lr (<= 16) consuming CTAs wait on p0b_peer_ready; idle CTAs skip straight to Barrier 1!
+                if (bid < lr)
+                {
+                    if (bid != 0u)
+                    {
+                        if (tid == 0u)
+                        {
+                            while (__hip_atomic_load(
+                                       asGlobal(&gh_mut->p0b_peer_ready), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u)
+                                __builtin_amdgcn_s_sleep(1u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            asm volatile("buffer_wbinvl1_vol" ::: "memory");
+#endif
+                        }
+                        __syncthreads();
+                    }
+                    std::uint8_t *own_slab = args.p2p.peer_slabs[my_peer];
+                    #pragma unroll 1
+                    for (unsigned r = bid; r < lr; r += gdim)
+                    {
+                        const unsigned rid = static_cast<unsigned>(globalWeight<std::int32_t>(&gh->row_ids[r]));
+                        if (gh->p2p_rid_reader[rid] == static_cast<std::int8_t>(my_peer))
+                            continue;
+                        p2pExactQ8ConsumeRow<256u>(
+                            own_slab, rid,
+                            soa.hq8 + std::size_t(r) * H,
+                            soa.hsc + std::size_t(r) * blocks,
+                            soa.hsm + std::size_t(r) * blocks,
+                            smem.u.p0b.q8_stage, H);
+                    }
                 }
             }
             else if (lr > 0u)
@@ -3246,20 +3636,31 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<1>();
 
         // =====================================================================
-        // Phase 1: 64-Col x 2-K-Half Gate+Up + Branchless SwiGLU -> SoA Q8
+        // Phase 1: V9b 32-Col x 4-K-Quarter (or V6 64-Col) Gate+Up + Branchless SwiGLU -> SoA Q8
         // =====================================================================
-        if constexpr (kGroupedFastCB<GateCB> && kGroupedFastCB<UpCB>)
-            runGroupedPhase1Fast<GateCB, DownCB, UpCB>(args, smem, soa, iq_tables);
-        else
-            runGroupedPhase1Slow<GateCB, DownCB, UpCB>(args, smem, soa, iq_tables);
+        {
+            const GroupedSoAViews soa = makeGroupedSoAViews(
+                LLAMINAR_GFOLLOWER_FIELD(scratch_hidden_q8),
+                LLAMINAR_GFOLLOWER_FIELD(scratch_gate_partials),
+                phys_rows, top_k, H, F);
+            if constexpr (kGroupedFastCB<GateCB> && kGroupedFastCB<UpCB>)
+                runGroupedPhase1Fast<GateCB, DownCB, UpCB>(args, smem, soa, iq_tables);
+            else
+                runGroupedPhase1Slow<GateCB, DownCB, UpCB>(args, smem, soa, iq_tables);
+        }
 
         // Barrier 2: All local_live_count SoA SwiGLU activations visible in L2.
         FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<2>();
 
         // =====================================================================
-        // Phase 2: 256-Col CTA-Shared Scalar-K$ Down -> Direct L2 row_fixed32 OR Direct Mapped FP32
+        // Phase 2: V9b 64-Col x 4-K-Quarter Scalar-K$ Down -> Direct L2 row_fixed32 OR Direct Mapped FP32
         // =====================================================================
         {
+            const GroupedSoAViews soa = makeGroupedSoAViews(
+                LLAMINAR_GFOLLOWER_FIELD(scratch_hidden_q8),
+                LLAMINAR_GFOLLOWER_FIELD(scratch_gate_partials),
+                phys_rows, top_k, H, F);
+            auto *row_fixed32 = LLAMINAR_GFOLLOWER_FIELD(scratch_row_fixed32);
             const unsigned use_wire_now = (smem.hdr.use_prefill_wire & 2u) != 0u ? 1u : 0u;
             float *mapped_out = args.return_packet.returned.canonical_route_contributions_fp32;
             const unsigned slot_cap = static_cast<unsigned>(args.return_packet.returned.route_slot_capacity);
@@ -3293,21 +3694,31 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         // Barrier 3: Drain all Down accumulations / direct FP32 stores.
         FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<3>();
 
+        // Early-exit all excess CTAs (92%+ of grid!) right after Barrier 3:
+        // Only <= max(1, min(live_rows, gridDim.x)) CTAs (<= 16) participate in Phase 2b & Phase 3,
+        // eliminating ALL 3 full-grid barriers in Phase 2b (9 -> 4 full-grid barriers/layer)!
+        const unsigned p2b_lr = smem.hdr.live_rows;
+        const unsigned p2b_active_ctas = max(1u, min(p2b_lr, gridDim.x));
+        if (blockIdx.x >= p2b_active_ctas)
+            return;
+
+        auto *row_fixed32 = LLAMINAR_GFOLLOWER_FIELD(scratch_row_fixed32);
+
         // =====================================================================
         // Phase 2b (FixedPoint32Adaptive16): In-Switch P2P Pre-Fold OR 1-Pass Coalesced PCIe Pack!
         // =====================================================================
         if ((smem.hdr.p2p_active_flags & kP2PActiveP2b) != 0u)
         {
+            const unsigned tid = threadIdx.x;
             const unsigned bid = blockIdx.x;
-            const unsigned gdim = gridDim.x;
-            const unsigned lr = smem.hdr.live_rows;
+            const unsigned lr = p2b_lr;
             const unsigned my_peer = args.p2p.my_peer_id;
             auto *gh = LLAMINAR_GFOLLOWER_FIELD(scratch_header);
             auto *mapped_out = asGlobal(args.return_packet.returned.canonical_route_contributions_fp32);
             auto *wide_flags = asGlobal(args.return_packet.returned.row_wide_flags);
 
             #pragma unroll 1
-            for (unsigned row = bid; row < lr; row += gdim)
+            for (unsigned row = bid; row < lr; row += p2b_active_ctas)
             {
                 const unsigned rid = static_cast<unsigned>(globalWeight<std::int32_t>(&gh->row_ids[row]));
                 const int owner = static_cast<int>(gh->p2p_rid_owner[rid]);
@@ -3320,12 +3731,49 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                     nullptr, smem.u.p2b.wi, H);
             }
 
-            FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<4>();
-            p2pBlock0PublishWideMaskAndSync(args.p2p, args.dispatch_packet.control, gh->p2p_my_pushed_wide_mask);
-            FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<3>();
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#endif
+            __syncthreads();
+            if (tid == 0u)
+                __hip_atomic_fetch_add(
+                    asGlobal(&gh->p2b_push_done), 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+
+            if (bid == 0u)
+            {
+                if (tid == 0u)
+                {
+                    while (__hip_atomic_load(
+                               asGlobal(&gh->p2b_push_done), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < p2b_active_ctas)
+                        __builtin_amdgcn_s_sleep(1u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                    asm volatile("buffer_wbinvl1_vol" ::: "memory");
+#endif
+                }
+                __syncthreads();
+                p2pBlock0PublishWideMaskAndSync(args.p2p, args.dispatch_packet.control, gh->p2p_my_pushed_wide_mask);
+                if (tid == 0u)
+                    __hip_atomic_store(
+                        asGlobal(&gh->p2b_mask_ready), 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            else
+            {
+                if (tid == 0u)
+                {
+                    while (__hip_atomic_load(
+                               asGlobal(&gh->p2b_mask_ready), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u)
+                        __builtin_amdgcn_s_sleep(1u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                    asm volatile("buffer_wbinvl1_vol" ::: "memory");
+#endif
+                }
+                __syncthreads();
+            }
 
             #pragma unroll 1
-            for (unsigned row = bid; row < lr; row += gdim)
+            for (unsigned row = bid; row < lr; row += p2b_active_ctas)
             {
                 const unsigned rid = static_cast<unsigned>(globalWeight<std::int32_t>(&gh->row_ids[row]));
                 if (gh->p2p_rid_owner[rid] != static_cast<std::int8_t>(my_peer))
@@ -3340,13 +3788,29 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                     mapped_out, wide_flags,
                     nullptr, smem.u.p2b.wi, H);
             }
-            FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<4>();
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#endif
+            __syncthreads();
+            if (tid == 0u)
+                __hip_atomic_fetch_add(
+                    asGlobal(&gh->p2b_fold_done), 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (bid == 0u && tid == 0u)
+            {
+                while (__hip_atomic_load(
+                           asGlobal(&gh->p2b_fold_done), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < p2b_active_ctas)
+                    __builtin_amdgcn_s_sleep(1u);
+            }
         }
         else if (__builtin_expect(((smem.hdr.use_prefill_wire & 2u) != 0u) && smem.hdr.live_entries > 0u, 0))
         {
             const unsigned tid = threadIdx.x;
-            const unsigned lr = smem.hdr.live_rows;
-            const auto *gh = LLAMINAR_GFOLLOWER_FIELD(scratch_header);
+            const unsigned bid = blockIdx.x;
+            const unsigned lr = p2b_lr;
+            auto *gh = LLAMINAR_GFOLLOWER_FIELD(scratch_header);
             auto *mapped_out = asGlobal(args.return_packet.returned.canonical_route_contributions_fp32);
             auto *wide_flags = asGlobal(args.return_packet.returned.row_wide_flags);
             const unsigned chunks = H >> 3u;
@@ -3355,7 +3819,7 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                 ((reinterpret_cast<std::uintptr_t>(mapped_out) & 15u) == 0u);
 
             #pragma unroll 1
-            for (unsigned row = blockIdx.x; row < lr; row += gridDim.x)
+            for (unsigned row = bid; row < lr; row += p2b_active_ctas)
             {
                 const unsigned e_begin = static_cast<unsigned>(globalWeight<std::int32_t>(&gh->entry_offsets[row]));
                 const unsigned e_end = static_cast<unsigned>(globalWeight<std::int32_t>(&gh->entry_offsets[row + 1u]));
@@ -3384,7 +3848,12 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                             b1 = src_i4[(tid + 256u) * 2u + 1u];
                             if (p2pPairWide(b0, b1)) local_wide = 1;
                         }
-                        const int any_wide = __syncthreads_or(local_wide);
+                        if (tid == 0u) smem.u.p2b.wi = 0;
+                        __syncthreads();
+                        if (__ballot(local_wide != 0) != 0ULL && (tid & 63u) == 0u)
+                            atomicOr(&smem.u.p2b.wi, 1);
+                        __syncthreads();
+                        const int any_wide = smem.u.p2b.wi;
                         if (tid == 0u) wide_flags[row] = any_wide ? 1 : 0;
                         if (!any_wide)
                         {
@@ -3411,7 +3880,12 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                             if (p2pPairWide(src_i4[c_idx * 2u], src_i4[c_idx * 2u + 1u]))
                                 local_wide = 1;
                         }
-                        const int any_wide = __syncthreads_or(local_wide);
+                        if (tid == 0u) smem.u.p2b.wi = 0;
+                        __syncthreads();
+                        if (__ballot(local_wide != 0) != 0ULL && (tid & 63u) == 0u)
+                            atomicOr(&smem.u.p2b.wi, 1);
+                        __syncthreads();
+                        const int any_wide = smem.u.p2b.wi;
                         if (tid == 0u) wide_flags[row] = any_wide ? 1 : 0;
                         if (!any_wide)
                         {
@@ -3440,7 +3914,21 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
                         __builtin_nontemporal_store(src_i32[col], dst_i32 + col);
                 }
             }
-            FastWeightedGridBarrier{LLAMINAR_GFOLLOWER_FIELD(barrier_state)}.sync<4>();
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#endif
+            __syncthreads();
+            if (tid == 0u)
+                __hip_atomic_fetch_add(
+                    asGlobal(&gh->p2b_fold_done), 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (bid == 0u && tid == 0u)
+            {
+                while (__hip_atomic_load(
+                           asGlobal(&gh->p2b_fold_done), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < p2b_active_ctas)
+                    __builtin_amdgcn_s_sleep(1u);
+            }
         }
 
         // =====================================================================
@@ -3493,12 +3981,14 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         }
     }
 
-    /** @brief Specialized 256-thread (4 Wave64, up to 3 CTAs/CU = 162 CTAs on gfx906) V6 grouped follower megakernel. */
+    /** @brief Specialized 256-thread (4 Wave64, up to 4 CTAs/CU = 216 CTAs on gfx906) V9b grouped follower megakernel. */
     template <std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t UpCB = GateCB>
 #if defined(__GFX9__)
     __global__ __launch_bounds__(
         256,
-        (!kGroupedFastCB<GateCB> || !kGroupedFastCB<DownCB> || !kGroupedFastCB<UpCB>) ? 1 : 3)
+        (!kGroupedFastCB<GateCB> || !kGroupedFastCB<DownCB> || !kGroupedFastCB<UpCB>)
+            ? 1
+            : (kGroupedOcc4Eligible<GateCB, DownCB, UpCB> ? 4 : 3))
 #else
     __global__ __launch_bounds__(
         256,
@@ -3508,6 +3998,9 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
         MappedFollowerMoEGroupedArgs args,
         NativeEmbeddingIQTables iq_tables)
     {
+        static_assert(!kGroupedOcc4Eligible<GateCB, DownCB, UpCB> ||
+                          sizeof(GroupedSharedLds<GateCB, DownCB, UpCB>) <= 16384u,
+                      "4-CTA/CU grouped follower specializations must fit within 16 KB LDS");
         __shared__ GroupedSharedLds<GateCB, DownCB, UpCB> smem;
         fastMappedFollowerMoEGroupedBody<GateCB, DownCB, UpCB>(args, iq_tables, smem);
     }

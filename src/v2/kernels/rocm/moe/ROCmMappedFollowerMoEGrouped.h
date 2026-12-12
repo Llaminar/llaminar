@@ -210,6 +210,12 @@ namespace llaminar2::rocm
         std::uint32_t num_groups;
         std::uint32_t next_gu_tile;
         std::uint32_t next_dn_tile;
+        std::uint32_t p0b_push_done;    ///< L2 agent counter: CTAs that finished P0b P2P row pushes.
+        std::uint32_t p0b_peer_ready;   ///< L2 agent flag: Block 0 completed P0b cross-GPU peer sync.
+        std::uint32_t p2b_push_done;    ///< L2 agent counter: active P2b CTAs that finished non-owner P2P pushes.
+        std::uint32_t p2b_mask_ready;   ///< L2 agent flag: Block 0 published wide mask & completed P2b peer sync.
+        std::uint32_t p2b_fold_done;    ///< L2 agent counter: active P2b CTAs that finished owner fold / PCIe stores.
+        std::uint32_t pad_sync;
         std::uint32_t p2p_active_flags; ///< Bit 0: P0b active, Bit 1: P2b active, Bit 2: P2P participating, Bit 3: valid_empty.
         std::uint32_t p2p_union_count;  ///< Distinct physical rows active across >= 1 P2P peer.
         const native_runtime_abi::DeviceMoEExpertDescriptorView *experts_table;

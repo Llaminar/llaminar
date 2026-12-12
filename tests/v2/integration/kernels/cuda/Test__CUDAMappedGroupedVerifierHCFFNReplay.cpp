@@ -2741,3 +2741,389 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, SingleRowSharedHiddenDispatchAndDecod
     ASSERT_EQ(std::memcmp(s1_partials.data(), ref_partials.data(), static_cast<std::size_t>(kTopK) * kH * sizeof(float)), 0)
         << "Stage-1 super-overlapped M1 route_partials 0-ULP mismatch vs GeneralCompat";
 }
+
+/**
+ * @test Whole-expert `Fr=640` (`kb=16`, `bps=2`, `blocks=20 < 32` -> `tail_zero_fix=true`)
+ *       grouped `M=16` replay with forced hot-expert `r_cnt=16 (> 8, has_hi + hi_acc)` and
+ *       `r_cnt=6 (5..8 IMMA)` plus `r_cnt<=4 (DP4A)` across all roofline shards (`ShardQ45a`,
+ *       `ShardQ45b`, `ShardIQa`, `ShardIQb`, `ShardQ6`, `ShardHomA1`) in BOTH `Preweighted`
+ *       and `Raw` modes, PLUS 4-lane grouped Early-Wake ROCm Super-Pipeline (`stage 0` &
+ *       `stage 1` `can_overlap_disp=true` with deferred `SharedQ8Down` in Phase 2b) verifying
+ *       strict `0-ULP` (`memcmp == 0`) parity against `GeneralCompat`!
+ */
+TEST(CUDAMappedGroupedVerifierHCFFNReplay, WholeExpertFr640HotExpertRcntGt8AndEarlyWake4LaneReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+
+    constexpr int kM = 16;
+    constexpr int kH = 2560;
+    constexpr int kR = 320;
+    constexpr int kE = 512;
+    constexpr int kTopK = 10;
+    constexpr int kFr = 640; // 20 K32 blocks with kb=16 -> bps=2, tail_zero_fix=true!
+    constexpr int kFs = 320;
+    constexpr int kLanes = 4;
+    constexpr std::uint64_t kWsGen = 0x51A4F640ULL;
+
+    const auto hc_down = prepareQuantMatrix("Q8_0", kR, 4 * kH, 901u, device, "hot640.hc_dn");
+    const auto hc_up   = prepareQuantMatrix("Q8_0", 4 * kH, kR, 902u, device, "hot640.hc_up");
+    const auto sh_g    = prepareQuantMatrix("Q8_0", kFs, kH, 903u, device, "hot640.sh_g");
+    const auto sh_u    = prepareQuantMatrix("Q8_0", kFs, kH, 904u, device, "hot640.sh_u");
+    const auto sh_d    = prepareQuantMatrix("Q8_0", kH, kFs, 905u, device, "hot640.sh_d");
+
+    // Craft trunk + router weights so that:
+    //  - Expert 0 (owner=0, local): high positive dot on ALL 16 rows -> r_cnt = 16 (> 8, has_hi!)
+    //  - Expert 6 (owner=0, local): high positive dot on rows 0..5 -> r_cnt = 6 (5..8 IMMA!)
+    //  - Expert 12 (owner=0, local): high positive dot on rows 0..2 -> r_cnt = 3 (DP4A!)
+    //  - Experts 2,3,4,5 (owners=2..5, remote lanes 0..3): selected on all 16 rows!
+    std::vector<float> h_trunk(static_cast<std::size_t>(kM) * 4u * kH);
+    for (int r = 0; r < kM; ++r)
+    {
+        for (int c = 0; c < 4 * kH; ++c)
+        {
+            const float base = 0.35f * std::sin(0.011f * static_cast<float>(c + 1) + 0.29f * static_cast<float>(r + 1));
+            h_trunk[static_cast<std::size_t>(r) * 4u * kH + c] = base + ((c % kH == 0) ? 1.5f : 0.0f);
+        }
+    }
+    std::vector<float> h_gain(4u * kH, 1.0f);
+    std::vector<float> h_rtr(static_cast<std::size_t>(kE) * kH);
+    for (int e = 0; e < kE; ++e)
+    {
+        for (int c = 0; c < kH; ++c)
+        {
+            float v = 0.04f * std::cos(0.019f * static_cast<float>(e + 1) + 0.007f * static_cast<float>(c + 1));
+            // Align strong router weight along channel 0/1/2 for deterministic hot-expert clustering
+            if (c < 32)
+            {
+                if (e == 0) v += 0.65f;       // local hot expert (r_cnt == 16!)
+                else if (e == 6) v += 0.38f;  // local medium-hot expert (r_cnt >= 5!)
+                else if (e == 2 || e == 3 || e == 4 || e == 5) v += 0.50f; // remote lanes 0..3
+            }
+            h_rtr[static_cast<std::size_t>(e) * kH + c] = v;
+        }
+    }
+    DeviceArray<float> d_trunk(h_trunk.size()), d_gain(h_gain.size()), d_rtr(h_rtr.size());
+    d_trunk.upload(h_trunk, s.stream);
+    d_gain.upload(h_gain, s.stream);
+    d_rtr.upload(h_rtr, s.stream);
+
+    struct RoofCase { const char *name; const char *gu; const char *dn; mgv::MappedRoutePublicationMode mode; uint32_t seed; };
+    const std::array<RoofCase, 8> cases{{
+        {"Q4K_Q51_Prew",   "Q4_K",    "Q5_1",   mgv::MappedRoutePublicationMode::Preweighted, 910u},
+        {"Q4K_Q51_Raw",    "Q4_K",    "Q5_1",   mgv::MappedRoutePublicationMode::Raw,         915u},
+        {"Q80_Q80_Prew",   "Q8_0",    "Q8_0",   mgv::MappedRoutePublicationMode::Preweighted, 920u},
+        {"Q5K_Q5K_Prew",   "Q5_K",    "Q5_K",   mgv::MappedRoutePublicationMode::Preweighted, 930u},
+        {"IQ3XXS_Q50_Prw", "IQ3_XXS", "Q5_0",   mgv::MappedRoutePublicationMode::Preweighted, 940u},
+        {"IQ4XS_IQ4NL_Pw", "IQ4_XS",  "IQ4_NL", mgv::MappedRoutePublicationMode::Preweighted, 950u},
+        {"Q6K_Q80_Prew",   "Q6_K",    "Q8_0",   mgv::MappedRoutePublicationMode::Preweighted, 960u},
+        {"Q40_Q40_Prew",   "Q4_0",    "Q4_0",   mgv::MappedRoutePublicationMode::Preweighted, 970u},
+    }};
+
+    const std::size_t scratch_bytes =
+        mgv::mappedGroupedVerifierHCFFNScratchBytes(kM, kH, kR, kE, kTopK, kFr, kFs);
+
+    // 4-lane grouped dispatch buffers (exercised on first case at stage 0 and stage 1 can_overlap_disp=true!).
+    DeviceArray<MoEOverlayActivationEpochControl> d_ctrls(kLanes);
+    DeviceArray<MoEOverlayActivationDeviceEpochGrant> d_grants(kLanes);
+    DeviceArray<float> d_shared_hid(static_cast<std::size_t>(kM) * kH);
+    DeviceArray<DeviceMoEOverlayEpochStatus> d_ep_status(1);
+    d_ep_status.zero(s.stream);
+    struct LaneBufs { DeviceArray<std::int32_t> rids, offs, eids, orig, comp; DeviceArray<float> ws; };
+    std::vector<LaneBufs> lbufs;
+    lbufs.reserve(kLanes);
+    for (int l = 0; l < kLanes; ++l)
+    {
+        lbufs.push_back({
+            DeviceArray<std::int32_t>(kM), DeviceArray<std::int32_t>(kM + 1),
+            DeviceArray<std::int32_t>(kM * kTopK), DeviceArray<std::int32_t>(kM * kTopK),
+            DeviceArray<std::int32_t>(kM * kTopK), DeviceArray<float>(kM * kTopK),
+        });
+    }
+
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.name);
+        const auto rt_g = prepareQuantMatrix(tc.gu, kFr, kH, tc.seed + 1u, device, std::string(tc.name) + "_g");
+        const auto rt_u = prepareQuantMatrix(tc.gu, kFr, kH, tc.seed + 2u, device, std::string(tc.name) + "_u");
+        const auto rt_d = prepareQuantMatrix(tc.dn, kH, kFr, tc.seed + 3u, device, std::string(tc.name) + "_d");
+
+        std::vector<DeviceMoEPlacementBank> h_banks(2);
+        std::memset(h_banks.data(), 0, sizeof(DeviceMoEPlacementBank) * 2);
+        h_banks[1].epoch = 11u;
+        h_banks[1].expert_count = kE;
+        for (int e = 0; e < kE; ++e)
+        {
+            const int owner = e % 6;
+            h_banks[1].local_compute_mask[e] = (owner == 0) ? 1u : 0u;
+            h_banks[1].overlay_route_participant[e] = owner;
+            h_banks[1].experts[e].owner_participant = (owner < 2) ? owner : -1;
+            h_banks[1].experts[e].logical_expert_id = e;
+            if (owner == 0)
+            {
+                h_banks[1].experts[e].gate = rt_g.desc;
+                h_banks[1].experts[e].up   = rt_u.desc;
+                h_banks[1].experts[e].down = rt_d.desc;
+            }
+        }
+        DeviceArray<DeviceMoEPlacementBank> d_banks(2);
+        d_banks.upload(h_banks, s.stream);
+        DeviceArray<DeviceMoEOverlayEpochTicket> d_ticket(1);
+        d_ticket.upload({DeviceMoEOverlayEpochTicket{.epoch = 11u, .selector = (3ULL << 1u) | 1u}}, s.stream);
+
+        DeviceArray<std::int32_t> d_rt_eids(kM * kTopK), d_rt_parts(kM * kTopK);
+        DeviceArray<float> d_rt_ws(kM * kTopK);
+        std::vector<DeviceMoELayerRuntime> h_rt_v(1);
+        std::memset(&h_rt_v[0], 0, sizeof(DeviceMoELayerRuntime));
+        h_rt_v[0].participant_id = 0u;
+        h_rt_v[0].participant_count = 2u;
+        h_rt_v[0].expert_count = kE;
+        h_rt_v[0].top_k = kTopK;
+        h_rt_v[0].prefill_route_capacity = kM * kTopK;
+        h_rt_v[0].route_expert_ids = d_rt_eids.ptr;
+        h_rt_v[0].route_weights = d_rt_ws.ptr;
+        h_rt_v[0].route_participant_ids = d_rt_parts.ptr;
+        h_rt_v[0].overlay_epoch_ticket = d_ticket.ptr;
+        h_rt_v[0].overlay_placement_banks = d_banks.ptr;
+        DeviceArray<DeviceMoELayerRuntime> d_rt(1);
+        d_rt.upload(h_rt_v, s.stream);
+
+        DeviceArray<std::int32_t> d_live(1);
+        d_live.upload({kM}, s.stream);
+        DeviceArray<float> d_hc_norm(static_cast<std::size_t>(kM) * 4u * kH);
+        DeviceArray<float> d_hc_dn(static_cast<std::size_t>(kM) * kR), d_hc_act(static_cast<std::size_t>(kM) * kR);
+        DeviceArray<float> d_hc_up(static_cast<std::size_t>(kM) * 4u * kH), d_hc_mix(static_cast<std::size_t>(kM) * kH);
+        DeviceArray<float> d_r_idx(kM * kTopK), d_r_w(kM * kTopK);
+        DeviceArray<float> d_sh_out(static_cast<std::size_t>(kM) * kH);
+        DeviceArray<float> d_partials(static_cast<std::size_t>(kM) * kTopK * kH);
+        DeviceArray<unsigned char> d_scratch(scratch_bytes);
+
+        auto run_case = [&](std::uint64_t gu_mask, std::uint64_t dn_mask,
+                            const mgv::MappedDispatchLaneDescriptor *lanes_ptr, std::uint32_t lane_cnt,
+                            bool shared_hid, mgv::PrefillHCFFNCodebookShard *out_shard) {
+            d_sh_out.fillByte(0x5A, s.stream);
+            d_partials.fillByte(0x5A, s.stream);
+            mgv::MappedGroupedVerifierHCFFNInvocation inv{};
+            inv.row_capacity = kM;
+            inv.live_rows = d_live.ptr;
+            inv.hidden = kH;
+            inv.low_rank = kR;
+            inv.num_experts = kE;
+            inv.top_k = kTopK;
+            inv.routed_intermediate = kFr;
+            inv.shared_intermediate = kFs;
+            inv.hc_eps = 1e-6f;
+            inv.norm_topk_prob = true;
+            inv.route_publication = tc.mode;
+            inv.publish_runtime_route_ledger = true;
+            inv.filter_to_local_runtime_experts = true;
+            inv.trunk_out = d_trunk.ptr;
+            inv.hc_norm_gain = d_gain.ptr;
+            inv.hc_normalized_out = d_hc_norm.ptr;
+            inv.hc_down = makeVerifierProj(hc_down.desc, d_hc_dn.ptr, 64);
+            inv.hc_activated_down_out = d_hc_act.ptr;
+            inv.hc_up_weights = hc_up.desc;
+            inv.hc_read_logits_out = d_hc_up.ptr;
+            inv.hc_mixed_out = d_hc_mix.ptr;
+            inv.router_weights_alt.encoding = mgv::WeightEncoding::FP32;
+            inv.router_weights_alt.floating_weights = d_rtr.ptr;
+            inv.router_weights_alt.n = kE;
+            inv.router_weights_alt.k = kH;
+            inv.routing_indices_out = d_r_idx.ptr;
+            inv.routing_weights_out = d_r_w.ptr;
+            inv.shared_gate = makeVerifierProj(sh_g.desc, nullptr, 16);
+            inv.shared_up   = makeVerifierProj(sh_u.desc, nullptr, 16);
+            inv.shared_down = makeVerifierProj(sh_d.desc, d_sh_out.ptr, kFs / 32);
+            inv.shared_output = d_sh_out.ptr;
+            inv.runtime_layer = d_rt.ptr;
+            inv.routed_gate_up_codebook_mask = gu_mask;
+            inv.routed_down_codebook_mask = dn_mask;
+            inv.routed_gate_up_k_partitions = 16;
+            inv.routed_down_k_partitions = 16; // bps=2, blocks=20 < 32 -> tail_zero_fix=true!
+            inv.route_partials = d_partials.ptr;
+            inv.dispatch_lanes = lanes_ptr;
+            inv.dispatch_lane_count = lane_cnt;
+            inv.dispatch_uses_shared_physical_hidden = shared_hid;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = scratch_bytes;
+
+            const auto adm = mgv::prepareCUDAMappedGroupedVerifierHCFFN(device, inv, kWsGen + ci);
+            *out_shard = adm.shard;
+            ScopedCUDAGraphExec exec;
+            std::size_t nodes = 0u;
+            captureAndRunSingleNode(adm, s.stream, kWsGen + ci, exec, &nodes);
+            EXPECT_EQ(nodes, 1u);
+            return std::make_pair(d_sh_out.download(s.stream), d_partials.download(s.stream));
+        };
+
+        mgv::PrefillHCFFNCodebookShard spec_sh{}, ref_sh{};
+        const auto [spec_shared, spec_parts] = run_case(1ULL << rt_g.desc.codebook_id, 1ULL << rt_d.desc.codebook_id, nullptr, 0u, false, &spec_sh);
+        const auto [ref_shared,  ref_parts]  = run_case(~std::uint64_t{0}, ~std::uint64_t{0}, nullptr, 0u, false, &ref_sh);
+        ASSERT_NE(spec_sh, mgv::PrefillHCFFNCodebookShard::GeneralCompat);
+        ASSERT_EQ(ref_sh,  mgv::PrefillHCFFNCodebookShard::GeneralCompat);
+
+        // Confirm hot local expert actually hit r_cnt >= 9 (> 8, exercising has_hi + hi_acc!)
+        const auto got_idx = d_r_idx.download(s.stream);
+        int max_local_rcnt = 0;
+        std::array<int, kE> e_cnt{};
+        for (int sidx = 0; sidx < kM * kTopK; ++sidx)
+        {
+            const int eid = static_cast<int>(got_idx[sidx]);
+            if ((eid % 6) == 0)
+                max_local_rcnt = std::max(max_local_rcnt, ++e_cnt[eid]);
+        }
+        ASSERT_GE(max_local_rcnt, 9) << "Expected hot local expert with r_cnt >= 9 to exercise has_hi IMMA path";
+
+        ASSERT_EQ(std::memcmp(spec_shared.data(), ref_shared.data(), spec_shared.size() * sizeof(float)), 0)
+            << tc.name << ": shared_output 0-ULP mismatch vs GeneralCompat";
+        ASSERT_EQ(std::memcmp(spec_parts.data(), ref_parts.data(), spec_parts.size() * sizeof(float)), 0)
+            << tc.name << ": route_partials 0-ULP mismatch vs GeneralCompat";
+
+        // On Q4K_Q51_Prew, ALSO prove Early-Wake 4-lane grouped dispatch (Stage 0 + Stage 1 can_overlap_disp=true)!
+        if (ci == 0)
+        {
+            std::vector<MoEOverlayActivationEpochControl> h_ctrls(kLanes);
+            std::memset(h_ctrls.data(), 0, sizeof(MoEOverlayActivationEpochControl) * kLanes);
+            for (int l = 0; l < kLanes; ++l)
+            {
+                auto &c = h_ctrls[l];
+                c.channel.magic = kMoEOverlayActivationMagic;
+                c.channel.abi_version = kMoEOverlayActivationABIVersion;
+                c.channel.buffer_count = kMoEOverlayActivationBufferCount;
+                c.channel.stage_count = 48u;
+                c.channel.lane_ordinal = static_cast<std::uint32_t>(l);
+                c.channel.return_role = static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary);
+                c.channel.cohort_target = -1;
+                c.channel.prefill_wire_policy = static_cast<std::uint32_t>(MoEOverlayActivationPrefillWirePolicy::FP32Canonical);
+                c.channel.channel_nonce = 0xCAFEBABE0000ULL + static_cast<std::uint64_t>(l + 1);
+                c.channel.workspace_generation = kWsGen;
+                c.channel.stage_manifest_digest = 0x2468ACE013579BDFULL;
+                c.channel.source_world_rank = 0;
+                c.channel.target_world_rank = 1;
+                c.channel.source_participant_id = 0;
+                c.channel.target_participant_id = 2 + l;
+                c.channel.source_tier_priority = 0u;
+                c.channel.target_tier_priority = 1u;
+                c.channel.source_domain_ordinal = 0u;
+                c.channel.target_domain_ordinal = 1u;
+                c.channel.graph_role_mask = (1u << static_cast<std::uint32_t>(MoEOverlayInferenceGraphRole::MTPGroupedVerifier));
+                c.identity.epoch_generation = 1u;
+                c.identity.placement_epoch_floor = 11u;
+                c.identity.stage_count = c.channel.stage_count;
+                c.identity.lane_ordinal = c.channel.lane_ordinal;
+                c.identity.return_role = c.channel.return_role;
+                c.identity.cohort_target = c.channel.cohort_target;
+                c.identity.channel_nonce = c.channel.channel_nonce;
+                c.identity.workspace_generation = c.channel.workspace_generation;
+                c.identity.stage_manifest_digest = c.channel.stage_manifest_digest;
+                c.identity.source_world_rank = c.channel.source_world_rank;
+                c.identity.target_world_rank = c.channel.target_world_rank;
+                c.identity.source_participant_id = c.channel.source_participant_id;
+                c.identity.target_participant_id = c.channel.target_participant_id;
+                c.identity.source_tier_priority = c.channel.source_tier_priority;
+                c.identity.target_tier_priority = c.channel.target_tier_priority;
+                c.identity.source_domain_ordinal = c.channel.source_domain_ordinal;
+                c.identity.target_domain_ordinal = c.channel.target_domain_ordinal;
+                c.identity.graph_role = static_cast<std::uint32_t>(MoEOverlayInferenceGraphRole::MTPGroupedVerifier);
+                c.identity.request_count = 1u;
+                c.identity.physical_rows_per_request = static_cast<std::uint32_t>(kM);
+                c.identity.digest = moeOverlayActivationIdentityDigest(c.identity);
+                c.admission.state = static_cast<std::uint32_t>(MoEOverlayActivationAdmissionState::Armed);
+                c.admission.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+                c.admission.ready_signal = kMoEOverlayActivationAdmissionTimeline;
+                c.admission.digest = c.identity.digest;
+                c.admission.last_generation = 1u;
+                c.continuation_status.digest = c.identity.digest;
+                c.continuation_status.generation = 1u;
+                c.continuation_status.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Armed);
+                c.continuation_status.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+                c.continuation_status.last_published_stage = -1;
+                c.continuation_status.last_consumed_stage = -1;
+            }
+            d_ctrls.upload(h_ctrls, s.stream);
+            d_grants.zero(s.stream);
+
+            MoEOverlayRoutePlacementDeviceBinding plc{};
+            plc.ticket = d_ticket.ptr;
+            plc.status = d_ep_status.ptr;
+            plc.banks[0] = {d_banks.ptr[0].overlay_route_participant, &d_banks.ptr[0].epoch};
+            plc.banks[1] = {d_banks.ptr[1].overlay_route_participant, &d_banks.ptr[1].epoch};
+            plc.expert_count = kE;
+
+            for (std::uint32_t stg : {0u, 1u})
+            {
+                const std::uint32_t bidx = moeOverlayActivationBufferIndex(stg);
+                const std::uint64_t tl = moeOverlayActivationLeasedTimelineValue(moeOverlayActivationBufferVisit(stg));
+                std::vector<mgv::MappedDispatchLaneDescriptor> h_ld(kLanes);
+                for (int l = 0; l < kLanes; ++l)
+                {
+                    auto &d = h_ld[l];
+                    std::memset(&d, 0, sizeof(d));
+                    d.packet.hidden_rows_fp32 = d_hc_mix.ptr;
+                    d.packet.route_expert_ids_fp32 = d_r_idx.ptr;
+                    d.packet.route_weights = d_r_w.ptr;
+                    d.packet.placement = plc;
+                    d.packet.joint_route_target = MoEOverlayJointRouteTarget{};
+                    d.packet.active_row_count_device = d_live.ptr;
+                    d.packet.packet.row_ids = lbufs[l].rids.ptr;
+                    d.packet.packet.entry_offsets = lbufs[l].offs.ptr;
+                    d.packet.packet.expert_ids = lbufs[l].eids.ptr;
+                    d.packet.packet.route_weights = lbufs[l].ws.ptr;
+                    d.packet.packet.original_route_slots = lbufs[l].orig.ptr;
+                    d.packet.packet.compact_route_slots = lbufs[l].comp.ptr;
+                    d.packet.packet.hidden_rows_fp32 = d_shared_hid.ptr;
+                    d.packet.packet.row_capacity = kM;
+                    d.packet.packet.entry_capacity = kM * kTopK;
+                    d.packet.packet.d_model = kH;
+                    d.packet.packet.top_k = kTopK;
+                    d.packet.hidden_payload_layout = MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows;
+                    d.packet.control = d_ctrls.ptr + l;
+                    d.packet.grant = d_grants.ptr + l;
+                    d.packet.target_participant_id = 2 + l;
+                    d.packet.retained_stage_count = 48u;
+                    d.packet.physical_rows = kM;
+                    d.packet.stage_ordinal = stg;
+                    d.packet.model_layer_index = static_cast<int>(stg);
+                    d.packet.shared_row_controls = (l == 0) ? d_ctrls.ptr : nullptr;
+                    d.packet.shared_row_target_count = (l == 0) ? static_cast<std::uint32_t>(kLanes) : 0u;
+                    d.packet.shared_row_writer = (l == 0);
+                    d.packet.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+                    d.publication = {&d_ctrls.ptr[l].buffers[bidx].dispatch_signal.value, tl};
+                    d.admission_wait = {&d_ctrls.ptr[l].admission.ready_signal, kMoEOverlayActivationAdmissionTimeline};
+                    d.has_admission_wait = (stg == 0u) ? 1u : 0u;
+                    d.uses_shared_physical_hidden = 1u;
+                    d.publishes_shared_hidden = (l == 0) ? 1u : 0u;
+                }
+                DeviceArray<mgv::MappedDispatchLaneDescriptor> d_ld(kLanes);
+                d_ld.upload(h_ld, s.stream);
+                d_shared_hid.fillByte(0x33, s.stream);
+
+                mgv::PrefillHCFFNCodebookShard ew_sh{};
+                const auto [ew_shared, ew_parts] = run_case(
+                    1ULL << rt_g.desc.codebook_id, 1ULL << rt_d.desc.codebook_id,
+                    d_ld.ptr, kLanes, true, &ew_sh);
+                ASSERT_EQ(ew_sh, spec_sh);
+                ASSERT_EQ(std::memcmp(ew_shared.data(), ref_shared.data(), ew_shared.size() * sizeof(float)), 0)
+                    << "EarlyWake stage=" << stg << " shared_output 0-ULP mismatch";
+                ASSERT_EQ(std::memcmp(ew_parts.data(), ref_parts.data(), ew_parts.size() * sizeof(float)), 0)
+                    << "EarlyWake stage=" << stg << " route_partials 0-ULP mismatch";
+                const auto got_mix = d_hc_mix.download(s.stream);
+                const auto got_shid = d_shared_hid.download(s.stream);
+                ASSERT_EQ(std::memcmp(got_shid.data(), got_mix.data(), got_mix.size() * sizeof(float)), 0)
+                    << "EarlyWake stage=" << stg << " shared physical hidden mismatch";
+                const auto got_ctrls = d_ctrls.download(s.stream);
+                const auto got_grants = d_grants.download(s.stream);
+                for (int l = 0; l < kLanes; ++l)
+                {
+                    ASSERT_EQ(got_ctrls[l].buffers[bidx].dispatch_signal.value, tl) << "stage=" << stg << " lane=" << l;
+                    ASSERT_EQ(got_grants[l].state, static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active));
+                    ASSERT_EQ(got_grants[l].code, static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success));
+                    ASSERT_EQ(got_grants[l].last_published_stage, static_cast<std::int32_t>(stg));
+                    ASSERT_GT(got_grants[l].live_entries, 0u) << "stage=" << stg << " lane=" << l;
+                }
+            }
+        }
+    }
+}
