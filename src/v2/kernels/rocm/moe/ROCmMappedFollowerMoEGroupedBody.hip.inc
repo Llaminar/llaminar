@@ -62,11 +62,13 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
     template <std::uint8_t GateCB, std::uint8_t UpCB>
     inline constexpr bool kGroupedUseV9bP1 = (GateCB == UpCB) && (GateCB != 13u);
 
-    /** @brief Lean codebooks fitting `<= 64` VGPRs & `<= 2 KB` LUT for 4-CTA/CU (`216` CTA) gfx906 occupancy. */
+    /** @brief Lean codebooks fitting `<= 64` VGPRs & `<= 2 KB` LUT for 4-CTA/CU (`216` CTA) gfx906 occupancy.
+     *         Excludes wide-slot Q8_0 (`19u`), which runs faster at 3 CTAs/CU (`162` CTAs) with `Pipe=3` and
+     *         `SLC=1` (`-0.188 ms/tx` on `UD-Q6_K_XL f7` without touching `Q4_K+Q5_K` 4-CTA/CU occupancy). */
     template <std::uint8_t CB>
     inline constexpr bool kGroupedOcc4Codebook =
         (CB == 0u || CB == 4u || CB == 5u || CB == 6u || CB == 7u ||
-         CB == 12u || CB == 15u || CB == 19u || CB == 24u || CB == 25u || CB == 26u);
+         CB == 12u || CB == 15u || CB == 24u || CB == 25u || CB == 26u);
 
     template <std::uint8_t GateCB, std::uint8_t DownCB, std::uint8_t UpCB>
     inline constexpr bool kGroupedOcc4Eligible =
@@ -76,14 +78,15 @@ namespace llaminar2::rocm::mapped_follower_moe_grouped
     template <int CB>
     inline constexpr bool kGroupedSplitL2CB = (CB == 5 || CB == 7 || CB == 8 || CB == 19);
 
-    /** @brief Codebooks whose 2x16B interleaved payloads benefit from L2-cached loads (`aux=0`) even when unsplit. */
+    /** @brief Keep `SLC` (`aux=2`) enabled on unsplit experts (including Q8_0) so streaming weights
+     *         do not thrash MI50's 4 MB L2 cache across concurrent waves. */
     template <int CB>
-    inline constexpr bool kGroupedAlwaysL2CB = (CB == 19);
+    inline constexpr bool kGroupedAlwaysL2CB = false;
 
-    /** @brief Software pipeline depth for `rows == 1` (`Pipe=2` on wide-slot Q5_K/Q8_0/IQ3_S/IQ1_S keeps <= 64 VGPRs -> 0B spills at 4 CTAs/CU!). */
+    /** @brief Software pipeline depth for `rows == 1` (`Pipe=3` on Q8_0 fits cleanly at 3 CTAs/CU with 0B spills!). */
     template <int CB>
     inline constexpr int kGroupedR1Pipe =
-        (CB == 7 || CB == 11 || CB == 16 || CB == 19) ? 2 : 3;
+        (CB == 7 || CB == 11 || CB == 16) ? 2 : 3;
 
     __device__ __forceinline__ unsigned grpDivModSmallRows(unsigned x, unsigned rows, unsigned &rem) noexcept
     {

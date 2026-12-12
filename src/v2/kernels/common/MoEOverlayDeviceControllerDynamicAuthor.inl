@@ -216,6 +216,15 @@
         s_hdr.minimum_net_benefit_ns = economy_ready
             ? loadPeerPublished(&binding.economy->minimum_net_benefit_ns)
             : 0u;
+        s_hdr.token_period_ns = economy_ready
+            ? loadPeerPublished(&binding.economy->token_period_ns)
+            : 0u;
+        s_hdr.extra_async_delay_ns = economy_ready
+            ? loadPeerPublished(&binding.economy->extra_async_delay_ns)
+            : 0u;
+        s_hdr.publish_fence_ns = economy_ready
+            ? loadPeerPublished(&binding.economy->publish_fence_ns)
+            : 0u;
         s_hdr.demand_pub_base =
             scratch.fastArray<const std::uint64_t *>(
                 MoEOverlayDynamicPolicyField::participant_state_base)[demand_pub_pid];
@@ -653,13 +662,38 @@
         if (cycle_length == 0u)
             return score;
 
+        bool same_tier_only = true;
+        std::int32_t common_tier = -1;
+        for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
+        {
+            const std::uint32_t expert = cycle_ptr[edge];
+            const std::int32_t st = s_hdr.target_tier[s_cur_owner[expert]];
+            const std::int32_t dt = s_hdr.target_tier[s_des_owner[expert]];
+            if (st != dt || (common_tier >= 0 && st != common_tier))
+            {
+                same_tier_only = false;
+                break;
+            }
+            common_tier = st;
+        }
+
         constexpr std::uint32_t kMeasuredDemandPhases =
             kMoEOverlayDeviceControllerDemandPhaseCount;
 #pragma unroll
         for (std::uint32_t phase = 0u; phase < kMeasuredDemandPhases; ++phase)
         {
+            std::uint64_t tier_before_cp = 0u;
             for (std::uint32_t p = 0u; p < target_count; ++p)
+            {
                 s_scratch_load[p] = s_phase_target[phase][p];
+                if (same_tier_only && s_hdr.target_tier[p] == common_tier)
+                {
+                    const std::uint64_t b_svc = saturatingMultiply(
+                        s_phase_target[phase][p], s_service[p][phase]);
+                    if (b_svc > tier_before_cp)
+                        tier_before_cp = b_svc;
+                }
+            }
             for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
             {
                 const std::uint32_t expert = cycle_ptr[edge];
@@ -669,7 +703,9 @@
                 s_scratch_load[src] -= demand;
                 s_scratch_load[dst] = saturatingAdd(s_scratch_load[dst], demand);
             }
+            std::uint64_t before_cp = before_critical_path[phase];
             std::uint64_t after_critical_path = 0u;
+            std::uint64_t tier_after_cp = 0u;
             for (std::uint32_t p = 0u; p < target_count; ++p)
             {
                 const std::uint64_t participant_service =
@@ -678,9 +714,52 @@
                     participant_service > after_critical_path
                         ? participant_service
                         : after_critical_path;
+                if (same_tier_only && s_hdr.target_tier[p] == common_tier &&
+                    participant_service > tier_after_cp)
+                {
+                    tier_after_cp = participant_service;
+                }
             }
-            score.service_before_by_phase_ns[phase] =
-                before_critical_path[phase];
+            if (same_tier_only && after_critical_path == before_cp && tier_before_cp > 0u)
+            {
+                if (tier_after_cp < tier_before_cp)
+                {
+                    before_cp = tier_before_cp;
+                    after_critical_path = tier_after_cp;
+                }
+                else if (tier_after_cp == tier_before_cp)
+                {
+                    std::uint32_t peak_before = 0u;
+                    std::uint32_t peak_after = 0u;
+                    std::uint64_t relief_sum = 0u;
+                    for (std::uint32_t p = 0u; p < target_count; ++p)
+                    {
+                        if (s_hdr.target_tier[p] != common_tier)
+                            continue;
+                        const std::uint64_t svc = s_service[p][phase];
+                        const std::uint64_t b_svc = saturatingMultiply(s_phase_target[phase][p], svc);
+                        const std::uint64_t a_svc = saturatingMultiply(s_scratch_load[p], svc);
+                        if (b_svc == tier_before_cp)
+                        {
+                            ++peak_before;
+                            if (a_svc < tier_before_cp)
+                                relief_sum = saturatingAdd(relief_sum, tier_before_cp - a_svc);
+                        }
+                        if (a_svc == tier_before_cp)
+                            ++peak_after;
+                    }
+                    if (peak_before >= 2u && peak_after < peak_before)
+                    {
+                        const std::uint64_t eff_drop = relief_sum / peak_before;
+                        if (eff_drop > 0u)
+                        {
+                            before_cp = tier_before_cp;
+                            after_critical_path = tier_before_cp - eff_drop;
+                        }
+                    }
+                }
+            }
+            score.service_before_by_phase_ns[phase] = before_cp;
             score.service_after_by_phase_ns[phase] = after_critical_path;
         }
 
@@ -780,19 +859,20 @@
         score.improvement_floor_met = true;
         const std::uint64_t gain =
             score.service_before_ns - score.service_after_ns;
-        score.projected_service_gain_ns = projectDynamicServiceGain(
+        const auto quote = moe_rebalance_policy::evaluateAsyncPayoff(
             gain,
             s_hdr.payoff_horizon_tokens,
             s_hdr.routed_experts_per_token,
-            layer_observed_activations);
-        const std::uint64_t measured_cost = saturatingAdd(
+            layer_observed_activations,
             score.transfer_and_repack_ns,
-            score.inference_interference_ns);
-        if (score.projected_service_gain_ns > measured_cost)
-        {
-            score.projected_net_benefit_ns =
-                score.projected_service_gain_ns - measured_cost;
-        }
+            score.inference_interference_ns,
+            s_hdr.token_period_ns,
+            s_hdr.extra_async_delay_ns,
+            s_hdr.publish_fence_ns);
+        score.projected_service_gain_ns = quote.projected_service_gain_ns;
+        if (s_hdr.token_period_ns > 0u)
+            score.inference_interference_ns = quote.exposed_cost_ns;
+        score.projected_net_benefit_ns = quote.projected_net_benefit_ns;
         score.payoff_eligible = score.projected_net_benefit_ns >
             s_hdr.minimum_net_benefit_ns;
         return score;
@@ -900,6 +980,8 @@
         __shared__ std::uint64_t s_target_load[kDynamicAuthorMaxCachedTargets];
         __shared__ std::uint32_t s_do_admission_decay;
         __shared__ std::uint32_t s_need_vram_flush;
+        __shared__ alignas(8) unsigned char
+            s_summary_raw[sizeof(MoEOverlayDynamicLayerPrepSummary)];
         __shared__ union
         {
             struct
@@ -927,6 +1009,12 @@
                 std::uint8_t dfs_sources[kDynamicAuthorMaxCompressedTargets];
                 std::uint16_t dfs_min_edge[kDynamicAuthorMaxCompressedTargets];
                 std::uint32_t cycle[kDynamicAuthorMaxCompressedTargets];
+                std::uint32_t best_cycle[kDynamicAuthorMaxCompressedTargets];
+                std::uint16_t undo_expert[64];
+                std::int16_t undo_owner[64];
+                std::uint64_t saved_phase_target
+                    [kMoEOverlayDeviceControllerDemandPhaseCount]
+                    [kDynamicAuthorMaxSmemMatrixTargets];
             } pass34;
         } s_stage;
 
@@ -1449,6 +1537,15 @@
                 scratch.fastArray<std::uint64_t>(
                     MoEOverlayDynamicPolicyField::minimum_net_benefit_ns)[0] =
                     s_hdr.minimum_net_benefit_ns;
+                scratch.fastArray<std::uint64_t>(
+                    MoEOverlayDynamicPolicyField::token_period_ns)[0] =
+                    s_hdr.token_period_ns;
+                scratch.fastArray<std::uint64_t>(
+                    MoEOverlayDynamicPolicyField::extra_async_delay_ns)[0] =
+                    s_hdr.extra_async_delay_ns;
+                scratch.fastArray<std::uint64_t>(
+                    MoEOverlayDynamicPolicyField::publish_fence_ns)[0] =
+                    s_hdr.publish_fence_ns;
             }
         }
         __syncthreads();
@@ -1590,7 +1687,10 @@
                         greedy_ok = false;
                 }
 
-                MoEOverlayDynamicLayerPrepSummary summary{};
+                auto &summary =
+                    *reinterpret_cast<MoEOverlayDynamicLayerPrepSummary *>(
+                        s_summary_raw);
+                summary = MoEOverlayDynamicLayerPrepSummary{};
                 summary.observations = layer_observations;
                 summary.priority_count = priority_count;
                 if (!greedy_ok || assigned_total != expert_count)
@@ -1626,193 +1726,360 @@
                     }
                     else
                     {
-                        // Precompute immutable phase critical paths & skew mask.
-                        std::uint64_t before_critical_path
-                            [kMoEOverlayDeviceControllerDemandPhaseCount];
-#pragma unroll
-                        for (std::uint32_t phase = 0u;
-                             phase <
-                             kMoEOverlayDeviceControllerDemandPhaseCount;
-                             ++phase)
-                        {
-                            std::uint64_t best = 0u;
-                            for (std::uint32_t p = 0u; p < target_count; ++p)
-                            {
-                                const std::uint64_t svc = saturatingMultiply(
-                                    s_phase_target[phase][p],
-                                    s_service[p][phase]);
-                                if (svc > best)
-                                    best = svc;
-                            }
-                            before_critical_path[phase] = best;
-                        }
-                        std::uint64_t imbalanced_priority_mask = 0u;
-                        for (std::uint32_t r = 0u; r < priority_count; ++r)
-                        {
-                            if (moe_rebalance_policy::
-                                    samePriorityLoadIsImbalanced(
-                                        s_working_load,
-                                        s_hdr.target_priority,
-                                        target_count,
-                                        s_hdr.priorities[r],
-                                        s_hdr.imbalance_threshold_per_mille))
-                            {
-                                imbalanced_priority_mask |=
-                                    (std::uint64_t{1u} << r);
-                            }
-                        }
-
-                        const std::uint32_t pair_slots =
-                            target_count * target_count;
-                        for (std::uint32_t idx = 0u; idx < pair_slots; ++idx)
-                        {
-                            s_stage.pass34.pair_head[idx] =
-                                kDynamicAuthorCompressedEdgeNone;
-                            s_stage.pass34.dead_pair[idx] = 0u;
-                        }
-                        for (std::uint32_t rev = expert_count; rev != 0u; --rev)
-                        {
-                            const std::uint32_t expert = rev - 1u;
-                            s_stage.pass34.enum_flag[expert] = 0u;
-                            const auto u = static_cast<std::uint32_t>(
-                                s_cur_owner[expert]);
-                            const auto v = static_cast<std::uint32_t>(
-                                s_des_owner[expert]);
-                            if (u == v)
-                                continue;
-                            const std::uint32_t slot = u * target_count + v;
-                            s_stage.pass34.pair_next[expert] =
-                                s_stage.pass34.pair_head[slot];
-                            s_stage.pass34.pair_head[slot] =
-                                static_cast<std::uint16_t>(expert);
-                        }
-
+                        const bool use_knapsack =
+                            s_hdr.economy_ready != 0u &&
+                            s_hdr.token_period_ns > 0u &&
+                            s_hdr.layer_count > 1u &&
+                            s_hdr.layer_count <= moe_rebalance_policy::kMaxKnapsackLayers &&
+                            s_hdr.maximum_cycles >= 3u &&
+                            s_hdr.maximum_cycles <= moe_rebalance_policy::kMaxKnapsackSlots &&
+                            s_hdr.maximum_cycles_per_layer > 0u &&
+                            s_hdr.maximum_cycles_per_layer <
+                                moe_rebalance_policy::kMaxKnapsackMenuOptions;
+                        const std::uint32_t max_menu_steps = use_knapsack
+                            ? (s_hdr.maximum_cycles_per_layer <
+                                       (moe_rebalance_policy::kMaxKnapsackMenuOptions - 1u)
+                                   ? s_hdr.maximum_cycles_per_layer
+                                   : (moe_rebalance_policy::kMaxKnapsackMenuOptions - 1u))
+                            : 1u;
+                        summary.knapsack_menu = moe_rebalance_policy::MultiLayerKnapsackMenu{};
+                        std::uint32_t undo_count = 0u;
+                        bool saved_phase_targets = false;
+                        std::uint64_t cum_net_benefit = 0u;
+                        std::uint32_t cum_commands = 0u;
                         bool found_eligible = false;
-                        std::uint32_t search_first = 0u;
-                        while (true)
-                        {
-                            const std::uint32_t cycle_length =
-                                findCompressedDynamicCycle(
-                                    target_count,
-                                    expert_count,
-                                    search_first,
-                                    s_cur_owner,
-                                    s_des_owner,
-                                    s_stage.pass34.enum_flag,
-                                    s_stage.pass34.pair_head,
-                                    s_stage.pass34.pair_next,
-                                    s_stage.pass34.dead_pair,
-                                    s_stage.pass34.dfs_visited,
-                                    s_stage.pass34.dfs_sources,
-                                    s_stage.pass34.dfs_min_edge,
-                                    s_stage.pass34.cycle);
-                            if (cycle_length == 0u)
-                                break;
-                            search_first = s_stage.pass34.cycle[0] + 1u;
-                            if (cycle_length > summary.max_checked_cycle_len)
-                                summary.max_checked_cycle_len = cycle_length;
-                            for (std::uint32_t edge = 0u;
-                                 edge < cycle_length;
-                                 ++edge)
-                            {
-                                s_stage.pass34.enum_flag
-                                    [s_stage.pass34.cycle[edge]] = 1u;
-                            }
-                            if (cycle_length > s_hdr.maximum_commands)
-                                continue;
+                        DynamicPlacementScore sim_working_score = working_score;
+                        bool sim_load_saturated = working_load_saturated;
 
-                            const DynamicPlacementScore candidate_score =
-                                computeCandidateLayerScoreSmem(
-                                    scratch,
-                                    working_score,
-                                    working_load_saturated,
-                                    s_stage.pass34.cycle,
-                                    cycle_length,
-                                    target_count,
-                                    expert_count,
-                                    priority_count,
-                                    s_cur_owner,
-                                    s_des_owner,
-                                    s_working_load,
-                                    s_candidate_load,
-                                    s_hdr.target_priority_rank,
-                                    s_expert_counts);
-                            const bool improves_priority =
-                                candidate_score.priority_cost <
-                                working_score.priority_cost;
-                            bool targets_skew = false;
-                            if (!improves_priority &&
-                                imbalanced_priority_mask != 0u)
+                        for (std::uint32_t step = 0u; step < max_menu_steps; ++step)
+                        {
+                            // Precompute phase critical paths & skew mask for current state.
+                            std::uint64_t before_critical_path
+                                [kMoEOverlayDeviceControllerDemandPhaseCount];
+#pragma unroll
+                            for (std::uint32_t phase = 0u;
+                                 phase <
+                                 kMoEOverlayDeviceControllerDemandPhaseCount;
+                                 ++phase)
                             {
-                                bool same_rank = true;
-                                std::uint32_t cycle_rank = 0u;
+                                std::uint64_t best = 0u;
+                                for (std::uint32_t p = 0u; p < target_count; ++p)
+                                {
+                                    const std::uint64_t svc = saturatingMultiply(
+                                        s_phase_target[phase][p],
+                                        s_service[p][phase]);
+                                    if (svc > best)
+                                        best = svc;
+                                }
+                                before_critical_path[phase] = best;
+                            }
+                            std::uint64_t imbalanced_priority_mask = 0u;
+                            for (std::uint32_t r = 0u; r < priority_count; ++r)
+                            {
+                                if (moe_rebalance_policy::
+                                        samePriorityLoadIsImbalanced(
+                                            s_working_load,
+                                            s_hdr.target_priority,
+                                            target_count,
+                                            s_hdr.priorities[r],
+                                            s_hdr.imbalance_threshold_per_mille))
+                                {
+                                    imbalanced_priority_mask |=
+                                        (std::uint64_t{1u} << r);
+                                }
+                            }
+
+                            const std::uint32_t pair_slots =
+                                target_count * target_count;
+                            for (std::uint32_t idx = 0u; idx < pair_slots; ++idx)
+                            {
+                                s_stage.pass34.pair_head[idx] =
+                                    kDynamicAuthorCompressedEdgeNone;
+                                s_stage.pass34.dead_pair[idx] = 0u;
+                            }
+                            for (std::uint32_t rev = expert_count; rev != 0u; --rev)
+                            {
+                                const std::uint32_t expert = rev - 1u;
+                                s_stage.pass34.enum_flag[expert] = 0u;
+                                const auto u = static_cast<std::uint32_t>(
+                                    s_cur_owner[expert]);
+                                const auto v = static_cast<std::uint32_t>(
+                                    s_des_owner[expert]);
+                                if (u == v)
+                                    continue;
+                                const std::uint32_t slot = u * target_count + v;
+                                s_stage.pass34.pair_next[expert] =
+                                    s_stage.pass34.pair_head[slot];
+                                s_stage.pass34.pair_head[slot] =
+                                    static_cast<std::uint16_t>(expert);
+                            }
+
+                            std::uint32_t best_len = 0u;
+                            DynamicCycleEconomyScore best_econ{};
+                            DynamicPlacementScore best_score{};
+                            std::uint32_t search_first = 0u;
+                            while (true)
+                            {
+                                const std::uint32_t cycle_length =
+                                    findCompressedDynamicCycle(
+                                        target_count,
+                                        expert_count,
+                                        search_first,
+                                        s_cur_owner,
+                                        s_des_owner,
+                                        s_stage.pass34.enum_flag,
+                                        s_stage.pass34.pair_head,
+                                        s_stage.pass34.pair_next,
+                                        s_stage.pass34.dead_pair,
+                                        s_stage.pass34.dfs_visited,
+                                        s_stage.pass34.dfs_sources,
+                                        s_stage.pass34.dfs_min_edge,
+                                        s_stage.pass34.cycle);
+                                if (cycle_length == 0u)
+                                    break;
+                                search_first = s_stage.pass34.cycle[0] + 1u;
+                                if (step == 0u &&
+                                    cycle_length > summary.max_checked_cycle_len)
+                                {
+                                    summary.max_checked_cycle_len = cycle_length;
+                                }
                                 for (std::uint32_t edge = 0u;
                                      edge < cycle_length;
                                      ++edge)
                                 {
-                                    const std::uint32_t e =
-                                        s_stage.pass34.cycle[edge];
-                                    const std::uint32_t sr =
-                                        s_hdr.target_priority_rank
-                                            [s_cur_owner[e]];
-                                    const std::uint32_t dr =
-                                        s_hdr.target_priority_rank
-                                            [s_des_owner[e]];
-                                    if (sr != dr ||
-                                        (edge > 0u && sr != cycle_rank))
+                                    s_stage.pass34.enum_flag
+                                        [s_stage.pass34.cycle[edge]] = 1u;
+                                }
+                                if (cum_commands + cycle_length >
+                                    s_hdr.maximum_commands)
+                                {
+                                    continue;
+                                }
+
+                                const DynamicPlacementScore candidate_score =
+                                    computeCandidateLayerScoreSmem(
+                                        scratch,
+                                        sim_working_score,
+                                        sim_load_saturated,
+                                        s_stage.pass34.cycle,
+                                        cycle_length,
+                                        target_count,
+                                        expert_count,
+                                        priority_count,
+                                        s_cur_owner,
+                                        s_des_owner,
+                                        s_working_load,
+                                        s_candidate_load,
+                                        s_hdr.target_priority_rank,
+                                        s_expert_counts);
+                                const bool improves_priority =
+                                    candidate_score.priority_cost <
+                                    sim_working_score.priority_cost;
+                                bool targets_skew = false;
+                                if (!improves_priority &&
+                                    imbalanced_priority_mask != 0u)
+                                {
+                                    bool same_rank = true;
+                                    std::uint32_t cycle_rank = 0u;
+                                    for (std::uint32_t edge = 0u;
+                                         edge < cycle_length;
+                                         ++edge)
                                     {
-                                        same_rank = false;
+                                        const std::uint32_t e =
+                                            s_stage.pass34.cycle[edge];
+                                        const std::uint32_t sr =
+                                            s_hdr.target_priority_rank
+                                                [s_cur_owner[e]];
+                                        const std::uint32_t dr =
+                                            s_hdr.target_priority_rank
+                                                [s_des_owner[e]];
+                                        if (sr != dr ||
+                                            (edge > 0u && sr != cycle_rank))
+                                        {
+                                            same_rank = false;
+                                            break;
+                                        }
+                                        cycle_rank = sr;
+                                    }
+                                    targets_skew = same_rank &&
+                                        ((imbalanced_priority_mask &
+                                          (std::uint64_t{1u} << cycle_rank)) != 0u);
+                                }
+                                if (!improves_priority && !targets_skew)
+                                {
+                                    if (step == 0u)
+                                        ++summary.rejected_cycles;
+                                    continue;
+                                }
+
+                                const DynamicCycleEconomyScore economy =
+                                    scoreDynamicCycleEconomySmem(
+                                        s_hdr,
+                                        s_stage.pass34.cycle,
+                                        cycle_length,
+                                        target_count,
+                                        layer_observed_activations,
+                                        before_critical_path,
+                                        s_cur_owner,
+                                        s_des_owner,
+                                        s_expert_counts,
+                                        s_phase_expert,
+                                        s_phase_target,
+                                        s_service,
+                                        s_transfer,
+                                        s_interference,
+                                        s_stage.pass34.last_moved,
+                                        s_candidate_load);
+                                if (step == 0u)
+                                {
+                                    summary.residency_rejected_cycles +=
+                                        economy.residency_eligible ? 0u : 1u;
+                                    summary.phase_tradeoff_candidates +=
+                                        economy.phase_non_regressing ? 0u : 1u;
+                                    summary.improvement_floor_rejected_cycles +=
+                                        economy.improvement_floor_met ? 0u : 1u;
+                                    summary.payoff_rejected_cycles +=
+                                        (economy.improvement_floor_met &&
+                                         !economy.payoff_eligible)
+                                            ? 1u
+                                            : 0u;
+                                }
+                                if (!economy.eligible())
+                                {
+                                    if (step == 0u)
+                                        ++summary.rejected_cycles;
+                                    continue;
+                                }
+
+                                found_eligible = true;
+                                if (!use_knapsack)
+                                    break;
+                                if (best_len == 0u ||
+                                    dynamicEconomyScoreBetter(economy, best_econ))
+                                {
+                                    best_len = cycle_length;
+                                    best_econ = economy;
+                                    best_score = candidate_score;
+                                    for (std::uint32_t edge = 0u;
+                                         edge < cycle_length;
+                                         ++edge)
+                                    {
+                                        s_stage.pass34.best_cycle[edge] =
+                                            s_stage.pass34.cycle[edge];
+                                    }
+                                }
+                            }
+
+                            if (!use_knapsack || best_len == 0u)
+                                break;
+
+                            cum_net_benefit = saturatingAdd(
+                                cum_net_benefit,
+                                best_econ.projected_net_benefit_ns);
+                            cum_commands += best_len;
+                            const std::uint32_t opt_idx = step + 1u;
+                            summary.knapsack_menu.cycles[opt_idx] =
+                                static_cast<std::uint8_t>(opt_idx);
+                            summary.knapsack_menu.commands[opt_idx] =
+                                static_cast<std::uint8_t>(
+                                    cum_commands > 255u ? 255u : cum_commands);
+                            summary.knapsack_menu.net_benefit_ns[opt_idx] =
+                                cum_net_benefit;
+                            summary.knapsack_menu.option_count =
+                                static_cast<std::uint8_t>(opt_idx + 1u);
+
+                            if (step + 1u >= max_menu_steps)
+                                break;
+
+                            if (!saved_phase_targets)
+                            {
+#pragma unroll
+                                for (std::uint32_t phase = 0u;
+                                     phase <
+                                     kMoEOverlayDeviceControllerDemandPhaseCount;
+                                     ++phase)
+                                {
+                                    for (std::uint32_t p = 0u; p < target_count; ++p)
+                                    {
+                                        s_stage.pass34.saved_phase_target[phase][p] =
+                                            s_phase_target[phase][p];
+                                    }
+                                }
+                                saved_phase_targets = true;
+                            }
+                            for (std::uint32_t edge = 0u; edge < best_len; ++edge)
+                            {
+                                const std::uint32_t e =
+                                    s_stage.pass34.best_cycle[edge];
+                                s_stage.pass34.undo_expert[undo_count] =
+                                    static_cast<std::uint16_t>(e);
+                                s_stage.pass34.undo_owner[undo_count] =
+                                    s_cur_owner[e];
+                                ++undo_count;
+                                s_cur_owner[e] = s_des_owner[e];
+                            }
+#pragma unroll
+                            for (std::uint32_t phase = 0u;
+                                 phase <
+                                 kMoEOverlayDeviceControllerDemandPhaseCount;
+                                 ++phase)
+                            {
+                                for (std::uint32_t p = 0u; p < target_count; ++p)
+                                    s_phase_target[phase][p] = 0u;
+                                for (std::uint32_t e = 0u; e < expert_count; ++e)
+                                {
+                                    const auto ow = static_cast<std::uint32_t>(
+                                        s_cur_owner[e]);
+                                    s_phase_target[phase][ow] = saturatingAdd(
+                                        s_phase_target[phase][ow],
+                                        s_phase_expert[phase][e]);
+                                }
+                            }
+                            for (std::uint32_t p = 0u; p < target_count; ++p)
+                                s_working_load[p] = 0u;
+                            for (std::uint32_t e = 0u; e < expert_count; ++e)
+                            {
+                                const auto ow =
+                                    static_cast<std::uint32_t>(s_cur_owner[e]);
+                                s_working_load[ow] = saturatingAdd(
+                                    s_working_load[ow], s_expert_counts[e]);
+                            }
+                            sim_working_score = best_score;
+                            sim_load_saturated =
+                                best_score.priority_cost == ~0ull;
+                            if (!sim_load_saturated)
+                            {
+                                for (std::uint32_t p = 0u; p < target_count; ++p)
+                                {
+                                    if (s_working_load[p] == ~0ull)
+                                    {
+                                        sim_load_saturated = true;
                                         break;
                                     }
-                                    cycle_rank = sr;
                                 }
-                                targets_skew = same_rank &&
-                                    ((imbalanced_priority_mask &
-                                      (std::uint64_t{1u} << cycle_rank)) != 0u);
                             }
-                            if (!improves_priority && !targets_skew)
-                            {
-                                ++summary.rejected_cycles;
-                                continue;
-                            }
+                        }
 
-                            const DynamicCycleEconomyScore economy =
-                                scoreDynamicCycleEconomySmem(
-                                    s_hdr,
-                                    s_stage.pass34.cycle,
-                                    cycle_length,
-                                    target_count,
-                                    layer_observed_activations,
-                                    before_critical_path,
-                                    s_cur_owner,
-                                    s_des_owner,
-                                    s_expert_counts,
-                                    s_phase_expert,
-                                    s_phase_target,
-                                    s_service,
-                                    s_transfer,
-                                    s_interference,
-                                    s_stage.pass34.last_moved,
-                                    s_candidate_load);
-                            summary.residency_rejected_cycles +=
-                                economy.residency_eligible ? 0u : 1u;
-                            summary.phase_tradeoff_candidates +=
-                                economy.phase_non_regressing ? 0u : 1u;
-                            summary.improvement_floor_rejected_cycles +=
-                                economy.improvement_floor_met ? 0u : 1u;
-                            summary.payoff_rejected_cycles +=
-                                (economy.improvement_floor_met &&
-                                 !economy.payoff_eligible)
-                                    ? 1u
-                                    : 0u;
-                            if (!economy.eligible())
+                        if (undo_count > 0u)
+                        {
+                            for (std::uint32_t u = undo_count; u > 0u; --u)
                             {
-                                ++summary.rejected_cycles;
-                                continue;
+                                const std::uint32_t idx = u - 1u;
+                                s_cur_owner[s_stage.pass34.undo_expert[idx]] =
+                                    s_stage.pass34.undo_owner[idx];
                             }
-
-                            found_eligible = true;
-                            break;
+#pragma unroll
+                            for (std::uint32_t phase = 0u;
+                                 phase <
+                                 kMoEOverlayDeviceControllerDemandPhaseCount;
+                                 ++phase)
+                            {
+                                for (std::uint32_t p = 0u; p < target_count; ++p)
+                                {
+                                    s_phase_target[phase][p] =
+                                        s_stage.pass34.saved_phase_target[phase][p];
+                                }
+                            }
                         }
 
                         summary.status = found_eligible ? 2u : 1u;
@@ -1960,7 +2227,10 @@
                         greedy_ok = false;
                 }
 
-                MoEOverlayDynamicLayerPrepSummary summary{};
+                auto &summary =
+                    *reinterpret_cast<MoEOverlayDynamicLayerPrepSummary *>(
+                        s_summary_raw);
+                summary = MoEOverlayDynamicLayerPrepSummary{};
                 summary.observations = layer_observations;
                 summary.priority_count = priority_count;
                 if (!greedy_ok || assigned_total != expert_count)
@@ -2006,161 +2276,336 @@
                     {
                         const bool use_compressed_search =
                             target_count <= kDynamicAuthorMaxCompressedTargets;
+                        const bool use_knapsack =
+                            s_hdr.economy_ready != 0u &&
+                            s_hdr.token_period_ns > 0u &&
+                            s_hdr.layer_count > 1u &&
+                            s_hdr.layer_count <= moe_rebalance_policy::kMaxKnapsackLayers &&
+                            s_hdr.maximum_cycles >= 3u &&
+                            s_hdr.maximum_cycles <= moe_rebalance_policy::kMaxKnapsackSlots &&
+                            s_hdr.maximum_cycles_per_layer > 0u &&
+                            s_hdr.maximum_cycles_per_layer <
+                                moe_rebalance_policy::kMaxKnapsackMenuOptions;
+                        const std::uint32_t max_menu_steps = use_knapsack
+                            ? (s_hdr.maximum_cycles_per_layer <
+                                       (moe_rebalance_policy::kMaxKnapsackMenuOptions - 1u)
+                                   ? s_hdr.maximum_cycles_per_layer
+                                   : (moe_rebalance_policy::kMaxKnapsackMenuOptions - 1u))
+                            : 1u;
+                        summary.knapsack_menu = moe_rebalance_policy::MultiLayerKnapsackMenu{};
                         std::uint32_t *const cycle_out =
                             scratch.fastArray<std::uint32_t>(
                                 MoEOverlayDynamicPolicyField::cycle);
+                        std::uint32_t *const best_cycle_out =
+                            scratch.fastArray<std::uint32_t>(
+                                MoEOverlayDynamicPolicyField::best_cycle);
+                        std::int32_t *const saved_cur =
+                            scratch.fastArray<std::int32_t>(
+                                MoEOverlayDynamicPolicyField::candidate_owner);
                         std::uint8_t *const enum_out =
                             scratch.fastArray<std::uint8_t>(
                                 MoEOverlayDynamicPolicyField::enumerated);
-                        if (use_compressed_search)
+                        const std::uint64_t *const p_pe =
+                            scratch.fastArray<std::uint64_t>(
+                                MoEOverlayDynamicPolicyField::phase_expert_counts);
+                        bool saved_initial_owners = false;
+                        std::uint64_t cum_net_benefit = 0u;
+                        std::uint32_t cum_commands = 0u;
+                        bool found_eligible = false;
+                        DynamicPlacementScore sim_working_score = working_score;
+                        bool sim_load_saturated = working_load_saturated;
+
+                        for (std::uint32_t step = 0u; step < max_menu_steps; ++step)
                         {
-                            const std::uint32_t pair_slots =
-                                target_count * target_count;
-                            for (std::uint32_t idx = 0u;
-                                 idx < pair_slots;
-                                 ++idx)
+                            if (use_compressed_search)
                             {
-                                s_stage.pass34.pair_head[idx] =
-                                    kDynamicAuthorCompressedEdgeNone;
-                                s_stage.pass34.dead_pair[idx] = 0u;
+                                const std::uint32_t pair_slots =
+                                    target_count * target_count;
+                                for (std::uint32_t idx = 0u;
+                                     idx < pair_slots;
+                                     ++idx)
+                                {
+                                    s_stage.pass34.pair_head[idx] =
+                                        kDynamicAuthorCompressedEdgeNone;
+                                    s_stage.pass34.dead_pair[idx] = 0u;
+                                }
+                                for (std::uint32_t rev = expert_count;
+                                     rev != 0u;
+                                     --rev)
+                                {
+                                    const std::uint32_t expert = rev - 1u;
+                                    s_stage.pass34.enum_flag[expert] = 0u;
+                                    const auto u = static_cast<std::uint32_t>(
+                                        s_cur_owner[expert]);
+                                    const auto v = static_cast<std::uint32_t>(
+                                        s_des_owner[expert]);
+                                    if (u == v)
+                                        continue;
+                                    const std::uint32_t slot = u * target_count + v;
+                                    s_stage.pass34.pair_next[expert] =
+                                        s_stage.pass34.pair_head[slot];
+                                    s_stage.pass34.pair_head[slot] =
+                                        static_cast<std::uint16_t>(expert);
+                                }
                             }
-                            for (std::uint32_t rev = expert_count;
-                                 rev != 0u;
-                                 --rev)
+                            else
                             {
-                                const std::uint32_t expert = rev - 1u;
-                                s_stage.pass34.enum_flag[expert] = 0u;
-                                const auto u = static_cast<std::uint32_t>(
-                                    s_cur_owner[expert]);
-                                const auto v = static_cast<std::uint32_t>(
-                                    s_des_owner[expert]);
-                                if (u == v)
+                                for (std::uint32_t e = 0u; e < expert_count; ++e)
+                                    enum_out[e] = 0u;
+                            }
+
+                            std::uint32_t best_len = 0u;
+                            DynamicCycleEconomyScore best_econ{};
+                            DynamicPlacementScore best_score{};
+                            std::uint32_t search_first = 0u;
+                            while (true)
+                            {
+                                const std::uint32_t cycle_length =
+                                    use_compressed_search
+                                        ? findCompressedDynamicCycle(
+                                              target_count,
+                                              expert_count,
+                                              search_first,
+                                              s_cur_owner,
+                                              s_des_owner,
+                                              s_stage.pass34.enum_flag,
+                                              s_stage.pass34.pair_head,
+                                              s_stage.pass34.pair_next,
+                                              s_stage.pass34.dead_pair,
+                                              s_stage.pass34.dfs_visited,
+                                              s_stage.pass34.dfs_sources,
+                                              s_stage.pass34.dfs_min_edge,
+                                              cycle_out)
+                                        : findDynamicCycle(
+                                              scratch,
+                                              enum_out,
+                                              target_count,
+                                              expert_count,
+                                              search_first);
+                                if (cycle_length == 0u)
+                                    break;
+                                search_first = cycle_out[0] + 1u;
+                                if (step == 0u &&
+                                    cycle_length > summary.max_checked_cycle_len)
+                                {
+                                    summary.max_checked_cycle_len = cycle_length;
+                                }
+                                for (std::uint32_t edge = 0u;
+                                     edge < cycle_length;
+                                     ++edge)
+                                {
+                                    const std::uint32_t e = cycle_out[edge];
+                                    if (use_compressed_search)
+                                        s_stage.pass34.enum_flag[e] = 1u;
+                                    else
+                                        enum_out[e] = 1u;
+                                }
+                                if (cum_commands + cycle_length >
+                                    s_hdr.maximum_commands)
+                                {
                                     continue;
-                                const std::uint32_t slot = u * target_count + v;
-                                s_stage.pass34.pair_next[expert] =
-                                    s_stage.pass34.pair_head[slot];
-                                s_stage.pass34.pair_head[slot] =
-                                    static_cast<std::uint16_t>(expert);
+                                }
+
+                                const DynamicPlacementScore candidate_score =
+                                    computeCandidateLayerScoreSmem(
+                                        scratch,
+                                        sim_working_score,
+                                        sim_load_saturated,
+                                        cycle_out,
+                                        cycle_length,
+                                        target_count,
+                                        expert_count,
+                                        priority_count,
+                                        s_cur_owner,
+                                        s_des_owner,
+                                        s_working_load,
+                                        s_candidate_load,
+                                        s_hdr.target_priority_rank,
+                                        s_expert_counts);
+                                const bool improves_priority =
+                                    candidate_score.priority_cost <
+                                    sim_working_score.priority_cost;
+                                const bool targets_skew =
+                                    !improves_priority &&
+                                    samePriorityDynamicCycleIsEligible(
+                                        scratch,
+                                        cycle_length,
+                                        target_count,
+                                        expert_count,
+                                        s_hdr.imbalance_threshold_per_mille,
+                                        sim_load_saturated ? nullptr
+                                                           : s_working_load);
+                                if (!improves_priority && !targets_skew)
+                                {
+                                    if (step == 0u)
+                                        ++summary.rejected_cycles;
+                                    continue;
+                                }
+
+                                const DynamicCycleEconomyScore economy =
+                                    scoreDynamicCycleEconomy(
+                                        binding,
+                                        scratch,
+                                        cycle_length,
+                                        layer,
+                                        target_count,
+                                        expert_count,
+                                        s_hdr.transaction,
+                                        s_hdr.minimum_improvement_per_mille,
+                                        &layer_observed_activations,
+                                        s_hdr.routed_experts_per_token,
+                                        priority_count,
+                                        s_hdr.score_margin_permille);
+                                if (step == 0u)
+                                {
+                                    summary.residency_rejected_cycles +=
+                                        economy.residency_eligible ? 0u : 1u;
+                                    summary.phase_tradeoff_candidates +=
+                                        economy.phase_non_regressing ? 0u : 1u;
+                                    summary.improvement_floor_rejected_cycles +=
+                                        economy.improvement_floor_met ? 0u : 1u;
+                                    summary.payoff_rejected_cycles +=
+                                        (economy.improvement_floor_met &&
+                                         !economy.payoff_eligible)
+                                            ? 1u
+                                            : 0u;
+                                }
+                                if (!economy.eligible())
+                                {
+                                    if (step == 0u)
+                                        ++summary.rejected_cycles;
+                                    continue;
+                                }
+
+                                found_eligible = true;
+                                if (!use_knapsack)
+                                    break;
+                                if (best_len == 0u ||
+                                    dynamicEconomyScoreBetter(economy, best_econ))
+                                {
+                                    best_len = cycle_length;
+                                    best_econ = economy;
+                                    best_score = candidate_score;
+                                    for (std::uint32_t edge = 0u;
+                                         edge < cycle_length;
+                                         ++edge)
+                                    {
+                                        best_cycle_out[edge] = cycle_out[edge];
+                                    }
+                                }
+                            }
+
+                            if (!use_knapsack || best_len == 0u)
+                                break;
+
+                            cum_net_benefit = saturatingAdd(
+                                cum_net_benefit,
+                                best_econ.projected_net_benefit_ns);
+                            cum_commands += best_len;
+                            const std::uint32_t opt_idx = step + 1u;
+                            summary.knapsack_menu.cycles[opt_idx] =
+                                static_cast<std::uint8_t>(opt_idx);
+                            summary.knapsack_menu.commands[opt_idx] =
+                                static_cast<std::uint8_t>(
+                                    cum_commands > 255u ? 255u : cum_commands);
+                            summary.knapsack_menu.net_benefit_ns[opt_idx] =
+                                cum_net_benefit;
+                            summary.knapsack_menu.option_count =
+                                static_cast<std::uint8_t>(opt_idx + 1u);
+
+                            if (step + 1u >= max_menu_steps)
+                                break;
+
+                            if (!saved_initial_owners)
+                            {
+                                for (std::uint32_t e = 0u; e < expert_count; ++e)
+                                    saved_cur[e] = p_cur[e];
+                                saved_initial_owners = true;
+                            }
+                            for (std::uint32_t edge = 0u; edge < best_len; ++edge)
+                            {
+                                const std::uint32_t e = best_cycle_out[edge];
+                                const std::int32_t dst = p_des[e];
+                                p_cur[e] = dst;
+                                s_cur_owner[e] = static_cast<std::int16_t>(dst);
+                            }
+#pragma unroll
+                            for (std::uint32_t phase = 0u;
+                                 phase <
+                                 kMoEOverlayDeviceControllerDemandPhaseCount;
+                                 ++phase)
+                            {
+                                std::uint64_t *const pt_row =
+                                    p_ptarget + phase * target_count;
+                                const std::uint64_t *const pe_row =
+                                    p_pe + phase * expert_count;
+                                for (std::uint32_t p = 0u; p < target_count; ++p)
+                                    pt_row[p] = 0u;
+                                for (std::uint32_t e = 0u; e < expert_count; ++e)
+                                {
+                                    const auto ow = static_cast<std::uint32_t>(
+                                        p_cur[e]);
+                                    pt_row[ow] = saturatingAdd(
+                                        pt_row[ow], pe_row[e]);
+                                }
+                            }
+                            if (target_count <= kDynamicAuthorMaxCachedTargets)
+                            {
+                                for (std::uint32_t p = 0u; p < target_count; ++p)
+                                    s_working_load[p] = 0u;
+                                for (std::uint32_t e = 0u; e < expert_count; ++e)
+                                {
+                                    const auto ow = static_cast<std::uint32_t>(
+                                        p_cur[e]);
+                                    s_working_load[ow] = saturatingAdd(
+                                        s_working_load[ow], s_expert_counts[e]);
+                                }
+                            }
+                            sim_working_score = best_score;
+                            sim_load_saturated =
+                                target_count > kDynamicAuthorMaxCachedTargets ||
+                                best_score.priority_cost == ~0ull;
+                            if (!sim_load_saturated)
+                            {
+                                for (std::uint32_t p = 0u; p < target_count; ++p)
+                                {
+                                    if (s_working_load[p] == ~0ull)
+                                    {
+                                        sim_load_saturated = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        else
+
+                        if (saved_initial_owners)
                         {
                             for (std::uint32_t e = 0u; e < expert_count; ++e)
-                                enum_out[e] = 0u;
-                        }
-
-                        bool found_eligible = false;
-                        std::uint32_t search_first = 0u;
-                        while (true)
-                        {
-                            const std::uint32_t cycle_length =
-                                use_compressed_search
-                                    ? findCompressedDynamicCycle(
-                                          target_count,
-                                          expert_count,
-                                          search_first,
-                                          s_cur_owner,
-                                          s_des_owner,
-                                          s_stage.pass34.enum_flag,
-                                          s_stage.pass34.pair_head,
-                                          s_stage.pass34.pair_next,
-                                          s_stage.pass34.dead_pair,
-                                          s_stage.pass34.dfs_visited,
-                                          s_stage.pass34.dfs_sources,
-                                          s_stage.pass34.dfs_min_edge,
-                                          cycle_out)
-                                    : findDynamicCycle(
-                                          scratch,
-                                          enum_out,
-                                          target_count,
-                                          expert_count,
-                                          search_first);
-                            if (cycle_length == 0u)
-                                break;
-                            search_first = cycle_out[0] + 1u;
-                            if (cycle_length > summary.max_checked_cycle_len)
-                                summary.max_checked_cycle_len = cycle_length;
-                            for (std::uint32_t edge = 0u;
-                                 edge < cycle_length;
-                                 ++edge)
                             {
-                                const std::uint32_t e = cycle_out[edge];
-                                if (use_compressed_search)
-                                    s_stage.pass34.enum_flag[e] = 1u;
-                                else
-                                    enum_out[e] = 1u;
+                                p_cur[e] = saved_cur[e];
+                                s_cur_owner[e] =
+                                    static_cast<std::int16_t>(saved_cur[e]);
                             }
-                            if (cycle_length > s_hdr.maximum_commands)
-                                continue;
-
-                            const DynamicPlacementScore candidate_score =
-                                computeCandidateLayerScoreSmem(
-                                    scratch,
-                                    working_score,
-                                    working_load_saturated,
-                                    cycle_out,
-                                    cycle_length,
-                                    target_count,
-                                    expert_count,
-                                    priority_count,
-                                    s_cur_owner,
-                                    s_des_owner,
-                                    s_working_load,
-                                    s_candidate_load,
-                                    s_hdr.target_priority_rank,
-                                    s_expert_counts);
-                            const bool improves_priority =
-                                candidate_score.priority_cost <
-                                working_score.priority_cost;
-                            const bool targets_skew =
-                                !improves_priority &&
-                                samePriorityDynamicCycleIsEligible(
-                                    scratch,
-                                    cycle_length,
-                                    target_count,
-                                    expert_count,
-                                    s_hdr.imbalance_threshold_per_mille,
-                                    working_load_saturated ? nullptr
-                                                           : s_working_load);
-                            if (!improves_priority && !targets_skew)
+#pragma unroll
+                            for (std::uint32_t phase = 0u;
+                                 phase <
+                                 kMoEOverlayDeviceControllerDemandPhaseCount;
+                                 ++phase)
                             {
-                                ++summary.rejected_cycles;
-                                continue;
+                                std::uint64_t *const pt_row =
+                                    p_ptarget + phase * target_count;
+                                const std::uint64_t *const pe_row =
+                                    p_pe + phase * expert_count;
+                                for (std::uint32_t p = 0u; p < target_count; ++p)
+                                    pt_row[p] = 0u;
+                                for (std::uint32_t e = 0u; e < expert_count; ++e)
+                                {
+                                    const auto ow = static_cast<std::uint32_t>(
+                                        p_cur[e]);
+                                    pt_row[ow] = saturatingAdd(
+                                        pt_row[ow], pe_row[e]);
+                                }
                             }
-
-                            const DynamicCycleEconomyScore economy =
-                                scoreDynamicCycleEconomy(
-                                    binding,
-                                    scratch,
-                                    cycle_length,
-                                    layer,
-                                    target_count,
-                                    expert_count,
-                                    s_hdr.transaction,
-                                    s_hdr.minimum_improvement_per_mille,
-                                    &layer_observed_activations,
-                                    s_hdr.routed_experts_per_token,
-                                    priority_count,
-                                    s_hdr.score_margin_permille);
-                            summary.residency_rejected_cycles +=
-                                economy.residency_eligible ? 0u : 1u;
-                            summary.phase_tradeoff_candidates +=
-                                economy.phase_non_regressing ? 0u : 1u;
-                            summary.improvement_floor_rejected_cycles +=
-                                economy.improvement_floor_met ? 0u : 1u;
-                            summary.payoff_rejected_cycles +=
-                                (economy.improvement_floor_met &&
-                                 !economy.payoff_eligible)
-                                    ? 1u
-                                    : 0u;
-                            if (!economy.eligible())
-                            {
-                                ++summary.rejected_cycles;
-                                continue;
-                            }
-
-                            found_eligible = true;
-                            break;
                         }
 
                         summary.status = found_eligible ? 2u : 1u;
@@ -2244,6 +2689,15 @@
                 scratch.fastArray<std::uint64_t>(
                     MoEOverlayDynamicPolicyField::minimum_net_benefit_ns)[0] =
                     s_hdr.minimum_net_benefit_ns;
+                scratch.fastArray<std::uint64_t>(
+                    MoEOverlayDynamicPolicyField::token_period_ns)[0] =
+                    s_hdr.token_period_ns;
+                scratch.fastArray<std::uint64_t>(
+                    MoEOverlayDynamicPolicyField::extra_async_delay_ns)[0] =
+                    s_hdr.extra_async_delay_ns;
+                scratch.fastArray<std::uint64_t>(
+                    MoEOverlayDynamicPolicyField::publish_fence_ns)[0] =
+                    s_hdr.publish_fence_ns;
             }
         }
     }
@@ -2288,6 +2742,21 @@
             s_dfs_sources[kDynamicAuthorMaxCompressedTargets];
         __shared__ std::uint16_t
             s_dfs_min_edge[kDynamicAuthorMaxCompressedTargets];
+        __shared__ alignas(8) unsigned char s_ks_menus_raw
+            [sizeof(moe_rebalance_policy::MultiLayerKnapsackMenu) *
+             moe_rebalance_policy::kMaxKnapsackLayers];
+        __shared__ alignas(8) unsigned char s_ks_scratch_raw
+            [sizeof(moe_rebalance_policy::MultiLayerKnapsackScratch)];
+        __shared__ std::uint8_t
+            s_ks_picked[moe_rebalance_policy::kMaxKnapsackLayers];
+        __shared__ std::uint8_t
+            s_ks_budget[moe_rebalance_policy::kMaxKnapsackLayers];
+        auto *const s_ks_menus =
+            reinterpret_cast<moe_rebalance_policy::MultiLayerKnapsackMenu *>(
+                s_ks_menus_raw);
+        auto &s_ks_scratch =
+            *reinterpret_cast<moe_rebalance_policy::MultiLayerKnapsackScratch *>(
+                s_ks_scratch_raw);
 
         const bool ws_valid =
             launch.policy_workspace.data != nullptr &&
@@ -2334,6 +2803,9 @@
         MoEOverlayDeviceControllerPolicyResult result{};
         result.kind = raw(MoEOverlayDeviceControllerTransactionKind::DynamicPlacement);
         result.layer_scan_next = (s_hdr.layer_scan_start + 1u) % s_hdr.layer_count;
+        result.economy_flags = (s_hdr.economy_ready != 0u && s_hdr.token_period_ns > 0u)
+            ? moe_rebalance_policy::kEconomyFlagAsyncWallPricing
+            : 0u;
         moe_rebalance_policy::DynamicPlacementAxisProgress axis_progress;
 
         const std::uint32_t target_count = s_hdr.target_count;
@@ -2347,13 +2819,56 @@
             base_scratch.fastArray<MoEOverlayDynamicLayerPrepSummary>(
                 MoEOverlayDynamicPolicyField::layer_summaries);
 
+        const bool use_knapsack =
+            s_hdr.economy_ready != 0u &&
+            s_hdr.token_period_ns > 0u &&
+            layer_count > 1u &&
+            layer_count <= moe_rebalance_policy::kMaxKnapsackLayers &&
+            s_hdr.maximum_cycles >= 3u &&
+            s_hdr.maximum_cycles <= moe_rebalance_policy::kMaxKnapsackSlots &&
+            s_hdr.maximum_cycles_per_layer > 0u &&
+            s_hdr.maximum_cycles_per_layer <
+                moe_rebalance_policy::kMaxKnapsackMenuOptions;
+        bool use_knapsack_budget = false;
+        if (use_knapsack)
+        {
+            for (std::uint32_t layer_offset = 0u;
+                 layer_offset < layer_count;
+                 ++layer_offset)
+            {
+                const std::uint32_t layer =
+                    (s_hdr.layer_scan_start + layer_offset) % layer_count;
+                s_ks_menus[layer_offset] = summaries[layer].knapsack_menu;
+                s_ks_budget[layer] = 0u;
+            }
+            moe_rebalance_policy::solveMultiLayerKnapsack1D(
+                s_ks_menus,
+                layer_count,
+                s_hdr.maximum_cycles,
+                s_ks_picked,
+                s_ks_scratch);
+            std::uint32_t total_picked_cycles = 0u;
+            for (std::uint32_t layer_offset = 0u;
+                 layer_offset < layer_count;
+                 ++layer_offset)
+            {
+                const std::uint32_t layer =
+                    (s_hdr.layer_scan_start + layer_offset) % layer_count;
+                const std::uint8_t opt = s_ks_picked[layer_offset];
+                const std::uint8_t cap = s_ks_menus[layer_offset].cycles[opt];
+                s_ks_budget[layer] = cap;
+                total_picked_cycles += cap;
+            }
+            use_knapsack_budget = total_picked_cycles > 0u;
+        }
+
         for (std::uint32_t layer_offset = 0u;
              layer_offset < layer_count;
              ++layer_offset)
         {
             const std::uint32_t layer =
                 (s_hdr.layer_scan_start + layer_offset) % layer_count;
-            const MoEOverlayDynamicLayerPrepSummary summary = summaries[layer];
+            const MoEOverlayDynamicLayerPrepSummary &summary = summaries[layer];
 
             if (summary.status == 3u || summary.status == 4u)
             {
@@ -2369,7 +2884,8 @@
             if (summary.status == 0u)
                 continue;
 
-            if (result.accepted_cycles >= s_hdr.maximum_cycles)
+            if (result.accepted_cycles >= s_hdr.maximum_cycles ||
+                (use_knapsack_budget && s_ks_budget[layer] == 0u))
             {
                 result.priority_cost_before = saturatingAdd(
                     result.priority_cost_before, summary.priority_cost_before);
@@ -2485,8 +3001,11 @@
 
             bool changed_layer = false;
             std::uint32_t layer_cycles = 0u;
+            const std::uint32_t layer_cycle_cap = use_knapsack_budget
+                ? static_cast<std::uint32_t>(s_ks_budget[layer])
+                : s_hdr.maximum_cycles_per_layer;
             while (result.accepted_cycles < s_hdr.maximum_cycles &&
-                   layer_cycles < s_hdr.maximum_cycles_per_layer)
+                   layer_cycles < layer_cycle_cap)
             {
                 const auto preferred_objective = axis_progress.nextObjective(
                     s_hdr.maximum_cycles, result.accepted_cycles);
@@ -2694,7 +3213,8 @@
                     s_hdr.maximum_cycles > result.accepted_cycles
                         ? s_hdr.maximum_cycles - result.accepted_cycles
                         : 0u;
-                if (moe_rebalance_policy::DynamicPlacementAxisProgress::
+                if (!use_knapsack_budget &&
+                    moe_rebalance_policy::DynamicPlacementAxisProgress::
                         searchesLaterLayerBeforeFallback(
                             preferred_objective,
                             best_cycle_length != 0u,

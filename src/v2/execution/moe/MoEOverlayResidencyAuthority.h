@@ -318,6 +318,12 @@ namespace llaminar2
         /** Per-layer cycle cap during Prefill shadow priming (0 uses layout default). */
         uint32_t prefill_prime_max_cycles_per_layer =
             moe_rebalance_policy::kDefaultPrefillPrimeMaxCyclesPerLayer;
+        /** Track 100 asynchronous pricing: old-epoch ns per routed token (0 = legacy blocking cost). */
+        uint64_t token_period_ns = 0;
+        /** Track 100 extra asynchronous delay outside transfer/repack before epoch publication. */
+        uint64_t extra_async_delay_ns = 0;
+        /** Track 100 exposed publication fence latency in ns (0 if already in interference). */
+        uint64_t publish_fence_ns = 0;
 
         /** @return Whether every arithmetic and lifecycle field is usable. */
         [[nodiscard]] bool valid() const noexcept;
@@ -396,6 +402,8 @@ namespace llaminar2
         uint64_t projected_net_benefit_ns = 0;
         uint64_t payoff_rejected_cycles = 0;
         uint64_t residency_rejected_cycles = 0;
+        /** True when Track 100 lag-adjusted asynchronous pricing governed net benefit. */
+        bool async_wall_pricing = false;
 
         /** @return Whether disabled-zero or enabled evidence is coherent. */
         [[nodiscard]] bool valid(bool has_migrations) const noexcept;

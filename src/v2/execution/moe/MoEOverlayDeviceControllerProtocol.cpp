@@ -320,6 +320,8 @@ namespace llaminar2
             evidence.payoff_rejected_cycles;
         command_->residency_rejected_cycles =
             evidence.residency_rejected_cycles;
+        command_->economy_flags = evidence.economy_flags;
+        command_->economy_flags_pad = 0u;
         storeRelease(header_->command_transaction, transaction_id);
         storeRelease(
             header_->state,

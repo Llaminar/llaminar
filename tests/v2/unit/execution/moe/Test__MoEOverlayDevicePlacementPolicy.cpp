@@ -992,6 +992,147 @@ namespace llaminar2::test
         EXPECT_EQ(saturated.updated_phase_count, kMaximum);
         EXPECT_EQ(saturated.combined_count, kMaximum);
     }
+    TEST(Test__MoEOverlayDevicePlacementPolicy,
+         Track100AsyncWallPricingUnlocksProfitableHiddenTransferSwaps)
+    {
+        // Two same-tier participants with severe skew: swap reduces makespan by
+        // 50 activations/window -> 50 * 10 ns = 500 ns/window.
+        // With 256-token horizon, 1 routed expert/token, 100 observed activations:
+        // legacy blocking gain = floor(500 * 256 / 100) = 1280 ns,
+        // transfer_and_repack_ns = 10'000 ns (background DMA), interference = 100 ns.
+        // Legacy blocking rejects (1280 <= 10'100); Track 100 async pricing with
+        // token_period_ns = 1'000'000 ns has lag = ceil(10'000 / 1'000'000) = 1 token,
+        // effective_horizon = 255, gain = floor(500 * 255 / 100) = 1275 ns,
+        // exposed cost = 100 ns -> net = 1175 ns > 0 -> ACCEPTED!
+        auto legacy_input = input(
+            /*priorities=*/{0, 0},
+            /*owners=*/{0, 0, 1, 1},
+            /*counts=*/{50, 50, 0, 0},
+            /*maximum_cycles=*/2u);
+        legacy_input.economy->payoff_horizon_tokens = 256u;
+        legacy_input.economy->routed_experts_per_token = 1u;
+        for (auto &cost : legacy_input.economy->migration_costs)
+        {
+            if (cost.transfer_and_repack_ns != 0u)
+            {
+                cost.transfer_and_repack_ns = 10'000u;
+                cost.inference_interference_ns = 100u;
+            }
+        }
+        const auto legacy_plan =
+            MoEOverlayDevicePlacementPolicyReference::planDynamic(legacy_input);
+        EXPECT_EQ(legacy_plan.evidence.accepted_cycles, 0u);
+        EXPECT_EQ(legacy_plan.evidence.economy_flags, 0u);
+
+        auto async_input = legacy_input;
+        async_input.economy->token_period_ns = 1'000'000u;
+        const auto async_plan =
+            MoEOverlayDevicePlacementPolicyReference::planDynamic(async_input);
+        EXPECT_EQ(async_plan.evidence.accepted_cycles, 1u);
+        EXPECT_EQ(
+            async_plan.evidence.economy_flags,
+            moe_rebalance_policy::kEconomyFlagAsyncWallPricing);
+        EXPECT_EQ(async_plan.evidence.projected_service_gain_ns, 1'275u);
+        EXPECT_EQ(async_plan.evidence.projected_inference_interference_ns, 100u);
+        EXPECT_EQ(async_plan.evidence.projected_net_benefit_ns, 1'175u);
+        EXPECT_TRUE(async_plan.evidence.improves());
+    }
+
+    TEST(Test__MoEOverlayDevicePlacementPolicy,
+         Track97SameTierSkewMaskedByOtherTierAndTiedStragglersIsPriced)
+    {
+        // Participant 0 is tier 0 (fast GPU, high load masking tier 1 on global max).
+        // Participants 1, 2, 3, 4 are tier 1 (4xMI50): p1 and p2 are tied stragglers
+        // at 40 activations each; p3 and p4 sit at 0. Even though tier 0 has
+        // service 1000 * 100 = 100'000 > tier 1 max (40 * 100 = 4000), Track 97
+        // prices the tier-1 same-tier swap via tied-peak multiplicity drop and
+        // accepts same-tier skew relief.
+        auto policy_input = input(
+            /*priorities=*/{0, 1, 1, 1, 1},
+            /*owners=*/{0, 0, 1, 1, 2, 2, 3, 3, 4, 4},
+            /*counts=*/{500, 500, 20, 20, 20, 20, 0, 0, 0, 0},
+            /*maximum_cycles=*/2u);
+        // Make tier 0 service dominate global max while tier 1 is 100 ns/act.
+        for (std::uint32_t p = 0u; p < 5u; ++p)
+        {
+            for (std::uint32_t ph = 0u;
+                 ph < kMoEOverlayDeviceControllerEconomyServicePhaseCount;
+                 ++ph)
+            {
+                policy_input.economy->service_costs[
+                    p * kMoEOverlayDeviceControllerEconomyServicePhaseCount + ph] =
+                    (p == 0u) ? 1000u : 100u;
+            }
+        }
+        policy_input.economy->payoff_horizon_tokens = 256u;
+        policy_input.economy->token_period_ns = 1'000'000u;
+        const auto plan =
+            MoEOverlayDevicePlacementPolicyReference::planDynamic(policy_input);
+        EXPECT_GE(plan.evidence.accepted_cycles, 1u);
+        EXPECT_GT(plan.evidence.same_priority_moves, 0u);
+        EXPECT_TRUE(plan.evidence.improves());
+    }
+
+    TEST(Test__MoEOverlayDevicePlacementPolicy,
+         Track103MultiLayerKnapsackPrioritizesHighValueLaterLayers)
+    {
+        // 6 layers, wave cap = 3 cycles, per-layer cap = 2 cycles.
+        // Layers 0..3 have tiny skew (counts 10 vs 0); Layer 4 has huge skew
+        // (counts 1000 vs 0, 2 cycles available); Layer 5 has medium skew (500 vs 0).
+        // Sequential scan would exhaust all 3 slots in Layers 0..1; Track 103 MCKP
+        // must allocate 2 cycles to Layer 4 and 1 cycle to Layer 5!
+        constexpr std::uint32_t kLayers = 6u;
+        constexpr std::uint32_t kExperts = 4u;
+        MoEOverlayDevicePlacementPolicyInput policy_input;
+        policy_input.num_layers = kLayers;
+        policy_input.num_experts = kExperts;
+        policy_input.base_epoch = 1u;
+        policy_input.layer_start_cursor = 0u;
+        policy_input.minimum_window_activations = 1u;
+        policy_input.maximum_cycles_per_wave = 3u;
+        policy_input.dynamic_maximum_cycles_per_layer = 2u;
+        policy_input.command_capacity = 64u;
+        policy_input.payload_bytes_per_layer.assign(kLayers, 4096u);
+        policy_input.targets = {
+            {.vertex_index = 0u, .tier_priority = 0, .tier_index = 0, .target = MoEOverlayRouteTarget::whole(0)},
+            {.vertex_index = 1u, .tier_priority = 0, .tier_index = 0, .target = MoEOverlayRouteTarget::whole(1)},
+        };
+        policy_input.collected_state.assign(2u * kLayers * kExperts, 0u);
+        policy_input.selected_demand.assign(kLayers * kExperts, 0u);
+        const std::array<std::uint64_t, kLayers> hot_by_layer = {
+            60u, 60u, 60u, 60u, 100u, 80u};
+        const std::array<std::uint64_t, kLayers> cold_by_layer = {
+            40u, 40u, 40u, 40u, 0u, 20u};
+        for (std::uint32_t l = 0u; l < kLayers; ++l)
+        {
+            const std::array<std::uint64_t, kExperts> cnts = {
+                hot_by_layer[l], hot_by_layer[l], cold_by_layer[l], cold_by_layer[l]};
+            const std::array<std::uint32_t, kExperts> own = {0u, 0u, 1u, 1u};
+            for (std::uint32_t e = 0u; e < kExperts; ++e)
+            {
+                policy_input.selected_demand[l * kExperts + e] = cnts[e];
+                policy_input.collected_state[(own[e] * kLayers + l) * kExperts + e] =
+                    moe_rebalance_policy::packCollectedState(
+                        cnts[e], 0u, true, false, true);
+            }
+        }
+        attachMeasuredEconomy(&policy_input);
+        policy_input.economy->token_period_ns = 1'000'000u;
+        const auto plan =
+            MoEOverlayDevicePlacementPolicyReference::planDynamic(policy_input);
+        EXPECT_GT(plan.evidence.accepted_cycles, 0u);
+        bool touched_layer4 = false;
+        bool touched_layer5 = false;
+        for (const auto &cmd : plan.commands)
+        {
+            if (cmd.layer == 4u)
+                touched_layer4 = true;
+            if (cmd.layer == 5u)
+                touched_layer5 = true;
+        }
+        EXPECT_TRUE(touched_layer4) << "MCKP must pick highest-value Layer 4";
+        EXPECT_TRUE(touched_layer5) << "MCKP must pick second-highest Layer 5";
+    }
     /** @brief Recorded global demand remains once-only when every selected expert is external to the root. */
     /** @brief A source-proven singleton cohort obeys complete-fragment receipts rather than whole-cache rules. */
     /** @brief The original heuristic emits original cohort tags and consumes distinct complete-target prices. */

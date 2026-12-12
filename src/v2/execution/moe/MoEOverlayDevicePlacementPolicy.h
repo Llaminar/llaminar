@@ -75,6 +75,12 @@ namespace llaminar2
         /** Per-layer cycle cap during Prefill shadow priming (0 uses layout default). */
         std::uint32_t prefill_prime_max_cycles_per_layer =
             moe_rebalance_policy::kDefaultPrefillPrimeMaxCyclesPerLayer;
+        /** Track 100 asynchronous pricing: old-epoch ns per routed token (0 = legacy blocking). */
+        std::uint64_t token_period_ns = 0u;
+        /** Track 100 extra asynchronous delay outside transfer/repack (ns). */
+        std::uint64_t extra_async_delay_ns = 0u;
+        /** Track 100 exposed publication fence latency (ns). */
+        std::uint64_t publish_fence_ns = 0u;
         /**
          * Optional pre-wave packed 2-bit admission filter `[layer][(E+3)/4]`.
          * Empty means a freshly initialized all-zero filter (wave 1).
@@ -169,6 +175,8 @@ namespace llaminar2
         /** Cycles reaching the net-payoff equation but failing it. */
         std::uint32_t payoff_rejected_cycles = 0u;
         std::uint32_t residency_rejected_cycles = 0u;
+        /** Authoritative economy flags (e.g. kEconomyFlagAsyncWallPricing). */
+        std::uint32_t economy_flags = 0u;
 
         /** @return Whether the accepted plan improves the lexicographic objective. */
         [[nodiscard]] bool improves() const noexcept;

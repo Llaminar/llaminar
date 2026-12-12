@@ -171,6 +171,13 @@ namespace llaminar2
                    projected_inference_interference_ns == 0 &&
                    projected_net_benefit_ns == 0;
         }
+        if (async_wall_pricing)
+        {
+            return projected_service_gain_ns >= projected_inference_interference_ns &&
+                   projected_net_benefit_ns ==
+                       projected_service_gain_ns - projected_inference_interference_ns &&
+                   projected_net_benefit_ns > minimum_net_benefit_ns;
+        }
         if (projected_transfer_and_repack_ns >
             std::numeric_limits<uint64_t>::max() -
                 projected_inference_interference_ns)

@@ -322,14 +322,30 @@ namespace llaminar2
             if (cycle.empty())
                 return score;
 
+            bool same_tier_only = true;
+            std::int32_t common_tier = -1;
+            for (const std::uint32_t expert : cycle)
+            {
+                const std::int32_t st =
+                    input.targets[static_cast<std::size_t>(current[expert])].tier_index;
+                const std::int32_t dt =
+                    input.targets[static_cast<std::size_t>(desired[expert])].tier_index;
+                if (st != dt || (common_tier >= 0 && st != common_tier))
+                {
+                    same_tier_only = false;
+                    break;
+                }
+                common_tier = st;
+            }
+
             /*
              * Every routed participant executes concurrently. The placement-
              * dependent service objective is therefore the slowest complete
              * participant, not a sum over the experts that happen to form the
-             * ownership cycle. This one calculation applies to both axes:
-             * same-tier redistribution and cross-tier promotion/demotion.
-             * Pricing only the moved experts made a large cycle look almost
-             * valueless even when it removed work from the actual straggler.
+             * ownership cycle. For same-tier skew swaps masked by another tier
+             * on the linear window average or by tied stragglers (Track 97),
+             * price the tier's own critical-path reduction (or average relief
+             * across tied peaks when peak multiplicity strictly drops).
              */
             for (std::uint32_t phase = 0u;
                  phase < kMoEOverlayDeviceControllerDemandPhaseCount;
@@ -357,18 +373,65 @@ namespace llaminar2
                 }
                 std::uint64_t before_critical_path = 0u;
                 std::uint64_t after_critical_path = 0u;
+                std::uint64_t tier_before_cp = 0u;
+                std::uint64_t tier_after_cp = 0u;
                 for (std::size_t participant = 0u;
                      participant < input.targets.size();
                      ++participant)
                 {
                     const std::uint64_t service = economy.service_costs[
                         serviceOffset(input, static_cast<std::uint32_t>(participant), layer, phase)];
-                    before_critical_path = std::max(
-                        before_critical_path,
-                        saturatingMultiply(before_load[participant], service));
-                    after_critical_path = std::max(
-                        after_critical_path,
-                        saturatingMultiply(after_load[participant], service));
+                    const std::uint64_t b_svc = saturatingMultiply(before_load[participant], service);
+                    const std::uint64_t a_svc = saturatingMultiply(after_load[participant], service);
+                    before_critical_path = std::max(before_critical_path, b_svc);
+                    after_critical_path = std::max(after_critical_path, a_svc);
+                    if (same_tier_only && input.targets[participant].tier_index == common_tier)
+                    {
+                        tier_before_cp = std::max(tier_before_cp, b_svc);
+                        tier_after_cp = std::max(tier_after_cp, a_svc);
+                    }
+                }
+                if (same_tier_only && after_critical_path == before_critical_path && tier_before_cp > 0u)
+                {
+                    if (tier_after_cp < tier_before_cp)
+                    {
+                        before_critical_path = tier_before_cp;
+                        after_critical_path = tier_after_cp;
+                    }
+                    else if (tier_after_cp == tier_before_cp)
+                    {
+                        std::uint32_t peak_before = 0u;
+                        std::uint32_t peak_after = 0u;
+                        std::uint64_t relief_sum = 0u;
+                        for (std::size_t participant = 0u;
+                             participant < input.targets.size();
+                             ++participant)
+                        {
+                            if (input.targets[participant].tier_index != common_tier)
+                                continue;
+                            const std::uint64_t service = economy.service_costs[
+                                serviceOffset(input, static_cast<std::uint32_t>(participant), layer, phase)];
+                            const std::uint64_t b_svc = saturatingMultiply(before_load[participant], service);
+                            const std::uint64_t a_svc = saturatingMultiply(after_load[participant], service);
+                            if (b_svc == tier_before_cp)
+                            {
+                                ++peak_before;
+                                if (a_svc < tier_before_cp)
+                                    relief_sum = saturatingAdd(relief_sum, tier_before_cp - a_svc);
+                            }
+                            if (a_svc == tier_before_cp)
+                                ++peak_after;
+                        }
+                        if (peak_before >= 2u && peak_after < peak_before)
+                        {
+                            const std::uint64_t eff_drop = relief_sum / peak_before;
+                            if (eff_drop > 0u)
+                            {
+                                before_critical_path = tier_before_cp;
+                                after_critical_path = tier_before_cp - eff_drop;
+                            }
+                        }
+                    }
                 }
                 score.service_before_by_phase_ns[phase] =
                     before_critical_path;
@@ -489,19 +552,20 @@ namespace llaminar2
                 observed_activations = saturatingAdd(
                     observed_activations, count);
             }
-            score.projected_service_gain_ns = projectServiceGain(
+            const auto quote = moe_rebalance_policy::evaluateAsyncPayoff(
                 gain,
                 economy.payoff_horizon_tokens,
                 economy.routed_experts_per_token,
-                observed_activations);
-            const std::uint64_t measured_cost = saturatingAdd(
+                observed_activations,
                 score.transfer_and_repack_ns,
-                score.inference_interference_ns);
-            if (score.projected_service_gain_ns > measured_cost)
-            {
-                score.projected_net_benefit_ns =
-                    score.projected_service_gain_ns - measured_cost;
-            }
+                score.inference_interference_ns,
+                economy.token_period_ns,
+                economy.extra_async_delay_ns,
+                economy.publish_fence_ns);
+            if (economy.token_period_ns > 0u)
+                score.inference_interference_ns = quote.exposed_cost_ns;
+            score.projected_service_gain_ns = quote.projected_service_gain_ns;
+            score.projected_net_benefit_ns = quote.projected_net_benefit_ns;
             score.payoff_eligible = score.projected_net_benefit_ns >
                 economy.minimum_net_benefit_ns;
             return score;
@@ -801,9 +865,13 @@ namespace llaminar2
 
     bool MoEOverlayDevicePlacementPolicyEvidence::improves() const noexcept
     {
-        const std::uint64_t measured_cost = saturatingAdd(
-            projected_transfer_and_repack_ns,
-            projected_inference_interference_ns);
+        const bool async_pricing =
+            (economy_flags & moe_rebalance_policy::kEconomyFlagAsyncWallPricing) != 0u;
+        const std::uint64_t measured_cost = async_pricing
+            ? projected_inference_interference_ns
+            : saturatingAdd(
+                  projected_transfer_and_repack_ns,
+                  projected_inference_interference_ns);
         return accepted_cycles > 0u &&
                projected_service_gain_ns > measured_cost &&
                projected_net_benefit_ns ==
@@ -867,7 +935,43 @@ namespace llaminar2
         plan.evidence.layer_scan_start = input.layer_start_cursor;
         plan.evidence.layer_scan_next =
             (input.layer_start_cursor + 1u) % input.num_layers;
+        plan.evidence.economy_flags =
+            input.economy->token_period_ns > 0u
+                ? moe_rebalance_policy::kEconomyFlagAsyncWallPricing
+                : 0u;
         moe_rebalance_policy::DynamicPlacementAxisProgress axis_progress;
+        const std::uint32_t maximum_commands =
+            input.dynamic_maximum_commands_per_wave == 0u
+                ? input.command_capacity
+                : std::min(
+                      input.command_capacity,
+                      input.dynamic_maximum_commands_per_wave);
+        const bool use_knapsack =
+            input.economy->token_period_ns > 0u &&
+            input.num_layers > 1u &&
+            input.num_layers <= moe_rebalance_policy::kMaxKnapsackLayers &&
+            input.maximum_cycles_per_wave >= 3u &&
+            input.maximum_cycles_per_wave <= moe_rebalance_policy::kMaxKnapsackSlots &&
+            effective_maximum_cycles_per_layer > 0u &&
+            effective_maximum_cycles_per_layer <
+                moe_rebalance_policy::kMaxKnapsackMenuOptions;
+
+        struct PreparedLayerState
+        {
+            std::uint32_t layer = 0u;
+            bool active = false;
+            std::vector<std::uint64_t> counts;
+            std::vector<std::int32_t> current;
+            std::vector<std::int32_t> desired;
+            PlacementScore working_score;
+        };
+        std::vector<PreparedLayerState> prepared(input.num_layers);
+        std::vector<moe_rebalance_policy::MultiLayerKnapsackMenu> knapsack_menus(
+            use_knapsack ? input.num_layers : 0u);
+        std::vector<std::uint8_t> knapsack_picked(
+            use_knapsack ? input.num_layers : 0u, 0u);
+        std::vector<std::uint32_t> knapsack_layer_budget(input.num_layers, 0u);
+        bool use_knapsack_budget = false;
 
         for (std::uint32_t layer_offset = 0u;
              layer_offset < input.num_layers;
@@ -875,9 +979,11 @@ namespace llaminar2
         {
             const std::uint32_t layer =
                 (input.layer_start_cursor + layer_offset) % input.num_layers;
-            std::vector<std::uint64_t> counts(input.num_experts, 0u);
+            auto &state = prepared[layer_offset];
+            state.layer = layer;
+            state.counts.assign(input.num_experts, 0u);
             std::vector<std::uint64_t> window_deltas(input.num_experts, 0u);
-            std::vector<std::int32_t> current(input.num_experts, -1);
+            state.current.assign(input.num_experts, -1);
             std::uint64_t observations = 0u;
             for (std::uint32_t expert = 0u;
                  expert < input.num_experts;
@@ -885,7 +991,7 @@ namespace llaminar2
             {
                 window_deltas[expert] =
                     input.selected_demand[ownerOffset(input, layer, expert)];
-                counts[expert] = window_deltas[expert];
+                state.counts[expert] = window_deltas[expert];
                 std::uint32_t owner_count = 0u;
                 for (std::uint32_t participant = 0u;
                      participant < input.targets.size();
@@ -903,7 +1009,7 @@ namespace llaminar2
                             throw std::invalid_argument(
                                 "ExpertOverlay snapshot owner is not physically resident");
                         }
-                        current[expert] = static_cast<std::int32_t>(participant);
+                        state.current[expert] = static_cast<std::int32_t>(participant);
                         ++owner_count;
                     }
                 }
@@ -912,9 +1018,9 @@ namespace llaminar2
                     throw std::invalid_argument(
                         "ExpertOverlay snapshot must publish exactly one durable owner per expert");
                 }
-                observations = saturatingAdd(observations, counts[expert]);
+                observations = saturatingAdd(observations, state.counts[expert]);
                 plan.candidate_vertex[ownerOffset(input, layer, expert)] =
-                    current[expert];
+                    state.current[expert];
             }
             plan.evidence.snapshot_observations = saturatingAdd(
                 plan.evidence.snapshot_observations, observations);
@@ -986,18 +1092,144 @@ namespace llaminar2
                             input, phase, layer, expert)]);
                 }
                 if (input.economy->historical_window_weight == 0u &&
-                    historical < counts[expert])
+                    historical < state.counts[expert])
                 {
                     throw std::invalid_argument(
                         "ExpertOverlay measured demand predates the current device snapshot");
                 }
-                counts[expert] = historical;
+                state.counts[expert] = historical;
             }
 
-            const auto desired = desiredOwners(
-                input, current, counts, priorities, admission_eligible);
-            PlacementScore working_score = scoreLayer(
-                input, current, counts, priorities);
+            state.desired = desiredOwners(
+                input, state.current, state.counts, priorities, admission_eligible);
+            state.working_score = scoreLayer(
+                input, state.current, state.counts, priorities);
+            state.active = true;
+
+            if (use_knapsack)
+            {
+                auto &menu = knapsack_menus[layer_offset];
+                menu = moe_rebalance_policy::MultiLayerKnapsackMenu{};
+                const std::uint32_t max_menu_cycles = std::min<std::uint32_t>(
+                    effective_maximum_cycles_per_layer,
+                    moe_rebalance_policy::kMaxKnapsackMenuOptions - 1u);
+                auto sim_current = state.current;
+                PlacementScore sim_score = state.working_score;
+                std::vector<bool> sim_excluded(input.num_experts, false);
+                std::uint64_t cum_net_benefit = 0u;
+                std::uint32_t cum_commands = 0u;
+                for (std::uint32_t step = 0u; step < max_menu_cycles; ++step)
+                {
+                    std::vector<bool> enumerated = sim_excluded;
+                    std::vector<std::uint32_t> best_cycle;
+                    CycleEconomyScore best_economy;
+                    while (true)
+                    {
+                        const auto cycle = findCycle(
+                            sim_current,
+                            state.desired,
+                            enumerated,
+                            input.targets.size());
+                        if (cycle.empty())
+                            break;
+                        for (const std::uint32_t expert : cycle)
+                            enumerated[expert] = true;
+                        if (cum_commands + cycle.size() > maximum_commands)
+                            continue;
+                        auto candidate = sim_current;
+                        for (const std::uint32_t expert : cycle)
+                            candidate[expert] = state.desired[expert];
+                        const PlacementScore candidate_score = scoreLayer(
+                            input, candidate, state.counts, priorities);
+                        const bool improves_priority =
+                            candidate_score.priority_cost < sim_score.priority_cost;
+                        const bool targets_skew = !improves_priority &&
+                            samePriorityCycleIsEligible(
+                                input, sim_current, state.desired, state.counts, cycle);
+                        if (!improves_priority && !targets_skew)
+                        {
+                            for (const std::uint32_t expert : cycle)
+                                sim_excluded[expert] = true;
+                            continue;
+                        }
+                        const CycleEconomyScore economy = scoreEconomyCycle(
+                            input,
+                            sim_current,
+                            state.desired,
+                            candidate,
+                            state.counts,
+                            priorities,
+                            cycle,
+                            layer);
+                        if (!economy.eligible())
+                        {
+                            for (const std::uint32_t expert : cycle)
+                                sim_excluded[expert] = true;
+                            continue;
+                        }
+                        if (best_cycle.empty() ||
+                            economyScoreBetter(economy, best_economy))
+                        {
+                            best_cycle = cycle;
+                            best_economy = economy;
+                        }
+                    }
+                    if (best_cycle.empty())
+                        break;
+                    for (const std::uint32_t expert : best_cycle)
+                        sim_current[expert] = state.desired[expert];
+                    sim_score = scoreLayer(
+                        input, sim_current, state.counts, priorities);
+                    std::fill(sim_excluded.begin(), sim_excluded.end(), false);
+                    cum_net_benefit = saturatingAdd(
+                        cum_net_benefit, best_economy.projected_net_benefit_ns);
+                    cum_commands += static_cast<std::uint32_t>(best_cycle.size());
+                    const std::uint32_t k = step + 1u;
+                    menu.cycles[k] = static_cast<std::uint8_t>(k);
+                    menu.commands[k] = static_cast<std::uint8_t>(
+                        std::min<std::uint32_t>(cum_commands, 255u));
+                    menu.net_benefit_ns[k] = cum_net_benefit;
+                    menu.option_count = static_cast<std::uint8_t>(k + 1u);
+                }
+            }
+        }
+
+        if (use_knapsack)
+        {
+            moe_rebalance_policy::MultiLayerKnapsackScratch ks_scratch{};
+            moe_rebalance_policy::solveMultiLayerKnapsack1D(
+                knapsack_menus.data(),
+                input.num_layers,
+                input.maximum_cycles_per_wave,
+                knapsack_picked.data(),
+                ks_scratch);
+            std::uint32_t total_picked_cycles = 0u;
+            for (std::uint32_t layer_offset = 0u;
+                 layer_offset < input.num_layers;
+                 ++layer_offset)
+            {
+                const std::uint32_t layer = prepared[layer_offset].layer;
+                const std::uint8_t opt = knapsack_picked[layer_offset];
+                const std::uint32_t cap = knapsack_menus[layer_offset].cycles[opt];
+                knapsack_layer_budget[layer] = cap;
+                total_picked_cycles += cap;
+            }
+            use_knapsack_budget = total_picked_cycles > 0u;
+        }
+
+        for (std::uint32_t layer_offset = 0u;
+             layer_offset < input.num_layers;
+             ++layer_offset)
+        {
+            auto &state = prepared[layer_offset];
+            if (!state.active)
+                continue;
+            const std::uint32_t layer = state.layer;
+            auto &current = state.current;
+            const auto &counts = state.counts;
+            const auto &desired = state.desired;
+            PlacementScore working_score = state.working_score;
+
             plan.evidence.priority_cost_before = saturatingAdd(
                 plan.evidence.priority_cost_before,
                 working_score.priority_cost);
@@ -1005,18 +1237,26 @@ namespace llaminar2
                 plan.evidence.same_priority_makespan_before,
                 working_score.same_priority_makespan);
 
+            const std::uint32_t layer_cycle_cap = use_knapsack_budget
+                ? knapsack_layer_budget[layer]
+                : effective_maximum_cycles_per_layer;
+            if (use_knapsack_budget && layer_cycle_cap == 0u)
+            {
+                plan.evidence.priority_cost_after = saturatingAdd(
+                    plan.evidence.priority_cost_after,
+                    working_score.priority_cost);
+                plan.evidence.same_priority_makespan_after = saturatingAdd(
+                    plan.evidence.same_priority_makespan_after,
+                    working_score.same_priority_makespan);
+                continue;
+            }
+
             bool layer_changed = false;
             std::uint32_t layer_cycles = 0u;
             std::vector<bool> excluded(input.num_experts, false);
-            const std::uint32_t maximum_commands =
-                input.dynamic_maximum_commands_per_wave == 0u
-                    ? input.command_capacity
-                    : std::min(
-                          input.command_capacity,
-                          input.dynamic_maximum_commands_per_wave);
             while (plan.evidence.accepted_cycles <
                        input.maximum_cycles_per_wave &&
-                   layer_cycles < effective_maximum_cycles_per_layer)
+                   layer_cycles < layer_cycle_cap)
             {
                 const auto preferred_objective =
                     axis_progress.nextObjective(
@@ -1119,14 +1359,16 @@ namespace llaminar2
                 /* Reservation is wave-wide on the final remaining slot: inspect
                  * later layers before spending the last cycle on fallback, but
                  * never starve TierResidency across earlier layers while extra
-                 * slots remain available. */
+                 * slots remain available. Disabled when Track 103 MCKP already
+                 * allocated exact per-layer cycle budgets across all layers. */
                 const std::uint32_t remaining_cycles =
                     input.maximum_cycles_per_wave >
                             plan.evidence.accepted_cycles
                         ? input.maximum_cycles_per_wave -
                               plan.evidence.accepted_cycles
                         : 0u;
-                if (moe_rebalance_policy::DynamicPlacementAxisProgress::
+                if (!use_knapsack_budget &&
+                    moe_rebalance_policy::DynamicPlacementAxisProgress::
                         searchesLaterLayerBeforeFallback(
                             preferred_objective,
                             !best_cycle.empty(),

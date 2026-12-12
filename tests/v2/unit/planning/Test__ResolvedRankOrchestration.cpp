@@ -1757,3 +1757,100 @@ TEST(ResolvedRankOrchestration, MoEGlobalPipelineHomogeneousGPUStageTensorSharde
         .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
     }), std::invalid_argument);
 }
+
+/**
+ * @test Multi-tier TieredOverlay with a 4xMI50 (gfx906) continuation domain and
+ *       Automatic/Dynamic policy must preserve Apportioned ownership and
+ *       MappedSparse transport across plan serialization and re-binding
+ *       (regression for Q8_0 Dynamic immutable-transport-policy startup failure).
+ */
+TEST(ResolvedRankOrchestrationTest, MultiTierGFX906ContinuationPreservesApportionedTransportAcrossRebind)
+{
+    ClusterInventory hw;
+    hw.world_size = 2;
+    hw.ranks.resize(2);
+    hw.ranks[0].rank = hw.ranks[0].local_rank = 0;
+    hw.ranks[0].node_id = 0;
+    hw.ranks[0].hostname = "node";
+    hw.ranks[0].numa_nodes = 2;
+    hw.ranks[0].cpu.numa_node = 0;
+    hw.ranks[0].cpu_cores = hw.ranks[0].cpu_worker_threads = 8;
+    for (int i = 0; i < 4; ++i)
+    {
+        auto g = card(DeviceType::ROCm, i, 0);
+        g.native_isa = "gfx906";
+        g.compute_units = 60;
+        hw.ranks[0].gpus.push_back(g);
+    }
+    hw.ranks[0].p2p_rocm_count = 4;
+    hw.ranks[0].p2p_rocm.assign(16, true);
+
+    hw.ranks[1].rank = hw.ranks[1].local_rank = 1;
+    hw.ranks[1].node_id = 0;
+    hw.ranks[1].hostname = "node";
+    hw.ranks[1].numa_nodes = 2;
+    hw.ranks[1].cpu.numa_node = 1;
+    hw.ranks[1].cpu_cores = hw.ranks[1].cpu_worker_threads = 8;
+    for (int i = 0; i < 2; ++i)
+    {
+        auto g = card(DeviceType::CUDA, i, 1);
+        g.native_isa = "sm_86";
+        hw.ranks[1].gpus.push_back(g);
+    }
+    hw.ranks[1].p2p_cuda_count = 2;
+    hw.ranks[1].p2p_cuda = {true, false, false, true};
+    hw.buildNodeAggregations();
+
+    RoutedExpertDomain rocm_dom;
+    rocm_dom.name = "domain_0";
+    rocm_dom.scope = ExecutionDomainScope::RANK_LOCAL;
+    rocm_dom.owner_rank = 0;
+    rocm_dom.backend = CollectiveBackendType::RCCL;
+    rocm_dom.routed_compute_policy = RoutedExpertComputePolicy::Automatic;
+    for (int i = 0; i < 4; ++i)
+        rocm_dom.participants.push_back(GlobalDeviceAddress::fromLocalDeviceId(DeviceId::rocm(i), "node", 0));
+
+    RoutedExpertDomain cuda_dom;
+    cuda_dom.name = "domain_1";
+    cuda_dom.scope = ExecutionDomainScope::RANK_LOCAL;
+    cuda_dom.owner_rank = 1;
+    cuda_dom.backend = CollectiveBackendType::NCCL;
+    cuda_dom.routed_compute_policy = RoutedExpertComputePolicy::Automatic;
+    for (int i = 0; i < 2; ++i)
+        cuda_dom.participants.push_back(GlobalDeviceAddress::fromLocalDeviceId(DeviceId::cuda(i), "node", 1));
+
+    auto overlay = std::make_shared<MoERoutedExpertPlacementPlan>();
+    overlay->enabled = true;
+    overlay->topology = RoutedExpertPlacementTopology::TieredOverlay;
+    overlay->residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+    overlay->authority_execution = MoEOverlayAuthorityExecutionKind::DeviceResident;
+    overlay->continuation_domain = overlay->shared_expert_domain = "domain_0";
+    overlay->continuation_dense_policy_intent = MoEContinuationDensePolicyIntent::Resolved;
+    overlay->continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
+    overlay->domains = {rocm_dom, cuda_dom};
+    overlay->dense_domains = {rocm_dom.toExecutionDomainDefinition()};
+    overlay->routed_tiers.push_back({.name = "tier_0", .domain = "domain_0", .priority = 0, .fallback = false});
+    overlay->routed_tiers.push_back({.name = "tier_1", .domain = "domain_1", .priority = 1, .fallback = true});
+
+    OrchestrationConfig cfg;
+    cfg.routed_expert_compute_policy = RoutedExpertComputePolicy::Automatic;
+    cfg.moe_rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
+    cfg.moe_routed_expert_plan = overlay;
+
+    const auto first = resolve(cfg, hw, 0, true);
+    ASSERT_TRUE(first.config().moe_routed_expert_plan);
+    const auto &bound = *first.config().moe_routed_expert_plan;
+    EXPECT_EQ(bound.domains.front().routed_compute_policy, RoutedExpertComputePolicy::Apportioned);
+    ASSERT_TRUE(bound.observed_route_transport.has_value());
+    EXPECT_EQ(bound.observed_route_transport->ordinary_prefill, MoEOverlayNodeLocalRouteTransport::MappedSparse);
+    EXPECT_EQ(bound.observed_route_transport->decode, MoEOverlayNodeLocalRouteTransport::MappedSparse);
+
+    // Re-binding the resolved plan (matching `llaminar2 benchmark --config plan_dynamic.json`)
+    // must preserve the immutable transport policy with zero error.
+    EXPECT_NO_THROW({
+        const auto rebound = resolve(first.config(), hw, 0, true);
+        ASSERT_TRUE(rebound.config().moe_routed_expert_plan);
+        EXPECT_EQ(rebound.config().moe_routed_expert_plan->domains.front().routed_compute_policy,
+                  RoutedExpertComputePolicy::Apportioned);
+    });
+}

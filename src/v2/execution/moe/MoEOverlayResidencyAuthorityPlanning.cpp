@@ -423,19 +423,43 @@ namespace llaminar2
                     }
                 }
 
+                const bool async_pricing = policy.token_period_ns > 0u;
+                WideCost effective_horizon = policy.payoff_horizon_tokens;
+                WideCost exposed_cost = transfer;
+                if (async_pricing)
+                {
+                    WideCost activation_ns = transfer;
+                    checkedAddWide(
+                        &activation_ns,
+                        policy.extra_async_delay_ns,
+                        "bounded tier async activation time");
+                    const WideCost lag_tokens =
+                        (activation_ns + policy.token_period_ns - 1u) /
+                        policy.token_period_ns;
+                    effective_horizon = lag_tokens < effective_horizon
+                        ? (effective_horizon - lag_tokens)
+                        : 0;
+                    exposed_cost = interference;
+                    checkedAddWide(
+                        &exposed_cost,
+                        policy.publish_fence_ns,
+                        "bounded tier async exposed cost");
+                }
+                else
+                {
+                    checkedAddWide(
+                        &exposed_cost,
+                        interference,
+                        "bounded tier measured movement cost");
+                }
                 const WideCost projected_gain = checkedMultiplyWide(
                     service_gain_one_window,
-                    policy.payoff_horizon_tokens,
+                    effective_horizon,
                     "bounded tier projected service gain") /
                     observed_evidence.tokenCount();
-                WideCost measured_cost = transfer;
-                checkedAddWide(
-                    &measured_cost,
-                    interference,
-                    "bounded tier measured movement cost");
                 const WideCost net_benefit =
-                    projected_gain > measured_cost
-                        ? projected_gain - measured_cost
+                    projected_gain > exposed_cost
+                        ? projected_gain - exposed_cost
                         : 0;
                 score.projected_service_gain_ns = checkedCostToU64(
                     projected_gain,
@@ -1145,9 +1169,41 @@ namespace llaminar2
                 throw std::logic_error(
                     "ExpertOverlay cannot score migration economy from a zero-token histogram window");
             }
+            const bool async_pricing = policy.token_period_ns > 0u;
+            WideCost effective_horizon = policy.payoff_horizon_tokens;
+            WideCost measured_cost = score.transfer_and_repack_ns;
+            if (async_pricing)
+            {
+                WideCost activation_ns = score.transfer_and_repack_ns;
+                checkedAddWide(
+                    &activation_ns,
+                    policy.extra_async_delay_ns,
+                    "async cycle activation time");
+                const WideCost lag_tokens =
+                    (activation_ns + policy.token_period_ns - 1u) /
+                    policy.token_period_ns;
+                effective_horizon = lag_tokens < effective_horizon
+                    ? (effective_horizon - lag_tokens)
+                    : 0;
+                measured_cost = score.inference_interference_ns;
+                checkedAddWide(
+                    &measured_cost,
+                    policy.publish_fence_ns,
+                    "projected async exposed migration cost");
+                score.inference_interference_ns = checkedCostToU64(
+                    measured_cost,
+                    "projected async exposed migration cost");
+            }
+            else
+            {
+                checkedAddWide(
+                    &measured_cost,
+                    score.inference_interference_ns,
+                    "projected measured migration cost");
+            }
             const WideCost projected_gain_numerator = checkedMultiplyWide(
                 service_gain_one_window,
-                policy.payoff_horizon_tokens,
+                effective_horizon,
                 "token-horizon projected service gain");
             /*
              * Scale the observed window to a stable token lifetime. Integer
@@ -1159,11 +1215,6 @@ namespace llaminar2
             score.projected_service_gain_ns = checkedCostToU64(
                 projected_gain,
                 "projected service gain");
-            WideCost measured_cost = score.transfer_and_repack_ns;
-            checkedAddWide(
-                &measured_cost,
-                score.inference_interference_ns,
-                "projected measured migration cost");
             if (projected_gain > measured_cost)
             {
                 score.projected_net_benefit_ns = checkedCostToU64(
@@ -1245,17 +1296,42 @@ namespace llaminar2
                 service_before_ns > service_after_ns
                     ? service_before_ns - service_after_ns
                     : 0;
+            const bool async_pricing = policy.token_period_ns > 0u;
+            WideCost effective_horizon = policy.payoff_horizon_tokens;
+            WideCost measured_cost = transfer;
+            if (async_pricing)
+            {
+                WideCost activation_ns = transfer;
+                checkedAddWide(
+                    &activation_ns,
+                    policy.extra_async_delay_ns,
+                    "transaction async activation time");
+                const WideCost lag_tokens =
+                    (activation_ns + policy.token_period_ns - 1u) /
+                    policy.token_period_ns;
+                effective_horizon = lag_tokens < effective_horizon
+                    ? (effective_horizon - lag_tokens)
+                    : 0;
+                measured_cost = interference;
+                checkedAddWide(
+                    &measured_cost,
+                    policy.publish_fence_ns,
+                    "transaction async exposed migration cost");
+                interference = measured_cost;
+            }
+            else
+            {
+                checkedAddWide(
+                    &measured_cost,
+                    interference,
+                    "transaction measured migration cost");
+            }
             const WideCost projected_service_gain =
                 checkedMultiplyWide(
                     service_gain_one_window,
-                    policy.payoff_horizon_tokens,
+                    effective_horizon,
                     "transaction token-horizon service gain") /
                 observed_evidence.tokenCount();
-            WideCost measured_cost = transfer;
-            checkedAddWide(
-                &measured_cost,
-                interference,
-                "transaction measured migration cost");
 
             score.projected_service_gain_ns = checkedCostToU64(
                 projected_service_gain,
@@ -1608,11 +1684,17 @@ namespace llaminar2
                      * transfer or interference regressions using PerfStats
                      * without enabling verbose per-cycle logging.
                      */
-                    WideCost required_gain = score.transfer_and_repack_ns;
-                    checkedAddWide(
-                        &required_gain,
-                        score.inference_interference_ns,
-                        "rejected-cycle measured cost");
+                    WideCost required_gain =
+                        policy.token_period_ns > 0u
+                            ? WideCost{score.inference_interference_ns}
+                            : WideCost{score.transfer_and_repack_ns};
+                    if (policy.token_period_ns == 0u)
+                    {
+                        checkedAddWide(
+                            &required_gain,
+                            score.inference_interference_ns,
+                            "rejected-cycle measured cost");
+                    }
                     checkedAddWide(
                         &required_gain,
                         policy.minimum_net_benefit_ns,
@@ -1663,6 +1745,8 @@ namespace llaminar2
                 throw std::logic_error(
                     "ExpertOverlay selected a dependent migration transaction rejected by its economy policy");
             }
+            evidence.async_wall_pricing =
+                config_.migration_economy_policy->token_period_ns > 0u;
             evidence.projected_service_gain_ns =
                 transaction_score.projected_service_gain_ns;
             evidence.projected_transfer_and_repack_ns =
@@ -4686,6 +4770,8 @@ namespace llaminar2
                             .projected_inference_interference_ns,
                     .projected_net_benefit_ns =
                         transaction.economy.projected_net_benefit_ns,
+                    .async_wall_pricing =
+                        transaction.economy.async_wall_pricing,
                     },
                 };
                 if (!committed_economy->valid())

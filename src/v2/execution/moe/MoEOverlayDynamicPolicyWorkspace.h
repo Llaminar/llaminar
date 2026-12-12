@@ -9,6 +9,7 @@
  * count depends on a hardware ceiling or native shared-memory capacity.
  */
 #pragma once
+#include "DeviceMoERebalancePolicyShared.h"
 #include "DeviceMoERuntimeABI.h"
 #include "MoEOverlayExtent.h"
 #include <cstddef>
@@ -41,6 +42,9 @@
  X(minimum_residency_generations, std::uint64_t, LayerScalar) \
  X(payoff_horizon_tokens, std::uint64_t, LayerScalar) \
  X(minimum_net_benefit_ns, std::uint64_t, LayerScalar) \
+ X(token_period_ns, std::uint64_t, LayerScalar) \
+ X(extra_async_delay_ns, std::uint64_t, LayerScalar) \
+ X(publish_fence_ns, std::uint64_t, LayerScalar) \
  X(current_owner, std::int32_t, LayerExperts) \
  X(desired_owner, std::int32_t, LayerExperts) \
  X(candidate_owner, std::int32_t, LayerExperts) \
@@ -94,6 +98,9 @@ namespace llaminar2
         std::uint64_t minimum_residency_generations;
         std::uint64_t payoff_horizon_tokens;
         std::uint64_t minimum_net_benefit_ns;
+        std::uint64_t token_period_ns;
+        std::uint64_t extra_async_delay_ns;
+        std::uint64_t publish_fence_ns;
         const std::uint64_t *demand_pub_base;
         std::uint32_t demand_publisher_participant_id;
         std::uint32_t participant_count;
@@ -159,6 +166,8 @@ namespace llaminar2
         std::uint32_t max_checked_cycle_len = 0u;
         std::uint32_t working_load_saturated = 0u;
         std::uint32_t priority_count = 0u;
+        /** Track 103 exact per-layer prefix menu for wave-wide MCKP selection. */
+        moe_rebalance_policy::MultiLayerKnapsackMenu knapsack_menu{};
     };
 
     /** @brief Immutable physical-member, logical-target, expert, and layer extents; never aliases. */

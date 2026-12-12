@@ -2487,6 +2487,9 @@ namespace llaminar2
         economy->prefill_prime_max_cycles_per_layer =
             profiles.policy.prefill_prime_max_cycles_per_layer;
         economy->policy_flags = 0u;
+        economy->token_period_ns = profiles.policy.token_period_ns;
+        economy->extra_async_delay_ns = profiles.policy.extra_async_delay_ns;
+        economy->publish_fence_ns = profiles.policy.publish_fence_ns;
 
         /* This is the sole host-to-device evidence edge. All placement and
          * epoch state remains untouched; the leader kernel acquires `state`

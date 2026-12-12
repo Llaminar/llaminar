@@ -1557,6 +1557,28 @@ namespace llaminar2::moe_overlay_controller_device
             scratch.payoff_horizon_tokens()[0];
         const std::uint64_t minimum_net_benefit_ns =
             scratch.minimum_net_benefit_ns()[0];
+        const std::uint64_t token_period_ns =
+            scratch.token_period_ns()[0];
+        const std::uint64_t extra_async_delay_ns =
+            scratch.extra_async_delay_ns()[0];
+        const std::uint64_t publish_fence_ns =
+            scratch.publish_fence_ns()[0];
+        const std::int32_t *const target_tier_ptr = scratch.target_tier();
+
+        bool same_tier_only = true;
+        std::int32_t common_tier = -1;
+        for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
+        {
+            const std::uint32_t expert = cycle_ptr[edge];
+            const std::int32_t st = target_tier_ptr[current_owner_ptr[expert]];
+            const std::int32_t dt = target_tier_ptr[desired_owner_ptr[expert]];
+            if (st != dt || (common_tier >= 0 && st != common_tier))
+            {
+                same_tier_only = false;
+                break;
+            }
+            common_tier = st;
+        }
 
         constexpr std::uint32_t kMeasuredDemandPhases =
             kMoEOverlayDeviceControllerDemandPhaseCount;
@@ -1576,6 +1598,7 @@ namespace llaminar2::moe_overlay_controller_device
                 target_load_ptr[participant] = phase_target_row[participant];
             }
             std::uint64_t before_critical_path = 0u;
+            std::uint64_t tier_before_cp = 0u;
             for (std::uint32_t participant = 0u;
                  participant < participant_count;
                  ++participant)
@@ -1588,6 +1611,11 @@ namespace llaminar2::moe_overlay_controller_device
                     participant_service > before_critical_path
                         ? participant_service
                         : before_critical_path;
+                if (same_tier_only && target_tier_ptr[participant] == common_tier &&
+                    participant_service > tier_before_cp)
+                {
+                    tier_before_cp = participant_service;
+                }
             }
             /* Candidate ownership differs from the current map only along the
              * closed cycle. Apply that bounded delta instead of rescanning all
@@ -1608,6 +1636,7 @@ namespace llaminar2::moe_overlay_controller_device
                     target_load_ptr[destination], demand);
             }
             std::uint64_t after_critical_path = 0u;
+            std::uint64_t tier_after_cp = 0u;
             for (std::uint32_t participant = 0u;
                  participant < participant_count;
                  ++participant)
@@ -1620,6 +1649,52 @@ namespace llaminar2::moe_overlay_controller_device
                     participant_service > after_critical_path
                         ? participant_service
                         : after_critical_path;
+                if (same_tier_only && target_tier_ptr[participant] == common_tier &&
+                    participant_service > tier_after_cp)
+                {
+                    tier_after_cp = participant_service;
+                }
+            }
+            if (same_tier_only && after_critical_path == before_critical_path && tier_before_cp > 0u)
+            {
+                if (tier_after_cp < tier_before_cp)
+                {
+                    before_critical_path = tier_before_cp;
+                    after_critical_path = tier_after_cp;
+                }
+                else if (tier_after_cp == tier_before_cp)
+                {
+                    std::uint32_t peak_before = 0u;
+                    std::uint32_t peak_after = 0u;
+                    std::uint64_t relief_sum = 0u;
+                    for (std::uint32_t participant = 0u;
+                         participant < participant_count;
+                         ++participant)
+                    {
+                        if (target_tier_ptr[participant] != common_tier)
+                            continue;
+                        const std::uint64_t svc = service_rows[participant][phase];
+                        const std::uint64_t b_svc = saturatingMultiply(phase_target_row[participant], svc);
+                        const std::uint64_t a_svc = saturatingMultiply(target_load_ptr[participant], svc);
+                        if (b_svc == tier_before_cp)
+                        {
+                            ++peak_before;
+                            if (a_svc < tier_before_cp)
+                                relief_sum = saturatingAdd(relief_sum, tier_before_cp - a_svc);
+                        }
+                        if (a_svc == tier_before_cp)
+                            ++peak_after;
+                    }
+                    if (peak_before >= 2u && peak_after < peak_before)
+                    {
+                        const std::uint64_t eff_drop = relief_sum / peak_before;
+                        if (eff_drop > 0u)
+                        {
+                            before_critical_path = tier_before_cp;
+                            after_critical_path = tier_before_cp - eff_drop;
+                        }
+                    }
+                }
             }
             score.service_before_by_phase_ns[phase] =
                 before_critical_path;
@@ -1764,19 +1839,20 @@ namespace llaminar2::moe_overlay_controller_device
             cached_routed_experts_per_token != 0u
                 ? cached_routed_experts_per_token
                 : binding.layout->routed_experts_per_token;
-        score.projected_service_gain_ns = projectDynamicServiceGain(
+        const auto quote = moe_rebalance_policy::evaluateAsyncPayoff(
             gain,
             payoff_horizon_tokens,
             routed_experts_per_token,
-            observed_activations);
-        const std::uint64_t measured_cost = saturatingAdd(
+            observed_activations,
             score.transfer_and_repack_ns,
-            score.inference_interference_ns);
-        if (score.projected_service_gain_ns > measured_cost)
-        {
-            score.projected_net_benefit_ns =
-                score.projected_service_gain_ns - measured_cost;
-        }
+            score.inference_interference_ns,
+            token_period_ns,
+            extra_async_delay_ns,
+            publish_fence_ns);
+        score.projected_service_gain_ns = quote.projected_service_gain_ns;
+        if (token_period_ns > 0u)
+            score.inference_interference_ns = quote.exposed_cost_ns;
+        score.projected_net_benefit_ns = quote.projected_net_benefit_ns;
         score.payoff_eligible = score.projected_net_benefit_ns >
             minimum_net_benefit_ns;
         return score;
@@ -2329,6 +2405,8 @@ namespace llaminar2::moe_overlay_controller_device
             policy.payoff_rejected_cycles;
         binding.command->residency_rejected_cycles =
             policy.residency_rejected_cycles;
+        binding.command->economy_flags = policy.economy_flags;
+        binding.command->economy_flags_pad = 0u;
         __threadfence_system();
         storeSystemRelease(
             &binding.controller->command_transaction, transaction);

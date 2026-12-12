@@ -2788,6 +2788,221 @@ namespace llaminar2::moe_rebalance_policy
                    desc.owner_participant,
                    -1) >= 0;
     }
+
+    /** Command-header economy flag bit indicating Track 100 asynchronous wall-time pricing. */
+    constexpr uint32_t kEconomyFlagAsyncWallPricing = 1u << 0u;
+
+    /** Exact Track 100 asynchronous pricing quote shared by CPU oracle and CUDA/HIP kernels. */
+    struct AsyncPayoffQuote
+    {
+        uint64_t effective_horizon_tokens = 0u;
+        uint64_t projected_service_gain_ns = 0u;
+        uint64_t exposed_cost_ns = 0u;
+        uint64_t projected_net_benefit_ns = 0u;
+    };
+
+    /** Saturating unsigned 64-bit addition for shared host/device policy math. */
+    LLAMINAR_MOE_REBALANCE_HD uint64_t saturatingAddU64(uint64_t lhs, uint64_t rhs) noexcept
+    {
+        constexpr uint64_t kMax = ~uint64_t{0};
+        return rhs > kMax - lhs ? kMax : lhs + rhs;
+    }
+
+    /** Saturating unsigned 64-bit multiplication for shared host/device policy math. */
+    LLAMINAR_MOE_REBALANCE_HD uint64_t saturatingMulU64(uint64_t lhs, uint64_t rhs) noexcept
+    {
+        constexpr uint64_t kMax = ~uint64_t{0};
+        if (lhs == 0u || rhs == 0u)
+            return 0u;
+        return lhs > kMax / rhs ? kMax : lhs * rhs;
+    }
+
+    /**
+     * @brief Scale a single-window service gain to an integer token horizon via exact floor.
+     */
+    LLAMINAR_MOE_REBALANCE_HD uint64_t projectServiceGainShared(
+        uint64_t gain,
+        uint64_t horizon_tokens,
+        uint32_t routed_experts_per_token,
+        uint64_t observed_activations) noexcept
+    {
+        if (gain == 0u || horizon_tokens == 0u ||
+            routed_experts_per_token == 0u || observed_activations == 0u)
+        {
+            return 0u;
+        }
+        const uint64_t scale = saturatingMulU64(horizon_tokens, routed_experts_per_token);
+        const uint64_t whole = saturatingMulU64(gain / observed_activations, scale);
+        const uint64_t rem = saturatingMulU64(gain % observed_activations, scale) / observed_activations;
+        return saturatingAddU64(whole, rem);
+    }
+
+    /**
+     * @brief Track 100 asynchronous wall-time pricing with exact legacy fallback (`token_period_ns == 0`).
+     *
+     * When `token_period_ns > 0`, inference continues on the old epoch during background
+     * staging (`transfer_and_repack_ns + extra_async_delay_ns`). The earning horizon is
+     * shortened by `lag = ceil(activation_time / token_period_ns)` tokens, and only the
+     * exposed slowdown (`inference_interference_ns + publish_fence_ns`) is deducted from
+     * the realizable gain. When `token_period_ns == 0`, legacy blocking pricing deducts
+     * `transfer_and_repack_ns + inference_interference_ns` over the full horizon.
+     */
+    LLAMINAR_MOE_REBALANCE_HD AsyncPayoffQuote evaluateAsyncPayoff(
+        uint64_t window_service_gain_ns,
+        uint64_t payoff_horizon_tokens,
+        uint32_t routed_experts_per_token,
+        uint64_t observed_activations,
+        uint64_t transfer_and_repack_ns,
+        uint64_t inference_interference_ns,
+        uint64_t token_period_ns,
+        uint64_t extra_async_delay_ns,
+        uint64_t publish_fence_ns) noexcept
+    {
+        AsyncPayoffQuote q{};
+        if (token_period_ns > 0u)
+        {
+            const uint64_t activation_ns =
+                saturatingAddU64(transfer_and_repack_ns, extra_async_delay_ns);
+            const uint64_t lag_tokens =
+                activation_ns / token_period_ns +
+                ((activation_ns % token_period_ns) != 0u ? 1u : 0u);
+            q.effective_horizon_tokens =
+                lag_tokens < payoff_horizon_tokens
+                    ? (payoff_horizon_tokens - lag_tokens)
+                    : 0u;
+            q.projected_service_gain_ns = projectServiceGainShared(
+                window_service_gain_ns,
+                q.effective_horizon_tokens,
+                routed_experts_per_token,
+                observed_activations);
+            q.exposed_cost_ns =
+                saturatingAddU64(inference_interference_ns, publish_fence_ns);
+        }
+        else
+        {
+            q.effective_horizon_tokens = payoff_horizon_tokens;
+            q.projected_service_gain_ns = projectServiceGainShared(
+                window_service_gain_ns,
+                payoff_horizon_tokens,
+                routed_experts_per_token,
+                observed_activations);
+            q.exposed_cost_ns =
+                saturatingAddU64(transfer_and_repack_ns, inference_interference_ns);
+        }
+        if (q.projected_service_gain_ns > q.exposed_cost_ns)
+        {
+            q.projected_net_benefit_ns =
+                q.projected_service_gain_ns - q.exposed_cost_ns;
+        }
+        return q;
+    }
+
+    /** Maximum mutually-exclusive prefix options per layer in Track 103 MCKP (idle + 1..4 cycles). */
+    constexpr uint32_t kMaxKnapsackMenuOptions = 5u;
+    /** Maximum wave slot capacity handled by fixed-array Track 103 MCKP. */
+    constexpr uint32_t kMaxKnapsackSlots = 16u;
+    /** Maximum layers handled by fixed-array Track 103 MCKP. */
+    constexpr uint32_t kMaxKnapsackLayers = 64u;
+
+    /** Compact per-layer prefix menu for Track 103 exact multi-layer wave selection. */
+    struct alignas(8) MultiLayerKnapsackMenu
+    {
+        uint8_t option_count = 1u;                              ///< 1..kMaxKnapsackMenuOptions (index 0 is idle)
+        uint8_t cycles[kMaxKnapsackMenuOptions] = {};           ///< Cycle slots consumed by prefix k
+        uint8_t commands[kMaxKnapsackMenuOptions] = {};         ///< Movement commands consumed by prefix k
+        uint8_t pad[5] = {};
+        uint64_t net_benefit_ns[kMaxKnapsackMenuOptions] = {};  ///< Cumulative net benefit of prefix k
+    };
+
+    /** Scratch workspace for Track 103 MCKP (placed in `__shared__` on GPU for 0B spills). */
+    struct alignas(8) MultiLayerKnapsackScratch
+    {
+        uint64_t dp[2][kMaxKnapsackSlots + 1u] = {};
+        uint8_t choice[kMaxKnapsackLayers][kMaxKnapsackSlots + 1u] = {};
+    };
+
+    /**
+     * @brief Exact Track 103 1D Multiple-Choice Knapsack DP (`O(L * S * K)`).
+     *
+     * Selects exactly one prefix option `picked_option[ord]` per layer `ord in [0, layer_count)`
+     * in canonical scan order maximizing sum of `net_benefit_ns` subject to `sum(cycles) <= max_slots`.
+     * Strict `>` tie-breaking preserves earlier scan-order layers (including `layer_start_cursor`)
+     * on equal-value ties. Caller validates `layer_count <= kMaxKnapsackLayers` and
+     * `max_slots <= kMaxKnapsackSlots` and provides `scratch` (in `__shared__` on GPU).
+     */
+    LLAMINAR_MOE_REBALANCE_HD uint64_t solveMultiLayerKnapsack1D(
+        const MultiLayerKnapsackMenu *menus,
+        uint32_t layer_count,
+        uint32_t max_slots,
+        uint8_t *picked_option,
+        MultiLayerKnapsackScratch &scratch) noexcept
+    {
+        if (!menus || !picked_option || layer_count == 0u ||
+            layer_count > kMaxKnapsackLayers || max_slots == 0u ||
+            max_slots > kMaxKnapsackSlots)
+        {
+            if (picked_option)
+            {
+                for (uint32_t l = 0u; l < layer_count; ++l)
+                    picked_option[l] = 0u;
+            }
+            return 0u;
+        }
+        for (uint32_t s = 0u; s <= max_slots; ++s)
+        {
+            scratch.dp[0][s] = 0u;
+            scratch.dp[1][s] = 0u;
+        }
+        for (uint32_t l = 0u; l < layer_count; ++l)
+        {
+            const uint64_t *prev = scratch.dp[l & 1u];
+            uint64_t *cur = scratch.dp[(l + 1u) & 1u];
+            const auto &menu = menus[l];
+            const uint32_t n_opt = menu.option_count > kMaxKnapsackMenuOptions
+                                       ? kMaxKnapsackMenuOptions
+                                       : menu.option_count;
+            for (uint32_t s = 0u; s <= max_slots; ++s)
+            {
+                uint64_t best = prev[s];
+                uint8_t best_k = 0u;
+                for (uint32_t k = 1u; k < n_opt; ++k)
+                {
+                    const uint32_t w = menu.cycles[k];
+                    if (w > s || w == 0u)
+                        continue;
+                    const uint64_t cand = saturatingAddU64(prev[s - w], menu.net_benefit_ns[k]);
+                    if (cand > best)
+                    {
+                        best = cand;
+                        best_k = static_cast<uint8_t>(k);
+                    }
+                }
+                cur[s] = best;
+                scratch.choice[l][s] = best_k;
+            }
+        }
+        const uint64_t *final_row = scratch.dp[layer_count & 1u];
+        uint32_t best_s = 0u;
+        uint64_t best_val = 0u;
+        for (uint32_t s = 0u; s <= max_slots; ++s)
+        {
+            if (final_row[s] > best_val)
+            {
+                best_val = final_row[s];
+                best_s = s;
+            }
+        }
+        uint32_t rem = best_s;
+        for (uint32_t idx = layer_count; idx > 0u; --idx)
+        {
+            const uint32_t l = idx - 1u;
+            const uint8_t k = scratch.choice[l][rem];
+            picked_option[l] = k;
+            const uint32_t w = menus[l].cycles[k];
+            rem = rem >= w ? (rem - w) : 0u;
+        }
+        return best_val;
+    }
 } // namespace llaminar2::moe_rebalance_policy
 
 #undef LLAMINAR_MOE_REBALANCE_HD

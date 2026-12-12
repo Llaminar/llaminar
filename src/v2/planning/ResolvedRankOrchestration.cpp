@@ -197,7 +197,18 @@ namespace llaminar2
                     whole_model && config.pp_degree == 1 && config.cpu_layers == 0 &&
                     supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, /*mapped_ticket=*/false),
                 compute);
-            if (bound->usesGFX906MI50Kernels() && compute == Compute::Automatic)
+            const auto bound_continuation = std::find_if(bound->domains.begin(), bound->domains.end(),
+                [&](const auto &domain) { return domain.name == bound->continuation_domain; });
+            // Only single-tier homogeneous MI50 cohorts under TensorSharded-compatible maintenance
+            // may promote Automatic -> TensorSharded; multi-tier TieredOverlay continuations
+            // already froze observed_route_transport = MappedSparse for Apportioned ownership.
+            const bool allow_mi50_tensor_sharded =
+                bound->usesGFX906MI50Kernels() && compute == Compute::Automatic &&
+                bound->domains.size() == 1 && bound->routed_tiers.size() == 1 &&
+                bound_continuation != bound->domains.end() &&
+                bound_continuation->supportsRoutedExpertTensorSharding() &&
+                supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, /*mapped_ticket=*/false);
+            if (allow_mi50_tensor_sharded)
             {
                 for (auto &domain : bound->domains)
                     if (domain.name == bound->continuation_domain)

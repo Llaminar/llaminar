@@ -160,6 +160,12 @@ namespace llaminar2
         std::uint32_t prefill_prime_max_cycles_per_layer = 0u;
         /** Reserved economy policy flags; must remain zero. */
         std::uint32_t policy_flags = 0u;
+        /** Track 100 asynchronous pricing: old-epoch ns per routed token (0 = legacy blocking). */
+        std::uint64_t token_period_ns = 0u;
+        /** Track 100 extra asynchronous staging delay before epoch publication (ns). */
+        std::uint64_t extra_async_delay_ns = 0u;
+        /** Track 100 exposed publication fence latency (ns). */
+        std::uint64_t publish_fence_ns = 0u;
     };
 
     /** Device-readable role bits for one immutable participant. */
@@ -584,7 +590,7 @@ namespace llaminar2
     static_assert(
         sizeof(MoEOverlayDeviceControllerFabricSetupHeader) % 64u == 0u);
     static_assert(
-        sizeof(MoEOverlayDeviceControllerEconomyHeader) == 128u);
+        sizeof(MoEOverlayDeviceControllerEconomyHeader) == 192u);
     static_assert(
         sizeof(MoEOverlayDeviceControllerMigrationCost) == 16u);
     static_assert(

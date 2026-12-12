@@ -798,6 +798,35 @@ namespace llaminar2
             throw std::logic_error(
                 "ExpertOverlay economy composer returned incomplete certified profiles");
         }
+        // Track 100: when caller leaves token_period_ns == 0 on certified production
+        // profiles, derive a strictly conservative decode token period from calibrated
+        // per-layer decode service costs (floored at 1 ms) so async lag pricing activates
+        // symmetrically across both DetachedDeviceAuthority and ResidencyAuthority.
+        if (profiles.policy.token_period_ns == 0u && profiles.service)
+        {
+            std::map<int, std::uint64_t> min_decode_ns_by_layer;
+            for (const auto &row : profiles.service->costs)
+            {
+                const std::uint64_t c = row.nanoseconds_per_activation[
+                    static_cast<std::size_t>(ExpertHistogramSource::DecodeToken)];
+                if (c == 0u)
+                    continue;
+                auto [it, inserted] = min_decode_ns_by_layer.emplace(row.layer, c);
+                if (!inserted && c < it->second)
+                    it->second = c;
+            }
+            std::uint64_t sum_layer_ns = 0u;
+            for (const auto &[layer_idx, min_ns] : min_decode_ns_by_layer)
+            {
+                (void)layer_idx;
+                sum_layer_ns =
+                    (std::numeric_limits<std::uint64_t>::max() - sum_layer_ns < min_ns)
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : sum_layer_ns + min_ns;
+            }
+            profiles.policy.token_period_ns =
+                std::max<std::uint64_t>(sum_layer_ns, 1'000'000u);
+        }
         profiles_composed_.fetch_add(1, std::memory_order_relaxed);
         recordCertifiedServiceEconomy(
             *profiles.service,

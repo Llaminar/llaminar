@@ -5032,6 +5032,9 @@ namespace llaminar2
                     command.header.projected_inference_interference_ns,
                 .projected_net_benefit_ns =
                     command.header.projected_net_benefit_ns,
+                .async_wall_pricing =
+                    (command.header.economy_flags &
+                     moe_rebalance_policy::kEconomyFlagAsyncWallPricing) != 0u,
                 },
             };
             if (!completed_economy->valid())
@@ -5071,6 +5074,9 @@ namespace llaminar2
                     .projected_transfer_and_repack_ns = command.header.projected_transfer_and_repack_ns,
                     .projected_inference_interference_ns = command.header.projected_inference_interference_ns,
                     .projected_net_benefit_ns = command.header.projected_net_benefit_ns,
+                    .async_wall_pricing =
+                        (command.header.economy_flags &
+                         moe_rebalance_policy::kEconomyFlagAsyncWallPricing) != 0u,
                 },
                 .changed_layers = command.header.changed_layers,
                 .layer_scan_start = command.header.layer_scan_start,

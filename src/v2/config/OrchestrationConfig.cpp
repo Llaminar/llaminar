@@ -13,6 +13,7 @@
 #include "OrchestrationConfig.h"
 #include "config/ActivationPrecisionPolicy.h"
 #include "config/ConfigValidator.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include "utils/Logger.h"
@@ -864,6 +865,16 @@ namespace llaminar2
             }
         }
 
+        const auto continuation_it =
+            resolved_by_name.find(resolved_plan->continuation_domain);
+        const bool promotes_mi50_tensor_sharded =
+            resolved_plan->usesGFX906MI50Kernels() &&
+            resolved_plan->domains.size() == 1u &&
+            resolved_plan->routed_tiers.size() == 1u &&
+            continuation_it != resolved_by_name.end() &&
+            continuation_it->second->supportsRoutedExpertTensorSharding() &&
+            supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, false);
+
         for (const auto &requested : config.moe_routed_expert_plan->domains)
         {
             auto found = resolved_by_name.find(requested.name);
@@ -878,7 +889,7 @@ namespace llaminar2
                     requested.toExecutionDomainDefinition(),
                     found->second->toExecutionDomainDefinition(),
                     config.moe_routed_expert_plan->routed_tiers.size(),
-                    resolved_plan->usesGFX906MI50Kernels() && requested.name == resolved_plan->continuation_domain))
+                    promotes_mi50_tensor_sharded && requested.name == resolved_plan->continuation_domain))
             {
                 errors.push_back(
                     "Hardware binding changed non-location intent for MoE overlay domain '" +
@@ -911,7 +922,7 @@ namespace llaminar2
                     existing->toExecutionDomainDefinition(),
                     resolved_definition,
                     config.moe_routed_expert_plan->routed_tiers.size(),
-                    resolved_plan->usesGFX906MI50Kernels() && resolved.name == resolved_plan->continuation_domain))
+                    promotes_mi50_tensor_sharded && resolved.name == resolved_plan->continuation_domain))
             {
                 errors.push_back(
                     "Resolved MoE overlay domain '" + resolved.name +

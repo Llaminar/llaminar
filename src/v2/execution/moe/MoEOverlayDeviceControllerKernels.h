@@ -504,6 +504,7 @@ namespace llaminar2
         std::uint32_t improvement_floor_rejected_cycles = 0u;
         std::uint32_t payoff_rejected_cycles = 0u;
         std::uint32_t residency_rejected_cycles = 0u;
+        std::uint32_t economy_flags = 0u;
 
         /** @return Whether the producer published a supported exact result. */
         LLAMINAR_MOE_CONTROLLER_HD bool valid() const noexcept
