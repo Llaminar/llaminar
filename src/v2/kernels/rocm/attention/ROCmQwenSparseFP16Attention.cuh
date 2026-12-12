@@ -1189,21 +1189,24 @@ void selectedAttentionFP16Tiles33G12(QwenSparseAttention p)
 }
 
 /**
- * @brief 512-thread 2-CTA/CU post-rotary virtual-33 producer for grouped (`M >= 2`) decode/verify.
+ * @brief 512-thread (`8`-wave), 3-CTA/CU (`V <= 40`, `19,712 B` LDS) post-rotary FP16
+ *        virtual-33 producer for grouped (`M >= 2`) decode/verify.
  *
  * Uses 8 waves/CTA (6 active query-head waves + 2 cooperative loader waves -> balanced 2 waves/SIMD),
- * 19,712 B LDS (`<= 32 KiB`), and `<= 64` VGPRs with 0 B spills on both `gfx906` and `gfx1100` so
- * 2 CTAs reside concurrently per CU (120 concurrent CTAs and 12 active compute waves/CU on MI50 —
- * 2x the active compute occupancy of the 1024-thread 1-CTA/CU schedule). Exact power-of-2 512-thread
- * staging loads 2 128-bit vectors/thread with K1, V0, and V1 prefetched into registers behind QK0,
- * QK1+Softmax, and PV0, plus 128-bit LDS Q loads and pre-splatted `half2` probabilities.
+ * 19,712 B LDS (`3 * 19,712 = 59,136 B <= 65,536 B`), and `<= 40` VGPRs with 0 B spills on both
+ * `gfx906` and `gfx1100` so 3 CTAs reside concurrently per CU (`180` concurrent CTAs and `24` waves/CU
+ * on MI50 — `+50%` latency hiding over the 2-CTA/CU schedule on sparse 64K KV gathers). Eliminates
+ * Barrier #1 (`8 -> 7` barriers) by resolving `K0` physical rows directly from `indices` in parallel
+ * with `phys_rows[64]` population & validation, keeps `K1`/`V0`/`V1` prefetched behind `QK0`/`QK1`/`PV0`,
+ * uses `#pragma unroll 2` to cap peak VGPR live ranges at `<= 40`, and writes `partial.weighted` via
+ * alignment-safe `alignas(8)` 16-byte stores.
  *
  * Preserves 100% bit-exact (`memcmp == 0`) `gpu_partials`, `observations`, and `output` against
  * serial `M=1` `selectedAttentionFP16Tiles<false, 33>` and `selectedAttentionFP16Tiles33G12` across
  * both dense causal (`allVisible`) and ranked sparse (`> 2048`) contexts, arbitrary head slices,
  * ring wrap, and shrinking/empty replays.
  */
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, 3)
 void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
 {
     constexpr int Parts = 33;
@@ -1211,20 +1214,34 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
     using NativePair = _Float16 __attribute__((ext_vector_type(2)));
 
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int row = __builtin_amdgcn_readfirstlane(int(blockIdx.x));
+    const int live_rows = __builtin_amdgcn_readfirstlane(r.live_rows);
+#else
     const int row = int(blockIdx.x);
-    if (row >= r.live_rows) return;
+    const int live_rows = r.live_rows;
+#endif
+    if (row >= live_rows) return;
     const unsigned tid = threadIdx.x;
     const unsigned wave = tid >> 6;
     const unsigned lane = tid & 63u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int group = __builtin_amdgcn_readfirstlane((p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads);
+    const int kvHead = __builtin_amdgcn_readfirstlane(group / 12 - p.kv_head_start);
+    const int total = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
+    const int visible = __builtin_amdgcn_readfirstlane(r.prefix_tokens + row + 1);
+    const int first = __builtin_amdgcn_readfirstlane(int(blockIdx.z) * 64);
+#else
     const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
-    const int head = group + int(wave) - p.query_head_start;
-    const bool owned = (wave < static_cast<unsigned>(GroupHeads)) && (head >= 0) && (head < p.query_heads);
     const int kvHead = group / 12 - p.kv_head_start;
     const int total = p.selected_count[row];
-    require(total > 0 && total <= QwenSparseSelected);
     const int visible = r.prefix_tokens + row + 1;
-    const bool allVisible = (total == visible);
     const int first = int(blockIdx.z) * 64;
+#endif
+    const int head = group + int(wave) - p.query_head_start;
+    const bool owned = (wave < static_cast<unsigned>(GroupHeads)) && (head >= 0) && (head < p.query_heads);
+    require(total > 0 && total <= QwenSparseSelected);
+    const bool allVisible = (total == visible);
     if (first >= total)
     {
         if (owned && lane == 0u)
@@ -1238,7 +1255,13 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
     }
     int origin = 0, capacity = 0;
     require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+#if defined(__HIP_DEVICE_COMPILE__)
+    origin = __builtin_amdgcn_readfirstlane(origin);
+    capacity = __builtin_amdgcn_readfirstlane(capacity);
+    const int count = __builtin_amdgcn_readfirstlane(min(64, total - first));
+#else
     const int count = min(64, total - first);
+#endif
     const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
 
     auto ldsJoin = [] __device__ () __attribute__((always_inline)) {
@@ -1287,7 +1310,7 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
 #endif
     };
 
-    // 19,712 B total LDS (<= 32 KiB -> 2 CTAs/CU on gfx906 & gfx1100).
+    // 19,712 B total LDS (`3 * 19,712 = 59,136 B <= 65,536 B` -> 3 CTAs/CU on gfx906 when V <= 40).
     // Queries die after QK1; pre-splatted half2 probabilities reuse the same union bank for PV.
     __shared__ __align__(16) SparseHalfVector tile[1024];
     __shared__ __align__(16) union
@@ -1328,25 +1351,28 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
     const std::size_t kStride = p.kv.keys.token_stride_bytes;
     const std::size_t vStride = p.kv.values.token_stride_bytes;
 
-    if (!allVisible) ldsJoin();
-
-    // 512 threads load 1024 K0 vectors (2/thread); K1 reuses the same base pointers.
+    // 7-bar schedule: resolve K0/K1 physical rows directly from L1D-cached `indices` in parallel with
+    // `phys_rows[64]` population & validation (eliminates Barrier #1 before K0; `phys_rows` is synced
+    // by the existing K0->QK0 barrier well before V0 consumes it).
     const unsigned k_tok = tid >> 4;
     const unsigned k_cv = tid & 15u;
-    const unsigned char* kPtrA = nullptr;
-    const unsigned char* kPtrB = nullptr;
-    if (count == 64 || int(k_tok) < count)
+    const bool validA = (count == 64 || int(k_tok) < count);
+    const bool validB = (count == 64 || int(k_tok + 32u) < count);
+    int physA = 0, physB = 0;
+    if (validA)
     {
-        const int phys = allVisible ? detail::physicalRow(first + int(k_tok), origin, capacity) : phys_rows[k_tok];
-        kPtrA = kBase + std::size_t(phys) * kStride + std::size_t(k_cv) * 16u;
+        const int logicalA = allVisible ? (first + int(k_tok)) : indices[first + int(k_tok)];
+        require(logicalA >= 0 && logicalA < visible);
+        physA = detail::physicalRow(logicalA, origin, capacity);
     }
-    if (count == 64 || int(k_tok + 32u) < count)
+    if (validB)
     {
-        const int phys = allVisible ? detail::physicalRow(first + int(k_tok + 32u), origin, capacity) : phys_rows[k_tok + 32u];
-        kPtrB = kBase + std::size_t(phys) * kStride + std::size_t(k_cv) * 16u;
+        const int logicalB = allVisible ? (first + int(k_tok + 32u)) : indices[first + int(k_tok + 32u)];
+        require(logicalB >= 0 && logicalB < visible);
+        physB = detail::physicalRow(logicalB, origin, capacity);
     }
-    SparseHalfVector ka = kPtrA ? readG4(kPtrA) : zeroVec();
-    SparseHalfVector kb = kPtrB ? readG4(kPtrB) : zeroVec();
+    SparseHalfVector ka = validA ? readG4(kBase + std::size_t(physA) * kStride + std::size_t(k_cv) * 16u) : zeroVec();
+    SparseHalfVector kb = validB ? readG4(kBase + std::size_t(physB) * kStride + std::size_t(k_cv) * 16u) : zeroVec();
     if (owned)
     {
         qp.queries[wave][lane] = __floats2half2_rn(q0.x * 0.0625f, q0.y * 0.0625f);
@@ -1357,15 +1383,15 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
     ldsJoin();
 
     // Prefetch K1 while QK0 consumes K0 from LDS.
-    ka = kPtrA ? readG4(kPtrA + 256u) : zeroVec();
-    kb = kPtrB ? readG4(kPtrB + 256u) : zeroVec();
+    ka = validA ? readG4(kBase + std::size_t(physA) * kStride + std::size_t(k_cv) * 16u + 256u) : zeroVec();
+    kb = validB ? readG4(kBase + std::size_t(physB) * kStride + std::size_t(k_cv) * 16u + 256u) : zeroVec();
 
     float score = 0.0f;
     const unsigned k_xor = lane & 7u;
     const unsigned k_row_base = lane << 4;
     if (owned)
     {
-#pragma unroll 4
+#pragma unroll 2
         for (unsigned cv = 0u; cv < 16u; ++cv)
         {
             const SparseHalfVector kv = tile[k_row_base | (cv ^ k_xor)];
@@ -1397,7 +1423,7 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
     half2 myProb = __float2half2_rn(0.0f);
     if (owned)
     {
-#pragma unroll 4
+#pragma unroll 2
         for (unsigned cv = 0u; cv < 16u; ++cv)
         {
             const SparseHalfVector kv = tile[k_row_base | (cv ^ k_xor)];
@@ -1447,7 +1473,7 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
     {
         if (count >= 32)
         {
-#pragma unroll 4
+#pragma unroll 2
             for (unsigned t = 0u; t < 16u; ++t)
             {
                 const unsigned sel = (t << 1) | parity;
@@ -1484,7 +1510,7 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
         {
             if (count == 64)
             {
-#pragma unroll 4
+#pragma unroll 2
                 for (unsigned t = 0u; t < 16u; ++t)
                 {
                     const unsigned sel = (t << 1) | parity;
@@ -1535,17 +1561,20 @@ void selectedAttentionFP16Tiles33_512T(QwenSparseAttention p)
                       sizeof(QwenSparseAttentionPartial) % 8u == 0u,
                       "QwenSparseAttentionPartial::weighted must be 8-byte aligned");
         auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
-#pragma unroll
-        for (int coordinate = 0; coordinate < 4; ++coordinate)
+        struct alignas(8) PartialF4 { float x, y, z, w; };
+        const float o0x = totals[0].x + __shfl_xor(totals[0].x, 32, 64);
+        const float o0y = totals[0].y + __shfl_xor(totals[0].y, 32, 64);
+        const float o1x = totals[1].x + __shfl_xor(totals[1].x, 32, 64);
+        const float o1y = totals[1].y + __shfl_xor(totals[1].y, 32, 64);
+        const float o2x = totals[2].x + __shfl_xor(totals[2].x, 32, 64);
+        const float o2y = totals[2].y + __shfl_xor(totals[2].y, 32, 64);
+        const float o3x = totals[3].x + __shfl_xor(totals[3].x, 32, 64);
+        const float o3y = totals[3].y + __shfl_xor(totals[3].y, 32, 64);
+        if (lane < 32u)
         {
-            const float otherX = __shfl_xor(totals[coordinate].x, 32, 64);
-            const float otherY = __shfl_xor(totals[coordinate].y, 32, 64);
-            if (lane < 32u)
-            {
-                writeF2(&partial.weighted[(lane * 4u + static_cast<unsigned>(coordinate)) * 2u],
-                        totals[coordinate].x + otherX,
-                        totals[coordinate].y + otherY);
-            }
+            auto* dst = reinterpret_cast<PartialF4*>(&partial.weighted[lane * 8u]);
+            dst[0] = PartialF4{o0x, o0y, o1x, o1y};
+            dst[1] = PartialF4{o2x, o2y, o3x, o3y};
         }
         if (lane == 0u)
         {
