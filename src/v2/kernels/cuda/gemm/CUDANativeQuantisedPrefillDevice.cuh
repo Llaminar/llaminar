@@ -257,7 +257,8 @@ namespace llaminar2::cuda::prefill
               int MIN_BLOCKS_HINT = (STAGES_ == 1)
                                         ? ((BLOCK_SIZE_ >= 256) ? 3 : 4)
                                         : ((BLOCK_SIZE_ >= 256) ? 2 : 3),
-              PrefillStagingSchedule STAGING = PrefillStagingSchedule::RegisterDecode>
+              PrefillStagingSchedule STAGING = PrefillStagingSchedule::RegisterDecode,
+              class IQGrids = llaminar2::cuda_native_quantised::SymbolBackedIQGrids>
     __device__ __forceinline__ void executeNativeQuantisedBK64Tile(
         const int8_t *__restrict__ A,
         const uint8_t *__restrict__ payload,
@@ -274,7 +275,7 @@ namespace llaminar2::cuda::prefill
         float beta,
         CanonicalM1PartitionGeometry serial_partitions,
         int serial_m1_uses_ordered_reducer, BK64Tile tile,
-        BK64TileScratch<CODEBOOK_ID, BM, BN, STAGES_> &storage)
+        BK64TileScratch<CODEBOOK_ID, BM, BN, STAGES_> &storage, const IQGrids &iq = {})
     {
 #define LLAMINAR_BK64_RESIDENT_TILE
 #include "CUDANativeQuantisedBK64TileBody.inc"
@@ -317,6 +318,7 @@ namespace llaminar2::cuda::prefill
             if constexpr (FIXED_ROWS) return rowExtent;
             else return rowExtent.physicalRows();
         }();
+        constexpr llaminar2::cuda_native_quantised::SymbolBackedIQGrids iq{};
 #include "CUDANativeQuantisedBK64TileBody.inc"
     }
 

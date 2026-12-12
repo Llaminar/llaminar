@@ -25,6 +25,7 @@
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
+#include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.h"
 #include "kernels/HybridKVCacheConfig.h"
 #include "kernels/IKVCache.h"
 #include "kernels/IHybridKVCache.h"
@@ -52,6 +53,7 @@ using namespace llaminar2::deepseek4;
 
 namespace llaminar2::test
 {
+    struct QuantizedVerifierFormatCase;
     cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream);
 }
 
@@ -109,6 +111,15 @@ protected:
 
     /** @brief Compare fixed-format ingress replays, optionally with the BF16 q_a seam/reset matrix. */
     template<bool ExactQueryA> void replayResidentPrefillIngress();
+    template<bool Packed = false>
+    void replayHopperPrefillIngress(llaminar2::cuda::FloatingDecodeProjection::Encoding qa,
+        llaminar2::cuda::FloatingDecodeProjection::Encoding qb,
+        const llaminar2::test::QuantizedVerifierFormatCase *packedQA = nullptr,
+        const llaminar2::test::QuantizedVerifierFormatCase *packedQB = nullptr, bool smoke = false,
+        const llaminar2::test::QuantizedVerifierFormatCase *packedHC = nullptr,
+        const llaminar2::test::QuantizedVerifierFormatCase *packedKV = nullptr,
+        llaminar2::cuda::FloatingDecodeProjection::Encoding kvEncoding =
+            llaminar2::cuda::FloatingDecodeProjection::Encoding::BF16);
 
     void SetUp() override
     {

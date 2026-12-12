@@ -23,6 +23,8 @@ namespace llaminar2::deepseek4::cuda::ingress
     /** @brief Original insertion order of the normalized, FP32-accumulated projection wave. */
     enum class NormalizedRole : unsigned { QueryA, RawKV, CompressorKV, CompressorGate, IndexKV, IndexGate, IndexWeight };
 
+    enum class IngressMember : std::uint8_t { Original, HopperBF16, HopperGeneral };
+
     /** @brief Complete device operand image. Count and positions remain original device storage. */
     struct PrefillIngressArgs
     {
@@ -36,7 +38,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         QueryFinishOwner queryOwner = QueryFinishOwner::FixedCTA;
         wave::ResidentDenseK32Bank bank;
         IngressCompactStateBinding compressedAttention, compressedIndexer;
-        bool split = false; ///< Cold Hopper work geometry, not a replay switch.
+        IngressMember member = IngressMember::Original; ///< Exact cold-bound entry and selector geometry.
         HCWriteArgs priorFFN;
     };
 
@@ -49,7 +51,22 @@ namespace llaminar2::deepseek4::cuda::ingress
         return 256u;
     }
 
+    /** @return CTA tasks for an admitted split-wave projection; the HC mixer is rounded separately. */
+    __device__ __host__ inline std::uint64_t hopperIngressProjectionTasks(const wave::ResidentProjection &p,
+        unsigned rows, bool mixer)
+    {
+        if (p.kind == wave::ResidentProjectionEncoding::Packed)
+            return wave::residentProjectionTiles(p, rows);
+        const bool roundedMixer = mixer && p.kind == wave::ResidentProjectionEncoding::F32;
+        if (!roundedMixer && (p.kind == wave::ResidentProjectionEncoding::F32 || p.kind == wave::ResidentProjectionEncoding::F16))
+            return std::uint64_t(ingressUnits(rows, wave::kResidentFloatingRows)) *
+                ingressUnits(p.columns, wave::kResidentFloatingColumns);
+        return std::uint64_t(ingressUnits(rows, kIngressTileRows)) *
+            ingressUnits(p.columns, roundedMixer ? kIngressMixTileN : hopperIngressWidth(rows, p.columns));
+    }
+
     /** @return Largest useful wave in the positive prefix, bounded by exact compiled residency. */
+    template<bool MaySelectGeneral = true>
     __device__ __host__ inline unsigned prefillIngressGrid(const PrefillIngressArgs &a, unsigned rows, unsigned resident)
     {
         const auto queries = static_cast<unsigned>(a.queryFinish.heads) * rows;
@@ -60,24 +77,50 @@ namespace llaminar2::deepseek4::cuda::ingress
             ? (queryCTAs > indexCTAs ? queryCTAs : indexCTAs)
             : queries + indexHeads;
         auto peak = headCTAs > 2u * rows ? headCTAs : 2u * rows;
-        if (a.split)
+        if (a.member != IngressMember::Original)
         {
             // Live nonempty split work is at least one four-word vector per
             // thread. Other phases may need more CTAs than their MMA tiles.
             if (rows)
             {
                 const auto largest = a.mix.reduction > a.normalized.reduction ? a.mix.reduction : a.normalized.reduction;
-                const auto k = largest > a.query.reduction ? largest : a.query.reduction;
+                auto k = largest > a.query.reduction ? largest : a.query.reduction;
+                if constexpr (MaySelectGeneral)
+                    if (a.member == IngressMember::HopperGeneral)
+                    {
+                        const auto roundedK=[](const auto &w, bool mixer) {
+                            for (auto i=0u;i<w.count;++i)
+                            {
+                                const auto e=w.projections[i].kind;
+                                if (e==wave::ResidentProjectionEncoding::BF16 ||
+                                    (mixer && e==wave::ResidentProjectionEncoding::F32)) return w.reduction;
+                            }
+                            return 0u;
+                        };
+                        const auto first=roundedK(a.mix,true), norm=roundedK(a.normalized,false), query=roundedK(a.query,false);
+                        k=first>norm ? first : norm;
+                        if (query>k) k=query;
+                    }
                 const auto cells = std::uint64_t(rows) * k;
                 const auto splitWork = (cells + 4u * cuda_detail::kThreads - 1u) / (4u * cuda_detail::kThreads);
                 if (splitWork > peak) peak = splitWork > resident ? resident : static_cast<unsigned>(splitWork);
             }
             const auto peakWave = [&](const auto &w, bool mixer) {
+                if constexpr (MaySelectGeneral)
+                    if (a.member == IngressMember::HopperGeneral && w.packs)
+                    {
+                        const auto packCTAs = wave::bk::residentBK64Tiles(rows * (w.reduction / 32u),
+                            wave::kResidentProjectionWarps);
+                        if (packCTAs > peak) peak = packCTAs > resident ? resident : packCTAs;
+                    }
                 const auto rowTiles = ingressUnits(rows, kIngressTileRows);
                 for (unsigned i = 0; i < w.count; ++i)
                 {
                     const auto cols = w.projections[i].columns;
-                    const auto work = std::uint64_t(rowTiles) * ingressUnits(cols, mixer ? kIngressMixTileN : hopperIngressWidth(rows, cols));
+                    auto work = std::uint64_t(rowTiles) * ingressUnits(cols, mixer ? kIngressMixTileN : hopperIngressWidth(rows, cols));
+                    if constexpr (MaySelectGeneral)
+                        if (a.member == IngressMember::HopperGeneral)
+                            work = hopperIngressProjectionTasks(w.projections[i], rows, mixer);
                     if (work > peak) peak = work > resident ? resident : static_cast<unsigned>(work);
                 }
             };

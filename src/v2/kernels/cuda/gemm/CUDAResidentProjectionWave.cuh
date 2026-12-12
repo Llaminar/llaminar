@@ -37,7 +37,7 @@ namespace llaminar2::cuda::resident_projection
     static_assert(kResidentProjectionThreads == fp::kOriginalBlockThreads);
 
     /** @brief Borrowed arena bank for the active wave; lifetime is bounded by the surrounding grid joins. */
-    struct ResidentDenseK32Bank { std::int8_t *codes; float *scales; };
+    using bk::ResidentDenseK32Bank;
 
     /**
      * @brief CTA-owned FP32 activation stage for the resident ingress query bottleneck.
@@ -445,24 +445,28 @@ namespace llaminar2::cuda::resident_projection
         grid.sync();
     }
 
+    /** @brief Quantize original live rows into the owner-provided K32 bank. */
+    __device__ __forceinline__ void publishResidentDenseK32(const float *input, unsigned reduction, unsigned rows,
+        ResidentDenseK32Bank bank, cooperative_groups::grid_group grid)
+    {
+        const auto packets = rows * (reduction / 32u);
+        const auto lane = threadIdx.x & 31u;
+        for (auto k = blockIdx.x * kResidentProjectionWarps + threadIdx.x / 32u;
+             k < packets; k += gridDim.x * kResidentProjectionWarps)
+        {
+            const auto offset = static_cast<std::size_t>(k) * 32u;
+            dense::quantizeDenseK32Warp(input[offset + lane], bank.codes + offset, bank.scales + k, lane);
+        }
+        grid.sync();
+    }
+
     /** @brief Publish the original common K32 bank and disjoint output tiles of one regular dense wave. */
     template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, unsigned Slots>
     __device__ __forceinline__ void publishResidentProjectionWave(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
         ResidentRowVectorSlots vectors = {})
     {
-        if (wave.packs)
-        {
-            const auto packets = rows * (wave.reduction / 32u);
-            const auto lane = threadIdx.x & 31u;
-            for (auto k = blockIdx.x * kResidentProjectionWarps + threadIdx.x / 32u;
-                 k < packets; k += gridDim.x * kResidentProjectionWarps)
-            {
-                const auto offset = static_cast<std::size_t>(k) * 32u;
-                dense::quantizeDenseK32Warp(wave.input[offset + lane], bank.codes + offset, bank.scales + k, lane);
-            }
-            grid.sync();
-        }
+        if (wave.packs) publishResidentDenseK32(wave.input, wave.reduction, rows, bank, grid);
         publishResidentProjectionWaveTiles<Domain>(wave, bank, rows, scratch, grid,
             [&](unsigned r, unsigned k) { return wave.input[static_cast<std::size_t>(r) * wave.reduction + k]; },
             wave.input, vectors);

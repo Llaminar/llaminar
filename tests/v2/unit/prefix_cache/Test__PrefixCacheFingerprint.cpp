@@ -976,7 +976,8 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4HeadMixContractSeparatesLegacyAbsen
 
     for (const auto policy :
          {PrefillProjectionArithmetic::Ordinary,
-          PrefillProjectionArithmetic::MInvariantFixedOrder})
+          PrefillProjectionArithmetic::MInvariantFixedOrder,
+          PrefillProjectionArithmetic::MInvariantDecodeOperands})
     {
         auto fields = deepSeekV4RuntimeMaterial(policy);
         const auto key = hashPrefixFingerprintFields("runtime", fields);
@@ -1031,6 +1032,26 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4HeadMixContractDoesNotTouchOtherFam
         PrefillProjectionArithmetic::Ordinary), std::invalid_argument);
     EXPECT_THROW(appendDeepSeekV4HeadMixArithmeticFingerprintField(once,
         static_cast<PrefillProjectionArithmetic>(255)), std::invalid_argument);
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4GroupedOriginalHeadMixHasDistinctIdentity)
+{
+    std::vector<PrefixFingerprintField> grouped, fixed, ordinary;
+    appendDeepSeekV4HeadMixArithmeticFingerprintField(grouped,
+        PrefillProjectionArithmetic::MInvariantDecodeOperands);
+    appendDeepSeekV4HeadMixArithmeticFingerprintField(fixed,
+        PrefillProjectionArithmetic::MInvariantFixedOrder);
+    appendDeepSeekV4HeadMixArithmeticFingerprintField(ordinary,
+        PrefillProjectionArithmetic::Ordinary);
+    ASSERT_EQ(grouped.size(), 1u);
+    EXPECT_EQ(grouped.front().name, "deepseek4_head_mix_arithmetic");
+    EXPECT_NE(grouped.front().value, fixed.front().value);
+    EXPECT_NE(grouped.front().value, ordinary.front().value);
+    const auto groupedKey = hashPrefixFingerprintFields("runtime", grouped);
+    EXPECT_NE(groupedKey, hashPrefixFingerprintFields("runtime", fixed));
+    EXPECT_NE(groupedKey, hashPrefixFingerprintFields("runtime", ordinary));
+    grouped.clear();
+    EXPECT_NE(groupedKey, hashPrefixFingerprintFields("runtime", grouped));
 }
 
 /** @test The typed policy names are stable and precise (no invented legacy label). */

@@ -19,8 +19,10 @@
 #include "planning/PlanningModelMetadata.h"
 #include "planning/WeightShardGeometry.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/deepseek4/DeepSeekV4Weights.h"
+#include <unordered_map>
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#include "models/deepseek4/DeepSeekV4OutputSplitPlan.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
@@ -2495,14 +2497,14 @@ size_t WorkspaceMemoryEstimator::estimate(
     {
         // Without runtime hardware facts, quote for possible Hopper TP.
         // Whole-projection Wo and builds without the objects have no bank.
-        const auto hopper = [&] {
-            if (!geometry.runtime_device_policy_available) return true;
+        const auto outputMember = [&] {
+            if (!geometry.runtime_device_policy_available)
+                return deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput;
             const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
             return deepseek4::deepSeekV4OutputArithmetic(true, deepseek4::PrefillWoPlacement::LocalTensorParallel,
-                h.sm_major, h.sm_minor) ==
-                deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput;
+                h.sm_major, h.sm_minor);
         }();
-        if (hopper)
+        if (outputMember == deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput)
         {
             const auto &m = *profile.deepseek_v4;
             const auto shards = DeepSeekV4TensorParallelGeometry::partition(m, geometry.total_shards);
@@ -2514,7 +2516,28 @@ size_t WorkspaceMemoryEstimator::estimate(
                 checkedWorkspaceDimension(rows, "DeepSeek-V4 Wo rows"), local.group_count,
                 checkedWorkspaceDimension(groupWidth, "DeepSeek-V4 wo_a K"),
                 checkedWorkspaceDimension(fullWidth, "DeepSeek-V4 wo_b K"));
-            dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillOutputSplitBank, split,
+            std::unordered_map<std::string_view, const TensorSizeInfo *> sourceTensors;
+            sourceTensors.reserve(profile.tensors.size());
+            for (const auto &t : profile.tensors) sourceTensors.emplace(t.name,&t);
+            const auto layerWeights = [&](int layer) {
+                const auto prefix="blk."+std::to_string(layer)+".";
+                return loadDeepSeekV4LayerWeights([&](const std::string &name) -> const TensorSizeInfo * {
+                    const auto it=sourceTensors.find(prefix+name);
+                    return it==sourceTensors.end() ? nullptr : it->second;
+                });
+            };
+            const auto sourceType = [](const TensorSizeInfo *t) {
+                const auto type=t ? tensorTypeFromName(t->quant_type) : std::nullopt;
+                if (!type) throw std::invalid_argument("DeepSeek-V4 Hopper workspace quote lacks a known original projection source");
+                return *type;
+            };
+            bool hasSplitWo=false;
+            for (int layer=geometry.first_layer;layer<=geometry.last_layer;++layer)
+            {
+                const auto w=layerWeights(layer);
+                hasSplitWo |= deepseek4::usesOutputSplitBank(sourceType(w.output_a), sourceType(w.output_b), outputMember);
+            }
+            if (hasSplitWo) dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillOutputSplitBank, split,
                 deepseek4::kSplitOutputAlignment, true}));
             // Only the router's normalized-hidden plane is new; shared Down
             // continues with the original workspace and arithmetic.
@@ -2533,11 +2556,24 @@ size_t WorkspaceMemoryEstimator::estimate(
             {
                 const auto trunk = checkedMultiply(m.hc, m.hidden, "DeepSeek-V4 ingress trunk K");
                 const auto mixer = checkedMultiply(m.hc, 2u + m.hc, "DeepSeek-V4 ingress HC N");
-                const auto ingress = deepseek4::prefillIngressSplitLayout(
-                    checkedWorkspaceDimension(rows, "DeepSeek-V4 ingress rows"),
-                    checkedWorkspaceDimension(trunk, "DeepSeek-V4 ingress trunk K"), m.hidden, m.q_rank,
-                    checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"));
-                dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillIngressSplitBank, ingress.bytes(),
+                std::size_t ingressBytes=0;
+                for (int layer=geometry.first_layer;layer<=geometry.last_layer;++layer)
+                {
+                    const auto w=layerWeights(layer);
+                    // The original model metadata already authenticates the exact
+                    // compression schedule; here presence selects its typed wave roster.
+                    const auto ratio=w.indexer_q_b ? 4 : w.compressor.kv ? 128 : 0;
+                    deepseek4::HopperIngressPlan::Formats formats{};
+                    visitDeepSeekV4HopperIngressSources(w,ratio,[&](deepseek4::HopperIngressRole role,const TensorSizeInfo *t) {
+                        formats[static_cast<std::size_t>(role)] = deepseek4::hopperIngressSourceEncoding(sourceType(t));
+                    });
+                    const auto planned = deepseek4::HopperIngressPlan::resolve(formats).workspace(
+                        checkedWorkspaceDimension(rows, "DeepSeek-V4 ingress rows"),
+                        checkedWorkspaceDimension(trunk, "DeepSeek-V4 ingress trunk K"), m.hidden, m.q_rank,
+                        checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"));
+                    ingressBytes=std::max(ingressBytes,planned.split.bytes());
+                }
+                dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillIngressSplitBank, ingressBytes,
                     deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));
             }
         }

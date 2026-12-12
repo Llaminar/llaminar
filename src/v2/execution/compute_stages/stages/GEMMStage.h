@@ -392,7 +392,7 @@ namespace llaminar2
         void recordGDNOutputResidualSubmission(int columns);
         std::optional<PerfStatsCollector::CounterIdentity> gdn_output_residual_submission_identity_;
 
-        bool executeDecodeEquivalentVerifierPrefill(
+        bool executeGroupedDecodeEquivalentProjection(
             const TensorBase *A_base,
             TensorBase *C_base,
             ITensorGemm *gemm,

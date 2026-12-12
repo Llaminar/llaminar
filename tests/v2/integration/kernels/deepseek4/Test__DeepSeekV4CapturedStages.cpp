@@ -510,12 +510,15 @@ TEST(DeepSeekV4CapturedStages, HopperIngressQuotesOriginalPrefillDeclaration)
     auto context = IDeviceContext::create(device, 1);
     ASSERT_TRUE(context);
     auto &worker = GPUDeviceContextPool::instance().getContext(device);
-    worker.submitAsync([&] {
+    for (const bool packed : {false, true}) worker.submitAsync([&, packed] {
+        SCOPED_TRACE(packed ? "packed Q-A/Q-B" : "BF16 Q-A/Q-B");
         constexpr int rows = 67, hc = 4, hidden = 64, rank = 32, qWidth = 128, mixWidth = hc * (2 + hc);
         FP32Tensor trunk({rows, hc * hidden}), mixes({rows, mixWidth}), normalized({rows, hidden}),
             post({rows, hc}), comb({rows, hc * hc}), qA({rows, rank}), qB({rows, qWidth}),
             mixW({mixWidth, hc * hidden}), scale({3}), base({mixWidth}), gain({hidden});
         BF16Tensor aW({rank, hidden}), bW({qWidth, rank});
+        Q8_0Tensor packedA({rank, hidden}, std::vector<std::uint8_t>(rank * hidden / 32u * sizeof(Q8_0Block)));
+        Q8_0Tensor packedB({qWidth, rank}, std::vector<std::uint8_t>(qWidth * rank / 32u * sizeof(Q8_0Block)));
         INT32Tensor lengths({2});
         lengths.mutable_typed_data()[0] = -19;
         lengths.mutable_typed_data()[1] = -31; // No published/live count can be read by the declaration.
@@ -545,13 +548,15 @@ TEST(DeepSeekV4CapturedStages, HopperIngressQuotesOriginalPrefillDeclaration)
                 .scale = Qwen4ExpImmutableWeightBinding(scale), .base = Qwen4ExpImmutableWeightBinding(base),
                 .gain = Qwen4ExpImmutableWeightBinding(gain), .output = {normalized, B::NORMALIZED},
                 .post = Qwen4ExpFloatBinding(post, B::DSV4_HC_POST), .comb = Qwen4ExpFloatBinding(comb, B::DSV4_HC_COMB)}}), device);
-        gemm("qa", normalized, B::NORMALIZED, aW, qA, B::DSV4_QR, rank, hidden, 2);
+        gemm("qa", normalized, B::NORMALIZED, packed ? static_cast<TensorBase &>(packedA) : aW,
+            qA, B::DSV4_QR, rank, hidden, 2);
         graph.addNode("qa_norm", std::make_unique<Stage>(Stage::Params{
             .device_id = device, .rows = declaredRows, .operation = Stage::HeadNormRope{
                 .heads = 1, .headDim = rank, .normalize = true, .eps = 1.e-6f,
                 .rope = {.ropeDim = 0}, .inverse = false, .quant = ActivationQuant::None,
                 .data = {qA, B::DSV4_QR}}}), device);
-        gemm("qb", qA, B::DSV4_QR, bW, qB, B::DSV4_Q, qWidth, rank, 3);
+        gemm("qb", qA, B::DSV4_QR, packed ? static_cast<TensorBase &>(packedB) : bW,
+            qB, B::DSV4_Q, qWidth, rank, 3);
         graph.addDependency("normalized", "mixes");
         graph.addDependency("qa", "normalized");
         graph.addDependency("qa_norm", "qa");
@@ -567,8 +572,15 @@ TEST(DeepSeekV4CapturedStages, HopperIngressQuotesOriginalPrefillDeclaration)
         EXPECT_FALSE(ExactPrefillIngressRows::from(&inv, device, declaredRows, nullptr));
         const GraphComposer composer(graph);
         const auto quote = [&](const ForwardInput &forward) {
+            HopperIngressPlan::Formats formats{};
+            const auto qp = packed ? HopperIngressWeight::Packed : HopperIngressWeight::BF16;
+            const auto add = [&](HopperIngressRole role,HopperIngressWeight w) { formats[static_cast<std::size_t>(role)] = w; };
+            add(HopperIngressRole::HCMixer,HopperIngressWeight::FP32);
+            add(HopperIngressRole::RawKV,HopperIngressWeight::BF16);
+            add(HopperIngressRole::MainQueryA,qp);
+            add(HopperIngressRole::MainQueryB,qp);
             declareCountedAttentionIngressWorkspace(graph, forward, composer.ref("normalized"),
-                composer.ref("qa"), composer.ref("qa_norm"), composer.ref("qb"));
+                composer.ref("qa"), composer.ref("qa_norm"), composer.ref("qb"), formats);
         };
         auto foreign = inv;
         foreign.sequence_lengths_device = count + 1;

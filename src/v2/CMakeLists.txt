@@ -2537,8 +2537,7 @@ if(HAVE_CUDA)
     endif()
 
     # The object set is the authority for the build's arithmetic family. Export
-    # the same fact to host admission and public fingerprint/test consumers;
-    # these objects expose host handles, with no cross-TU device links.
+    # the same fact to host admission and public fingerprint/test consumers.
     if(_dsv4_cutlass_version VERSION_GREATER_EQUAL _dsv4_cutlass_minimum)
         add_library(cuda_deepseek4_hopper_output OBJECT
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
@@ -2555,6 +2554,29 @@ if(HAVE_CUDA)
         target_link_libraries(cuda_deepseek4_hopper_output PRIVATE CUDA::cudart)
         target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_output>)
         target_compile_definitions(cuda_deepseek4_hopper_output PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+
+        # Close only the cold ingress member at 90a. Mixing these device
+        # relocations into the fleet link would either omit the 90a body or
+        # change the ordinary shard images. Host admission imports one handle.
+        add_library(cuda_deepseek4_hopper_ingress_general STATIC
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu)
+        foreach(shard RANGE 0 7)
+            target_sources(cuda_deepseek4_hopper_ingress_general PRIVATE
+                kernels/cuda/gemm/CUDANativeQuantisedResidentLeaf${shard}.cu)
+        endforeach()
+        set_target_properties(cuda_deepseek4_hopper_ingress_general PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_ingress_general PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_ingress_general PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(cuda_deepseek4_hopper_ingress_general PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_link_libraries(cuda_deepseek4_hopper_ingress_general PRIVATE CUDA::cudart)
+        target_link_libraries(cuda_backend PRIVATE cuda_deepseek4_hopper_ingress_general)
+
         target_compile_definitions(cuda_backend PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
         target_compile_definitions(llaminar2_core PUBLIC LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
         if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)

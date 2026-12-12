@@ -17,6 +17,8 @@
  */
 #pragma once
 
+#include "tensors/TensorType.h"
+
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -128,6 +130,38 @@ namespace llaminar2::deepseek4
             return kDeepSeekV4HopperSplitCompiled ? PrefillQueryArithmetic::CountedDenseTensorParallel
                                                  : PrefillQueryArithmetic::CountedHopperFixedKDouble;
         default: return PrefillQueryArithmetic::CountedHopperFixedKDouble;
+        }
+    }
+
+    /** @brief Original projection representation before choosing a phase leaf. */
+    enum class HopperIngressWeight : std::uint8_t { BF16, FP32, FP16, Packed, Unsupported };
+
+    /** @brief Retained source codebooks with a canonical native Hopper leaf. */
+    [[nodiscard]] constexpr bool isHopperIngressPackedSource(TensorType type) noexcept
+    {
+        switch (type)
+        {
+        case TensorType::Q4_0: case TensorType::Q4_1: case TensorType::Q4_K:
+        case TensorType::Q5_0: case TensorType::Q5_1: case TensorType::Q5_K:
+        case TensorType::Q6_K: case TensorType::Q3_K: case TensorType::Q2_K: case TensorType::Q2_0:
+        case TensorType::IQ4_NL: case TensorType::IQ4_XS:
+        case TensorType::IQ3_S: case TensorType::IQ3_XXS:
+        case TensorType::IQ2_S: case TensorType::IQ2_XS: case TensorType::IQ2_XXS:
+        case TensorType::IQ1_S: case TensorType::IQ1_M:
+        case TensorType::Q8_0: case TensorType::Q8_1: case TensorType::Q8_K: case TensorType::MXFP4:
+            return true;
+        default: return false;
+        }
+    }
+
+    [[nodiscard]] constexpr HopperIngressWeight hopperIngressSourceEncoding(TensorType type) noexcept
+    {
+        switch (type)
+        {
+        case TensorType::BF16: return HopperIngressWeight::BF16;
+        case TensorType::FP32: return HopperIngressWeight::FP32;
+        case TensorType::FP16: return HopperIngressWeight::FP16;
+        default: return isHopperIngressPackedSource(type) ? HopperIngressWeight::Packed : HopperIngressWeight::Unsupported;
         }
     }
 

@@ -494,7 +494,7 @@
                             {
                                 int32_t groups[8];
                                 llaminar2::cuda_native_quantised::decode_groups_vec<CODEBOOK_ID>(
-                                    raw_source, groups);
+                                    raw_source, groups, iq);
                                 *reinterpret_cast<int4 *>(&dst_words[word_offset]) = make_int4(
                                     groups[0], groups[1], groups[2], groups[3]);
                                 *reinterpret_cast<int4 *>(&dst_words[word_offset + 4]) = make_int4(
@@ -505,7 +505,7 @@
                         {
                             int32_t groups[8];
                             llaminar2::cuda_native_quantised::decode_groups<CODEBOOK_ID>(
-                                raw_source, groups);
+                                raw_source, groups, iq);
                             *reinterpret_cast<int4 *>(&dst_words[word_offset]) = make_int4(
                                 groups[0], groups[1], groups[2], groups[3]);
                             *reinterpret_cast<int4 *>(&dst_words[word_offset + 4]) = make_int4(
@@ -644,7 +644,7 @@
                                 {
                                     int32_t groups0[8];
                                     llaminar2::cuda_native_quantised::decode_groups_vec<CODEBOOK_ID>(
-                                        payload + base0, groups0);
+                                        payload + base0, groups0, iq);
                                     *reinterpret_cast<int4 *>(&dst_words[0]) = make_int4(
                                         groups0[0], groups0[1], groups0[2], groups0[3]);
                                     *reinterpret_cast<int4 *>(&dst_words[4]) = make_int4(
@@ -655,7 +655,7 @@
                             {
                                 int32_t groups0[8];
                                 llaminar2::cuda_native_quantised::decode_groups<CODEBOOK_ID>(
-                                    payload + base0, groups0);
+                                    payload + base0, groups0, iq);
                                 *reinterpret_cast<int4 *>(&dst_words[0]) = make_int4(
                                     groups0[0], groups0[1], groups0[2], groups0[3]);
                                 *reinterpret_cast<int4 *>(&dst_words[4]) = make_int4(
@@ -704,7 +704,7 @@
                                     {
                                         int32_t groups1[8];
                                         llaminar2::cuda_native_quantised::decode_groups_vec<CODEBOOK_ID>(
-                                            payload + base1, groups1);
+                                            payload + base1, groups1, iq);
                                         *reinterpret_cast<int4 *>(&dst_words[8]) = make_int4(
                                             groups1[0], groups1[1], groups1[2], groups1[3]);
                                         *reinterpret_cast<int4 *>(&dst_words[12]) = make_int4(
@@ -715,7 +715,7 @@
                                 {
                                     int32_t groups1[8];
                                     llaminar2::cuda_native_quantised::decode_groups<CODEBOOK_ID>(
-                                        payload + base1, groups1);
+                                        payload + base1, groups1, iq);
                                     *reinterpret_cast<int4 *>(&dst_words[8]) = make_int4(
                                         groups1[0], groups1[1], groups1[2], groups1[3]);
                                     *reinterpret_cast<int4 *>(&dst_words[12]) = make_int4(

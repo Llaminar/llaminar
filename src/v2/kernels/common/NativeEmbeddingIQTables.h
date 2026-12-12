@@ -23,6 +23,15 @@ namespace llaminar2
         const std::uint64_t *iq1s = nullptr;   ///< 2048 signed eight-byte grids.
     };
 
+    /** @return Whether this native decode ID uses the shared source IQ grids. */
+    [[nodiscard]] inline constexpr bool nativeCodebookUsesSourceIQGrids(std::uint8_t codebook) noexcept
+    { return codebook >= 11u && codebook <= 17u; }
+
+    /** @brief Bind all six immutable CUDA IQ grids in the exact backend generation.
+     * This is a cold borrowed view, not a second table owner or allocation.
+     */
+    bool prepareNativeIQGridViewCUDA(int ordinal, NativeEmbeddingIQTables &tables);
+
     /**
      * @brief Bind the existing CUDA source grids before graph recording.
      * @param ordinal Exact CUDA device owning the prepared embedding.

@@ -9,7 +9,9 @@
 #pragma once
 
 #include "CUDANativeQuantisedResidentBK64.h"
+#include "kernels/common/NativeEmbeddingIQTables.h"
 #include <cuda_runtime.h>
+
 
 namespace llaminar2::cuda::prefill
 {
@@ -36,9 +38,38 @@ namespace llaminar2::cuda::prefill
 
 #define LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL_(i) residentBK64TileShard##i
 #define LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL(i) LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL_(i)
+    /** @brief Original admitted K32 code and scale planes, read-only after publication. */
+    struct ResidentDenseK32Bank
+    {
+        std::int8_t *codes;
+        float *scales;
+    };
+
+    /** @brief Non-owning IQ grid addresses in the primary CUDA backend image. */
+    struct BorrowedResidentBK64IQ
+    {
+        NativeEmbeddingIQTables view;
+        template <std::uint8_t Codebook>
+        __device__ __forceinline__ std::uint32_t iq3(int idx) const
+        {
+            if constexpr (Codebook == 11) return __ldg(view.iq3s + idx);
+            else return view.iq3xxs[idx];
+        }
+        template <std::uint8_t Codebook>
+        __device__ __forceinline__ std::uint64_t iq2(int idx) const
+        {
+            if constexpr (Codebook == 13) return __ldg(view.iq2s + idx);
+            else if constexpr (Codebook == 14) return __ldg(view.iq2xs + idx);
+            else return view.iq2xxs[idx];
+        }
+        __device__ __forceinline__ std::uint64_t iq1(int idx) const { return __ldg(view.iq1s + idx); }
+    };
+
 #define LLAMINAR_DECLARE_RESIDENT_BK64_DEVICE_SHARD(i)                                      \
     __device__ void LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL(i)(const ResidentBK64Projection &, \
-        const std::int8_t *, const float *, int, unsigned, unsigned, ResidentBK64Scratch &)
+        const std::int8_t *, const float *, int, unsigned, unsigned, ResidentBK64Scratch &); \
+    __device__ void LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL(i)(const ResidentBK64Projection &, \
+        const ResidentDenseK32Bank &, int, unsigned, unsigned, ResidentBK64Scratch &, const BorrowedResidentBK64IQ &)
     LLAMINAR_DECLARE_RESIDENT_BK64_DEVICE_SHARD(0);
     LLAMINAR_DECLARE_RESIDENT_BK64_DEVICE_SHARD(1);
     LLAMINAR_DECLARE_RESIDENT_BK64_DEVICE_SHARD(2);
@@ -52,6 +83,27 @@ namespace llaminar2::cuda::prefill
     /** @brief Exact Q8_0 leaf without callable register requirements from other codebooks. */
     __device__ void residentBK64Q8Tile(const ResidentBK64Projection &, const std::int8_t *, const float *,
                                       int, unsigned, unsigned, ResidentBK64Scratch &);
+
+    /** @brief Route a CTA to exactly one physical codebook shard. */
+    template<class... Args>
+    __device__ __forceinline__ void dispatchResidentBK64Tile(const ResidentBK64Projection &projection, Args &&...args)
+    {
+        switch (projection.shard)
+        {
+#define LLAMINAR_RESIDENT_BK64_CASE(i)                                                      \
+        case i: LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL(i)(projection, static_cast<Args &&>(args)...); break
+        LLAMINAR_RESIDENT_BK64_CASE(0);
+        LLAMINAR_RESIDENT_BK64_CASE(1);
+        LLAMINAR_RESIDENT_BK64_CASE(2);
+        LLAMINAR_RESIDENT_BK64_CASE(3);
+        LLAMINAR_RESIDENT_BK64_CASE(4);
+        LLAMINAR_RESIDENT_BK64_CASE(5);
+        LLAMINAR_RESIDENT_BK64_CASE(6);
+        LLAMINAR_RESIDENT_BK64_CASE(7);
+#undef LLAMINAR_RESIDENT_BK64_CASE
+        default: __trap();
+        }
+    }
 
     /**
      * @brief Execute precisely one original native prefill tile from a uniform CTA context.
@@ -71,23 +123,18 @@ namespace llaminar2::cuda::prefill
     {
         if constexpr (Domain == ResidentBK64TileDomain::Q8Only)
             residentBK64Q8Tile(projection, codes, scales, rows, rowTile, columnTile, scratch);
-        else switch (projection.shard)
-        {
-#define LLAMINAR_RESIDENT_BK64_CASE(i)                                                      \
-        case i: LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL(i)(projection, codes, scales, rows, rowTile, columnTile, scratch); break
-        LLAMINAR_RESIDENT_BK64_CASE(0);
-        LLAMINAR_RESIDENT_BK64_CASE(1);
-        LLAMINAR_RESIDENT_BK64_CASE(2);
-        LLAMINAR_RESIDENT_BK64_CASE(3);
-        LLAMINAR_RESIDENT_BK64_CASE(4);
-        LLAMINAR_RESIDENT_BK64_CASE(5);
-        LLAMINAR_RESIDENT_BK64_CASE(6);
-        LLAMINAR_RESIDENT_BK64_CASE(7);
-#undef LLAMINAR_RESIDENT_BK64_CASE
-        default: __trap();
-        }
+        else dispatchResidentBK64Tile(projection, codes, scales, rows, rowTile, columnTile, scratch);
         // Independent subsequent tile users can claim this same scratch only
         // after every lane is done, including partial-row output lanes.
+        __syncthreads();
+    }
+
+    /** @brief Separately linked leaf: borrow both grid-constant views without stack arguments. */
+    __device__ __forceinline__ void publishResidentBK64Tile(const ResidentBK64Projection &projection,
+        const ResidentDenseK32Bank &bank, int rows, unsigned rowTile, unsigned columnTile,
+        ResidentBK64Scratch &scratch, const BorrowedResidentBK64IQ &iq)
+    {
+        dispatchResidentBK64Tile(projection, bank, rows, rowTile, columnTile, scratch, iq);
         __syncthreads();
     }
 }

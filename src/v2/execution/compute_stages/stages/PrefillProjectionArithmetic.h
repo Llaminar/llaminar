@@ -22,6 +22,7 @@ namespace llaminar2
     {
         Ordinary, ///< Shape-selected backend arithmetic (cuBLAS policy).
         MInvariantFixedOrder, ///< Fixed-order stride-256 batched FP32 body, M-independent per row.
+        MInvariantDecodeOperands, ///< Grouped original-encoding arithmetic with the canonical M=1 dot/fold.
     };
 
     /** @return Stable immutable name of one arithmetic policy for durable identity fields. */
@@ -34,6 +35,8 @@ namespace llaminar2
             return "shape-selected-cublas-v1";
         case PrefillProjectionArithmetic::MInvariantFixedOrder:
             return "m-invariant-fixed-order-stride256-v1";
+        case PrefillProjectionArithmetic::MInvariantDecodeOperands:
+            return "m-invariant-original-encoding-decode-arithmetic-v1";
         }
         return "invalid";
     }

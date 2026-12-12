@@ -52,6 +52,33 @@ TEST(PrefillMInvariantProjectionPolicy, PlainCUDAFP32PrefillAdmits)
     EXPECT_NO_THROW(params.validate("GEMMStage"));
 }
 
+/** @test Keep all addresses constant across each policy toggle. Fixed rows
+ * exercise the empty-variant guard; a live scope also tests the policy mix. */
+TEST(PrefillMInvariantProjectionPolicy, HeadArithmeticSeparatesFixedAndLiveCaptureKeys)
+{
+    constexpr int m = 4, n = 4, k = 256;
+    FP32Tensor a({m, k}), b({n, k}), c({m, n});
+    BF16Tensor packed({n, k});
+    int live = 3;
+    for (auto policy : {PrefillProjectionArithmetic::MInvariantFixedOrder,
+                        PrefillProjectionArithmetic::MInvariantDecodeOperands})
+    {
+        auto p = validParams(m, n, k, a, b, c);
+        if (policy == PrefillProjectionArithmetic::MInvariantDecodeOperands) p.B = &packed;
+        for (bool counted : {false, true})
+        {
+            if (counted) p.prefill_live_rows = DeviceRowRange::deviceCounted(m, &live);
+            p.prefill_projection_arithmetic = policy;
+            const auto signature = GEMMStage(p).graphCaptureVariantSignature();
+            EXPECT_NE(signature, 0u);
+            p.prefill_projection_arithmetic = PrefillProjectionArithmetic::Ordinary;
+            EXPECT_NE(signature, GEMMStage(p).graphCaptureVariantSignature());
+            p.prefill_projection_arithmetic = policy;
+            EXPECT_EQ(signature, GEMMStage(p).graphCaptureVariantSignature());
+        }
+    }
+}
+
 /** @test M=1 serial decode is not ordinary prefill and is rejected. */
 TEST(PrefillMInvariantProjectionPolicy, SerialDecodeM1Rejected)
 {

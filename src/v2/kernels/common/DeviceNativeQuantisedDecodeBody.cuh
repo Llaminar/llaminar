@@ -555,6 +555,33 @@
 #endif
     }
 
+    // No extra source means the enclosing decoder's original grid owner.
+    // The body is also included as the member functions of the paired Q8
+    // residual adapters, where the original owner is `this`, not a symbol.
+    template <uint8_t Codebook, class... IQGrids>
+    __device__ __forceinline__ uint32_t iq3_from(int idx, const IQGrids &...iq)
+    {
+        static_assert(sizeof...(IQGrids) <= 1);
+        if constexpr (sizeof...(IQGrids) == 0) return iq3_grid_lookup<Codebook>(idx);
+        else return (iq.template iq3<Codebook>(idx), ...);
+    }
+
+    template <uint8_t Codebook, class... IQGrids>
+    __device__ __forceinline__ uint64_t iq2_from(int idx, const IQGrids &...iq)
+    {
+        static_assert(sizeof...(IQGrids) <= 1);
+        if constexpr (sizeof...(IQGrids) == 0) return iq2_grid_lookup<Codebook>(idx);
+        else return (iq.template iq2<Codebook>(idx), ...);
+    }
+
+    template <class... IQGrids>
+    __device__ __forceinline__ uint64_t iq1_from(int idx, const IQGrids &...iq)
+    {
+        static_assert(sizeof...(IQGrids) <= 1);
+        if constexpr (sizeof...(IQGrids) == 0) return iq1_grid_lookup(idx);
+        else return (iq.iq1(idx), ...);
+    }
+
     template <uint8_t CODEBOOK_ID>
     __device__ __forceinline__ int payload_bytes_for_codebook()
     {
@@ -571,8 +598,9 @@
      * contribution arithmetic remain in the shared FP32 contract, so every
      * ordinary, grouped, and tensor-core caller observes the same values.
      */
-    template <uint8_t CODEBOOK_ID>
-    __device__ __forceinline__ void decode_groups(const uint8_t *payload, int32_t (&packed_groups)[8])
+    template <uint8_t CODEBOOK_ID, class... IQGrids>
+    __device__ __forceinline__ void decode_groups(const uint8_t *payload, int32_t (&packed_groups)[8],
+                                                   const IQGrids &...iq)
     {
         if constexpr (CODEBOOK_ID == 0)
         {
@@ -687,7 +715,7 @@
                 int idx = payload[g];
                 if constexpr (CODEBOOK_ID == 11)
                     idx |= static_cast<int>((qh_byte >> g) & 1u) << 8;
-                const uint32_t grid4 = iq3_grid_lookup<CODEBOOK_ID>(idx);
+                const uint32_t grid4 = iq3_from<CODEBOOK_ID>(idx, iq...);
                 uint8_t signs = payload[sign_base + g / 2];
                 // IQ3_XXS sign masks carry even parity in bit 7; a superblock-coded
                 // payload stores its scale code there, so recompute it (idempotent
@@ -709,7 +737,7 @@
                     idx |= static_cast<int>((qh_byte >> (2 * l)) & 0x3u) << 8;
                 else if constexpr (CODEBOOK_ID == 14)
                     idx |= static_cast<int>((qh_byte >> l) & 0x1u) << 8;
-                const uint64_t grid8 = iq2_grid_lookup<CODEBOOK_ID>(idx);
+                const uint64_t grid8 = iq2_from<CODEBOOK_ID>(idx, iq...);
                 const uint32_t lo = static_cast<uint32_t>(grid8);
                 const uint32_t hi = static_cast<uint32_t>(grid8 >> 32);
                 uint8_t signs = payload[sign_base + l];
@@ -727,7 +755,7 @@
             for (int l = 0; l < 4; ++l)
             {
                 const int idx = payload[l] | (static_cast<int>((qh_word >> (3 * l)) & 0x7u) << 8);
-                const uint64_t grid8 = iq1_grid_lookup(idx);
+                const uint64_t grid8 = iq1_from(idx, iq...);
                 packed_groups[l * 2] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
                 packed_groups[l * 2 + 1] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
             }
@@ -740,16 +768,16 @@
             const int idx1 = payload[1] | (static_cast<int>((qh0 >> 4) & 0x07u) << 8);
             const int idx2 = payload[2] | (static_cast<int>(qh1 & 0x07u) << 8);
             const int idx3 = payload[3] | (static_cast<int>((qh1 >> 4) & 0x07u) << 8);
-            uint64_t grid8 = iq1_grid_lookup(idx0);
+            uint64_t grid8 = iq1_from(idx0, iq...);
             packed_groups[0] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[1] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
-            grid8 = iq1_grid_lookup(idx1);
+            grid8 = iq1_from(idx1, iq...);
             packed_groups[2] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[3] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
-            grid8 = iq1_grid_lookup(idx2);
+            grid8 = iq1_from(idx2, iq...);
             packed_groups[4] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[5] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
-            grid8 = iq1_grid_lookup(idx3);
+            grid8 = iq1_from(idx3, iq...);
             packed_groups[6] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[7] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
         }
@@ -783,8 +811,9 @@
     // Use for compute-bound kernels (kpar); prefer scalar decode_groups for
     // memory-bound kernels (wide) where load-compute overlap matters.
     // =====================================================================
-    template <uint8_t CODEBOOK_ID>
-    __device__ __forceinline__ void decode_groups_vec(const uint8_t *payload, int32_t (&packed_groups)[8])
+    template <uint8_t CODEBOOK_ID, class... IQGrids>
+    __device__ __forceinline__ void decode_groups_vec(const uint8_t *payload, int32_t (&packed_groups)[8],
+                                                       const IQGrids &...iq)
     {
         if constexpr (CodebookTraits<CODEBOOK_ID>::payload_bytes == 16)
         {
@@ -829,7 +858,7 @@
             }
             else
             {
-                decode_groups<CODEBOOK_ID>(payload, packed_groups);
+                decode_groups<CODEBOOK_ID>(payload, packed_groups, iq...);
             }
         }
         else if constexpr (CODEBOOK_ID == 8)
@@ -877,7 +906,7 @@
             {
                 const uint32_t word = (g < 4) ? idx_lo : idx_hi;
                 const int idx = static_cast<int>((word >> ((g & 3) * 8)) & 0xFFu);
-                const uint32_t grid4 = iq3_grid_lookup<12>(idx);
+                const uint32_t grid4 = iq3_from<12>(idx, iq...);
                 const uint8_t nibble = static_cast<uint8_t>((signs32 >> (g * 4)) & 0x0Fu);
                 packed_groups[g] = static_cast<int32_t>(iq_apply_signs_4(grid4, nibble));
             }
@@ -914,7 +943,7 @@
         }
         else
         {
-            // Non-16-byte codebooks: fall back to scalar decode
-            decode_groups<CODEBOOK_ID>(payload, packed_groups);
+            // Non-16-byte codebooks: use their scalar decode
+            decode_groups<CODEBOOK_ID>(payload, packed_groups, iq...);
         }
     }

@@ -44,6 +44,7 @@
 #include <vector>
 #include "DeepSeekV4ImagePreprocess.h"
 #include "DeepSeekV4RouterDeclaration.h"
+#include "DeepSeekV4IngressIdentity.h"
 #include "../../collective/ILocalTPContext.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4CompressedStatePublication.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.h"
@@ -81,20 +82,12 @@ DeepSeekV4Graph::DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPI
         throw std::invalid_argument("DeepSeek-V4 graph requires an authenticated deepseek4 GGUF configuration");
     if (config_.default_device.is_rocm())
         throw std::invalid_argument(deepseek4::kROCmUnimplemented);
-    // Freeze the family-level arithmetic contract of the terminal head mix
-    // exactly once, here, before any graph build: the graph builder is the
-    // authoritative owner of that operator and its default device is the
-    // execution family. CUDA runs the fixed-order stride-256 FP32 body at
-    // every M (M>1 via the typed scope, M=1 via the kernel's own M==1 branch
-    // on the same body); every other family keeps shape-selected ordinary
-    // arithmetic. The frozen value is what prefix identity hashes (it is
-    // never keyed on whichever chunk executed last), and because it is set
-    // here the fingerprint builder reading graph_builder_->config() observes
-    // the same immutable object with no mutation-order dependence.
-    config_.deepseek4_head_mix_arithmetic =
-        config_.default_device.is_cuda()
-            ? PrefillProjectionArithmetic::MInvariantFixedOrder
-            : PrefillProjectionArithmetic::Ordinary;
+    // The original directory has already resolved the arithmetic family.
+    // Freeze it on the CUDA owner before any graph or prefix identity is
+    // built; host execution keeps its ordinary original-weight arithmetic.
+    if (!config_.default_device.is_cuda()) config_.deepseek4_head_mix_arithmetic=PrefillProjectionArithmetic::Ordinary;
+    else if (config_.deepseek4_head_mix_arithmetic==PrefillProjectionArithmetic::Ordinary)
+        throw std::invalid_argument("DeepSeek-V4 CUDA graph lacks its original terminal HC arithmetic family");
     if (const auto &verifier = config_.deepseek_v4_verifier)
     {
         if (!(config_.default_device.is_cpu() || config_.default_device.is_cuda()) || verifier->geometry().device != config_.default_device ||
@@ -704,6 +697,26 @@ void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMate
             appendDeepSeekV4PrefillArithmeticFingerprintFields(material.runtime,
                 (*values)[0], (*values)[1], (*values)[2], deepseek4::deepSeekV4PrefillRouterArithmeticFieldValue(roster));
 #ifdef HAVE_CUDA
+        const bool splitIngress = std::any_of(roster.begin(), roster.end(), [](const auto &f) {
+            return f.cuda && !f.base_ffn && f.row_authority == deepseek4::DeepSeekV4PrefillRowAuthority::CountedMainPrefill &&
+                deepseek4::deepSeekV4SplitIngressSelected(deepseek4::deepSeekV4QueryPrefillPolicy(f.boundary),
+                    f.sm_major, f.sm_minor);
+        });
+        if (splitIngress)
+        {
+            // Only general layers contribute a new identity field. Preserve
+            // the published BF16/FP32 hot member's durable identity.
+            deepseek4::IngressSources::appendPrefix(material.runtime, config_.deepseek_v4->layers(), [&](int layer) {
+                const auto weights = layerWeightBindingsForGraph(layer);
+                deepseek4::IngressSources sources;
+                visitDeepSeekV4HopperIngressSources(weights.deepseek_v4,config_.deepseek_v4->layer(layer).ratio,
+                    [&](deepseek4::HopperIngressRole role,const WeightBinding *weight) {
+                        if (!weight || !weight->tensor) throw std::invalid_argument("DeepSeek-V4 ingress identity lacks its original role");
+                        sources.bind(role, weight->tensor->native_type());
+                    });
+                return sources;
+            });
+        }
         const auto qp = deepseek4::cuda::prefillDecodedKVArithmetic();
         if (qp == deepseek4::DecodedSparseQP::RoundedBF16)
         {
@@ -974,8 +987,15 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                                                                    : deepseek4::PostAttentionBoundary::DeviceOnly);
     if (deepseek4::kDeepSeekV4HopperSplitCompiled && workspace_declaration && tp &&
         modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
+    {
+        deepseek4::HopperIngressPlan::Formats formats{};
+        visitDeepSeekV4HopperIngressSources(w, policy.ratio, [&](deepseek4::HopperIngressRole role, const WeightBinding *weight) {
+            if (!weight || !weight->tensor) throw std::invalid_argument("DeepSeek-V4 ingress quote lacks an original role weight");
+            formats[static_cast<std::size_t>(role)] = deepseek4::hopperIngressSourceEncoding(weight->tensor->native_type());
+        });
         deepseek4::declareCountedAttentionIngressWorkspace(graph, modelForwardInput(), composer.ref(normalized),
-            composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b));
+            composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b), formats);
+    }
     std::optional<deepseek4::DecodeIngressRegion> ingress;
     std::optional<GraphNodeRef> shortlist;
     if (decode_row || prefill_rows)

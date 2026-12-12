@@ -10,6 +10,7 @@
 #include "../../loaders/IModelLoader.h"
 #include "../../loaders/ModelLoader.h"
 
+#include "DeepSeekV4HeadMixArithmetic.h"
 #include <stdexcept>
 
 namespace llaminar2
@@ -54,6 +55,9 @@ void DeepSeekV4GraphConfigBuilder::populateFromDirectory(const GGUFModel &model,
     config.moe.norm_topk_prob = true;
     config.moe.shared_expert_gate = false;
     config.moe.decode_histogram_token_boundary_layer = layers - 1;
+    const auto *headMix=model.findTensor("output_hc_fn.weight");
+    if (!headMix) throw std::invalid_argument("DeepSeek-V4 GGUF lacks its original terminal HC matrix");
+    config.deepseek4_head_mix_arithmetic=deepseek4::headMixSourceArithmetic(ggufToTensorType(headMix->type));
     config.deepseek_v4 = std::move(exact);
 }
 

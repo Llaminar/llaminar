@@ -11,6 +11,7 @@
 #include "CUDADeepSeekV4PrefillIngress.h"
 #include "CUDADeepSeekV4PrefillIngressDevice.cuh"
 #include "CUDADeepSeekV4PrefillIngressHopper.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
@@ -151,7 +152,8 @@ struct PrefillIngressProgram::Impl
     PrefillIngressArgs arguments;
     NativeCooperativeKernelAdmission native;
     std::optional<GroupedProjectionArgs> draftMixer;
-    std::optional<HopperIngressMaps> splitMaps;
+    using SplitOperands = std::variant<std::monostate, HopperIngressMaps, HopperGeneralIngressOperands>;
+    SplitOperands splitOperands;
 
     /** @brief Use the same admitted cap for the shared selector and the cooperative work node. */
     unsigned residentGrid() const noexcept
@@ -168,16 +170,20 @@ struct PrefillIngressProgram::Impl
             CUDACapturedKernelGrid::Cooperative};
         auto args = arguments;
         auto resident = residentGrid();
-        if (splitMaps)
-        {
-            auto descriptors = *splitMaps;
-            void *params[]{&args, &resident, &descriptors};
-            work.params.kernelParams = params;
-            return consume(work);
-        }
-        void *params[]{&args, &resident};
-        work.params.kernelParams = params;
-        return consume(work);
+        return std::visit([&](auto operands) {
+            if constexpr (std::is_same_v<decltype(operands), std::monostate>)
+            {
+                void *params[]{&args, &resident};
+                work.params.kernelParams = params;
+                return consume(work);
+            }
+            else
+            {
+                void *params[]{&args, &resident, &operands};
+                work.params.kernelParams = params;
+                return consume(work);
+            }
+        }, splitOperands);
     }
 #endif
 };
@@ -281,12 +287,38 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         bind(a.query, b.indexer->query);
         a.indexFinish = b.indexer->queryFinish;
     }
+    std::optional<HopperIngressPlan> splitPlan;
     if (extent.count)
     {
         const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
-        a.split = deepSeekV4SplitIngressSelected(inv.queryArithmetic, hardware.sm_major, hardware.sm_minor);
+        if (deepSeekV4SplitIngressSelected(inv.queryArithmetic, hardware.sm_major, hardware.sm_minor))
+        {
+            using Encoding = wave::ResidentProjectionEncoding;
+            using Role = HopperIngressRole;
+            const auto planned = [](Encoding e) {
+                switch (e)
+                {
+                case Encoding::BF16: return HopperIngressWeight::BF16;
+                case Encoding::F32: return HopperIngressWeight::FP32;
+                case Encoding::F16: return HopperIngressWeight::FP16;
+                case Encoding::Packed: return HopperIngressWeight::Packed;
+                default: return HopperIngressWeight::Unsupported;
+                }
+            };
+            HopperIngressPlan::Formats formats{};
+            const auto add = [&](Role role, const auto &p) { formats[static_cast<std::size_t>(role)] = planned(p.kind); };
+            constexpr std::array normalized{Role::MainQueryA,Role::RawKV,Role::CompressorKV,Role::CompressorGate,
+                Role::IndexerKV,Role::IndexerGate,Role::IndexerWeight};
+            add(Role::HCMixer,a.mix.projections[0]);
+            for (unsigned i=0u;i<a.normalized.count;++i) add(normalized.at(i),a.normalized.projections[i]);
+            add(Role::MainQueryB,a.query.projections[0]);
+            if (a.query.count==2u) add(Role::IndexerQueryB,a.query.projections[1]);
+            splitPlan.emplace(HopperIngressPlan::resolve(formats));
+            a.member = splitPlan->kernel() == HopperIngressKernel::HotBF16
+                ? IngressMember::HopperBF16 : IngressMember::HopperGeneral;
+        }
         a.query.fixedKDouble = deepSeekV4QueryFixedKSelected(inv.queryArithmetic, hardware.sm_major, hardware.sm_minor);
-        if (!a.split && !inv.splitPlanes.empty())
+        if (a.member == IngressMember::Original && !inv.splitPlanes.empty())
             throw std::invalid_argument("DeepSeek-V4 ingress split bank belongs only to the Hopper dense TP family");
     }
     const auto bindState = [&](const std::optional<IngressCompactStateBinding> &state,
@@ -315,11 +347,32 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     const auto packWidth = std::max({a.mix.packs ? a.mix.reduction : 0u,
         a.normalized.packs ? a.normalized.reduction : 0u, a.query.packs ? a.query.reduction : 0u});
     const auto packElements = static_cast<std::uint64_t>(rows) * packWidth;
-    if (packElements > std::numeric_limits<int>::max() || (packElements && (!b.codes.data() || !b.scales.data() ||
-        reinterpret_cast<std::uintptr_t>(b.codes.data()) % 16u || b.codes.size() < packElements ||
-        b.scales.size() < packElements / 32u)))
-        throw std::invalid_argument("DeepSeek-V4 prefill ingress has no admitted K32 arena bank for the active projection waves");
-    a.bank = {b.codes.data(), b.scales.data()};
+    wave::ResidentDenseK32Bank hcK32{};
+    if (a.member == IngressMember::HopperGeneral && packWidth)
+    {
+        if (!b.codes.empty() || !b.scales.empty())
+            throw std::invalid_argument("DeepSeek-V4 packed Hopper ingress requires its original split-bank overlay");
+        const auto ws = splitPlan->workspace(rows,a.mix.reduction,a.normalized.reduction,
+            a.query.reduction,a.mix.projections[0].columns);
+        if (!inv.splitPlanes.data() || inv.splitPlanes.size_bytes() < ws.split.bytes() ||
+            reinterpret_cast<std::uintptr_t>(inv.splitPlanes.data()) % kIngressSplitAlignment)
+            throw std::invalid_argument("DeepSeek-V4 packed Hopper Q lacks its exact aligned split-bank owner");
+        auto *base = reinterpret_cast<std::byte *>(inv.splitPlanes.data());
+        const auto at = [&](const PrefillIngressK32Overlay &overlay) -> wave::ResidentDenseK32Bank {
+            return {reinterpret_cast<std::int8_t *>(base + overlay.codesOffset),
+                reinterpret_cast<float *>(base + overlay.scaleOffset)};
+        };
+        if (ws.hcK32) hcK32 = at(*ws.hcK32);
+        if (ws.laterK32) a.bank = at(*ws.laterK32);
+    }
+    else
+    {
+        if (packElements > std::numeric_limits<int>::max() || (packElements && (!b.codes.data() || !b.scales.data() ||
+            reinterpret_cast<std::uintptr_t>(b.codes.data()) % 16u || b.codes.size() < packElements ||
+            b.scales.size() < packElements / 32u)))
+            throw std::invalid_argument("DeepSeek-V4 prefill ingress has no admitted K32 arena bank for the active projection waves");
+        a.bank = {b.codes.data(), b.scales.data()};
+    }
     if (inv.priorFFN)
     {
         const auto &h = *inv.priorFFN;
@@ -331,13 +384,27 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     auto *entry = draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
         reinterpret_cast<const void *>(prefillAttentionIngressKernel);
     unsigned shared = 0;
-    std::optional<HopperIngressMaps> maps;
-    if (a.split)
+    Impl::SplitOperands maps;
+    if (a.member != IngressMember::Original)
     {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-        maps.emplace(bindHopperIngressMaps(a, inv.splitPlanes));
-        shared = kHopperIngressDynamicShared;
-        entry = hopperIngressEntry();
+        auto base = bindHopperIngressMaps(a, inv.splitPlanes);
+        if (a.member == IngressMember::HopperGeneral)
+        {
+            const auto requiresIQ = [](const auto &roleWave) {
+                return std::any_of(roleWave.projections, roleWave.projections + roleWave.count, [](const auto &p) {
+                    return p.kind == wave::ResidentProjectionEncoding::Packed &&
+                        nativeCodebookUsesSourceIQGrids(p.packed.weights.codebook_id);
+                });
+            };
+            NativeEmbeddingIQTables iq{};
+            if ((requiresIQ(a.mix) || requiresIQ(a.normalized) || requiresIQ(a.query)) && !prepareNativeIQGridViewCUDA(device.ordinal, iq))
+                throw std::invalid_argument("DeepSeek-V4 Hopper general ingress could not borrow the device's prepared IQ grids");
+            maps.emplace<HopperGeneralIngressOperands>(HopperGeneralIngressOperands{std::move(base), {iq}, hcK32});
+        }
+        else maps.emplace<HopperIngressMaps>(std::move(base));
+        shared = a.member == IngressMember::HopperGeneral ? kHopperGeneralIngressDynamicShared : kHopperIngressDynamicShared;
+        entry = hopperIngressEntry(a.member);
 #else
         static_assert(!kDeepSeekV4HopperSplitCompiled);
         LLAMINAR_UNREACHABLE("Uncompiled Hopper split ingress was selected");
@@ -347,8 +414,12 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         NativeResidentLaunchPolicy::Cooperative, reserve);
     // The TMA ring and HC/head/compressor overlays are CTA-private. The
     // original live work waves and carry barriers are independent of grid width.
-    if (a.split && admission.resources().blocks_per_processor != 2u)
-        throw std::logic_error("DeepSeek-V4 Hopper ingress requires two resident cooperative CTAs per SM");
+    const auto &resources = admission.resources();
+    if (a.member == IngressMember::HopperBF16 && resources.blocks_per_processor != 2u)
+        throw std::logic_error("DeepSeek-V4 Hopper BF16 ingress requires two resident cooperative CTAs per SM");
+    if (a.member == IngressMember::HopperGeneral &&
+        (resources.registers_per_thread > 255u || resources.private_bytes != 0u))
+        throw std::logic_error("DeepSeek-V4 Hopper general ingress exceeded its register/private-memory budget");
     return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, admission,
         draftMixer ? std::optional{*draftMixer} : std::nullopt, std::move(maps)}));
 }

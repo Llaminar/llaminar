@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
 #include <string>
 #include <type_traits>
 
@@ -39,6 +40,29 @@ template <typename Handle> struct DeepSeekV4LayerWeights
     Handle indexer_q_b{}, indexer_proj{};                     ///< Ratio 4 layers.
     Handle router_bias{}, router_bias_vl{}, hash_table{};     ///< MoE routing policy.
 };
+
+/** @brief Borrow the original counted ingress projection roster, without exposing non-GEMM APE or gain roles. */
+template <typename Handle, typename Visit>
+void visitDeepSeekV4HopperIngressSources(const DeepSeekV4LayerWeights<Handle> &w, int ratio, Visit visit)
+{
+    using Role = deepseek4::HopperIngressRole;
+    visit(Role::HCMixer,w.hc_attn.fn);
+    visit(Role::MainQueryA,w.q_a);
+    visit(Role::RawKV,w.kv);
+    visit(Role::MainQueryB,w.q_b);
+    if (ratio)
+    {
+        visit(Role::CompressorKV,w.compressor.kv);
+        visit(Role::CompressorGate,w.compressor.gate);
+    }
+    if (ratio==4)
+    {
+        visit(Role::IndexerKV,w.indexer_compressor.kv);
+        visit(Role::IndexerGate,w.indexer_compressor.gate);
+        visit(Role::IndexerWeight,w.indexer_proj);
+        visit(Role::IndexerQueryB,w.indexer_q_b);
+    }
+}
 
 /** @brief Resolve every layer role from a layer-scoped accessor (missing roles stay empty). */
 template <typename Get> auto loadDeepSeekV4LayerWeights(Get get)

@@ -100,7 +100,8 @@ namespace llaminar2
         PrefillProjectionArithmetic policy)
     {
         if (policy != PrefillProjectionArithmetic::Ordinary &&
-            policy != PrefillProjectionArithmetic::MInvariantFixedOrder)
+            policy != PrefillProjectionArithmetic::MInvariantFixedOrder &&
+            policy != PrefillProjectionArithmetic::MInvariantDecodeOperands)
             throw std::invalid_argument("Unknown DeepSeek-V4 head-mix arithmetic policy");
         if (std::any_of(fields.begin(), fields.end(), [](const auto &field) {
                 return field.name == "deepseek4_head_mix_arithmetic";

@@ -19,11 +19,24 @@
 
 #include "execution/compute_stages/stages/PrefillProjectionArithmetic.h"
 #include "backends/DeviceId.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 
 #include <stdexcept>
 
 namespace llaminar2::deepseek4
 {
+    /** @brief Freeze the family from the original directory before a graph owns any rows. */
+    [[nodiscard]] inline PrefillProjectionArithmetic headMixSourceArithmetic(TensorType original)
+    {
+        switch (hopperIngressSourceEncoding(original))
+        {
+        case HopperIngressWeight::FP32: return PrefillProjectionArithmetic::MInvariantFixedOrder;
+        case HopperIngressWeight::BF16: case HopperIngressWeight::FP16: case HopperIngressWeight::Packed:
+            return PrefillProjectionArithmetic::MInvariantDecodeOperands;
+        default: throw std::invalid_argument("DeepSeek-V4 terminal head-mix has no supported original weight encoding");
+        }
+    }
+
     /**
      * @brief Resolve the terminal head-mix stage arithmetic for one invocation.
      * @param family Frozen family-level contract from the graph config.
@@ -43,7 +56,7 @@ namespace llaminar2::deepseek4
             throw std::invalid_argument("DeepSeek-V4 head-mix stage requires positive rows");
         if (rows > 1)
         {
-            if (family == PrefillProjectionArithmetic::MInvariantFixedOrder && !device.is_cuda())
+            if (family != PrefillProjectionArithmetic::Ordinary && !device.is_cuda())
                 throw std::invalid_argument(
                     "DeepSeek-V4 head-mix M-invariant family contract requires a CUDA head-read stage");
             if (family == PrefillProjectionArithmetic::Ordinary && device.is_cuda())

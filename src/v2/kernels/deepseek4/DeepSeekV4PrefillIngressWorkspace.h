@@ -47,4 +47,47 @@ namespace llaminar2::deepseek4
             throw std::overflow_error("DeepSeek-V4 ingress split bank exceeds addressable size");
         return {static_cast<std::size_t>(a), static_cast<std::size_t>(b)};
     }
+
+    /** @brief Place the original K32 codes and scales beyond the live BF16 A prefix.
+     * HC's wide A and rounded B have both retired before packed Q work. BF16
+     * KV/compressor/index projections can still read the A prefix concurrently
+     * with the packed publication. Reserve only the high suffix of the same
+     * PMA-owned split bank and reject any geometry that cannot fit. */
+    struct PrefillIngressK32Overlay
+    {
+        std::size_t codesOffset, scaleOffset, codeElements;
+    };
+
+    /** @brief Pack HC only when the wide BF16 trunk/mixer are not live.
+     * The mixer grid join retires this aperture before any later wave. */
+    inline PrefillIngressK32Overlay prefillIngressHCK32Overlay(const PrefillIngressSplitLayout &layout,
+        unsigned rows, unsigned trunkK)
+    {
+        if (!rows || !trunkK || trunkK % 32u)
+            throw std::invalid_argument("DeepSeek-V4 packed HC requires original whole K32 packets");
+        const auto codes = std::uint64_t(rows) * trunkK;
+        if (codes > std::numeric_limits<int>::max())
+            throw std::invalid_argument("DeepSeek-V4 packed HC row extent exceeds its K32 address domain");
+        const auto scaleOffset = (codes + kIngressSplitAlignment - 1u) & ~std::uint64_t(kIngressSplitAlignment - 1u);
+        const auto aperture = layout.activationWords * sizeof(std::uint16_t);
+        if (scaleOffset > aperture || codes / 32u * sizeof(float) > aperture - scaleOffset)
+            throw std::invalid_argument("DeepSeek-V4 packed HC K32 overlay does not fit the admitted activation bank");
+        return {0u, static_cast<std::size_t>(scaleOffset), static_cast<std::size_t>(codes)};
+    }
+
+    inline PrefillIngressK32Overlay prefillIngressK32Overlay(const PrefillIngressSplitLayout &layout,
+        unsigned rows, unsigned normalizedK, unsigned queryK, unsigned packK)
+    {
+        if (!packK || packK % 32u || packK > (normalizedK >= queryK ? normalizedK : queryK))
+            throw std::invalid_argument("DeepSeek-V4 packed Q requires original whole K32 packets");
+        const auto cap = ingressPad(rows, kIngressTileRows);
+        const auto live = std::uint64_t(cap) * ingressPad(normalizedK >= queryK ? normalizedK : queryK, kIngressTileK) * 2u;
+        const auto codes = std::uint64_t(rows) * packK;
+        const auto codeOffset = (live + kIngressSplitAlignment - 1u) & ~std::uint64_t(kIngressSplitAlignment - 1u);
+        const auto scaleOffset = (codeOffset + codes + kIngressSplitAlignment - 1u) & ~std::uint64_t(kIngressSplitAlignment - 1u);
+        if (codes > std::numeric_limits<int>::max() || scaleOffset > layout.bytes() ||
+            codes / 32u * sizeof(float) > layout.bytes() - scaleOffset)
+            throw std::invalid_argument("DeepSeek-V4 packed Q K32 overlay does not fit the admitted BF16 split bank");
+        return {static_cast<std::size_t>(codeOffset), static_cast<std::size_t>(scaleOffset), static_cast<std::size_t>(codes)};
+    }
 }

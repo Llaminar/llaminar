@@ -114,6 +114,7 @@ inline GGUFModel deepSeekV4MetadataFixture(uint32_t context = 512, DeepSeekV4Fix
     tensor("token_embd.weight", {vocab, d});
     tensor("output.weight", {vocab, d});
     tensor("output_norm.weight", {d});
+    tensor("output_hc_fn.weight", {4, d*4});
     for (std::size_t il = 0; il < ratios.size(); ++il)
     {
         const std::string p = "blk." + std::to_string(il) + ".";

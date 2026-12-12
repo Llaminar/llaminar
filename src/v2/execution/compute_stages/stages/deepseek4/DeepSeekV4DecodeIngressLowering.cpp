@@ -14,6 +14,7 @@
 
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PrimitiveStage.h"
+#include "models/deepseek4/DeepSeekV4IngressIdentity.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
@@ -86,16 +87,21 @@ namespace
 
     /** @brief Quote the same original operands before count materialization and before capture. */
     std::size_t ingressSplitBytes(DeviceId device, PrefillQueryArithmetic policy, int rows,
-        const Projection &mix, const Projection &queryA, const Projection &queryB)
+        const Projection &mix, const Projection &queryA, const Projection &queryB,
+        const HopperIngressPlan::Formats &formats)
     {
         if (policy != PrefillQueryArithmetic::CountedDenseTensorParallel) return 0;
         const auto &h = cudaHardwareMetadata().at(device.ordinal);
         if (!deepSeekV4SplitIngressSelected(policy, h.sm_major, h.sm_minor)) return 0;
+        using Role = HopperIngressRole;
+        const auto sameFormat = [&](Role role, const Projection &p) {
+            return formats[static_cast<std::size_t>(role)] == hopperIngressSourceEncoding(p.B->native_type());
+        };
         require(originalProjection(mix, rows) && originalProjection(queryA, rows) && originalProjection(queryB, rows) &&
-            mix.B->native_type() == TensorType::FP32 && queryA.B->native_type() == TensorType::BF16 &&
-            queryB.B->native_type() == TensorType::BF16 && queryA.n == queryB.k,
-            "DeepSeek-V4 Hopper ingress requires original FP32 HC and BF16 query projections");
-        return prefillIngressSplitLayout(rows, mix.k, queryA.k, queryB.k, mix.n).bytes();
+            queryA.n == queryB.k && sameFormat(Role::HCMixer,mix) && sameFormat(Role::MainQueryA,queryA) &&
+            sameFormat(Role::MainQueryB,queryB),
+            "DeepSeek-V4 Hopper ingress quote lost its original HC or Q-A/Q-B role or format");
+        return HopperIngressPlan::resolve(formats).workspace(rows,mix.k,queryA.k,queryB.k,mix.n).split.bytes();
     }
 
     /** @brief The named PMA quote is prefill-only; every layer overlays the same physical capacity. */
@@ -152,6 +158,29 @@ namespace
         std::optional<Indexer> indexer;
         std::optional<Primitive::HCWrite> priorFFN;
     };
+
+    /** @brief Describe exact retained role sources before binding prepared addresses. */
+    IngressSources ingressSources(const Declaration &d)
+    {
+        using Role = HopperIngressRole;
+        IngressSources out;
+        const auto put = [&](Role role, const Projection &p) {
+            require(p.B,"DeepSeek-V4 Hopper ingress has no original source for a declared projection");
+            out.bind(role, p.B->native_type());
+        };
+        put(Role::HCMixer,d.mixes); put(Role::MainQueryA,d.queryA);
+        put(Role::RawKV,d.rawKV); put(Role::MainQueryB,d.queryB);
+        if (d.compressor)
+        {
+            put(Role::CompressorKV,d.compressor->kv); put(Role::CompressorGate,d.compressor->score);
+        }
+        if (d.indexer)
+        {
+            put(Role::IndexerKV,d.indexer->compressor.kv); put(Role::IndexerGate,d.indexer->compressor.score);
+            put(Role::IndexerWeight,d.indexer->weights); put(Role::IndexerQueryB,d.indexer->query);
+        }
+        return out;
+    }
 
     /** @brief Bind immutable prepared weight and mutable output only during cold capture preparation. */
     class RetainedAttentionIngress final : public IComputeStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
@@ -319,10 +348,10 @@ namespace
         {
             WorkspaceRequirements out;
             const auto codes = packElements();
-            if (codes)
+            if (const auto bytes = splitBankBytes()) out.buffers.push_back(ingressSplitBank(bytes));
+            else if (codes)
                 out.buffers = {{GemmWorkspaceBuffers::QUANT_A, codes, 256u, true},
                     {GemmWorkspaceBuffers::SCALES_A_BLOCKWISE, codes / 32u * sizeof(float), 256u, true}};
-            if (const auto bytes = splitBankBytes()) out.buffers.push_back(ingressSplitBank(bytes));
             return out;
         }
         /** @brief Only a retired stage may change its original workspace manager. */
@@ -365,7 +394,7 @@ namespace
             if (decl_.compressor) inv.compressor = compressor(*decl_.compressor);
             if (const auto &i = decl_.indexer)
                 inv.indexer = cuda::DecodeIndexerInputs{compressor(i->compressor), project(i->weights), project(i->query), finish(i->finish)};
-            if (pack_width_)
+            if (pack_width_ && !splitBankBytes())
             {
                 require(::llaminar2::cuda::prepareNativeIQGridTablesCUDA(device().ordinal),
                     "DeepSeek-V4 ingress could not admit the original native IQ tables");
@@ -456,8 +485,7 @@ namespace
                 mix(static_cast<unsigned>(p->queryArithmetic));
                 if (const auto bytes = splitBankBytes())
                 {
-                    mix(0x44535634494e0003ull); // Immutable Hopper ingress work/descriptor family.
-                    mix(bytes);
+                    h = ingressSources(decl_).captureSignature(h, bytes);
                     // Workspace layout identity: an aliased split bank changes its
                     // physical offset with the family plan (rule 13).
                     if (split_) h = mixPrefillScratchAddress(h, split_->data());
@@ -538,7 +566,8 @@ namespace
         std::size_t splitBankBytes() const
         {
             const auto *p = prefill();
-            return p ? ingressSplitBytes(device(), p->queryArithmetic, extent().rows, decl_.mixes, decl_.queryA, decl_.queryB) : 0u;
+            return p ? ingressSplitBytes(device(), p->queryArithmetic, extent().rows, decl_.mixes, decl_.queryA, decl_.queryB,
+                ingressSources(decl_).formats()) : 0u;
         }
         /** @return Ordinary original GEMM has one of the native floating storage types. */
         static bool floating(const Projection &p)
@@ -693,7 +722,7 @@ namespace
             for (const auto &e : engines_)
                 require(e.engine && e.original->prepared_store->gemmKernel(*e.original->prepared_ref) == e.engine,
                     "DeepSeek-V4 ingress prepared source changed after graph admission");
-            if (pack_width_)
+            if (pack_width_ && !splitBankBytes())
                 require(codes_ && scales_ && workspace_->getBuffer(GemmWorkspaceBuffers::QUANT_A) == codes_->data() &&
                     workspace_->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE) == scales_->data(),
                     "DeepSeek-V4 ingress K32 workspace changed after graph admission");
@@ -718,7 +747,8 @@ namespace
 }
 
 void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardInput &declaration,
-    GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB)
+    GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB,
+    const HopperIngressPlan::Formats &formats)
 {
     const auto device = declaration.device;
     const int capacity = declaration.seq_len;
@@ -775,7 +805,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
         sameView(dynamic_cast<const TensorBase *>(b.A), b.a_buffer_id, bottleneck->data),
         "DeepSeek-V4 ingress workspace declaration lost original HC/Q operand roots or widths");
     const auto bytes = ingressSplitBytes(device, deepSeekV4QueryPrefillPolicy(PostAttentionBoundary::LocalIntermediateShard),
-        capacity, mix, a, b);
+        capacity, mix, a, b, formats);
     if (bytes)
     {
         GraphComposer mutator(graph);

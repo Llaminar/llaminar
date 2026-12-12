@@ -82,4 +82,13 @@ namespace llaminar2::cuda_native_quantised
 
 #include "kernels/common/DeviceNativeQuantisedDecodeBody.cuh"
 
+    /** @brief Default grid source in the ordinary CUDA backend's linked image. */
+    struct SymbolBackedIQGrids
+    {
+        template <uint8_t Codebook>
+        __device__ __forceinline__ uint32_t iq3(int idx) const { return iq3_grid_lookup<Codebook>(idx); }
+        template <uint8_t Codebook>
+        __device__ __forceinline__ uint64_t iq2(int idx) const { return iq2_grid_lookup<Codebook>(idx); }
+        __device__ __forceinline__ uint64_t iq1(int idx) const { return iq1_grid_lookup(idx); }
+    };
 }

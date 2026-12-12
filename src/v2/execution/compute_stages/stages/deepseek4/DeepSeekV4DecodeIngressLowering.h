@@ -11,7 +11,7 @@
 #include "DeepSeekV4ExactDecodeRow.h"
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "kernels/common/DeviceRowRange.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
 #include <memory>
 #include <variant>
 
@@ -94,7 +94,8 @@ namespace llaminar2::deepseek4
      * no count value is read and no executable chunk is constructed.
      */
     void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardInput &declaration,
-        GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB);
+        GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB,
+        const HopperIngressPlan::Formats &formats);
 
     /** @brief Contract the verifier projections only, leaving pending-bank writers independent. */
     void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region);

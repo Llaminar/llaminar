@@ -1943,9 +1943,10 @@ namespace
 namespace llaminar2::cuda::prefill
 {
     /** @brief Evaluate an authenticated matching codebook in its physical shard only. */
-    template<unsigned CB>
+    template<unsigned CB, class IQGrids>
     static __device__ __forceinline__ bool runResidentOwnedBK64Tile(const ResidentBK64Projection &projection,
-        const std::int8_t *codes, const float *scales, int rows, unsigned mTile, unsigned nTile, ResidentBK64Scratch &storage)
+        const std::int8_t *codes, const float *scales, int rows, unsigned mTile, unsigned nTile,
+        ResidentBK64Scratch &storage, const IQGrids &iq)
     {
         if constexpr (!kShardOwnsCodebook<CB>)
             return false;
@@ -1965,21 +1966,21 @@ namespace llaminar2::cuda::prefill
                 projection.output, scales, nullptr, nullptr, nullptr,
                 rows, projection.weights.n, projection.weights.k, 1.0f, 0.0f,
                 projection.serial, projection.orderedReducer, {mTile, nTile, 0u},
-                *reinterpret_cast<Scratch *>(storage.bytes));
+                *reinterpret_cast<Scratch *>(storage.bytes), iq);
             return true;
         }
     }
 
     /** @brief Use the same codebook-to-shard inventory as the standalone dispatcher. */
-    template<unsigned... CB>
+    template<class IQGrids, unsigned... CB>
     static __device__ __forceinline__ bool visitResidentOwnedBK64Tile(const ResidentBK64Projection &projection,
         const std::int8_t *codes, const float *scales, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage,
-        std::integer_sequence<unsigned, CB...>)
+        const IQGrids &iq, std::integer_sequence<unsigned, CB...>)
     {
-        return (runResidentOwnedBK64Tile<CB>(projection, codes, scales, rows, row, col, storage) || ...);
+        return (runResidentOwnedBK64Tile<CB>(projection, codes, scales, rows, row, col, storage, iq) || ...);
     }
 
-#if LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD == 7
+#if LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD == 7 && !defined(LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY)
 /** @copydoc llaminar2::cuda::prefill::residentBK64Q8Tile */
 __device__ void residentBK64Q8Tile(const ResidentBK64Projection &projection,
     const std::int8_t *codes, const float *scales, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage)
@@ -1993,17 +1994,29 @@ __device__ void residentBK64Q8Tile(const ResidentBK64Projection &projection,
 
 /** @brief Device-callable leaf, linked into the enclosing grid; never a separate launch. */
 __device__ void LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL(LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD)(
-    const ResidentBK64Projection &projection, const std::int8_t *codes, const float *scales, int rows,
-    unsigned row, unsigned col, ResidentBK64Scratch &storage)
+    const ResidentBK64Projection &projection,
+#ifdef LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY
+    const ResidentDenseK32Bank &bank, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage,
+    const BorrowedResidentBK64IQ &iq)
+#else
+    const std::int8_t *codes, const float *scales, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage)
+#endif
 {
+#ifdef LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY
+    const auto *codes = bank.codes;
+    const auto *scales = bank.scales;
+#else
+    constexpr llaminar2::cuda_native_quantised::SymbolBackedIQGrids iq{};
+#endif
     // Eight-bit domain is total. Unowned cases are constexpr-discarded and
     // must not instantiate codebook decoder bodies in this translation unit.
-    if (!visitResidentOwnedBK64Tile(projection, codes, scales, rows, row, col, storage,
+    if (!visitResidentOwnedBK64Tile(projection, codes, scales, rows, row, col, storage, iq,
             std::make_integer_sequence<unsigned, 256>{}))
         __trap();
 }
 } // namespace llaminar2::cuda::prefill
 
+#ifndef LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY
 extern "C"
 {
     /**
@@ -2349,3 +2362,4 @@ extern "C"
         return queried;
     }
 } // extern "C"
+#endif // LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_LEAF_ONLY

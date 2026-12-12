@@ -287,6 +287,15 @@ namespace llaminar2
                     << " hc_branch=" << (hc_branch_norm_input != nullptr)
                     << " force_decode=" << force_decode_equivalent_verifier_prefill << "). ";
 
+        if (prefill_projection_arithmetic == PrefillProjectionArithmetic::MInvariantDecodeOperands &&
+            (!device_id.is_cuda() || m <= 1 || !B || B->native_type() == TensorType::FP32 ||
+             !A || A->native_type() != TensorType::FP32 || !C || C->native_type() != TensorType::FP32 ||
+             alpha != 1.0f || beta != 0.0f || bias || bias_tensor || gate_input || do_swiglu ||
+             !output_range.empty() || request_rows || verifier_row_range || projection_row_work ||
+             gated_norm || hc_down_output || hc_residual_down || hc_short_k_read || hc_branch_norm_input ||
+             force_decode_equivalent_verifier_prefill))
+            errors << "MInvariantDecodeOperands requires one original non-FP32 CUDA NxK projection with M>1. ";
+
         // Check bias requirement
         if (bias_required)
         {
@@ -850,7 +859,10 @@ namespace llaminar2
 
     uint64_t GEMMStage::graphCaptureVariantSignature() const
     {
-        if(params_.quantized_operand_precision==QuantizedActivationOperandPrecision::SingleQ8 &&
+        // Fixed-row terminal HC has no count pointer, but still embeds a nonordinary
+        // projection entry. Only the ordinary policy may use the empty variant.
+        if(params_.prefill_projection_arithmetic == PrefillProjectionArithmetic::Ordinary &&
+           params_.quantized_operand_precision==QuantizedActivationOperandPrecision::SingleQ8 &&
            !params_.verifier_row_range && !params_.prefill_live_rows && !params_.request_rows && !projection_row_work_ && !params_.gated_norm && !params_.hc_down_output && !params_.hc_branch_norm_input)return 0;
         if(params_.hc_branch_norm_input) {
             params_.hc_branch_norm_input->validateConsumer(*dynamic_cast<const TensorBase*>(params_.A),*dynamic_cast<const TensorBase*>(params_.C),getWorkspace(),hasGPUStream()?requireGPUStream():nullptr);
@@ -1355,13 +1367,15 @@ namespace llaminar2
                                                 << " for weight ITensor*=" << static_cast<const void *>(params_.B)
                                                 << " TensorBase*=" << static_cast<const void *>(B_base));
 
-        if (params_.request_rows || (params_.force_decode_equivalent_verifier_prefill &&
+        const bool originalEncodingHead = params_.prefill_projection_arithmetic ==
+            PrefillProjectionArithmetic::MInvariantDecodeOperands;
+        if (originalEncodingHead || params_.request_rows || (params_.force_decode_equivalent_verifier_prefill &&
             (params_.m > 1 || params_.verifier_row_range.has_value())))
         {
             auto *A_base = requireTensorBase(params_.A, "input A");
             auto *C_base = asTensorBase(params_.C, "output C");
-            const bool success = executeDecodeEquivalentVerifierPrefill(A_base, C_base, gemm, effective_n);
-            if (success) recordHCUpSubmission(effective_n, HCUpSubmissionOperation::DecodeEquivalent);
+            const bool success = executeGroupedDecodeEquivalentProjection(A_base, C_base, gemm, effective_n);
+            if (success && !originalEncodingHead) recordHCUpSubmission(effective_n, HCUpSubmissionOperation::DecodeEquivalent);
             return success;
         }
 
@@ -1451,7 +1465,7 @@ namespace llaminar2
         }
     }
 
-    bool GEMMStage::executeDecodeEquivalentVerifierPrefill(
+    bool GEMMStage::executeGroupedDecodeEquivalentProjection(
         const TensorBase *A_base,
         TensorBase *C_base,
         ITensorGemm *gemm,
@@ -1482,10 +1496,12 @@ namespace llaminar2
 
         // Nested tensor adapters inherit this geometry while retaining their
         // backend-specific serial arithmetic policy. No device count is read here.
-        auto verifier_rows = projection_row_work_
+        const bool originalEncodingHead = params_.prefill_projection_arithmetic ==
+            PrefillProjectionArithmetic::MInvariantDecodeOperands;
+        auto groupedRows = projection_row_work_
             ? gemm->beginVerifierDecodeEquivalentScope(std::nullopt)
             : params_.request_rows ? gemm->beginFloatingRequestRowsScope(*params_.request_rows)
-            : gemm->beginVerifierDecodeEquivalentScope(params_.verifier_row_range);
+            : gemm->beginVerifierDecodeEquivalentScope(originalEncodingHead ? params_.prefill_live_rows : params_.verifier_row_range);
         bool success = false;
         if (params_.gate_input)
         {
@@ -1527,8 +1543,8 @@ namespace llaminar2
         if (is_gpu)
             gpuExecution().publish(C_base);
         PerfStatsCollector::addCounter(
-            "mtp",
-            "gemm_grouped_decode_equivalent_verifier_prefill_rows",
+            originalEncodingHead ? "kernel" : "mtp",
+            originalEncodingHead ? "gemm_original_encoding_m_invariant_rows" : "gemm_grouped_decode_equivalent_verifier_prefill_rows",
             static_cast<double>(params_.m),
             {},
             params_.device_id.to_string(),

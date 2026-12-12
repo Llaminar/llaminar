@@ -934,7 +934,7 @@ namespace llaminar2
 
             bool ensureNativeQuantisedIQGridTablesInitialized(uint8_t codebook_id, int cuda_device_id, const char *context)
             {
-                const bool needs_iq_tables = codebook_id >= 11 && codebook_id <= 17;
+                const bool needs_iq_tables = nativeCodebookUsesSourceIQGrids(codebook_id);
                 if (!needs_iq_tables)
                 {
                     return true;
@@ -5127,6 +5127,14 @@ extern "C" bool cudaNativeEmbeddingIQTableView(int, llaminar2::NativeEmbeddingIQ
 
 namespace llaminar2
 {
+    bool prepareNativeIQGridViewCUDA(int ordinal, NativeEmbeddingIQTables &tables)
+    {
+        tables = {};
+        if (ordinal < 0 || isGraphCaptureActive()) return false;
+        if (!cuda::ensureNativeQuantisedIQGridTablesInitialized(11, ordinal, "prepareNativeIQGridViewCUDA")) return false;
+        return cudaNativeEmbeddingIQTableView(ordinal, &tables);
+    }
+
     /**
      * @brief Prepare a source-embedding view through the existing IQ table authority.
      * @param ordinal Device whose backend runtime generation owns the grids.
@@ -5150,7 +5158,6 @@ namespace llaminar2
         }
         // This function belongs to setup. Even warm symbol lookup is not a
         // replay operation, and a late factory must never initialize codebooks.
-        if (!cuda::ensureNativeQuantisedIQGridTablesInitialized(11, ordinal, "prepareNativeEmbeddingTablesCUDA")) return false;
-        return cudaNativeEmbeddingIQTableView(ordinal, &tables);
+        return prepareNativeIQGridViewCUDA(ordinal, tables);
     }
 }

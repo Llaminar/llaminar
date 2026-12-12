@@ -14,7 +14,7 @@
 #include "utils/PerfStatsCollector.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#include "models/deepseek4/DeepSeekV4OutputSplitPlan.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
@@ -171,11 +171,10 @@ namespace
     std::size_t countedOutputSplitBytes(DeviceId device, int capacity,
         const Primitive::GroupedProjection &grouped, const PreparedPostProjection &full)
     {
-        if (grouped.weight.tensor->native_type() != TensorType::BF16 || full.tensor->native_type() != TensorType::BF16)
-            return 0u;
         const auto &hw = cudaHardwareMetadata().at(device.ordinal);
-        if (deepSeekV4OutputArithmetic(true, PrefillWoPlacement::LocalTensorParallel, hw.sm_major, hw.sm_minor) !=
-            DeepSeekV4PrefillMember::CountedHopperSplitOutput)
+        const auto member = deepSeekV4OutputArithmetic(true, PrefillWoPlacement::LocalTensorParallel,
+            hw.sm_major, hw.sm_minor);
+        if (!usesOutputSplitBank(grouped.weight.tensor->native_type(), full.tensor->native_type(), member))
             return 0u;
         return prefillOutputSplitBytes(capacity, grouped.groups, grouped.groupWidth, full.k);
     }
