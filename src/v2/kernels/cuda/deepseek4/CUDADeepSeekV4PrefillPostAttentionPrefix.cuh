@@ -13,6 +13,7 @@
 #include "CUDADeepSeekV4PrefillInlineDense.cuh"
 #include "CUDADeepSeekV4PostAttentionRouting.cuh"
 #include "CUDADeepSeekV4PrefillRouterTile.cuh"
+#include "CUDADeepSeekV4PrefillScored256.cuh"
 
 namespace llaminar2::deepseek4::cuda::post_attention
 {
@@ -85,7 +86,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      *      bank is the original hidden operand of the BF16 router. Its mix wave
      *      reuses the already admitted K32 bank (not additional storage).
      */
-    template<tiles::ResidentBK64TileDomain Domain, AttentionHCProducer Producer, bool RoundInThisMember,
+    template<tiles::ResidentBK64TileDomain Domain, AttentionHCProducer Producer, bool RoundInThisMember, bool PairedShared,
         int ExpertCapacity, int TopKCapacity>
     __device__ __forceinline__ void publishPrefillBF16PostAttentionPrefix(const PrefillBF16PostAttentionPrefix &a,
         unsigned rows, PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch,
@@ -101,6 +102,35 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto experts = static_cast<unsigned>(a.routes.selection.experts);
         const auto hidden = static_cast<unsigned>(a.ffnRead.hidden);
         constexpr bool roundRouter = RoundInThisMember && countedPostRoundsRouter(kCountedPostInlineArithmetic);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        if constexpr (roundRouter && PairedShared)
+        {
+            if (hidden == 4096 && experts == 256 && a.routes.selection.topK == 6 &&
+                !a.routes.selection.hashTable && !(reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u) &&
+                !(reinterpret_cast<std::uintptr_t>(a.ffnRead.output) & 15u))
+            {
+                for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < rows * 512; i += gridDim.x * 256)
+                {
+                    const auto *p = reinterpret_cast<const float4 *>(a.ffnRead.output) + i * 2;
+                    const float4 l = p[0], h = p[1];
+                    reinterpret_cast<uint4 *>(plane)[i] = make_uint4(inline_dense::pairRN(l.x,l.y),
+                        inline_dense::pairRN(l.z,l.w), inline_dense::pairRN(h.x,h.y), inline_dense::pairRN(h.z,h.w));
+                }
+                grid.sync();
+                for (unsigned t = blockIdx.x; t < 4 * ((rows + 127) / 128); t += gridDim.x)
+                {
+                    const unsigned r = t / 4 * 128, e = t % 4 * 64;
+                    scored256::project(reinterpret_cast<scored256::Stage *>(dense), plane + r * 4096,
+                        reinterpret_cast<const std::uint16_t *>(a.routerGate) + e * 4096,
+                        a.routes.logits + r * 256 + e, rows - r);
+                }
+                grid.sync();
+                scored256::select(a.routes, rows);
+                grid.sync();
+                return;
+            }
+        }
+#endif
         if constexpr (roundRouter)
             inline_dense::publishRounded(a.ffnRead.output, plane, hidden, rows, grid);
         if constexpr (roundRouter)

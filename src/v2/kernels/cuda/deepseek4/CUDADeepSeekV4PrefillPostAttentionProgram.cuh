@@ -92,7 +92,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             // no tap into a team bank while either routed phase is live.
             else return reinterpret_cast<inline_dense::Scratch *>(expert::routed_imma_team::teamBank(0u));
         };
-        publishPrefillBF16PostAttentionPrefix<Domain, Producer, SingleTerm>(a.prefix, rows, scratch.prefix, grid,
+        publishPrefillBF16PostAttentionPrefix<Domain, Producer, SingleTerm, PairedShared>(a.prefix, rows, scratch.prefix, grid,
             denseScratch(), roundedPlane);
         if constexpr (Hosted)
             publishHostedTicket(endpoints.outbound, scratch.exchange, grid);
