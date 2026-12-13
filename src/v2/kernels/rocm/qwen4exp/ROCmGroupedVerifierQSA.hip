@@ -119,6 +119,20 @@ std::size_t groupedVerifierQSAPostScratchBytes(int row_capacity, int feature_dim
     return align64(kBarrierBytes) + align64(m * f * sizeof(std::int8_t)) + align64(m * (f / 32u) * sizeof(float2));
 }
 
+bool supportsROCm60CUWave64GFX9InlinePeerPush(int device_ordinal) noexcept
+{
+    if (device_ordinal < 0)
+        return false;
+    int cu_count = 0, warp_size = 0, arch_major = 0;
+    if (hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal) != hipSuccess ||
+        hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal) != hipSuccess ||
+        hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal) != hipSuccess)
+    {
+        return false;
+    }
+    return arch_major == 9 && warp_size == 64 && cu_count == 60;
+}
+
 hipError_t prepareROCmGroupedVerifierQSAPre(
     const GroupedVerifierQSAPreInvocation &invocation,
     int device_ordinal,
@@ -339,10 +353,25 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     }
 
     const unsigned cap_per_cu = uses_gen ? 4u : 1u;
+    const unsigned grid_blocks = std::max(1u, static_cast<unsigned>(cu_count) *
+                                              static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
+    if (bound.mtp_mix.inline_embedding_peer_push_enabled)
+    {
+        const auto &pp = bound.mtp_mix.inline_embedding_peer_push;
+        if (fn != detail::getDenseFAM1WithInputMixVerifierKernelFast() ||
+            grid_blocks != 60u || launch_threads != 1024 ||
+            bound.row_capacity != 1 || bound.live_rows != nullptr ||
+            bound.hc.hidden != 2560 || bound.mtp_mix.embedding_in_out == nullptr ||
+            pp.endpoints == nullptr || pp.abort == nullptr ||
+            pp.layout.participants != 4 || pp.layout.blocks < 3u ||
+            pp.layout.bank_elements < 2560u || pp.rank < 0 || pp.rank >= 4)
+        {
+            return hipErrorInvalidValue;
+        }
+    }
     admission.invocation = bound;
     admission.function = fn;
-    admission.grid_blocks = std::max(1u, static_cast<unsigned>(cu_count) *
-                                         static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
+    admission.grid_blocks = grid_blocks;
     admission.block_threads = static_cast<unsigned>(launch_threads);
     admission.device_ordinal = device_ordinal;
     return hipSuccess;
@@ -465,12 +494,27 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     }
 
     const unsigned cap_per_cu = uses_gen ? 4u : 1u;
-    admission.invocation = bound;
-    admission.function = fn;
-    admission.grid_blocks = use_densefa_m1_post
+    const unsigned grid_blocks = use_densefa_m1_post
         ? 60u
         : std::max(1u, static_cast<unsigned>(cu_count) *
                        static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
+    if (bound.inline_out_peer_push_enabled)
+    {
+        const auto &pp = bound.inline_out_peer_push;
+        if (!use_densefa_m1_post || fn != detail::getDenseFAM1PostVerifierKernelFast() ||
+            grid_blocks != 60u || launch_threads != 1024 ||
+            bound.row_capacity != 1 || bound.live_rows != nullptr ||
+            bound.hidden != 2560 ||
+            pp.endpoints == nullptr || pp.abort == nullptr ||
+            pp.layout.participants != 4 || pp.layout.blocks < 3u ||
+            pp.layout.bank_elements < 2560u || pp.rank < 0 || pp.rank >= 4)
+        {
+            return hipErrorInvalidValue;
+        }
+    }
+    admission.invocation = bound;
+    admission.function = fn;
+    admission.grid_blocks = grid_blocks;
     admission.block_threads = static_cast<unsigned>(launch_threads);
     admission.device_ordinal = device_ordinal;
     return hipSuccess;

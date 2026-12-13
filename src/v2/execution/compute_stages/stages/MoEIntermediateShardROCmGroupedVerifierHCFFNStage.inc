@@ -204,6 +204,7 @@ struct ROCmGroupedVerifierHCFFNDeclaration
     GEMMStage::Params hc_up;
     Qwen4ExpPrimitiveStage::ResidualRead read;
     std::string terminal_name;
+    std::optional<PeerPushBinding> inline_out_peer_push;
 };
 
 /** @brief Persistent cooperative per-layer ROCm Grouped Verifier HC+Router+Shared+Routed MoE stage. */
@@ -276,6 +277,14 @@ public:
 
     ComputeStageType type() const override { return ComputeStageType::MOE_SHARED_EXPERT_GATE; }
     std::string name() const override { return decl_.terminal_name; }
+    bool isCollectiveStage() const override { return decl_.inline_out_peer_push.has_value(); }
+    bool requiresAllreduce() const override { return isCollectiveStage(); }
+    void attachInlineOutPeerPush(PeerPushBinding pp)
+    {
+        if (admission_)
+            throw std::logic_error("ROCmRetainedGroupedVerifierHCFFN attachInlineOutPeerPush requires cold stage");
+        decl_.inline_out_peer_push = pp;
+    }
     bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
     bool isGraphCapturable() const override { return admission_.has_value(); }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
@@ -576,6 +585,11 @@ public:
         inv.routed_out = output_demand_.contains(FullNativeHCFFNOutputRole::Routed)
             ? static_cast<float *>(dynamic_cast<TensorBase *>(p.output.tensor)->gpu_data_ptr()) : nullptr;
         inv.combined_out = static_cast<float *>(decl_.combined_output->gpu_data_ptr());
+        if (decl_.inline_out_peer_push)
+        {
+            inv.inline_out_peer_push_enabled = true;
+            inv.inline_out_peer_push = *decl_.inline_out_peer_push;
+        }
         inv.scratch = scratch_->data();
         inv.scratch_bytes = scratch_bytes;
 
@@ -625,6 +639,18 @@ public:
         mix(reinterpret_cast<std::uintptr_t>(decl_.combined_output));
         mix(reinterpret_cast<std::uintptr_t>(decl_.shared_gate_inp));
         mix(static_cast<std::uint64_t>(output_demand_.bits()));
+        mix(static_cast<std::uint64_t>(decl_.inline_out_peer_push.has_value() ? 1u : 0u));
+        if (decl_.inline_out_peer_push)
+        {
+            const auto &pp = *decl_.inline_out_peer_push;
+            mix(reinterpret_cast<std::uintptr_t>(pp.endpoints));
+            mix(reinterpret_cast<std::uintptr_t>(pp.abort));
+            mix(static_cast<std::uint64_t>(pp.rank));
+            mix(static_cast<std::uint64_t>(pp.layout.participants));
+            mix(static_cast<std::uint64_t>(pp.layout.blocks));
+            mix(static_cast<std::uint64_t>(pp.layout.bank_elements));
+            mix(static_cast<std::uint64_t>(pp.layout.flag_stride));
+        }
         if (admission_)
         {
             mix(reinterpret_cast<std::uintptr_t>(admission_->function));

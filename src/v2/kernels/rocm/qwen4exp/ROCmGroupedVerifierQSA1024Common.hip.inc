@@ -23,6 +23,7 @@
 #pragma once
 
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
+#include "kernels/rocm/qwen4exp/ROCmInlinePeerPushP4Small.cuh"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifier1024Dense.cuh"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNQSAScalarK.cuh"
 #include "kernels/rocm/common/ROCmKernargField.h"
@@ -3277,7 +3278,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int kGrid = 60;
-        __shared__ float lds_fold[16 * 44]; // 2,816 B
+        __shared__ alignas(16) float lds_fold[16 * 44]; // 2,816 B
 
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
         if (live == 0)
@@ -3391,6 +3392,18 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             for (int pi = 0; pi < 16; ++pi)
                 s = device_fp32_contract::add(s, lds_fold[pi * 44 + tid]);
             inv.attn_proj_out[c0 + tid] = s;
+        }
+        if (inv.inline_out_peer_push_enabled)
+        {
+            auto *lds_pp = reinterpret_cast<std::uint8_t *>(lds_fold);
+            if (inline_pp::rocmRetireLastCTA(
+                    bar + inline_pp::kRetireCounterWordOffset,
+                    reinterpret_cast<std::uint32_t *>(lds_pp + inline_pp::kRetireLdsFlagByteOffset),
+                    static_cast<unsigned>(kGrid), tid))
+            {
+                inline_pp::rocmInlinePeerPushP4Small2560<true>(
+                    inv.inline_out_peer_push, inv.attn_proj_out, inv.attn_proj_out, lds_pp);
+            }
         }
 #else
         (void)inv;

@@ -16,6 +16,7 @@
  */
 #pragma once
 
+#include "collective/PeerPushReduction.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierCommon.cuh"
 
 #include <hip/hip_runtime_api.h>
@@ -80,6 +81,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
 
+        // Optional inline Mode-1 P==4 2560-float PeerPush AllReduce on combined_out (60th-CTA epilogue)
+        bool inline_out_peer_push_enabled = false;
+        PeerPushBinding inline_out_peer_push{};
+
         // IQ lookup tables for universal / IQ codebook shards
         NativeEmbeddingIQTables iq_tables{};
     };
@@ -118,6 +123,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
         int cu_count,
         bool &needs_iq,
         bool &uses_compat) noexcept;
+
+    /** @brief True iff the exact M=1 TP=4 HCFFN fast kernel supporting inline 2560-float PeerPush AR is selected. */
+    [[nodiscard]] bool isROCmHCFFNM1TP4InlinePeerPushKernel(const void *fn) noexcept;
 
     /** @brief Validate, bind IQ tables, resolve occupancy-capped grid, and seal launch admission. */
     [[nodiscard]] hipError_t prepareROCmGroupedVerifierHCFFN(

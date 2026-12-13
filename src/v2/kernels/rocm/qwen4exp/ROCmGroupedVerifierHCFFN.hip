@@ -192,6 +192,13 @@ namespace
     }
 } // namespace
 
+bool isROCmHCFFNM1TP4InlinePeerPushKernel(const void *fn) noexcept
+{
+    return fn != nullptr &&
+           (fn == detail::getHCFFNVerifierM1TP4FP16RouterQ8KernelFast() ||
+            fn == detail::getHCFFNVerifierM1TP4FP32RouterQ8KernelFast());
+}
+
 const void *resolveROCmGroupedVerifierHCFFNKernel(
     const GroupedVerifierHCFFNInvocation &invocation,
     int arch_major,
@@ -341,6 +348,20 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
     const unsigned cap_per_cu = uses_compat ? 4u : 1u;
     const unsigned resident = static_cast<unsigned>(cu_count) *
                               static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu));
+    if (bound.inline_out_peer_push_enabled)
+    {
+        const auto &pp = bound.inline_out_peer_push;
+        if (!isROCmHCFFNM1TP4InlinePeerPushKernel(fn) ||
+            resident != 60u || launch_threads != 1024 ||
+            bound.row_capacity != 1 || bound.live_rows != nullptr ||
+            bound.hc.hidden != 2560 ||
+            pp.endpoints == nullptr || pp.abort == nullptr ||
+            pp.layout.participants != 4 || pp.layout.blocks < 3u ||
+            pp.layout.bank_elements < 2560u || pp.rank < 0 || pp.rank >= 4)
+        {
+            return hipErrorInvalidValue;
+        }
+    }
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, resident);

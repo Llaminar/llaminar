@@ -16,6 +16,7 @@
  */
 #pragma once
 
+#include "collective/PeerPushReduction.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierCommon.cuh"
 #include "kernels/attention/AttentionDeviceParams.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
@@ -39,6 +40,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa
         const float *hidden_norm_gamma = nullptr;   ///< [4*H]
         float *norm_hidden_out = nullptr;           ///< [M, 4*H]
         const float *embedding_in = nullptr;        ///< [M, H]
+        float *embedding_in_out = nullptr;          ///< Optional mutable [M, H] for inline AR#0 in-place writeback
+        bool inline_embedding_peer_push_enabled = false;
+        PeerPushBinding inline_embedding_peer_push{};
         const float *embedding_norm_gamma = nullptr;///< [H]
         float *norm_embedding_out = nullptr;        ///< [M, H]
         float *concat_out = nullptr;                ///< Optional [4*M, 2*H]
@@ -132,6 +136,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa
         const float *fa_gate = nullptr; ///< [M, feature_dim]
         VerifierMatrixOperand wo{}; ///< [H, feature_dim]
         float *attn_proj_out = nullptr; ///< [M, H]
+        bool inline_out_peer_push_enabled = false; ///< Fused Mode-1 P==4 2560-float PeerPush AR on attn_proj_out (60th-CTA epilogue).
+        PeerPushBinding inline_out_peer_push{};
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
         NativeEmbeddingIQTables iq_tables{};
@@ -172,6 +178,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa
         const GroupedVerifierQSAPostInvocation &invocation,
         bool &needs_iq,
         bool &uses_compat) noexcept;
+
+    /** @brief True iff the ROCm device is a 60-CU wave64 GFX9 GPU supporting fused M=1 60x1024 inline PeerPush kernels. */
+    [[nodiscard]] bool supportsROCm60CUWave64GFX9InlinePeerPush(int device_ordinal) noexcept;
 
     [[nodiscard]] hipError_t prepareROCmGroupedVerifierQSAPre(
         const GroupedVerifierQSAPreInvocation &invocation,

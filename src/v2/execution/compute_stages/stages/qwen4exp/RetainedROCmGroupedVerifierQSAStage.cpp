@@ -13,9 +13,12 @@
 
 #ifdef HAVE_ROCM
 #include "backends/ExplicitGPUStream.h"
+#include "collective/ILocalTPContext.h"
+#include "collective/PeerPushReduction.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/IGraphOutputDemand.h"
 #include "execution/compute_stages/stages/FullNativeHCFFNOutputDemandResolver.h"
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "execution/compute_stages/stages/AttentionOutputGateStage.h"
 #include "execution/compute_stages/stages/FusedQKVGEMMStage.h"
@@ -39,6 +42,7 @@
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
+#include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -202,6 +206,68 @@ namespace
         return exportVerifierOperand(eng, n, policy_n, k, allow_floating, slice, tmp, two_term_kb1);
     }
 
+    bool tryExtractInlineROCmPeerPushP4Small2560(
+        const TPAllreduceStage *ar,
+        DeviceId dev,
+        const TensorBase *expected_tensor,
+        PeerPushBinding &out_binding)
+    {
+        if (!ar || !dev.is_rocm() || !expected_tensor ||
+            expected_tensor->native_type() != TensorType::FP32)
+            return false;
+        const auto &p = ar->params();
+        if (p.device_id != dev || p.tensor != expected_tensor)
+            return false;
+        if (!p.sidebands.empty() || !p.sideband_workspace_bindings.empty() ||
+            p.live_rows.has_value() || p.request_rows.has_value())
+            return false;
+        const std::size_t effective = (p.count > 0u) ? p.count : expected_tensor->numel();
+        if (effective != 2560u)
+            return false;
+        const std::string requested =
+            p.precision.empty() ? debugEnv().allreduce_precision : p.precision;
+        if (requested == "fp16" || requested == "bf16")
+            return false;
+        const auto *local_tp = dynamic_cast<const ILocalTPContext *>(p.tp_ctx);
+        if (!local_tp || !local_tp->isLocal() || local_tp->degree() != 4)
+            return false;
+        int tp_idx = -1;
+        const auto &devs = local_tp->devices();
+        for (std::size_t i = 0; i < devs.size(); ++i)
+        {
+            if (devs[i].device_type == dev.type && devs[i].device_ordinal == dev.ordinal)
+            {
+                tp_idx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (tp_idx < 0 || tp_idx >= 4)
+            return false;
+        PeerPushBinding pp{};
+        if (!local_tp->exportPeerPushBinding(tp_idx, pp) ||
+            pp.endpoints == nullptr || pp.abort == nullptr ||
+            pp.layout.participants != 4 || pp.layout.blocks < 3u ||
+            pp.layout.bank_elements < 2560u || pp.rank != tp_idx)
+            return false;
+        out_binding = pp;
+        return true;
+    }
+
+    void mixPeerPushBinding(auto &mix, const std::optional<PeerPushBinding> &pp)
+    {
+        mix(static_cast<uint64_t>(pp.has_value() ? 1u : 0u));
+        if (pp)
+        {
+            mix(reinterpret_cast<std::uintptr_t>(pp->endpoints));
+            mix(reinterpret_cast<std::uintptr_t>(pp->abort));
+            mix(static_cast<uint64_t>(pp->rank));
+            mix(static_cast<uint64_t>(pp->layout.participants));
+            mix(static_cast<uint64_t>(pp->layout.blocks));
+            mix(static_cast<uint64_t>(pp->layout.bank_elements));
+            mix(static_cast<uint64_t>(pp->layout.flag_stride));
+        }
+    }
+
     struct VerifierHCReadRegion
     {
         std::string previous_write;
@@ -295,6 +361,7 @@ namespace
         Qwen4ExpStageRows hc_rows{};
         std::optional<Qwen4ExpPrimitiveStage::ResidualWrite> prev_write;
         std::optional<RetainedROCmGroupedVerifierMTPInputMixDecl> mtp_input_mix;
+        std::optional<PeerPushBinding> inline_embedding_peer_push;
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
@@ -350,6 +417,8 @@ namespace
                 const auto &mix = *decl_.mtp_input_mix;
                 addIn(mix.hidden_in, mix.hidden_in_id, 0, mix.hidden_in->size_bytes());
                 addIn(mix.embedding_in, mix.embedding_in_id, 0, mix.embedding_in->size_bytes());
+                if (decl_.inline_embedding_peer_push)
+                    addOut(mix.embedding_in, mix.embedding_in_id, 0, mix.embedding_in->size_bytes());
                 addOut(mix.norm_hidden_out, mix.norm_hidden_out_id, 0, mix.norm_hidden_out->size_bytes());
                 addOut(mix.norm_embedding_out, mix.norm_embedding_out_id, 0, mix.norm_embedding_out->size_bytes());
                 if (mix.concat_out)
@@ -445,6 +514,19 @@ namespace
 
         ComputeStageType type() const override { return ComputeStageType::GEMM_FUSED_QKV; }
         std::string name() const override { return "RetainedROCmGroupedVerifierQSAPreStage"; }
+        bool isCollectiveStage() const override { return decl_.inline_embedding_peer_push.has_value(); }
+        bool requiresAllreduce() const override { return isCollectiveStage(); }
+        void attachInlineEmbeddingPeerPush(PeerPushBinding pp)
+        {
+            require(!admission_ && decl_.mtp_input_mix.has_value(),
+                "RetainedROCmGroupedVerifierQSAPre attachInlineEmbeddingPeerPush requires cold MTP InputMix stage");
+            decl_.inline_embedding_peer_push = pp;
+            const auto &mix = *decl_.mtp_input_mix;
+            for (const auto &p : outputs_)
+                if (p.tensor == mix.embedding_in && p.id == mix.embedding_in_id && p.off == 0)
+                    return;
+            outputs_.push_back({mix.embedding_in, mix.embedding_in_id, 0, mix.embedding_in->size_bytes(), {}});
+        }
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
         bool isGraphCapturable() const override { return true; }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
@@ -725,6 +807,12 @@ namespace
                 inv.mtp_mix.hidden_norm_gamma = static_cast<const float *>(mix.hidden_gain->gpu_data_ptr());
                 inv.mtp_mix.norm_hidden_out = static_cast<float *>(mix.norm_hidden_out->gpu_data_ptr());
                 inv.mtp_mix.embedding_in = static_cast<const float *>(mix.embedding_in->gpu_data_ptr());
+                if (decl_.inline_embedding_peer_push)
+                {
+                    inv.mtp_mix.embedding_in_out = static_cast<float *>(mix.embedding_in->gpu_data_ptr());
+                    inv.mtp_mix.inline_embedding_peer_push_enabled = true;
+                    inv.mtp_mix.inline_embedding_peer_push = *decl_.inline_embedding_peer_push;
+                }
                 inv.mtp_mix.embedding_norm_gamma = static_cast<const float *>(mix.embedding_gain->gpu_data_ptr());
                 inv.mtp_mix.norm_embedding_out = static_cast<float *>(mix.norm_embedding_out->gpu_data_ptr());
                 inv.mtp_mix.concat_out = mix.concat_out ? static_cast<float *>(mix.concat_out->gpu_data_ptr()) : nullptr;
@@ -962,6 +1050,7 @@ namespace
             mix(static_cast<uint64_t>(decl_.has_qsa_indexer));
             mix(static_cast<uint64_t>(decl_.prev_write.has_value()));
             mix(static_cast<uint64_t>(decl_.mtp_input_mix.has_value()));
+            mixPeerPushBinding(mix, decl_.inline_embedding_peer_push);
             mix(static_cast<uint64_t>(decl_.kv_append.has_value()));
             mix(static_cast<uint64_t>(decl_.query_proj.has_value()));
             mix(static_cast<uint64_t>(decl_.snapshot_prior_stage.has_value()));
@@ -1113,6 +1202,7 @@ namespace
         const std::int32_t *live_rows_fallback = nullptr;
         AttentionOutputGateStage::Params gate;
         GEMMStage::Params wo;
+        std::optional<PeerPushBinding> inline_out_peer_push;
     };
 
     class RetainedROCmGroupedVerifierQSAPostStage final : public IComputeStage, public IWorkspaceConsumer
@@ -1133,6 +1223,13 @@ namespace
 
         ComputeStageType type() const override { return ComputeStageType::GEMM; }
         std::string name() const override { return "RetainedROCmGroupedVerifierQSAPostStage"; }
+        bool isCollectiveStage() const override { return decl_.inline_out_peer_push.has_value(); }
+        bool requiresAllreduce() const override { return isCollectiveStage(); }
+        void attachInlineOutPeerPush(PeerPushBinding pp)
+        {
+            require(!admission_, "RetainedROCmGroupedVerifierQSAPost attachInlineOutPeerPush requires cold stage");
+            decl_.inline_out_peer_push = pp;
+        }
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
         bool isGraphCapturable() const override { return true; }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
@@ -1231,6 +1328,11 @@ namespace
             require(exportVerifierOperand(eng_wo, decl_.hidden, decl_.hidden, decl_.feature_dim, false, std::nullopt, inv.wo),
                 "RetainedROCmGroupedVerifierQSAPost unsupported Wo operand");
             inv.attn_proj_out = static_cast<float *>(out_tensor_->gpu_data_ptr());
+            if (decl_.inline_out_peer_push)
+            {
+                inv.inline_out_peer_push_enabled = true;
+                inv.inline_out_peer_push = *decl_.inline_out_peer_push;
+            }
             inv.scratch = scratch_->data();
             inv.scratch_bytes = scratch_bytes;
 
@@ -1279,6 +1381,7 @@ namespace
             mix(static_cast<uint64_t>(decl_.row_capacity));
             mix(static_cast<uint64_t>(decl_.hidden));
             mix(static_cast<uint64_t>(decl_.feature_dim));
+            mixPeerPushBinding(mix, decl_.inline_out_peer_push);
             if (admission_)
             {
                 validateStorage(stream_);
@@ -1878,6 +1981,73 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         }
     }
 
+    // Optional inline AR#0 (Mode-1 P==4 2560-float PeerPush on embedding_in) fused into DenseFAM1WithInputMix Phase 0a!
+    std::optional<PeerPushBinding> inline_emb_pp;
+    std::string inline_emb_ar_name;
+    if (mtp_mix_opt && !prev_write_opt && M == 1 && H == 2560 && dp.n == 320 &&
+        !post_live_rows_input.has_value() && live_rows_fallback == nullptr &&
+        !mtp_mix_opt->live_rows_input.has_value() && mtp_mix_opt->live_rows_fallback == nullptr &&
+        native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal))
+    {
+        auto checkQ8K16 = [&](PreparedWeightStore *store, const std::optional<PreparedWeightRef> &ref,
+                              const std::optional<OriginalOutputSlice> &slice, const ITensor *weight,
+                              int n, int k, int want_kb, bool two_term_kb1 = false) -> bool {
+            common::VerifierMatrixOperand op{};
+            return exportVerifierOperand(
+                resolveEngineFromParams(store, ref, slice, weight, dev),
+                n, slice ? slice->policyColumns() : n, k, false, slice, op, two_term_kb1) &&
+                op.encoding == common::WeightEncoding::NativeQuantised &&
+                op.quantised.codebook_id == 19 && op.k_partitions == want_kb;
+        };
+        bool inj_m1_ok = !inj_opt.has_value();
+        if (inj_opt)
+        {
+            common::VerifierMatrixOperand op{};
+            if (exportVerifierOperand(
+                    resolveEngineFromParams(inj_opt->prepared_store, inj_opt->prepared_ref, std::nullopt, inj_opt->B, dev),
+                    4, 4, 4 * H, true, std::nullopt, op))
+            {
+                inj_m1_ok = (op.encoding == common::WeightEncoding::FP32) ||
+                            (op.encoding == common::WeightEncoding::NativeQuantised &&
+                             op.quantised.codebook_id == 19 && op.k_partitions == 16);
+            }
+        }
+        const int local_kv_heads = qkv.n_k / kHeadDim;
+        const bool qkv_geom_ok =
+            ((local_kv_heads == 2 &&
+              ((sp.n_heads == 24 && qkv.n_q == 12288) || (sp.n_heads == 6 && qkv.n_q == 3072))) ||
+             (local_kv_heads == 1 && sp.n_heads == 12 && qkv.n_q == 6144));
+        if (inj_m1_ok && qkv_geom_ok &&
+            checkQ8K16(mtp_mix_opt->fc_store, mtp_mix_opt->fc_ref, std::nullopt, mtp_mix_opt->fc_weight, H, 2 * H, 16) &&
+            checkQ8K16(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dp.n, 4 * H, 16) &&
+            checkQ8K16(up.prepared_store, up.prepared_ref, std::nullopt, up.B, 4 * H, dp.n, 1, true) &&
+            checkQ8K16(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, qkv.n_q, H, 16) &&
+            checkQ8K16(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, qkv.n_k, H, 16) &&
+            checkQ8K16(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, qkv.n_v, H, 16))
+        {
+            if (const auto *mix_node = graph.getNode(mtp_mix_node_name))
+            {
+                for (const auto &dep : mix_node->dependencies)
+                {
+                    const auto *dep_node = graph.getNode(dep);
+                    const auto *ar = dep_node ? dynamic_cast<const TPAllreduceStage *>(dep_node->stage.get()) : nullptr;
+                    PeerPushBinding pp{};
+                    if (dep != graph.terminalNode() &&
+                        tryExtractInlineROCmPeerPushP4Small2560(ar, dev, mtp_mix_opt->embedding_in, pp))
+                    {
+                        const auto consumers = graph.directConsumersOf(dep);
+                        if (consumers.size() == 1u && consumers.front() == mtp_mix_node_name)
+                        {
+                            inline_emb_pp = pp;
+                            inline_emb_ar_name = dep;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     const std::string pre_terminal_name = kv_append_opt ? kv_append_name : rope_name;
     GroupedVerifierQSAPreDecl pre_decl{
         .device = dev,
@@ -1889,6 +2059,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         .hc_rows = norm_stage->getParams().rows,
         .prev_write = std::move(prev_write_opt),
         .mtp_input_mix = std::move(mtp_mix_opt),
+        .inline_embedding_peer_push = std::nullopt,
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
@@ -1930,12 +2101,19 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
             members.push_back(pre_terminal);
         try
         {
+            auto pre_stage = std::make_unique<RetainedROCmGroupedVerifierQSAPreStage>(std::move(pre_decl));
+            auto *pre_stage_raw = pre_stage.get();
             (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
                 .members = std::move(members),
                 .terminal = pre_terminal,
-                .replacement = std::make_unique<RetainedROCmGroupedVerifierQSAPreStage>(std::move(pre_decl)),
+                .replacement = std::move(pre_stage),
             });
             pre_lowered = true;
+            if (inline_emb_pp && !inline_emb_ar_name.empty())
+            {
+                pre_stage_raw->attachInlineEmbeddingPeerPush(*inline_emb_pp);
+                graph.removeNodeAndBypass(inline_emb_ar_name);
+            }
         }
         catch (const std::exception &e)
         {
@@ -1961,6 +2139,37 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
             isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
         {
+            std::optional<PeerPushBinding> inline_wo_pp;
+            std::string inline_wo_ar_name;
+            if (M == 1 && H == 2560 &&
+                (gp.feature_dim == 6144 || gp.feature_dim == 3072 || gp.feature_dim == 1536) &&
+                !post_live_rows_input.has_value() && live_rows_fallback == nullptr &&
+                native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal))
+            {
+                common::VerifierMatrixOperand wo_op{};
+                if (exportVerifierOperand(
+                        resolveEngineFromParams(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev),
+                        H, H, gp.feature_dim, false, std::nullopt, wo_op) &&
+                    wo_op.encoding == common::WeightEncoding::NativeQuantised &&
+                    wo_op.quantised.codebook_id == 19 && wo_op.k_partitions == 16)
+                {
+                    const auto consumers = graph.directConsumersOf(wo_name);
+                    if (consumers.size() == 1u && consumers.front() != graph.terminalNode())
+                    {
+                        const auto *ar_node = graph.getNode(consumers.front());
+                        const auto *ar = ar_node ? dynamic_cast<const TPAllreduceStage *>(ar_node->stage.get()) : nullptr;
+                        PeerPushBinding pp{};
+                        if (ar_node && ar_node->dependencies.size() == 1u &&
+                            ar_node->dependencies.front() == wo_name &&
+                            tryExtractInlineROCmPeerPushP4Small2560(
+                                ar, dev, dynamic_cast<const TensorBase *>(wp.C), pp))
+                        {
+                            inline_wo_pp = pp;
+                            inline_wo_ar_name = consumers.front();
+                        }
+                    }
+                }
+            }
             GroupedVerifierQSAPostDecl post_decl{
                 .device = dev,
                 .terminal_name = wo_name,
@@ -1971,17 +2180,25 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                 .live_rows_fallback = live_rows_fallback,
                 .gate = gp,
                 .wo = wp,
+                .inline_out_peer_push = std::nullopt,
             };
             try
             {
                 GraphComposer composer(graph);
                 GraphNodeRef post_terminal = composer.ref(wo_name);
+                auto post_stage = std::make_unique<RetainedROCmGroupedVerifierQSAPostStage>(std::move(post_decl));
+                auto *post_stage_raw = post_stage.get();
                 (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
                     .members = {composer.ref(gate_name), post_terminal},
                     .terminal = post_terminal,
-                    .replacement = std::make_unique<RetainedROCmGroupedVerifierQSAPostStage>(std::move(post_decl)),
+                    .replacement = std::move(post_stage),
                 });
                 post_lowered = true;
+                if (inline_wo_pp && !inline_wo_ar_name.empty())
+                {
+                    post_stage_raw->attachInlineOutPeerPush(*inline_wo_pp);
+                    graph.removeNodeAndBypass(inline_wo_ar_name);
+                }
             }
             catch (const std::exception &e)
             {
