@@ -88,6 +88,13 @@ struct HCReadScratch
 enum class HCCoefficientOwnership { RowColumn, Cell };
 
 /**
+ * @brief Select the measured instruction schedule without changing ownership.
+ * @details Retire Standard per caller after its byte/economy gates qualify
+ * the grouped schedule; unrelated callers do not change with decode ingress.
+ */
+enum class HCReadSchedule { Standard, DecodeIngress };
+
+/**
  * @brief Execute the original HC read for one live row independently of grid shape.
  * @details Threads 0 through hc-1 of the first warp own the coefficients
  * and exchange rows and columns through CTA scratch between warp joins.
@@ -95,7 +102,8 @@ enum class HCCoefficientOwnership { RowColumn, Cell };
  * @param r Live request row owned by this CTA.
  * @param scratch Shared CTA storage; the caller must join before recycling it.
  */
-template<bool StageHidden = false, HCCoefficientOwnership Ownership = HCCoefficientOwnership::RowColumn>
+template<bool StageHidden = false, HCCoefficientOwnership Ownership = HCCoefficientOwnership::RowColumn,
+         HCReadSchedule Schedule = HCReadSchedule::Standard>
 __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCReadScratch &scratch,
                                                float *hiddenStage = nullptr)
 {
@@ -181,6 +189,22 @@ __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCR
             for (int k = 1; k < hc; ++k) maximum = fmaxf(maximum, __shfl_sync(mask, v, row+k));
             v = expf(v - maximum);
             const auto sum = [&](float x, int start, int step) {
+                if constexpr (Schedule == HCReadSchedule::DecodeIngress)
+                {
+                    if (hc == 4)
+                    {
+                        // Issue the independent peers before folding them. Keep
+                        // the leading zero and every original ordered FP32 add.
+                        const float x0 = __shfl_sync(mask, x, start);
+                        const float x1 = __shfl_sync(mask, x, start + step);
+                        const float x2 = __shfl_sync(mask, x, start + 2 * step);
+                        const float x3 = __shfl_sync(mask, x, start + 3 * step);
+                        float total = __fadd_rn(0.0f, x0);
+                        total = __fadd_rn(total, x1);
+                        total = __fadd_rn(total, x2);
+                        return __fadd_rn(total, x3);
+                    }
+                }
                 float total = 0.0f;
                 for (int k = 0; k < hc; ++k) total = __fadd_rn(total, __shfl_sync(mask,x,start+k*step));
                 return total;
@@ -200,7 +224,33 @@ __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCR
     for (int d = threadIdx.x; d < a.hidden; d += kThreads)
     {
         float y = 0.0f;
-        for (int j = 0; j < hc; ++j) y = fmaf(pre[j], x[static_cast<std::size_t>(j) * a.hidden + d], y);
+        const auto orderedCollapse = [&]
+        {
+            for (int j = 0; j < hc; ++j)
+                y = fmaf(pre[j], x[static_cast<std::size_t>(j) * a.hidden + d], y);
+        };
+        if constexpr (Schedule == HCReadSchedule::DecodeIngress)
+        {
+            if (hc == 4)
+            {
+                // The four banks are already visible after the ingress grid
+                // join. Issue independent loads, then replay the same FMA chain.
+                const auto pitch = static_cast<std::size_t>(a.hidden);
+                float x0, x1, x2, x3;
+                asm volatile("ld.global.f32 %0, [%4];\n\t"
+                             "ld.global.f32 %1, [%5];\n\t"
+                             "ld.global.f32 %2, [%6];\n\t"
+                             "ld.global.f32 %3, [%7];"
+                    : "=f"(x0), "=f"(x1), "=f"(x2), "=f"(x3)
+                    : "l"(x + d), "l"(x + pitch + d), "l"(x + 2 * pitch + d), "l"(x + 3 * pitch + d));
+                y = fmaf(pre[0], x0, y);
+                y = fmaf(pre[1], x1, y);
+                y = fmaf(pre[2], x2, y);
+                y = fmaf(pre[3], x3, y);
+            }
+            else orderedCollapse();
+        }
+        else orderedCollapse();
         if constexpr (StageHidden)
         {
             if (a.gain) hiddenStage[d] = y;

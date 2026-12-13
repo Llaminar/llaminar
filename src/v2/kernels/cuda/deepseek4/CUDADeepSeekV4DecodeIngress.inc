@@ -12,6 +12,7 @@
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "CUDADeepSeekV4BottleneckLookahead.cuh"
+#include "CUDADeepSeekV4NormalizedWave.cuh"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.cuh"
 
 #include <cooperative_groups.h>
@@ -68,7 +69,10 @@ namespace
      * @param scratch CTA-local projection tile backing.
      * @param grid Resident CUDA grid that owns all tasks of this wave.
      */
-    template<bool GeneralNative, unsigned Capacity>
+    enum class IngressProjectionSchedule { Original, NormalizedDecode };
+
+    template<bool GeneralNative, IngressProjectionSchedule Schedule = IngressProjectionSchedule::Original,
+             unsigned Capacity>
     __device__ __forceinline__ void runIngressProjectionWave(const IngressProjectionWave<Capacity> &wave,
         const DecodeIngressArgs &args, ingress_projection::DecodeProjectionScratch &scratch,
         cooperative_groups::grid_group grid)
@@ -88,7 +92,16 @@ namespace
             while (projection < wave.count && remaining >= wave.projections[projection].tiles)
                 remaining -= wave.projections[projection++].tiles;
             if (projection >= wave.count) cuda_detail::invalidDeviceState();
-            ingress_projection::publishDecodeTile<GeneralNative>(wave.projections[projection], wave.input,
+            const auto &operand = wave.projections[projection];
+            if constexpr (Schedule == IngressProjectionSchedule::NormalizedDecode)
+            {
+                if (operand.kind == ingress_projection::DecodeKind::BF16 && operand.reduction == 4096)
+                {
+                    normalized_wave::publishBF16K4096(operand, wave.input, remaining, scratch.floating);
+                    continue;
+                }
+            }
+            ingress_projection::publishDecodeTile<GeneralNative>(operand, wave.input,
                 args.codes, args.scales, remaining, scratch);
         }
         grid.sync();
@@ -125,9 +138,11 @@ namespace
         }
         runIngressProjectionWave<GeneralNative>(args.mix, args, scratch.projection, grid);
         if (blockIdx.x == 0u)
-            cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell>(args.read, 0, scratch.hc);
+            cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell,
+                cuda_detail::HCReadSchedule::DecodeIngress>(args.read, 0, scratch.hc);
         grid.sync();
-        runIngressProjectionWave<GeneralNative>(args.normalized, args, scratch.projection, grid);
+        runIngressProjectionWave<GeneralNative, IngressProjectionSchedule::NormalizedDecode>(
+            args.normalized, args, scratch.projection, grid);
 
         // Each compact bank owns one CTA reading the joined projection and its
         // own old carry. The head transforms use disjoint operands in the same
