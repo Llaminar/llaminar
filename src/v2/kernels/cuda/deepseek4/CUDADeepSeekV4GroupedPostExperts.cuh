@@ -228,6 +228,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * Named team barriers are private to the phase. The enclosing grid joins on
      * return, regardless of how many positive tickets each team owns.
      */
+    template<bool PairedShared>
     __device__ __forceinline__ void publishNativeRoutedImma(const NativeGroupedPostExperts &a,
         unsigned (&scratch)[expert::kResidentGroupedImmaThreads], cooperative_groups::grid_group grid)
     {
@@ -305,7 +306,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 {
                     if (paired && a.gateUp.gate[t.expert].codebook_id == mx && a.gateUp.up[t.expert].codebook_id == mx)
                     {
-                        wide::projectWideMXFP4<true>(a.gateUp, t, team);
+                        wide::projectWideMXFP4<true, PairedShared>(a.gateUp, t, team);
                         continue;
                     }
                 }
@@ -330,7 +331,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 {
                     if (paired && a.down.down[t.expert].codebook_id == mx)
                     {
-                        wide::projectWideMXFP4<false>(a.down, t, team);
+                        wide::projectWideMXFP4<false, PairedShared>(a.down, t, team);
                         continue;
                     }
                 }

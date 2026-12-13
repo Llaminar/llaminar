@@ -125,7 +125,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             if constexpr (ExactVerifier)
                 publishOrderedLocalRouted(a.routed.packed, {owner.ids, owner.slots, owner.originalToGrouped,
                     owner.experts, owner.topK}, rows, scratch.verifierRouted, grid);
-            else publishNativeRoutedImma(a.routed.packed, scratch.experts.scan, grid);
+            else publishNativeRoutedImma<PairedShared>(a.routed.packed, scratch.experts.scan, grid);
         }
         if constexpr (Hosted)
             scatterNativeLocalRoutes(a.scatter, rows, grid);

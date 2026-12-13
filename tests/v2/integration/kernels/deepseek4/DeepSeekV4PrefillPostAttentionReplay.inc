@@ -17,6 +17,7 @@
 #include "kernels/common/DeviceOrderedRouteFold.h"
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
+#include "kernels/common/MoEIntermediateShardRowExecution.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
 #include <bit>
@@ -521,6 +522,11 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
             upload(directory, std::vector<std::uint32_t>(directory.count, 0xcac31462u));
         };
 
+        const auto replayRegisterDown = [&] {
+#include "DeepSeekV4RegisterDownReplay.inc"
+        };
+        ASSERT_NO_FATAL_FAILURE(replayRegisterDown());
+
         if (!floating && !scheduleOnly)
         {
             // Reuse the recorded first trunk/input row without changing its
@@ -972,11 +978,16 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRouterTileReplay)
 TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedMXFP4ShapeReplay)
 {
     // Exercise both hot projections, then one hot and one generic projection
-    // in the same captured parent. The ragged output is still a full K32 packet.
+    // in the same captured parent. K=1056 has 33 K32 blocks, so an odd
+    // partition must use the general projection. N=4128 leaves 32 columns
+    // on the register-total path; both compare every live word and guard.
     for (const auto shape : {RoutedMXFP4Shape{4096, 1024}, RoutedMXFP4Shape{4096, 1056},
                            RoutedMXFP4Shape{4128, 1024}})
     {
         SCOPED_TRACE(::testing::Message() << shape.hidden << 'x' << shape.intermediate);
-        ASSERT_NO_FATAL_FAILURE(replayPackedPrefillPost(67, false, 0, shape));
+        // Exercise the paired-shared entry on 33 tickets of one expert,
+        // with a one-row final tile. Its dense shared geometry fixes N=4096.
+        const int rows = shape.hidden == 4096 && shape.intermediate == 1024 ? 2049 : 67;
+        ASSERT_NO_FATAL_FAILURE(replayPackedPrefillPost(rows, false, 0, shape));
     }
 }

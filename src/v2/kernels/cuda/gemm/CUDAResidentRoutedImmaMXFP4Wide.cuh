@@ -37,6 +37,8 @@ struct alignas(16) WideStage
 struct alignas(16) WideBank
 {
     int sourceRows[kWideRows];
+    // Gate and Up exchange lane-owned totals here for the cross-warp
+    // SwiGLU read. Down reuses this same bank after the grid join.
     float totals[kWideWidth*kWideRows];
     WideStage ring[kWideDepth];
 };
@@ -50,7 +52,7 @@ static_assert(sizeof(WideBank)==68864);
  * two complete partitions. A ragged column stripe publishes only full Q8
  * packets within the original column extent.
  */
-template<bool Gate, class IO>
+template<bool Gate, bool PairedShared, class IO>
 __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImmaTicket work, unsigned team)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
@@ -91,8 +93,14 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
         if constexpr(Gate) bank.sourceRows[tid]=tid<live?a.sourceRows.sourceRow(group):-1;
         else bank.sourceRows[tid]=tid<live?group:-1;
     }
+    // Only the paired-shared parent has enough register headroom for
+    // two activation fragments and lane-owned Down totals without spills.
+    constexpr bool registerTotals=PairedShared && !Gate;
+    if constexpr(!registerTotals)
+    {
 #pragma unroll 1
-    for(int i=tid;i<kWideWidth*kWideRows;i+=kThreads) bank.totals[i]=0.0f;
+        for(int i=tid;i<kWideWidth*kWideRows;i+=kThreads) bank.totals[i]=0.0f;
+    }
     join(team); // Source indices and ordered initial +0 are now published by this team.
     const auto prefetch=[&](WideStage &stage,int chunk) {
         if(chunk<Chunks)
@@ -133,7 +141,8 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
     };
 #pragma unroll 1
     for(int p=0;p<kWideDepth;++p) prefetch(bank.ring[p],p);
-    float partial[RowGroups][Mmas][4]{};
+    // One register bank: unfinished partition or completed paired Down totals.
+    float accum[RowGroups][Mmas][4]{};
     const auto totalWord=[&](int r,int j,int e) -> float & {
         return bank.totals[((r*Mmas+j)*4+e)*kThreads+tid];
     };
@@ -143,6 +152,67 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
         asm volatile("cp.async.wait_group %0;" :: "n"(kWideDepth-1):"memory");
         join(team);
         auto &stage=bank.ring[chunk%kWideDepth];
+        if constexpr(registerTotals)
+        {
+            // Exactly two K32 blocks form one ordered Down partition. Hold
+            // both operand fragments, not a second tile of accumulators.
+            // The output owner never changes lanes, so only the four local
+            // components need a short-lived +0 partial at each boundary.
+            static_assert(Blocks==2*kPartCount && KSteps==2 && PartsPerChunk*KSteps==kWideChunk);
+#pragma unroll
+            for(int p=0;p<PartsPerChunk;++p)
+            {
+                uint32_t av[KSteps][RowGroups][4];
+                float as[KSteps][RowGroups][2];
+#pragma unroll
+                for(int q=0;q<KSteps;++q)
+#pragma unroll
+                    for(int r=0;r<RowGroups;++r)
+                        if(r*16<live)
+                        {
+                            const int k=p*KSteps+q;
+                            readA(av[q][r],stage.activation[k]+r*16*8,lane);
+                            as[q][r][0]=stage.activationScales[k][r*16+r0];
+                            as[q][r][1]=stage.activationScales[k][r*16+r0+8];
+                        }
+#pragma unroll
+                for(int j=0;j<Mmas;++j)
+                {
+                    const int c=c0+j*8, index=warp*ColsPerWarp+j*8+lane/4;
+                    uint32_t w0[KSteps],w1[KSteps];
+                    float ws[KSteps][2];
+#pragma unroll
+                    for(int q=0;q<KSteps;++q)
+                    {
+                        const int k=p*KSteps+q;
+                        decode::nibble_lut_decode_word<kNativeQuantisedMXFP4Codebook>(stage.weights[k][index*4+lane%4],w0[q],w1[q]);
+                        const auto *exp=stage.exponents[k];
+                        ws[q][0]=scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(exp[c]));
+                        ws[q][1]=scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(exp[c+1]));
+                    }
+#pragma unroll
+                    for(int r=0;r<RowGroups;++r)
+                        if(r*16<live)
+                        {
+                            float part[4]{};
+#pragma unroll
+                            for(int q=0;q<KSteps;++q)
+                            {
+                                int dot[4]; multiply(dot,av[q][r],w0[q],w1[q]);
+#pragma unroll
+                                for(int e=0;e<4;++e)
+                                {
+                                    const auto v=device_native_quantised_contract::singleScaleBlock(dot[e],ws[q][e%2],as[q][r][e/2]);
+                                    part[e]=__fadd_rn(part[e],v);
+                                }
+                            }
+#pragma unroll
+                            for(int e=0;e<4;++e) accum[r][j][e]=__fadd_rn(accum[r][j][e],part[e]);
+                        }
+                }
+            }
+        }
+        else
 #pragma unroll
         for(int p=0;p<PartsPerChunk;++p)
         {
@@ -193,7 +263,7 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
                             for(int e=0;e<4;++e)
                             {
                                 const auto v=device_native_quantised_contract::singleScaleBlock(dot[e],e%2?s1:s0,as[r][e/2]);
-                                partial[r][j][e]=__fadd_rn(partial[r][j][e],v);
+                                accum[r][j][e]=__fadd_rn(accum[r][j][e],v);
                             }
                         }
                 }
@@ -208,8 +278,8 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
                         for(int e=0;e<4;++e)
                         {
                             auto &total=totalWord(r,j,e);
-                            total=__fadd_rn(total,partial[r][j][e]);
-                            partial[r][j][e]=0.0f;
+                            total=__fadd_rn(total,accum[r][j][e]);
+                            accum[r][j][e]=0.0f;
                         }
             }
         }
@@ -230,7 +300,7 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
                     if(row<live && n0+c<n)
                     {
                         const int group=work.firstGroupedRow+row;
-                        auto value=totalWord(r,j,e);
+                        auto value=registerTotals?accum[r][j][e]:totalWord(r,j,e);
                         if(a.weights) value=__fmul_rn(a.weights[group],value);
                         a.output[static_cast<std::size_t>(group)*n+n0+c]=value;
                     }
