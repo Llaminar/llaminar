@@ -214,48 +214,45 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
         EXPECT_NE(cooperative.cooperative, 0);
         ASSERT_TRUE(control.instantiate() && candidate.instantiate());
 
-        for (const auto [seed, pos] : {std::pair{349, 3}, {351, 2052}, {348, 127}, {349, 3}})
+        struct Observation
         {
-            SCOPED_TRACE(pos);
-            const auto record = randomVector(trunk.count, seed, 0.23f);
-            const auto play = [&](auto &graph) {
-                upload(trunk, record);
-                upload(positions, std::vector<std::int32_t>{pos});
-                for (auto &bank : banks)
-                    upload(*bank, std::vector<float>(bank->count, -911.125f));
-                if (inv.priorFFN)
-                    for (auto region : {Post, Comb})
-                    {
-                        auto data = std::vector<float>(banks[region]->count, -911.125f);
-                        std::fill(data.begin() + 1, data.end() - 1, 0.25f);
-                        upload(*banks[region], data);
-                    }
-                for (auto *carry : carries) if (carry)
+            std::array<std::vector<float>, RegionCount> output;
+            std::array<std::vector<float>, 2> kv, score;
+            std::array<std::vector<std::uint8_t>, 2> pool;
+        };
+        const auto reset = [&] {
+            for (auto &bank : banks)
+                upload(*bank, std::vector<float>(bank->count, -911.125f));
+            if (inv.priorFFN)
+                for (auto region : {Post, Comb})
                 {
-                    upload(carry->kv, randomVector(carry->kv.count, 1116, 0.125f));
-                    upload(carry->score, randomVector(carry->score.count, 1117, 0.125f));
-                    upload(carry->pool, std::vector<std::uint8_t>(carry->pool.count, 0xD5));
+                    auto data = std::vector<float>(banks[region]->count, -911.125f);
+                    std::fill(data.begin() + 1, data.end() - 1, 0.25f);
+                    upload(*banks[region], data);
                 }
-                EXPECT_TRUE(graph.launch());
-                struct Observation
-                {
-                    std::array<std::vector<float>, RegionCount> output;
-                    std::array<std::vector<float>, 2> kv, score;
-                    std::array<std::vector<std::uint8_t>, 2> pool;
-                };
-                Observation out;
-                for (unsigned i = 0u; i < RegionCount; ++i) out.output[i] = download(*banks[i]);
-                for (unsigned i = 0u; i < carries.size(); ++i) if (const auto *carry = carries[i])
-                {
-                    out.kv[i] = download(carry->kv);
-                    out.score[i] = download(carry->score);
-                    out.pool[i] = download(carry->pool);
-                }
-                return out;
-            };
-            const auto old = play(control), now = play(candidate);
-            const auto &original = old.output, &actual = now.output;
-            for (unsigned i = 0; i < carries.size(); ++i) if (carries[i])
+            for (auto *carry : carries) if (carry)
+            {
+                upload(carry->kv, randomVector(carry->kv.count, 1116, 0.125f));
+                upload(carry->score, randomVector(carry->score.count, 1117, 0.125f));
+                upload(carry->pool, std::vector<std::uint8_t>(carry->pool.count, 0xD5));
+            }
+        };
+        const auto frame = [&](auto &graph, int seed, int pos) {
+            upload(trunk, randomVector(trunk.count, seed, 0.23f));
+            upload(positions, std::vector<std::int32_t>{pos});
+            EXPECT_TRUE(graph.launch());
+            Observation out;
+            for (unsigned i = 0u; i < RegionCount; ++i) out.output[i] = download(*banks[i]);
+            for (unsigned i = 0u; i < carries.size(); ++i) if (const auto *carry = carries[i])
+            {
+                out.kv[i] = download(carry->kv);
+                out.score[i] = download(carry->score);
+                out.pool[i] = download(carry->pool);
+            }
+            return out;
+        };
+        const auto compare = [&](const Observation &old, const Observation &now) {
+            for (unsigned i = 0u; i < carries.size(); ++i) if (carries[i])
             {
                 EXPECT_EQ(std::memcmp(old.kv[i].data(), now.kv[i].data(), now.kv[i].size() * sizeof(float)), 0);
                 EXPECT_EQ(std::memcmp(old.score[i].data(), now.score[i].data(), now.score[i].size() * sizeof(float)), 0);
@@ -263,9 +260,36 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
             }
             for (unsigned i = 0u; i < RegionCount; ++i)
             {
-                EXPECT_EQ(std::memcmp(original[i].data(), actual[i].data(), actual[i].size() * sizeof(float)), 0) << i;
-                EXPECT_EQ(actual[i].front(), -911.125f) << i;
-                EXPECT_EQ(actual[i].back(), -911.125f) << i;
+                const auto &actual = now.output[i];
+                EXPECT_EQ(std::memcmp(old.output[i].data(), actual.data(), actual.size() * sizeof(float)), 0) << i;
+                EXPECT_EQ(actual.front(), -911.125f) << i;
+                EXPECT_EQ(actual.back(), -911.125f) << i;
+            }
+        };
+        for (const auto [seed, pos] : {std::pair{349, 3}, {351, 2052}, {348, 127}, {349, 3}})
+        {
+            SCOPED_TRACE(pos);
+            reset();
+            const auto old = frame(control, seed, pos);
+            reset();
+            compare(old, frame(candidate, seed, pos));
+        }
+        if (ratio)
+        {
+            // Preserve carry and the exact Q-B storage across the seam and the
+            // following two positions. A stale scratch loan, premature carry
+            // store or partial Q-B publication must fail before request reset.
+            const auto sequence = [&](auto &graph) {
+                reset();
+                return std::array{frame(graph, 410, ratio - 1), frame(graph, 411, ratio),
+                                  frame(graph, 412, ratio + 1)};
+            };
+            const auto old = sequence(control), now = sequence(candidate), replayed = sequence(candidate);
+            for (std::size_t i = 0; i < old.size(); ++i)
+            {
+                SCOPED_TRACE(i);
+                compare(old[i], now[i]);
+                compare(now[i], replayed[i]);
             }
         }
     }

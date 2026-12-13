@@ -495,15 +495,48 @@ struct CompressorIntervalScratch
  * @param block Absolute interval known to have completed.
  * @param bank Exclusive CTA storage, already joined after its preceding use.
  */
+/** @brief Finalize the original ordered channel vector, irrespective of how its live tiles were produced. */
+template <class PoolArgs>
+__device__ __forceinline__ void finishCompletedCompressorInterval(const PoolArgs &a, int block,
+    float sq, CompressorIntervalScratch &bank, int destination = -1)
+{
+    const auto &g = a.geometry;
+    const int d = g.headDim;
+    auto &scratch = bank.reduction;
+    auto &vec = bank.vec;
+    auto &exponents = bank.exponents;
+    const float ss = blockSum(sq, scratch);
+    const float inv = 1.0f / sqrtf(ss / static_cast<float>(d) + a.eps);
+    for (int c = threadIdx.x; c < d; c += kThreads) vec[c] = vec[c] * inv * a.gain[c];
+    __syncthreads();
+    float *tail = vec + (d - a.rope.ropeDim);
+    for (int pair = threadIdx.x; pair < a.rope.ropeDim / 2; pair += kThreads)
+    {
+        const float angle = static_cast<float>(block * g.ratio) * math::ropeFrequency(a.rope, pair);
+        const float c = cosf(angle), s = sinf(angle);
+        const float x0 = tail[2 * pair], x1 = tail[2 * pair + 1];
+        tail[2 * pair] = x0 * c - x1 * s;
+        tail[2 * pair + 1] = x0 * s + x1 * c;
+    }
+    __syncthreads();
+    const int outputBlock = std::is_same_v<PoolArgs, CompressorPoolArgs> ? block : destination;
+    std::uint8_t *entry = a.pool + static_cast<std::size_t>(outputBlock) * g.entryBytes();
+    if (g.stream == CompressedStream::Attention)
+        packKVShared({d, g.ropeDim}, vec, exponents, entry);
+    else
+    {
+        hadamardShared(vec, d);
+        packIndexerShared({d}, vec, exponents, entry);
+    }
+}
+
 template <class PoolArgs>
 __device__ __forceinline__ void publishCompletedCompressorInterval(const PoolArgs &a, int start, int block,
     CompressorIntervalScratch &bank, int destination = -1)
 {
     const auto &g = a.geometry;
     if (block >= g.poolRows) invalidDeviceState();
-    auto &scratch = bank.reduction;
     auto &vec = bank.vec;
-    auto &exponents = bank.exponents;
     const int width = g.projectionWidth();
     const int states = g.stateRows();
     const int d = g.headDim;
@@ -547,29 +580,7 @@ __device__ __forceinline__ void publishCompletedCompressorInterval(const PoolArg
         vec[c] = value;
         sq = fmaf(value, value, sq);
     }
-    const float ss = blockSum(sq, scratch);
-    const float inv = 1.0f / sqrtf(ss / static_cast<float>(d) + a.eps);
-    for (int c = threadIdx.x; c < d; c += kThreads) vec[c] = vec[c] * inv * a.gain[c];
-    __syncthreads();
-    float *tail = vec + (d - a.rope.ropeDim);
-    for (int pair = threadIdx.x; pair < a.rope.ropeDim / 2; pair += kThreads)
-    {
-        const float angle = static_cast<float>(block * g.ratio) * math::ropeFrequency(a.rope, pair);
-        const float c = cosf(angle), s = sinf(angle);
-        const float x0 = tail[2 * pair], x1 = tail[2 * pair + 1];
-        tail[2 * pair] = x0 * c - x1 * s;
-        tail[2 * pair + 1] = x0 * s + x1 * c;
-    }
-    __syncthreads();
-    const int outputBlock = std::is_same_v<PoolArgs, CompressorPoolArgs> ? block : destination;
-    std::uint8_t *entry = a.pool + static_cast<std::size_t>(outputBlock) * g.entryBytes();
-    if (g.stream == CompressedStream::Attention)
-        packKVShared({d, g.ropeDim}, vec, exponents, entry);
-    else
-    {
-        hadamardShared(vec, d);
-        packIndexerShared({d}, vec, exponents, entry);
-    }
+    finishCompletedCompressorInterval(a, block, sq, bank, destination);
 }
 
 /** @brief Fixed prefill writers still use one CTA's exclusive compact-pool scratch. */

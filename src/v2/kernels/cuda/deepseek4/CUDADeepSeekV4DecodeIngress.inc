@@ -13,6 +13,7 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "CUDADeepSeekV4BottleneckLookahead.cuh"
 #include "CUDADeepSeekV4NormalizedWave.cuh"
+#include "CUDADeepSeekV4DecodeSeam.cuh"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.cuh"
 
 #include <cooperative_groups.h>
@@ -51,6 +52,7 @@ namespace
         float *scales = nullptr;
         HCWriteArgs priorFFN;
         IngressCompactStateBinding compressedAttention, compressedIndexer;
+        hca_seam::QueryBPrefixLoan hcaSeam;
     };
 
     /** @brief Same CTA tile region re-used only across exact completion edges. */
@@ -60,6 +62,7 @@ namespace
         cuda_detail::HCReadScratch hc;
         cuda_detail::HeadNormRopeTileScratch head;
         cuda_detail::CompressorIntervalScratch compressor;
+        float seamTile[hca_seam::kTileWords];
     };
 
     /**
@@ -147,18 +150,57 @@ namespace
         // Each compact bank owns one CTA reading the joined projection and its
         // own old carry. The head transforms use disjoint operands in the same
         // wave, so attention observes both commitments at the original exit.
-        const unsigned jobs = 2u + unsigned(args.compressedAttention.pool.pool != nullptr) +
-            unsigned(args.compressedIndexer.pool.pool != nullptr);
-        for (auto task = blockIdx.x; task < jobs; task += gridDim.x)
+        const auto &attention = args.compressedAttention;
+        const int position = args.hcaSeam.bound() ? *attention.pool.positions : 0;
+        if (args.hcaSeam.bound() && position >= 127 && (position & 127) == 127)
         {
-            if (task < 2u)
-                cuda_detail::executeHeadNormRopeTile(task == 0u ? args.queryBottleneck : args.rawFinish, 0, scratch.head);
-            else
+            const int block = position / 128;
+            if (block >= attention.pool.geometry.poolRows) cuda_detail::invalidDeviceState();
+            for (auto job = blockIdx.x; job < 2u; job += gridDim.x)
             {
-                const auto &state = task == 2u ? args.compressedAttention : args.compressedIndexer;
-                cuda_detail::commitCompressorSingleRow(state.pool, state.stateKV, state.stateScore, scratch.compressor);
+                cuda_detail::executeHeadNormRopeTile(job == 0u ? args.queryBottleneck : args.rawFinish,
+                    0, scratch.head);
+                __syncthreads();
             }
-            __syncthreads();
+            // Rotate the seam tiles past the two norm owners so the normal
+            // projection publication does not delay a fold when there is room.
+            const unsigned offset = min(2u, gridDim.x);
+            const unsigned first = (blockIdx.x + gridDim.x - offset) % gridDim.x;
+            const auto tiles = (args.hcaSeam.channels() + hca_seam::kTileChannels - 1u) / hca_seam::kTileChannels;
+            auto *const folded = args.hcaSeam.folded();
+            for (auto tile = first; tile < tiles; tile += gridDim.x)
+                hca_seam::foldTile(attention.pool, position, tile, scratch.seamTile, folded);
+            grid.sync(); // the completion frontier; every old carry reader has retired
+            if (blockIdx.x == 0u)
+            {
+                auto &bank = scratch.compressor;
+                float sq = 0.0f;
+                for (auto c = threadIdx.x; c < args.hcaSeam.channels(); c += blockDim.x)
+                {
+                    const float value = folded[c];
+                    bank.vec[c] = value;
+                    sq = fmaf(value, value, sq);
+                }
+                cuda_detail::finishCompletedCompressorInterval(attention.pool, block, sq, bank);
+                __syncthreads();
+                cuda_detail::writeCompressorCurrentCarry(attention.pool, attention.stateKV, attention.stateScore, position);
+            }
+        }
+        else
+        {
+            const unsigned jobs = 2u + unsigned(args.compressedAttention.pool.pool != nullptr) +
+                unsigned(args.compressedIndexer.pool.pool != nullptr);
+            for (auto task = blockIdx.x; task < jobs; task += gridDim.x)
+            {
+                if (task < 2u)
+                    cuda_detail::executeHeadNormRopeTile(task == 0u ? args.queryBottleneck : args.rawFinish, 0, scratch.head);
+                else
+                {
+                    const auto &state = task == 2u ? args.compressedAttention : args.compressedIndexer;
+                    cuda_detail::commitCompressorSingleRow(state.pool, state.stateKV, state.stateScore, scratch.compressor);
+                }
+                __syncthreads();
+            }
         }
         grid.sync();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
@@ -272,6 +314,8 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
         addIngressProjection(args.normalized, device, inv.compressor->kv, h.hidden, general);
         addIngressProjection(args.normalized, device, inv.compressor->score, h.hidden, general);
         args.compressedAttention = compact(*inv.compressor, CompressedStream::Attention);
+        if (const auto &pool = args.compressedAttention.pool; pool.pool && pool.geometry.ratio == 128)
+            args.hcaSeam = hca_seam::QueryBPrefixLoan::admit(inv.queryB, inv.queryFinish, pool.geometry);
     }
     if (inv.indexer)
     {

@@ -166,6 +166,21 @@ __global__ __launch_bounds__(kThreads) void compressorPoolKernel(CompressorPoolA
 }
 
 #if defined(DSV4_CUDA)
+/** @brief Replace the one live carry slot after all completed-interval readers retire. */
+__device__ __forceinline__ void writeCompressorCurrentCarry(const CompressorPoolArgs &a,
+    float *stateKV, float *stateScore, int pos)
+{
+    const auto &g = a.geometry;
+    const int width = g.projectionWidth();
+    const auto slot = static_cast<std::size_t>(pos % g.stateRows()) * width;
+    const auto bias = static_cast<std::size_t>(pos % g.ratio) * width;
+    for (int c = threadIdx.x; c < width; c += kThreads)
+    {
+        stateKV[slot + c] = a.kv[c];
+        stateScore[slot + c] = a.score[c] + a.ape[bias + c];
+    }
+}
+
 /**
  * @brief Commit the original CUDA M1 carry, including its compact pool entry only when due.
  * @param a Original fixed one-row input and carried read roots.
@@ -186,14 +201,7 @@ __device__ __forceinline__ void commitCompressorSingleRow(const CompressorPoolAr
         publishCompletedCompressorInterval(a, pos, pos / g.ratio, scratch);
         __syncthreads();
     }
-    const int width = g.projectionWidth();
-    const auto slot = static_cast<std::size_t>(pos % g.stateRows()) * width;
-    const auto bias = static_cast<std::size_t>(pos % g.ratio) * width;
-    for (int c = threadIdx.x; c < width; c += kThreads)
-    {
-        stateKV[slot + c] = a.kv[c];
-        stateScore[slot + c] = a.score[c] + a.ape[bias + c];
-    }
+    writeCompressorCurrentCarry(a, stateKV, stateScore, pos);
 }
 
 /** @brief Original standalone arithmetic oracle for the same fixed-row commit. */
