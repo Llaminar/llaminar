@@ -235,7 +235,8 @@ __device__ __forceinline__ void publishHCPrefillRows(const HCReadArgs &a, unsign
     if (a.hidden <= 0 || a.hidden > HCPrefillReadScratch::hiddenCapacity) __trap();
     for (unsigned row = blockIdx.x; row < rows; row += gridDim.x)
     {
-        executeHCReadRow<true>(a, static_cast<int>(row), scratch.row, scratch.hidden);
+        executeHCReadRow<true, HCCoefficientOwnership::Cell>(
+            a, static_cast<int>(row), scratch.row, scratch.hidden);
         __syncthreads();
     }
 }

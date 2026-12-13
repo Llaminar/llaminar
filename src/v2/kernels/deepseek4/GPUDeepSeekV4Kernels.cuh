@@ -83,7 +83,7 @@ __global__ __launch_bounds__(kThreads) void hcReadKernel(HCReadArgs a)
         if (live == 0 || gridDim.x != static_cast<unsigned>(live)) invalidDeviceState();
     if (row >= live) return;
     __shared__ HCReadScratch scratch;
-    executeHCReadRow(a, row, scratch);
+    executeHCReadRow<false, HCCoefficientOwnership::Cell>(a, row, scratch);
 }
 
 /** @brief Exact live HC column coverage, allowing rounding only in the final partial CTA. */
