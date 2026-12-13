@@ -2141,7 +2141,7 @@ namespace llaminar2::rocm::grouped_verifier
      *   - Drops unused general/fallback/P3c paths on canonical `Compact16` kernels, shrinking `.text`
      *     for better L1I residency while preserving full injection coverage (`FP32`, `Q8_0`, fallback).
      */
-    template <int kM, bool DeferFP32Inj = false, int kP3bAux = 0>
+    template <int kM, bool DeferFP32Inj = false, int kP3bAux = 0, bool WriteMixedHalf2 = false>
     __device__ __forceinline__ void executeGDNQSAPrefix1024Fast(
         const VerifierHCPrefixArgs &hc,
         const VerifierHCScratch &sc,
@@ -2476,9 +2476,12 @@ namespace llaminar2::rocm::grouped_verifier
                     {
                         if (hc.injection.encoding == WeightEncoding::FP32)
                             inj_kind = 1;
-                        else if (hc.injection.encoding == WeightEncoding::NativeQuantised &&
-                                 hc.injection.k_partitions == 16)
-                            inj_kind = 2;
+                        else if constexpr (!WriteMixedHalf2)
+                        {
+                            if (hc.injection.encoding == WeightEncoding::NativeQuantised &&
+                                hc.injection.k_partitions == 16)
+                                inj_kind = 2;
+                        }
                     }
                 }
                 inj_kind = __builtin_amdgcn_readfirstlane(inj_kind);
@@ -2547,15 +2550,29 @@ namespace llaminar2::rocm::grouped_verifier
                             }
                         }
                     };
-#pragma unroll 1
-                    for (int j = 0; j < 16; j += 4)
+                    if constexpr (WriteMixedHalf2)
                     {
-                        cs(j + 0, w0); ld(j + 4, w0);
-                        cs(j + 1, w1); ld(j + 5, w1);
-                        cs(j + 2, w2); ld(j + 6, w2);
-                        cs(j + 3, w3); ld(j + 7, w3);
+#pragma unroll 1
+                        for (int j = 0; j < 20; j += 4)
+                        {
+                            cs(j + 0, w0); if (j < 16) ld(j + 4, w0);
+                            cs(j + 1, w1); if (j < 16) ld(j + 5, w1);
+                            cs(j + 2, w2); if (j < 16) ld(j + 6, w2);
+                            cs(j + 3, w3); if (j < 16) ld(j + 7, w3);
+                        }
                     }
-                    cs(16, w0); cs(17, w1); cs(18, w2); cs(19, w3);
+                    else
+                    {
+#pragma unroll 1
+                        for (int j = 0; j < 16; j += 4)
+                        {
+                            cs(j + 0, w0); ld(j + 4, w0);
+                            cs(j + 1, w1); ld(j + 5, w1);
+                            cs(j + 2, w2); ld(j + 6, w2);
+                            cs(j + 3, w3); ld(j + 7, w3);
+                        }
+                        cs(16, w0); cs(17, w1); cs(18, w2); cs(19, w3);
+                    }
                     if (r0 + hp < live)
                         sc.hcDownPartials()[static_cast<std::size_t>(rm_a) * 5120u + static_cast<std::size_t>(pc)] = acc_a;
                     if constexpr (kM == 16)
@@ -2583,7 +2600,9 @@ namespace llaminar2::rocm::grouped_verifier
                             hc.injection_out + ti, w_rel & 1, lane, team ? (lds_inj0 + 260) : lds_inj0);
                     }
                 }
-                else if (wave == 12 && inj_kind == 2)
+                else if constexpr (!WriteMixedHalf2)
+                {
+                if (wave == 12 && inj_kind == 2)
                 {
                     const int row = (bid >= 8) ? (bid - 8) : (bid + 52);
                     if (row < live)
@@ -2644,6 +2663,7 @@ namespace llaminar2::rocm::grouped_verifier
                             hc.injection_out[static_cast<std::size_t>(row) * 4u + static_cast<std::size_t>(lane)] = tot;
                         }
                     }
+                }
                 }
             }
             if constexpr (!DeferFP32Inj)
@@ -2846,13 +2866,27 @@ namespace llaminar2::rocm::grouped_verifier
                     uint4 wA0{}, wA1{}, wB0{}, wB1{};
                     ld(0u, wA0, wA1);
                     ld(1u, wB0, wB1);
-#pragma unroll 1
-                    for (std::uint32_t b = 0u; b < 8u; b += 2u)
+                    if constexpr (WriteMixedHalf2)
                     {
-                        cs(b, wA0, wA1); ld(b + 2u, wA0, wA1);
-                        cs(b + 1u, wB0, wB1); ld(b + 3u, wB0, wB1);
+#pragma unroll 1
+                        for (std::uint32_t b = 0u; b < 10u; b += 2u)
+                        {
+                            cs(b, wA0, wA1);
+                            if (b < 8u) ld(b + 2u, wA0, wA1);
+                            cs(b + 1u, wB0, wB1);
+                            if (b < 8u) ld(b + 3u, wB0, wB1);
+                        }
                     }
-                    cs(8u, wA0, wA1); cs(9u, wB0, wB1);
+                    else
+                    {
+#pragma unroll 1
+                        for (std::uint32_t b = 0u; b < 8u; b += 2u)
+                        {
+                            cs(b, wA0, wA1); ld(b + 2u, wA0, wA1);
+                            cs(b + 1u, wB0, wB1); ld(b + 3u, wB0, wB1);
+                        }
+                        cs(8u, wA0, wA1); cs(9u, wB0, wB1);
+                    }
                     auto storeLogit = [&](int row, float v) __attribute__((always_inline)) {
                         if (__builtin_amdgcn_readfirstlane(hc.read_logits_out != nullptr ? 1 : 0) != 0)
                             hc.read_logits_out[static_cast<std::size_t>(row) * 10240u + static_cast<std::size_t>(br * kH + ch0 + c)] = v;
@@ -2904,7 +2938,11 @@ namespace llaminar2::rocm::grouped_verifier
                 m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 1) * 44 + lane], lnorm[(wave * 4 + 1) * 44 + lane]);
                 m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 2) * 44 + lane], lnorm[(wave * 4 + 2) * 44 + lane]);
                 m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 3) * 44 + lane], lnorm[(wave * 4 + 3) * 44 + lane]);
-                hc.mixed_out[static_cast<std::size_t>(wave) * 2560u + static_cast<std::size_t>(ch0 + lane)] = m * 0.25f;
+                const float mv = m * 0.25f;
+                const std::size_t mix_off = static_cast<std::size_t>(wave) * 2560u + static_cast<std::size_t>(ch0 + lane);
+                hc.mixed_out[mix_off] = mv;
+                if constexpr (WriteMixedHalf2)
+                    reinterpret_cast<__half *>(sc.mixedHalf2())[mix_off] = __float2half_rn(mv);
             }
             gridBarrier1024<false, true>(sc.bar, kGrid, barrier_phase, wave < live);
         }

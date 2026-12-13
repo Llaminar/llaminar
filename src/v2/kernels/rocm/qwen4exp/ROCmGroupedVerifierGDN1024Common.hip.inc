@@ -3115,7 +3115,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
         // Phases 1-3: Silicon-tuned P1_Fast + Prod P2 (FP32/Q8 injection hidden in waves 12..15) +
         //             2-block/wave P3a_Fast + L1D P3b + Transposed Phase-3c mixed_q8_T emitter + s_dcache_inv!
-        executeGDNQSAPrefix1024Fast<16, false, 2>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+        executeGDNQSAPrefix1024Fast<16, false, 0>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
         emitMixedQ8TransposedExact<16, QkvCB == 7>(inv.hc.mixed_out, hc_sc, live, barrier_phase);
 
         // Phase 4: Zero-LDS-Act Single-Pass Scalar-K$ Pass 1 (QKV + Z1)
