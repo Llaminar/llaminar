@@ -51,7 +51,14 @@ namespace llaminar2::deepseek4::cuda
         NativeAttentionPhase phase = NativeAttentionPhase::CountedPrefill;
         std::optional<NativeDecodedKVBinding> decoded;
         std::shared_ptr<const split_output::FusedWoOutputCut> fusedWo; ///< Exact additional original obligations; never inferred from scratch shape.
+        int admittedContext = 0; ///< Exact model context bound for fixed CSA scratch admission.
     };
+
+    enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread };
+    struct SparseSpreadGeometry;
+    /** @brief Stable launch form from immutable admitted geometry, usable before preparation. */
+    [[nodiscard]] NativeAttentionDecodeMode nativeAttentionDecodeMode(DeviceId device,
+        NativeAttentionPhase phase, const SparseSpreadGeometry &geometry);
 
     /** @brief Prepared graph-only attention chain, with no manufactured storage or launch arguments. */
     class NativeAttentionProgram final
@@ -63,6 +70,8 @@ namespace llaminar2::deepseek4::cuda
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
         /** @brief Record one selector and its exact original prefill or decode work/retirement roles. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
+        /** @return Launch specialization sealed at preparation and embedded at capture. */
+        [[nodiscard]] NativeAttentionDecodeMode decodeMode() const noexcept;
     private:
         friend class DenseTPPrefillGridControl;
         struct Impl;

@@ -10,6 +10,7 @@
 #include "CUDADeepSeekV4FusedWo.h"
 #include "CUDADeepSeekV4CountedIndexer.cuh"
 #include "CUDADeepSeekV4FixedDecodeGrid.h"
+#include "CUDADeepSeekV4SpreadGeometry.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/CountedIndexerPass.h"
 #include "kernels/common/CountedIndexerOwnership.h"
@@ -156,6 +157,7 @@ namespace
         RawStoreArgs raw;
         CompetitiveShortlist shortlist;
         unsigned groups;
+        int admittedContext;
     };
 
     /** @return Resident work is sized to the widest *live* score or split wave, never its capacity. */
@@ -171,7 +173,7 @@ namespace
     }
 
     /** @brief Publish the CSA shortlist, original nonempty split partials and ordered combine in one resident attention program. */
-    template<bool Selected, bool PublishesRaw>
+    template<bool Selected, bool PublishesRaw, bool Spread = false>
     __global__ __launch_bounds__(backend::kThreads) void residentSparseDecodeKernel(
         const __grid_constant__ ResidentSparseDecode a, unsigned resident)
     {
@@ -203,14 +205,37 @@ namespace
             grid.sync();
         }
         const auto chunks = backend::sparseDecodeSplitWork(a.attention).activeChunks(start, backend::kAttentionKeyTile);
+        std::uint32_t *staged = nullptr;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        constexpr bool useSpread = Spread;
+        if constexpr (useSpread)
+        {
+            static_assert(Selected);
+            const auto &i = a.shortlist.indexer;
+            const auto &att = a.attention;
+            const int pos = static_cast<int>(start);
+            const int rawFirst = max(0, pos - (att.window - 1));
+            const int rawCount = pos - rawFirst + 1;
+            const int liveKeys = rawCount + min(att.topK, (pos + 1) / att.ratio);
+            const SparseSpreadGeometry geometry{a.admittedContext, att.window, att.ratio,
+                att.topK, att.format.headDim, i.scoreRows, i.poolRows};
+            if (pos >= a.admittedContext || !geometry.fits())
+                backend::invalidDeviceState();
+            staged = reinterpret_cast<std::uint32_t *>(i.scores + i.poolRows);
+            backend::stageSpreadPackedKeys(att, pos, rawFirst, rawCount, liveKeys, staged);
+            grid.sync(); // Every staged word precedes its original partition consumer.
+        }
+#else
+        constexpr bool useSpread = false;
+#endif
         // Admission sealed one row and a non-null split bank. The partition
         // and merge share this checked position and identical live prefix,
         // rather than repeating generic row selection inside the MMA body.
         const backend::ResidentSparseDecodeRow row{static_cast<int>(start), static_cast<int>(chunks)};
         for (auto task = blockIdx.x; task < a.groups * chunks; task += gridDim.x)
         {
-            backend::publishSparseAttentionPartition<true, Selected>(a.attention, row, static_cast<int>(task % a.groups),
-                static_cast<int>(task / a.groups), *reinterpret_cast<backend::SparsePartitionScratch *>(scratch));
+            backend::publishSparseAttentionPartition<true, Selected, useSpread>(a.attention, row, static_cast<int>(task % a.groups),
+                static_cast<int>(task / a.groups), *reinterpret_cast<backend::SparsePartitionScratch *>(scratch), nullptr, staged);
             __syncthreads();
         }
         grid.sync(); // The ordered combine reads only this position's issued partitions.
@@ -309,7 +334,27 @@ struct NativeAttentionProgram::Impl
     std::optional<FusedWo> fusedWo;
     std::uint64_t generation;
     NativeAttentionPhase phase;
+    NativeAttentionDecodeMode decodeMode = NativeAttentionDecodeMode::NotDecode;
+    int admittedContext = 0;
 };
+
+NativeAttentionDecodeMode nativeAttentionDecodeMode(DeviceId device, NativeAttentionPhase phase,
+    const SparseSpreadGeometry &geometry)
+{
+    if (phase != NativeAttentionPhase::FixedDecodePosition && phase != NativeAttentionPhase::FixedDecodeProjectionOwnsRaw)
+        return NativeAttentionDecodeMode::NotDecode;
+    if (device.is_cuda() && geometry.fits())
+    {
+        const auto &h = cudaHardwareMetadata().at(device.ordinal);
+        if (h.sm_major == 9 && h.sm_minor == 0) return NativeAttentionDecodeMode::Spread;
+    }
+    return NativeAttentionDecodeMode::Direct;
+}
+
+NativeAttentionDecodeMode NativeAttentionProgram::decodeMode() const noexcept
+{
+    return impl_->decodeMode;
+}
 
 bool prefillDecodedKVCompiled() noexcept
 {
@@ -507,6 +552,20 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
                             : reinterpret_cast<const void *>(residentSparseDecodeKernel<Selected, false>);
         };
         const auto *function = p.indexed ? entry.template operator()<true>() : entry.template operator()<false>();
+        p.decodeMode = NativeAttentionDecodeMode::Direct;
+        p.admittedContext = b.admittedContext;
+        if (p.indexed)
+        {
+            const auto &i = p.indexed->indexer;
+            const SparseSpreadGeometry geometry{p.admittedContext, a.window, a.ratio,
+                a.topK, a.format.headDim, i.scoreRows, i.poolRows};
+            p.decodeMode = nativeAttentionDecodeMode(device, b.phase, geometry);
+            if (p.decodeMode == NativeAttentionDecodeMode::Spread)
+            {
+                function = rawOwner ? reinterpret_cast<const void *>(residentSparseDecodeKernel<true, true, true>)
+                                    : reinterpret_cast<const void *>(residentSparseDecodeKernel<true, false, true>);
+            }
+        }
         static_assert(sizeof(backend::RawRingPackScratch) <= sizeof(backend::SparsePartitionScratch));
         auto shared = sizeof(backend::SparsePartitionScratch);
         if (b.indexer)
@@ -546,7 +605,7 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     cudaError_t status;
     if (impl_->decode)
     {
-        auto full = ResidentSparseDecode{attention, raw, impl_->indexed.value_or(CompetitiveShortlist{}), rows.groups};
+        auto full = ResidentSparseDecode{attention, raw, impl_->indexed.value_or(CompetitiveShortlist{}), rows.groups, impl_->admittedContext};
         auto resident = impl_->decode->maximumGrid();
         void *bodyArgs[]{&full, &resident};
         void *controlArgs[]{&sparseHandle, &full, &resident};

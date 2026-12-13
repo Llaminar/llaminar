@@ -20,6 +20,7 @@
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
 #include "transfer/TransferEngine.h"
 
 #include <algorithm>
@@ -248,9 +249,12 @@ namespace
                 {e, raw_.format, raw_.window, rows_.positions, view<float>(raw_.kv), view<std::uint8_t>(raw_.ring)},
                 std::nullopt, rows_.phase};
             if (const auto &i = indexer_)
+            {
+                binding.admittedContext = i->admittedContext;
                 binding.indexer = IndexerTopKArgs{e, i->heads, i->format, i->ratio, i->topK, i->poolRows, i->scoreRows,
                     rows_.positions, view<float>(i->query), view<float>(i->weights), i->weightScale, view<std::uint8_t>(i->pool),
                     view<float>(*i->scores), view<std::int32_t>(i->selected)};
+            }
             generation_ = workspace_->id();
             if (decoded_)
             {
@@ -265,10 +269,18 @@ namespace
                 checkAttention(fused_->prepareGraphLaunch(ctx,stream), "DeepSeek-V4 fused Wo cold preparation failed");
                 binding.fusedWo = fused_->fusedCut(stream);
             }
+            // Fixed decode identity must survive the transition from declaration to
+            // prepared executable; matching a retained plan happens before prepare.
+            const auto fixedIdentity = rows_.counted() ? std::nullopt
+                : std::optional{graphCaptureVariantSignature()};
             program_.emplace(cuda::NativeAttentionProgram::prepare(device(), binding, generation_, sealCoResidentProcessors()));
+            checkAttention(program_->decodeMode() == admittedDecodeMode(),
+                "DeepSeek-V4 native attention launch form disagrees with capture identity");
             if (rows_.denseGrid) rows_.denseGrid->bind(*program_, stream, generation_);
             stream_ = stream;
             verify(stream);
+            checkAttention(!fixedIdentity || *fixedIdentity == graphCaptureVariantSignature(),
+                "DeepSeek-V4 fixed attention capture identity changed during launch preparation");
             return true;
         }
 
@@ -320,6 +332,10 @@ namespace
             const auto fp = [&](float f) { mix(std::bit_cast<std::uint32_t>(f)); };
             const auto &a = attention_;
             pointer(rows_.positions); pointer(rows_.rows.countOwner()); mix(rows_.rows.physicalRows()); mix(static_cast<unsigned>(rows_.phase));
+            // Retained-plan matching reads this before launch preparation and after
+            // dynamic-state retirement. Never hash program_ or its presence here.
+            if (!rows_.counted())
+                h = admittedSpreadGeometry().captureIdentity(h, static_cast<unsigned>(admittedDecodeMode()));
             if (rows_.denseGrid) mix(rows_.denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Attention));
             if (decoded_)
             {
@@ -340,7 +356,7 @@ namespace
             if (a.splitDecodePartial) operand(*a.splitDecodePartial);
             if (const auto &i = indexer_)
             {
-                mix(i->heads); mix(i->format.headDim); mix(i->ratio); mix(i->topK); mix(i->poolRows); mix(i->scoreRows); fp(i->weightScale);
+                mix(i->heads); mix(i->format.headDim); mix(i->ratio); mix(i->topK); mix(i->poolRows); mix(i->scoreRows); mix(i->admittedContext); fp(i->weightScale);
                 operand(i->query); operand(i->weights); operand(i->pool); operand(*i->scores); operand(i->selected);
             }
             return h;
@@ -396,6 +412,19 @@ namespace
         const AttentionAuthority rows_;
         const Primitive::SparseAttention attention_;
         const Primitive::RawStore raw_;
+        [[nodiscard]] cuda::SparseSpreadGeometry admittedSpreadGeometry() const noexcept
+        {
+            const auto &a = attention_;
+            const auto &i = indexer_;
+            return {i ? i->admittedContext : 0, a.window, a.ratio, a.topK, a.format.headDim,
+                i ? i->scoreRows : 0, i ? i->poolRows : 0};
+        }
+
+        [[nodiscard]] cuda::NativeAttentionDecodeMode admittedDecodeMode() const
+        {
+            return cuda::nativeAttentionDecodeMode(device(), rows_.phase, admittedSpreadGeometry());
+        }
+
         const std::optional<Primitive::IndexerTopK> indexer_;
         const std::optional<PrefillDecodedKVLayout> decoded_;
         std::unique_ptr<FusedWoProjectionOwner> fused_;

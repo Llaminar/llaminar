@@ -1298,6 +1298,24 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentPrefillQueryAStagingReplay)
+    # Explicit model-backed TP2 regression; no PCAI-specific paths in the checkout.
+    set(LLAMINAR_TEST_DSV4_RETAINED_WORKLOAD "" CACHE FILEPATH "Frozen-history workload for the DeepSeek-V4 TP2 retained decode test")
+    set(LLAMINAR_TEST_DSV4_RETAINED_ENGINE_ARGV "" CACHE FILEPATH "JSON engine argv for the DeepSeek-V4 TP2 retained decode test")
+    if(TARGET llaminar_model_kld_canary AND
+       LLAMINAR_TEST_DSV4_RETAINED_WORKLOAD AND LLAMINAR_TEST_DSV4_RETAINED_ENGINE_ARGV)
+        add_v2_test(V2_Integration_CUDA_DeepSeek4RetainedDecodeReplay
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/integration/tools/test_deepseek4_retained_decode.py
+                --binary $<TARGET_FILE:llaminar_model_kld_canary>
+                --release-owner $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                --workload ${LLAMINAR_TEST_DSV4_RETAINED_WORKLOAD}
+                --engine-argv ${LLAMINAR_TEST_DSV4_RETAINED_ENGINE_ARGV}
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;TP;Devices2;GraphCapture;Replay;Regression"
+            MPI_PROCS 1 CUDA_DEVICES 2 NO_MPI NO_MODELS TIMEOUT 260)
+        if(TEST V2_Integration_CUDA_DeepSeek4RetainedDecodeReplay)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeek4RetainedDecodeReplay)
+        endif()
+    endif()
     add_v2_test(V2_Integration_CUDA_DeepSeekV4ResidentNativeAttentionRoleReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay

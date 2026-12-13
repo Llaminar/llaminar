@@ -20,6 +20,22 @@ void *submittedGridProbeEntry() noexcept;
 }
 
 /** @test W, HCA and CSA native attention chains preserve the original outputs and compact bank bytes. */
+// A 4096-word suffix holds exactly 64 BF16 keys of width 128.
+// Raising admitted context from 224 to 288 adds one 16-key tile.
+static_assert(llaminar2::deepseek4::cuda::SparseSpreadGeometry{224, 8, 4, 72, 128, 2, 4096}.fits());
+static_assert(!llaminar2::deepseek4::cuda::SparseSpreadGeometry{288, 8, 4, 72, 128, 2, 4096}.fits());
+
+// The signature must distinguish score extents even if a different device
+// admits the direct form for both. It must also distinguish the actual form.
+static_assert([] {
+    using llaminar2::deepseek4::cuda::SparseSpreadGeometry;
+    constexpr SparseSpreadGeometry small{288, 8, 4, 72, 128, 2, 4096};
+    constexpr SparseSpreadGeometry large{288, 8, 4, 72, 128, 3, 4096};
+    return !small.fits() && large.fits() &&
+        small.captureIdentity(42, 1) != large.captureIdentity(42, 1) &&
+        large.captureIdentity(42, 1) != large.captureIdentity(42, 2);
+}());
+
 TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
 {
     namespace backend = llaminar2::deepseek4::cuda;
@@ -96,7 +112,10 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
     for (const bool decode : {false, true})
     for (const int ratio : {0, 128, 4})
     for (const bool projectionOwnsRaw : {false, true})
+    for (const bool shortArena : {false, true})
     {
+        if (shortArena && (!decode || ratio != 4)) continue;
+        SCOPED_TRACE(shortArena);
         SCOPED_TRACE(decode);
         SCOPED_TRACE(ratio);
         SCOPED_TRACE(projectionOwnsRaw);
@@ -141,6 +160,16 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
         const auto reserve = binding.indexer
             ? llaminar2::NativeCoResidencyReservation::reserveProcessors(1u)
             : llaminar2::NativeCoResidencyReservation::none();
+        if (decode && binding.indexer)
+        {
+            binding.admittedContext = poolRows * ratio;
+            const auto &hardware = llaminar2::cudaHardwareMetadata().at(ordinal);
+            // One 4096-word suffix is smaller than 72 × 64 words.
+            if (shortArena) binding.indexer->scoreRows = 2;
+            EXPECT_EQ(backend::NativeAttentionProgram::prepare(device, binding, 7u, reserve).decodeMode(),
+                !shortArena && hardware.sm_major == 9 && hardware.sm_minor == 0 ? backend::NativeAttentionDecodeMode::Spread
+                                                                 : backend::NativeAttentionDecodeMode::Direct);
+        }
         auto program = backend::NativeAttentionProgram::prepare(device, binding, 7u, reserve);
         llaminar2::CUDAGraphCapture graph(stream_, ordinal);
         ASSERT_TRUE(graph.beginCapture());
@@ -323,7 +352,16 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                             return magnitude && magnitude < 0x00800000u;
                         }));
                 }
-                EXPECT_EQ(std::memcmp(scores.data(), expected.data(), scores.size()*sizeof(float)),0);
+                const bool spread = program.decodeMode() == backend::NativeAttentionDecodeMode::Spread;
+                const auto prefix = spread ? 1u + poolRows : scores.size();
+                EXPECT_EQ(std::memcmp(scores.data(), expected.data(), prefix * sizeof(float)), 0);
+                if (spread)
+                {
+                    const auto live = std::min(start + 1, window) + std::min(lastVisible, topK);
+                    const auto end = prefix + live * (width / 2);
+                    EXPECT_EQ(std::memcmp(scores.data() + end, expected.data() + end,
+                        (scores.size() - end) * sizeof(float)), 0);
+                }
             }
             if (decode)
             {
@@ -352,7 +390,12 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                 }
             }
             if (ratio != 4 || !rows || (start + rows) / ratio <= topK)
-                EXPECT_TRUE(std::all_of(scores.begin(), scores.end(), [](float v) { return v == poison; }));
+            {
+                // All-fit writes no score row, but spread can still stage live keys in its suffix.
+                const auto end = program.decodeMode() == backend::NativeAttentionDecodeMode::Spread
+                    ? scores.begin() + 1 + poolRows : scores.end();
+                EXPECT_TRUE(std::all_of(scores.begin(), end, [](float v) { return v == poison; }));
+            }
         }
     }
 }

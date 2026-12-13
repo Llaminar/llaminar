@@ -619,9 +619,46 @@ struct ResidentSparseDecodeRow
  * @param chunkIndex Original split destination, even when later splits are absent.
  * @param scratch CTA-exclusive temporary storage.
  */
-template<bool Compact, bool ResidentSelected = false, class Row, class Args>
+// Fixture-only helper, included inside the DeepSeek-V4 GPU backend namespace.
+// Scratch ownership and the cooperative publication barrier belong to the caller.
+
+/** Stage each live packed key once, in the original partition's logical order. */
+template<class Args>
+__device__ __forceinline__ void stageSpreadPackedKeys(const Args &a, int position,
+    int rawFirst, int rawCount, int liveKeys, std::uint32_t *staged)
+{
+    constexpr int warps = kThreads / 32;
+    const int lane = threadIdx.x & 31;
+    const int dim = a.format.headDim;
+    const auto stride = static_cast<std::size_t>(a.format.entryBytes());
+    for (int k = blockIdx.x * warps + threadIdx.x / 32; k < liveKeys; k += gridDim.x * warps)
+    {
+        const std::uint8_t *entry;
+        if (k < rawCount)
+        {
+            const int pos = rawFirst + k;
+            if (pos == position) continue; // consumer uses the original FP32 chunk key
+            entry = a.rawRing + static_cast<std::size_t>(pos % a.window) * stride;
+        }
+        else
+        {
+            const int chosen = a.selected[k - rawCount];
+            if (chosen < 0 || chosen >= (position + 1) / a.ratio) invalidDeviceState();
+            entry = a.pool + static_cast<std::size_t>(chosen) * stride;
+        }
+        for (int d = 2 * lane; d < dim; d += 64)
+        {
+            const auto lo = exactKeyBF16(qat::decodeKVChannel(a.format, entry, d), false);
+            const auto hi = exactKeyBF16(qat::decodeKVChannel(a.format, entry, d + 1), false);
+            staged[static_cast<std::size_t>(k) * (dim / 2) + d / 2] = unsigned(lo) | (unsigned(hi) << 16);
+        }
+    }
+}
+
+template<bool Compact, bool ResidentSelected = false, bool Spread = false, class Row, class Args>
 __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, Row row, int group,
-    int chunkIndex, SparsePartitionScratch &scratch, std::uint32_t *tail = nullptr)
+    int chunkIndex, SparsePartitionScratch &scratch, std::uint32_t *tail = nullptr,
+    const std::uint32_t *staged = nullptr)
 {
     constexpr bool fixed = std::is_same_v<Row, ResidentSparseDecodeRow>;
     constexpr bool verifier = std::is_same_v<Row, VerifierSparseRow>;
@@ -825,6 +862,25 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
         __syncwarp();
         if (sliceActive)
         {
+            if constexpr (Spread)
+            {
+                const int d = slice0 + 2 * lane;
+                for (int j = 0; j < kAttentionKeyTile; ++j)
+                {
+                    const int id = __shfl_sync(0xffffffffu, slot, j);
+                    unsigned pair = 0;
+                    if (d < dim && id != INT_MIN)
+                    {
+                        if (id == INT_MAX)
+                            pair = unsigned(exactKeyBF16(a.chunkKV[d], true)) |
+                                   (unsigned(exactKeyBF16(a.chunkKV[d + 1], true)) << 16);
+                        else
+                            pair = staged[static_cast<std::size_t>(k0 + j) * (dim / 2) + d / 2];
+                    }
+                    reinterpret_cast<std::uint32_t *>(keys[warp][j])[lane] = pair;
+                }
+            }
+            else
 #if defined(DSV4_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
             // Only SM90 has qualified this register schedule; other targets retain their existing gather.
             if constexpr (fixed)

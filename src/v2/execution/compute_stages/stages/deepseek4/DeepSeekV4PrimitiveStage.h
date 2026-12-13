@@ -137,6 +137,7 @@ public:
         Qwen4ExpIntBinding pool;                    ///< Packed [poolRows, entryWords].
         std::optional<Qwen4ExpFloatBinding> scores; ///< [scoreRows, poolRows] bounded scratch; required on GPU.
         Qwen4ExpIntBinding selected;                ///< [M, topK].
+        int admittedContext = 0;                  ///< Exact context bound, not rounded pool capacity.
     };
     /** @brief Sparse sink attention with output de-rotation over chunk kv and packed records. */
     struct SparseAttention

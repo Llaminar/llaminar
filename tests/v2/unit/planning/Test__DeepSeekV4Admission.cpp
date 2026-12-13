@@ -20,6 +20,30 @@
 #include <gtest/gtest.h>
 
 #include "backends/DeviceId.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
+
+TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
+{
+    using llaminar2::deepseek4::cuda::SparseSpreadGeometry;
+    // 80 live keys need five tiles; one score row is exactly one tile.
+    constexpr SparseSpreadGeometry exact{288, 8, 4, 72, 128, 6, 1024};
+    auto shortByTile = exact;
+    --shortByTile.scoreRows;
+    EXPECT_TRUE(exact.fits());
+    EXPECT_FALSE(shortByTile.fits());
+    constexpr unsigned direct = 1, spread = 2;
+    EXPECT_NE(exact.captureIdentity(42, spread), shortByTile.captureIdentity(42, direct));
+    EXPECT_NE(exact.captureIdentity(42, direct), shortByTile.captureIdentity(42, direct));
+    const auto sameExtent = exact;
+    EXPECT_EQ(exact.captureIdentity(42, spread), sameExtent.captureIdentity(42, spread));
+    for (int ratio : {0, 128})
+    {
+        auto unchanged = exact;
+        unchanged.ratio = ratio;
+        EXPECT_FALSE(unchanged.fits());
+    }
+}
+
 #include "execution/debug/BufferRole.h"
 #include "memory/GraphArenaStorageLayout.h"
 #include "memory/DeviceArgmaxArenaGeometry.h"
