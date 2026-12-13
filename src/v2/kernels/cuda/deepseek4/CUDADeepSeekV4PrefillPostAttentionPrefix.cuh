@@ -97,7 +97,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
         else
             publishResidentAttentionHC(a.attention.trunk, rows, grid);
         wave::publishResidentProjectionWave<Domain>(a.ffnMix, a.mixBank, rows, scratch.projection, grid);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        hc_warp::publishRows<PairedShared>(a.ffnRead, rows, scratch.ffnReadWarp);
+#else
         hc_warp::publishRows(a.ffnRead, rows, scratch.ffnReadWarp);
+#endif
         grid.sync();
         const auto experts = static_cast<unsigned>(a.routes.selection.experts);
         const auto hidden = static_cast<unsigned>(a.ffnRead.hidden);

@@ -9,7 +9,7 @@
 
 namespace llaminar2::test
 {
-    cudaError_t recordDeepSeekV4HCSerialOracle(deepseek4::HCReadArgs args, cudaStream_t stream);
+    cudaError_t recordDeepSeekV4HCSerialOracle(deepseek4::HCReadArgs args, cudaStream_t stream, bool parallel = false);
 }
 
 /** @test Parallel coefficient lanes retain the serial FP32 order at odd hidden widths. */
@@ -17,9 +17,11 @@ TEST_F(DeepSeekV4CUDAKernels, OrderedHCReadReplay)
 {
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
-    constexpr int rows = 3, hidden = 93;
+    constexpr int rows = 3;
+    for (const int hidden : {93, 161, 4096})
     for (const int hc : {1, 2, 3, 4})
     {
+        SCOPED_TRACE(hidden);
         SCOPED_TRACE(hc);
         const int mixWidth = (2 + hc) * hc;
         DeviceBuffer<float> trunk(rows * hc * hidden), mix(rows * mixWidth), scale(3), base(mixWidth), gain(hidden),
@@ -38,7 +40,11 @@ TEST_F(DeepSeekV4CUDAKernels, OrderedHCReadReplay)
         ASSERT_TRUE(reference.beginCapture());
         CUDA_OK(llaminar2::test::recordDeepSeekV4HCSerialOracle(read, stream_));
         ASSERT_TRUE(reference.endCapture());
-        ASSERT_TRUE(candidate.instantiate() && reference.instantiate());
+        llaminar2::CUDAGraphCapture paired(stream_, ordinal);
+        ASSERT_TRUE(paired.beginCapture());
+        CUDA_OK(llaminar2::test::recordDeepSeekV4HCSerialOracle(read, stream_, true));
+        ASSERT_TRUE(paired.endCapture());
+        ASSERT_TRUE(candidate.instantiate() && reference.instantiate() && paired.instantiate());
         const std::array observed{&destination, &post, &comb};
         const auto replay = [&](auto &graph) {
             for (auto *bank : observed) upload(*bank, std::vector<float>(bank->count, -17033.f));
@@ -51,10 +57,13 @@ TEST_F(DeepSeekV4CUDAKernels, OrderedHCReadReplay)
         {
             upload(trunk, randomVector(trunk.count, seed, 0.625f));
             const auto expected = replay(reference);
-            const auto actual = replay(candidate);
-            for (std::size_t i = 0; i < observed.size(); ++i)
-                EXPECT_EQ(std::memcmp(actual[i].data(), expected[i].data(), actual[i].size() * sizeof(float)), 0)
-                    << "HC read bank " << i;
+            for (auto *graph : {&candidate, &paired})
+            {
+                const auto actual = replay(*graph);
+                for (std::size_t i = 0; i < observed.size(); ++i)
+                    EXPECT_EQ(std::memcmp(actual[i].data(), expected[i].data(), actual[i].size() * sizeof(float)), 0)
+                        << "HC read bank " << i;
+            }
         }
     }
 }

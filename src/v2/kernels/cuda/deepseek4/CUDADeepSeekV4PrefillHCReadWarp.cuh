@@ -7,8 +7,9 @@
  * with its own strided fmaf chain. The original shared-memory pairwise tree
  * (strides 128 .. 1) is replayed exactly: strides 128, 64 and 32 are register
  * pairs inside the lane, strides 16 .. 1 are warp shuffles toward lane 0.
- * Lane 0 runs the original serial sigmoid/Sinkhorn code on warp-private
- * scratch. Rows are independent, so warps never share state.
+ * Paired Hopper post uses one lane per Sinkhorn cell for HC4. Each lane
+ * sums its peers in the original order; no tree reassociation is allowed.
+ * Other readers keep the serial coefficient path.
  */
 #pragma once
 
@@ -42,6 +43,7 @@ namespace llaminar2::deepseek4::cuda::hc_warp
     }
 
     /** @brief Execute the original HC read for row @p r with the calling warp. */
+    template<bool ParallelCoefficients = false>
     __device__ __forceinline__ void executeRow(const HCReadArgs &a, int r, WarpScratch &scratch)
     {
         const unsigned lane = threadIdx.x & 31u;
@@ -70,7 +72,39 @@ namespace llaminar2::deepseek4::cuda::hc_warp
         }
         const float ss = originalBlockSum(partial);
         float *const pre = scratch.pre;
-        if (lane == 0u)
+        if (ParallelCoefficients && hc == 4 && !a.head)
+        {
+            const float rs = cuda_detail::originalRMSInverse(ss, width, a.normEps);
+            const float *m = a.mixes + static_cast<std::size_t>(r) * mixWidth;
+            if (lane < 4u) pre[lane] = math::sigmoid(m[lane] * rs * a.scale[0] + a.base[lane]) + a.hcEps;
+            if (lane >= 4u && lane < 8u)
+                a.post[static_cast<std::size_t>(r)*4 + lane-4] =
+                    2.0f * math::sigmoid(m[lane] * rs * a.scale[1] + a.base[lane]);
+            if (lane < 16u)
+            {
+                constexpr unsigned cells = 0xffffu;
+                const unsigned row = lane & 12u, col = lane & 3u;
+                float v = m[8+lane] * rs * a.scale[2] + a.base[8+lane];
+                float max = __shfl_sync(cells,v,row);
+#pragma unroll
+                for (unsigned k=1;k<4;++k) max = fmaxf(max,__shfl_sync(cells,v,row+k));
+                v = expf(v-max);
+                const auto sum = [&](float x, unsigned start, unsigned step) {
+                    float acc = 0.f;
+#pragma unroll
+                    for (unsigned i=0;i<4;++i) acc = __fadd_rn(acc,__shfl_sync(cells,x,start+i*step));
+                    return acc;
+                };
+                v = v / sum(v,row,1) + a.hcEps;
+                v /= sum(v,col,4) + a.hcEps;
+                for (int i=1;i<a.sinkhornIters;++i) {
+                    v /= sum(v,row,1) + a.hcEps;
+                    v /= sum(v,col,4) + a.hcEps;
+                }
+                a.comb[static_cast<std::size_t>(r)*16+lane] = v;
+            }
+        }
+        else if (lane == 0u)
         {
             const float rs = cuda_detail::originalRMSInverse(ss, width, a.normEps);
             const float *m = a.mixes + static_cast<std::size_t>(r) * mixWidth;
@@ -119,16 +153,33 @@ namespace llaminar2::deepseek4::cuda::hc_warp
         {
             const float total = originalBlockSum(sq);
             const float inv = cuda_detail::originalRMSInverse(total, a.hidden, a.outputEps);
-            for (int d = static_cast<int>(lane); d < a.hidden; d += 32) out[d] = out[d] * inv * a.gain[d];
+            if constexpr (ParallelCoefficients)
+            {
+                int d = static_cast<int>(lane);
+                for (; d + 96 < a.hidden; d += 128)
+                {
+                    const float v0 = out[d], v1 = out[d+32], v2 = out[d+64], v3 = out[d+96];
+                    const float g0 = a.gain[d], g1 = a.gain[d+32], g2 = a.gain[d+64], g3 = a.gain[d+96];
+                    out[d] = (v0 * inv) * g0;
+                    out[d+32] = (v1 * inv) * g1;
+                    out[d+64] = (v2 * inv) * g2;
+                    out[d+96] = (v3 * inv) * g3;
+                }
+                for (; d < a.hidden; d += 32) out[d] = (out[d] * inv) * a.gain[d];
+            }
+            else
+                for (int d = static_cast<int>(lane); d < a.hidden; d += 32)
+                    out[d] = out[d] * inv * a.gain[d];
         }
         __syncwarp(); // pre/comb reuse by this warp's next row
     }
 
     /** @brief Every warp of the grid owns whole rows; no CTA barrier. Caller grid-joins afterwards. */
+    template<bool ParallelCoefficients = false>
     __device__ __forceinline__ void publishRows(const HCReadArgs &a, unsigned rows, Scratch &scratch)
     {
         const unsigned warp = threadIdx.x / 32u;
         for (auto row = blockIdx.x * kParts + warp; row < rows; row += gridDim.x * kParts)
-            executeRow(a, static_cast<int>(row), scratch.warp[warp]);
+            executeRow<ParallelCoefficients>(a, static_cast<int>(row), scratch.warp[warp]);
     }
 }
