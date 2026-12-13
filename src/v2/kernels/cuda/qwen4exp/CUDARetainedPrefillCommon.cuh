@@ -132,6 +132,24 @@ namespace llaminar2::cuda::retained_prefill
     {
         asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
     }
+    __device__ __forceinline__ void ptxWarpBarDyn(int warp)
+    {
+        const int bar_id = warp + 1;
+        asm volatile("bar.sync %0, 32;" :: "r"(bar_id) : "memory");
+    }
+    __device__ __forceinline__ void ptxWarpBar4(int w)
+    {
+        if (w == 0)      asm volatile("bar.sync 1, 32;" ::: "memory");
+        else if (w == 1) asm volatile("bar.sync 2, 32;" ::: "memory");
+        else if (w == 2) asm volatile("bar.sync 3, 32;" ::: "memory");
+        else             asm volatile("bar.sync 4, 32;" ::: "memory");
+    }
+    __device__ __forceinline__ uint32_t ptxPrmtB32(uint32_t a, uint32_t b, uint32_t sel)
+    {
+        uint32_t r;
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
+        return r;
+    }
 
     /** @brief Compile-time epilogue selector for single-argument IMMA body dispatch. */
     enum class PrefillEpilogueKind : std::uint8_t
@@ -410,6 +428,83 @@ namespace llaminar2::cuda::retained_prefill
             sg += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(sg), 4));
             if ((lane & 7u) == 0u)
                 dst_sub_sums[lane >> 3] = static_cast<int16_t>(sg);
+        }
+    }
+
+    /**
+     * @brief Zero-CALL warp-independent warp32 blockwise Q8 quantization (`bar.sync %0, 32`, 0 CTA syncs).
+     *
+     * Under `-rdc=true`, `ptxas` lowers `shfl.sync` / `bar.warp.sync` inside loops into `CALL.ABS.NOINC`
+     * ABI stubs that clobber live accumulators (e.g. `HCUp BM=128` `sum0..sum3`). Using per-warp named
+     * barriers `bar.sync (warp+1), 32` over `1,280 B` of scratch SMEM (`s_amax[8][32]` + `s_q8[8][32]`)
+     * emits ZERO `CALL` instructions, ZERO CTA-wide stalls, keeps `0B` spills, and is 100% bit-identical
+     * (`0-ULP`) to `quantizeWarp32BlockQ8<true>`.
+     */
+    template <bool kCheckSums = true, bool kStreamOut = false>
+    __device__ __forceinline__ void quantizeWarp32BlockQ8WarpBar(
+        bool active,
+        float val,
+        float (*s_amax)[32],
+        int8_t (*s_q8)[32],
+        int8_t *__restrict__ dst_codes,
+        float *__restrict__ dst_scale,
+        int16_t *__restrict__ dst_sub_sums,
+        unsigned warp,
+        unsigned lane)
+    {
+        s_amax[warp][lane] = active ? fabsf(val) : 0.0f;
+        ptxWarpBarDyn(static_cast<int>(warp));
+        if (lane < 8u)
+        {
+            const float m0 = fmaxf(s_amax[warp][lane], s_amax[warp][lane + 8u]);
+            const float m1 = fmaxf(s_amax[warp][lane + 16u], s_amax[warp][lane + 24u]);
+            s_amax[warp][lane] = fmaxf(m0, m1);
+        }
+        ptxWarpBarDyn(static_cast<int>(warp));
+        const float amax = fmaxf(
+            fmaxf(fmaxf(s_amax[warp][0], s_amax[warp][1]), fmaxf(s_amax[warp][2], s_amax[warp][3])),
+            fmaxf(fmaxf(s_amax[warp][4], s_amax[warp][5]), fmaxf(s_amax[warp][6], s_amax[warp][7])));
+        const float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+        const float inv = 1.0f / scale;
+        const int32_t q = active ? static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, val * inv)))) : 0;
+        s_q8[warp][lane] = static_cast<int8_t>(q);
+        ptxWarpBarDyn(static_cast<int>(warp));
+        if (active)
+        {
+            if ((reinterpret_cast<std::uintptr_t>(dst_codes) & 3u) == 0u)
+            {
+                if ((lane & 3u) == 0u)
+                {
+                    const uint32_t pk = *reinterpret_cast<const uint32_t *>(&s_q8[warp][lane]);
+                    auto *dp = reinterpret_cast<uint32_t *>(dst_codes) + (lane >> 2);
+                    if constexpr (kStreamOut)
+                        asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(dp), "r"(pk));
+                    else
+                        asm volatile("st.global.u32 [%0], %1;" :: "l"(dp), "r"(pk));
+                }
+            }
+            else
+            {
+                dst_codes[lane] = static_cast<int8_t>(q);
+            }
+            if (lane == 0u)
+            {
+                if constexpr (kStreamOut)
+                    stcs_f32(dst_scale, scale);
+                else
+                    *dst_scale = scale;
+            }
+            if constexpr (kCheckSums)
+            {
+                if (dst_sub_sums != nullptr && (lane & 7u) == 0u)
+                {
+                    const uint32_t w0 = *reinterpret_cast<const uint32_t *>(&s_q8[warp][lane]);
+                    const uint32_t w1 = *reinterpret_cast<const uint32_t *>(&s_q8[warp][lane + 4u]);
+                    const int32_t sg = __dp4a(static_cast<int>(w0), 0x01010101,
+                        __dp4a(static_cast<int>(w1), 0x01010101, 0));
+                    dst_sub_sums[lane >> 3] = static_cast<int16_t>(sg);
+                }
+            }
         }
     }
 
@@ -2634,7 +2729,7 @@ namespace llaminar2::cuda::retained_prefill
                     }
                     else
                     {
-#pragma unroll
+#pragma unroll 1
                         for (int j = 0; j < 8; ++j)
                             dsc[stg][skk][so + j] = (sblk < l_blocks && gc_s + j < l_N)
                                 ? __ldg(sp + static_cast<std::size_t>(sblk) * l_N + gc_s + j) : uint16_t{0};
@@ -2663,19 +2758,18 @@ namespace llaminar2::cuda::retained_prefill
             const int nb0 = static_cast<volatile int *>(sh.loop_state)[5];
             const int n_pairs = (nb0 + 1) >> 1;
             float acc[2][4] = {};
-            issue_2k(0, 0);
-            cp_async_wait<0>();
-            __syncthreads();
 
 #pragma unroll 1
-            for (int pi = 0; pi < n_pairs; ++pi)
+            for (int step = 0; step <= n_pairs; ++step)
             {
-                const int cur = pi & 1;
-                const int blk0 = pi << 1;
-                const int nb = static_cast<volatile int *>(sh.loop_state)[5];
-                if (pi + 1 < n_pairs)
-                    issue_2k(cur ^ 1, blk0 + 2);
+                if (step < n_pairs)
+                    issue_2k(step & 1, step << 1);
+                if (step > 0)
                 {
+                    const int pi = step - 1;
+                    const int cur = pi & 1;
+                    const int blk0 = pi << 1;
+                    const int nb = static_cast<volatile int *>(sh.loop_state)[5];
                     const int l_tid = get_tid();
                     const int warp = l_tid >> 5, lane = l_tid & 31;
                     const int wm  = is_bm32 ? (warp >> 2) : 0;
@@ -2688,7 +2782,7 @@ namespace llaminar2::cuda::retained_prefill
                     const int swz_a = ((row_ld & 1) ^ (lane >> 4)) * 4;
                     const int col_ld_off = lane & 7;
                     const int bhalf_ld = (lane >> 3) & 1;
-#pragma unroll
+#pragma unroll 1
                     for (int kk = 0; kk < 2; ++kk)
                     {
                         if (kk == 0 || blk0 + 1 < nb)
@@ -2737,7 +2831,7 @@ namespace llaminar2::cuda::retained_prefill
                         }
                     }
                 }
-                if (pi + 1 < n_pairs)
+                if (step < n_pairs)
                 {
                     cp_async_wait<0>();
                     __syncthreads();
@@ -2801,7 +2895,7 @@ namespace llaminar2::cuda::retained_prefill
                 auto *s_gate = get_s_gt();
                 if (b_base < blocks_n)
                 {
-#pragma unroll
+#pragma unroll 1
                     for (int r = warp; r < bm_v; r += 8)
                     {
                         const int gr = rb + r;
@@ -3564,9 +3658,6 @@ namespace llaminar2::cuda::retained_prefill
         const float *__restrict__ res_scales = sh.base.args.B_res_scales;
         const DeviceNativeQuantisedMatrixDesc w = sh.base.args.loadWeight();
         const int M = sh.base.args.M;
-        float *__restrict__ out = sh.base.args.ep_ptr0;
-        const int tile_start = sh.base.args.tile_start;
-        const int tile_stride = sh.base.args.tile_stride;
 
         const int N = w.n;
         const int blocks = w.blocks_per_row;
@@ -3577,7 +3668,7 @@ namespace llaminar2::cuda::retained_prefill
         const auto meta_planes = ::llaminar2::native_quantised_scale::metadataPlanes(w);
         const int tiles_m = (M + 63) / 64;
         const int tiles_n = (N + 63) / 64;
-        const int total_tiles = min(tiles_m * tiles_n, sh.base.args.tile_end);
+        const int tile_start = const_cast<const volatile int &>(sh.base.args.tile_start);
 
         const int tid = localTid();
         const int warp = tid >> 5;
@@ -3653,7 +3744,9 @@ namespace llaminar2::cuda::retained_prefill
         const int c_off0 = (lane & 3) * 2;
         const int c_off1 = c_off0 + 1;
 
-        for (int tile = tile_start; tile < total_tiles; tile += tile_stride)
+        for (int tile = tile_start;
+             tile < min(tiles_m * tiles_n, const_cast<const volatile int &>(sh.base.args.tile_end));
+             tile += const_cast<const volatile int &>(sh.base.args.tile_stride))
         {
             const int tm = tile / tiles_n;
             const int tn = tile - tm * tiles_n;
@@ -3771,6 +3864,9 @@ namespace llaminar2::cuda::retained_prefill
             }
 
             // Streaming float2 stores keep 21 MB read_logits_out from evicting 3.5 MB hc_up weights from L2!
+            // Re-read `out` from SMEM after the K-loop so it holds 0 live registers across 32 FP32 accumulators.
+            float *__restrict__ out = reinterpret_cast<float *>(
+                const_cast<void *>(reinterpret_cast<void *const volatile &>(sh.base.args.ep_ptr0)));
             const int gr0 = row_base + r0_local;
             const int gr1 = row_base + r1_local;
 #pragma unroll
@@ -4646,15 +4742,17 @@ namespace llaminar2::cuda::retained_prefill
         const bool split_branches = (!do_float_inj) || (inj_branch_partials != nullptr);
 
         // Dedicated branch-free 0-ULP H=2560 FP32-injection fast path (PreparedWeightRepresentationContract
-        // promotes all hc_{attn,ffn}_inject.weight matrices to FP32 on device): overlaps 3-way float4 residual
-        // loads (exact 0->1->2 FMA order) and pre-issues norm_gain + 4x FP32 injection __ldg loads BEFORE warp32
-        // amax/pack32 shuffles & 4B-packed global stores (-23.6 us/L M=512, -6.1 us/L M=83, compact .text!).
+        // promotes all hc_{attn,ffn}_inject.weight matrices to FP32 on device): keeps residual float4 o0/o1/o2
+        // register-resident across squareSum -> 8-lane float4 quant4 (3 shuffles/block vs 8, stcs_u32) ->
+        // caches normalized values in row_cache_2560 -> unrolled exact 0-ULP i=0..9 ia0..ia3 fold
+        // (-5.12 us M=512, -4.10 us M=83 vs 1-block pipe; diffB=0 on ALL outputs incl. inj_branch_partials!).
         if (hidden == 2560 && split_branches && has_previous_write && row_cache_2560 != nullptr &&
             normalized_out == nullptr && norm_q8_sums == nullptr && do_float_inj &&
             injection.encoding == WeightEncoding::FP32 &&
             ((reinterpret_cast<std::uintptr_t>(trunk_out) & 15u) == 0u) &&
             ((reinterpret_cast<std::uintptr_t>(prev_residual) & 15u) == 0u) &&
             ((reinterpret_cast<std::uintptr_t>(prev_block) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(norm_gain) & 15u) == 0u) &&
             ((reinterpret_cast<std::uintptr_t>(norm_q8_codes) & 3u) == 0u))
         {
             constexpr int kH = 2560;
@@ -4667,6 +4765,8 @@ namespace llaminar2::cuda::retained_prefill
             const int c1 = (static_cast<int>(tid) + 256) << 2;
             const int c2 = (static_cast<int>(tid) + 512) << 2;
             const bool v2 = (tid < 128u);
+            const int sub_lane = static_cast<int>(tid & 7u);
+            const int ch_base = warp * 32 + static_cast<int>(lane);
 #pragma unroll 1
             for (int task = cta_id; task < total_tasks; task += num_ctas)
             {
@@ -4690,7 +4790,7 @@ namespace llaminar2::cuda::retained_prefill
                     pb2 = __ldg(reinterpret_cast<const float4 *>(prev_block + r1 + c2));
                 }
                 float sq_sum = 0.0f;
-                auto apply3 = [&](float4 pr, float4 pb, int ch) __attribute__((always_inline)) {
+                auto apply3 = [&](float4 pr, float4 pb, int ch, float4 &o_out) __attribute__((always_inline)) {
                     float4 o;
                     o.x = qwen4exp::branch_norm_native::residualValue(pr.x, gb, pb.x);
                     o.y = qwen4exp::branch_norm_native::residualValue(pr.y, gb, pb.y);
@@ -4698,81 +4798,78 @@ namespace llaminar2::cuda::retained_prefill
                     o.w = qwen4exp::branch_norm_native::residualValue(pr.w, gb, pb.w);
                     if (stream_io) stcs_f4(trunk_out + br_base + ch, o);
                     else           *reinterpret_cast<float4 *>(trunk_out + br_base + ch) = o;
-                    *reinterpret_cast<float4 *>(row_cache_2560 + ch) = o;
+                    o_out = o;
                     sq_sum = fmaf(o.x, o.x, fmaf(o.y, o.y, fmaf(o.z, o.z, fmaf(o.w, o.w, sq_sum))));
                 };
-                apply3(pr0, pb0, c0);
-                apply3(pr1, pb1, c1);
-                if (v2) apply3(pr2, pb2, c2);
+                float4 o0{}, o1{}, o2{};
+                apply3(pr0, pb0, c0, o0);
+                apply3(pr1, pb1, c1, o1);
+                if (v2) apply3(pr2, pb2, c2, o2);
 
                 const float total_sq = qwen4exp::branch_norm_native::squareSum(sq_sum, norm_smem_256);
                 const float inv_rms = qwen4exp::branch_norm_native::normalizationInverse(total_sq, kH, hc_eps);
                 if (inv_rms_out != nullptr && tid == 0u)
                     inv_rms_out[task] = inv_rms;
 
-                float ia0 = 0.0f, ia1 = 0.0f, ia2 = 0.0f, ia3 = 0.0f;
                 const std::size_t q_row_base = static_cast<std::size_t>(task) * kBlks;
                 const int c_br = br * kH;
-                // Software-pipelined 1-block-ahead ng/iw loads + disjoint norm_smem_256[32..63] reduction
-                // eliminates 2 barriers/task & hides L1/L2 latency behind Q8 shuffles (-12.3 us M=512, -3.1 us M=83, 0-ULP!).
-                const int ch0 = warp * 32 + static_cast<int>(lane);
-                const int c_init = c_br + ch0;
-                float v_cur = row_cache_2560[ch0];
-                float ng_v  = __ldg(norm_gain + c_init);
-                float iw0   = __ldg(wf + c_init);
-                float iw1   = __ldg(wf + kW + c_init);
-                float iw2   = __ldg(wf + 2 * kW + c_init);
-                float iw3   = __ldg(wf + 3 * kW + c_init);
-#pragma unroll 1
+                auto quant4_st = [&](float4 ov, int c_off, std::size_t q_off) __attribute__((always_inline)) {
+                    const float4 ng = __ldg(reinterpret_cast<const float4 *>(norm_gain + c_br + c_off));
+                    float4 nv;
+                    nv.x = qwen4exp::branch_norm_native::normalizedElement(ov.x, inv_rms, ng.x);
+                    nv.y = qwen4exp::branch_norm_native::normalizedElement(ov.y, inv_rms, ng.y);
+                    nv.z = qwen4exp::branch_norm_native::normalizedElement(ov.z, inv_rms, ng.z);
+                    nv.w = qwen4exp::branch_norm_native::normalizedElement(ov.w, inv_rms, ng.w);
+                    *reinterpret_cast<float4 *>(row_cache_2560 + c_off) = nv;
+                    float amax = fmaxf(fmaxf(fabsf(nv.x), fabsf(nv.y)), fmaxf(fabsf(nv.z), fabsf(nv.w)));
+                    amax = fmaxf(amax, ptxShflBflyF32(amax, 4));
+                    amax = fmaxf(amax, ptxShflBflyF32(amax, 2));
+                    amax = fmaxf(amax, ptxShflBflyF32(amax, 1));
+                    const float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                    const float inv_s = 1.0f / scale;
+                    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, nv.x * inv_s))))));
+                    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, nv.y * inv_s))))));
+                    const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, nv.z * inv_s))))));
+                    const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, nv.w * inv_s))))));
+                    const uint32_t pk = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    const std::size_t q_blk = q_row_base + q_off + (tid >> 3);
+                    uint32_t *dst_u = reinterpret_cast<uint32_t *>(norm_q8_codes + q_blk * 32u) + sub_lane;
+                    if (stream_io) asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(dst_u), "r"(pk));
+                    else           *dst_u = pk;
+                    if (sub_lane == 0)
+                        norm_q8_scales[q_blk] = scale;
+                };
+                quant4_st(o0, c0, 0u);
+                quant4_st(o1, c1, 32u);
+                if (v2)
+                    quant4_st(o2, c2, 64u);
+                __syncthreads();
+
+                float ia0 = 0.0f, ia1 = 0.0f, ia2 = 0.0f, ia3 = 0.0f;
+                const float *wf0 = wf + c_br + ch_base;
+                const float *wf1 = wf0 + kW;
+                const float *wf2 = wf0 + 2 * kW;
+                const float *wf3 = wf0 + 3 * kW;
+#pragma unroll
                 for (int i = 0; i < 10; ++i)
                 {
-                    const int blk = warp + i * 8;
-                    float n_v = 0.0f, n_ng = 0.0f, n_i0 = 0.0f, n_i1 = 0.0f, n_i2 = 0.0f, n_i3 = 0.0f;
-                    if (i + 1 < 10)
-                    {
-                        const int nch = (blk + 8) * 32 + static_cast<int>(lane);
-                        const int nc  = c_br + nch;
-                        n_v  = row_cache_2560[nch];
-                        n_ng = __ldg(norm_gain + nc);
-                        n_i0 = __ldg(wf + nc);
-                        n_i1 = __ldg(wf + kW + nc);
-                        n_i2 = __ldg(wf + 2 * kW + nc);
-                        n_i3 = __ldg(wf + 3 * kW + nc);
-                    }
-                    const float nval = qwen4exp::branch_norm_native::normalizedElement(v_cur, inv_rms, ng_v);
-                    float amax = fabsf(nval);
-#pragma unroll
-                    for (int m = 16; m > 0; m >>= 1)
-                        amax = fmaxf(amax, ptxShflBflyF32(amax, m));
-                    const float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
-                    const int32_t q = static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, nval * (1.0f / scale)))));
-                    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(q));
-                    const uint32_t b1 = ptxShflBfly32(b0, 1);
-                    const uint32_t b2 = ptxShflBfly32(b0, 2);
-                    const uint32_t b3 = ptxShflBfly32(b1, 2);
-                    const std::size_t q_blk = q_row_base + blk;
-                    if ((lane & 3u) == 0u)
-                    {
-                        const uint32_t pk = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-                        reinterpret_cast<uint32_t *>(norm_q8_codes + q_blk * 32u)[lane >> 2] = pk;
-                    }
-                    if (lane == 0u)
-                        norm_q8_scales[q_blk] = scale;
-                    ia0 = fmaf(nval, iw0, ia0);
-                    ia1 = fmaf(nval, iw1, ia1);
-                    ia2 = fmaf(nval, iw2, ia2);
-                    ia3 = fmaf(nval, iw3, ia3);
-                    v_cur = n_v; ng_v = n_ng;
-                    iw0 = n_i0; iw1 = n_i1; iw2 = n_i2; iw3 = n_i3;
+                    const int off = i * 256;
+                    const float nval = row_cache_2560[ch_base + off];
+                    ia0 = fmaf(nval, __ldg(wf0 + off), ia0);
+                    ia1 = fmaf(nval, __ldg(wf1 + off), ia1);
+                    ia2 = fmaf(nval, __ldg(wf2 + off), ia2);
+                    ia3 = fmaf(nval, __ldg(wf3 + off), ia3);
                 }
-                auto red = [&](int idx, float s) __attribute__((always_inline)) {
+#pragma unroll 1
+                for (int idx = 0; idx < 4; ++idx)
+                {
+                    float s = (idx == 0) ? ia0 : ((idx == 1) ? ia1 : ((idx == 2) ? ia2 : ia3));
 #pragma unroll
                     for (int m = 16; m > 0; m >>= 1)
                         s = __fadd_rn(s, ptxShflBflyF32(s, m));
                     if (lane == 0u)
                         norm_smem_256[32 + idx * 8 + warp] = s;
-                };
-                red(0, ia0); red(1, ia1); red(2, ia2); red(3, ia3);
+                }
                 __syncthreads();
                 if (tid < 4u)
                 {

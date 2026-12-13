@@ -84,7 +84,7 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
         alignas(16) float    s_ws0[2][128];   //  1,024 B (Q8_0: uint16_t[2][128]; Q4/5/6_K: scale0)
         alignas(16) float    s_ws1[2][128];   //  1,024 B (Q4/5/6_K: scale1 / neg_min)
         alignas(16) uint32_t s_sb[128];       //    512 B (128-col superblock scale cache -> 0 live regs!)
-        alignas(16) uint8_t  s_bp[2560];      //  2,560 B (100% coalesced 160x16B Q5_K cp.async!)
+        alignas(16) uint8_t  s_bp[2560];      //  2,560 B (4x640B warp-private LDG.E.128 staging for Q5_K!)
         V2ImmaArgs           args;            //    160 B
     };
     static_assert(sizeof(V2Imma128x128Shared) <= 23552u,
@@ -97,7 +97,7 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
     struct alignas(16) V2Imma64x64Shared
     {
         alignas(16) int32_t  s_a[2][2][64][8];  //  8,192 B (also overlays float s_out[64][64] epilogue!)
-        alignas(16) int32_t  s_b[2][2][64][8];  //  8,192 B (XOR-swizzled int8 for ALL 4 codebooks!)
+        alignas(16) int32_t  s_b[2][2][64][8];  //  8,192 B (also overlays DirectSbp Q4_K/Q5_K packed s_bp2!)
         alignas(16) float    s_sa[2][64][2];    //  1,024 B (Q8 activation scales)
         alignas(16) float    s_ws0[2][2][64];   //  1,024 B (Q8_0: uint16_t[2][2][64]; Q4/5/6_K: scale0)
         alignas(16) float    s_ws1[2][2][64];   //  1,024 B (Q4/5/6_K: scale1 / neg_min)
@@ -186,7 +186,8 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                 if (va.cur_n_blks > 0)
                 {
                     // Non-blocking __ldg prefetch holders overlapped behind all 16 MMAs:
-                    // Q4_K (CB=5) tid < 128 owns p0..p3; Q6_K (CB=8) owns p0..p5; Q5_K (CB=7) uses cp.async into s_bp[]; tid >= 128 reuses p0/p1.
+                    // Q4_K (CB=5) uses DirectSbp cp.async; Q5_K (CB=7) warps 0..3 use WarpLDG128 (p0..p3 + ln<8 cp.async -> s_bp -> bar 1..4 -> s_b);
+                    // Q6_K (CB=8) owns p0..p5; tid >= 128 reuses p0/p1 for metadata.
                     uint32_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u;
 
                     auto issue_blk = [&](int stg, int blk, bool force_sb) __attribute__((always_inline)) {
@@ -199,7 +200,52 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                         const int l_cb = va.cur_cb;
                         const int l_b_end = va.cur_blk_end;
                         const uint8_t l_flags = va.flags;
-                        // 1. Activation A_codes (all 256 threads: 128 rows x 2 16B halves = 1 cp.async/thread!)
+                        // 1. For Q5_K (CB=7), issue s_bp cp.async FIRST into Group 1 (0 live payload regs across 16 MMAs!)
+                        if constexpr (CB == 7u)
+                        {
+                            if (tid < 128)
+                            {
+                                const uint8_t *w_pay = loadVolPtr(va.w_payload);
+                                if ((l_flags & 16u) != 0u)
+                                {
+                                    const int w4 = tid >> 5;
+                                    const int ln = tid & 31;
+                                    const int base_b = w4 * 640;
+                                    const uint8_t *gp = w_pay + (static_cast<std::size_t>(blk) * l_N + l_cb) * 20u + base_b;
+                                    const int valid_b = max(0, min(640, (l_N - l_cb) * 20 - base_b));
+                                    const int o0 = ln * 16;
+                                    const bool v0 = (blk < l_b_end) && (o0 < valid_b);
+                                    cp_async_cg_16_zfill_128(sh.s_bp + base_b + o0, v0 ? (gp + o0) : w_pay, v0 ? 16 : 0);
+                                    if (ln < 8)
+                                    {
+                                        const int o1 = 512 + ln * 16;
+                                        const bool v1 = (blk < l_b_end) && (o1 < valid_b);
+                                        cp_async_cg_16_zfill_128(sh.s_bp + base_b + o1, v1 ? (gp + o1) : w_pay, v1 ? 16 : 0);
+                                    }
+                                }
+                                else
+                                {
+                                    const int gc = l_cb + tid;
+                                    const int w4 = tid >> 5;
+                                    const int ln = tid & 31;
+                                    auto *dp = reinterpret_cast<uint32_t *>(sh.s_bp + w4 * 640 + ln * 20);
+                                    if (blk < l_b_end && gc < l_N)
+                                    {
+                                        const uint32_t *wp = reinterpret_cast<const uint32_t *>(
+                                            w_pay + (static_cast<std::size_t>(blk) * l_N + gc) * 20u);
+                                        dp[0] = __ldg(wp + 0); dp[1] = __ldg(wp + 1); dp[2] = __ldg(wp + 2);
+                                        dp[3] = __ldg(wp + 3); dp[4] = __ldg(wp + 4);
+                                    }
+                                    else
+                                    {
+                                        dp[0] = dp[1] = dp[2] = dp[3] = dp[4] = 0u;
+                                    }
+                                }
+                            }
+                            cp_async_commit();
+                        }
+
+                        // 2. Activation A_codes (all 256 threads: 128 rows x 2 16B halves = 1 cp.async/thread!)
                         {
                             const int8_t *A_codes = loadVolPtr(va.A_codes);
                             const int r = tid >> 1;
@@ -220,7 +266,7 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                             }
                         }
 
-                        // 2. Weight payload + metadata (100% 256-thread balanced, overlapped behind MMA!)
+                        // 3. Weight payload (non-Q5_K) + metadata (100% 256-thread balanced, overlapped behind MMA!)
                         if constexpr (CB == 19u)
                         {
                             const uint8_t *w_pay = loadVolPtr(va.w_payload);
@@ -272,20 +318,44 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                         }
                         else
                         {
-                            // Coalesced 16B cp.async into s_bp[] for Q5_K (160x16B, kPB=20) when 16B-aligned
-                            // (`-80.4 us/L` GDN M=512 real E2E win, 0B spills, 0-ULP!); Q4_K/Q6_K keep 1-barrier __ldg overlap.
+                            // 1-Barrier weight staging overlapped behind all 16 MMAs:
+                            // - Q5_K (CB=7, kPB=20): WarpLDG128 (warps 0..3 coalesced 640B/warp -> s_bp -> bar 1..4,32 -> 1x unpack -> s_b)!
+                            // - Q4_K (CB=5, kPB=16): DirectSbp 1-barrier cp.async into s_b overlay (`s_bp2`: 2x2,048=4,096 B).
+                            // - Q6_K (CB=8): stays on 1-barrier __ldg overlap -> s_b.
+                            auto *s_bp2 = reinterpret_cast<uint8_t *>(sh.s_b);
                             if constexpr (CB == 7u)
                             {
-                                if (((l_flags & 16u) != 0u) && (tid < 160))
+                                // Already issued into Group 1 above before A_codes!
+                            }
+                            else if constexpr (CB == 5u)
+                            {
+                                if ((l_flags & 2u) != 0u)
+                                {
+                                    if (tid < 128)
+                                    {
+                                        const uint8_t *w_pay = loadVolPtr(va.w_payload);
+                                        const int gc = l_cb + tid;
+                                        const bool vc = (blk < l_b_end) && (gc < l_N);
+                                        cp_async_cg_16_zfill_128(
+                                            s_bp2 + stg * 2048 + tid * 16,
+                                            vc ? (w_pay + (static_cast<std::size_t>(blk) * l_N + gc) * 16u) : w_pay,
+                                            vc ? 16 : 0);
+                                    }
+                                }
+                                else if (tid < 128)
                                 {
                                     const uint8_t *w_pay = loadVolPtr(va.w_payload);
-                                    const int bo = tid * 16;
-                                    const int valid_b = min(128, l_N - l_cb) * kPB;
-                                    const bool vc = (blk < l_b_end) && (bo < valid_b);
-                                    cp_async_cg_16_zfill_128(
-                                        &sh.s_bp[bo],
-                                        vc ? (w_pay + (static_cast<std::size_t>(blk) * l_N + l_cb) * kPB + bo) : w_pay,
-                                        vc ? 16 : 0);
+                                    const int gc = l_cb + tid;
+                                    if (blk < l_b_end && gc < l_N)
+                                    {
+                                        const uint32_t *wp = reinterpret_cast<const uint32_t *>(
+                                            w_pay + (static_cast<std::size_t>(blk) * l_N + gc) * 16u);
+                                        p0 = __ldg(wp + 0); p1 = __ldg(wp + 1); p2 = __ldg(wp + 2); p3 = __ldg(wp + 3);
+                                    }
+                                    else
+                                    {
+                                        p0 = p1 = p2 = p3 = 0u;
+                                    }
                                 }
                             }
                             else if (tid < 128)
@@ -364,70 +434,49 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                             if (tid < 128)
                             {
                                 const int c = tid;
-                                const int sw0 = (c & 1) * 4;
-                                const int sw1 = sw0 ^ 4;
-                                uint32_t q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u, q4 = 0u, q5 = 0u;
                                 if constexpr (CB == 7u)
                                 {
+                                    const int w4 = c >> 5;
+                                    const int ln = c & 31;
                                     if ((va.flags & 16u) != 0u)
-                                    {
-                                        const uint32_t *sp = reinterpret_cast<const uint32_t *>(&sh.s_bp[c * kPB]);
-                                        q0 = sp[0]; q1 = sp[1]; q2 = sp[2]; q3 = sp[3]; q4 = sp[4];
-                                    }
-                                    else
-                                    {
-                                        const int l_N = va.N;
-                                        const int gc = va.cur_cb + c;
-                                        if (blk < va.cur_blk_end && gc < l_N)
-                                        {
-                                            const uint8_t *w_pay = loadVolPtr(va.w_payload);
-                                            const uint32_t *wp = reinterpret_cast<const uint32_t *>(
-                                                w_pay + (static_cast<std::size_t>(blk) * l_N + gc) * kPB);
-                                            q0 = __ldg(wp + 0); q1 = __ldg(wp + 1); q2 = __ldg(wp + 2);
-                                            q3 = __ldg(wp + 3); q4 = __ldg(wp + 4);
-                                        }
-                                    }
-                                }
-                                else
-                                {
-                                    q0 = p0; q1 = p1; q2 = p2; q3 = p3;
-                                    if constexpr (CB == 8u) { q4 = p4; q5 = p5; }
-                                }
-                                if constexpr (CB == 8u)
-                                {
+                                        ptxWarpBar4(w4);
+                                    const uint32_t *cp = reinterpret_cast<const uint32_t *>(sh.s_bp + w4 * 640 + ln * 20);
+                                    const uint32_t q0 = cp[0], q1 = cp[1], q2 = cp[2], q3 = cp[3], qh = cp[4];
+                                    const int sw0 = (c & 1) * 4;
+                                    const int sw1 = sw0 ^ 4;
                                     *reinterpret_cast<uint4 *>(&sh.s_b[stg][c][sw0]) = make_uint4(
-                                        q6k_decode_4_signed(q0 & 0x0F0F0F0Fu, __byte_perm(q4, 0u, 0x4440u)),
-                                        q6k_decode_4_signed(q1 & 0x0F0F0F0Fu, __byte_perm(q4, 0u, 0x4441u)),
-                                        q6k_decode_4_signed(q2 & 0x0F0F0F0Fu, __byte_perm(q4, 0u, 0x4442u)),
-                                        q6k_decode_4_signed(q3 & 0x0F0F0F0Fu, __byte_perm(q4, 0u, 0x4443u)));
+                                        (q0 & 0x0F0F0F0Fu) | ((((qh >>  0) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        (q1 & 0x0F0F0F0Fu) | ((((qh >>  4) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        (q2 & 0x0F0F0F0Fu) | ((((qh >>  8) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        (q3 & 0x0F0F0F0Fu) | ((((qh >> 12) & 0xFu) * 0x02040810u) & 0x10101010u));
                                     *reinterpret_cast<uint4 *>(&sh.s_b[stg][c][sw1]) = make_uint4(
-                                        q6k_decode_4_signed((q0 >> 4) & 0x0F0F0F0Fu, __byte_perm(q5, 0u, 0x4440u)),
-                                        q6k_decode_4_signed((q1 >> 4) & 0x0F0F0F0Fu, __byte_perm(q5, 0u, 0x4441u)),
-                                        q6k_decode_4_signed((q2 >> 4) & 0x0F0F0F0Fu, __byte_perm(q5, 0u, 0x4442u)),
-                                        q6k_decode_4_signed((q3 >> 4) & 0x0F0F0F0Fu, __byte_perm(q5, 0u, 0x4443u)));
+                                        ((q0 >> 4) & 0x0F0F0F0Fu) | ((((qh >> 16) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        ((q1 >> 4) & 0x0F0F0F0Fu) | ((((qh >> 20) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        ((q2 >> 4) & 0x0F0F0F0Fu) | ((((qh >> 24) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        ((q3 >> 4) & 0x0F0F0F0Fu) | ((((qh >> 28) & 0xFu) * 0x02040810u) & 0x10101010u));
+                                }
+                                else if constexpr (CB == 5u)
+                                {
+                                    if ((va.flags & 2u) == 0u)
+                                    {
+                                        auto *dst = reinterpret_cast<uint4 *>(reinterpret_cast<uint8_t *>(sh.s_b) + stg * 2048 + c * 16);
+                                        *dst = make_uint4(p0, p1, p2, p3);
+                                    }
                                 }
                                 else
                                 {
-                                    uint32_t lo0 = q0 & 0x0F0F0F0Fu, lo1 = q1 & 0x0F0F0F0Fu;
-                                    uint32_t lo2 = q2 & 0x0F0F0F0Fu, lo3 = q3 & 0x0F0F0F0Fu;
-                                    if constexpr (CB == 7u)
-                                    {
-                                        lo0 |= (((q4 >>  0) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        lo1 |= (((q4 >>  4) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        lo2 |= (((q4 >>  8) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        lo3 |= (((q4 >> 12) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                    }
-                                    *reinterpret_cast<uint4 *>(&sh.s_b[stg][c][sw0]) = make_uint4(lo0, lo1, lo2, lo3);
-                                    uint32_t hi0 = (q0 >> 4) & 0x0F0F0F0Fu, hi1 = (q1 >> 4) & 0x0F0F0F0Fu;
-                                    uint32_t hi2 = (q2 >> 4) & 0x0F0F0F0Fu, hi3 = (q3 >> 4) & 0x0F0F0F0Fu;
-                                    if constexpr (CB == 7u)
-                                    {
-                                        hi0 |= (((q4 >> 16) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        hi1 |= (((q4 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        hi2 |= (((q4 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        hi3 |= (((q4 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                    }
-                                    *reinterpret_cast<uint4 *>(&sh.s_b[stg][c][sw1]) = make_uint4(hi0, hi1, hi2, hi3);
+                                    const int sw0 = (c & 1) * 4;
+                                    const int sw1 = sw0 ^ 4;
+                                    *reinterpret_cast<uint4 *>(&sh.s_b[stg][c][sw0]) = make_uint4(
+                                        q6k_decode_4_signed(p0 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4440u)),
+                                        q6k_decode_4_signed(p1 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4441u)),
+                                        q6k_decode_4_signed(p2 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4442u)),
+                                        q6k_decode_4_signed(p3 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4443u)));
+                                    *reinterpret_cast<uint4 *>(&sh.s_b[stg][c][sw1]) = make_uint4(
+                                        q6k_decode_4_signed((p0 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4440u)),
+                                        q6k_decode_4_signed((p1 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4441u)),
+                                        q6k_decode_4_signed((p2 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4442u)),
+                                        q6k_decode_4_signed((p3 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4443u)));
                                 }
                             }
                             else
@@ -534,28 +583,43 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                             }
 
                             uint32_t b_ptr0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.s_b[cur][b_col_base][swz_b]));
-                            uint32_t ws_ptr0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.s_ws0[cur][c_base]));
+                            uint32_t ws_ptr0 = 0u;
+                            if constexpr (CB == 8u)
+                                ws_ptr0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.s_ws0[cur][c_base]));
                             uint32_t bf_cur[2], bf_nxt[2];
-                            if constexpr (CB != 8u)
+                            if constexpr (CB == 19u)
                             {
                                 asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
                                     : "=r"(bf_cur[0]), "=r"(bf_cur[1])
                                     : "r"(b_ptr0));
                             }
+                            const uint8_t *bp_stg = (CB == 5u) ? (reinterpret_cast<const uint8_t *>(sh.s_b) + cur * (128 * kPB)) : nullptr;
+                            const int grp = (CB == 5u) ? (lane & 3) : 0;
+                            const int b_col0_sbp = (CB == 5u) ? (wn * 64 + lc) : 0;
 #pragma unroll
                             for (int nf = 0; nf < 8; ++nf)
                             {
-                                if constexpr (CB == 8u)
+                                if constexpr (CB == 8u || CB == 7u)
                                 {
                                     asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
                                         : "=r"(bf_cur[0]), "=r"(bf_cur[1])
                                         : "r"(b_ptr0 + static_cast<uint32_t>(nf * 256)));
                                 }
-                                else if (nf + 1 < 8)
+                                else if constexpr (CB == 19u)
                                 {
-                                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
-                                        : "=r"(bf_nxt[0]), "=r"(bf_nxt[1])
-                                        : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
+                                    if (nf + 1 < 8)
+                                    {
+                                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                                            : "=r"(bf_nxt[0]), "=r"(bf_nxt[1])
+                                            : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
+                                    }
+                                }
+                                else
+                                {
+                                    const uint32_t *sp = reinterpret_cast<const uint32_t *>(bp_stg + (b_col0_sbp + nf * 8) * kPB);
+                                    const uint32_t qg = sp[grp];
+                                    bf_cur[0] = qg & 0x0F0F0F0Fu;
+                                    bf_cur[1] = (qg >> 4) & 0x0F0F0F0Fu;
                                 }
                                 if constexpr (CB == 19u)
                                 {
@@ -579,11 +643,8 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 }
                                 else if constexpr (CB == 8u)
                                 {
-                                    float2 ws0, ws1;
-                                    asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];"
-                                        : "=f"(ws0.x), "=f"(ws0.y) : "r"(ws_ptr0 + static_cast<uint32_t>(nf * 32)));
-                                    asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];"
-                                        : "=f"(ws1.x), "=f"(ws1.y) : "r"(ws_ptr0 + static_cast<uint32_t>(1024 + nf * 32)));
+                                    const float2 ws0 = *reinterpret_cast<const float2 *>(&sh.s_ws0[cur][c_base + nf * 8]);
+                                    const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][c_base + nf * 8]);
                                     int32_t dlo[4] = {0, 0, 0, 0}, dhi[4] = {0, 0, 0, 0};
                                     imma128_detail::mma_m16n8k16_s8(dlo, af0[0], af0[1], bf_cur[0]);
                                     imma128_detail::mma_m16n8k16_s8(dhi, af0[2], af0[3], bf_cur[1]);
@@ -604,15 +665,11 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 }
                                 else
                                 {
-                                    int32_t d0[4] = {0, 0, 0, 0};
-                                    int32_t d1[4] = {0, 0, 0, 0};
+                                    const float2 ws0 = *reinterpret_cast<const float2 *>(&sh.s_ws0[cur][c_base + nf * 8]);
+                                    const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][c_base + nf * 8]);
+                                    int32_t d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
                                     mma_m16n8k32_s8(d0, af0, bf_cur);
                                     mma_m16n8k32_s8(d1, af1, bf_cur);
-                                    float2 ws0, ws1;
-                                    asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];"
-                                        : "=f"(ws0.x), "=f"(ws0.y) : "r"(ws_ptr0 + static_cast<uint32_t>(nf * 32)));
-                                    asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];"
-                                        : "=f"(ws1.x), "=f"(ws1.y) : "r"(ws_ptr0 + static_cast<uint32_t>(1024 + nf * 32)));
                                     acc[0][nf][0] = __fadd_rn(acc[0][nf][0], device_native_quantised_contract::accumulate(
                                         device_native_quantised_contract::singleScaleBlock(d0[0], ws0.x, sa00),
                                         __fmul_rn(__fmul_rn(sa00, ws1.x), r00_f)));
@@ -637,8 +694,13 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                     acc[1][nf][3] = __fadd_rn(acc[1][nf][3], device_native_quantised_contract::accumulate(
                                         device_native_quantised_contract::singleScaleBlock(d1[3], ws0.y, sa11),
                                         __fmul_rn(__fmul_rn(sa11, ws1.y), r11_f)));
+                                    if constexpr (CB == 7u)
+                                    {
+                                        if ((nf & 1) == 1)
+                                            asm volatile("" : "+r"(b_ptr0) : "f"(acc[1][nf - 1][3]));
+                                    }
                                 }
-                                if constexpr (CB != 8u)
+                                if constexpr (CB == 19u)
                                 {
                                     bf_cur[0] = bf_nxt[0];
                                     bf_cur[1] = bf_nxt[1];
@@ -650,17 +712,16 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                         {
                             if constexpr (CB == 7u)
                             {
-                                cp_async_wait<0>();
-                                __syncthreads();
+                                cp_async_wait<1>();
                                 commit_b(step & 1, va.cur_blk_begin + step);
-                                __syncthreads();
+                                cp_async_wait<0>();
                             }
                             else
                             {
                                 commit_b(step & 1, va.cur_blk_begin + step);
                                 cp_async_wait<0>();
-                                __syncthreads();
                             }
+                            __syncthreads();
                         }
                     }
 
@@ -931,7 +992,45 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                         }
                         else
                         {
-                            if (tid < 128)
+                            // DirectSbp 1-Barrier double-buffered packed weight cp.async for Q4_K (CB=5, 4,096 B);
+                            // Q5_K (CB=7) & Q6_K (CB=8) unpack once via 1-barrier __ldg overlap -> s_b + ldmatrix!
+                            auto *s_bp2 = reinterpret_cast<uint8_t *>(sh.s_b);
+                            if constexpr (CB == 5u)
+                            {
+                                if ((flags & 2u) != 0u)
+                                {
+                                    if (tid < 128)
+                                    {
+                                        const int kk = tid >> 6;
+                                        const int c = tid & 63;
+                                        const int blk = blk0 + kk;
+                                        const int gc = cb + c;
+                                        const bool vc = (blk < b_end) && (gc < N);
+                                        cp_async_cg_16_zfill_128(
+                                            s_bp2 + stg * 2048 + tid * 16,
+                                            vc ? (w_pay_p + (static_cast<std::size_t>(blk) * N + gc) * 16u) : w_pay_p,
+                                            vc ? 16 : 0);
+                                    }
+                                }
+                                else if (tid < 128)
+                                {
+                                    const int kk = tid >> 6;
+                                    const int c = tid & 63;
+                                    const int blk = blk0 + kk;
+                                    const int gc = cb + c;
+                                    if (blk < b_end && gc < N)
+                                    {
+                                        const uint32_t *wp = reinterpret_cast<const uint32_t *>(
+                                            w_pay_p + (static_cast<std::size_t>(blk) * N + gc) * 16u);
+                                        p0 = __ldg(wp + 0); p1 = __ldg(wp + 1); p2 = __ldg(wp + 2); p3 = __ldg(wp + 3);
+                                    }
+                                    else
+                                    {
+                                        p0 = p1 = p2 = p3 = 0u;
+                                    }
+                                }
+                            }
+                            else if (tid < 128)
                             {
                                 const int kk = tid >> 6;
                                 const int c = tid & 63;
@@ -942,15 +1041,16 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                     const uint32_t *wp = reinterpret_cast<const uint32_t *>(
                                         w_pay_p + (static_cast<std::size_t>(blk) * N + gc) * kPB);
                                     p0 = __ldg(wp + 0); p1 = __ldg(wp + 1); p2 = __ldg(wp + 2); p3 = __ldg(wp + 3);
-                                    if constexpr (CB == 7u || CB == 8u) p4 = __ldg(wp + 4);
+                                    p4 = __ldg(wp + 4);
                                     if constexpr (CB == 8u) p5 = __ldg(wp + 5);
                                 }
                                 else
                                 {
-                                    p0 = p1 = p2 = p3 = p4 = p5 = 0u;
+                                    p0 = p1 = p2 = p3 = p4 = 0u;
+                                    if constexpr (CB == 8u) p5 = 0u;
                                 }
                             }
-                            else
+                            if (tid >= 128)
                             {
                                 const int t2 = tid - 128;
                                 const int kk = t2 >> 6;
@@ -1012,40 +1112,44 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                             {
                                 const int kk = tid >> 6;
                                 const int c = tid & 63;
-                                uint32_t lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
-                                if constexpr (CB == 8u)
+                                if constexpr (CB == 5u)
                                 {
-                                    lo0 = q6k_decode_4_signed(p0 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4440u));
-                                    lo1 = q6k_decode_4_signed(p1 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4441u));
-                                    lo2 = q6k_decode_4_signed(p2 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4442u));
-                                    lo3 = q6k_decode_4_signed(p3 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4443u));
-                                    hi0 = q6k_decode_4_signed((p0 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4440u));
-                                    hi1 = q6k_decode_4_signed((p1 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4441u));
-                                    hi2 = q6k_decode_4_signed((p2 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4442u));
-                                    hi3 = q6k_decode_4_signed((p3 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4443u));
+                                    if ((flags & 2u) == 0u)
+                                    {
+                                        auto *dst = reinterpret_cast<uint4 *>(reinterpret_cast<uint8_t *>(sh.s_b) + stg * 2048 + tid * 16);
+                                        *dst = make_uint4(p0, p1, p2, p3);
+                                    }
+                                }
+                                else if constexpr (CB == 7u)
+                                {
+                                    const int sw0 = (c & 1) * 4;
+                                    const int sw1 = sw0 ^ 4;
+                                    *reinterpret_cast<uint4 *>(&sh.s_b[stg][kk][c][sw0]) = make_uint4(
+                                        (p0 & 0x0F0F0F0Fu) | ((((p4 >>  0) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        (p1 & 0x0F0F0F0Fu) | ((((p4 >>  4) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        (p2 & 0x0F0F0F0Fu) | ((((p4 >>  8) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        (p3 & 0x0F0F0F0Fu) | ((((p4 >> 12) & 0xFu) * 0x02040810u) & 0x10101010u));
+                                    *reinterpret_cast<uint4 *>(&sh.s_b[stg][kk][c][sw1]) = make_uint4(
+                                        ((p0 >> 4) & 0x0F0F0F0Fu) | ((((p4 >> 16) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        ((p1 >> 4) & 0x0F0F0F0Fu) | ((((p4 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        ((p2 >> 4) & 0x0F0F0F0Fu) | ((((p4 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u),
+                                        ((p3 >> 4) & 0x0F0F0F0Fu) | ((((p4 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u));
                                 }
                                 else
                                 {
-                                    lo0 = p0 & 0x0F0F0F0Fu; hi0 = (p0 >> 4) & 0x0F0F0F0Fu;
-                                    lo1 = p1 & 0x0F0F0F0Fu; hi1 = (p1 >> 4) & 0x0F0F0F0Fu;
-                                    lo2 = p2 & 0x0F0F0F0Fu; hi2 = (p2 >> 4) & 0x0F0F0F0Fu;
-                                    lo3 = p3 & 0x0F0F0F0Fu; hi3 = (p3 >> 4) & 0x0F0F0F0Fu;
-                                    if constexpr (CB == 7u)
-                                    {
-                                        lo0 |= (((p4 >>  0) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        lo1 |= (((p4 >>  4) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        lo2 |= (((p4 >>  8) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        lo3 |= (((p4 >> 12) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        hi0 |= (((p4 >> 16) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        hi1 |= (((p4 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        hi2 |= (((p4 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                        hi3 |= (((p4 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u;
-                                    }
+                                    const uint32_t lo0 = q6k_decode_4_signed(p0 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4440u));
+                                    const uint32_t lo1 = q6k_decode_4_signed(p1 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4441u));
+                                    const uint32_t lo2 = q6k_decode_4_signed(p2 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4442u));
+                                    const uint32_t lo3 = q6k_decode_4_signed(p3 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4443u));
+                                    const uint32_t hi0 = q6k_decode_4_signed((p0 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4440u));
+                                    const uint32_t hi1 = q6k_decode_4_signed((p1 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4441u));
+                                    const uint32_t hi2 = q6k_decode_4_signed((p2 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4442u));
+                                    const uint32_t hi3 = q6k_decode_4_signed((p3 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4443u));
+                                    const int sw0 = (c & 1) * 4;
+                                    const int sw1 = sw0 ^ 4;
+                                    *reinterpret_cast<uint4 *>(&sh.s_b[stg][kk][c][sw0]) = make_uint4(lo0, lo1, lo2, lo3);
+                                    *reinterpret_cast<uint4 *>(&sh.s_b[stg][kk][c][sw1]) = make_uint4(hi0, hi1, hi2, hi3);
                                 }
-                                const int sw0 = (c & 1) * 4;
-                                const int sw1 = sw0 ^ 4;
-                                *reinterpret_cast<uint4 *>(&sh.s_b[stg][kk][c][sw0]) = make_uint4(lo0, lo1, lo2, lo3);
-                                *reinterpret_cast<uint4 *>(&sh.s_b[stg][kk][c][sw1]) = make_uint4(hi0, hi1, hi2, hi3);
                             }
                             else
                             {
@@ -1119,7 +1223,8 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 const int wm = warp >> 1;
                                 const int wn = warp & 1;
                                 const int lc = lane >> 2;
-                                const int co0 = (lane & 3) * 2;
+                                const int grp = lane & 3;
+                                const int co0 = grp * 2;
                                 const int row_ld = wm * 16 + (lane & 15);
                                 const int swz_a = ((lane & 1) ^ (lane >> 4)) * 4;
                                 const int swz_b = ((lane & 1) ^ ((lane >> 3) & 1)) * 4;
@@ -1148,17 +1253,33 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 const uint32_t b_ptr0 = static_cast<uint32_t>(
                                     __cvta_generic_to_shared(&sh.s_b[cur][kk][wn * 32 + (lane & 7)][swz_b]));
                                 uint32_t bf_cur[2], bf_nxt[2];
-                                asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
-                                    : "=r"(bf_cur[0]), "=r"(bf_cur[1])
-                                    : "r"(b_ptr0));
+                                if constexpr (CB == 19u || CB == 8u || CB == 7u)
+                                {
+                                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                                        : "=r"(bf_cur[0]), "=r"(bf_cur[1])
+                                        : "r"(b_ptr0));
+                                }
+                                const uint8_t *bp_blk = reinterpret_cast<const uint8_t *>(sh.s_b)
+                                    + cur * (128 * kPB) + kk * (64 * kPB);
+                                const int b_col0_sbp = wn * 32 + lc;
 #pragma unroll
                                 for (int nf = 0; nf < 4; ++nf)
                                 {
-                                    if (nf + 1 < 4)
+                                    if constexpr (CB == 19u || CB == 8u || CB == 7u)
                                     {
-                                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
-                                            : "=r"(bf_nxt[0]), "=r"(bf_nxt[1])
-                                            : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
+                                        if (nf + 1 < 4)
+                                        {
+                                            asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                                                : "=r"(bf_nxt[0]), "=r"(bf_nxt[1])
+                                                : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
+                                        }
+                                    }
+                                    else
+                                    {
+                                        const uint32_t *sp = reinterpret_cast<const uint32_t *>(bp_blk + (b_col0_sbp + nf * 8) * kPB);
+                                        const uint32_t qg = sp[grp];
+                                        bf_cur[0] = qg & 0x0F0F0F0Fu;
+                                        bf_cur[1] = (qg >> 4) & 0x0F0F0F0Fu;
                                     }
                                     const int c0 = wn * 32 + nf * 8 + co0;
                                     if constexpr (CB == 19u)
@@ -1205,8 +1326,11 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                             device_native_quantised_contract::singleScaleBlock(dot[3], ws0.y, sa1),
                                             __fmul_rn(__fmul_rn(sa1, ws1.y), r1_f)));
                                     }
-                                    bf_cur[0] = bf_nxt[0];
-                                    bf_cur[1] = bf_nxt[1];
+                                    if constexpr (CB == 19u || CB == 8u || CB == 7u)
+                                    {
+                                        bf_cur[0] = bf_nxt[0];
+                                        bf_cur[1] = bf_nxt[1];
+                                    }
                                 }
                             }
                         }

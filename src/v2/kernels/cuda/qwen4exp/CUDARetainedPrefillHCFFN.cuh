@@ -185,7 +185,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             {
                 if (cb == 26u)
                 {
-                    if (sh_all.moe.args.M > 32 || sh_all.moe.args.w_blocks_per_row > 10u)
+                    if (sh_all.moe.args.M > 32 || sh_all.moe.args.w_blocks_per_row > 20u)
                         retained_prefill::persistentRoutedDownQ20FastBM64<kEp>(sh_all.moe, true);
                     else if (sh_all.moe.args.M <= 4)
                         retained_prefill::persistentRoutedDownQ20Dp4a<kEp, 4>(sh_all.moe, true);
@@ -271,11 +271,16 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 (Shard == PrefillHCFFNCodebookShard::ShardIQb) ||
                 (Shard == PrefillHCFFNCodebookShard::ShardIQd && SubMode == 1) ||
                 (Shard == PrefillHCFFNCodebookShard::ShardQ6);
+            constexpr bool kAllowSharedQ8BM64 =
+                (Shard != PrefillHCFFNCodebookShard::ShardQ6) &&
+                !(Shard == PrefillHCFFNCodebookShard::ShardIQ2 && SubMode == 1);
             const bool use_q6_fast = kAllowSharedQ6Fast && (M >= 32) &&
                 (w_gate.codebook_id == 8u) && (w_up.codebook_id == 8u) && ((w_gate.n & 31) == 0);
+            const bool use_q8_bm64 = kAllowSharedQ8BM64 && (M >= 256) &&
+                (w_gate.codebook_id == 19u) && (w_up.codebook_id == 19u);
             if (retained_prefill::localTid() == 0)
             {
-                auto &args = use_q6_fast ? sh_all.moe.args : sh_all.imma.args;
+                auto &args = (use_q6_fast || use_q8_bm64) ? sh_all.moe.args : sh_all.imma.args;
                 args.A_codes = A_codes;
                 args.A_scales = A_scales;
                 args.A_sub_sums = A_sums;
@@ -291,6 +296,15 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 args.ep_idx = nullptr;
             }
             __syncthreads();
+            if constexpr (kAllowSharedQ8BM64)
+            {
+                if (use_q8_bm64)
+                {
+                    retained_prefill::persistentSharedGateUpSwiGLUQ8BM64<
+                        Shard == PrefillHCFFNCodebookShard::ShardIQc || Shard == PrefillHCFFNCodebookShard::ShardIQ2>(sh_all.moe);
+                    return;
+                }
+            }
             if (M >= 32 && w_gate.codebook_id == 19u && w_up.codebook_id == 19u)
             {
                 retained_prefill::persistentSharedGateUpSwiGLUQ8BM32<
@@ -591,9 +605,29 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     cta_id, num_ctas);
                 grid_sync();
                 if (inv.shared_gate_inp != nullptr)
-                    retained_prefill::phasePrefillSharedGateDotOnly(
-                        live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp,
-                        reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas);
+                {
+                    // Overlap SharedGateDotOnly on idle trailing CTAs behind FP16/BF16 Router (128 active CTAs @ M=512)!
+                    const bool overlap_sg = !kCompat &&
+                        (inv.router_weights.encoding == WeightEncoding::FP16 ||
+                         inv.router_weights.encoding == WeightEncoding::BF16) &&
+                        live_rows >= 256 && live_rows <= 512 && inv.num_experts >= 32 && inv.num_experts <= 512 &&
+                        ((inv.hidden & 31) == 0) && num_ctas >= 160 &&
+                        ((reinterpret_cast<std::uintptr_t>(inv.hc_mixed_out) & 15u) == 0u) &&
+                        ((reinterpret_cast<std::uintptr_t>(inv.router_weights.floating_weights) & 15u) == 0u);
+                    if (overlap_sg)
+                    {
+                        if (cta_id >= 128)
+                            retained_prefill::phasePrefillSharedGateDotOnly(
+                                live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp,
+                                reinterpret_cast<float *>(sptr(10)), cta_id - 128, num_ctas - 128);
+                    }
+                    else
+                    {
+                        retained_prefill::phasePrefillSharedGateDotOnly(
+                            live_rows, inv.hidden, inv.hc_mixed_out, inv.shared_gate_inp,
+                            reinterpret_cast<float *>(sptr(10)), cta_id, num_ctas);
+                    }
+                }
             }
             else
             {
@@ -721,8 +755,31 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             grid_sync();
         }
 
-        // Phase 4b: Exact Softmax + Top-K + local expert histogram (fuses Router Split-K fold with 0 extra grid_sync!)
+        // Phase 4b (+ overlapped Phase 5b-1 Shared Gate+Up+SwiGLU-Q8 on specialized shards):
+        // Exact Softmax + Top-K + local expert histogram (fuses Router Split-K fold with 0 extra grid_sync!).
+        // SharedGU only reads sptr(7..9) and writes sptr(22..23), 100% disjoint from TopK/Router/Overlay!
         {
+            __shared__ volatile int s_ov[3]; // [0]=topk_ctas, [1]=free_ctas, [2]=ov_sh_gu (0 live regs across TopK!)
+            if (retained_prefill::localTid() == 0)
+            {
+                const int lr = live_rows;
+                const int nc = num_ctas;
+                const bool has_sh = !kCompat && (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
+                const bool fast_tk = (inv.num_experts <= 512 && inv.top_k <= 16);
+                const int tk_c = (!kCompat && fast_tk && (lr <= nc)) ? lr : ((lr + 7) >> 3);
+                const int fr_c = nc - tk_c;
+                const int sh_t = has_sh
+                    ? (((lr >= 256) ? ((lr + 63) >> 6) : ((lr + 31) >> 5)) * ((inv.shared_intermediate + 31) >> 5))
+                    : 0;
+                const int ov = (has_sh && fast_tk && (fr_c >= 32) && (sh_t <= fr_c)) ? 1 : 0;
+                s_ov[0] = ov ? tk_c : nc;
+                s_ov[1] = ov ? fr_c : nc;
+                s_ov[2] = ov;
+            }
+            __syncthreads();
+
+            if (s_ov[2] == 0 || cta_id < s_ov[0])
+            {
             const int tid = retained_prefill::localTid();
             const int warp = tid >> 5;
             const unsigned lane = static_cast<unsigned>(tid & 31);
@@ -734,15 +791,126 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 
             if (inv.num_experts <= 512 && inv.top_k <= 16)
             {
-                // 1-warp-per-row register TopK spread across all CTAs (0 __syncthreads(), 16 coalesced experts/lane)
                 const int n_exp = inv.num_experts;
                 const int top_k = inv.top_k;
                 const int r_sk  = s_ctx[3];
-                const int wpr   = min(8, max(1, (live_rows + num_ctas - 1) / num_ctas));
+                const int topk_ncta = s_ov[0];
                 const std::size_t split_stride = static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(n_exp);
+                if (!kCompat && live_rows <= num_ctas)
+                {
+                    // 8-warp-per-row 0-ULP CTA TopK + Split-K fold (2 experts/thread -> -14.3 us/L @ M=83 r_sk=8!)
+                    auto *s_v    = reinterpret_cast<float *>(sh.moe.raw);
+                    auto *s_wmax = reinterpret_cast<float (*)[16]>(sh.moe.raw + 2048u);
+                    auto *s_widx = reinterpret_cast<int32_t (*)[16]>(sh.moe.raw + 2240u);
+                    for (int row = cta_id; row < live_rows; row += topk_ncta)
+                    {
+                        const float *logits = (r_sk > 1)
+                            ? (inv.route_partials + static_cast<std::size_t>(row) * n_exp)
+                            : (router_logits + static_cast<std::size_t>(row) * n_exp);
+                        const int e0 = tid;
+                        const int e1 = tid + 256;
+                        float v0 = (e0 < n_exp) ? logits[e0] : -INFINITY;
+                        float v1 = (e1 < n_exp) ? logits[e1] : -INFINITY;
+                        if (r_sk > 1)
+                        {
+                            for (int ks = 1; ks < r_sk; ++ks)
+                            {
+                                const std::size_t ko = static_cast<std::size_t>(ks) * split_stride;
+                                if (e0 < n_exp) v0 += logits[ko + e0];
+                                if (e1 < n_exp) v1 += logits[ko + e1];
+                            }
+                        }
+                        float rmax = fmaxf(v0, v1);
+#pragma unroll 1
+                        for (int m = 16; m > 0; m >>= 1)
+                            rmax = fmaxf(rmax, retained_prefill::ptxShflBflyF32(rmax, m));
+                        if (lane == 0u) s_wmax[0][warp] = rmax;
+                        __syncthreads();
+                        float gmax = s_wmax[0][0];
+#pragma unroll 1
+                        for (int w = 1; w < 8; ++w) gmax = fmaxf(gmax, s_wmax[0][w]);
+                        v0 = (e0 < n_exp) ? expf(v0 - gmax) : 0.0f;
+                        v1 = (e1 < n_exp) ? expf(v1 - gmax) : 0.0f;
+                        s_v[e0] = v0;
+                        s_v[e1] = v1;
+                        __syncthreads();
+                        if (warp == 0)
+                        {
+                            float rs = 0.0f;
+#pragma unroll 1
+                            for (int i = 0; i < 16; ++i)
+                                rs += s_v[i * 32 + static_cast<int>(lane)];
+#pragma unroll 1
+                            for (int m = 16; m > 0; m >>= 1)
+                                rs += retained_prefill::ptxShflBflyF32(rs, m);
+                            if (lane == 0u)
+                                s_wmax[0][0] = (rs > 0.0f) ? (1.0f / rs) : 0.0f;
+                        }
+                        __syncthreads();
+                        const float inv_sum = s_wmax[0][0];
+                        v0 = (e0 < n_exp) ? (v0 * inv_sum) : -2.0f;
+                        v1 = (e1 < n_exp) ? (v1 * inv_sum) : -2.0f;
+                        float top_sum = 0.0f;
+#pragma unroll 1
+                        for (int k = 0; k < top_k; ++k)
+                        {
+                            float bv = -1.0f;
+                            int32_t bi = n_exp;
+                            if (v0 > bv || (v0 == bv && e0 < bi)) { bv = v0; bi = e0; }
+                            if (v1 > bv || (v1 == bv && e1 < bi)) { bv = v1; bi = e1; }
+#pragma unroll 1
+                            for (int m = 16; m > 0; m >>= 1)
+                            {
+                                const float ov = retained_prefill::ptxShflBflyF32(bv, m);
+                                const int32_t oi = static_cast<int32_t>(retained_prefill::ptxShflBfly32(static_cast<uint32_t>(bi), m));
+                                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                            }
+                            if (lane == 0u) { s_wmax[1][warp] = bv; s_widx[1][warp] = bi; }
+                            __syncthreads();
+                            float gv = s_wmax[1][0];
+                            int32_t gi = s_widx[1][0];
+#pragma unroll 1
+                            for (int w = 1; w < 8; ++w)
+                            {
+                                const float ov = s_wmax[1][w];
+                                const int32_t oi = s_widx[1][w];
+                                if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+                            }
+                            if (tid == 0) { s_wmax[2][k] = gv; s_widx[2][k] = gi; }
+                            top_sum += gv;
+                            if (gi == e0) v0 = -2.0f;
+                            else if (gi == e1) v1 = -2.0f;
+                            __syncthreads();
+                        }
+                        if (tid < top_k)
+                        {
+                            const int32_t eid = s_widx[2][tid];
+                            float w = s_wmax[2][tid];
+                            if (inv.norm_topk_prob && top_sum > 0.0f)
+                                w /= top_sum;
+                            const std::size_t flat_slot = static_cast<std::size_t>(row) * top_k + tid;
+                            inv.routing_indices_out[flat_slot] = static_cast<float>(eid);
+                            inv.routing_weights_out[flat_slot] = w;
+                            const bool is_local = (local_mask == nullptr) || (local_mask[eid] != 0u);
+                            if (is_local)
+                                atomicAdd(&expert_counts[eid], 1u);
+                            if (inv.record_prefill_demand && inv.runtime_layer != nullptr)
+                            {
+                                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[eid]), 1ULL);
+                                if (is_local)
+                                    atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[eid]), 1ULL);
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+                else
+                {
+                // 1-warp-per-row register TopK spread across active TopK CTAs (0 __syncthreads(), 16 coalesced experts/lane)
+                const int wpr   = min(8, max(1, (live_rows + topk_ncta - 1) / topk_ncta));
                 if (warp < wpr)
 #pragma unroll 1
-                for (int row = cta_id * wpr + warp; row < live_rows; row += num_ctas * wpr)
+                for (int row = cta_id * wpr + warp; row < live_rows; row += topk_ncta * wpr)
                 {
                     const float *logits = (r_sk > 1)
                         ? (inv.route_partials + static_cast<std::size_t>(row) * n_exp)
@@ -850,6 +1018,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     }
                     retained_prefill::ptxWarpSync();
                 }
+                }
             }
             else
             for (int row = cta_id; row < live_rows; row += num_ctas)
@@ -947,6 +1116,30 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 }
                 __syncthreads();
             }
+            }
+            if constexpr (!kCompat)
+            {
+                if (inv.shared_intermediate > 0 && inv.shared_output != nullptr &&
+                    (s_ov[2] == 0 || cta_id >= s_ov[0]))
+                {
+                    if (s_ov[2] == 0)
+                        __syncthreads();
+                    const std::size_t max_sw_blocks = max(
+                        static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                        static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
+                    auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
+                    detail::dispatchSharedFusedGateUpSwiGLUQ8<Shard, IQ2SubMode>(
+                        sh,
+                        reinterpret_cast<int8_t *>(sptr(7)),
+                        reinterpret_cast<float *>(sptr(8)),
+                        inv_needs_ffn_sums() ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
+                        inv.shared_gate.quantised, inv.shared_up.quantised, live_rows,
+                        (s_ov[2] != 0) ? (cta_id - s_ov[0]) : cta_id,
+                        s_ov[1],
+                        reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
+                        inv_needs_sw_sums() ? reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks) : nullptr);
+                }
+            }
         }
         // Overlap peer sparse epoch acquire (`produced == consumed`) with Phase 4b Router so
         // Phase 5b SharedDown can write directly into `lane.shared_payload` over P2P!
@@ -1043,7 +1236,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 : (kShardHasLargeQuantMoe
                     ? ((live_rows >= 32) ? 4u : 1u)
                     : (kShardHasQ20Down
-                        ? ((live_rows >= 32) ? 5u : ((live_rows >= 16) ? 2u : 1u))
+                        ? ((live_rows >= 16) ? 2u : 1u)
                         : ((live_rows >= 32) ? 2u : 1u)));
             const std::uint32_t gu_tn = kShardUseBN160
                 ? static_cast<std::uint32_t>((inv.routed_intermediate + 159) / 160)
@@ -1183,7 +1376,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                             const std::uint32_t tm_dn = (cnt + 63u) / 64u;
                             dn_w = (tm_dn * dn_tn128 + dn_grp_hot - 1u) / dn_grp_hot;
                         }
-                        else if (use_bm32_dn && (kQ20AlwaysBM64 || bkt == 0 || inv.routed_intermediate > 320))
+                        else if (use_bm32_dn && (kQ20AlwaysBM64 || bkt == 0 || inv.routed_intermediate > 640))
                         {
                             const std::uint32_t tm_dn = (cnt + 63u) / 64u;
                             dn_w = (tm_dn * dn_tn128 + dn_grp_hot - 1u) / dn_grp_hot;
@@ -1225,6 +1418,40 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 counters[1] = 0u;
                 counters[2] = 0u;
                 counters[4] = 0u;
+            }
+        }
+        if constexpr (!kCompat)
+        {
+            // Phase 5b-2: Overlap Shared Expert Down on idle CTAs (1..num_ctas-1) directly behind CTA-0 Prefix!
+            if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
+            {
+                const bool ov_sh_dn = (num_ctas >= 2);
+                if (!ov_sh_dn || cta_id >= 1)
+                {
+                    if (!ov_sh_dn)
+                        __syncthreads();
+                    float *const shared_dst =
+                        (inv.overlay != nullptr &&
+                         inv.overlay->direct_peer_shared_down != 0u &&
+                         inv.overlay->peer_route_publish != nullptr &&
+                         inv.overlay->epoch_slot != nullptr &&
+                         *inv.overlay->epoch_slot != 0u &&
+                         inv.overlay->peer_route_publish->lane.shared_payload != nullptr)
+                            ? inv.overlay->peer_route_publish->lane.shared_payload
+                            : inv.shared_output;
+                    const std::size_t max_sw_blocks = max(
+                        static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                        static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
+                    auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
+                    detail::dispatchSharedDownGemm<Shard>(
+                        sh.imma,
+                        reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
+                        reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks),
+                        inv.shared_down.quantised, live_rows,
+                        ov_sh_dn ? (cta_id - 1) : cta_id,
+                        ov_sh_dn ? (num_ctas - 1) : num_ctas,
+                        retained_prefill::DirectStoreEpilogue{shared_dst, inv.hidden});
+                }
             }
         }
         grid_sync();
@@ -1300,20 +1527,20 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             }
         }
 
-        // Phase 5b: Shared Expert FFN (Fused Gate+Up+SwiGLU-Q8 -> Down -> shared_output)
-        if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
+        // Phase 5b (GeneralCompat only; specialized shards already overlapped SharedGU w/ TopK and SharedDown w/ Prefix!)
+        if constexpr (kCompat)
         {
-            float *const shared_dst =
-                (inv.overlay != nullptr &&
-                 inv.overlay->direct_peer_shared_down != 0u &&
-                 inv.overlay->peer_route_publish != nullptr &&
-                 inv.overlay->epoch_slot != nullptr &&
-                 *inv.overlay->epoch_slot != 0u &&
-                 inv.overlay->peer_route_publish->lane.shared_payload != nullptr)
-                    ? inv.overlay->peer_route_publish->lane.shared_payload
-                    : inv.shared_output;
-            if constexpr (kCompat)
+            if (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
             {
+                float *const shared_dst =
+                    (inv.overlay != nullptr &&
+                     inv.overlay->direct_peer_shared_down != 0u &&
+                     inv.overlay->peer_route_publish != nullptr &&
+                     inv.overlay->epoch_slot != nullptr &&
+                     *inv.overlay->epoch_slot != 0u &&
+                     inv.overlay->peer_route_publish->lane.shared_payload != nullptr)
+                        ? inv.overlay->peer_route_publish->lane.shared_payload
+                        : inv.shared_output;
                 const std::size_t max_sw_blocks = max(
                     static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
                     static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
@@ -1339,37 +1566,6 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 retained_prefill::dispatchImmaGemmAll19(
                     sh.imma, swiglu_codes, swiglu_scales, swiglu_sums, inv.shared_down.quantised, live_rows,
                     cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{shared_dst, inv.hidden});
-            }
-            else
-            {
-                {
-                    const std::size_t max_sw_blocks = max(
-                        static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
-                        static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
-                    auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
-                    detail::dispatchSharedFusedGateUpSwiGLUQ8<Shard, IQ2SubMode>(
-                        sh,
-                        reinterpret_cast<int8_t *>(sptr(7)),
-                        reinterpret_cast<float *>(sptr(8)),
-                        inv_needs_ffn_sums() ? reinterpret_cast<int16_t *>(sptr(9)) : nullptr,
-                        inv.shared_gate.quantised, inv.shared_up.quantised, live_rows,
-                        cta_id, num_ctas,
-                        reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
-                        inv_needs_sw_sums() ? reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks) : nullptr);
-                }
-                grid_sync();
-                {
-                    const std::size_t max_sw_blocks = max(
-                        static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
-                        static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
-                    auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
-                    detail::dispatchSharedDownGemm<Shard>(
-                        sh.imma,
-                        reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
-                        reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks),
-                        inv.shared_down.quantised, live_rows,
-                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{shared_dst, inv.hidden});
-                }
             }
         }
         grid_sync();
@@ -1936,13 +2132,14 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 constexpr bool kQ20AlwaysBM64 =
                                     (Shard == PrefillHCFFNCodebookShard::ShardIQd) ||
                                     (Shard == PrefillHCFFNCodebookShard::ShardHomA2);
-                                const bool hot_dn = use_bm32_dn_l && (kQ20AlwaysBM64 || cnt > 32 || inv.routed_intermediate > 320);
+                                const bool hot_dn = use_bm32_dn_l && (kQ20AlwaysBM64 || cnt > 32 ||
+                                    inv.routed_intermediate > 640);
                                 const bool use_bm64_dn_l = use_bm64_lq_dn();
                                 const int dn_tn128_l = (inv.hidden + 127) / 128;
                                 const int dn_grp = (use_bm64_dn_l || hot_dn)
                                     ? ((live_rows >= 32) ? ((dn_tn128_l % 5 == 0) ? 5 : 4) : 1)
                                     : (kShardHasQ20Down
-                                        ? ((live_rows >= 32) ? 5 : ((live_rows >= 16) ? 2 : 1))
+                                        ? ((live_rows >= 16) ? 2 : 1)
                                         : ((live_rows >= 32) ? 2 : 1));
                                 const int local_tile_start = static_cast<int>(flat_tile - dn_tile_off[ae]) * dn_grp;
                                 const auto *rt_experts = inv.runtime_layer
