@@ -69,7 +69,8 @@ std::size_t retainedROCmPrefillQSAPostScratchBytes(int row_capacity, int hidden,
 hipError_t prepareROCmRetainedPrefillQSAPre(
     const PrefillQSAPreInvocation &invocation,
     int device,
-    PrefillQSAPreAdmission &admission)
+    PrefillQSAPreAdmission &admission,
+    bool reserve_coresidency)
 {
     admission = {};
     const int H = invocation.hidden;
@@ -217,16 +218,28 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
         const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
         if (active > 0 && cus > 0)
         {
+            const int reserved_cus = (reserve_coresidency && cus > 8)
+                ? 6
+                : ((reserve_coresidency && cus > 4) ? 4 : 0);
+            const int usable_cus = (cus > reserved_cus) ? (cus - reserved_cus) : 1;
             admission.invocation = bound;
             admission.function = fn;
             admission.device = device;
-            admission.grid = static_cast<unsigned>(active * cus);
+            admission.grid = static_cast<unsigned>(active * usable_cus);
             admission.general_codebooks = is_general;
         }
         else st = hipErrorInvalidConfiguration;
     }
     if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
     return st;
+}
+
+hipError_t prepareROCmRetainedPrefillQSAPre(
+    const PrefillQSAPreInvocation &invocation,
+    int device,
+    PrefillQSAPreAdmission &admission)
+{
+    return prepareROCmRetainedPrefillQSAPre(invocation, device, admission, /*reserve_coresidency=*/false);
 }
 
 hipError_t launchROCmRetainedPrefillQSAPre(
@@ -243,7 +256,8 @@ hipError_t launchROCmRetainedPrefillQSAPre(
 hipError_t prepareROCmRetainedPrefillQSAPost(
     const PrefillQSAPostInvocation &invocation,
     int device,
-    PrefillQSAPostAdmission &admission)
+    PrefillQSAPostAdmission &admission,
+    bool reserve_coresidency)
 {
     admission = {};
     if (device < 0 || invocation.row_capacity <= 1 ||
@@ -313,16 +327,28 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
         const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
         if (active > 0 && cus > 0)
         {
+            const int reserved_cus = (reserve_coresidency && cus > 8)
+                ? 6
+                : ((reserve_coresidency && cus > 4) ? 4 : 0);
+            const int usable_cus = (cus > reserved_cus) ? (cus - reserved_cus) : 1;
             admission.invocation = bound;
             admission.function = fn;
             admission.device = device;
-            admission.grid = static_cast<unsigned>(active * cus);
+            admission.grid = static_cast<unsigned>(active * usable_cus);
             admission.general_codebooks = is_general;
         }
         else st = hipErrorInvalidConfiguration;
     }
     if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
     return st;
+}
+
+hipError_t prepareROCmRetainedPrefillQSAPost(
+    const PrefillQSAPostInvocation &invocation,
+    int device,
+    PrefillQSAPostAdmission &admission)
+{
+    return prepareROCmRetainedPrefillQSAPost(invocation, device, admission, /*reserve_coresidency=*/false);
 }
 
 hipError_t launchROCmRetainedPrefillQSAPost(
@@ -344,7 +370,8 @@ std::size_t retainedROCmPrefillPLEScratchBytes(int row_capacity, int hidden) noe
 hipError_t prepareROCmRetainedPrefillPLE(
     const PrefillPLEInvocation &invocation,
     int device,
-    PrefillPLEAdmission &admission)
+    PrefillPLEAdmission &admission,
+    bool reserve_coresidency)
 {
     admission = {};
     const int H = invocation.hidden;
@@ -410,16 +437,28 @@ hipError_t prepareROCmRetainedPrefillPLE(
         const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
         if (active > 0 && cus > 0)
         {
+            const int reserved_cus = (reserve_coresidency && cus > 8)
+                ? 6
+                : ((reserve_coresidency && cus > 4) ? 4 : 0);
+            const int usable_cus = (cus > reserved_cus) ? (cus - reserved_cus) : 1;
             admission.invocation = bound;
             admission.function = fn;
             admission.device = device;
-            admission.grid = static_cast<unsigned>(active * cus);
+            admission.grid = static_cast<unsigned>(active * usable_cus);
             admission.general_codebooks = !specialized_fast;
         }
         else st = hipErrorInvalidConfiguration;
     }
     if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
     return st;
+}
+
+hipError_t prepareROCmRetainedPrefillPLE(
+    const PrefillPLEInvocation &invocation,
+    int device,
+    PrefillPLEAdmission &admission)
+{
+    return prepareROCmRetainedPrefillPLE(invocation, device, admission, /*reserve_coresidency=*/false);
 }
 
 hipError_t launchROCmRetainedPrefillPLE(

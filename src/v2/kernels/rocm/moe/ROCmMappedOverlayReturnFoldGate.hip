@@ -103,12 +103,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             {
                 const auto generation = pkt::loadSystemAcquire64(&record->published_generation);
                 accepted =
-                    record->abi_version == kMoEOverlayNativeInvocationABIVersion &&
-                    record->reserved == 0u &&
-                    record->original_slot_index == selected &&
+                    pkt::loadPeerPublished(&record->abi_version) == kMoEOverlayNativeInvocationABIVersion &&
+                    pkt::loadPeerPublished(&record->reserved) == 0u &&
+                    pkt::loadPeerPublished(&record->original_slot_index) == selected &&
                     identity.original_slot_index == selected &&
                     identity.stage_count == launch.retained_stage_count &&
-                    record->timeout_not_before_ns != 0u &&
+                    pkt::loadPeerPublished(&record->timeout_not_before_ns) != 0u &&
                     pkt::loadSystemAcquire64(&record->cancelled_generation) == 0u &&
                     moeOverlayNativeInvocationAdmissionMatches(
                         identity, generation, launch.control->channel, launch.physical_rows);
@@ -303,11 +303,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                             }
                         }
                         __syncthreads();
-                        if (s_flag == 0u)
-                            continue;
-                        const float *src = pack.hidden_rows_fp32 + static_cast<std::size_t>(s_src_row) * width;
-                        float *dst = pack.packet.hidden_rows_fp32 + static_cast<std::size_t>(cr) * width;
-                        copyDispatchHiddenRow(src, dst, width, s_use_q8 != 0u, q8_scratch, nullptr);
+                        if (s_flag != 0u)
+                        {
+                            const float *src = pack.hidden_rows_fp32 + static_cast<std::size_t>(s_src_row) * width;
+                            float *dst = pack.packet.hidden_rows_fp32 + static_cast<std::size_t>(cr) * width;
+                            copyDispatchHiddenRow(src, dst, width, s_use_q8 != 0u, q8_scratch, nullptr);
+                        }
                         __syncthreads();
                     }
                 }
@@ -339,24 +340,26 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                             }
                         }
                         __syncthreads();
-                        if (s_flag == 0u)
-                            continue;
-                        const std::size_t base = static_cast<std::size_t>(row) * width;
-                        std::size_t wire_bytes = 0u;
-                        copyDispatchHiddenRow(
-                            pack.hidden_rows_fp32 + base,
-                            pack.packet.hidden_rows_fp32 + base,
-                            width,
-                            s_use_q8 != 0u,
-                            q8_scratch,
-                            &wire_bytes);
-                        __syncthreads();
-                        if (threadIdx.x == 0u)
+                        if (s_flag != 0u)
                         {
-                            atomicAdd(
-                                reinterpret_cast<unsigned long long *>(&pack.grant->published_shared_hidden_bytes),
-                                static_cast<unsigned long long>(wire_bytes));
+                            const std::size_t base = static_cast<std::size_t>(row) * width;
+                            std::size_t wire_bytes = 0u;
+                            copyDispatchHiddenRow(
+                                pack.hidden_rows_fp32 + base,
+                                pack.packet.hidden_rows_fp32 + base,
+                                width,
+                                s_use_q8 != 0u,
+                                q8_scratch,
+                                &wire_bytes);
+                            __syncthreads();
+                            if (threadIdx.x == 0u)
+                            {
+                                atomicAdd(
+                                    reinterpret_cast<unsigned long long *>(&pack.grant->published_shared_hidden_bytes),
+                                    static_cast<unsigned long long>(wire_bytes));
+                            }
                         }
+                        __syncthreads();
                     }
                 }
             }
@@ -373,9 +376,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             }
         }
 
-        /** @brief One-kernel cooperative NonRootParticipant peer sparse route publish. */
+        /** @brief One-kernel cooperative NonRootParticipant peer sparse route (+ optional shared partial) publish. */
         __global__ __launch_bounds__(kBlockThreads) void rocmMappedOverlayPeerPublishKernel(
             MoENodeLocalRoutePublishLaunch launch,
+            const float *shared_output,
+            const std::int32_t *live_rows,
+            std::uint32_t physical_rows,
             std::uint32_t *barrier_state)
         {
             __shared__ std::uint32_t s_lane_ok;
@@ -496,6 +502,42 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                     if (threadIdx.x == 0u)
                         launch.lane.slot_epochs[slot] = slot_epoch_word;
                 }
+
+                // Optional fused peer shared-expert partial publish into root-coherent shared_payload.
+                if (shared_output != nullptr && launch.lane.shared_payload != nullptr && physical_rows > 0u)
+                {
+                    std::uint32_t eff_rows = physical_rows;
+                    if (live_rows != nullptr)
+                    {
+                        const int raw_live = *live_rows;
+                        eff_rows = raw_live <= 0
+                                       ? 0u
+                                       : (raw_live > static_cast<int>(physical_rows)
+                                              ? physical_rows
+                                              : static_cast<std::uint32_t>(raw_live));
+                    }
+                    const std::size_t width = static_cast<std::size_t>(launch.lane.d_model);
+                    for (std::uint32_t row = blockIdx.x; row < eff_rows; row += gridDim.x)
+                    {
+                        const std::size_t base = static_cast<std::size_t>(row) * width;
+                        const float *__restrict__ src = shared_output + base;
+                        float *__restrict__ dst = launch.lane.shared_payload + base;
+                        std::size_t copied = 0u;
+                        if ((width & 3u) == 0u &&
+                            (((reinterpret_cast<std::uintptr_t>(dst) |
+                               reinterpret_cast<std::uintptr_t>(src)) & (sizeof(float4) - 1u)) == 0u))
+                        {
+                            const std::size_t vecs = width >> 2u;
+                            auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst);
+                            const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(src);
+                            for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
+                                dst4[v] = src4[v];
+                            copied = vecs << 2u;
+                        }
+                        for (std::size_t c = copied + threadIdx.x; c < width; c += blockDim.x)
+                            dst[c] = src[c];
+                    }
+                }
             }
 
             __threadfence_system();
@@ -511,6 +553,89 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                     __threadfence_system();
                     nl::storeSystemRelease64(&launch.lane.control->produced_epoch, snap.produced_epoch + 1u);
                 }
+            }
+        }
+
+        /** @brief One-kernel cooperative NonRootParticipant receiver for fused mapped dense combined broadcast. */
+        __global__ __launch_bounds__(kBlockThreads) void rocmMappedOverlayPeerReceiveCombinedKernel(
+            MappedOverlayPeerReceiveCombinedInvocation inv)
+        {
+            __shared__ std::uint64_t s_produced;
+            __shared__ std::uint32_t s_ok;
+
+            if (blockIdx.x == 0u)
+            {
+                if (threadIdx.x == 0u)
+                {
+                    s_ok = 0u;
+                    s_produced = 0u;
+                    const auto *ctrl = inv.dense_pub.control;
+                    auto *self = inv.dense_pub.local_peer;
+                    if (ctrl != nullptr && self != nullptr && inv.dense_pub.payload != nullptr)
+                    {
+                        const std::uint64_t consumed = pkt::loadSystemAcquire64(&self->consumed_epoch);
+                        const std::uint64_t target = consumed + 1u;
+                        if (consumed != kMoENodeLocalRouteExchangeAbortEpoch &&
+                            target != kMoENodeLocalRouteExchangeAbortEpoch)
+                        {
+                            for (;;)
+                            {
+                                const std::uint64_t prod = pkt::loadSystemAcquire64(&ctrl->produced_epoch);
+                                if (prod == kMoENodeLocalRouteExchangeAbortEpoch ||
+                                    pkt::loadPeerPublished(&ctrl->state) ==
+                                        static_cast<std::uint32_t>(MoENodeLocalDensePublicationState::Aborted))
+                                {
+                                    break;
+                                }
+                                if (prod == target)
+                                {
+                                    s_produced = prod;
+                                    s_ok = 1u;
+                                    break;
+                                }
+                                __builtin_amdgcn_s_sleep(1u);
+                            }
+                        }
+                    }
+                }
+            }
+
+            dev::cooperativeGridSync<0u>(inv.barrier_state);
+
+            const std::uint32_t ok =
+                (inv.dense_pub.control != nullptr && inv.dense_pub.local_peer != nullptr &&
+                 pkt::loadSystemAcquire64(&inv.dense_pub.control->produced_epoch) ==
+                     pkt::loadSystemAcquire64(&inv.dense_pub.local_peer->consumed_epoch) + 1u)
+                    ? 1u
+                    : 0u;
+            if (ok != 0u)
+            {
+                int eff_rows = static_cast<int>(inv.physical_rows);
+                if (inv.live_rows != nullptr)
+                {
+                    const int raw_live = *inv.live_rows;
+                    eff_rows = raw_live < 0 ? 0
+                                            : (raw_live > static_cast<int>(inv.physical_rows)
+                                                   ? static_cast<int>(inv.physical_rows)
+                                                   : raw_live);
+                }
+                const std::size_t width = static_cast<std::size_t>(inv.d_model);
+                for (std::uint32_t row = blockIdx.x; row < inv.physical_rows; row += gridDim.x)
+                {
+                    const std::size_t base = static_cast<std::size_t>(row) * width;
+                    if (static_cast<int>(row) < eff_rows)
+                        pkt::copyPeerPublishedRow(inv.dense_pub.payload + base, inv.combined_output + base, width);
+                    else
+                        pkt::zeroLocalFP32Row(inv.combined_output + base, width);
+                }
+            }
+
+            dev::cooperativeGridSync<1u>(inv.barrier_state);
+
+            if (blockIdx.x == 0u && threadIdx.x == 0u && s_ok != 0u)
+            {
+                __threadfence_system();
+                nl::storeSystemRelease64(&inv.dense_pub.local_peer->consumed_epoch, s_produced);
             }
         }
 
@@ -615,60 +740,67 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                         {
                             if (threadIdx.x == 0u)
                             {
-                                smem.rem.begin = packet.dispatch.entry_offsets[row];
-                                smem.rem.end = packet.dispatch.entry_offsets[row + 1u];
+                                smem.rem.begin = pkt::loadPeerPublished(packet.dispatch.entry_offsets + row);
+                                smem.rem.end = pkt::loadPeerPublished(packet.dispatch.entry_offsets + row + 1u);
                                 smem.rem.row_wide = packet.returned.row_wide_flags
                                                         ? pkt::loadPeerPublished(packet.returned.row_wide_flags + row)
                                                         : 1;
                             }
                             __syncthreads();
-                            const std::int32_t count = smem.rem.end - smem.rem.begin;
-                            if (count <= 0 || smem.rem.begin < 0 ||
-                                static_cast<std::uint64_t>(smem.rem.end) > live_entries)
-                                continue;
-
-                            const std::int32_t orig0 =
-                                pkt::loadPeerPublished(packet.dispatch.original_route_slots + smem.rem.begin);
-                            if (orig0 >= 0 && static_cast<std::size_t>(orig0) < packet.returned.route_slot_capacity)
+                            const std::int32_t begin = smem.rem.begin;
+                            const std::int32_t end = smem.rem.end;
+                            const std::int32_t row_wide = smem.rem.row_wide;
+                            const std::int32_t count = end - begin;
+                            if (count > 0 && begin >= 0 &&
+                                static_cast<std::uint64_t>(end) <= live_entries)
                             {
-                                const std::size_t dest = static_cast<std::size_t>(orig0) * width;
-                                const float *slot_base = packet.returned.canonical_route_contributions_fp32 + dest;
-                                if (smem.rem.row_wide == 0)
+                                const std::int32_t orig0 =
+                                    pkt::loadPeerPublished(packet.dispatch.original_route_slots + begin);
+                                if (orig0 >= 0 && static_cast<std::size_t>(orig0) < packet.returned.route_slot_capacity)
                                 {
-                                    pkt::copyPeerPublishedFixed16ToInt32Bits(
-                                        reinterpret_cast<const std::int16_t *>(slot_base),
-                                        inv.canonical_route_contributions + dest,
-                                        width);
+                                    const std::size_t dest = static_cast<std::size_t>(orig0) * width;
+                                    const float *slot_base = packet.returned.canonical_route_contributions_fp32 + dest;
+                                    if (row_wide == 0)
+                                    {
+                                        pkt::copyPeerPublishedFixed16ToInt32Bits(
+                                            reinterpret_cast<const std::int16_t *>(slot_base),
+                                            inv.canonical_route_contributions + dest,
+                                            width);
+                                    }
+                                    else if (row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                                    {
+                                        pkt::zeroLocalFP32Row(
+                                            inv.canonical_route_contributions + dest,
+                                            width);
+                                    }
+                                    else
+                                    {
+                                        pkt::copyPeerPublishedRow(
+                                            slot_base,
+                                            inv.canonical_route_contributions + dest,
+                                            width);
+                                    }
                                 }
-                                else if (smem.rem.row_wide == kMoEOverlayRowWideFlagFoldedIntoPeer)
+                                for (std::int32_t k = 1; k < count; ++k)
                                 {
-                                    pkt::zeroLocalFP32Row(
-                                        inv.canonical_route_contributions + dest,
-                                        width);
-                                }
-                                else
-                                {
-                                    pkt::copyPeerPublishedRow(
-                                        slot_base,
-                                        inv.canonical_route_contributions + dest,
-                                        width);
+                                    if (threadIdx.x == 0u)
+                                    {
+                                        smem.rem.orig_slot =
+                                            pkt::loadPeerPublished(packet.dispatch.original_route_slots + begin + k);
+                                    }
+                                    __syncthreads();
+                                    const std::int32_t orig_k = smem.rem.orig_slot;
+                                    if (orig_k >= 0 &&
+                                        static_cast<std::size_t>(orig_k) < packet.returned.route_slot_capacity)
+                                    {
+                                        pkt::zeroLocalFP32Row(
+                                            inv.canonical_route_contributions + static_cast<std::size_t>(orig_k) * width,
+                                            width);
+                                    }
+                                    __syncthreads();
                                 }
                             }
-                            for (std::int32_t k = 1; k < count; ++k)
-                            {
-                                if (threadIdx.x == 0u)
-                                    smem.rem.orig_slot = packet.dispatch.original_route_slots[smem.rem.begin + k];
-                                __syncthreads();
-                                const std::int32_t orig_k = smem.rem.orig_slot;
-                                if (orig_k >= 0 &&
-                                    static_cast<std::size_t>(orig_k) < packet.returned.route_slot_capacity)
-                                {
-                                    pkt::zeroLocalFP32Row(
-                                        inv.canonical_route_contributions + static_cast<std::size_t>(orig_k) * width,
-                                        width);
-                                }
-                                __syncthreads();
-                            }
+                            __syncthreads();
                         }
                     }
                     else
@@ -767,7 +899,10 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                     }
                     __syncthreads();
                     if (smem.ticket.ticket_valid == 0u)
+                    {
+                        __syncthreads();
                         continue;
+                    }
 
                     for (std::size_t entry = blockIdx.x; entry < smem.ticket.live_entries; entry += gridDim.x)
                     {
@@ -1050,6 +1185,30 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 reinterpret_cast<unsigned int *>(inv.validation_status),
                                 nl::raw(MoENodeLocalRouteExchangeCode::Success),
                                 nl::raw(MoENodeLocalRouteExchangeCode::RouteAssignmentMismatch));
+                        }
+                    }
+                }
+            }
+
+            // Phase 0d: If fusing mapped dense broadcast, wait for every peer to ack previous dense epoch.
+            if (inv.fuse_mapped_dense_broadcast && blockIdx.x == 0u && threadIdx.x == 0u)
+            {
+                const auto *ctrl = inv.dense_pub.control;
+                const auto *dpeers = inv.dense_pub.peers;
+                if (ctrl != nullptr && dpeers != nullptr)
+                {
+                    const std::uint64_t produced = pkt::loadSystemAcquire64(&ctrl->produced_epoch);
+                    if (produced != kMoENodeLocalRouteExchangeAbortEpoch)
+                    {
+                        for (std::uint32_t p = 0u; p < inv.dense_pub.peer_count; ++p)
+                        {
+                            for (;;)
+                            {
+                                const std::uint64_t ack = pkt::loadSystemAcquire64(&dpeers[p].consumed_epoch);
+                                if (ack == produced || ack == kMoENodeLocalRouteExchangeAbortEpoch)
+                                    break;
+                                __builtin_amdgcn_s_sleep(1u);
+                            }
                         }
                     }
                 }
@@ -1343,12 +1502,54 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                         const float *x = inv.shared_gate_input + row_out_base;
                         const float gate = rocm::moe_shared_gate::gateValue256(
                             x, inv.shared_gate_weights, static_cast<int>(inv.d_model), smem.fold.gate_warp_sums);
-                        if ((width & 3u) == 0u)
+                        float *dense_dst = inv.fuse_mapped_dense_broadcast
+                                               ? (inv.dense_pub.payload + row_out_base)
+                                               : nullptr;
+                        if (inv.fuse_peer_shared_reduce && inv.peer_count > 0u)
+                        {
+                            for (std::size_t col = threadIdx.x; col < width; col += blockDim.x)
+                            {
+                                const std::size_t elem = row_out_base + col;
+                                const float root_s = inv.shared_output[elem];
+                                float reduced_s = 0.0f;
+                                bool added_root = false;
+                                bool added_any = false;
+                                for (std::uint32_t p = 0u; p < inv.peer_count; ++p)
+                                {
+                                    const auto &peer =
+                                        (p < kMaxCachedPeers) ? cached_peers[p] : inv.peers[p];
+                                    if (!added_root && inv.root_participant < peer.producer_participant)
+                                    {
+                                        reduced_s = added_any ? device_fp32_contract::add(reduced_s, root_s) : root_s;
+                                        added_root = true;
+                                        added_any = true;
+                                    }
+                                    const float *p_src =
+                                        (peer.mapped_shared_payload == peer.shared_payload)
+                                            ? peer.shared_payload
+                                            : peer.mapped_shared_payload;
+                                    const float ps = pkt::loadPeerPublished(p_src + elem);
+                                    reduced_s = added_any ? device_fp32_contract::add(reduced_s, ps) : ps;
+                                    added_any = true;
+                                }
+                                if (!added_root)
+                                    reduced_s = added_any ? device_fp32_contract::add(reduced_s, root_s) : root_s;
+                                const float gated = device_fp32_contract::multiply(gate, reduced_s);
+                                const float comb =
+                                    device_fp32_contract::add(inv.routed_output[elem], gated);
+                                inv.shared_output[elem] = gated;
+                                inv.combined_output[elem] = comb;
+                                if (dense_dst != nullptr)
+                                    dense_dst[col] = comb;
+                            }
+                        }
+                        else if ((width & 3u) == 0u)
                         {
                             const std::size_t d4 = width >> 2u;
                             auto *sh4 = reinterpret_cast<float4 *>(inv.shared_output + row_out_base);
                             const auto *rt4 = reinterpret_cast<const float4 *>(inv.routed_output + row_out_base);
                             auto *cb4 = reinterpret_cast<float4 *>(inv.combined_output + row_out_base);
+                            auto *dn4 = dense_dst != nullptr ? reinterpret_cast<float4 *>(dense_dst) : nullptr;
                             for (std::size_t i = threadIdx.x; i < d4; i += blockDim.x)
                             {
                                 const float4 s = sh4[i];
@@ -1358,12 +1559,15 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     device_fp32_contract::multiply(gate, s.y),
                                     device_fp32_contract::multiply(gate, s.z),
                                     device_fp32_contract::multiply(gate, s.w));
-                                sh4[i] = gated;
-                                cb4[i] = make_float4(
+                                const float4 comb = make_float4(
                                     device_fp32_contract::add(r.x, gated.x),
                                     device_fp32_contract::add(r.y, gated.y),
                                     device_fp32_contract::add(r.z, gated.z),
                                     device_fp32_contract::add(r.w, gated.w));
+                                sh4[i] = gated;
+                                cb4[i] = comb;
+                                if (dn4 != nullptr)
+                                    dn4[i] = comb;
                             }
                         }
                         else
@@ -1372,9 +1576,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                             {
                                 const float gated = device_fp32_contract::multiply(
                                     gate, inv.shared_output[row_out_base + col]);
-                                inv.shared_output[row_out_base + col] = gated;
-                                inv.combined_output[row_out_base + col] =
+                                const float comb =
                                     device_fp32_contract::add(inv.routed_output[row_out_base + col], gated);
+                                inv.shared_output[row_out_base + col] = gated;
+                                inv.combined_output[row_out_base + col] = comb;
+                                if (dense_dst != nullptr)
+                                    dense_dst[col] = comb;
                             }
                         }
                     }
@@ -1383,26 +1590,43 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             }
 
             // =================================================================
-            // Phase 2: Peer Release-Acknowledge (after all CTAs finish reading)
+            // Phase 2: Peer Release-Acknowledge + Fused Dense Broadcast Release
             // =================================================================
-            if (inv.peer_count > 0u)
+            if (inv.peer_count > 0u || inv.fuse_mapped_dense_broadcast)
             {
+                if (inv.fuse_mapped_dense_broadcast)
+                    __threadfence_system();
                 dev::cooperativeGridSync<6u>(inv.barrier_state);
                 if (blockIdx.x == 0u)
                 {
-                    const auto status = static_cast<MoENodeLocalRouteExchangeCode>(*inv.validation_status);
-                    for (std::uint32_t p = threadIdx.x; p < inv.peer_count; p += blockDim.x)
+                    if (inv.peer_count > 0u)
                     {
-                        auto lane = inv.peers[p];
-                        const std::uint64_t produced = pkt::loadSystemAcquire64(&lane.control->produced_epoch);
-                        if (status != MoENodeLocalRouteExchangeCode::Success)
+                        const auto status = static_cast<MoENodeLocalRouteExchangeCode>(*inv.validation_status);
+                        for (std::uint32_t p = threadIdx.x; p < inv.peer_count; p += blockDim.x)
                         {
-                            nl::abortLane(lane, status, produced);
+                            auto lane = inv.peers[p];
+                            const std::uint64_t produced = pkt::loadSystemAcquire64(&lane.control->produced_epoch);
+                            if (status != MoENodeLocalRouteExchangeCode::Success)
+                            {
+                                nl::abortLane(lane, status, produced);
+                            }
+                            else
+                            {
+                                __threadfence_system();
+                                nl::storeSystemRelease64(&lane.control->consumed_epoch, produced);
+                            }
                         }
-                        else
+                    }
+                    if (inv.fuse_mapped_dense_broadcast && threadIdx.x == 0u &&
+                        inv.dense_pub.control != nullptr)
+                    {
+                        const std::uint64_t produced =
+                            pkt::loadSystemAcquire64(&inv.dense_pub.control->produced_epoch);
+                        if (produced != kMoENodeLocalRouteExchangeAbortEpoch &&
+                            produced + 1u != kMoENodeLocalRouteExchangeAbortEpoch)
                         {
                             __threadfence_system();
-                            nl::storeSystemRelease64(&lane.control->consumed_epoch, produced);
+                            nl::storeSystemRelease64(&inv.dense_pub.control->produced_epoch, produced + 1u);
                         }
                     }
                 }
@@ -1421,8 +1645,13 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             {
                 throw std::runtime_error("ROCmMappedOverlayReturnFoldGate occupancy query failed");
             }
-            const unsigned max_resident =
-                static_cast<unsigned>(hw.compute_units) * static_cast<unsigned>(max_active_per_cu);
+            // Reserve CUs for concurrent co-residency (Dynamic controller/telemetry streams & RCCL),
+            // matching `NativeCoResidencyReservation::reserveProcessors(6u)` across all persistent
+            // ROCm TieredOverlay megakernels so full-CU cooperative launches cannot deadlock background streams.
+            const unsigned cus = static_cast<unsigned>(hw.compute_units);
+            const unsigned reserved_cus = (cus > 8u) ? 6u : ((cus > 4u) ? 4u : 0u);
+            const unsigned usable_cus = std::max(1u, cus - reserved_cus);
+            const unsigned max_resident = usable_cus * static_cast<unsigned>(max_active_per_cu);
             if (max_resident == 0u)
                 throw std::runtime_error("ROCmMappedOverlayReturnFoldGate zero resident grid");
             return std::max(1u, std::min(max_resident, std::max(1u, desired_blocks)));
@@ -1465,7 +1694,16 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
               invocation.cohort_route_capacity < invocation.physical_rows * invocation.top_k)) ||
             (invocation.fuse_shared_expert_gate &&
              (!invocation.shared_gate_input || !invocation.shared_gate_weights ||
-              !invocation.shared_output || !invocation.combined_output)))
+              !invocation.shared_output || !invocation.combined_output)) ||
+            (invocation.fuse_peer_shared_reduce &&
+             (!invocation.fuse_shared_expert_gate || invocation.peer_count == 0u)) ||
+            (invocation.fuse_mapped_dense_broadcast &&
+             (!invocation.fuse_shared_expert_gate || !invocation.dense_pub.control ||
+              !invocation.dense_pub.peers || !invocation.dense_pub.payload ||
+              invocation.dense_pub.peer_count == 0u ||
+              invocation.dense_pub.element_capacity <
+                  static_cast<std::uint64_t>(invocation.physical_rows) *
+                      static_cast<std::uint64_t>(invocation.d_model))))
         {
             throw std::invalid_argument("ROCmMappedOverlayReturnFoldGate invalid invocation contract");
         }
@@ -1520,21 +1758,32 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         DeviceId device,
         const MoENodeLocalRoutePublishLaunch &launch,
         std::uint32_t *barrier_state,
-        std::uint64_t workspace_generation)
+        std::uint64_t workspace_generation,
+        const float *shared_output,
+        const std::int32_t *live_rows,
+        std::uint32_t physical_rows)
     {
         if (!device.is_rocm() || workspace_generation == 0u || isGraphCaptureActive() ||
-            !launch.valid() || !barrier_state)
+            !launch.valid() || !barrier_state ||
+            (shared_output != nullptr && (physical_rows == 0u || !launch.lane.shared_payload)))
         {
             throw std::invalid_argument("ROCmMappedOverlayPeerPublish invalid contract");
         }
         const void *fn = reinterpret_cast<const void *>(rocmMappedOverlayPeerPublishKernel);
         checkKernelZeroSpills(device.ordinal, fn, "ROCmMappedOverlayPeerPublish");
-        const unsigned desired = std::max(1u, std::min(256u, launch.live_route_slots));
+        const unsigned desired = std::max({
+            1u,
+            std::min(256u, launch.live_route_slots),
+            shared_output != nullptr ? std::min(256u, physical_rows) : 1u,
+        });
         const unsigned grid = resolveCooperativeGrid(device.ordinal, fn, desired);
         return MappedOverlayPeerPublishAdmission{
             .device = device,
             .generation = workspace_generation,
             .launch = launch,
+            .shared_output = shared_output,
+            .live_rows = live_rows,
+            .physical_rows = physical_rows,
             .barrier_state = barrier_state,
             .grid_blocks = grid,
             .block_threads = kBlockThreads,
@@ -1555,8 +1804,11 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         if (hipSetDevice(admission.device.ordinal) != hipSuccess)
             throw std::runtime_error("ROCmMappedOverlayPeerPublish hipSetDevice failed");
         MoENodeLocalRoutePublishLaunch l = admission.launch;
+        const float *sh = admission.shared_output;
+        const std::int32_t *lr = admission.live_rows;
+        std::uint32_t pr = admission.physical_rows;
         std::uint32_t *b = admission.barrier_state;
-        void *args[] = {&l, &b};
+        void *args[] = {&l, &sh, &lr, &pr, &b};
         const hipError_t st = hipLaunchCooperativeKernel(
             reinterpret_cast<const void *>(rocmMappedOverlayPeerPublishKernel),
             dim3(admission.grid_blocks),
@@ -1568,6 +1820,64 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         {
             throw std::runtime_error(
                 "ROCmMappedOverlayPeerPublish launch failed: " + std::string(hipGetErrorString(st)));
+        }
+    }
+
+    MappedOverlayPeerReceiveCombinedAdmission prepareROCmMappedOverlayPeerReceiveCombined(
+        DeviceId device,
+        const MappedOverlayPeerReceiveCombinedInvocation &invocation,
+        std::uint64_t workspace_generation)
+    {
+        if (!device.is_rocm() || workspace_generation == 0u || isGraphCaptureActive() ||
+            invocation.physical_rows == 0u || invocation.d_model == 0u ||
+            !invocation.combined_output || !invocation.barrier_state ||
+            !invocation.dense_pub.control || !invocation.dense_pub.local_peer ||
+            !invocation.dense_pub.payload ||
+            invocation.dense_pub.element_capacity <
+                static_cast<std::uint64_t>(invocation.physical_rows) *
+                    static_cast<std::uint64_t>(invocation.d_model))
+        {
+            throw std::invalid_argument("ROCmMappedOverlayPeerReceiveCombined invalid contract");
+        }
+        const void *fn = reinterpret_cast<const void *>(rocmMappedOverlayPeerReceiveCombinedKernel);
+        checkKernelZeroSpills(device.ordinal, fn, "ROCmMappedOverlayPeerReceiveCombined");
+        const unsigned desired = std::max(1u, std::min(256u, invocation.physical_rows));
+        const unsigned grid = resolveCooperativeGrid(device.ordinal, fn, desired);
+        return MappedOverlayPeerReceiveCombinedAdmission{
+            .device = device,
+            .generation = workspace_generation,
+            .invocation = invocation,
+            .grid_blocks = grid,
+            .block_threads = kBlockThreads,
+        };
+    }
+
+    void launchROCmMappedOverlayPeerReceiveCombined(
+        const MappedOverlayPeerReceiveCombinedAdmission &admission,
+        void *stream,
+        std::uint64_t workspace_generation)
+    {
+        if (!admission.device.is_rocm() || admission.grid_blocks == 0u ||
+            admission.generation != workspace_generation ||
+            reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+        {
+            throw std::invalid_argument("ROCmMappedOverlayPeerReceiveCombined invalid launch context");
+        }
+        if (hipSetDevice(admission.device.ordinal) != hipSuccess)
+            throw std::runtime_error("ROCmMappedOverlayPeerReceiveCombined hipSetDevice failed");
+        MappedOverlayPeerReceiveCombinedInvocation inv = admission.invocation;
+        void *args[] = {&inv};
+        const hipError_t st = hipLaunchCooperativeKernel(
+            reinterpret_cast<const void *>(rocmMappedOverlayPeerReceiveCombinedKernel),
+            dim3(admission.grid_blocks),
+            dim3(admission.block_threads),
+            args,
+            0u,
+            reinterpret_cast<hipStream_t>(stream));
+        if (st != hipSuccess)
+        {
+            throw std::runtime_error(
+                "ROCmMappedOverlayPeerReceiveCombined launch failed: " + std::string(hipGetErrorString(st)));
         }
     }
 

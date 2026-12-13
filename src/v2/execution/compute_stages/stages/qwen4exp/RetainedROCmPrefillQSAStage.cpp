@@ -37,6 +37,15 @@
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "kernels/IKVCache.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
+namespace llaminar2::rocm::retained_prefill_qsa
+{
+    hipError_t prepareROCmRetainedPrefillQSAPre(
+        const PrefillQSAPreInvocation &invocation, int device, PrefillQSAPreAdmission &admission, bool reserve_coresidency);
+    hipError_t prepareROCmRetainedPrefillQSAPost(
+        const PrefillQSAPostInvocation &invocation, int device, PrefillQSAPostAdmission &admission, bool reserve_coresidency);
+    hipError_t prepareROCmRetainedPrefillPLE(
+        const PrefillPLEInvocation &invocation, int device, PrefillPLEAdmission &admission, bool reserve_coresidency);
+}
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
@@ -225,6 +234,7 @@ namespace
         bool direct_fp16_kv_only = false;
         bool prepool_qsa_keys = false;
         bool terminal_row_only = false;
+        bool reserve_coresidency = false;
     };
 
     class RetainedROCmPrefillQSAPreStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
@@ -626,7 +636,7 @@ namespace
             inv.scratch_bytes = scratch_bytes;
 
             native::PrefillQSAPreAdmission adm{};
-            const hipError_t st = native::prepareROCmRetainedPrefillQSAPre(inv, device().ordinal, adm);
+            const hipError_t st = native::prepareROCmRetainedPrefillQSAPre(inv, device().ordinal, adm, decl_.reserve_coresidency);
             if (st != hipSuccess)
                 throw std::runtime_error("RetainedROCmPrefillQSAPre admission failed: " + std::string(hipGetErrorString(st)));
             admission_ = adm;
@@ -744,6 +754,7 @@ namespace
         AttentionOutputGateStage::Params gate;
         GEMMStage::Params wo;
         bool terminal_row_only = false;
+        bool reserve_coresidency = false;
     };
 
     class RetainedROCmPrefillQSAPostStage final : public IComputeStage, public IWorkspaceConsumer
@@ -864,7 +875,7 @@ namespace
             inv.scratch_bytes = scratch_bytes;
 
             native::PrefillQSAPostAdmission adm{};
-            const hipError_t st = native::prepareROCmRetainedPrefillQSAPost(inv, device().ordinal, adm);
+            const hipError_t st = native::prepareROCmRetainedPrefillQSAPost(inv, device().ordinal, adm, decl_.reserve_coresidency);
             if (st != hipSuccess)
                 throw std::runtime_error("RetainedROCmPrefillQSAPost admission failed: " + std::string(hipGetErrorString(st)));
             admission_ = adm;
@@ -968,6 +979,7 @@ namespace
         Qwen4ExpPrimitiveStage::PLEGate gate;
         Qwen4ExpPrimitiveStage::BranchRMSNorm conv_norm;
         Qwen4ExpPrimitiveStage::PLEConv conv;
+        bool reserve_coresidency = false;
     };
 
     class RetainedROCmPrefillPLEStage final : public IComputeStage, public IWorkspaceConsumer
@@ -1170,7 +1182,7 @@ namespace
             inv.scratch_bytes = scratch_bytes;
 
             native::PrefillPLEAdmission adm{};
-            const hipError_t st = native::prepareROCmRetainedPrefillPLE(inv, device().ordinal, adm);
+            const hipError_t st = native::prepareROCmRetainedPrefillPLE(inv, device().ordinal, adm, decl_.reserve_coresidency);
             if (st != hipSuccess)
                 throw std::runtime_error("RetainedROCmPrefillPLE admission failed: " + std::string(hipGetErrorString(st)));
             admission_ = adm;
@@ -1277,7 +1289,8 @@ bool lowerRetainedROCmPrefillQSA(
     const std::string &layerPrefix,
     const std::string &previousInputBoundary,
     bool terminalRowOnly,
-    bool *terminalRowOnlyApplied)
+    bool *terminalRowOnlyApplied,
+    bool reserveCoresidency)
 {
     if (terminalRowOnlyApplied) *terminalRowOnlyApplied = false;
     using Primitive = Qwen4ExpPrimitiveStage;
@@ -1687,6 +1700,7 @@ bool lowerRetainedROCmPrefillQSA(
         .direct_fp16_kv_only = direct_fp16_kv_only,
         .prepool_qsa_keys = prepool_qsa_keys,
         .terminal_row_only = use_terminal_row_only,
+        .reserve_coresidency = reserveCoresidency,
     };
 
     const auto post_live_rows_input = pre_decl.hc_rows.liveRows;
@@ -1747,6 +1761,7 @@ bool lowerRetainedROCmPrefillQSA(
             .gate = gp,
             .wo = wp,
             .terminal_row_only = use_terminal_row_only,
+            .reserve_coresidency = reserveCoresidency,
         };
         GraphComposer composer(graph);
         GraphNodeRef post_terminal = composer.ref(wo_name);
@@ -1786,7 +1801,8 @@ bool lowerRetainedROCmPrefillQSA(
 
 bool lowerRetainedROCmPrefillPLE(
     ComputeGraph &graph,
-    const std::string &plePrefix)
+    const std::string &plePrefix,
+    bool reserveCoresidency)
 {
     using Primitive = Qwen4ExpPrimitiveStage;
     const std::string hash_name = plePrefix + "hash";
@@ -1867,6 +1883,7 @@ bool lowerRetainedROCmPrefillPLE(
         .gate = *gate_op,
         .conv_norm = *cn_op,
         .conv = *conv_op,
+        .reserve_coresidency = reserveCoresidency,
     };
 
     GraphComposer composer(graph);
@@ -1899,12 +1916,12 @@ bool lowerRetainedROCmPrefillPLE(
 #else
 namespace llaminar2
 {
-bool lowerRetainedROCmPrefillQSA(ComputeGraph &, const std::string &, const std::string &, bool, bool *applied)
+bool lowerRetainedROCmPrefillQSA(ComputeGraph &, const std::string &, const std::string &, bool, bool *applied, bool)
 {
     if (applied) *applied = false;
     return false;
 }
-bool lowerRetainedROCmPrefillPLE(ComputeGraph &, const std::string &)
+bool lowerRetainedROCmPrefillPLE(ComputeGraph &, const std::string &, bool)
 {
     return false;
 }

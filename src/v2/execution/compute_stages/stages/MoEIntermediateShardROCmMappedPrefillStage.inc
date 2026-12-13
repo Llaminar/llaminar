@@ -72,16 +72,11 @@ struct ROCmMappedDispatchBatchRunner
         if (lanes.empty())
             return false;
 
-        auto barrier_slot = workspace->acquirePersistentSlot(
-            MoEWorkspaceBuffers::NATIVE_LAYOUT_BARRIER,
-            MoEWorkspaceBuffers::kGroupedDescriptorTableSlots);
-        if (!barrier_slot)
-            return false;
         constexpr std::size_t kBarrierBytes = rocm_rfg::kBarrierStateBytes;
         auto *barrier_base = static_cast<std::uint32_t *>(workspace->getPersistentSlotBuffer(
             MoEWorkspaceBuffers::NATIVE_LAYOUT_BARRIER,
             MoEWorkspaceBuffers::kGroupedDescriptorTableSlots,
-            barrier_slot->slot(), kBarrierBytes));
+            MoEWorkspaceBuffers::kGroupedDescriptorTableSlots - 2, kBarrierBytes));
         if (!barrier_base)
             return false;
         const auto barrier_offset = reinterpret_cast<const std::byte *>(barrier_base) -
@@ -98,6 +93,20 @@ struct ROCmMappedDispatchBatchRunner
         std::vector<rocm_rfg::MappedOverlayDispatchBatchLane> batch_lanes;
         batch_lanes.reserve(lanes.size());
         std::vector<MoEOverlayOriginalNativeBeginLaunch> stage0_begins;
+
+        const bool single_row_shared_hidden =
+            tx.physicalRows() == 1 && lanes.size() > 1u && lanes.size() <= 32u &&
+            lanes.front().shared_dispatch_hidden_rows_fp32 != nullptr &&
+            lanes.front().shared_dispatch_controls_device != nullptr &&
+            moeOverlayWirePolicyUsesSharedSingleRowHidden(rocmMappedLanePrefillWirePolicy(lanes.front())) &&
+            std::all_of(lanes.begin(), lanes.end(), [&](const auto &lane) {
+                return lane.shared_dispatch_hidden_rows_fp32 ==
+                           lanes.front().shared_dispatch_hidden_rows_fp32 &&
+                       lane.shared_dispatch_controls_device != nullptr &&
+                       lane.shared_dispatch_consumer_count == lanes.size() &&
+                       rocmMappedLanePrefillWirePolicy(lane) ==
+                           rocmMappedLanePrefillWirePolicy(lanes.front());
+            });
 
         for (std::size_t lane_idx = 0u; lane_idx < lanes.size(); ++lane_idx)
         {
@@ -146,7 +155,21 @@ struct ROCmMappedDispatchBatchRunner
             if (lane_idx < params.joint_route_targets.size())
                 joint = params.joint_route_targets[lane_idx];
 
-            const bool shared_group = tx.lanePublishesSharedDispatchPayload(lane_idx);
+            auto pkt_view = payload.packet;
+            auto hidden_layout = payload.selection.layout;
+            bool shared_group = tx.lanePublishesSharedDispatchPayload(lane_idx);
+            std::uint32_t shared_target_count =
+                shared_group ? static_cast<std::uint32_t>(tx.sharedDispatchPayloadLaneCount(lane_idx)) : 0u;
+            if (!payload.selection.usesSharedPhysicalRows() && single_row_shared_hidden)
+            {
+                // Paired GPU followers (`CUDA:0..1`) read `shared_dispatch_hidden_rows_fp32` on M=1
+                // whenever `moeOverlayWirePolicyUsesSharedSingleRowHidden` is active; write it ONCE
+                // via lane 0 matching `RetainedCUDAMappedGroupedVerifierHCFFNStage`.
+                pkt_view.hidden_rows_fp32 = lane.shared_dispatch_hidden_rows_fp32;
+                hidden_layout = MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows;
+                shared_group = (lane_idx == 0u);
+                shared_target_count = shared_group ? lane.shared_dispatch_consumer_count : 0u;
+            }
             MoEOverlayActivationDispatchPackLaunch pack{
                 .hidden_rows_fp32 = static_cast<const float *>(params.hidden->gpu_data_ptr()),
                 .route_expert_ids_fp32 = static_cast<const float *>(params.routing_indices->gpu_data_ptr()),
@@ -154,8 +177,8 @@ struct ROCmMappedDispatchBatchRunner
                 .placement = params.placement,
                 .joint_route_target = joint,
                 .active_row_count_device = params.active_row_count_device,
-                .packet = payload.packet,
-                .hidden_payload_layout = payload.selection.layout,
+                .packet = pkt_view,
+                .hidden_payload_layout = hidden_layout,
                 .control = lane.control_device,
                 .grant = lane.grant_device,
                 .target_participant_id = lane.target_participant_id,
@@ -165,8 +188,7 @@ struct ROCmMappedDispatchBatchRunner
                 .stage_ordinal = tx.stageOrdinal(),
                 .model_layer_index = tx.modelLayerIndex(),
                 .shared_row_controls = shared_group ? lane.shared_dispatch_controls_device : nullptr,
-                .shared_row_target_count =
-                    shared_group ? static_cast<std::uint32_t>(tx.sharedDispatchPayloadLaneCount(lane_idx)) : 0u,
+                .shared_row_target_count = shared_target_count,
                 .shared_row_writer = shared_group,
                 .prefill_wire_policy = rocmMappedLanePrefillWirePolicy(lane),
             };
@@ -203,7 +225,7 @@ struct ROCmMappedDispatchBatchRunner
             barrier_base,
             workspace->id());
 
-        barrier_slot_ = std::move(barrier_slot);
+        barrier_slot_.reset();
         barrier_lease_ = std::move(barrier_lease);
         admission_.emplace(std::move(adm));
         return true;

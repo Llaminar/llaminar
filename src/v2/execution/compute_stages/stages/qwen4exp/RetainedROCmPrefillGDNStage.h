@@ -27,5 +27,6 @@ namespace llaminar2
     bool lowerRetainedROCmPrefillGDN(
         ComputeGraph &graph,
         const std::string &gdnProjectionName,
-        const std::string &previousInputBoundary);
+        const std::string &previousInputBoundary,
+        bool reserveCoresidency = false);
 } // namespace llaminar2

@@ -91,7 +91,7 @@ namespace llaminar2::rocm::mapped_overlay_device
                     break;
                 __builtin_amdgcn_s_sleep(1);
             }
-            __asm__ volatile("buffer_wbinvl1_vol" ::: "memory");
+            __asm__ volatile("buffer_wbinvl1_vol\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
         }
         __asm__ volatile("s_barrier" ::: "memory");
 #else

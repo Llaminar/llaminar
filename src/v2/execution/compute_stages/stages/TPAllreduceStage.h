@@ -481,7 +481,9 @@ namespace llaminar2
         bool requiresAllreduce() const override { return true; }
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
         {
-            return (params_.direct_p2p_overlapped_exchange != nullptr && device().is_gpu())
+            return ((params_.direct_p2p_overlapped_exchange != nullptr ||
+                     params_.mapped_dense_publication_exchange != nullptr) &&
+                    device().is_gpu())
                        ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                        : CollectiveGraphCaptureAuthority::RuntimeBackend;
         }

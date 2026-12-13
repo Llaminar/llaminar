@@ -72,7 +72,8 @@ std::size_t retainedROCmPrefillGDNScratchBytes(
 hipError_t prepareROCmRetainedPrefillGDN(
     const PrefillGDNInvocation &invocation,
     int device,
-    PrefillGDNAdmission &admission)
+    PrefillGDNAdmission &admission,
+    bool reserve_coresidency)
 {
     if (device < 0 || invocation.row_capacity <= 1 ||
         invocation.hidden <= 0 || (invocation.hidden % 64) != 0 ||
@@ -218,12 +219,24 @@ hipError_t prepareROCmRetainedPrefillGDN(
             return hipErrorInvalidValue;
     }
 
+    const int reserved_cus = (reserve_coresidency && cu_count > 8)
+        ? 6
+        : ((reserve_coresidency && cu_count > 4) ? 4 : 0);
+    const int usable_cus = (cu_count > reserved_cus) ? (cu_count - reserved_cus) : 1;
     admission.invocation = bound;
     admission.function = fn;
     admission.device = device;
-    admission.grid = static_cast<unsigned>(cu_count * blocks_per_cu);
+    admission.grid = static_cast<unsigned>(usable_cus * blocks_per_cu);
     admission.general_codebooks = is_general;
     return hipSuccess;
+}
+
+hipError_t prepareROCmRetainedPrefillGDN(
+    const PrefillGDNInvocation &invocation,
+    int device,
+    PrefillGDNAdmission &admission)
+{
+    return prepareROCmRetainedPrefillGDN(invocation, device, admission, /*reserve_coresidency=*/false);
 }
 
 hipError_t launchROCmRetainedPrefillGDN(

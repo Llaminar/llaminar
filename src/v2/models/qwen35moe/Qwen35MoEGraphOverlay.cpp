@@ -5110,10 +5110,21 @@ namespace llaminar2
                           fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
                          fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16 &&
                          !ctx.mapped_intermediate_shards);
+                    const bool rocm_mapped_shared_phase_ok =
+                        ((fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
+                          (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                           fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
+                          fwd_in.seq_len > 1) ||
+                         (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
+                          (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                           fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
+                           fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
+                          fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16)) &&
+                        !ctx.mapped_intermediate_shards;
                     const bool can_fuse_cuda_mapped_shared =
                         config_.flash_next &&
-                        device.is_cuda() &&
-                        cuda_mapped_shared_phase_ok &&
+                        ((device.is_cuda() && cuda_mapped_shared_phase_ok) ||
+                         (device.is_rocm() && rocm_mapped_shared_phase_ok)) &&
                         fwd_in.batch_size == 1 &&
                         node_local_route_transport ==
                             MoEOverlayNodeLocalRouteTransport::MappedSparse &&
@@ -5442,7 +5453,12 @@ namespace llaminar2
                         buffers.idFor(BufferId::ATTN_PROJ);
                     if (shouldUseMoEOverlayMappedDensePublication(
                             node_local_route_transport,
-                            broadcast_params.count * sizeof(float)))
+                            broadcast_params.count * sizeof(float)) ||
+                        (fused_shared_into_node_local_route_exchange &&
+                         device.is_rocm() &&
+                         !requiresHeterogeneousTicketSegmentation(
+                             graph.nativeCaptureEnvelope()) &&
+                         config_.moe.node_local_route_exchange != nullptr))
                     {
                         broadcast_params
                             .mapped_dense_publication_exchange =

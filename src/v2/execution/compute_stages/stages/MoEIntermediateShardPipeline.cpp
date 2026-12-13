@@ -2459,13 +2459,22 @@ bool lowerROCmMappedContinuationRegion1Impl(
                 m32 |= bit;
                 m64 |= (std::uint64_t{1} << qd.codebook_id);
             }
-            return m32 != 0u;
+            return true;
         };
         std::uint32_t gu32 = 0u, dn32 = 0u;
         if (!scanMask(ep.prepared_gate_gemm, routed_gu_mask64, gu32) ||
             !scanMask(ep.prepared_up_gemm, routed_gu_mask64, gu32) ||
             !scanMask(ep.prepared_down_gemm, routed_dn_mask64, dn32))
             return false;
+        if (gu32 == 0u || dn32 == 0u)
+        {
+            // Dynamic residency can initialize a participant with zero initially resident experts;
+            // advertise the complete codebook mask so the dynamic general entry covers all arrivals.
+            gu32 = ~std::uint32_t{0};
+            dn32 = ~std::uint32_t{0};
+            routed_gu_mask64 = ~std::uint64_t{0};
+            routed_dn_mask64 = ~std::uint64_t{0};
+        }
         gv_exec_masks.routed_gate = gu32;
         gv_exec_masks.routed_down = dn32;
         base_signature = expert_stage->graphCaptureVariantSignature();
@@ -2477,11 +2486,15 @@ bool lowerROCmMappedContinuationRegion1Impl(
         return false;
 
     // Authenticate HC prefix subgraph.
+    // Grouped verifier and M=1 decode both accept DecodeEquivalentVerifier (which also admits Ordinary M=1),
+    // matching RetainedCUDAMappedGroupedVerifierHCFFNStage.
     Qwen4ExpFullNativeHCRegion region;
     try
     {
         region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
-            graph, previous_write_node, read_node->name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion);
+            graph, previous_write_node, read_node->name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion,
+            prefill ? Qwen4ExpProjectionArithmetic::Ordinary
+                    : Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier);
     }
     catch (...)
     {
@@ -2776,12 +2789,24 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         return false;
 
     const auto &rp = reduce_stage->params();
+    auto waveAbsorbable = [](const ComputeNode *n) -> bool {
+        if (!n || n->heterogeneous_ticket_unit_contract) return false;
+        if (!n->graph_capture_wave) return true;
+        return n->graph_capture_wave->participation == GraphCaptureWaveParticipation::Active;
+    };
+    const auto capture_policy = requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope())
+        ? LocalRegionCapturePolicy::HeterogeneousTicketLocal
+        : (requiresSingleNativeExecutable(graph.nativeCaptureEnvelope())
+               ? LocalRegionCapturePolicy::WaveAnnotatedLocal
+               : LocalRegionCapturePolicy::Unannotated);
 
-    // Case 1: NonRootParticipant peer sparse publish (3 kernels/layer -> 1 kernel/layer).
+    // Case 1: NonRootParticipant peer sparse publish (3 kernels/layer -> 1 kernel/layer),
+    // plus optional mapped dense combined broadcast receiver ({SharedExpertGate, combined_broadcast} -> 1 kernel).
     if (rp.reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant)
     {
         if (!rp.node_local_route_exchange || !rp.canonical_route_contributions)
             return false;
+        const DeviceId peer_dev = reduce_node->device;
         try
         {
             reduce_node->stage = std::make_unique<ROCmMappedOverlayPeerPublishStage>(rp, ordered_reduce_name);
@@ -2790,9 +2815,61 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         {
             return false;
         }
+        // Also collapse {shared_expert_gate (NonRootObserver), moe_overlay_combined_broadcast (mapped dense)} -> 1 kernel.
+        const std::string bcast_name = layer_prefix + "moe_overlay_combined_broadcast";
+        const std::string gate_name = layer_prefix + "shared_expert_gate";
+        const auto *b_node = graph.getNode(bcast_name);
+        const auto *g_node = graph.getNode(gate_name);
+        const auto *b_stage = b_node ? dynamic_cast<const TPLocalRootedCollectiveStage *>(b_node->stage.get()) : nullptr;
+        const auto *g_stage = g_node ? dynamic_cast<const SharedExpertGateStage *>(g_node->stage.get()) : nullptr;
+        if (b_node && b_node->device == peer_dev && waveAbsorbable(b_node) &&
+            b_stage && g_node && g_node->device == peer_dev && waveAbsorbable(g_node) &&
+            g_stage && depends(*b_node, gate_name))
+        {
+            const auto &bp = b_stage->params();
+            const auto &gp = g_stage->declaration();
+            if (bp.mapped_dense_publication_exchange != nullptr &&
+                bp.mapped_dense_publication_exchange == rp.node_local_route_exchange &&
+                bp.sideband_workspace_bindings.empty() &&
+                bp.operation == TPLocalRootedCollectiveOperation::Broadcast &&
+                bp.participant_device_index != bp.root_device_index &&
+                bp.dtype == CollectiveDataType::FLOAT32 &&
+                bp.tensor != nullptr && bp.tensor->native_type() == TensorType::FP32 &&
+                bp.tensor_buffer_id.has_value() &&
+                gp.execution_role == SharedExpertGateStage::ExecutionRole::NonRootObserver &&
+                gp.seq_len > 0 && gp.d_model > 0 &&
+                static_cast<std::size_t>(gp.seq_len) * static_cast<std::size_t>(gp.d_model) == bp.count)
+            {
+                ROCmMappedOverlayPeerReceiveCombinedDeclaration pdecl{
+                    .device = peer_dev,
+                    .row_capacity = gp.seq_len,
+                    .d_model = gp.d_model,
+                    .live_rows = gp.active_row_count_device,
+                    .combined_output = bp.tensor,
+                    .combined_output_buffer_id = *bp.tensor_buffer_id,
+                    .exchange = bp.mapped_dense_publication_exchange,
+                    .terminal_name = bcast_name,
+                };
+                try
+                {
+                    GraphComposer composer(graph);
+                    (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                        .members = {composer.ref(gate_name), composer.ref(bcast_name)},
+                        .terminal = composer.ref(bcast_name),
+                        .replacement = std::make_unique<ROCmMappedOverlayPeerReceiveCombinedStage>(std::move(pdecl)),
+                        .capture_policy = capture_policy,
+                    });
+                }
+                catch (const std::exception &e)
+                {
+                    LOG_DEBUG("[lowerROCmMappedOverlayReturnFoldGate] peer receive lower failed on "
+                              << peer_dev.toString() << " (" << bcast_name << "): " << e.what());
+                }
+            }
+        }
         PerfStatsCollector::addCounter("forward_graph",
             "qfn_rocm_mapped_overlay_peer_publish_lowered", 1.0,
-            "setup", reduce_node->device.toString(),
+            "setup", peer_dev.toString(),
             {{"node", ordered_reduce_name}});
         return true;
     }
@@ -2806,11 +2883,6 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
     }
 
     const DeviceId dev = reduce_node->device;
-    auto waveAbsorbable = [](const ComputeNode *n) -> bool {
-        if (!n || n->heterogeneous_ticket_unit_contract) return false;
-        if (!n->graph_capture_wave) return true;
-        return n->graph_capture_wave->participation == GraphCaptureWaveParticipation::Active;
-    };
     if (!waveAbsorbable(reduce_node))
         return false;
 
@@ -2886,7 +2958,8 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         if (const auto *g = dynamic_cast<const SharedExpertGateStage *>(n->stage.get()))
         {
             const auto &gp = g->declaration();
-            if (gp.execution_role == SharedExpertGateStage::ExecutionRole::ReplicatedOwner &&
+            if ((gp.execution_role == SharedExpertGateStage::ExecutionRole::ReplicatedOwner ||
+                 gp.execution_role == SharedExpertGateStage::ExecutionRole::RootOwner) &&
                 gp.routed_residual == rp.output &&
                 gp.seq_len == rp.seq_len && gp.d_model == rp.d_model &&
                 gp.input != nullptr && gp.shared_output != nullptr &&
@@ -2898,6 +2971,7 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
             }
         }
     }
+    bool fuse_mapped_dense_broadcast = false;
     if (gate_candidate)
     {
         // Only absorb SharedExpertGate if no non-member node depends on any intermediate member inside Region 2
@@ -2907,6 +2981,31 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         fused_shared_gate = g_stage->declaration();
         members.push_back(*gate_candidate);
         terminal_name = *gate_candidate;
+
+        // Also absorb RootOwner mapped dense combined broadcast right into ReturnFoldGate (0 extra kernels!).
+        const std::string candidate_bcast = layer_prefix + "moe_overlay_combined_broadcast";
+        if (const auto *b_node = graph.getNode(candidate_bcast))
+        {
+            const auto *b_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(b_node->stage.get());
+            if (b_stage && b_node->device == dev && waveAbsorbable(b_node) &&
+                depends(*b_node, *gate_candidate))
+            {
+                const auto &bp = b_stage->params();
+                if (bp.mapped_dense_publication_exchange != nullptr &&
+                    bp.mapped_dense_publication_exchange == rp.node_local_route_exchange &&
+                    bp.sideband_workspace_bindings.empty() &&
+                    bp.operation == TPLocalRootedCollectiveOperation::Broadcast &&
+                    bp.participant_device_index == bp.root_device_index &&
+                    bp.dtype == CollectiveDataType::FLOAT32 &&
+                    bp.tensor == fused_shared_gate->combined_output &&
+                    bp.count == static_cast<std::size_t>(rp.seq_len) * static_cast<std::size_t>(rp.d_model))
+                {
+                    fuse_mapped_dense_broadcast = true;
+                    members.push_back(candidate_bcast);
+                    terminal_name = candidate_bcast;
+                }
+            }
+        }
     }
 
     ROCmMappedOverlayReturnFoldGateDeclaration decl{
@@ -2914,6 +3013,7 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         .remote_return = remote_return,
         .canonical_tickets = std::move(canonical_tickets),
         .shared_gate = fused_shared_gate,
+        .fuse_mapped_dense_broadcast = fuse_mapped_dense_broadcast,
         .terminal_name = terminal_name,
     };
 
@@ -2927,11 +3027,6 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         }
         else
         {
-            const auto capture_policy = requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope())
-                ? LocalRegionCapturePolicy::HeterogeneousTicketLocal
-                : (requiresSingleNativeExecutable(graph.nativeCaptureEnvelope())
-                       ? LocalRegionCapturePolicy::WaveAnnotatedLocal
-                       : LocalRegionCapturePolicy::Unannotated);
             GraphComposer composer(graph);
             std::vector<GraphNodeRef> member_refs;
             member_refs.reserve(members.size());
@@ -2945,8 +3040,10 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
             });
         }
     }
-    catch (...)
+    catch (const std::exception &e)
     {
+        LOG_DEBUG("[lowerROCmMappedOverlayReturnFoldGate] RootOwner lower failed on "
+                  << device_label << " (" << terminal_name << "): " << e.what());
         return false;
     }
 

@@ -34,6 +34,11 @@
 #include "kernels/rocm/gdn/ROCmGatedDeltaNet.h"
 #include "kernels/rocm/gdn/ROCmShortConvolution.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.h"
+namespace llaminar2::rocm::retained_prefill_gdn
+{
+    hipError_t prepareROCmRetainedPrefillGDN(
+        const PrefillGDNInvocation &invocation, int device, PrefillGDNAdmission &admission, bool reserve_coresidency);
+}
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
@@ -149,6 +154,7 @@ namespace
         ShortConv1dStage::Params conv;
         GDNRecurrenceStage::Params rec;
         GEMMStage::Params out_proj;
+        bool reserve_coresidency = false;
     };
 
     class RetainedROCmPrefillGDNStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
@@ -489,7 +495,7 @@ namespace
             inv.scratch_bytes = scratch_bytes;
 
             native::PrefillGDNAdmission admitted{};
-            require(native::prepareROCmRetainedPrefillGDN(inv, device().ordinal, admitted) == hipSuccess,
+            require(native::prepareROCmRetainedPrefillGDN(inv, device().ordinal, admitted, decl_.reserve_coresidency) == hipSuccess,
                 "RetainedROCmPrefillGDN native admission failed");
 
             TransferEngine::instance().initializeWorkspaceMetadata(
@@ -676,7 +682,8 @@ namespace
 bool lowerRetainedROCmPrefillGDN(
     ComputeGraph &graph,
     const std::string &gdnProjectionName,
-    const std::string &previousInputBoundary)
+    const std::string &previousInputBoundary,
+    bool reserveCoresidency)
 {
     using Primitive = Qwen4ExpPrimitiveStage;
     const auto *target = graph.getNode(gdnProjectionName);
@@ -900,6 +907,7 @@ bool lowerRetainedROCmPrefillGDN(
         .conv = cp,
         .rec = rp,
         .out_proj = op,
+        .reserve_coresidency = reserveCoresidency,
     };
 
     auto replacement = std::make_unique<RetainedROCmPrefillGDNStage>(std::move(decl));
@@ -929,7 +937,7 @@ bool lowerRetainedROCmPrefillGDN(
 #else
 namespace llaminar2
 {
-bool lowerRetainedROCmPrefillGDN(ComputeGraph &, const std::string &, const std::string &)
+bool lowerRetainedROCmPrefillGDN(ComputeGraph &, const std::string &, const std::string &, bool)
 {
     return false;
 }

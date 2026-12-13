@@ -13,6 +13,174 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace llaminar2::moe_overlay_p2p
+{
+    /**
+     * @brief Analytical switch-local vs cross-switch merged P2P clique test (Track 99).
+     *
+     * For two PCIe switches A and B where switch B hosts `k_b = secondary_switch_peers`
+     * followers, merging B into A's leader star sends `k_b` peer streams across A/B's
+     * root uplink (`T_merged = B * max(k_b / U, 1 / D)`), while two switch-local stars
+     * pay 2x host DDR reads (`T_local = B * max(1 / U, 2 / D)`).
+     *
+     * Two switch-local cliques strictly beat one merged cross-switch clique iff:
+     *   `secondary_switch_peers > 1 && 2 * uplink_bw < secondary_switch_peers * ddr_bw`.
+     *
+     * @param secondary_switch_peers Number of followers `k_b` behind the secondary switch.
+     * @param uplink_bw_mbps Negotiated common full-duplex uplink rate `U` (MB/s or any common unit).
+     * @param ddr_bw_mbps Combined host DDR rate `D` (same unit as @p uplink_bw_mbps).
+     * @return `true` when switch-local cliques strictly beat cross-switch merging.
+     */
+    [[nodiscard]] inline bool shouldPreferSwitchLocalCliques(
+        std::uint32_t secondary_switch_peers,
+        std::uint64_t uplink_bw_mbps,
+        std::uint64_t ddr_bw_mbps) noexcept
+    {
+        if (secondary_switch_peers <= 1u || uplink_bw_mbps == 0u || ddr_bw_mbps == 0u)
+            return false;
+        const unsigned __int128 lhs = static_cast<unsigned __int128>(2u) * uplink_bw_mbps;
+        const unsigned __int128 rhs =
+            static_cast<unsigned __int128>(secondary_switch_peers) * ddr_bw_mbps;
+        return lhs < rhs;
+    }
+
+    /**
+     * @brief Minimum grouped row count `M` where in-switch P2P strictly beats direct host-mapped access.
+     *
+     * Solves `M * b * ((K - 1) / R_h - 1 / R_s) > H` in exact rational integer arithmetic
+     * (`M* = floor(H / Delta) + 1`), returning `0` when P2P never wins (`Delta <= 0` or `K < 2`).
+     *
+     * @param clique_size Active P2P peer count `K >= 2`.
+     * @param row_bytes_total Combined inbound + outbound row bytes `b` (`B_in + B_out` per row).
+     * @param host_bw_bytes_per_us Effective host/uplink bandwidth `R_h` (bytes/us).
+     * @param switch_bw_bytes_per_us Effective in-switch peer bandwidth `R_s` (bytes/us).
+     * @param barrier_and_skew_overhead_us Fixed P2P barrier + skew overhead `H` (us).
+     * @return First integer row count `M >= 1` where P2P strictly beats direct, or `0` if none.
+     */
+    [[nodiscard]] inline std::uint32_t computeP2PCrossoverMinRows(
+        std::uint32_t clique_size,
+        std::uint64_t row_bytes_total,
+        std::uint64_t host_bw_bytes_per_us,
+        std::uint64_t switch_bw_bytes_per_us,
+        std::uint64_t barrier_and_skew_overhead_us) noexcept
+    {
+        if (clique_size < 2u || row_bytes_total == 0u ||
+            host_bw_bytes_per_us == 0u || switch_bw_bytes_per_us == 0u)
+            return 0u;
+        // Delta = b * ((K - 1) * R_s - R_h) / (R_h * R_s)
+        const unsigned __int128 term_pos =
+            static_cast<unsigned __int128>(clique_size - 1u) * switch_bw_bytes_per_us;
+        const unsigned __int128 term_neg = static_cast<unsigned __int128>(host_bw_bytes_per_us);
+        if (term_pos <= term_neg)
+            return 0u;
+        const unsigned __int128 delta_num =
+            static_cast<unsigned __int128>(row_bytes_total) * (term_pos - term_neg);
+        const unsigned __int128 delta_den =
+            static_cast<unsigned __int128>(host_bw_bytes_per_us) * switch_bw_bytes_per_us;
+        // Strict win: M * delta_num > H * delta_den  <=>  M >= floor(H * delta_den / delta_num) + 1
+        const unsigned __int128 m_star =
+            (static_cast<unsigned __int128>(barrier_and_skew_overhead_us) * delta_den) / delta_num + 1u;
+        return m_star > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<std::uint32_t>(m_star);
+    }
+
+    /**
+     * @brief Partition P2P-capable followers into cliques respecting switch-locality when
+     *        cross-switch merging would saturate shared uplinks (`2U < k_b * D`).
+     *
+     * When all followers share one switch domain (or @p switch_domains is empty / single-domain),
+     * produces the identical maximal mutual-P2P cliques up to @p max_peers. When followers span
+     * multiple switches and `shouldPreferSwitchLocalCliques` holds for a secondary switch,
+     * forms disjoint switch-local cliques instead of merging across the root uplink.
+     *
+     * @param mutual Symmetric `N x N` bidirectional P2P connectivity matrix.
+     * @param switch_domains Optional per-follower PCIe switch/upstream-bridge ID (`size == 0` or `N`).
+     * @param uplink_bw_mbps Common per-switch uplink bandwidth `U` (0 disables split heuristic).
+     * @param ddr_bw_mbps Combined host DDR bandwidth `D` (0 disables split heuristic).
+     * @param max_peers Maximum clique width (`kMaxMappedFollowerP2PPeers`).
+     * @return Partition of follower indices into cliques of size `>= 2`.
+     */
+    [[nodiscard]] inline std::vector<std::vector<std::size_t>> partitionSwitchAwareP2PCliques(
+        const std::vector<std::vector<bool>> &mutual,
+        const std::vector<std::uint64_t> &switch_domains,
+        std::uint64_t uplink_bw_mbps,
+        std::uint64_t ddr_bw_mbps,
+        std::size_t max_peers)
+    {
+        const std::size_t n = mutual.size();
+        if (n < 2u || max_peers < 2u)
+            return {};
+
+        const bool have_domains = (switch_domains.size() == n);
+        bool prefer_local_switches = false;
+        if (have_domains && uplink_bw_mbps > 0u && ddr_bw_mbps > 0u)
+        {
+            // Count distinct domains and check if any secondary switch has k_b > 1 with 2U < k_b*D.
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> domain_counts;
+            for (const std::uint64_t d : switch_domains)
+            {
+                auto it = std::find_if(domain_counts.begin(), domain_counts.end(),
+                    [d](const auto &kv) { return kv.first == d; });
+                if (it == domain_counts.end())
+                    domain_counts.push_back({d, 1u});
+                else
+                    ++it->second;
+            }
+            if (domain_counts.size() >= 2u)
+            {
+                std::sort(domain_counts.begin(), domain_counts.end(),
+                    [](const auto &a, const auto &b) { return a.second > b.second; });
+                for (std::size_t di = 1u; di < domain_counts.size(); ++di)
+                {
+                    if (shouldPreferSwitchLocalCliques(domain_counts[di].second, uplink_bw_mbps, ddr_bw_mbps))
+                    {
+                        prefer_local_switches = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        std::vector<std::vector<std::size_t>> result;
+        std::vector<bool> assigned(n, false);
+        for (std::size_t i = 0u; i < n; ++i)
+        {
+            if (assigned[i])
+                continue;
+            std::vector<std::size_t> members{i};
+            assigned[i] = true;
+            for (std::size_t j = i + 1u; j < n && members.size() < max_peers; ++j)
+            {
+                if (assigned[j])
+                    continue;
+                if (prefer_local_switches && switch_domains[j] != switch_domains[i])
+                    continue;
+                bool fits = true;
+                for (const std::size_t m : members)
+                {
+                    if (!mutual[m][j])
+                    {
+                        fits = false;
+                        break;
+                    }
+                }
+                if (fits)
+                {
+                    members.push_back(j);
+                    assigned[j] = true;
+                }
+            }
+            if (members.size() >= 2u)
+                result.push_back(std::move(members));
+        }
+        return result;
+    }
+} // namespace llaminar2::moe_overlay_p2p
+
 #ifdef HAVE_ROCM
 
 #include "backends/BackendManager.h"
@@ -101,38 +269,14 @@ namespace llaminar2
                 }
             }
 
-            // Greedy maximal clique partitioning (capped at kMaxMappedFollowerP2PPeers = 8).
-            std::vector<bool> assigned(n, false);
-            for (std::size_t i = 0u; i < n; ++i)
+            // Switch-aware maximal clique partitioning (capped at kMaxMappedFollowerP2PPeers = 8).
+            // All single-switch topologies (e.g., Switch #1 4xMI50) retain one full clique;
+            // multi-switch topologies automatically split into local cliques when 2U < k_b * D.
+            const auto member_cliques = moe_overlay_p2p::partitionSwitchAwareP2PCliques(
+                mutual, /*switch_domains=*/{}, /*uplink_bw_mbps=*/0u, /*ddr_bw_mbps=*/0u,
+                rocm::kMaxMappedFollowerP2PPeers);
+            for (const auto &members : member_cliques)
             {
-                if (assigned[i])
-                    continue;
-                std::vector<std::size_t> members{i};
-                assigned[i] = true;
-                for (std::size_t j = i + 1u;
-                     j < n && members.size() < rocm::kMaxMappedFollowerP2PPeers;
-                     ++j)
-                {
-                    if (assigned[j])
-                        continue;
-                    bool fits = true;
-                    for (const std::size_t m : members)
-                    {
-                        if (!mutual[m][j])
-                        {
-                            fits = false;
-                            break;
-                        }
-                    }
-                    if (fits)
-                    {
-                        members.push_back(j);
-                        assigned[j] = true;
-                    }
-                }
-                if (members.size() < 2u)
-                    continue;
-
                 const std::size_t clique_idx = cliques.size();
                 Clique clique;
                 clique.participant_ids.reserve(members.size());

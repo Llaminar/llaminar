@@ -25,7 +25,8 @@ namespace llaminar2
         const std::string &layerPrefix,
         const std::string &previousInputBoundary,
         bool terminalRowOnly = false,
-        bool *terminalRowOnlyApplied = nullptr);
+        bool *terminalRowOnlyApplied = nullptr,
+        bool reserveCoresidency = false);
 
     /**
      * @brief Lower a participant-local ROCm prefill Layer-1 PLE block (key, value,
@@ -38,5 +39,6 @@ namespace llaminar2
      */
     bool lowerRetainedROCmPrefillPLE(
         ComputeGraph &graph,
-        const std::string &plePrefix);
+        const std::string &plePrefix,
+        bool reserveCoresidency = false);
 } // namespace llaminar2

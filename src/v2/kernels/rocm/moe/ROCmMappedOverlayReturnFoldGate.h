@@ -79,10 +79,15 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
 
         // Optional fused SharedExpertGate (when adjacent after ordered_reduce, e.g. ROCm -> CUDA)
         bool fuse_shared_expert_gate = false;
+        bool fuse_peer_shared_reduce = false;           ///< Sum peer `shared_payload` into `shared_output` in ascending rank order.
         const float *shared_gate_input = nullptr;       ///< [physical_rows, d_model] normalized hidden
         const float *shared_gate_weights = nullptr;     ///< [d_model] FP32 gate_inp
         float *shared_output = nullptr;                 ///< [physical_rows, d_model] gated in-place
         float *combined_output = nullptr;               ///< [physical_rows, d_model] routed + gated shared
+
+        // Optional fused mapped dense broadcast of `combined_output` to continuation peers
+        bool fuse_mapped_dense_broadcast = false;
+        MoENodeLocalDensePublicationDeviceBinding dense_pub{};
 
         // Persistent zero-initialized barrier words (>= kBarrierStateBytes)
         std::uint32_t *barrier_state = nullptr;
@@ -104,7 +109,31 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         DeviceId device = DeviceId::invalid();
         std::uint64_t generation = 0u;
         MoENodeLocalRoutePublishLaunch launch{};
+        const float *shared_output = nullptr; ///< Optional peer partial shared_output `[physical_rows, d_model]`
+        const std::int32_t *live_rows = nullptr;
+        std::uint32_t physical_rows = 0u;
         std::uint32_t *barrier_state = nullptr;
+        unsigned grid_blocks = 0u;
+        unsigned block_threads = 256u;
+    };
+
+    /** @brief Capture-stable non-root peer receiver for fused mapped dense combined broadcast. */
+    struct MappedOverlayPeerReceiveCombinedInvocation
+    {
+        std::uint32_t physical_rows = 0u;
+        std::uint32_t d_model = 0u;
+        const std::int32_t *live_rows = nullptr;
+        float *combined_output = nullptr;
+        MoENodeLocalDensePublicationDeviceBinding dense_pub{};
+        std::uint32_t *barrier_state = nullptr;
+    };
+
+    /** @brief Prepared cold launch admission for non-root peer combined broadcast receiver. */
+    struct MappedOverlayPeerReceiveCombinedAdmission
+    {
+        DeviceId device = DeviceId::invalid();
+        std::uint64_t generation = 0u;
+        MappedOverlayPeerReceiveCombinedInvocation invocation{};
         unsigned grid_blocks = 0u;
         unsigned block_threads = 256u;
     };
@@ -148,11 +177,26 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         DeviceId device,
         const MoENodeLocalRoutePublishLaunch &launch,
         std::uint32_t *barrier_state,
-        std::uint64_t workspace_generation);
+        std::uint64_t workspace_generation,
+        const float *shared_output = nullptr,
+        const std::int32_t *live_rows = nullptr,
+        std::uint32_t physical_rows = 0u);
 
     /** @brief Launch the prepared 1-kernel NonRootParticipant peer sparse publish megakernel. */
     void launchROCmMappedOverlayPeerPublish(
         const MappedOverlayPeerPublishAdmission &admission,
+        void *stream,
+        std::uint64_t workspace_generation);
+
+    /** @brief Admit and size the 1-kernel NonRootParticipant mapped dense combined broadcast receiver cold. */
+    MappedOverlayPeerReceiveCombinedAdmission prepareROCmMappedOverlayPeerReceiveCombined(
+        DeviceId device,
+        const MappedOverlayPeerReceiveCombinedInvocation &invocation,
+        std::uint64_t workspace_generation);
+
+    /** @brief Launch the prepared NonRootParticipant mapped dense combined broadcast receiver. */
+    void launchROCmMappedOverlayPeerReceiveCombined(
+        const MappedOverlayPeerReceiveCombinedAdmission &admission,
         void *stream,
         std::uint64_t workspace_generation);
 

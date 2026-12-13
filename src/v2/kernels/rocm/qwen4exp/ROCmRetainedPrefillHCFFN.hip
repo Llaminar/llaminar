@@ -362,7 +362,11 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
         const int cu_count = llaminar2::rocmHardwareMetadata().at(device).compute_units;
         if (active_blocks_per_cu > 0 && cu_count > 0)
         {
-            const int max_grid = active_blocks_per_cu * cu_count;
+            const int reserved_cus = (sealed.mapped_route_slots_mode && cu_count > 8)
+                ? 6
+                : ((sealed.mapped_route_slots_mode && cu_count > 4) ? 4 : 0);
+            const int usable_cus = (cu_count > reserved_cus) ? (cu_count - reserved_cus) : 1;
+            const int max_grid = active_blocks_per_cu * usable_cus;
             admission.invocation = sealed;
             admission.function = fn;
             admission.device = device;

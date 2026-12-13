@@ -98,6 +98,11 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
 #ifdef HAVE_ROCM
         if (composition.device.is_rocm())
         {
+            const bool reserve_rocm_prefill_coresidency = config_.moe.routed_expert_plan &&
+                ((config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+                  !MoEOverlayNoPeerResidency::hasNoPeerTopology(*config_.moe.routed_expert_plan) &&
+                  !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan)) ||
+                 hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
             const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
             const bool trimmed_terminal_m1 =
                 composition.layer == config_.n_layers - 1 &&
@@ -105,11 +110,13 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
             bool terminal_qsa_applied = false;
             const bool lowered_pre = isGDNLayer(composition.layer)
                 ? lowerRetainedROCmPrefillGDN(graph, layer_prefix + "gdn_proj",
-                                              composition.input_boundary)
+                                              composition.input_boundary,
+                                              reserve_rocm_prefill_coresidency)
                 : lowerRetainedROCmPrefillQSA(graph, layer_prefix,
                                               composition.input_boundary,
                                               trimmed_terminal_m1,
-                                              &terminal_qsa_applied);
+                                              &terminal_qsa_applied,
+                                              reserve_rocm_prefill_coresidency);
             if (terminal_qsa_applied)
             {
                 if (auto *trim_attn_node = graph.getNode(layer_prefix + "trim_attn_stage"))
@@ -254,7 +261,7 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
     if (composition.device.is_rocm() &&
         input.execution_phase == ForwardExecutionPhase::Decode &&
         input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
-        input.seq_len > 1 && input.batch_size == 1)
+        input.seq_len >= 1 && input.seq_len <= 16 && input.batch_size == 1)
     {
         bool lowered_pre = false;
         if (isGDNLayer(composition.layer))
@@ -486,6 +493,19 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
     {
         lowerROCmMappedRetainedM1HCFFN(graph,internalBoundary);
         return;
+    }
+    if (composition.device.is_rocm() && config_.moe.routed_expert_plan &&
+        config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+        !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
+        !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+        !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
+    {
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        if (lowerROCmMappedRetainedGroupedVerifierHCFFN(graph, internalBoundary))
+        {
+            (void)lowerROCmMappedOverlayReturnFoldGate(graph, layer_prefix);
+            return;
+        }
     }
 #endif
     if(useQwen4ExpRetainedM1HCFFN(qfnRetainedM1HCFFNEnabled(qualified_domain &&
@@ -1248,7 +1268,12 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
         input.execution_phase == ForwardExecutionPhase::Prefill &&
         input.seq_len > 1 && input.batch_size == 1)
     {
-        (void)lowerRetainedROCmPrefillPLE(graph, prefix);
+        const bool reserve_rocm_ple_coresidency = config_.moe.routed_expert_plan &&
+            ((config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+              !MoEOverlayNoPeerResidency::hasNoPeerTopology(*config_.moe.routed_expert_plan) &&
+              !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan)) ||
+             hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
+        (void)lowerRetainedROCmPrefillPLE(graph, prefix, reserve_rocm_ple_coresidency);
     }
     if(prior)
         return owner.appendVerifierPLERetain(graph,prefix,std::move(*prior),tokenRows,normalized,{terminal,prefix+"conv_norm"});

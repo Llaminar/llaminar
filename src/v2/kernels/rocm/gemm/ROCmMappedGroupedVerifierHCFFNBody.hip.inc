@@ -25,8 +25,6 @@ namespace llaminar2::rocm::fast_full_hc_ffn
         FastIQTablesLds iq_tables;
         unsigned local_count;
         unsigned remote_count;
-        int loaded_row;
-        int loaded_task;
         union
         {
             router_native::RouterSelectionShared selection;
@@ -124,7 +122,8 @@ namespace llaminar2::rocm::fast_full_hc_ffn
         unsigned num_experts,
         float *legacy_indices,
         float *legacy_weights,
-        bool observe_histogram)
+        bool observe_histogram,
+        bool intermediate_shard_runtime)
     {
         auto *runtime = asGlobal(bank->runtime);
         const int expert_id = selected_ids[slot];
@@ -135,10 +134,20 @@ namespace llaminar2::rocm::fast_full_hc_ffn
         {
             if (__builtin_expect(expert_id < 0 || static_cast<unsigned>(expert_id) >= num_experts, 0))
                 __builtin_trap();
-            if (globalWeight<std::uint8_t>(bank->local_compute_mask + expert_id) != 0u)
+            if (intermediate_shard_runtime)
             {
-                local_compute = true;
-                participant = bank->participant_id;
+                if (globalWeight<std::uint8_t>(bank->local_compute_mask + expert_id) != 0u)
+                {
+                    local_compute = true;
+                    participant = bank->participant_id;
+                }
+            }
+            else
+            {
+                participant = asGlobal(bank->experts)[expert_id].owner_participant;
+                local_compute =
+                    (participant == bank->participant_id) &&
+                    (globalWeight<std::uint8_t>(bank->local_compute_mask + expert_id) != 0u);
             }
         }
         const std::size_t linear = std::size_t(row) * routes + static_cast<std::size_t>(slot);
@@ -148,6 +157,13 @@ namespace llaminar2::rocm::fast_full_hc_ffn
             asGlobal(runtime->route_weights)[linear] = local_compute ? weight : 0.0f;
         if (runtime->route_participant_ids)
             asGlobal(runtime->route_participant_ids)[linear] = participant;
+        if (linear < static_cast<std::size_t>(runtime->deferred_verifier_route_capacity))
+        {
+            if (runtime->deferred_verifier_route_expert_ids)
+                asGlobal(runtime->deferred_verifier_route_expert_ids)[linear] = expert_id;
+            if (runtime->deferred_verifier_route_participant_ids)
+                asGlobal(runtime->deferred_verifier_route_participant_ids)[linear] = participant;
+        }
         if (row == 0u && row_capacity == 1u)
         {
             asGlobal(runtime->topk_expert_ids)[slot] = local_compute ? expert_id : -1;
@@ -363,6 +379,13 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                     if (rt->route_expert_ids) asGlobal(rt->route_expert_ids)[idx] = -1;
                     if (rt->route_weights) asGlobal(rt->route_weights)[idx] = 0.0f;
                     if (rt->route_participant_ids) asGlobal(rt->route_participant_ids)[idx] = -1;
+                    if (idx < rt->deferred_verifier_route_capacity)
+                    {
+                        if (rt->deferred_verifier_route_expert_ids)
+                            asGlobal(rt->deferred_verifier_route_expert_ids)[idx] = -1;
+                        if (rt->deferred_verifier_route_participant_ids)
+                            asGlobal(rt->deferred_verifier_route_participant_ids)[idx] = -1;
+                    }
                     if (inv.router_indices && inv.router_weights_output)
                     {
                         asGlobal(inv.router_indices)[idx] = -1.0f;
@@ -522,7 +545,8 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                         row, cap, static_cast<int>(tid), K,
                         asLds<const int>(shared.phase.selection.selected_ids),
                         asLds<const float>(shared.phase.selection.selected_weights),
-                        E, inv.router_indices, inv.router_weights_output, inv.observe_histogram);
+                        E, inv.router_indices, inv.router_weights_output, inv.observe_histogram,
+                        inv.intermediate_shard_runtime);
                 }
                 if (row + gdim < live) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
@@ -538,6 +562,13 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                     if (rt->route_expert_ids) asGlobal(rt->route_expert_ids)[linear] = -1;
                     if (rt->route_weights) asGlobal(rt->route_weights)[linear] = 0.0f;
                     if (rt->route_participant_ids) asGlobal(rt->route_participant_ids)[linear] = -1;
+                    if (linear < static_cast<std::size_t>(rt->deferred_verifier_route_capacity))
+                    {
+                        if (rt->deferred_verifier_route_expert_ids)
+                            asGlobal(rt->deferred_verifier_route_expert_ids)[linear] = -1;
+                        if (rt->deferred_verifier_route_participant_ids)
+                            asGlobal(rt->deferred_verifier_route_participant_ids)[linear] = -1;
+                    }
                     if (inv.router_indices && inv.router_weights_output)
                     {
                         asGlobal(inv.router_indices)[linear] = -1.0f;
@@ -599,8 +630,6 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                     }
                     shared.local_count = lc;
                     shared.remote_count = rc;
-                    shared.loaded_row = -1;
-                    shared.loaded_task = -1;
                 }
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
@@ -610,6 +639,7 @@ namespace llaminar2::rocm::fast_full_hc_ffn
         const unsigned remote_count = waveUniform(shared.remote_count);
         const unsigned blocks_h = H >> 5;
         auto q8_lds = asLds<FastQ8Block48>(dynamic_storage);
+        int loaded_row = -1;
 
         // Phase 4a: Shared Expert Gate + Up + SwiGLU (8 cols/tile across 4 waves: 2 cols/wave)
         {
@@ -631,10 +661,10 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                 const unsigned row = tile_idx / tiles_per_row;
                 const unsigned col_tile = (tile_idx - row * tiles_per_row) * 8u;
                 const unsigned tile_cols = min(8u, S - col_tile);
-                if (shared.loaded_row != static_cast<int>(row))
+                if (loaded_row != static_cast<int>(row))
                 {
                     mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, row, H, tid, q8_lds);
-                    if (tid == 0u) shared.loaded_row = static_cast<int>(row);
+                    loaded_row = static_cast<int>(row);
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
                 const unsigned wave_col = wave * 2u;
@@ -739,10 +769,10 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                 if (__builtin_expect(expert < 0 || static_cast<unsigned>(expert) >= expert_count, 0))
                     __builtin_trap();
 
-                if (shared.loaded_row != static_cast<int>(row))
+                if (loaded_row != static_cast<int>(row))
                 {
                     mgvLoadMixedQ8RowToLds(hc_sc.mixed_q8, hc_sc.mixed_meta, row, H, tid, q8_lds);
-                    if (tid == 0u) shared.loaded_row = static_cast<int>(row);
+                    loaded_row = static_cast<int>(row);
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
 
@@ -877,17 +907,18 @@ namespace llaminar2::rocm::fast_full_hc_ffn
             {
                 const unsigned total_dn_tiles = local_count * h_tiles;
                 const unsigned f_blocks = F >> 5;
+                int loaded_task = -1;
 #pragma unroll 1
                 for (unsigned tile_idx = bid; tile_idx < total_dn_tiles; tile_idx += gdim)
                 {
                     const unsigned task_i = tile_idx / h_tiles;
                     const unsigned col_base = (tile_idx - task_i * h_tiles) * 256u;
-                    if (shared.loaded_task != static_cast<int>(task_i))
+                    if (loaded_task != static_cast<int>(task_i))
                     {
                         const auto *gp4 = reinterpret_cast<const float4 *>(routed_gate_partials + std::size_t(task_i) * F);
                         for (unsigned quad = tid; quad < (F >> 2); quad += 256u)
                             fastQuantizeFourLds(globalWeight<float4>(gp4 + quad), quad, d_q8);
-                        if (tid == 0u) shared.loaded_task = static_cast<int>(task_i);
+                        loaded_task = static_cast<int>(task_i);
                         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                     }
                     const std::uint16_t packed_rs = waveUniform(shared.phase.tasks.local_row_slot[task_i]);

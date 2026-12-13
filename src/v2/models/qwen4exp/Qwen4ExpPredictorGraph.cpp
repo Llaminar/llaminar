@@ -169,15 +169,31 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
 #ifdef HAVE_ROCM
     if (device.is_rocm())
     {
-        const bool use_retained_m1 = qfnRetainedM1HCFFNEnabled(
-            config_.moe.routed_expert_plan &&
-            config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+        const bool mapped_rocm_overlay = config_.moe.routed_expert_plan &&
+            config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+            !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
             !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-            config_.flash_next->hasRetainedM1HCFFNPredictorSources(source.sourceLayer()));
-        if (use_retained_m1)
-            lowerRetainedM1HCFFNMainInference(graph, attention_ready);
+            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope());
+        if (mapped_rocm_overlay)
+        {
+            if (input.seq_len >= 1 && input.seq_len <= 16)
+                (void)lowerROCmMappedRetainedGroupedVerifierHCFFN(graph, attention_ready);
+            else if (input.seq_len > 16)
+                (void)lowerROCmMappedRetainedPrefillHCFFN(graph, attention_ready);
+            (void)lowerROCmMappedOverlayReturnFoldGate(graph, source.prefix());
+        }
         else
-            (void)lowerROCmGroupedVerifierHCFFN(graph, attention_ready);
+        {
+            const bool use_retained_m1 = qfnRetainedM1HCFFNEnabled(
+                config_.moe.routed_expert_plan &&
+                config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+                !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+                config_.flash_next->hasRetainedM1HCFFNPredictorSources(source.sourceLayer()));
+            if (use_retained_m1)
+                lowerRetainedM1HCFFNMainInference(graph, attention_ready);
+            else
+                (void)lowerROCmGroupedVerifierHCFFN(graph, attention_ready);
+        }
     }
 #endif
 #ifdef HAVE_CUDA

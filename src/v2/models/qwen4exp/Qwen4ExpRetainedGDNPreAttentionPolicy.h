@@ -26,7 +26,9 @@ namespace llaminar2 {
 inline bool usesRetainedGDNPreAttention(bool selected, DeviceId device, RoutedExpertComputePolicy placement,
     ForwardExecutionPhase phase, ForwardExecutionRole role, int rows, int requests)
 {
-    return device.is_rocm() && placement == RoutedExpertComputePolicy::TensorSharded &&
+    return device.is_rocm() &&
+        (placement == RoutedExpertComputePolicy::TensorSharded ||
+         placement == RoutedExpertComputePolicy::Apportioned) &&
         useQwen4ExpRetainedM1HCFFN(selected, phase, role, rows, requests);
 }
 
