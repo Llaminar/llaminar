@@ -184,7 +184,7 @@ namespace llaminar2::cuda::resident_projection
      * staged zero and unused chains never reach an output. No barrier follows the
      * publication: the last K step already joined every reader of the tile.
      */
-    template<fp::NativeWeight Format, class Input>
+    template<fp::NativeWeight Format, bool GroupRowLoads = false, class Input>
     __device__ __forceinline__ void publishResidentFloatingTile(const ResidentProjection &p, Input input,
         unsigned reduction, unsigned firstRow, unsigned liveRows, unsigned firstColumn,
         float (&tile)[kResidentFloatingRows][kResidentProjectionThreads])
@@ -228,9 +228,32 @@ namespace llaminar2::cuda::resident_projection
                     const unsigned staged = lane + part * 32u;
                     if (start + staged < reduction)
                     {
+                        if constexpr (GroupRowLoads)
+                        {
+                            static_assert(kResidentFloatingRows == 8u);
+                            float a0 = tile[0][staged], a1 = tile[1][staged];
+                            float a2 = tile[2][staged], a3 = tile[3][staged];
+                            float a4 = tile[4][staged], a5 = tile[5][staged];
+                            float a6 = tile[6][staged], a7 = tile[7][staged];
+                            // Expose all independent shared loads before their consumers.
+                            // The issue boundary does not change any chain's K order.
+                            asm volatile("" : "+f"(a0), "+f"(a1), "+f"(a2), "+f"(a3),
+                                              "+f"(a4), "+f"(a5), "+f"(a6), "+f"(a7));
+                            chains[0][part] += a0 * current[part];
+                            chains[1][part] += a1 * current[part];
+                            chains[2][part] += a2 * current[part];
+                            chains[3][part] += a3 * current[part];
+                            chains[4][part] += a4 * current[part];
+                            chains[5][part] += a5 * current[part];
+                            chains[6][part] += a6 * current[part];
+                            chains[7][part] += a7 * current[part];
+                        }
+                        else
+                        {
 #pragma unroll
-                        for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
-                            chains[r][part] += tile[r][staged] * current[part];
+                            for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
+                                chains[r][part] += tile[r][staged] * current[part];
+                        }
                     }
                 }
             }
@@ -363,7 +386,7 @@ namespace llaminar2::cuda::resident_projection
     };
 
     /** @brief Publish original dense projections with an already joined K32 bank when packed. */
-    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, unsigned Slots, class Input>
+    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, bool GroupRowLoads = false, unsigned Slots, class Input>
     __device__ __forceinline__ void publishResidentProjectionWaveTiles(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
         Input input, const float *matrixInput = nullptr, ResidentRowVectorSlots vectors = {})
@@ -416,7 +439,7 @@ namespace llaminar2::cuda::resident_projection
                     const unsigned liveRows = remaining < kResidentFloatingRows ? remaining : kResidentFloatingRows;
                     switch (p.kind)
                     {
-                    case ResidentProjectionEncoding::F32: publishResidentFloatingTile<fp::NativeWeight::FP32>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
+                    case ResidentProjectionEncoding::F32: publishResidentFloatingTile<fp::NativeWeight::FP32, GroupRowLoads>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
                     case ResidentProjectionEncoding::F16: publishResidentFloatingTile<fp::NativeWeight::FP16>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
                     case ResidentProjectionEncoding::BF16:
                         if (vectorStage)
@@ -461,13 +484,13 @@ namespace llaminar2::cuda::resident_projection
     }
 
     /** @brief Publish the original common K32 bank and disjoint output tiles of one regular dense wave. */
-    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, unsigned Slots>
+    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, bool GroupRowLoads = false, unsigned Slots>
     __device__ __forceinline__ void publishResidentProjectionWave(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
         ResidentRowVectorSlots vectors = {})
     {
         if (wave.packs) publishResidentDenseK32(wave.input, wave.reduction, rows, bank, grid);
-        publishResidentProjectionWaveTiles<Domain>(wave, bank, rows, scratch, grid,
+        publishResidentProjectionWaveTiles<Domain, GroupRowLoads>(wave, bank, rows, scratch, grid,
             [&](unsigned r, unsigned k) { return wave.input[static_cast<std::size_t>(r) * wave.reduction + k]; },
             wave.input, vectors);
     }

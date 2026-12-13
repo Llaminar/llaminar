@@ -96,7 +96,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
             publishPrefillAttentionOutput<Domain>(a.attention, rows, scratch.attention, grid);
         else
             publishResidentAttentionHC(a.attention.trunk, rows, grid);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        wave::publishResidentProjectionWave<Domain, PairedShared>(a.ffnMix, a.mixBank, rows, scratch.projection, grid);
+#else
         wave::publishResidentProjectionWave<Domain>(a.ffnMix, a.mixBank, rows, scratch.projection, grid);
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         hc_warp::publishRows<PairedShared>(a.ffnRead, rows, scratch.ffnReadWarp);
 #else
