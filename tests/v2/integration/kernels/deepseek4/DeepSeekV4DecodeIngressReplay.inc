@@ -11,6 +11,7 @@
 /** @test Window, HCA and CSA ingress keep each public byte and issue one cooperative computation. */
 TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
 {
+    const auto replay = [&]<int rank>() {
     namespace backend = llaminar2::deepseek4::cuda;
     namespace projection = llaminar2::cuda;
     int ordinal = -1;
@@ -19,7 +20,8 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
     constexpr int hidden = 256, hc = 4, mixWidth = (2 + hc) * hc, heads = 3, dim = 128;
-    constexpr int rank = 128, idxHeads = 2, idxDim = 128, wide = 2 * dim;
+    constexpr int idxHeads = 2, idxDim = 128, wide = 2 * dim;
+    SCOPED_TRACE(rank);
     constexpr RowExtent row{1, nullptr};
     enum Region { Mixes, Normalized, Post, Comb, QueryA, QueryB, RawKV, CompKV, CompScore,
                   IndexKV, IndexScore, IndexWeights, IndexQuery, RegionCount };
@@ -49,7 +51,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
     upload(queryGain, std::vector<float>(queryGain.count, 1.125f));
     upload(rawGain, std::vector<float>(rawGain.count, 0.93125f));
     const auto positiveRope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
-    const RopePolicy noRope{};
+    const RopePolicy bottleneckRope{.ropeDim = rank == 1024 ? 0 : 64};
     const auto projected = [&](Region r, int width) {
         return backend::DecodeProjectionOutput{projection::FloatingDecodeProjection{
             projection::FloatingDecodeProjection::Encoding::FP32, matrix.data, widths[r], width}, ptr(r), widths[r]};
@@ -99,8 +101,10 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
             .read = {.extent = row, .hc = hc, .hidden = hidden, .trunk = trunk.data, .mixes = ptr(Mixes),
                      .scale = scale.data, .base = base.data, .gain = gain.data, .output = ptr(Normalized),
                      .post = ptr(Post), .comb = ptr(Comb)},
-            .queryA = {projection::NativeDecodeProjection{aDesc}, ptr(QueryA), rank},
-            .queryBottleneck = {row, 1, rank, true, 1e-6f, queryGain.data, noRope, false, ActivationQuant::None,
+            .queryA = rank == 1024 ? projected(QueryA, hidden)
+                                   : backend::DecodeProjectionOutput{projection::NativeDecodeProjection{aDesc},
+                                         ptr(QueryA), rank},
+            .queryBottleneck = {row, 1, rank, true, 1e-6f, queryGain.data, bottleneckRope, false, ActivationQuant::None,
                                 positions.data, ptr(QueryA)},
             .queryB = {projection::FloatingDecodeProjection{projection::FloatingDecodeProjection::Encoding::BF16,
                         halfMatrix.data, heads * dim, rank}, ptr(QueryB), heads * dim},
@@ -125,7 +129,11 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
         if (ratio == 4)
             inv.indexer = backend::DecodeIndexerInputs{
                 {projected(IndexKV, hidden), projected(IndexScore, hidden)}, projected(IndexWeights, hidden),
-                projected(IndexQuery, rank), {row, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false,
+                rank == 1024 ? backend::DecodeProjectionOutput{projection::FloatingDecodeProjection{
+                    projection::FloatingDecodeProjection::Encoding::BF16, halfMatrix.data,
+                    idxHeads * idxDim, rank}, ptr(IndexQuery), idxHeads * idxDim}
+                    : projected(IndexQuery, rank),
+                {row, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false,
                     ActivationQuant::HadamardFP4, positions.data, ptr(IndexQuery)}};
         struct CarryFixture
         {
@@ -261,4 +269,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
             }
         }
     }
+    };
+    replay.template operator()<128>();
+    if (!HasFatalFailure()) replay.template operator()<1024>();
 }

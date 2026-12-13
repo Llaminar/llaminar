@@ -10,6 +10,8 @@
  */
 #include "CUDADeepSeekV4DecodeIngress.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "CUDADeepSeekV4BottleneckLookahead.cuh"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.cuh"
 
 #include <cooperative_groups.h>
@@ -108,7 +110,7 @@ namespace
 #endif
 
     /** @brief Original pre-attention compute in one resident native kernel. */
-    template<bool GeneralNative>
+    template<bool GeneralNative, bool Lookahead = false>
     __global__ __launch_bounds__(cuda_detail::kThreads, kIngressTargetCTAs<GeneralNative>)
     void decodeAttentionIngressKernel(const __grid_constant__ DecodeIngressArgs args)
     {
@@ -143,7 +145,12 @@ namespace
             __syncthreads();
         }
         grid.sync();
-        runIngressProjectionWave<GeneralNative>(args.bottleneck, args, scratch.projection, grid);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        if constexpr (Lookahead)
+            bottleneck_lookahead::runBottleneckLookahead(args.bottleneck, scratch.projection.floating, grid);
+        else
+#endif
+            runIngressProjectionWave<GeneralNative>(args.bottleneck, args, scratch.projection, grid);
 
         const auto primaryHeads = static_cast<unsigned>(args.queryFinish.heads);
         const auto heads = primaryHeads + static_cast<unsigned>(args.indexFinish.heads);
@@ -269,7 +276,16 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
         throw std::invalid_argument("DeepSeek-V4 ingress needs the original admitted dense K32 workspace");
     args.codes = inv.codes.data();
     args.scales = inv.scales.data();
-    const auto fn = general ? reinterpret_cast<const void *>(&decodeAttentionIngressKernel<true>)
+    const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+    bool lookahead = hardware.sm_major == 9 && hardware.sm_minor == 0 && args.bottleneck.count != 0;
+    for (unsigned i = 0; lookahead && i < args.bottleneck.count; ++i)
+    {
+        const auto &projection = args.bottleneck.projections[i];
+        lookahead = projection.kind == ingress_projection::DecodeKind::BF16 && projection.reduction == 1024;
+    }
+    const auto fn = lookahead ? (general ? reinterpret_cast<const void *>(&decodeAttentionIngressKernel<true, true>)
+                                         : reinterpret_cast<const void *>(&decodeAttentionIngressKernel<false, true>))
+                            : general ? reinterpret_cast<const void *>(&decodeAttentionIngressKernel<true>)
                             : reinterpret_cast<const void *>(&decodeAttentionIngressKernel<false>);
     const auto native = IngressBoundary::prepare(device, fn, cuda_detail::kThreads, 0u, workspaceGeneration,
         NativeResidentLaunchPolicy::Cooperative, reserve);
