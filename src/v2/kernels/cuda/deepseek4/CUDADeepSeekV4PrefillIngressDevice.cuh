@@ -139,6 +139,43 @@ namespace llaminar2::deepseek4::cuda::ingress
         return peak < resident ? peak : resident;
     }
 
+    /** @brief Interleave the two ordered per-thread channel chains of a fresh R128 record. */
+    __device__ __forceinline__ void publishFreshR128Interval(const CompressorPoolArgs &a, int start,
+        int block, cuda_detail::CompressorIntervalScratch &bank)
+    {
+        constexpr unsigned Ratio = 128, Width = 512;
+        static_assert(cuda_detail::kThreads == Width / 2);
+        const auto first = static_cast<std::size_t>(block * Ratio - start) * Width + threadIdx.x;
+        const auto score = a.score + first;
+        const auto kv = a.kv + first;
+        const auto ape = a.ape + threadIdx.x;
+        float m0 = -FLT_MAX, m1 = -FLT_MAX;
+#pragma unroll 4
+        for (unsigned e = 0; e < Ratio; ++e)
+        {
+            const unsigned i = e * Width;
+            m0 = fmaxf(m0, score[i] + ape[i]);
+            m1 = fmaxf(m1, score[i + Width / 2] + ape[i + Width / 2]);
+        }
+        float sum0 = 0.0f, sum1 = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 4
+        for (unsigned e = 0; e < Ratio; ++e)
+        {
+            const unsigned i = e * Width;
+            const float w0 = expf((score[i] + ape[i]) - m0);
+            const float w1 = expf((score[i + Width / 2] + ape[i + Width / 2]) - m1);
+            sum0 += w0;
+            sum1 += w1;
+            acc0 = fmaf(w0, kv[i], acc0);
+            acc1 = fmaf(w1, kv[i + Width / 2], acc1);
+        }
+        const float v0 = acc0 / sum0, v1 = acc1 / sum1;
+        bank.vec[threadIdx.x] = v0;
+        bank.vec[threadIdx.x + Width / 2] = v1;
+        const float sq = fmaf(v1, v1, fmaf(v0, v0, 0.0f));
+        cuda_detail::finishCompletedCompressorInterval(a, block, sq, bank);
+    }
+
     /** @brief Publish completed intervals from old carry before any CTA overwrites a surviving slot. */
     template<bool Overlaid = false>
     __device__ __forceinline__ void commitPrefillCompactState(const IngressCompactStateBinding &state,
@@ -155,7 +192,15 @@ namespace llaminar2::deepseek4::cuda::ingress
         if (after > g.poolRows) cuda_detail::invalidDeviceState();
         for (auto block = first + static_cast<int>(blockIdx.x); block < after; block += static_cast<int>(gridDim.x))
         {
-            if constexpr (Overlaid) cuda_detail::publishCompletedCompressorInterval(a, start, block, *bank);
+            if constexpr (Overlaid)
+            {
+                // Only fresh non-overlapping records own all their source rows.
+                if (g.ratio == 128 && g.headDim == 512 && g.stream == CompressedStream::Attention &&
+                    block * 128 >= start)
+                    publishFreshR128Interval(a, start, block, *bank);
+                else
+                    cuda_detail::publishCompletedCompressorInterval(a, start, block, *bank);
+            }
             else cuda_detail::publishCompletedCompressorInterval(a, start, block);
             __syncthreads(); // All readers of this CTA's packed-entry scratch complete before it is reused.
         }
